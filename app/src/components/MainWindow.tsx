@@ -28,15 +28,13 @@ export function MainWindow() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
 
-  if (!bootstrap) return null;
-
-  const selectedTodo = bootstrap.todos.find((todo) => todo.id === selectedTodoId) ?? null;
+  const selectedTodo = bootstrap?.todos.find((todo) => todo.id === selectedTodoId) ?? null;
   const selectedSession = selectedSessionId
-    ? bootstrap.sessions.find((session) => session.id === selectedSessionId)
-    : bootstrap.sessions
+    ? bootstrap?.sessions.find((session) => session.id === selectedSessionId)
+    : bootstrap?.sessions
         .filter((session) => session.todoId === selectedTodo?.id && session.status !== "archived")
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-  const localMachine = bootstrap.machines.find((machine) => machine.isLocal) ?? bootstrap.machines[0];
+  const localMachine = bootstrap?.machines.find((machine) => machine.isLocal) ?? bootstrap?.machines[0];
 
   useEffect(() => {
     if (!selectedSession) return;
@@ -53,6 +51,8 @@ export function MainWindow() {
     });
     return () => off?.();
   }, []);
+
+  if (!bootstrap) return null;
 
   function selectTodo(todo: Todo) {
     setSelectedTodoId(todo.id);

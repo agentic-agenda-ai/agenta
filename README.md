@@ -197,3 +197,4 @@ npm run build
 - 设计 v3 快照：[`docs/design/agenta_design_v3.md`](docs/design/agenta_design_v3.md)
 - ADR：[`docs/adr/`](docs/adr/)
 - M0 能力矩阵：[`docs/m0-capability-matrix.md`](docs/m0-capability-matrix.md)
+- M1 演示步骤：[`docs/m1-demo.md`](docs/m1-demo.md)
