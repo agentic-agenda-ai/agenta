@@ -1,0 +1,207 @@
+import type { RpcResponse, ServerEvent } from "../protocol";
+
+export type ConnectionStatus = "connecting" | "online" | "offline";
+
+type Pending = {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: number;
+};
+
+type EventListener = (event: ServerEvent) => void;
+type StatusListener = (status: ConnectionStatus) => void;
+
+export class RpcClient {
+  private ws: WebSocket | null = null;
+  private port = 4719;
+  private nextId = 1;
+  private pending = new Map<number, Pending>();
+  private listeners = new Set<EventListener>();
+  private statusListeners = new Set<StatusListener>();
+  private status: ConnectionStatus = "connecting";
+  private openPromise: Promise<void> | null = null;
+  private openResolve: (() => void) | null = null;
+  private openReject: ((error: Error) => void) | null = null;
+  private openTimer: number | null = null;
+  private reconnectTimer: number | null = null;
+  private started = false;
+  private closed = false;
+
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+    this.port = await this.resolvePort();
+    this.connect();
+  }
+
+  private async resolvePort(): Promise<number> {
+    const queryPort = Number(new URLSearchParams(window.location.search).get("port"));
+    if (Number.isFinite(queryPort) && queryPort > 0) return queryPort;
+    try {
+      if (window.agenta?.getPort) {
+        const port = await window.agenta.getPort();
+        if (port) return port;
+      }
+    } catch {
+      // fall through
+    }
+    const envPort = Number(import.meta.env.VITE_AGENTAD_PORT);
+    return Number.isFinite(envPort) && envPort > 0 ? envPort : 4719;
+  }
+
+  private setStatus(status: ConnectionStatus) {
+    if (this.status === status) return;
+    this.status = status;
+    for (const listener of this.statusListeners) listener(status);
+  }
+
+  private connect() {
+    if (this.closed) return;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    this.setStatus("connecting");
+    const socket = new WebSocket(`ws://127.0.0.1:${this.port}/ws`);
+    this.ws = socket;
+
+    socket.onopen = () => {
+      this.setStatus("online");
+      if (this.reconnectTimer) {
+        window.clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.openTimer) {
+        window.clearTimeout(this.openTimer);
+        this.openTimer = null;
+      }
+      this.openResolve?.();
+      this.openResolve = null;
+      this.openReject = null;
+    };
+
+    socket.onmessage = (message) => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(message.data as string);
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== "object") return;
+      const value = parsed as Record<string, unknown>;
+      if (value.jsonrpc === "2.0" && "id" in value) {
+        const response = parsed as RpcResponse;
+        const id = Number(response.id);
+        const pending = this.pending.get(id);
+        if (!pending) return;
+        this.pending.delete(id);
+        window.clearTimeout(pending.timer);
+        if (response.error) {
+          pending.reject(new Error(response.error.message));
+        } else {
+          pending.resolve(response.result);
+        }
+        return;
+      }
+      if (typeof value.type === "string") {
+        for (const listener of this.listeners) listener(parsed as ServerEvent);
+      }
+    };
+
+    socket.onerror = () => {
+      // onclose handles the retry
+    };
+
+    socket.onclose = () => {
+      if (this.ws === socket) this.ws = null;
+      this.setStatus("offline");
+      this.openPromise = null;
+      this.openReject?.(new Error("与 agentad 的连接已断开"));
+      this.openResolve = null;
+      this.openReject = null;
+      if (this.openTimer) {
+        window.clearTimeout(this.openTimer);
+        this.openTimer = null;
+      }
+      for (const [id, pending] of this.pending) {
+        window.clearTimeout(pending.timer);
+        pending.reject(new Error("与 agentad 的连接已断开"));
+        this.pending.delete(id);
+      }
+      if (!this.closed) this.scheduleReconnect();
+    };
+  }
+
+  private scheduleReconnect() {
+    if (this.reconnectTimer || this.closed) return;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, 1200);
+  }
+
+  private ensureOpen(): Promise<void> {
+    if (this.ws?.readyState === WebSocket.OPEN) return Promise.resolve();
+    if (!this.openPromise) {
+      this.openPromise = new Promise<void>((resolve, reject) => {
+        this.openResolve = resolve;
+        this.openReject = reject;
+        this.openTimer = window.setTimeout(() => {
+          this.openReject?.(new Error("连接 agentad 超时"));
+          this.openPromise = null;
+          this.openResolve = null;
+          this.openReject = null;
+          this.openTimer = null;
+        }, 15000);
+      });
+      this.connect();
+    }
+    return this.openPromise;
+  }
+
+  async rpc<T>(method: string, params?: unknown): Promise<T> {
+    await this.ensureOpen();
+    const id = this.nextId++;
+    const socket = this.ws;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      throw new Error("agentad 未连接");
+    }
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`请求超时：${method}`));
+      }, 60000);
+      this.pending.set(id, {
+        resolve: (value) => resolve(value as T),
+        reject,
+        timer,
+      });
+      socket.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method,
+          params: params ?? {},
+        }),
+      );
+    });
+  }
+
+  onEvent(listener: EventListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  onStatus(listener: StatusListener): () => void {
+    this.statusListeners.add(listener);
+    listener(this.status);
+    return () => this.statusListeners.delete(listener);
+  }
+
+  close() {
+    this.closed = true;
+    if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.ws?.close();
+    this.ws = null;
+  }
+}

@@ -1,0 +1,332 @@
+# Agenta 设计 v3
+
+> 替代 [v2](/Users/bytedance/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/1792318d-d774-4c8a-b2e0-9cf664982cfa/agenta_design_v2.md)。竞品调研仍见 [v1](/Users/bytedance/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/1792318d-d774-4c8a-b2e0-9cf664982cfa/agenta_research_and_architecture.md)。
+
+## 0. 决策汇总
+
+| 主题 | 决策 |
+|---|---|
+| 形态 | Mac 桌面 App，先在本机跑；从第一天就把"控制中心"（管 Todo 和编排）和"执行节点"（真正跑 Agent 的机器）分开，以后可以扩展到 Mac mini 和 GPU devbox |
+| 技术栈 | **Electron + React（界面）+ Rust 守护进程 `agentad`（核心）**。这是这类 App 的主流做法，依据见 §4 |
+| 运行时 | Codex（走 app-server 协议）、DeepSeek Harness 和 Antigravity（都走 ACP 协议）；暂不接 Claude |
+| 触发 | 第一版只响应本人 |
+| 日历 | 不联动 |
+| 配置 | **全部可配置**；首次启动只需选运行时、模型、思考强度，就能开始对话和建 Todo；高级功能按需再配 |
+| 概念 | 去掉 v2 里的"领域"；**Agent 和小组是多对多关系** |
+
+---
+
+## 1. 概念模型
+
+### 1.1 先有 Agent，再组成小组
+
+你的想法是对的，而且比 v2 更清晰。v2 里的"领域"其实就是小组，没必要单独作为一个概念。
+
+| 概念 | 是什么 | 关键属性 |
+|---|---|---|
+| **Agent** | 一个"员工"，独立存在，**在哪个小组里身份都一样** | 运行时、模型、思考强度、人设提示词、**个人 skill**、权限（能否写、能否联网、可用机器） |
+| **Bot**（可选） | Agent 在飞书上的"工牌"。一个 Agent 最多绑一个 Bot | 飞书应用凭证；接到消息后**交给谁**：Agent 自己 / 某个小组 / 路由 |
+| **小组（Workgroup）** | 一组 Agent 加一套协作规则 | 组长（必须有一个）、成员、**小组授予的 skill**、可访问的仓库、并发和预算、工作规则 |
+| **成员关系（Membership）** | Agent 和小组之间的多对多关联 | 角色（组长 / 成员）、在这个小组里的职责说明、可选的额外 skill |
+| **路由** | 一个**角色**，交给某个 Agent 担任，再加上一组规则 | 路由 Agent（默认是"助手"）、规则列表（来源/仓库/关键词 → 小组） |
+| **Todo / Workspace / Session** | 同 v2：Todo 是要做成什么事，Workspace 是在哪儿做，Session 是哪个 Agent 怎么做的 | Todo 可以指定负责的小组；未归档会话可以升级成 Todo |
+
+### 1.2 三条合并规则
+
+同一个 Agent 在不同小组里，怎么决定它能用什么、能碰什么？
+
+1. **skill 取并集**：实际可用的 skill = 个人 skill ∪ 小组授予的 skill ∪ 成员关系里额外给的 skill。
+   - 例：底层编码 Agent 在推理优化组干活时，能看到 `inference-perf-optimization`；在 MaaS 工程组干活时，换成 `maas-engineering`。
+   - 两边的 skill 互相不可见。
+2. **权限取交集**：可访问的仓库 = 小组允许的仓库 ∩ Agent 自身的权限。所以小组只能收紧权限，不能放大权限。
+3. **Bot 接单去向由 Bot 配置决定**：当 Agent 同时在多个小组里时，Bot 收到的消息不会去猜该给哪个组，而是按 Bot 的"接单去向"设置走：Agent 自己干、交给指定小组，或者交给路由。
+
+```mermaid
+erDiagram
+  AGENT ||--o| BOT : "optionally exposed as"
+  AGENT ||--o{ MEMBERSHIP : "joins"
+  GROUP ||--o{ MEMBERSHIP : "has"
+  AGENT }o--o{ SKILL : "personal skills"
+  GROUP }o--o{ SKILL : "granted skills"
+  GROUP }o--o{ WORKSPACE : "allowed repos"
+  ROUTER_ROLE }o--|| AGENT : "played by"
+  GROUP ||--o{ TODO : "owns"
+  TODO }o--o{ WORKSPACE : "works in"
+  TODO ||--o{ SESSION : "tracked by"
+  MEMBERSHIP ||--o{ SESSION : "executes as"
+
+  MEMBERSHIP {
+    string role "lead | member"
+    string duty
+    string[] extra_skills
+  }
+  BOT {
+    string lark_profile
+    string route_to "self | group | router"
+  }
+```
+
+> 会话记录的是 `MEMBERSHIP`（以哪个小组的身份执行），而不只是 `AGENT`。这样同一个 Agent 在两个组里各自的会话、skill 和权限都能区分清楚。
+
+### 1.3 层级（沿用 v2 结论）
+
+- 层级是"分拣 → 小组"两层。分拣以规则为主，AI 推荐，你确认。
+- 组长可以自己做完，也可以派给成员。只有当运行时、权限、机器、上下文或并行需求不同时，才拆出成员。
+- 进度看门狗由引擎代码负责，不设"监工 Agent"。
+- 单人 Agent 等同于"只有组长的小组"，在界面上直接把 Todo 交给某个 Agent 就行，系统内部会自动当作单人小组处理。
+
+### 1.4 收件箱 vs 直接成为 Todo
+
+**判断标准只有一条：这件事是不是你自己已经决定了。**
+
+| 输入 | 去向 | 理由 |
+|---|---|---|
+| 别人 @我、别人在群里 @我的 Bot（以后开放）、GitHub 新 issue 或 review 请求、邮件 | **收件箱** | 你还没决定要不要做，需要人工分拣 |
+| 我说"**帮我做** X"：在 App 里对话，或在飞书私聊、@Bot | **直接成为 Todo，交给路由** | 已经决定要做，而且要执行 |
+| 我说"**记一下** X" | **直接成为 Todo，状态是"未安排"，不派给任何人** | 已经决定要记，但还没决定什么时候做、谁来做 |
+| 我说的话分不清是"做"还是"记" | 默认按"记一下"处理，在回复里附一个"现在就做"按钮 | 宁可少做，也不误执行 |
+
+- **收件箱里每条消息的处理动作**：
+  - 已读：什么都不做。
+  - 转成 Todo：同时设好优先级、四象限位置、交给谁。
+  - 回复：由 Agent 起草，你确认后发出。
+  - 稍后提醒。
+  - 并入已有的 Todo。
+- **路由在收件箱里只提建议**：给每条消息预先填好"建议转成 Todo / 建议的优先级 / 建议交给谁 / 回复草稿"，你点一下就能处理完。
+- **以后可以加自动规则**，例如"某个群的消息一律标为已读"、"CI 失败自动转成 Todo 交给 On-call 组"。
+- **提供一个开关："我自己的录入也先进收件箱"**，默认关闭，给习惯严格走 GTD 流程的人用。
+- **Todo 存在不等于要执行**：Todo 可以是"未安排"状态，执行者也可以是"我"。只有交给 Agent 或小组之后，才会真正开始执行。
+
+```mermaid
+flowchart LR
+  O["别人的输入：@我 / issue / review / 邮件"] --> IB["收件箱"]
+  IB -->|"已读"| X["归档"]
+  IB -->|"转成 Todo（设优先级 / 象限 / 交给谁）"| T["Todo"]
+  IB -->|"回复（Agent 起草）"| X
+  M1["我：帮我做 X"] --> T2["Todo（已决定）"] --> R["路由 → 小组"]
+  M2["我：记一下 X"] --> T3["Todo（未安排）"]
+  T -->|"交给 Agent / 小组"| R
+```
+
+### 1.5 GitHub：在仓库上配置，在 Todo 上关联
+
+- **仓库层面配置"收什么"**：Workspace 关联 GitHub 后，可以从 git remote 自动识别出对应的远端仓库。然后在这个仓库上配置接收规则：
+  - 指派给我的 issue → 收件箱（默认开启）。
+  - 带 `agenta` 标签的 issue → 直接成为 Todo 并交给路由。这就是"在代码仓里循环干活"的开关。
+  - 请我 review 的 PR → 收件箱。
+- **Todo 层面关联"是哪一个"**：一个 issue 对应一个 Todo，通过 `SourceRef` 关联。Agent 干完活提的 PR 也挂在这个 Todo 下，PR 描述里写 `Fixes #N`。
+- **状态自动回流**：
+  - PR 的 CI 失败、出现 review 评论 → 对应的 Todo 回到"需要我"，或者按规则自动派回给原小组去修。
+  - PR 合并 → issue 自动关闭 → Todo 自动变为完成。
+- **反方向也可以**：在 Agenta 里建的 Todo，可以一键"发布为 issue"。
+- **怎么接入**：直接复用本机 `gh` CLI 的登录状态，每 1–2 分钟轮询一次；以后再改成 webhook。
+- **这个模式适用于所有来源**：在"账号 / 仓库 / 邮箱 / 群"这一层配置接收规则，消息进收件箱或直接成为 Todo；具体的条目在 Todo 上关联；之后来源那边的状态变化，再自动同步回 Todo。
+
+```mermaid
+sequenceDiagram
+  participant GH as GitHub 仓库
+  participant AG as Agenta
+  participant G as 小组
+  participant Me as 我
+  GH->>AG: 新 issue #123（带 agenta 标签）
+  AG->>AG: 按仓库规则直接生成 Todo，并关联 #123
+  AG->>G: 交给路由 → MaaS 工程组
+  G->>GH: 推分支、提 PR（Fixes #123）
+  GH-->>AG: CI 结果 / review 评论
+  AG->>Me: 需要我：审 PR
+  Me->>GH: 合并
+  GH-->>AG: PR 合并，#123 关闭
+  AG->>AG: Todo 变为完成
+```
+
+### 1.6 代码改完之后怎么收尾
+
+Agent 在 worktree（独立的分支和目录）里改代码，改完之后，改动只存在于那条分支上，需要合回去。系统按仓库自动选择默认动作，不需要用户事先配置：
+
+- **有 GitHub 远端的仓库**：推送分支、提 PR，你在 GitHub 或 App 里审。
+- **纯本地仓库**：App 里显示 diff，加一个"合并到当前分支"按钮。
+
+---
+
+## 2. 渐进式配置：先用起来，再慢慢配
+
+![首次启动与 Agent 库](/Users/bytedance/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/1792318d-d774-4c8a-b2e0-9cf664982cfa/mockups/onboarding.png)
+
+| 层级 | 用户做什么 | 系统自动做什么 |
+|---|---|---|
+| **L0 首次启动（30 秒）** | 选运行时（自动检测本机已装、已登录的）、模型、思考强度；工作目录可选 | 创建 Agent「助手」、小组「默认组」（助手任组长）、路由由助手担任 → **直接进入主界面，可以对话，也可以按 ⌥Space 录入 Todo** |
+| **L1 加仓库** | 第一次建需要改代码的 Todo 时，弹出"选择仓库" | 记住这个 Workspace；之后每个 Todo 自动建 worktree |
+| **L2 加 Agent** | 在 Agent 库里新建，比如"快手：DSH flash" | 录入 Todo 时，"交给谁"里多一个选项 |
+| **L3 建小组** | 新建小组，从 Agent 库里拉人，设置组长和小组 skill；**也可以从模板一键创建**（推理优化组、工程组、On-call 组），模板会根据本机可用的运行时自动填好模型 | 路由的 AI 推荐会开始考虑这个小组 |
+| **L4 来源与 Bot** | 给某个 Agent 绑飞书 Bot；打开"@我进收件箱"；接入 GitHub | Bot 长连接、定时拉取 |
+| **L5 精细控制** | skill 白名单、路由规则、预算、多台机器 | — |
+
+原则：
+
+- **每一层都不是下一层的前置条件**。只配了 L0，也是一个完整可用的产品：一个能干活的 Agent 加上 Todo 管理。
+- **高级配置按需提示**，不在首次启动时一次铺开。比如第一次同时跑 3 个以上 Todo 时，再提示"要不要建个小组"。
+- **改默认值不影响已经在跑的会话**。
+
+---
+
+## 3. Todo 工作流与界面（沿用 v2）
+
+- Todo、Workspace、Session 三者分开管理；未归档会话可以随时升级成 Todo；每个 Todo 在每个仓库里有自己的 worktree，所以同一个仓库里的多个 Todo 可以并行。
+- 界面采用三栏加一个可收起的右侧面板：侧边栏（收件箱、**需要我**、今天、全部、未归档会话、小组、仓库、机器）、Todo 列表、Todo 详情、会话检查器。
+- 设计稿：
+  - [主窗口](/Users/bytedance/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/1792318d-d774-4c8a-b2e0-9cf664982cfa/mockups/main.png)
+  - [快速录入](/Users/bytedance/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/1792318d-d774-4c8a-b2e0-9cf664982cfa/mockups/capture.png)
+  - [小组设置](/Users/bytedance/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/1792318d-d774-4c8a-b2e0-9cf664982cfa/mockups/groups.png)（这张图里的"适用领域"一栏作废）
+  - [首次启动与 Agent 库](/Users/bytedance/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/1792318d-d774-4c8a-b2e0-9cf664982cfa/mockups/onboarding.png)
+
+---
+
+## 4. 技术栈：参考主流做法
+
+### 4.1 同类 App 都用什么写
+
+下表里标"本机核实"的，是我检查了你本机安装包得到的结论；其余来自公开资料。
+
+| App | 界面层 | 核心 / 后台 |
+|---|---|---|
+| T3 Code | **Electron + React**（本机核实） | Node/TS 服务端，由它去驱动 codex app-server |
+| Claude Desktop | **Electron**（本机核实） | Claude Code（TS） |
+| Antigravity | **Electron**（VS Code 分支，本机核实） | **Go** 写的 `language_server`（本机核实，二进制带 Go 运行时） |
+| Codex | 桌面端与 ChatGPT 整合 | **Rust**（codex-rs、app-server） |
+| Multica | **Electron + Next.js**（本机核实） | Go |
+| Persona | **Electron**（桌面端，本机核实）、SwiftUI（iOS） | Go |
+| DeepSeek Harness、Trae、Flux Island、WorkBuddy | **Electron**（本机核实） | 各自打包的运行时 |
+| Goose | Electron | **Rust** |
+| Vibe Kanban | Web（React） | **Rust** |
+| Zed | Rust 原生（GPUI） | Rust（编辑器，属于特例） |
+
+**结论**：这类 App 的主流做法是 **Electron + React 做界面，再加一个独立的核心进程**。核心进程用什么语言都有，Node、Go、Rust 都常见；**"Electron + Rust 核心"正是 Codex、Goose 的做法**。用原生 SwiftUI 写的 Agent 工作台很少见。
+
+### 4.2 Agenta 的选型
+
+| 层 | 选型 | 理由 |
+|---|---|---|
+| 界面 | **Electron + React + TypeScript** | Agent 工作台最费劲的几样东西：diff 审阅、终端、流式 Markdown、代码高亮，在 Web 生态里都有成熟组件；**T3 Code 是 MIT 协议，同样是 Electron + React，界面层代码可以直接借鉴**；编码 Agent 写 React 也最熟练；同一套界面以后还能由 `agentad` 直接提供给手机浏览器使用 |
+| 核心 | **Rust**：tokio + axum + sqlx（SQLite） | 能直接复用 Codex app-server 的协议类型和官方 ACP Rust SDK（`agent-client-protocol`）；编译成单一二进制，方便部署到 Mac mini 和 Linux |
+| 前后端协议 | **JSON-RPC 2.0 over WebSocket**；用 `ts-rs` 从 Rust 类型自动生成 TS 类型 | 和 codex app-server 是同一种风格，Codex 也是这样从 Rust 生成 TS 类型的；一份类型定义两端共用 |
+| 打包 | Electron App 内置 `agentad` 二进制，并注册成登录项常驻 | 和 T3 Code、Antigravity 的做法一样 |
+
+> 你之前说"想做 Mac App"：Electron 做出来的同样是正经的 Mac App（T3 Code、Claude 都是）。如果以后对原生质感有更高要求，再单独做 SwiftUI 版也来得及，因为核心都在 Rust 里，界面层只是一层壳。
+
+### 4.3 飞书：除了"收消息"，其他全用 Rust
+
+飞书真正麻烦的只有**长连接收事件**这一块：没有官方 Rust SDK。其余部分在 Rust 里都很简单。
+
+| 能力 | 做法 |
+|---|---|
+| 发消息、回复、发卡片、更新卡片 | **Rust 直接调 OpenAPI**（reqwest + tenant_access_token），本质只是普通 HTTP |
+| 搜"别人 @我" | Rust 直接调 messages search 接口；或者调 `lark-cli im +messages-search --is-at-me --as user` |
+| **长连接收事件（@Bot、私聊、卡片点击）** | **每个 Bot 起一个 `lark-cli` 子进程**：`lark-cli --profile <bot> event consume im.message.receive_v1 --as bot`。它是官方 CLI、MIT 协议，输出 NDJSON，带就绪标记，专门为子进程场景设计（你本机已装 1.0.98，支持 `--profile`，所以多个 Bot 就是多个 profile） |
+
+**关键设计**：把"来源适配器"抽象成**一个子进程，按行输出 NDJSON**。
+
+- 这样飞书、GitHub 以及以后的其他来源，用哪种语言实现都可以。
+- 以后想换成纯 Rust 的长连接实现，只需要替换这一个适配器。
+- 运行时也是子进程，整体架构保持一致。
+
+### 4.4 架构图
+
+```mermaid
+flowchart TB
+  subgraph App["Agenta.app（Electron + React）"]
+    UI["界面：三栏 + 检查器 / 快速录入 / 菜单栏"]
+  end
+  subgraph D["agentad（Rust）"]
+    API["JSON-RPC over WebSocket"]
+    Core["Todo Core / 事件表 / SQLite"]
+    Orch["分拣 + 小组编排 + 看门狗 + 组长 MCP 工具"]
+    Cfg["Agent / 小组 / 路由 / Skill 配置"]
+    Src["来源管理（子进程 NDJSON）"]
+    Node["节点：运行时管理 / worktree / skill 物化"]
+  end
+  subgraph Sub["子进程"]
+    CX["codex app-server"]
+    DSH["dsh（ACP）"]
+    AG["antigravity acp"]
+    LK["lark-cli event consume（每个 Bot 一个）"]
+  end
+  Lark["飞书 OpenAPI"]
+  UI <--> API
+  API --> Core --> Orch --> Node
+  Orch --> Cfg
+  Src --> Core
+  Node --> CX
+  Node --> DSH
+  Node --> AG
+  Src --> LK
+  Core -->|"回写 / 卡片（reqwest）"| Lark
+```
+
+### 4.5 仓库结构
+
+```
+agenta/
+  crates/
+    agentad/            # 二进制入口
+    agenta-core/        # Todo、状态机、事件、存储
+    agenta-orch/        # 分拣、小组编排、看门狗、组长 MCP 工具
+    agenta-node/        # 运行时管理、worktree、skill 物化
+    agenta-runtime/     # codex（app-server）、acp（DSH / Antigravity）适配器
+    agenta-source/      # 来源适配器宿主（NDJSON 子进程）、飞书 REST
+    agenta-protocol/    # JSON-RPC 类型，用 ts-rs 导出到 app/src/protocol
+    fake-agent/         # 假运行时：按剧本输出事件，供开发和测试使用
+  app/                  # Electron + React + TS
+    src/{sidebar,todo-list,todo-detail,inspector,capture,settings,onboarding}
+  docs/{adr,design}/    # 设计稿 HTML 也放这里
+  AGENTS.md
+```
+
+---
+
+## 5. 里程碑
+
+每个里程碑都有一个 `done_when`，也就是一个能现场演示的场景。
+
+| 里程碑 | 内容 | done_when |
+|---|---|---|
+| **M0 技术验证** | ① Rust 分别驱动 codex app-server（复用其协议类型）、`dsh acp`、`antigravity acp`：启动、流式输出、审批、中断、恢复；② 每个 Agent 专属配置目录隔离 skill，并验证登录凭证能否共享；③ `lark-cli` 子进程收消息 + Rust 发卡片；④ Electron ↔ agentad 的 WebSocket 骨架 | 三个运行时的"能力矩阵"填完；3 篇 ADR；录好真实会话作为回放用例 |
+| **M1 端到端骨架** | agentad 支持 Todo 增删改查、启动会话、事件流、SQLite；Electron 三栏雏形；**L0 首次启动**；和默认 Agent 对话 | 首次启动选好 Codex → 和助手对话 → 手动建 Todo → Codex 在 worktree 里改代码 → 界面实时看到 → 标记完成 |
+| **M2 Todo 可日用** | 收件箱 / 需要我 / 今天；Workspace 与 worktree；**diff 审阅，合并或提 PR**；未归档会话及升级成 Todo；⌥Space 快速录入；菜单栏计数；重启后能恢复 | 见下方切换标准 |
+| **★ 切换到 Agenta 开发 Agenta** | **M2 完成后**。此前用 T3 Code 开发；此后 Agenta 的需求、bug 一律作为 Todo 录入 Agenta，由 Agenta 驱动 Codex、DSH、Antigravity 来完成，T3 Code 只作为后备 | 切换标准：① 能并行 3 个以上 Todo，互不干扰；② 能在 App 里审 diff 并合并；③ 重启 agentad 不丢状态、不重复执行；④ 连续一周日常使用，没有阻塞性问题 |
+| **M3 Agent 与小组** | Agent 库、小组（多对多）、模板、组长 MCP 工具（delegate / check / steer / accept / ask_user / report）、看门狗、skill 物化、路由规则 | 用模板一键建"推理优化组"，完整跑完一个"调研 + 改代码 + 等我批准"的 Todo |
+| **M4 飞书与 GitHub** | Agent 绑定 Bot、私聊 Bot 派活、我 @我自己、别人 @我进收件箱、卡片回写、在飞书卡片上批准；GitHub 指派的 Issue 和 review 请求 | 手机上在飞书里私聊 Bot 建 Todo，在卡片上批准，最后在原话题收到结论 |
+| **M5 远程与多机** | agentad 部署到 Mac mini；MacBook 通过 Tailscale 连接；控制中心和节点拆分；GPU devbox 作为节点接入；手机浏览器访问同一套界面 | 合上 MacBook，在手机上看到 Mac mini 上的 Todo 继续推进；压测员在 GPU devbox 上跑 |
+| **M6 体验与扩展** | 四象限 / 看板 / 周回顾、Claude 运行时、更多来源、iOS App | 按需 |
+
+### 推进方式（沿用 v2 的原则）
+
+- **先打通最细的一条链路**：M1 的演示场景就是这条链路。
+- **契约先行**：先定 Rust 的协议类型，自动生成 TS 类型。
+- **用假运行时开发**：界面和编排逻辑大部分时间对着 `fake-agent` 开发，不烧 token。
+- **用 Agent 写代码**：M2 之前用 T3 Code，M2 之后用 Agenta 自己。
+- **每个重要决定写一篇 ADR**。
+
+---
+
+## 6. 主要风险
+
+| 风险 | 对策 |
+|---|---|
+| ACP 运行时能力参差：恢复会话、审批请求、计划事件不一定都支持 | M0 产出能力矩阵；界面根据能力决定显示什么 |
+| 每个 Agent 一个配置目录后，登录凭证需要重来 | M0 验证 token 或环境变量注入，或只软链凭证文件 |
+| Codex 协议类型在仓库内部，没有发布成独立的 crate | 用 git 依赖锁定 tag；如果不行，就用 `codex app-server` 生成 JSON Schema，再自己生成类型 |
+| `lark-cli` 子进程挂掉 | 来源管理负责监督重启；配合事件去重和"只处理最近 10 分钟内的消息"（参考 Persona） |
+| 范围膨胀 | M2 之前严格只做"单机 + 单 Agent + Todo"这一条线 |
+
+---
+
+## 7. 已确认（2026-11-30）
+
+1. **Bot 接单默认交给路由**。你自己触发的直接成为 Todo；别人的输入进收件箱。见 §1.4。
+2. **worktree 收尾按仓库自动选**：有 GitHub 远端就提 PR，纯本地仓库就在 App 里一键合并。见 §1.6。
+3. **模板不写死具体模型，只写"能力档位"**：
+   - 档位有三个：强推理（组长、Reviewer）、快速便宜（快手、压测员）、联网/长上下文（研究员）。
+   - 创建时从**用户本机实际可用的模型列表**里匹配，和 T3 Code 一样：Codex 通过 app-server 列出可用模型，ACP 运行时通过会话配置项列出可用模型。
+   - 你本机的匹配结果是：强推理 → Codex astra；快速便宜 → DSH flash；联网/长上下文 → Antigravity Gemini Pro。
+   - 用户改过的选择会被记住。
+4. **GitHub**：在仓库上配置接收规则，在 Todo 上关联具体的 issue；PR 和 CI 状态自动回流。见 §1.5。

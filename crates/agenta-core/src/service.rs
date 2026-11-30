@@ -1,0 +1,723 @@
+use agenta_protocol::{
+    Agent, AgentPermissions, Bootstrap, CompleteOnboardingParams, CreateTodoParams, Effort, Group,
+    InboxActionParams, InboxItem, InboxStatus, Machine, MatchKind, Membership, MembershipRole,
+    PlanStep, Priority, Quadrant, RouterRole, RouterRule, RuntimeInfo, RuntimeKind, SourceKind,
+    SourceRef, StepStatus, Todo, TodoStatus, TriageAction, TriageSuggestion, UpdateTodoParams,
+    Workspace, WorkspaceKind,
+};
+use anyhow::{anyhow, Context, Result};
+use chrono::{Duration, Utc};
+use std::path::Path;
+use std::process::Stdio;
+
+use crate::store::Store;
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn default_agent(
+    runtime: RuntimeKind,
+    model: impl Into<String>,
+    effort: Effort,
+    name: impl Into<String>,
+) -> Agent {
+    let name = name.into();
+    let timestamp = Utc::now();
+    Agent {
+        id: new_id(),
+        avatar: name.chars().next().unwrap_or('助').to_string(),
+        name,
+        title: "默认助手".to_string(),
+        description: "帮你把想法变成 Todo，并在需要时动手执行。".to_string(),
+        color: "#0a84ff".to_string(),
+        runtime,
+        model: model.into(),
+        effort,
+        system_prompt: "你是 Agenta 的默认助手。你负责和用户对话、澄清目标、把模糊的想法变成可执行的 Todo，并在用户把 Todo 交给你之后动手完成。回答简洁、具体，优先给出下一步。".to_string(),
+        skills: Vec::new(),
+        permissions: AgentPermissions::default(),
+        bot: None,
+        created_at: timestamp,
+        updated_at: timestamp,
+    }
+}
+
+pub fn default_group(lead_agent_id: &str) -> Group {
+    let timestamp = Utc::now();
+    Group {
+        id: new_id(),
+        name: "默认组".to_string(),
+        emoji: "⚡".to_string(),
+        color: "#0a84ff".to_string(),
+        description: "只有助手一个人的小组，适合日常杂活。".to_string(),
+        lead_agent_id: lead_agent_id.to_string(),
+        granted_skills: Vec::new(),
+        allowed_workspace_ids: Vec::new(),
+        rules: vec!["默认由组长自己完成；需要时再拆给成员。".to_string()],
+        created_at: timestamp,
+        updated_at: timestamp,
+    }
+}
+
+pub fn default_membership(agent_id: &str, group_id: &str) -> Membership {
+    Membership {
+        id: new_id(),
+        agent_id: agent_id.to_string(),
+        group_id: group_id.to_string(),
+        role: MembershipRole::Lead,
+        duty: "组长：拆解、执行、验收".to_string(),
+        extra_skills: Vec::new(),
+    }
+}
+
+pub async fn complete_onboarding(
+    store: &Store,
+    params: &CompleteOnboardingParams,
+    home: &str,
+) -> Result<Bootstrap> {
+    let workspace = if let Some(dir) = params
+        .working_dir
+        .as_deref()
+        .filter(|dir| !dir.trim().is_empty())
+    {
+        Some(workspace_from_path(dir, store).await?)
+    } else {
+        None
+    };
+
+    let mut settings = store.settings(home).await?;
+    if store.count("agent").await? > 0 {
+        if !settings.onboarded {
+            if let Some(agent) = store.list_agents().await?.first() {
+                settings
+                    .default_agent_id
+                    .get_or_insert_with(|| agent.id.clone());
+                settings
+                    .router_agent_id
+                    .get_or_insert_with(|| agent.id.clone());
+            }
+            if let Some(group) = store.list_groups().await?.first() {
+                settings
+                    .default_group_id
+                    .get_or_insert_with(|| group.id.clone());
+            }
+            settings.onboarded = true;
+            store.save_settings(&settings).await?;
+        }
+        return snapshot(store, &[], &[], home).await;
+    }
+
+    let agent = default_agent(
+        params.runtime,
+        params.model.clone(),
+        params.effort,
+        params
+            .agent_name
+            .clone()
+            .unwrap_or_else(|| "助手".to_string()),
+    );
+    let group = default_group(&agent.id);
+    let membership = default_membership(&agent.id, &group.id);
+    let mut router = RouterRole {
+        agent_id: agent.id.clone(),
+        rules: Vec::new(),
+    };
+    router.rules.push(RouterRule {
+        id: new_id(),
+        name: "默认交给默认组".to_string(),
+        enabled: true,
+        priority: 100,
+        match_kind: MatchKind::Keyword,
+        match_value: "*".to_string(),
+        group_id: group.id.clone(),
+    });
+
+    store.save_agent(&agent).await?;
+    store.save_group(&group).await?;
+    store.save_membership(&membership).await?;
+    store.save_router(&router).await?;
+
+    settings.onboarded = true;
+    settings.default_agent_id = Some(agent.id.clone());
+    settings.default_group_id = Some(group.id.clone());
+    settings.router_agent_id = Some(agent.id.clone());
+
+    if let Some(workspace) = workspace {
+        settings.default_workspace_id = Some(workspace.id.clone());
+        store.save_workspace(&workspace).await?;
+    }
+    store.save_settings(&settings).await?;
+
+    snapshot(store, &[], &[], home).await
+}
+
+pub async fn snapshot(
+    store: &Store,
+    runtimes: &[RuntimeInfo],
+    machines: &[Machine],
+    home: &str,
+) -> Result<Bootstrap> {
+    Ok(Bootstrap {
+        settings: store.settings(home).await?,
+        agents: store.list_agents().await?,
+        groups: store.list_groups().await?,
+        memberships: store.list_memberships().await?,
+        router: store.router().await?,
+        workspaces: store.list_workspaces().await?,
+        todos: store.list_todos().await?,
+        sessions: store.list_sessions().await?,
+        inbox: store.list_inbox().await?,
+        runtimes: runtimes.to_vec(),
+        machines: machines.to_vec(),
+        app_version: APP_VERSION.to_string(),
+        home: home.to_string(),
+    })
+}
+
+pub async fn workspace_from_path(path: &str, store: &Store) -> Result<Workspace> {
+    let path = Path::new(path);
+    if !path.exists() {
+        return Err(anyhow!("目录不存在：{}", path.display()));
+    }
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("无法解析目录 {}", path.display()))?;
+    let canonical_str = canonical.to_string_lossy().to_string();
+    if let Some(existing) = store.find_workspace_by_path(&canonical_str).await? {
+        return Ok(existing);
+    }
+    let name = canonical
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "workspace".to_string());
+    let git_remote = git_output(&canonical_str, &["remote", "get-url", "origin"]).await;
+    let default_branch = git_output(&canonical_str, &["symbolic-ref", "--short", "HEAD"]).await;
+    let is_repo = git_output(&canonical_str, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false);
+    Ok(Workspace {
+        id: new_id(),
+        name,
+        path: canonical_str,
+        kind: if is_repo {
+            WorkspaceKind::Repo
+        } else {
+            WorkspaceKind::Directory
+        },
+        git_remote,
+        default_branch,
+        created_at: Utc::now(),
+    })
+}
+
+async fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo> {
+    let title = params.title.trim();
+    if title.is_empty() {
+        return Err(anyhow!("Todo 标题不能为空"));
+    }
+    let settings = store.settings("").await?;
+    let mut todo = Todo::new(title);
+    todo.description = params.description.unwrap_or_default();
+    todo.done_when = params.done_when.unwrap_or_default();
+    todo.status = params.status.unwrap_or(TodoStatus::Ready);
+    todo.priority = params.priority.unwrap_or_default();
+    todo.quadrant = params.quadrant.unwrap_or_default();
+    todo.due_at = params.due_at;
+    todo.group_id = params.group_id.or_else(|| {
+        if todo.status == TodoStatus::Unscheduled {
+            None
+        } else {
+            settings.default_group_id.clone()
+        }
+    });
+    todo.assignee_agent_id = params.assignee_agent_id.or_else(|| {
+        if todo.status == TodoStatus::Unscheduled {
+            None
+        } else {
+            settings.default_agent_id.clone()
+        }
+    });
+    todo.workspace_ids = params.workspace_ids.unwrap_or_default();
+    todo.source = params.source;
+    todo.tags = params.tags.unwrap_or_default();
+    todo.parent_id = params.parent_id;
+    if todo.status == TodoStatus::NeedsMe && todo.needs_me_reason.is_none() {
+        todo.needs_me_reason = Some("等你处理".to_string());
+    }
+    store.save_todo(&todo).await?;
+    Ok(todo)
+}
+
+pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo> {
+    let mut todo = store
+        .get_todo(&params.id)
+        .await?
+        .ok_or_else(|| anyhow!("Todo 不存在：{}", params.id))?;
+    if let Some(title) = params.title {
+        if !title.trim().is_empty() {
+            todo.title = title;
+        }
+    }
+    if let Some(description) = params.description {
+        todo.description = description;
+    }
+    if let Some(done_when) = params.done_when {
+        todo.done_when = done_when;
+    }
+    if let Some(status) = params.status {
+        todo.status = status;
+        if status == TodoStatus::Done {
+            todo.completed_at = Some(Utc::now());
+            todo.progress = 100;
+        } else if todo.completed_at.is_some() {
+            todo.completed_at = None;
+        }
+    }
+    if let Some(priority) = params.priority {
+        todo.priority = priority;
+    }
+    if let Some(quadrant) = params.quadrant {
+        todo.quadrant = quadrant;
+    }
+    if params.clear_due_at.unwrap_or(false) {
+        todo.due_at = None;
+    } else if let Some(due_at) = params.due_at {
+        todo.due_at = Some(due_at);
+    }
+    if params.clear_group.unwrap_or(false) {
+        todo.group_id = None;
+    } else if let Some(group_id) = params.group_id {
+        todo.group_id = Some(group_id);
+    }
+    if params.clear_assignee.unwrap_or(false) {
+        todo.assignee_agent_id = None;
+    } else if let Some(agent_id) = params.assignee_agent_id {
+        todo.assignee_agent_id = Some(agent_id);
+    }
+    if let Some(workspace_ids) = params.workspace_ids {
+        todo.workspace_ids = workspace_ids;
+    }
+    if params.clear_needs_me.unwrap_or(false) {
+        todo.needs_me_reason = None;
+        if todo.status == TodoStatus::NeedsMe {
+            todo.status = TodoStatus::InProgress;
+        }
+    } else if let Some(reason) = params.needs_me_reason {
+        todo.needs_me_reason = Some(reason);
+    }
+    if let Some(progress) = params.progress {
+        todo.progress = progress.clamp(0, 100);
+    }
+    if let Some(plan) = params.plan {
+        todo.plan = plan;
+        let total = todo.plan.len() as f32;
+        let done = todo
+            .plan
+            .iter()
+            .filter(|step| step.status == StepStatus::Done)
+            .count() as f32;
+        if total > 0.0 {
+            todo.progress = ((done / total) * 100.0).round() as i32;
+        }
+    }
+    if let Some(tags) = params.tags {
+        todo.tags = tags;
+    }
+    todo.updated_at = Utc::now();
+    store.save_todo(&todo).await?;
+    Ok(todo)
+}
+
+pub fn triage(
+    text: &str,
+    groups: &[Group],
+    workspaces: &[Workspace],
+    default_group_id: Option<&str>,
+) -> TriageSuggestion {
+    let lower = text.to_lowercase();
+    let rules: &[(&[&str], &str)] = &[
+        (
+            &[
+                "推理", "tpot", "吞吐", "性能", "压测", "gpu", "算子", "kv cache",
+            ],
+            "推理优化",
+        ),
+        (
+            &[
+                "网关", "接口", "代码", "修复", "bug", "pr", "review", "部署",
+            ],
+            "工程",
+        ),
+        (
+            &["告警", "on-call", "oncall", "故障", "日志", "排查"],
+            "on-call",
+        ),
+        (&["文档", "周报", "回复", "调研", "总结"], "文档"),
+    ];
+    let mut matched_group = None;
+    for (keywords, group_hint) in rules {
+        if keywords.iter().any(|keyword| lower.contains(keyword)) {
+            matched_group = groups.iter().find(|group| {
+                group
+                    .name
+                    .to_lowercase()
+                    .contains(&group_hint.to_lowercase())
+                    || group.name.contains(group_hint)
+            });
+            if matched_group.is_some() {
+                break;
+            }
+        }
+    }
+    let group_id = matched_group
+        .map(|group| group.id.clone())
+        .or_else(|| default_group_id.map(ToString::to_string));
+    let workspace_hint = workspaces
+        .iter()
+        .find(|workspace| lower.contains(&workspace.name.to_lowercase()))
+        .map(|workspace| format!("，建议在 {} 里做", workspace.name))
+        .unwrap_or_default();
+    let reason = match matched_group {
+        Some(group) => format!("命中「{}」的关键词{}", group.name, workspace_hint),
+        None => "没有命中规则，先交给默认组".to_string(),
+    };
+    TriageSuggestion {
+        action: TriageAction::Todo,
+        priority: if lower.contains("紧急") || lower.contains("今天") {
+            Priority::High
+        } else {
+            Priority::Medium
+        },
+        quadrant: Quadrant::NotUrgentImportant,
+        group_id,
+        agent_id: None,
+        reply_draft: None,
+        reason,
+    }
+}
+
+pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Result<InboxItem> {
+    let mut item = store
+        .get_inbox(&params.id)
+        .await?
+        .ok_or_else(|| anyhow!("收件箱条目不存在：{}", params.id))?;
+    match params.action.as_str() {
+        "read" => {
+            item.status = InboxStatus::Read;
+        }
+        "archive" => {
+            item.status = InboxStatus::Archived;
+        }
+        "todo" => {
+            let mut todo = Todo::new(item.title.clone());
+            todo.description = item.body.clone();
+            todo.source = Some(item.source.clone());
+            todo.priority = params.priority.unwrap_or(Priority::Medium);
+            todo.quadrant = params.quadrant.unwrap_or(Quadrant::NotUrgentImportant);
+            todo.group_id = params.group_id.clone().or_else(|| {
+                item.suggestion
+                    .as_ref()
+                    .and_then(|suggestion| suggestion.group_id.clone())
+            });
+            todo.status = TodoStatus::Ready;
+            let settings = store.settings("").await?;
+            todo.assignee_agent_id = settings.default_agent_id.clone();
+            store.save_todo(&todo).await?;
+            item.status = InboxStatus::Converted;
+            item.todo_id = Some(todo.id);
+        }
+        "reply" => {
+            item.status = InboxStatus::Replied;
+        }
+        "snooze" => {
+            item.status = InboxStatus::Snoozed;
+        }
+        other => return Err(anyhow!("未知的收件箱动作：{other}")),
+    }
+    store.save_inbox(&item).await?;
+    Ok(item)
+}
+
+pub async fn seed_demo(store: &Store) -> Result<()> {
+    if store.count("todo").await? > 0 {
+        return Ok(());
+    }
+    let settings = store.settings("").await?;
+    let default_group = settings.default_group_id.clone();
+    let default_agent = settings.default_agent_id.clone();
+    let now = Utc::now();
+
+    let mut tpot = Todo::new("Qwen3-235B 在 H20 上 TPOT 降 15%");
+    tpot.description =
+        "调研上游相关 PR，回移 FP8 KV cache 补丁并调整 chunked prefill，在 PPE 上做 A/B 压测。"
+            .to_string();
+    tpot.done_when =
+        "PPE 压测 TPOT ≤ 42ms（基线 49ms），吞吐不下降；结论与数据写入飞书文档并回复原话题。"
+            .to_string();
+    tpot.status = TodoStatus::NeedsMe;
+    tpot.priority = Priority::High;
+    tpot.quadrant = Quadrant::NotUrgentImportant;
+    tpot.group_id = default_group.clone();
+    tpot.assignee_agent_id = default_agent.clone();
+    tpot.source = Some(SourceRef {
+        kind: SourceKind::Lark,
+        label: "飞书 · 推理优化群 · 张三 @我".to_string(),
+        url: None,
+        external_id: Some("demo-lark-1".to_string()),
+        detail: Some("张三：H20 上 TPOT 能不能再压一压？".to_string()),
+    });
+    tpot.tags = vec!["推理优化".to_string(), "mixinfer".to_string()];
+    tpot.progress = 60;
+    tpot.plan = vec![
+        PlanStep {
+            id: new_id(),
+            title: "调研上游相关 PR / Issue".to_string(),
+            status: StepStatus::Done,
+            agent_id: default_agent.clone(),
+            detail: Some("找到 3 个可回移 PR".to_string()),
+            started_at: Some(now - Duration::minutes(42)),
+            completed_at: Some(now - Duration::minutes(30)),
+        },
+        PlanStep {
+            id: new_id(),
+            title: "基线压测".to_string(),
+            status: StepStatus::Done,
+            agent_id: default_agent.clone(),
+            detail: Some("TPOT 49.2ms / 吞吐 1830 tok/s".to_string()),
+            started_at: Some(now - Duration::minutes(30)),
+            completed_at: Some(now - Duration::minutes(4)),
+        },
+        PlanStep {
+            id: new_id(),
+            title: "回移 FP8 KV cache 补丁并调 chunked prefill".to_string(),
+            status: StepStatus::Running,
+            agent_id: default_agent.clone(),
+            detail: Some("单测 41/43".to_string()),
+            started_at: Some(now - Duration::minutes(18)),
+            completed_at: None,
+        },
+        PlanStep {
+            id: new_id(),
+            title: "部署到 PPE 做 A/B".to_string(),
+            status: StepStatus::Blocked,
+            agent_id: default_agent.clone(),
+            detail: Some("需要你批准：会占用 1 个 PPE 实例约 40 分钟".to_string()),
+            started_at: None,
+            completed_at: None,
+        },
+    ];
+    tpot.needs_me_reason = Some("待批准：部署到 PPE 做 A/B".to_string());
+    tpot.due_at = Some(now + Duration::days(4));
+    store.save_todo(&tpot).await?;
+
+    let mut gateway = Todo::new("修复网关把 429 误判成 5xx");
+    gateway.description = "429 被统一错误处理吞掉，导致上游限流时客户端收到 500。".to_string();
+    gateway.done_when = "补上 429 透传与单测，CI 通过。".to_string();
+    gateway.status = TodoStatus::Ready;
+    gateway.priority = Priority::Urgent;
+    gateway.quadrant = Quadrant::UrgentImportant;
+    gateway.group_id = default_group.clone();
+    gateway.assignee_agent_id = default_agent.clone();
+    gateway.source = Some(SourceRef {
+        kind: SourceKind::Github,
+        label: "GitHub #812".to_string(),
+        url: Some("https://github.com/example/maas-cli/issues/812".to_string()),
+        external_id: Some("812".to_string()),
+        detail: None,
+    });
+    gateway.tags = vec!["MaaS 工程".to_string()];
+    store.save_todo(&gateway).await?;
+
+    let mut weekly = Todo::new("本周推理优化周报");
+    weekly.status = TodoStatus::Unscheduled;
+    weekly.priority = Priority::Low;
+    weekly.quadrant = Quadrant::NotUrgentNotImportant;
+    weekly.source = Some(SourceRef {
+        kind: SourceKind::Schedule,
+        label: "每周五 17:00".to_string(),
+        url: None,
+        external_id: None,
+        detail: None,
+    });
+    store.save_todo(&weekly).await?;
+
+    let mut inbox = InboxItem {
+        id: new_id(),
+        source: SourceRef {
+            kind: SourceKind::Lark,
+            label: "飞书 · 他人 @我".to_string(),
+            url: None,
+            external_id: Some("demo-inbox-1".to_string()),
+            detail: None,
+        },
+        title: "回复 @王五：LiteLLM 路由超时怎么配".to_string(),
+        body: "王五：我们这边 LiteLLM 到上游偶尔 30s 超时，你之前说的 retry 配置能贴一下吗？"
+            .to_string(),
+        sender: Some("王五".to_string()),
+        received_at: now - Duration::minutes(24),
+        status: InboxStatus::Unread,
+        suggestion: Some(TriageSuggestion {
+            action: TriageAction::Reply,
+            priority: Priority::Medium,
+            quadrant: Quadrant::NotUrgentImportant,
+            group_id: default_group.clone(),
+            agent_id: default_agent.clone(),
+            reply_draft: Some("可以，我整理一下 timeout / retry 的推荐配置发你。".to_string()),
+            reason: "他人 @我，建议先回复；需要的话再转成 Todo".to_string(),
+        }),
+        todo_id: None,
+    };
+    store.save_inbox(&inbox).await?;
+
+    inbox = InboxItem {
+        id: new_id(),
+        source: SourceRef {
+            kind: SourceKind::Github,
+            label: "GitHub · review requested".to_string(),
+            url: Some("https://github.com/example/mixinfer/pull/4412".to_string()),
+            external_id: Some("4412".to_string()),
+            detail: None,
+        },
+        title: "Review PR #4412：FP8 KV cache".to_string(),
+        body: "张三请你 review：这个 PR 把 KV cache 改成 FP8，附了 H20 上的精度对比。".to_string(),
+        sender: Some("张三".to_string()),
+        received_at: now - Duration::hours(2),
+        status: InboxStatus::Unread,
+        suggestion: Some(TriageSuggestion {
+            action: TriageAction::Todo,
+            priority: Priority::High,
+            quadrant: Quadrant::UrgentImportant,
+            group_id: default_group.clone(),
+            agent_id: default_agent.clone(),
+            reply_draft: None,
+            reason: "review 请求，建议转成 Todo 并安排时间".to_string(),
+        }),
+        todo_id: None,
+    };
+    store.save_inbox(&inbox).await?;
+
+    Ok(())
+}
+
+pub async fn ensure_demo_agents(store: &Store) -> Result<()> {
+    // Reserved for M3: templates create agents/groups from available runtimes.
+    let _ = store;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use agenta_protocol::{Effort, RuntimeKind};
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("agenta-{label}-{}", new_id()))
+    }
+
+    #[tokio::test]
+    async fn onboarding_rejects_missing_directory_without_partial_state() {
+        let dir = temp_dir("onboarding-invalid");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let params = CompleteOnboardingParams {
+            runtime: RuntimeKind::Fake,
+            model: "fake-smart".to_string(),
+            effort: Effort::Medium,
+            working_dir: Some(dir.join("missing").to_string_lossy().to_string()),
+            agent_name: Some("测试助手".to_string()),
+        };
+        let result = complete_onboarding(&store, &params, &dir.to_string_lossy()).await;
+        assert!(result.is_err());
+        assert_eq!(store.count("agent").await.unwrap(), 0);
+        assert_eq!(store.count("group").await.unwrap(), 0);
+        assert!(
+            !store
+                .settings(&dir.to_string_lossy())
+                .await
+                .unwrap()
+                .onboarded
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn onboarding_creates_default_agent_group_and_router() {
+        let dir = temp_dir("onboarding-ok");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let params = CompleteOnboardingParams {
+            runtime: RuntimeKind::Fake,
+            model: "fake-smart".to_string(),
+            effort: Effort::Low,
+            working_dir: Some(dir.to_string_lossy().to_string()),
+            agent_name: Some("小研".to_string()),
+        };
+        let bootstrap = complete_onboarding(&store, &params, &dir.to_string_lossy())
+            .await
+            .unwrap();
+        assert!(bootstrap.settings.onboarded);
+        assert_eq!(bootstrap.agents.len(), 1);
+        assert_eq!(bootstrap.agents[0].name, "小研");
+        assert_eq!(bootstrap.groups.len(), 1);
+        assert_eq!(bootstrap.memberships.len(), 1);
+        assert_eq!(bootstrap.workspaces.len(), 1);
+        assert_eq!(bootstrap.router.as_ref().unwrap().rules.len(), 1);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn triage_prefers_keyword_group_and_marks_urgent() {
+        let mut inference = Group {
+            id: "g-inference".to_string(),
+            name: "推理优化".to_string(),
+            emoji: "⚡".to_string(),
+            color: "#0a84ff".to_string(),
+            description: String::new(),
+            lead_agent_id: "a1".to_string(),
+            granted_skills: Vec::new(),
+            allowed_workspace_ids: Vec::new(),
+            rules: Vec::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let engineering = Group {
+            id: "g-engineering".to_string(),
+            name: "工程".to_string(),
+            emoji: "🛠".to_string(),
+            ..inference.clone()
+        };
+        inference.name = "推理优化".to_string();
+        let groups = vec![inference, engineering];
+        let suggestion = triage(
+            "紧急：H20 上 TPOT 压测，帮我看看 KV cache",
+            &groups,
+            &[],
+            Some("g-engineering"),
+        );
+        assert_eq!(suggestion.group_id.as_deref(), Some("g-inference"));
+        assert_eq!(suggestion.priority, Priority::High);
+        assert!(suggestion.reason.contains("推理优化"));
+    }
+}

@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/agenta-protocol",
+  "crates/agenta-core",
+  "crates/agenta-runtime",
+  "crates/agenta-node",
+  "crates/agenta-orch",
+  "crates/agentad",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.82"
+
+[workspace.dependencies]
+agenta-protocol = { path = "crates/agenta-protocol" }
+agenta-core = { path = "crates/agenta-core" }
+agenta-runtime = { path = "crates/agenta-runtime" }
+agenta-node = { path = "crates/agenta-node" }
+agenta-orch = { path = "crates/agenta-orch" }
+
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "json", "tokio"] }
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "chrono"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ts-rs = { version = "11", features = ["serde-compat", "chrono-impl", "no-serde-warnings"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+dirs = "6"
+
+[profile.dev]
+incremental = true

@@ -1,0 +1,197 @@
+use agenta_protocol::{Agent, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace};
+use anyhow::{anyhow, Result};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{mpsc, RwLock};
+use tokio::task::JoinHandle;
+
+use crate::{codex, fake};
+
+/// Everything a runtime needs to start one session.
+#[derive(Debug, Clone)]
+pub struct RuntimeContext {
+    pub session_id: String,
+    pub agent: Agent,
+    pub todo: Option<Todo>,
+    pub workspace: Option<Workspace>,
+    pub cwd: String,
+    pub codex_home: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum RuntimeCommand {
+    Send(String),
+    Interrupt,
+    Approve {
+        approval_id: String,
+        decision: String,
+    },
+    Stop,
+}
+
+struct SessionHandle {
+    tx: mpsc::Sender<RuntimeCommand>,
+    join: JoinHandle<()>,
+}
+
+/// Owns live runtime processes. Sessions are keyed by Agenta session id.
+#[derive(Clone)]
+pub struct RuntimeManager {
+    sessions: Arc<RwLock<HashMap<String, SessionHandle>>>,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+    codex_home_root: PathBuf,
+}
+
+impl RuntimeManager {
+    pub fn new(event_tx: mpsc::UnboundedSender<SessionEvent>, codex_home_root: PathBuf) -> Self {
+        Self {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            event_tx,
+            codex_home_root,
+        }
+    }
+
+    pub fn codex_home_root(&self) -> &PathBuf {
+        &self.codex_home_root
+    }
+
+    pub async fn start(&self, ctx: RuntimeContext) -> Result<()> {
+        {
+            let mut sessions = self.sessions.write().await;
+            sessions.retain(|_, handle| !handle.join.is_finished());
+            if sessions.contains_key(&ctx.session_id) {
+                return Err(anyhow!("会话已在运行：{}", ctx.session_id));
+            }
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let event_tx = self.event_tx.clone();
+        let session_id = ctx.session_id.clone();
+        let join = tokio::spawn(async move {
+            let result = match ctx.agent.runtime {
+                agenta_protocol::RuntimeKind::Fake => {
+                    fake::run(ctx.clone(), cmd_rx, event_tx.clone()).await
+                }
+                agenta_protocol::RuntimeKind::Codex => {
+                    codex::run(ctx.clone(), cmd_rx, event_tx.clone()).await
+                }
+                other => {
+                    let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
+                    event.text = Some(format!(
+                        "{} 适配器尚未接入。M0 会先补齐能力矩阵，再打开这个运行时。",
+                        other.display_name()
+                    ));
+                    let _ = event_tx.send(event);
+                    let mut status =
+                        SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
+                    status.status = Some("failed".to_string());
+                    let _ = event_tx.send(status);
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
+                event.text = Some(format!("运行时出错：{error:#}"));
+                let _ = event_tx.send(event);
+                let mut status = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
+                status.status = Some("failed".to_string());
+                let _ = event_tx.send(status);
+            }
+        });
+
+        self.sessions
+            .write()
+            .await
+            .insert(session_id, SessionHandle { tx: cmd_tx, join });
+        Ok(())
+    }
+
+    pub async fn send(&self, session_id: &str, text: String) -> Result<()> {
+        self.command(session_id, RuntimeCommand::Send(text)).await
+    }
+
+    pub async fn interrupt(&self, session_id: &str) -> Result<()> {
+        self.command(session_id, RuntimeCommand::Interrupt).await
+    }
+
+    pub async fn approve(
+        &self,
+        session_id: &str,
+        approval_id: String,
+        decision: String,
+    ) -> Result<()> {
+        self.command(
+            session_id,
+            RuntimeCommand::Approve {
+                approval_id,
+                decision,
+            },
+        )
+        .await
+    }
+
+    pub async fn stop(&self, session_id: &str) -> Result<()> {
+        let handle = self.sessions.write().await.remove(session_id);
+        if let Some(handle) = handle {
+            let _ = handle.tx.send(RuntimeCommand::Stop).await;
+            handle.join.abort();
+        }
+        Ok(())
+    }
+
+    pub async fn is_running(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.read().await;
+        sessions
+            .get(session_id)
+            .map(|handle| !handle.join.is_finished())
+            .unwrap_or(false)
+    }
+
+    pub async fn stop_all(&self) {
+        let handles: Vec<_> = self
+            .sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        for handle in handles {
+            let _ = handle.tx.send(RuntimeCommand::Stop).await;
+            handle.join.abort();
+        }
+    }
+
+    async fn command(&self, session_id: &str, command: RuntimeCommand) -> Result<()> {
+        let sender = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .get(session_id)
+                .map(|handle| handle.tx.clone())
+                .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?
+        };
+        sender
+            .send(command)
+            .await
+            .map_err(|_| anyhow!("会话已结束：{session_id}"))
+    }
+}
+
+pub fn status_event(session_id: &str, status: SessionStatus) -> SessionEvent {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Status);
+    event.status = Some(status_name(status).to_string());
+    event
+}
+
+pub fn status_name(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Starting => "starting",
+        SessionStatus::Running => "running",
+        SessionStatus::WaitingApproval => "waiting_approval",
+        SessionStatus::WaitingInput => "waiting_input",
+        SessionStatus::Completed => "completed",
+        SessionStatus::Failed => "failed",
+        SessionStatus::Interrupted => "interrupted",
+        SessionStatus::Archived => "archived",
+    }
+}

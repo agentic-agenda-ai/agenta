@@ -1,0 +1,29 @@
+[package]
+name = "agentad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "agentad"
+path = "src/main.rs"
+
+[dependencies]
+agenta-core.workspace = true
+agenta-node.workspace = true
+agenta-orch.workspace = true
+agenta-protocol.workspace = true
+agenta-runtime.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

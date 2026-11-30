@@ -1,0 +1,149 @@
+import type {
+  Agent,
+  Effort,
+  Priority,
+  Quadrant,
+  RuntimeKind,
+  SessionStatus,
+  SourceRef,
+  TodoStatus,
+} from "../protocol";
+
+export const todoStatusLabel: Record<TodoStatus, string> = {
+  unscheduled: "未安排",
+  ready: "就绪",
+  in_progress: "进行中",
+  needs_me: "需要我",
+  blocked: "阻塞",
+  done: "已完成",
+  archived: "已归档",
+};
+
+export const sessionStatusLabel: Record<SessionStatus, string> = {
+  starting: "启动中",
+  running: "运行中",
+  waiting_approval: "等你批准",
+  waiting_input: "等你输入",
+  completed: "已完成",
+  failed: "失败",
+  interrupted: "已打断",
+  archived: "已归档",
+};
+
+export const runtimeLabel: Record<RuntimeKind, string> = {
+  codex: "Codex",
+  dsh: "DSH",
+  antigravity: "Antigravity",
+  fake: "Fake",
+};
+
+export const effortLabel: Record<Effort, string> = {
+  low: "低",
+  medium: "中",
+  high: "高",
+};
+
+export const priorityLabel: Record<Priority, string> = {
+  low: "低",
+  medium: "中",
+  high: "高",
+  urgent: "紧急",
+};
+
+export const quadrantLabel: Record<Quadrant, string> = {
+  urgent_important: "重要 · 紧急",
+  not_urgent_important: "重要 · 不紧急",
+  urgent_not_important: "紧急 · 不重要",
+  not_urgent_not_important: "不重要 · 不紧急",
+};
+
+export const sourceKindLabel: Record<SourceRef["kind"], string> = {
+  manual: "手动",
+  capture: "快速录入",
+  lark: "飞书",
+  github: "GitHub",
+  schedule: "定时",
+  agent: "Agent",
+};
+
+export function sourceLabel(source: SourceRef | null): string {
+  if (!source) return "手动";
+  const base = sourceKindLabel[source.kind] ?? source.kind;
+  if (!source.label || source.label === base) return base;
+  if (source.label.startsWith(base)) return source.label;
+  return `${base} · ${source.label}`;
+}
+
+export function sourceClass(source: SourceRef | null): string {
+  if (!source) return "src-manual";
+  switch (source.kind) {
+    case "lark":
+      return "src-lark";
+    case "github":
+      return "src-github";
+    case "schedule":
+      return "src-schedule";
+    case "agent":
+      return "src-agent";
+    case "capture":
+      return "src-capture";
+    default:
+      return "src-manual";
+  }
+}
+
+export function initials(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return "?";
+  const first = Array.from(trimmed)[0];
+  return first.toUpperCase();
+}
+
+export function agentColor(agent: Agent | undefined, fallback = "#0a84ff"): string {
+  return agent?.color || fallback;
+}
+
+export function relativeTime(value: string | null | undefined): string {
+  if (!value) return "";
+  const date = new Date(value);
+  const now = Date.now();
+  const diff = now - date.getTime();
+  if (Number.isNaN(diff)) return "";
+  const minute = 60_000;
+  if (diff < minute) return "刚刚";
+  if (diff < 60 * minute) return `${Math.floor(diff / minute)} 分钟前`;
+  if (diff < 24 * 60 * minute) return `${Math.floor(diff / (60 * minute))} 小时前`;
+  if (diff < 48 * 60 * minute) return "昨天";
+  if (diff < 7 * 24 * 60 * minute) return `${Math.floor(diff / (24 * 60 * minute))} 天前`;
+  return date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
+}
+
+export function clockTime(value: string | null | undefined): string {
+  if (!value) return "";
+  return new Date(value).toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function dueLabel(value: string | null): string {
+  if (!value) return "";
+  const date = new Date(value);
+  return date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
+}
+
+export function truncate(value: string, length: number): string {
+  if (value.length <= length) return value;
+  return `${value.slice(0, length)}…`;
+}
+
+export function isToday(value: string | null): boolean {
+  if (!value) return false;
+  const date = new Date(value);
+  const now = new Date();
+  return (
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  );
+}

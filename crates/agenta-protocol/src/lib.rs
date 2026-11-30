@@ -1,0 +1,1035 @@
+//! Agenta wire protocol.
+//!
+//! This crate is the single source of truth for the JSON-RPC contract between
+//! the Electron UI and `agentad`. TypeScript bindings are generated with
+//! `ts-rs` into `app/src/protocol`.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use ts_rs::TS;
+
+pub type Id = String;
+
+fn now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+// ---------------------------------------------------------------------------
+// Runtime
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum RuntimeKind {
+    Codex,
+    Dsh,
+    Antigravity,
+    Fake,
+}
+
+impl RuntimeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Dsh => "dsh",
+            Self::Antigravity => "antigravity",
+            Self::Fake => "fake",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Dsh => "DeepSeek Harness",
+            Self::Antigravity => "Antigravity",
+            Self::Fake => "Fake Agent",
+        }
+    }
+}
+
+impl std::str::FromStr for RuntimeKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "codex" => Ok(Self::Codex),
+            "dsh" | "deepseek" => Ok(Self::Dsh),
+            "antigravity" => Ok(Self::Antigravity),
+            "fake" => Ok(Self::Fake),
+            other => Err(format!("unknown runtime: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Default for Effort {
+    fn default() -> Self {
+        Self::Medium
+    }
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub is_default: bool,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeCapabilities {
+    pub streaming: bool,
+    pub approvals: bool,
+    pub interrupt: bool,
+    pub resume: bool,
+    pub plan: bool,
+    pub mcp: bool,
+    pub images: bool,
+}
+
+impl Default for RuntimeCapabilities {
+    fn default() -> Self {
+        Self {
+            streaming: true,
+            approvals: true,
+            interrupt: true,
+            resume: false,
+            plan: true,
+            mcp: true,
+            images: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeInfo {
+    pub kind: RuntimeKind,
+    pub name: String,
+    pub available: bool,
+    pub logged_in: bool,
+    pub adapter_ready: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    pub detail: String,
+    pub models: Vec<ModelInfo>,
+    pub capabilities: RuntimeCapabilities,
+}
+
+// ---------------------------------------------------------------------------
+// Agents, groups, memberships, routing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AgentPermissions {
+    pub can_write: bool,
+    pub can_network: bool,
+    pub can_run_commands: bool,
+    pub allowed_machines: Vec<String>,
+}
+
+impl Default for AgentPermissions {
+    fn default() -> Self {
+        Self {
+            can_write: true,
+            can_network: false,
+            can_run_commands: true,
+            allowed_machines: vec!["local".to_string()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum BotRoute {
+    Self_,
+    Group,
+    Router,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct BotBinding {
+    pub lark_profile: String,
+    pub route_to: BotRoute,
+    pub group_id: Option<Id>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Agent {
+    pub id: Id,
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub avatar: String,
+    pub color: String,
+    pub runtime: RuntimeKind,
+    pub model: String,
+    pub effort: Effort,
+    pub system_prompt: String,
+    pub skills: Vec<String>,
+    pub permissions: AgentPermissions,
+    pub bot: Option<BotBinding>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum MembershipRole {
+    Lead,
+    Member,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Membership {
+    pub id: Id,
+    pub agent_id: Id,
+    pub group_id: Id,
+    pub role: MembershipRole,
+    pub duty: String,
+    pub extra_skills: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Group {
+    pub id: Id,
+    pub name: String,
+    pub emoji: String,
+    pub color: String,
+    pub description: String,
+    pub lead_agent_id: Id,
+    pub granted_skills: Vec<String>,
+    pub allowed_workspace_ids: Vec<Id>,
+    pub rules: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum MatchKind {
+    Keyword,
+    Workspace,
+    Source,
+    Regex,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RouterRule {
+    pub id: Id,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub match_kind: MatchKind,
+    pub match_value: String,
+    pub group_id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RouterRole {
+    pub agent_id: Id,
+    pub rules: Vec<RouterRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TriageSuggestion {
+    pub action: TriageAction,
+    pub priority: Priority,
+    pub quadrant: Quadrant,
+    pub group_id: Option<Id>,
+    pub agent_id: Option<Id>,
+    pub reply_draft: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum TriageAction {
+    Todo,
+    Read,
+    Reply,
+    Snooze,
+    Merge,
+}
+
+// ---------------------------------------------------------------------------
+// Workspaces
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum WorkspaceKind {
+    Repo,
+    Directory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Workspace {
+    pub id: Id,
+    pub name: String,
+    pub path: String,
+    pub kind: WorkspaceKind,
+    pub git_remote: Option<String>,
+    pub default_branch: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+// ---------------------------------------------------------------------------
+// Todos
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum TodoStatus {
+    Unscheduled,
+    Ready,
+    InProgress,
+    NeedsMe,
+    Blocked,
+    Done,
+    Archived,
+}
+
+impl TodoStatus {
+    pub fn is_open(self) -> bool {
+        !matches!(self, Self::Done | Self::Archived)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum Priority {
+    Low,
+    Medium,
+    High,
+    Urgent,
+}
+
+impl Default for Priority {
+    fn default() -> Self {
+        Self::Medium
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum Quadrant {
+    UrgentImportant,
+    NotUrgentImportant,
+    UrgentNotImportant,
+    NotUrgentNotImportant,
+}
+
+impl Default for Quadrant {
+    fn default() -> Self {
+        Self::NotUrgentImportant
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum SourceKind {
+    Manual,
+    Capture,
+    Lark,
+    Github,
+    Schedule,
+    Agent,
+}
+
+impl SourceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "手动",
+            Self::Capture => "快速录入",
+            Self::Lark => "飞书",
+            Self::Github => "GitHub",
+            Self::Schedule => "定时",
+            Self::Agent => "Agent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceRef {
+    pub kind: SourceKind,
+    pub label: String,
+    pub url: Option<String>,
+    pub external_id: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum StepStatus {
+    Pending,
+    Running,
+    Done,
+    Blocked,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct PlanStep {
+    pub id: Id,
+    pub title: String,
+    pub status: StepStatus,
+    pub agent_id: Option<Id>,
+    pub detail: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Todo {
+    pub id: Id,
+    pub title: String,
+    pub description: String,
+    pub done_when: String,
+    pub status: TodoStatus,
+    pub priority: Priority,
+    pub quadrant: Quadrant,
+    pub due_at: Option<DateTime<Utc>>,
+    pub group_id: Option<Id>,
+    pub assignee_agent_id: Option<Id>,
+    pub workspace_ids: Vec<Id>,
+    pub source: Option<SourceRef>,
+    pub tags: Vec<String>,
+    pub parent_id: Option<Id>,
+    pub needs_me_reason: Option<String>,
+    pub progress: i32,
+    pub plan: Vec<PlanStep>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl Todo {
+    pub fn new(title: impl Into<String>) -> Self {
+        let timestamp = now();
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.into(),
+            description: String::new(),
+            done_when: String::new(),
+            status: TodoStatus::Ready,
+            priority: Priority::Medium,
+            quadrant: Quadrant::NotUrgentImportant,
+            due_at: None,
+            group_id: None,
+            assignee_agent_id: None,
+            workspace_ids: Vec::new(),
+            source: None,
+            tags: Vec::new(),
+            parent_id: None,
+            needs_me_reason: None,
+            progress: 0,
+            plan: Vec::new(),
+            created_at: timestamp,
+            updated_at: timestamp,
+            completed_at: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions and events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum SessionStatus {
+    Starting,
+    Running,
+    WaitingApproval,
+    WaitingInput,
+    Completed,
+    Failed,
+    Interrupted,
+    Archived,
+}
+
+impl SessionStatus {
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Running | Self::WaitingApproval | Self::WaitingInput
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum ApprovalKind {
+    Command,
+    FileChange,
+    UserInput,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ApprovalOption {
+    pub id: String,
+    pub label: String,
+    pub tone: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub session_id: Id,
+    pub kind: ApprovalKind,
+    pub title: String,
+    pub detail: String,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub options: Vec<ApprovalOption>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Session {
+    pub id: Id,
+    pub todo_id: Option<Id>,
+    pub agent_id: Id,
+    pub group_id: Option<Id>,
+    pub membership_id: Option<Id>,
+    pub workspace_id: Option<Id>,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub runtime: RuntimeKind,
+    pub model: String,
+    pub effort: Effort,
+    pub status: SessionStatus,
+    pub title: String,
+    pub codex_thread_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub pending_approval: Option<ApprovalRequest>,
+    pub unread: bool,
+    #[ts(type = "number")]
+    pub event_count: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_event_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum SessionEventKind {
+    Status,
+    UserMessage,
+    AssistantDelta,
+    AssistantMessage,
+    ReasoningDelta,
+    Reasoning,
+    ToolStarted,
+    ToolOutputDelta,
+    ToolCompleted,
+    FileChange,
+    Plan,
+    ApprovalRequested,
+    ApprovalResolved,
+    TurnStarted,
+    TurnCompleted,
+    Error,
+    Notice,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionEvent {
+    pub id: Id,
+    pub session_id: Id,
+    #[ts(type = "number")]
+    pub seq: i64,
+    pub kind: SessionEventKind,
+    pub title: Option<String>,
+    pub text: Option<String>,
+    pub tool: Option<String>,
+    pub status: Option<String>,
+    #[ts(type = "unknown")]
+    pub data: Option<JsonValue>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl SessionEvent {
+    pub fn new(session_id: impl Into<String>, seq: i64, kind: SessionEventKind) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: session_id.into(),
+            seq,
+            kind,
+            title: None,
+            text: None,
+            tool: None,
+            status: None,
+            data: None,
+            created_at: now(),
+        }
+    }
+
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn tool(mut self, tool: impl Into<String>) -> Self {
+        self.tool = Some(tool.into());
+        self
+    }
+
+    pub fn status(mut self, status: impl Into<String>) -> Self {
+        self.status = Some(status.into());
+        self
+    }
+
+    pub fn data(mut self, data: JsonValue) -> Self {
+        self.data = Some(data);
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbox
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum InboxStatus {
+    Unread,
+    Read,
+    Converted,
+    Replied,
+    Snoozed,
+    Archived,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct InboxItem {
+    pub id: Id,
+    pub source: SourceRef,
+    pub title: String,
+    pub body: String,
+    pub sender: Option<String>,
+    pub received_at: DateTime<Utc>,
+    pub status: InboxStatus,
+    pub suggestion: Option<TriageSuggestion>,
+    pub todo_id: Option<Id>,
+}
+
+// ---------------------------------------------------------------------------
+// Settings, machines, bootstrap
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AppSettings {
+    pub onboarded: bool,
+    pub default_agent_id: Option<Id>,
+    pub default_group_id: Option<Id>,
+    pub router_agent_id: Option<Id>,
+    pub default_workspace_id: Option<Id>,
+    pub theme: String,
+    pub capture_shortcut: String,
+    pub agenta_home: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            onboarded: false,
+            default_agent_id: None,
+            default_group_id: None,
+            router_agent_id: None,
+            default_workspace_id: None,
+            theme: "dark".to_string(),
+            capture_shortcut: "Alt+Space".to_string(),
+            agenta_home: String::new(),
+            created_at: now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Machine {
+    pub id: Id,
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub detail: String,
+    pub is_local: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Bootstrap {
+    pub settings: AppSettings,
+    pub agents: Vec<Agent>,
+    pub groups: Vec<Group>,
+    pub memberships: Vec<Membership>,
+    pub router: Option<RouterRole>,
+    pub workspaces: Vec<Workspace>,
+    pub todos: Vec<Todo>,
+    pub sessions: Vec<Session>,
+    pub inbox: Vec<InboxItem>,
+    pub runtimes: Vec<RuntimeInfo>,
+    pub machines: Vec<Machine>,
+    pub app_version: String,
+    pub home: String,
+}
+
+// ---------------------------------------------------------------------------
+// RPC envelope
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    #[ts(type = "string | number")]
+    pub id: JsonValue,
+    pub method: String,
+    #[ts(type = "unknown")]
+    pub params: Option<JsonValue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RpcError {
+    #[ts(type = "number")]
+    pub code: i64,
+    pub message: String,
+    #[ts(type = "unknown")]
+    pub data: Option<JsonValue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RpcResponse {
+    pub jsonrpc: String,
+    #[ts(type = "string | number")]
+    pub id: JsonValue,
+    #[ts(type = "unknown")]
+    pub result: Option<JsonValue>,
+    pub error: Option<RpcError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub enum ServerEvent {
+    Bootstrap { bootstrap: Bootstrap },
+    TodoUpserted { todo: Todo },
+    TodoRemoved { id: Id },
+    SessionUpserted { session: Session },
+    SessionEvent { event: SessionEvent },
+    InboxUpserted { item: InboxItem },
+    AgentUpserted { agent: Agent },
+    GroupUpserted { group: Group },
+    WorkspaceUpserted { workspace: Workspace },
+    Runtimes { runtimes: Vec<RuntimeInfo> },
+    SettingsUpdated { settings: AppSettings },
+    Toast { level: String, message: String },
+}
+
+// ---------------------------------------------------------------------------
+// Params
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CompleteOnboardingParams {
+    pub runtime: RuntimeKind,
+    pub model: String,
+    pub effort: Effort,
+    pub working_dir: Option<String>,
+    pub agent_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CreateTodoParams {
+    pub title: String,
+    pub description: Option<String>,
+    pub done_when: Option<String>,
+    pub status: Option<TodoStatus>,
+    pub priority: Option<Priority>,
+    pub quadrant: Option<Quadrant>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub group_id: Option<Id>,
+    pub assignee_agent_id: Option<Id>,
+    pub workspace_ids: Option<Vec<Id>>,
+    pub source: Option<SourceRef>,
+    pub tags: Option<Vec<String>>,
+    pub parent_id: Option<Id>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UpdateTodoParams {
+    pub id: Id,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub done_when: Option<String>,
+    pub status: Option<TodoStatus>,
+    pub priority: Option<Priority>,
+    pub quadrant: Option<Quadrant>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub clear_due_at: Option<bool>,
+    pub group_id: Option<Id>,
+    pub clear_group: Option<bool>,
+    pub assignee_agent_id: Option<Id>,
+    pub clear_assignee: Option<bool>,
+    pub workspace_ids: Option<Vec<Id>>,
+    pub needs_me_reason: Option<String>,
+    pub clear_needs_me: Option<bool>,
+    pub progress: Option<i32>,
+    pub plan: Option<Vec<PlanStep>>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CreateSessionParams {
+    pub todo_id: Option<Id>,
+    pub agent_id: Option<Id>,
+    pub group_id: Option<Id>,
+    pub workspace_id: Option<Id>,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SendMessageParams {
+    pub session_id: Id,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ApproveParams {
+    pub session_id: Id,
+    pub approval_id: String,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AddWorkspaceParams {
+    pub path: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CreateAgentParams {
+    pub name: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub runtime: RuntimeKind,
+    pub model: String,
+    pub effort: Option<Effort>,
+    pub system_prompt: Option<String>,
+    pub skills: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CreateGroupParams {
+    pub name: String,
+    pub emoji: Option<String>,
+    pub description: Option<String>,
+    pub lead_agent_id: Id,
+    pub member_ids: Option<Vec<Id>>,
+    pub granted_skills: Option<Vec<String>>,
+    pub allowed_workspace_ids: Option<Vec<Id>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct InboxActionParams {
+    pub id: Id,
+    pub action: String,
+    pub group_id: Option<Id>,
+    pub priority: Option<Priority>,
+    pub quadrant: Option<Quadrant>,
+    pub reply: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TriageParams {
+    pub text: String,
+    pub workspace_id: Option<Id>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionEventsParams {
+    pub session_id: Id,
+    #[ts(type = "number")]
+    pub after_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ListSessionsParams {
+    pub todo_id: Option<Id>,
+    pub include_archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct DeleteTodoParams {
+    pub id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SetTodoDoneParams {
+    pub id: Id,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionIdParams {
+    pub session_id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UpdateSettingsParams {
+    pub default_agent_id: Option<Id>,
+    pub default_group_id: Option<Id>,
+    pub router_agent_id: Option<Id>,
+    pub default_workspace_id: Option<Id>,
+    pub theme: Option<String>,
+    pub capture_shortcut: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionEventsResult {
+    pub events: Vec<SessionEvent>,
+    pub session: Session,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeModelsParams {
+    pub runtime: RuntimeKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct OkResult {
+    pub ok: bool,
+}

@@ -1,0 +1,395 @@
+use agenta_protocol::{
+    Agent, AppSettings, Group, Id, InboxItem, Membership, RouterRole, Session, SessionEvent, Todo,
+    Workspace,
+};
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Row, SqlitePool};
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+/// SQLite-backed state store.
+///
+/// The protocol types are the source of truth. Each entity is stored as a JSON
+/// document alongside a few indexed columns. This keeps the walking skeleton
+/// small while still giving us durable state, an append-only event log, and
+/// room to grow into normalized tables later.
+#[derive(Clone)]
+pub struct Store {
+    pool: SqlitePool,
+}
+
+impl Store {
+    pub async fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("create data directory {}", parent.display()))?;
+        }
+        let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
+            .with_context(|| format!("invalid sqlite path {}", path.display()))?
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await
+            .with_context(|| format!("open sqlite {}", path.display()))?;
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    async fn migrate(&self) -> Result<()> {
+        let statements = [
+            "CREATE TABLE IF NOT EXISTS entities (
+                kind TEXT NOT NULL,
+                id TEXT NOT NULL,
+                data TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (kind, id)
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities(kind, updated_at DESC)",
+            "CREATE TABLE IF NOT EXISTS session_events (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(session_id, seq)
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_session_events ON session_events(session_id, seq)",
+            "CREATE TABLE IF NOT EXISTS kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )",
+        ];
+        for statement in statements {
+            sqlx::query(statement)
+                .execute(&self.pool)
+                .await
+                .with_context(|| format!("migration failed: {statement}"))?;
+        }
+        Ok(())
+    }
+
+    // -- generic entity helpers ------------------------------------------------
+
+    async fn put<T: Serialize>(&self, kind: &str, id: &str, value: &T) -> Result<()> {
+        let data = serde_json::to_string(value)?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO entities (kind, id, data, updated_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(kind, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+        )
+        .bind(kind)
+        .bind(id)
+        .bind(data)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
+        let rows = sqlx::query("SELECT data FROM entities WHERE kind = ? ORDER BY updated_at DESC")
+            .bind(kind)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let data: String = row.try_get("data")?;
+            out.push(serde_json::from_str(&data)?);
+        }
+        Ok(out)
+    }
+
+    async fn get<T: DeserializeOwned>(&self, kind: &str, id: &str) -> Result<Option<T>> {
+        let row = sqlx::query("SELECT data FROM entities WHERE kind = ? AND id = ?")
+            .bind(kind)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => {
+                let data: String = row.try_get("data")?;
+                Ok(Some(serde_json::from_str(&data)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn delete(&self, kind: &str, id: &str) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM entities WHERE kind = ? AND id = ?")
+            .bind(kind)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // -- settings & kv ---------------------------------------------------------
+
+    pub async fn settings(&self, home: &str) -> Result<AppSettings> {
+        match self.kv_get("settings").await? {
+            Some(value) => Ok(serde_json::from_str(&value)?),
+            None => {
+                let mut settings = AppSettings::default();
+                settings.agenta_home = home.to_string();
+                self.save_settings(&settings).await?;
+                Ok(settings)
+            }
+        }
+    }
+
+    pub async fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        self.kv_set("settings", &serde_json::to_string(settings)?)
+            .await
+    }
+
+    pub async fn router(&self) -> Result<Option<RouterRole>> {
+        match self.kv_get("router").await? {
+            Some(value) => Ok(Some(serde_json::from_str(&value)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn save_router(&self, router: &RouterRole) -> Result<()> {
+        self.kv_set("router", &serde_json::to_string(router)?).await
+    }
+
+    async fn kv_get(&self, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT value FROM kv WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|row| row.get::<String, _>("value")))
+    }
+
+    async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // -- agents ---------------------------------------------------------------
+
+    pub async fn list_agents(&self) -> Result<Vec<Agent>> {
+        self.list("agent").await
+    }
+
+    pub async fn get_agent(&self, id: &str) -> Result<Option<Agent>> {
+        self.get("agent", id).await
+    }
+
+    pub async fn save_agent(&self, agent: &Agent) -> Result<()> {
+        self.put("agent", &agent.id, agent).await
+    }
+
+    // -- groups & memberships --------------------------------------------------
+
+    pub async fn list_groups(&self) -> Result<Vec<Group>> {
+        self.list("group").await
+    }
+
+    pub async fn get_group(&self, id: &str) -> Result<Option<Group>> {
+        self.get("group", id).await
+    }
+
+    pub async fn save_group(&self, group: &Group) -> Result<()> {
+        self.put("group", &group.id, group).await
+    }
+
+    pub async fn list_memberships(&self) -> Result<Vec<Membership>> {
+        self.list("membership").await
+    }
+
+    pub async fn save_membership(&self, membership: &Membership) -> Result<()> {
+        self.put("membership", &membership.id, membership).await
+    }
+
+    pub async fn delete_membership(&self, id: &str) -> Result<()> {
+        self.delete("membership", id).await?;
+        Ok(())
+    }
+
+    // -- workspaces ------------------------------------------------------------
+
+    pub async fn list_workspaces(&self) -> Result<Vec<Workspace>> {
+        self.list("workspace").await
+    }
+
+    pub async fn get_workspace(&self, id: &str) -> Result<Option<Workspace>> {
+        self.get("workspace", id).await
+    }
+
+    pub async fn find_workspace_by_path(&self, path: &str) -> Result<Option<Workspace>> {
+        Ok(self
+            .list_workspaces()
+            .await?
+            .into_iter()
+            .find(|workspace| workspace.path == path))
+    }
+
+    pub async fn save_workspace(&self, workspace: &Workspace) -> Result<()> {
+        self.put("workspace", &workspace.id, workspace).await
+    }
+
+    pub async fn delete_workspace(&self, id: &str) -> Result<()> {
+        self.delete("workspace", id).await?;
+        Ok(())
+    }
+
+    // -- todos -----------------------------------------------------------------
+
+    pub async fn list_todos(&self) -> Result<Vec<Todo>> {
+        self.list("todo").await
+    }
+
+    pub async fn get_todo(&self, id: &str) -> Result<Option<Todo>> {
+        self.get("todo", id).await
+    }
+
+    pub async fn save_todo(&self, todo: &Todo) -> Result<()> {
+        self.put("todo", &todo.id, todo).await
+    }
+
+    pub async fn delete_todo(&self, id: &str) -> Result<bool> {
+        self.delete("todo", id).await
+    }
+
+    // -- sessions --------------------------------------------------------------
+
+    pub async fn list_sessions(&self) -> Result<Vec<Session>> {
+        self.list("session").await
+    }
+
+    pub async fn get_session(&self, id: &str) -> Result<Option<Session>> {
+        self.get("session", id).await
+    }
+
+    pub async fn save_session(&self, session: &Session) -> Result<()> {
+        self.put("session", &session.id, session).await
+    }
+
+    pub async fn append_event(&self, event: &mut SessionEvent) -> Result<i64> {
+        let seq = self.next_seq(&event.session_id).await?;
+        event.seq = seq;
+        let data = serde_json::to_string(event)?;
+        sqlx::query(
+            "INSERT INTO session_events (id, session_id, seq, data, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&event.id)
+        .bind(&event.session_id)
+        .bind(seq)
+        .bind(data)
+        .bind(event.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(seq)
+    }
+
+    async fn next_seq(&self, session_id: &str) -> Result<i64> {
+        let row = sqlx::query(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<i64, _>("next"))
+    }
+
+    pub async fn list_events(
+        &self,
+        session_id: &str,
+        after_seq: Option<i64>,
+    ) -> Result<Vec<SessionEvent>> {
+        let rows = sqlx::query(
+            "SELECT data FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
+        )
+        .bind(session_id)
+        .bind(after_seq.unwrap_or(0))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let data: String = row.try_get("data")?;
+            out.push(serde_json::from_str(&data)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn event_count(&self, session_id: &str) -> Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS count FROM session_events WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get::<i64, _>("count"))
+    }
+
+    // -- inbox -----------------------------------------------------------------
+
+    pub async fn list_inbox(&self) -> Result<Vec<InboxItem>> {
+        self.list("inbox").await
+    }
+
+    pub async fn get_inbox(&self, id: &str) -> Result<Option<InboxItem>> {
+        self.get("inbox", id).await
+    }
+
+    pub async fn save_inbox(&self, item: &InboxItem) -> Result<()> {
+        self.put("inbox", &item.id, item).await
+    }
+
+    // -- meta ------------------------------------------------------------------
+
+    pub async fn count(&self, kind: &str) -> Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS count FROM entities WHERE kind = ?")
+            .bind(kind)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get::<i64, _>("count"))
+    }
+
+    pub async fn clear_all(&self) -> Result<()> {
+        for statement in [
+            "DELETE FROM session_events",
+            "DELETE FROM entities",
+            "DELETE FROM kv",
+        ] {
+            sqlx::query(statement).execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn session_ids_for_todo(&self, todo_id: &str) -> Result<Vec<Id>> {
+        Ok(self
+            .list_sessions()
+            .await?
+            .into_iter()
+            .filter(|session| session.todo_id.as_deref() == Some(todo_id))
+            .map(|session| session.id)
+            .collect())
+    }
+}

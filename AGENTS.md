@@ -1,0 +1,119 @@
+# AGENTS.md
+
+Guidance for coding agents working in this repository.
+
+## What this is
+
+Agenta is a Mac desktop **Agentic Agenda**: Todo management plus multi-agent
+orchestration. The UI is Electron + React; the core is the Rust daemon
+`agentad`. The design source of truth is
+[`docs/design/agenta_design_v3.md`](docs/design/agenta_design_v3.md).
+
+Read the design doc before changing product behavior. The short version:
+
+- Triage first, then group. A single agent is a solo group.
+- Inbox is for inputs you have not decided on. "帮我做 X" becomes a Todo routed
+  to a group; "记一下 X" becomes an unscheduled, unassigned Todo.
+- Skills are a union; permissions are an intersection. A group can only tighten.
+- The watchdog is deterministic engine code, not a monitor agent.
+- Control plane (`agentad`) and execution (runtime processes / worktrees) are
+  separate from day one.
+
+## Repository map
+
+| Path | Responsibility |
+|---|---|
+| `crates/agenta-protocol` | Wire types, RPC params, `ts-rs` bindings |
+| `crates/agenta-core` | SQLite store, service functions, triage, seed data |
+| `crates/agenta-runtime` | Codex app-server client, fake runtime, detection, manager |
+| `crates/agenta-node` | Worktree manager, per-agent `CODEX_HOME` |
+| `crates/agenta-orch` | Router and watchdog seams |
+| `crates/agentad` | axum HTTP + WebSocket daemon, RPC dispatch |
+| `app/electron` | Electron main/preload, spawns agentad, capture window |
+| `app/src` | React UI |
+| `app/src/protocol` | Generated TS bindings (copied from Rust) |
+| `scripts/smoke.sh` | Fake-runtime end-to-end smoke |
+
+## Build and test
+
+```bash
+cargo check --workspace
+cargo test --workspace
+cargo build -p agentad
+
+cd app
+npm install
+npm run build          # tsc --noEmit + vite build
+npm run dev            # Vite + Electron
+```
+
+If the environment blocks the default Cargo cache, set `CARGO_HOME` to a
+writable directory. If Electron is launched with `ELECTRON_RUN_AS_NODE=1`
+inherited, unset it first (`env -u ELECTRON_RUN_AS_NODE ...`).
+
+## Protocol changes
+
+1. Edit `crates/agenta-protocol/src/lib.rs`.
+2. Run `cargo test -p agenta-protocol` to regenerate
+   `crates/agenta-protocol/bindings`.
+3. Copy the generated files to `app/src/protocol/`.
+4. Update `app/src/protocol/index.ts` for new types.
+5. Update the RPC dispatcher in `crates/agentad/src/rpc.rs`.
+6. Run `cargo check --workspace` and `cd app && npx tsc --noEmit`.
+
+Do not hand-write a second copy of a protocol type in the UI.
+
+## Runtime rules
+
+- `fake` is the default for UI work and tests. Do not burn Codex tokens for
+  layout changes.
+- Codex uses `codex app-server` over stdio. Keep `CODEX_HOME` isolated per
+  Agent; only symlink credentials/config from the source home.
+- DSH and Antigravity are detected but **not adapter-ready**. Do not enable
+  them in onboarding or settings until the ACP adapter exists.
+- Every session must have a cwd. Git workspaces get a worktree; otherwise use a
+  scratch directory.
+- Persist every `SessionEvent` before broadcasting it. The event log is the
+  audit trail and the replay source.
+
+## UI conventions
+
+- Dark theme only for now. Use the CSS variables in `app/src/styles.css`
+  (`--bg`, `--panel`, `--border`, `--text`, `--muted`, `--accent`, etc.).
+- Layout: 218px sidebar / 372px list / flexible detail / 350px inspector.
+  The inspector hides below 1280px; the sidebar narrows below 1020px.
+- Font stack: `-apple-system, BlinkMacSystemFont, "PingFang SC", ...`.
+- Keep the three-column information density. Prefer compact rows and clear
+  status chips over large cards.
+- The quick capture window is a separate Electron window (`?capture=1`), not
+  just a modal. The modal is the browser fallback.
+- `window.agenta` is the preload bridge. It may be absent in browser-only dev;
+  always guard it.
+
+## Testing expectations
+
+- Rust: add unit tests for service/store logic. `cargo test --workspace` must
+  pass.
+- TypeScript: `npx tsc --noEmit` and `npm run build` must pass.
+- End-to-end: `./scripts/smoke.sh` must pass for the fake runtime.
+- For real Codex changes, verify a worktree session, an approval, and a
+  `turn_completed` event before claiming M1 behavior.
+- Do not commit `.data/`, `.probe/`, `target/`, `node_modules/`, or logs.
+
+## Current known gaps
+
+- DSH / Antigravity ACP adapters.
+- Diff review, merge, PR creation.
+- Session reattach after daemon restart.
+- Menu bar count / notifications.
+- Lark / GitHub sources.
+- Component tests and a committed Playwright suite.
+
+## Style
+
+- Keep changes surgical. This is a walking skeleton; prefer a small vertical
+  slice over a broad refactor.
+- Comments should explain *why*, not restate the code.
+- Do not add a dependency unless it removes a real amount of code or risk.
+- No secrets in the repo. Runtime credentials live outside the repo and are
+  symlinked by `agenta-node`.

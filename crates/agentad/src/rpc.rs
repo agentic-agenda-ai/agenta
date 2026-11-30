@@ -1,0 +1,638 @@
+use crate::state::AppState;
+use agenta_core::service::{self, new_id};
+use agenta_node::prepare_codex_home;
+use agenta_protocol::*;
+use agenta_runtime::RuntimeContext;
+use chrono::Utc;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+
+pub async fn dispatch(
+    state: &AppState,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    match method {
+        "app.health" => Ok(json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "home": state.home.to_string_lossy(),
+            "uptimeSecs": state.uptime_secs(),
+        })),
+        "app.bootstrap" => {
+            let bootstrap = state.bootstrap().await.map_err(internal)?;
+            to_value(bootstrap)
+        }
+        "app.completeOnboarding" => {
+            let params: CompleteOnboardingParams = parse(params)?;
+            service::complete_onboarding(&state.store, &params, &state.home.to_string_lossy())
+                .await
+                .map_err(internal)?;
+            let bootstrap = state.bootstrap().await.map_err(internal)?;
+            state.broadcast(ServerEvent::Bootstrap {
+                bootstrap: bootstrap.clone(),
+            });
+            to_value(bootstrap)
+        }
+        "app.detectRuntimes" => {
+            let runtimes = state.refresh_runtimes().await;
+            to_value(runtimes)
+        }
+        "app.seedDemo" => {
+            service::seed_demo(&state.store).await.map_err(internal)?;
+            let bootstrap = state.bootstrap().await.map_err(internal)?;
+            state.broadcast(ServerEvent::Bootstrap {
+                bootstrap: bootstrap.clone(),
+            });
+            to_value(bootstrap)
+        }
+        "app.reset" => {
+            let confirm = params
+                .as_ref()
+                .and_then(|value| value.get("confirm"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !confirm {
+                return Err(invalid_params("reset 需要 confirm: true"));
+            }
+            state.runtime_manager.stop_all().await;
+            state.store.clear_all().await.map_err(internal)?;
+            let bootstrap = state.bootstrap().await.map_err(internal)?;
+            state.broadcast(ServerEvent::Bootstrap {
+                bootstrap: bootstrap.clone(),
+            });
+            to_value(bootstrap)
+        }
+        "todo.list" => {
+            let todos = state.store.list_todos().await.map_err(internal)?;
+            to_value(todos)
+        }
+        "todo.create" => {
+            let params: CreateTodoParams = parse(params)?;
+            let todo = service::create_todo(&state.store, params)
+                .await
+                .map_err(internal)?;
+            state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+            to_value(todo)
+        }
+        "todo.update" => {
+            let params: UpdateTodoParams = parse(params)?;
+            let todo = service::update_todo(&state.store, params)
+                .await
+                .map_err(internal)?;
+            state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+            to_value(todo)
+        }
+        "todo.complete" => {
+            let params: SetTodoDoneParams = parse(params)?;
+            let todo = service::update_todo(
+                &state.store,
+                UpdateTodoParams {
+                    id: params.id,
+                    status: Some(if params.done {
+                        TodoStatus::Done
+                    } else {
+                        TodoStatus::Ready
+                    }),
+                    progress: Some(if params.done { 100 } else { 0 }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(internal)?;
+            state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+            to_value(todo)
+        }
+        "todo.delete" => {
+            let params: DeleteTodoParams = parse(params)?;
+            let sessions = state
+                .store
+                .session_ids_for_todo(&params.id)
+                .await
+                .map_err(internal)?;
+            for session_id in sessions {
+                let _ = state.runtime_manager.stop(&session_id).await;
+            }
+            state
+                .store
+                .delete_todo(&params.id)
+                .await
+                .map_err(internal)?;
+            state.broadcast(ServerEvent::TodoRemoved { id: params.id });
+            Ok(json!({"ok": true}))
+        }
+        "session.list" => {
+            let params: ListSessionsParams = parse_or_default(params)?;
+            let mut sessions = state.store.list_sessions().await.map_err(internal)?;
+            if let Some(todo_id) = params.todo_id {
+                sessions.retain(|session| session.todo_id.as_deref() == Some(todo_id.as_str()));
+            }
+            if !params.include_archived.unwrap_or(false) {
+                sessions.retain(|session| session.status != SessionStatus::Archived);
+            }
+            to_value(sessions)
+        }
+        "session.create" => {
+            let params: CreateSessionParams = parse(params)?;
+            let session = create_session(state, params).await?;
+            to_value(session)
+        }
+        "session.send" => {
+            let params: SendMessageParams = parse(params)?;
+            let session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            if session.status == SessionStatus::Archived {
+                return Err(conflict("会话已归档"));
+            }
+            ensure_runtime_started(state, &session).await?;
+            state
+                .runtime_manager
+                .send(&params.session_id, params.text)
+                .await
+                .map_err(internal)?;
+            Ok(json!({"ok": true}))
+        }
+        "session.interrupt" => {
+            let params: SessionIdParams = parse(params)?;
+            state
+                .runtime_manager
+                .interrupt(&params.session_id)
+                .await
+                .map_err(internal)?;
+            Ok(json!({"ok": true}))
+        }
+        "session.approve" => {
+            let params: ApproveParams = parse(params)?;
+            state
+                .runtime_manager
+                .approve(&params.session_id, params.approval_id, params.decision)
+                .await
+                .map_err(internal)?;
+            Ok(json!({"ok": true}))
+        }
+        "session.events" => {
+            let params: SessionEventsParams = parse(params)?;
+            let session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            let events = state
+                .store
+                .list_events(&params.session_id, params.after_seq)
+                .await
+                .map_err(internal)?;
+            to_value(SessionEventsResult { events, session })
+        }
+        "session.archive" => {
+            let params: SessionIdParams = parse(params)?;
+            let mut session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            let _ = state.runtime_manager.stop(&params.session_id).await;
+            session.status = SessionStatus::Archived;
+            session.updated_at = Utc::now();
+            state.store.save_session(&session).await.map_err(internal)?;
+            state.broadcast(ServerEvent::SessionUpserted {
+                session: session.clone(),
+            });
+            to_value(session)
+        }
+        "workspace.list" => {
+            let workspaces = state.store.list_workspaces().await.map_err(internal)?;
+            to_value(workspaces)
+        }
+        "workspace.add" => {
+            let params: AddWorkspaceParams = parse(params)?;
+            let workspace = service::workspace_from_path(&params.path, &state.store)
+                .await
+                .map_err(internal)?;
+            state
+                .store
+                .save_workspace(&workspace)
+                .await
+                .map_err(internal)?;
+            state.broadcast(ServerEvent::WorkspaceUpserted {
+                workspace: workspace.clone(),
+            });
+            to_value(workspace)
+        }
+        "workspace.remove" => {
+            let id = params
+                .as_ref()
+                .and_then(|value| value.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_params("缺少 workspace id"))?;
+            state.store.delete_workspace(id).await.map_err(internal)?;
+            let bootstrap = state.bootstrap().await.map_err(internal)?;
+            state.broadcast(ServerEvent::Bootstrap {
+                bootstrap: bootstrap.clone(),
+            });
+            to_value(bootstrap)
+        }
+        "inbox.list" => {
+            let inbox = state.store.list_inbox().await.map_err(internal)?;
+            to_value(inbox)
+        }
+        "inbox.act" => {
+            let params: InboxActionParams = parse(params)?;
+            let item = service::apply_inbox_action(&state.store, params)
+                .await
+                .map_err(internal)?;
+            state.broadcast(ServerEvent::InboxUpserted { item: item.clone() });
+            to_value(item)
+        }
+        "router.suggest" => {
+            let params: TriageParams = parse(params)?;
+            let groups = state.store.list_groups().await.map_err(internal)?;
+            let workspaces = state.store.list_workspaces().await.map_err(internal)?;
+            let settings = state
+                .store
+                .settings(&state.home.to_string_lossy())
+                .await
+                .map_err(internal)?;
+            let suggestion = agenta_orch::Router::suggest(
+                &params.text,
+                &groups,
+                &workspaces,
+                settings.default_group_id.as_deref(),
+            );
+            to_value(suggestion)
+        }
+        "agent.create" => {
+            let params: CreateAgentParams = parse(params)?;
+            let now = Utc::now();
+            let name = params.name.trim().to_string();
+            if name.is_empty() {
+                return Err(invalid_params("Agent 名称不能为空"));
+            }
+            let agent = Agent {
+                id: new_id(),
+                avatar: name.chars().next().unwrap_or('A').to_string(),
+                name,
+                title: params.title.unwrap_or_else(|| "Agent".to_string()),
+                description: params.description.unwrap_or_default(),
+                color: "#30d158".to_string(),
+                runtime: params.runtime,
+                model: params.model,
+                effort: params.effort.unwrap_or_default(),
+                system_prompt: params.system_prompt.unwrap_or_default(),
+                skills: params.skills.unwrap_or_default(),
+                permissions: AgentPermissions::default(),
+                bot: None,
+                created_at: now,
+                updated_at: now,
+            };
+            state.store.save_agent(&agent).await.map_err(internal)?;
+            state.broadcast(ServerEvent::AgentUpserted {
+                agent: agent.clone(),
+            });
+            to_value(agent)
+        }
+        "group.create" => {
+            let params: CreateGroupParams = parse(params)?;
+            let now = Utc::now();
+            let group = Group {
+                id: new_id(),
+                name: params.name,
+                emoji: params.emoji.unwrap_or_else(|| "👥".to_string()),
+                color: "#bf5af2".to_string(),
+                description: params.description.unwrap_or_default(),
+                lead_agent_id: params.lead_agent_id.clone(),
+                granted_skills: params.granted_skills.unwrap_or_default(),
+                allowed_workspace_ids: params.allowed_workspace_ids.unwrap_or_default(),
+                rules: vec!["组长负责拆解、派活和验收。".to_string()],
+                created_at: now,
+                updated_at: now,
+            };
+            state.store.save_group(&group).await.map_err(internal)?;
+            let lead = Membership {
+                id: new_id(),
+                agent_id: params.lead_agent_id,
+                group_id: group.id.clone(),
+                role: MembershipRole::Lead,
+                duty: "组长：拆解、执行、验收".to_string(),
+                extra_skills: Vec::new(),
+            };
+            state.store.save_membership(&lead).await.map_err(internal)?;
+            for member_id in params.member_ids.unwrap_or_default() {
+                let membership = Membership {
+                    id: new_id(),
+                    agent_id: member_id,
+                    group_id: group.id.clone(),
+                    role: MembershipRole::Member,
+                    duty: "成员".to_string(),
+                    extra_skills: Vec::new(),
+                };
+                state
+                    .store
+                    .save_membership(&membership)
+                    .await
+                    .map_err(internal)?;
+            }
+            state.broadcast(ServerEvent::GroupUpserted {
+                group: group.clone(),
+            });
+            to_value(group)
+        }
+        "settings.update" => {
+            let params: UpdateSettingsParams = parse(params)?;
+            let mut settings = state
+                .store
+                .settings(&state.home.to_string_lossy())
+                .await
+                .map_err(internal)?;
+            if let Some(value) = params.default_agent_id {
+                settings.default_agent_id = Some(value);
+            }
+            if let Some(value) = params.default_group_id {
+                settings.default_group_id = Some(value);
+            }
+            if let Some(value) = params.router_agent_id {
+                settings.router_agent_id = Some(value);
+            }
+            if let Some(value) = params.default_workspace_id {
+                settings.default_workspace_id = Some(value);
+            }
+            if let Some(value) = params.theme {
+                settings.theme = value;
+            }
+            if let Some(value) = params.capture_shortcut {
+                settings.capture_shortcut = value;
+            }
+            state
+                .store
+                .save_settings(&settings)
+                .await
+                .map_err(internal)?;
+            state.broadcast(ServerEvent::SettingsUpdated {
+                settings: settings.clone(),
+            });
+            to_value(settings)
+        }
+        "runtime.models" => {
+            let params: RuntimeModelsParams = parse(params)?;
+            let runtimes = state.runtimes.read().await;
+            let runtime = runtimes
+                .iter()
+                .find(|runtime| runtime.kind == params.runtime)
+                .ok_or_else(|| not_found("运行时不存在"))?;
+            to_value(runtime.models.clone())
+        }
+        other => Err(RpcError {
+            code: -32601,
+            message: format!("未知方法：{other}"),
+            data: None,
+        }),
+    }
+}
+
+async fn create_session(
+    state: &AppState,
+    params: CreateSessionParams,
+) -> Result<Session, RpcError> {
+    let settings = state
+        .store
+        .settings(&state.home.to_string_lossy())
+        .await
+        .map_err(internal)?;
+    let agent_id = params
+        .agent_id
+        .or(settings.default_agent_id.clone())
+        .ok_or_else(|| invalid_params("还没有默认 Agent，请先完成引导"))?;
+    let agent = state
+        .store
+        .get_agent(&agent_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Agent 不存在"))?;
+    let todo = match params.todo_id.as_deref() {
+        Some(todo_id) => Some(
+            state
+                .store
+                .get_todo(todo_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("Todo 不存在"))?,
+        ),
+        None => None,
+    };
+    let workspace_id = params
+        .workspace_id
+        .clone()
+        .or_else(|| {
+            todo.as_ref()
+                .and_then(|todo| todo.workspace_ids.first().cloned())
+        })
+        .or(settings.default_workspace_id.clone());
+    let workspace = match workspace_id.as_deref() {
+        Some(id) => state.store.get_workspace(id).await.map_err(internal)?,
+        None => None,
+    };
+    let session_id = new_id();
+    let worktree = if params.cwd.is_none() && todo.is_some() {
+        state
+            .worktrees
+            .ensure(workspace.as_ref(), todo.as_ref(), &session_id)
+            .await
+            .map_err(internal)?
+    } else {
+        let cwd = params
+            .cwd
+            .clone()
+            .or_else(|| workspace.as_ref().map(|workspace| workspace.path.clone()))
+            .unwrap_or_else(|| {
+                state
+                    .home
+                    .join("scratch")
+                    .join(&session_id)
+                    .to_string_lossy()
+                    .to_string()
+            });
+        tokio::fs::create_dir_all(&cwd).await.map_err(internal)?;
+        agenta_node::WorktreeInfo {
+            path: cwd,
+            branch: None,
+            is_worktree: false,
+        }
+    };
+    let cwd = worktree.path.clone();
+    let group_id = params.group_id.or(settings.default_group_id.clone());
+    let membership_id = match group_id.as_deref() {
+        Some(group_id) => state
+            .store
+            .list_memberships()
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .find(|membership| membership.agent_id == agent.id && membership.group_id == group_id)
+            .map(|membership| membership.id),
+        None => None,
+    };
+    let codex_home = state.home.join("runtimes/codex").join(&agent.id);
+    if agent.runtime == RuntimeKind::Codex {
+        prepare_codex_home(&state.codex_source_home, &codex_home, &agent.skills)
+            .await
+            .map_err(internal)?;
+    }
+    let now = Utc::now();
+    let title = params
+        .title
+        .or_else(|| todo.as_ref().map(|todo| todo.title.clone()))
+        .unwrap_or_else(|| "新会话".to_string());
+    let session = Session {
+        id: session_id,
+        todo_id: todo.as_ref().map(|todo| todo.id.clone()),
+        agent_id: agent.id.clone(),
+        group_id,
+        membership_id,
+        workspace_id: workspace.as_ref().map(|workspace| workspace.id.clone()),
+        worktree_path: Some(cwd.clone()),
+        branch: worktree.branch,
+        runtime: agent.runtime,
+        model: agent.model.clone(),
+        effort: agent.effort,
+        status: SessionStatus::Starting,
+        title,
+        codex_thread_id: None,
+        turn_id: None,
+        pending_approval: None,
+        unread: false,
+        event_count: 0,
+        created_at: now,
+        updated_at: now,
+        last_event_at: None,
+    };
+    state.store.save_session(&session).await.map_err(internal)?;
+    state.broadcast(ServerEvent::SessionUpserted {
+        session: session.clone(),
+    });
+
+    let context = RuntimeContext {
+        session_id: session.id.clone(),
+        agent,
+        todo,
+        workspace,
+        cwd,
+        codex_home,
+    };
+    if let Err(error) = state.runtime_manager.start(context).await {
+        let mut failed = session.clone();
+        failed.status = SessionStatus::Failed;
+        failed.updated_at = Utc::now();
+        state.store.save_session(&failed).await.map_err(internal)?;
+        state.broadcast(ServerEvent::SessionUpserted { session: failed });
+        return Err(internal(error));
+    }
+    Ok(session)
+}
+
+async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(), RpcError> {
+    if state.runtime_manager.is_running(&session.id).await {
+        return Ok(());
+    }
+    let agent = state
+        .store
+        .get_agent(&session.agent_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Agent 不存在"))?;
+    let todo = match session.todo_id.as_deref() {
+        Some(todo_id) => state.store.get_todo(todo_id).await.map_err(internal)?,
+        None => None,
+    };
+    let workspace = match session.workspace_id.as_deref() {
+        Some(workspace_id) => state
+            .store
+            .get_workspace(workspace_id)
+            .await
+            .map_err(internal)?,
+        None => None,
+    };
+    let cwd = session.worktree_path.clone().unwrap_or_else(|| {
+        state
+            .home
+            .join("scratch")
+            .join(&session.id)
+            .to_string_lossy()
+            .to_string()
+    });
+    tokio::fs::create_dir_all(&cwd).await.map_err(internal)?;
+    let codex_home = state.home.join("runtimes/codex").join(&agent.id);
+    if agent.runtime == RuntimeKind::Codex {
+        prepare_codex_home(&state.codex_source_home, &codex_home, &agent.skills)
+            .await
+            .map_err(internal)?;
+    }
+    state
+        .runtime_manager
+        .start(RuntimeContext {
+            session_id: session.id.clone(),
+            agent,
+            todo,
+            workspace,
+            cwd,
+            codex_home,
+        })
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {
+    let value = params.unwrap_or_else(|| json!({}));
+    serde_json::from_value(value).map_err(|error| invalid_params(error.to_string()))
+}
+
+fn parse_or_default<T: DeserializeOwned + Default>(params: Option<Value>) -> Result<T, RpcError> {
+    match params {
+        Some(Value::Null) | None => Ok(T::default()),
+        Some(value) => {
+            serde_json::from_value(value).map_err(|error| invalid_params(error.to_string()))
+        }
+    }
+}
+
+fn to_value<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
+    serde_json::to_value(value).map_err(internal)
+}
+
+fn invalid_params(message: impl ToString) -> RpcError {
+    RpcError {
+        code: -32602,
+        message: message.to_string(),
+        data: None,
+    }
+}
+
+fn not_found(message: impl ToString) -> RpcError {
+    RpcError {
+        code: -32004,
+        message: message.to_string(),
+        data: None,
+    }
+}
+
+fn conflict(message: impl ToString) -> RpcError {
+    RpcError {
+        code: -32009,
+        message: message.to_string(),
+        data: None,
+    }
+}
+
+fn internal(error: impl std::fmt::Display) -> RpcError {
+    RpcError {
+        code: -32000,
+        message: error.to_string(),
+        data: None,
+    }
+}
