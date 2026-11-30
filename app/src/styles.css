@@ -601,6 +601,29 @@ select {
   border-color: rgba(255, 159, 10, 0.4);
 }
 
+.diff-stat,
+.diff-view {
+  margin: 0;
+  padding: 10px 12px;
+  background: #1d1d20;
+  border: 1px solid #303034;
+  border-radius: 8px;
+  color: #c8c8cd;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre;
+  overflow: auto;
+}
+
+.diff-stat {
+  max-height: 150px;
+}
+
+.diff-view {
+  max-height: 360px;
+}
+
 .step-icon {
   width: 18px;
   height: 18px;

@@ -103,7 +103,7 @@ Do not hand-write a second copy of a protocol type in the UI.
 ## Current known gaps
 
 - DSH / Antigravity ACP adapters.
-- Diff review, merge, PR creation.
+- PR creation (local diff review + merge exists).
 - Session reattach after daemon restart.
 - Menu bar count / notifications.
 - Lark / GitHub sources.

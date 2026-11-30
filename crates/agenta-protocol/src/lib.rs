@@ -1023,6 +1023,38 @@ pub struct SessionEventsResult {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct SessionDiff {
+    pub session_id: Id,
+    pub path: String,
+    pub branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub clean: bool,
+    pub status: String,
+    pub stat: String,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionFinishParams {
+    pub session_id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionFinishResult {
+    pub merged: bool,
+    pub commit: Option<String>,
+    pub branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct RuntimeModelsParams {
     pub runtime: RuntimeKind,
 }

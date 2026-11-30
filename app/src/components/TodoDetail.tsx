@@ -3,6 +3,8 @@ import type {
   ApprovalRequest,
   Priority,
   Session,
+  SessionDiff,
+  SessionFinishResult,
   Todo,
   TodoStatus,
   UpdateTodoParams,
@@ -21,7 +23,7 @@ import {
 } from "../lib/format";
 import { Avatar, EmptyState, Modal } from "./ui";
 
-type Tab = "overview" | "plan" | "sessions";
+type Tab = "overview" | "plan" | "sessions" | "diff";
 
 const statusOptions: TodoStatus[] = [
   "unscheduled",
@@ -58,6 +60,12 @@ export function TodoDetail({
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [diff, setDiff] = useState<SessionDiff | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffNonce, setDiffNonce] = useState(0);
+  const [confirmMerge, setConfirmMerge] = useState(false);
+  const [finishing, setFinishing] = useState(false);
   const composeRef = useRef<HTMLTextAreaElement | null>(null);
 
   const sessions = useMemo(
@@ -84,6 +92,32 @@ export function TodoDetail({
   useEffect(() => {
     if (activeSession && !selectedSessionId) onSelectSession(activeSession);
   }, [activeSession, onSelectSession, selectedSessionId]);
+
+  useEffect(() => {
+    if (tab !== "diff" || !activeSession) return;
+    let cancelled = false;
+    setDiffLoading(true);
+    setDiffError(null);
+    void rpc<SessionDiff>("session.diff", { sessionId: activeSession.id })
+      .then((result) => {
+        if (!cancelled) setDiff(result);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setDiffError(error instanceof Error ? error.message : "读取变更失败");
+      })
+      .finally(() => {
+        if (!cancelled) setDiffLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, activeSession?.id, diffNonce, rpc]);
+
+  useEffect(() => {
+    setDiff(null);
+    setDiffError(null);
+    setConfirmMerge(false);
+  }, [activeSession?.id]);
 
   async function startSession() {
     try {
@@ -181,6 +215,24 @@ export function TodoDetail({
     }
   }
 
+  async function merge() {
+    if (!activeSession || finishing) return;
+    setFinishing(true);
+    try {
+      const result = await rpc<SessionFinishResult>("session.finish", {
+        sessionId: activeSession.id,
+      });
+      setConfirmMerge(false);
+      toast(result.message, result.merged ? "success" : "info");
+      setDiffNonce((value) => value + 1);
+      await refresh();
+    } catch {
+      // handled by rpc
+    } finally {
+      setFinishing(false);
+    }
+  }
+
   function onComposeKey(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -238,6 +290,9 @@ export function TodoDetail({
         </button>
         <button className={`tab${tab === "sessions" ? " active" : ""}`} onClick={() => setTab("sessions")}>
           会话 {sessions.length > 0 ? `· ${sessions.length}` : ""}
+        </button>
+        <button className={`tab${tab === "diff" ? " active" : ""}`} onClick={() => setTab("diff")}>
+          变更 {diff && !diff.clean ? "·" : ""}
         </button>
       </div>
 
@@ -439,6 +494,63 @@ export function TodoDetail({
             ) : null}
           </>
         ) : null}
+
+        {tab === "diff" ? (
+          <>
+            {!activeSession ? (
+              <EmptyState icon="🌿" title="还没有会话">
+                先开一个会话，Agent 的改动会出现在这里。
+              </EmptyState>
+            ) : !activeSession.worktreePath ? (
+              <EmptyState icon="📁" title="这个会话没有独立工作目录">
+                临时目录或非 git 工作区不支持 diff 合并。
+              </EmptyState>
+            ) : diffLoading ? (
+              <div className="card" style={{ color: "#9a9aa0" }}>读取变更…</div>
+            ) : diffError ? (
+              <div className="card" style={{ color: "var(--red)" }}>{diffError}</div>
+            ) : diff ? (
+              <>
+                <div className="card">
+                  <h3>工作区</h3>
+                  <div className="kv">
+                    <span className="k">分支</span>
+                    <span>{diff.branch ?? "—"}</span>
+                    <span className="k">基线</span>
+                    <span>{diff.baseBranch ?? "—"}</span>
+                    <span className="k">状态</span>
+                    <span>{diff.clean ? "没有未提交变更" : "有未提交变更"}</span>
+                  </div>
+                  <div className="step-sub" title={diff.path} style={{ marginTop: 8 }}>
+                    {diff.path}
+                  </div>
+                </div>
+                <div className="card">
+                  <h3>变更统计</h3>
+                  <pre className="diff-stat">{diff.stat.trim() || "没有变更"}</pre>
+                </div>
+                {diff.diff.trim() ? (
+                  <div className="card">
+                    <h3>Diff</h3>
+                    <pre className="diff-view">{diff.diff}</pre>
+                  </div>
+                ) : null}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    className="primary-button"
+                    disabled={diff.clean || finishing}
+                    onClick={() => setConfirmMerge(true)}
+                  >
+                    {finishing ? "合并中…" : `合并到 ${diff.baseBranch ?? "主分支"}`}
+                  </button>
+                  <button className="ghost-button" onClick={() => setDiffNonce((value) => value + 1)}>
+                    刷新
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </>
+        ) : null}
       </div>
 
       <div className="compose">
@@ -455,6 +567,28 @@ export function TodoDetail({
           {sending ? "发送中" : "发送"}
         </button>
       </div>
+
+      {confirmMerge && diff ? (
+        <Modal
+          title={`合并到 ${diff.baseBranch ?? "主分支"}`}
+          onClose={() => setConfirmMerge(false)}
+          footer={
+            <>
+              <button className="ghost-button" onClick={() => setConfirmMerge(false)}>
+                取消
+              </button>
+              <button className="primary-button" disabled={finishing} onClick={() => void merge()}>
+                {finishing ? "合并中…" : "确认合并"}
+              </button>
+            </>
+          }
+        >
+          <div style={{ lineHeight: 1.65 }}>
+            会把会话 worktree 里的改动提交到 <code>{diff.branch}</code>，再合并到{" "}
+            <code>{diff.baseBranch}</code>。主仓库必须干净且停在基线分支。
+          </div>
+        </Modal>
+      ) : null}
 
       {editing ? (
         <EditTodoModal

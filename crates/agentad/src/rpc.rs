@@ -189,6 +189,54 @@ pub async fn dispatch(
                 .map_err(internal)?;
             to_value(SessionEventsResult { events, session })
         }
+        "session.diff" => {
+            let params: SessionIdParams = parse(params)?;
+            let session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            let workspace = match session.workspace_id.as_deref() {
+                Some(id) => state.store.get_workspace(id).await.map_err(internal)?,
+                None => None,
+            };
+            let diff = state
+                .worktrees
+                .diff(&session, workspace.as_ref())
+                .await
+                .map_err(internal)?;
+            to_value(diff)
+        }
+        "session.finish" => {
+            let params: SessionFinishParams = parse(params)?;
+            let session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            let workspace_id = session
+                .workspace_id
+                .as_deref()
+                .ok_or_else(|| not_found("会话没有关联仓库"))?;
+            let workspace = state
+                .store
+                .get_workspace(workspace_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("仓库不存在"))?;
+            let todo = match session.todo_id.as_deref() {
+                Some(id) => state.store.get_todo(id).await.map_err(internal)?,
+                None => None,
+            };
+            let result = state
+                .worktrees
+                .finish(&session, &workspace, todo.as_ref())
+                .await
+                .map_err(internal)?;
+            to_value(result)
+        }
         "session.archive" => {
             let params: SessionIdParams = parse(params)?;
             let mut session = state

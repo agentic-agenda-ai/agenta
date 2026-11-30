@@ -1,7 +1,7 @@
-use agenta_protocol::{Todo, Workspace, WorkspaceKind};
+use agenta_protocol::{Session, SessionDiff, SessionFinishResult, Todo, Workspace, WorkspaceKind};
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
 #[derive(Debug, Clone)]
 pub struct WorktreeInfo {
@@ -105,6 +105,164 @@ impl WorktreeManager {
             path: target_str,
             branch: Some(branch),
             is_worktree: true,
+        })
+    }
+
+    /// Review the changes a session made in its worktree.
+    ///
+    /// `git diff HEAD` covers staged and unstaged tracked changes. Untracked
+    /// files are appended with `--no-index` so a brand-new file is reviewable
+    /// before the first commit.
+    pub async fn diff(
+        &self,
+        session: &Session,
+        workspace: Option<&Workspace>,
+    ) -> Result<SessionDiff> {
+        let path = session
+            .worktree_path
+            .as_deref()
+            .ok_or_else(|| anyhow!("会话还没有工作目录"))?;
+        let cwd = Path::new(path);
+        if !cwd.exists() {
+            return Err(anyhow!("工作目录不存在：{path}"));
+        }
+
+        let status = git_ok(cwd, &["status", "--porcelain"])
+            .await
+            .unwrap_or_default();
+        let clean = status.trim().is_empty();
+
+        let mut stat = git_ok(cwd, &["diff", "--stat", "HEAD"])
+            .await
+            .unwrap_or_default();
+        let mut diff = git_ok(cwd, &["diff", "HEAD"]).await.unwrap_or_default();
+        if stat.is_empty() && diff.is_empty() {
+            // Empty repository: no HEAD yet.
+            stat = git_ok(cwd, &["diff", "--stat"]).await.unwrap_or_default();
+            diff = git_ok(cwd, &["diff"]).await.unwrap_or_default();
+        }
+
+        for line in status.lines() {
+            let Some(file) = line.strip_prefix("?? ") else {
+                continue;
+            };
+            let file = file.trim();
+            if file.is_empty() {
+                continue;
+            }
+            if let Ok(output) =
+                git_allow_failure(cwd, &["diff", "--no-index", "--", "/dev/null", file]).await
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if !text.trim().is_empty() {
+                    diff.push_str(&text);
+                }
+            }
+            if !stat.contains(file) {
+                stat.push_str(&format!("?? {file}\n"));
+            }
+        }
+
+        Ok(SessionDiff {
+            session_id: session.id.clone(),
+            path: path.to_string(),
+            branch: session.branch.clone(),
+            base_branch: workspace.and_then(|workspace| workspace.default_branch.clone()),
+            clean,
+            status,
+            stat,
+            diff,
+        })
+    }
+
+    /// Commit a session's worktree and merge its `agenta/...` branch into the
+    /// workspace's base branch. The main checkout must be clean and on the base
+    /// branch; we refuse rather than surprising the user with a dirty merge.
+    pub async fn finish(
+        &self,
+        session: &Session,
+        workspace: &Workspace,
+        todo: Option<&Todo>,
+    ) -> Result<SessionFinishResult> {
+        if workspace.kind != WorkspaceKind::Repo {
+            return Err(anyhow!("只有 git 仓库支持合并"));
+        }
+        let path = session
+            .worktree_path
+            .as_deref()
+            .ok_or_else(|| anyhow!("会话还没有工作目录"))?;
+        let cwd = Path::new(path);
+        if !cwd.exists() {
+            return Err(anyhow!("工作目录不存在：{path}"));
+        }
+        let branch = session
+            .branch
+            .clone()
+            .ok_or_else(|| anyhow!("会话没有分支"))?;
+        if !branch.starts_with("agenta/") {
+            return Err(anyhow!("只允许合并 agenta/ 分支"));
+        }
+
+        let status = git_ok(cwd, &["status", "--porcelain"]).await?;
+        let mut commit = git_ok(cwd, &["rev-parse", "HEAD"]).await.ok();
+        if !status.trim().is_empty() {
+            git_ok(cwd, &["add", "-A"]).await?;
+            let title = todo
+                .map(|todo| todo.title.as_str())
+                .unwrap_or("session changes");
+            let message = format!("Agenta: {title}");
+            git_ok(cwd, &["commit", "-m", &message]).await?;
+            commit = Some(git_ok(cwd, &["rev-parse", "HEAD"]).await?);
+        }
+
+        let repo = Path::new(&workspace.path);
+        let base = match workspace.default_branch.clone() {
+            Some(base) => base,
+            None => git_ok(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await?,
+        };
+        let current = git_ok(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+        if current.trim() != base {
+            return Err(anyhow!(
+                "主仓库当前在 {}，请先切回 {} 再合并",
+                current.trim(),
+                base
+            ));
+        }
+        let dirty = git_ok(repo, &["status", "--porcelain"]).await?;
+        if !dirty.trim().is_empty() {
+            return Err(anyhow!("主仓库有未提交改动，先处理后再合并"));
+        }
+
+        let range = format!("{base}..{branch}");
+        let count = git_ok(repo, &["rev-list", "--count", &range]).await?;
+        if count.trim() == "0" {
+            return Ok(SessionFinishResult {
+                merged: false,
+                commit,
+                branch: Some(branch),
+                base_branch: Some(base),
+                message: "没有可合并的提交".to_string(),
+            });
+        }
+
+        let title = todo
+            .map(|todo| todo.title.as_str())
+            .unwrap_or("session changes");
+        let merge_message = format!("Merge Agenta: {title}");
+        let output =
+            git_allow_failure(repo, &["merge", "--no-ff", &branch, "-m", &merge_message]).await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let _ = git_allow_failure(repo, &["merge", "--abort"]).await;
+            return Err(anyhow!("合并失败：{stderr}"));
+        }
+
+        Ok(SessionFinishResult {
+            merged: true,
+            commit,
+            branch: Some(branch),
+            base_branch: Some(base.clone()),
+            message: format!("已合并到 {base}"),
         })
     }
 
@@ -231,6 +389,27 @@ async fn copy_dir(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn git_ok(cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = git_allow_failure(cwd, args).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(anyhow!("git {} 失败：{}", args.join(" "), stderr));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string())
+}
+
+async fn git_allow_failure(cwd: &Path, args: &[&str]) -> Result<Output> {
+    tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .with_context(|| format!("git {} 失败：{}", args.join(" "), cwd.display()))
+}
+
 fn short_id(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -273,5 +452,98 @@ mod tests {
             "qwen3-235b-h20-tpot-15"
         );
         assert_eq!(slugify("中文标题"), "todo");
+    }
+
+    #[tokio::test]
+    async fn diff_and_merge_roundtrip() {
+        use agenta_protocol::{Effort, RuntimeKind, SessionStatus, Workspace, WorkspaceKind};
+        use chrono::Utc;
+
+        let root = std::env::temp_dir().join(format!("agenta-node-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let output = tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        }
+        tokio::fs::write(repo.join("README.md"), "hello\n")
+            .await
+            .unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "init"]] {
+            let output = tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        }
+
+        let workspace = Workspace {
+            id: "workspace".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            kind: WorkspaceKind::Repo,
+            git_remote: None,
+            default_branch: Some("main".to_string()),
+            created_at: Utc::now(),
+        };
+        let todo = Todo::new("Test change");
+        let manager = WorktreeManager::new(&root);
+        let info = manager
+            .ensure(Some(&workspace), Some(&todo), "session-1")
+            .await
+            .unwrap();
+        tokio::fs::write(Path::new(&info.path).join("new.txt"), "new\n")
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let session = Session {
+            id: "session-1".to_string(),
+            todo_id: Some(todo.id.clone()),
+            agent_id: "agent".to_string(),
+            group_id: None,
+            membership_id: None,
+            workspace_id: Some(workspace.id.clone()),
+            worktree_path: Some(info.path.clone()),
+            branch: info.branch.clone(),
+            runtime: RuntimeKind::Fake,
+            model: "fake".to_string(),
+            effort: Effort::Low,
+            status: SessionStatus::WaitingInput,
+            title: "test".to_string(),
+            codex_thread_id: None,
+            turn_id: None,
+            pending_approval: None,
+            unread: false,
+            event_count: 0,
+            created_at: now,
+            updated_at: now,
+            last_event_at: None,
+        };
+
+        let diff = manager.diff(&session, Some(&workspace)).await.unwrap();
+        assert!(!diff.clean);
+        assert!(diff.diff.contains("new.txt"));
+        assert!(diff.diff.contains("+new"));
+
+        let result = manager
+            .finish(&session, &workspace, Some(&todo))
+            .await
+            .unwrap();
+        assert!(result.merged);
+        assert!(repo.join("new.txt").exists());
+
+        tokio::fs::remove_dir_all(&root).await.ok();
     }
 }
