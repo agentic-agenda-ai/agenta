@@ -66,12 +66,10 @@ impl RuntimeManager {
     }
 
     pub async fn start(&self, ctx: RuntimeContext) -> Result<()> {
-        {
-            let mut sessions = self.sessions.write().await;
-            sessions.retain(|_, handle| !handle.join.is_finished());
-            if sessions.contains_key(&ctx.session_id) {
-                return Err(anyhow!("会话已在运行：{}", ctx.session_id));
-            }
+        let mut sessions = self.sessions.write().await;
+        sessions.retain(|_, handle| !handle.join.is_finished());
+        if sessions.contains_key(&ctx.session_id) {
+            return Err(anyhow!("会话已在运行：{}", ctx.session_id));
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -102,10 +100,7 @@ impl RuntimeManager {
             }
         });
 
-        self.sessions
-            .write()
-            .await
-            .insert(session_id, SessionHandle { tx: cmd_tx, join });
+        sessions.insert(session_id, SessionHandle { tx: cmd_tx, join });
         Ok(())
     }
 

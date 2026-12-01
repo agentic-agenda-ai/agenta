@@ -392,7 +392,13 @@ async fn detect_antigravity(home: &Path) -> RuntimeInfo {
         is_default: true,
         efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
     }];
-    let Some(launch) = acp::antigravity_descriptor(home, None).await else {
+    let descriptor = acp::antigravity_descriptor(home).await;
+    let Ok(Some(launch)) = descriptor else {
+        let detail = match descriptor {
+            Err(error) => format!("找到 Antigravity ACP，但无法准备运行环境：{error:#}"),
+            _ if path.is_some() => "找到 Antigravity App，但它没有暴露 ACP 入口。设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge 后即可接入。".to_string(),
+            _ => "没有找到 Antigravity CLI / ACP 入口。".to_string(),
+        };
         return RuntimeInfo {
             kind: RuntimeKind::Antigravity,
             name: "Antigravity".to_string(),
@@ -401,11 +407,7 @@ async fn detect_antigravity(home: &Path) -> RuntimeInfo {
             adapter_ready: false,
             path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
             version: None,
-            detail: if path.is_some() {
-                "找到 Antigravity App，但它没有暴露 ACP 入口。设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge 后即可接入。".to_string()
-            } else {
-                "没有找到 Antigravity CLI / ACP 入口。".to_string()
-            },
+            detail,
             models: fallback,
             capabilities: RuntimeCapabilities::default(),
         };

@@ -82,11 +82,39 @@ Mac the sandbox may be available and fewer approvals will appear.
 
 - The shipped `language_server` is a Go LSP/agent server, not an ACP endpoint.
   No ACP entry was found in the app bundle.
-- The adapter is wired but reports `adapter_ready=false` until the user supplies
-  a bridge: `AGENTA_ANTIGRAVITY_ACP_CMD` (a shell command) or an
-  `antigravity-acp` executable on `PATH`.
-- Once a bridge is supplied, detection runs the same ACP handshake and fills in
-  models/capabilities. Do not fake capability in the UI.
+- Agenta probes the native `antigravity acp` from T3 Code or a local
+  installation. It also accepts `AGENTA_ANTIGRAVITY_ACP_CMD` or a standalone
+  ACP bridge and reports the bridge's advertised capabilities.
+
+## ACP skill grants
+
+Agenta recomputes the union of Agent, group, and membership grants when
+starting or restoring a session. Native DSH and Antigravity use these grants
+for personal skill discovery. Both retain repository and built-in skill
+discovery and the tool's inherited `HOME`. Custom Antigravity ACP bridges
+manage their own skill discovery.
+
+- DSH keeps its per-Agent `DSH_HOME` and applies a session-specific
+  `skill-filesystem` patch. The provider reads one materialized skill root and
+  one empty root, with no custom search directories. Explicit grants resolve
+  from the configured DSH homes, `~/.agents`, and the source Codex home.
+- Native Antigravity uses a per-session `--gemini-dir` and the default
+  `antigravity-cli` app-data directory. Agenta copies the granted skills and
+  their resources into `config/skills`, retains settings, MCP configuration,
+  and rules, and leaves shared skill and plugin manifests out. The standard
+  Gemini skill directories, `~/.agents`, and the source Codex home supply
+  explicit grants. Old Agenta native sessions reuse the legacy conversations
+  and brain data. The session keeps its own app-data skill directory.
+
+Verified on 2026-12-01 with DSH 0.2.2-rc.1 and native Antigravity ACP 1.5.18.
+Four candidate `agentad` sessions exercised one Agent in two concurrent groups
+per runtime. DSH's installed filesystem provider and Antigravity's
+`available_commands_update` each showed the Agent's grant, the active group's
+grant, and the repository skill. The other group and unauthorized personal
+skills were absent. A separate probe reopened a DSH native ID with the same
+`DSH_HOME` and reopened a legacy Antigravity native ID with the filtered
+Gemini directory and its original login. Antigravity advertised the current
+grant and the repository skill on restore.
 
 ## Fake notes
 
