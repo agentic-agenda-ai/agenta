@@ -11,16 +11,60 @@ import { runtimeLabel } from "../lib/format";
 import { interfaceLanguage } from "../lib/preferences";
 import { ChoiceSelect } from "./ChoiceControls";
 import { Modal } from "./ui";
-import { InterfaceSettings } from "./InterfaceSettings";
+import { InterfaceLanguageSetting } from "./InterfaceSettings";
 
 type SettingsSection = "general" | "workspaces" | "routing" | "sources";
 
 const sectionHeaders = {
-  general: { title: "通用", description: "外观、语言、运行时和应用默认值。" },
+  general: { title: "通用" },
   workspaces: { title: "工作区", description: "管理 Git 仓库和普通目录。" },
   routing: { title: "路由", description: "配置路由 Agent，查看匹配规则。" },
   sources: { title: "来源", description: "查看飞书和 GitHub 的连接状态。" },
 };
+
+function RuntimeSettings({ runtimes, onDetect }: { runtimes: Bootstrap["runtimes"]; onDetect: () => void }) {
+  const ready = runtimes.filter((runtime) =>
+    runtime.available && runtime.adapterReady && (runtime.loggedIn || runtime.kind === "fake")
+  ).length;
+
+  return (
+    <details className="general-settings-disclosure">
+      <summary>
+        <span>{t("运行时")}</span>
+        <span className="general-settings-summary">{t("{0} 个可用", ready)}</span>
+      </summary>
+      <div className="general-settings-disclosure-body">
+        <div className="general-settings-actions">
+          <button className="ghost-button" onClick={onDetect}>{t("重新检测运行时")}</button>
+        </div>
+        <ul className="general-runtime-list">
+          {runtimes.map((runtime) => {
+            const status = !runtime.available ? "● 未安装"
+              : !runtime.adapterReady ? "● 待接入"
+                : runtime.kind === "fake" ? "● 可用"
+                  : runtime.loggedIn ? "● 已登录" : "● 未登录";
+            const tone = !runtime.available ? "off"
+              : runtime.adapterReady && (runtime.loggedIn || runtime.kind === "fake") ? "ok" : "warn";
+            return (
+              <li key={runtime.kind}>
+                <div className="general-runtime-heading">
+                  <strong>{runtimeLabel[runtime.kind]}</strong>
+                  <span className={`status-${tone}`}>{t(status)}</span>
+                </div>
+                <div className="general-runtime-detail">
+                  {runtime.version ? `v${runtime.version.replace(/^codex-cli\s+/, "")} · ` : ""}
+                  {runtime.models.length} {" " + t("个模型")}
+                  <div>{runtime.detail}</div>
+                  {runtime.path ? <code>{runtime.path}</code> : null}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    </details>
+  );
+}
 
 export function SettingsView({ section }: { section: SettingsSection }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
@@ -137,135 +181,100 @@ export function SettingsView({ section }: { section: SettingsSection }) {
 
   return (
     <div className="page">
-      <div className="page-header">
-        <div>
-          <h1>{t(header.title)}</h1>
-          <p>{t(header.description)}</p>
-        </div>
+      {section !== "general" ? (
+        <header className="page-header">
+          <div>
+            <h1>{t(header.title)}</h1>
+            <p>{t(sectionHeaders[section].description)}</p>
+          </div>
+        </header>
+      ) : null}
+      <div className={section === "general" ? "page-body general-settings-scroll" : "page-body"}>
         {section === "general" ? (
-          <>
-            <div className="spacer" />
-            <button className="ghost-button" onClick={() => void detectRuntimes()}>
-              {t("重新检测运行时")}
-            </button>
-          </>
-        ) : null}
-      </div>
-      <div className="page-body">
-        {section === "general" ? (
-          <>
-            <InterfaceSettings />
-            <div className="settings-grid">
-              <div className="card">
-                <h3>{t("运行时")}</h3>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {(bootstrap?.runtimes ?? []).map((runtime) => (
-                    <div className="runtime-card" key={runtime.kind}>
-                      <div className="head">
-                        {runtimeLabel[runtime.kind]}
-                        <span className={`status ${runtime.available && runtime.adapterReady ? (runtime.loggedIn || runtime.kind === "fake" ? "status-ok" : "status-warn") : runtime.available ? "status-warn" : "status-off"}`}>
-                          {!runtime.available
-                            ? t("● 未安装")
-                            : !runtime.adapterReady
-                              ? t("● 待接入")
-                              : runtime.kind === "fake"
-                                ? t("● 可用")
-                                : runtime.loggedIn
-                                  ? t("● 已登录")
-                                  : t("● 未登录")}
-                        </span>
-                      </div>
-                      <div className="detail">
-                        {runtime.version ? `v${runtime.version.replace(/^codex-cli\s+/, "")} · ` : ""}
-                        {runtime.models.length} {" " + t("个模型")}
-                        <br />
-                        {runtime.detail}
-                        {runtime.path ? (
-                          <>
-                            <br />
-                            <span style={{ color: "var(--dim)" }}>{runtime.path}</span>
-                          </>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))}
+          <div className="general-settings-content">
+            <h1>{t(header.title)}</h1>
+            <InterfaceLanguageSetting />
+            <section aria-labelledby="general-defaults-title">
+              <h2 className="general-settings-heading" id="general-defaults-title">{t("默认值")}</h2>
+              <div className="general-settings-panel">
+                <div className="setting-choice-row">
+                  <div className="field-label" id="settings-default-agent-label">{t("默认 Agent")}</div>
+                  <ChoiceSelect
+                    aria-labelledby="settings-default-agent-label"
+                    value={defaultAgentId}
+                    options={(bootstrap?.agents ?? []).map((agent) => ({
+                      value: agent.id,
+                      label: `${agent.name} · ${agent.title}`,
+                    }))}
+                    onChange={setDefaultAgentId}
+                  />
                 </div>
-              </div>
-
-              <div className="card">
-                <h3>{t("默认值")}</h3>
-                <div className="setting-choice-list">
-                  <div className="setting-choice-row">
-                    <div className="field-label" id="settings-default-agent-label">{t("默认 Agent")}</div>
-                    <ChoiceSelect
-                      aria-labelledby="settings-default-agent-label"
-                      value={defaultAgentId}
-                      options={(bootstrap?.agents ?? []).map((agent) => ({
-                        value: agent.id,
-                        label: `${agent.name} · ${agent.title}`,
-                      }))}
-                      onChange={setDefaultAgentId}
-                    />
-                  </div>
-                  <div className="setting-choice-row">
-                    <div className="field-label" id="settings-default-group-label">{t("默认小组")}</div>
-                    <ChoiceSelect
-                      aria-labelledby="settings-default-group-label"
-                      value={defaultGroupId}
-                      options={(bootstrap?.groups ?? []).map((group) => ({
-                        value: group.id,
-                        label: `${group.emoji} ${group.name}`,
-                      }))}
-                      onChange={setDefaultGroupId}
-                    />
-                  </div>
-                  <div className="setting-choice-row">
-                    <div className="field-label" id="settings-default-workspace-label">{t("默认工作区")}</div>
-                    <ChoiceSelect
-                      aria-labelledby="settings-default-workspace-label"
-                      value={defaultWorkspaceId}
-                      options={[
-                        { value: "", label: t("临时目录") },
-                        ...(bootstrap?.workspaces ?? []).map((workspace) => ({
-                          value: workspace.id,
-                          label: workspace.name,
-                        })),
-                      ]}
-                      onChange={setDefaultWorkspaceId}
-                    />
-                  </div>
+                <div className="setting-choice-row">
+                  <div className="field-label" id="settings-default-group-label">{t("默认小组")}</div>
+                  <ChoiceSelect
+                    aria-labelledby="settings-default-group-label"
+                    value={defaultGroupId}
+                    options={(bootstrap?.groups ?? []).map((group) => ({
+                      value: group.id,
+                      label: `${group.emoji} ${group.name}`,
+                    }))}
+                    onChange={setDefaultGroupId}
+                  />
+                </div>
+                <div className="setting-choice-row">
+                  <div className="field-label" id="settings-default-workspace-label">{t("默认工作区")}</div>
+                  <ChoiceSelect
+                    aria-labelledby="settings-default-workspace-label"
+                    value={defaultWorkspaceId}
+                    options={[
+                      { value: "", label: t("临时目录") },
+                      ...(bootstrap?.workspaces ?? []).map((workspace) => ({
+                        value: workspace.id,
+                        label: workspace.name,
+                      })),
+                    ]}
+                    onChange={setDefaultWorkspaceId}
+                  />
+                </div>
+                <div className="general-settings-actions general-defaults-actions">
                   <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>
                     {saving ? t("保存中…") : t("保存默认值")}
                   </button>
                 </div>
               </div>
-            </div>
+            </section>
 
-            <div className="card">
-              <h3>{t("本地数据")}</h3>
-              <div className="kv">
-                <span className="k">{t("数据目录")}</span>
-                <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <code style={{ color: "var(--text-subtle)" }}>{bootstrap?.home}</code>
-                  <button className="ghost-button" onClick={() => bootstrap && window.agenta?.openPath(bootstrap.home)}>
-                    {t("打开")}
-                  </button>
-                </span>
-                <span className="k">{t("版本")}</span>
-                <span>{bootstrap?.appVersion}</span>
-                <span className="k">{t("连接")}</span>
-                <span>agentad · 127.0.0.1</span>
-              </div>
-              <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-                <button className="ghost-button" onClick={() => void seedDemo()}>
-                  {t("载入演示数据")}
-                </button>
-                <button className="ghost-button danger" onClick={() => setConfirmReset(true)}>
-                  {t("重置本地数据…")}
-                </button>
-              </div>
+            <div className="general-settings-panel">
+              <RuntimeSettings runtimes={bootstrap?.runtimes ?? []} onDetect={() => void detectRuntimes()} />
+              <details className="general-settings-disclosure">
+                <summary>
+                  <span>{t("本地数据")}</span>
+                  <span className="general-settings-summary">{bootstrap?.appVersion}</span>
+                </summary>
+                <div className="general-settings-disclosure-body">
+                  <dl className="general-settings-data">
+                    <dt>{t("数据目录")}</dt>
+                    <dd className="general-data-path">
+                      <code>{bootstrap?.home}</code>
+                      <button className="ghost-button" onClick={() => bootstrap && window.agenta?.openPath(bootstrap.home)}>
+                        {t("打开")}
+                      </button>
+                    </dd>
+                    <dt>{t("版本")}</dt>
+                    <dd>{bootstrap?.appVersion}</dd>
+                    <dt>{t("连接")}</dt>
+                    <dd>agentad · 127.0.0.1</dd>
+                  </dl>
+                  <div className="general-settings-actions">
+                    <button className="ghost-button" onClick={() => void seedDemo()}>{t("载入演示数据")}</button>
+                    <button className="ghost-button danger" onClick={() => setConfirmReset(true)}>
+                      {t("重置本地数据…")}
+                    </button>
+                  </div>
+                </div>
+              </details>
             </div>
-          </>
+          </div>
         ) : null}
 
         {section === "workspaces" ? (

@@ -14,17 +14,19 @@ import { InboxView } from "./InboxView";
 import { AgentsView } from "./AgentsView";
 import { GroupsView } from "./GroupsView";
 import { SettingsView } from "./SettingsView";
+import { AppearanceSettings } from "./InterfaceSettings";
 import { SessionsView } from "./SessionsView";
 import { QuickCapture } from "./QuickCapture";
 import { ChoiceSelect } from "./ChoiceControls";
 
 const settingsTabs = [
-  { id: "general", label: "通用" },
-  { id: "agents", label: "Agent 库" },
-  { id: "groups", label: "小组" },
-  { id: "workspaces", label: "工作区" },
-  { id: "routing", label: "路由规则" },
-  { id: "sources", label: "来源" },
+  { id: "general", label: "通用", icon: "settings" },
+  { id: "appearance", label: "外观", icon: "appearance" },
+  { id: "agents", label: "Agent 库", icon: "agent" },
+  { id: "groups", label: "小组", icon: "team" },
+  { id: "workspaces", label: "工作区", icon: "folder" },
+  { id: "routing", label: "路由规则", icon: "routing" },
+  { id: "sources", label: "来源", icon: "inbox" },
 ] as const;
 
 const todoLayouts = [
@@ -319,11 +321,15 @@ export function MainWindow() {
       <div className="titlebar" inert={captureMode === "todo"}>
         <span className="brand">Agenta</span>
         <div className="titlebar-spacer" />
-        <button className="titlebar-capture" onClick={openCapture}>
-          {t("快速录入") + " "} <kbd>⌥ Space</kbd>
-        </button>
-        {!todoView ? (
-          <button className="primary-button" onClick={() => setCaptureMode("todo")}>{t("新建 Todo")}</button>
+        {view !== "settings" ? (
+          <>
+            <button className="titlebar-capture" onClick={openCapture}>
+              {t("快速录入") + " "} <kbd>⌥ Space</kbd>
+            </button>
+            {!todoView ? (
+              <button className="primary-button" onClick={() => setCaptureMode("todo")}>{t("新建 Todo")}</button>
+            ) : null}
+          </>
         ) : null}
       </div>
 
@@ -347,7 +353,7 @@ export function MainWindow() {
                 <span aria-hidden="true">←</span>
                 {t("返回")}
               </button>
-              <div className="side-section">{t("设置")}</div>
+              <div className="settings-nav-heading">{t("设置")}</div>
               {settingsTabs.map((tab) => (
                 <button
                   key={tab.id}
@@ -355,7 +361,8 @@ export function MainWindow() {
                   aria-current={settingsTab === tab.id ? "page" : undefined}
                   onClick={() => setSettingsTab(tab.id)}
                 >
-                  {t(tab.label)}
+                  <span className="side-icon" data-icon={tab.icon} aria-hidden="true" />
+                  <span>{t(tab.label)}</span>
                 </button>
               ))}
             </nav>
@@ -366,6 +373,7 @@ export function MainWindow() {
         {view === "settings" ? (
           settingsTab === "agents" ? <AgentsView />
             : settingsTab === "groups" ? <GroupsView />
+            : settingsTab === "appearance" ? <AppearanceSettings />
             : <SettingsView key={settingsTab} section={settingsTab} />
         ) : null}
         {view === "sessions" ? (

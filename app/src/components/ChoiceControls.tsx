@@ -1,7 +1,7 @@
 import { t } from "../lib/i18n";
 import { useId, type AriaAttributes } from "react";
 
-type ControlProps = Pick<AriaAttributes, "aria-label" | "aria-labelledby"> & {
+type ControlProps = Pick<AriaAttributes, "aria-label" | "aria-labelledby" | "aria-describedby"> & {
   className?: string;
   disabled?: boolean;
   id?: string;
