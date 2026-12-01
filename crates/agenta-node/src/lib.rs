@@ -166,25 +166,27 @@ impl WorktreeManager {
             diff = git_ok(cwd, &["diff", "--"]).await.unwrap_or_default();
         }
 
-        for line in status.lines() {
-            let Some(file) = line.strip_prefix("?? ") else {
-                continue;
-            };
-            let file = file.trim();
-            if file.is_empty() {
-                continue;
-            }
+        // Porcelain status can collapse an entire directory into a single row
+        // and quote filenames. Read the exact untracked paths for review.
+        let untracked = git_ok(cwd, &["ls-files", "--others", "--exclude-standard", "-z"])
+            .await
+            .unwrap_or_default();
+        for file in untracked.split_terminator('\0') {
             if let Ok(output) =
                 git_allow_failure(cwd, &["diff", "--no-index", "--", "/dev/null", file]).await
             {
                 let text = String::from_utf8_lossy(&output.stdout);
                 if !text.trim().is_empty() {
+                    if !diff.is_empty() && !diff.ends_with('\n') {
+                        diff.push('\n');
+                    }
                     diff.push_str(&text);
                 }
             }
-            if !stat.contains(file) {
-                stat.push_str(&format!("?? {file}\n"));
+            if !stat.is_empty() && !stat.ends_with('\n') {
+                stat.push('\n');
             }
+            stat.push_str(&format!("?? {file}\n"));
         }
 
         let remote = match workspace {
@@ -1027,7 +1029,16 @@ mod tests {
         git_ok(&repo, &["commit", "-am", "advance base"])
             .await
             .unwrap();
-        tokio::fs::write(Path::new(&info.path).join("new.txt"), "new\n")
+        let worktree = Path::new(&info.path);
+        tokio::fs::write(worktree.join("staged.txt"), "staged\n")
+            .await
+            .unwrap();
+        git_ok(worktree, &["add", "staged.txt"]).await.unwrap();
+        let untracked = "test cases/新 fixture.txt";
+        tokio::fs::create_dir(worktree.join("test cases"))
+            .await
+            .unwrap();
+        tokio::fs::write(worktree.join(untracked), "new\n")
             .await
             .unwrap();
 
@@ -1062,7 +1073,18 @@ mod tests {
         assert_eq!(diff.ahead_commits, 0);
         assert_eq!(diff.base_branch.as_deref(), Some("main"));
         assert!(!diff.diff.contains("README.md"));
-        assert!(diff.diff.contains("new.txt"));
+        assert!(diff
+            .stat
+            .lines()
+            .any(|line| line == format!("?? {untracked}")));
+        assert_eq!(
+            diff.diff
+                .lines()
+                .filter(|line| line.starts_with("diff --git "))
+                .count(),
+            2
+        );
+        assert!(diff.diff.contains("fixture.txt"));
         assert!(diff.diff.contains("+new"));
 
         // Finishing commits the session even when a dirty base blocks the merge.
@@ -1075,14 +1097,14 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("主仓库有未提交改动"));
-        assert!(!repo.join("new.txt").exists());
+        assert!(!repo.join(untracked).exists());
         tokio::fs::remove_file(local_draft).await.unwrap();
 
         let committed = manager.diff(&session, Some(&workspace)).await.unwrap();
         assert!(committed.clean);
         assert!(committed.has_changes);
         assert_eq!(committed.ahead_commits, 1);
-        assert!(committed.stat.contains("new.txt"));
+        assert!(committed.stat.contains("fixture.txt"));
         assert!(committed.diff.contains("+new"));
         assert!(!committed.stat.contains("README.md"));
         assert!(!committed.diff.contains("README.md"));
@@ -1094,7 +1116,7 @@ mod tests {
         assert!(result.merged);
         assert_eq!(result.mode, "merge");
         assert!(!result.pushed);
-        assert!(repo.join("new.txt").exists());
+        assert!(repo.join(untracked).exists());
         let merged_diff = manager.diff(&session, Some(&workspace)).await.unwrap();
         assert!(merged_diff.clean);
         assert!(!merged_diff.has_changes);
