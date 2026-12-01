@@ -20,6 +20,8 @@ async fn fixture() -> AppState {
         worktrees: WorktreeManager::new(&home),
         broadcast_tx: broadcast::channel(32).0,
         sources: Default::default(),
+        lark_setup: Default::default(),
+        lark_bindings: Default::default(),
         source_manager: Default::default(),
         source_event_tx,
         source_status_tx,

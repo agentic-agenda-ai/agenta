@@ -704,8 +704,81 @@ pub async fn dispatch(
             });
             to_value(bootstrap)
         }
+        "lark.listBots" => {
+            let mut result = LarkProfiles {
+                available: false,
+                profiles: Vec::new(),
+                error: None,
+            };
+            if let Some(cli) = crate::state::find_lark_cli() {
+                result.available = true;
+                match crate::feishu::profiles(&cli).await {
+                    Ok(profiles) => {
+                        let agents = state.store.list_agents().await.map_err(internal)?;
+                        result.profiles = profiles
+                            .iter()
+                            .cloned()
+                            .map(|mut profile| {
+                                if let Some(agent) = crate::feishu::bound_agent(
+                                    &profiles,
+                                    &agents,
+                                    &profile.name,
+                                    "",
+                                ) {
+                                    profile.bound_agent_id = Some(agent.id.clone());
+                                    profile.bound_agent_name = Some(agent.name.clone());
+                                }
+                                profile
+                            })
+                            .collect();
+                    }
+                    Err(error) => result.error = Some(error.to_string()),
+                }
+            }
+            to_value(result)
+        }
+        "lark.startSetup" => {
+            #[derive(serde::Deserialize)]
+            struct SetupParams {
+                profile: Option<String>,
+            }
+            let input: SetupParams = parse(params)?;
+            let cli = crate::state::find_lark_cli()
+                .ok_or_else(|| invalid_params("本机未找到飞书 CLI"))?;
+            if let Some(profile) = &input.profile {
+                let profiles = crate::feishu::profiles(&cli).await.map_err(internal)?;
+                if !profiles.iter().any(|item| &item.name == profile) {
+                    return Err(invalid_params("本机找不到这个飞书 Bot，请刷新列表"));
+                }
+            }
+            let progress = state
+                .lark_setup
+                .start(cli, input.profile)
+                .await
+                .map_err(internal)?;
+            to_value(progress)
+        }
+        "lark.setupStatus" | "lark.cancelSetup" => {
+            #[derive(serde::Deserialize)]
+            struct SetupId {
+                id: String,
+            }
+            let input: SetupId = parse(params)?;
+            if method == "lark.cancelSetup" {
+                state.lark_setup.cancel(&input.id).await;
+                Ok(json!({"ok": true}))
+            } else {
+                let progress = state
+                    .lark_setup
+                    .status(&input.id)
+                    .await
+                    .ok_or_else(|| not_found("飞书授权流程已结束，请重新发起"))?;
+                to_value(progress)
+            }
+        }
         "agent.updateBot" => {
             let params: UpdateAgentBotParams = parse(params)?;
+            let _binding = state.lark_bindings.lock().await;
             let mut agent = state
                 .store
                 .get_agent(&params.agent_id)
@@ -713,23 +786,41 @@ pub async fn dispatch(
                 .map_err(internal)?
                 .ok_or_else(|| not_found("Agent 不存在"))?;
             if let Some(mut bot) = params.bot {
-                if bot.lark_profile.trim().is_empty() {
-                    return Err(invalid_params("飞书 Bot profile 不能为空"));
+                bot.lark_profile = bot.lark_profile.trim().to_string();
+                if bot.lark_profile.is_empty() {
+                    return Err(invalid_params("请选择飞书 Bot"));
+                }
+                let cli = crate::state::find_lark_cli();
+                if agent
+                    .bot
+                    .as_ref()
+                    .is_none_or(|previous| previous.lark_profile.trim() != bot.lark_profile)
+                {
+                    let agents = state.store.list_agents().await.map_err(internal)?;
+                    let profiles = match &cli {
+                        Some(cli) => crate::feishu::profiles(cli).await.unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    if let Some(bound) =
+                        crate::feishu::bound_agent(&profiles, &agents, &bot.lark_profile, &agent.id)
+                    {
+                        return Err(conflict(format!("这个飞书 Bot 已绑定到 {}", bound.name)));
+                    }
                 }
                 if bot
                     .owner_open_id
                     .as_deref()
                     .is_none_or(|owner| owner.trim().is_empty())
                 {
-                    let owner = match crate::state::find_lark_cli() {
+                    let owner = match &cli {
                         Some(cli) => {
-                            agenta_source::lark::whoami_open_id(&cli, bot.lark_profile.trim()).await
+                            agenta_source::lark::whoami_open_id(cli, &bot.lark_profile).await
                         }
                         None => None,
                     };
                     let Some(owner) = owner else {
                         return Err(invalid_params(
-                            "无法自动获取飞书 owner_open_id，请手动填写 ownerOpenId",
+                            "找不到接收账号，请先完成飞书授权，或在高级配置中指定接收人。",
                         ));
                     };
                     bot.owner_open_id = Some(owner);

@@ -420,7 +420,7 @@ pub async fn whoami_open_id(cli: &Path, profile: &str) -> Option<String> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         Command::new(cli)
-            .args(["--profile", profile, "whoami"])
+            .args(["--profile", profile, "whoami", "--as", "user"])
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),
@@ -432,11 +432,19 @@ pub async fn whoami_open_id(cli: &Path, profile: &str) -> Option<String> {
         return None;
     }
     let value: Value = serde_json::from_slice(&output.stdout).ok()?;
+    if value
+        .get("identity")
+        .and_then(Value::as_str)
+        .is_some_and(|identity| identity != "user")
+    {
+        return None;
+    }
     value
         .get("onBehalfOf")
         .and_then(|value| value.get("openId"))
         .or_else(|| value.get("openId"))
         .and_then(Value::as_str)
+        .filter(|open_id| open_id.starts_with("ou_"))
         .map(ToString::to_string)
 }
 

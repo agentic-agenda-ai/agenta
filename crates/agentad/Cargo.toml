@@ -18,6 +18,7 @@ agenta-runtime.workspace = true
 agenta-source.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+base64 = "0.22"
 chrono.workspace = true
 dirs.workspace = true
 futures.workspace = true

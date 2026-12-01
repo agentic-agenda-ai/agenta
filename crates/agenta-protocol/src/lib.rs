@@ -187,6 +187,50 @@ pub struct BotBinding {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct LarkProfile {
+    pub name: String,
+    pub app_id: String,
+    pub brand: String,
+    pub user: Option<String>,
+    pub authorized: bool,
+    pub bound_agent_id: Option<Id>,
+    pub bound_agent_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LarkProfiles {
+    pub available: bool,
+    pub profiles: Vec<LarkProfile>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum LarkSetupStatus {
+    Starting,
+    Waiting,
+    Complete,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LarkSetup {
+    pub id: Id,
+    pub profile: String,
+    pub status: LarkSetupStatus,
+    pub url: Option<String>,
+    pub qr_code: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct Agent {
     pub id: Id,
     pub name: String,

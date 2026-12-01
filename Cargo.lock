@@ -104,6 +104,7 @@ dependencies = [
  "agenta-source",
  "anyhow",
  "axum",
+ "base64",
  "chrono",
  "dirs",
  "futures",
