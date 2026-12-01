@@ -66,6 +66,7 @@ export function TodoDetail({
   const [diffNonce, setDiffNonce] = useState(0);
   const [confirmMerge, setConfirmMerge] = useState(false);
   const [finishing, setFinishing] = useState(false);
+  const [finishResult, setFinishResult] = useState<SessionFinishResult | null>(null);
   const composeRef = useRef<HTMLTextAreaElement | null>(null);
 
   const sessions = useMemo(
@@ -223,7 +224,11 @@ export function TodoDetail({
         sessionId: activeSession.id,
       });
       setConfirmMerge(false);
-      toast(result.message, result.merged ? "success" : "info");
+      setFinishResult(result);
+      toast(
+        result.message,
+        result.mode === "manual" ? "warning" : result.merged || result.mode === "pr" ? "success" : "info",
+      );
       setDiffNonce((value) => value + 1);
       await refresh();
     } catch {
@@ -231,6 +236,14 @@ export function TodoDetail({
     } finally {
       setFinishing(false);
     }
+  }
+
+  function openLink(url: string) {
+    if (window.agenta?.openExternal) {
+      void window.agenta.openExternal(url);
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
   }
 
   function onComposeKey(event: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -518,6 +531,12 @@ export function TodoDetail({
                     <span>{diff.branch ?? "—"}</span>
                     <span className="k">基线</span>
                     <span>{diff.baseBranch ?? "—"}</span>
+                    <span className="k">远端</span>
+                    <span title={diff.remote ?? undefined}>
+                      {diff.remote
+                        ? `${diff.github ? "GitHub" : "其他远端"} · ${diff.ghAvailable ? "gh 已安装" : "gh 未安装"}`
+                        : "本地仓库"}
+                    </span>
                     <span className="k">状态</span>
                     <span>{diff.clean ? "没有未提交变更" : "有未提交变更"}</span>
                   </div>
@@ -541,7 +560,15 @@ export function TodoDetail({
                     disabled={diff.clean || finishing}
                     onClick={() => setConfirmMerge(true)}
                   >
-                    {finishing ? "合并中…" : `合并到 ${diff.baseBranch ?? "主分支"}`}
+                    {finishing
+                      ? diff.github
+                        ? "处理中…"
+                        : "合并中…"
+                      : diff.github
+                        ? diff.ghAvailable
+                          ? "创建 PR"
+                          : "推送分支"
+                        : `合并到 ${diff.baseBranch ?? "主分支"}`}
                   </button>
                   <button className="ghost-button" onClick={() => setDiffNonce((value) => value + 1)}>
                     刷新
@@ -570,7 +597,13 @@ export function TodoDetail({
 
       {confirmMerge && diff ? (
         <Modal
-          title={`合并到 ${diff.baseBranch ?? "主分支"}`}
+          title={
+            diff.github
+              ? diff.ghAvailable
+                ? "创建 GitHub PR"
+                : "推送分支"
+              : `合并到 ${diff.baseBranch ?? "主分支"}`
+          }
           onClose={() => setConfirmMerge(false)}
           footer={
             <>
@@ -578,14 +611,87 @@ export function TodoDetail({
                 取消
               </button>
               <button className="primary-button" disabled={finishing} onClick={() => void merge()}>
-                {finishing ? "合并中…" : "确认合并"}
+                {finishing
+                  ? "处理中…"
+                  : diff.github
+                    ? diff.ghAvailable
+                      ? "确认创建"
+                      : "确认推送"
+                    : "确认合并"}
               </button>
             </>
           }
         >
           <div style={{ lineHeight: 1.65 }}>
-            会把会话 worktree 里的改动提交到 <code>{diff.branch}</code>，再合并到{" "}
-            <code>{diff.baseBranch}</code>。主仓库必须干净且停在基线分支。
+            {diff.github ? (
+              <>
+                会把会话 worktree 里的改动提交到 <code>{diff.branch}</code>，推送到{" "}
+                <code>origin</code>
+                {diff.ghAvailable
+                  ? "，然后用 gh 创建 PR。"
+                  : "。当前没有安装 gh，推送后会给出 compare 链接，由你手动创建 PR。"}
+                不会直接改动 <code>{diff.baseBranch ?? "主分支"}</code>。
+              </>
+            ) : (
+              <>
+                会把会话 worktree 里的改动提交到 <code>{diff.branch}</code>，再合并到{" "}
+                <code>{diff.baseBranch}</code>。主仓库必须干净且停在基线分支。
+              </>
+            )}
+          </div>
+        </Modal>
+      ) : null}
+
+      {finishResult ? (
+        <Modal
+          title={
+            finishResult.mode === "pr"
+              ? "PR 已创建"
+              : finishResult.mode === "manual"
+                ? "分支已处理"
+                : "合并完成"
+          }
+          onClose={() => setFinishResult(null)}
+          footer={
+            <>
+              {finishResult.prUrl ? (
+                <button
+                  className="primary-button"
+                  onClick={() => openLink(finishResult.prUrl!)}
+                >
+                  打开链接
+                </button>
+              ) : null}
+              <button className="ghost-button" onClick={() => setFinishResult(null)}>
+                关闭
+              </button>
+            </>
+          }
+        >
+          <div style={{ lineHeight: 1.65 }}>
+            <p>{finishResult.message}</p>
+            {finishResult.prUrl ? (
+              <div className="card">
+                <div className="step-sub">PR / Compare 链接</div>
+                <a
+                  href={finishResult.prUrl}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    if (finishResult.prUrl) openLink(finishResult.prUrl);
+                  }}
+                >
+                  {finishResult.prUrl}
+                </a>
+              </div>
+            ) : null}
+            <div className="kv" style={{ marginTop: 10 }}>
+              <span className="k">分支</span>
+              <span>{finishResult.branch ?? "—"}</span>
+              <span className="k">基线</span>
+              <span>{finishResult.baseBranch ?? "—"}</span>
+              <span className="k">已推送</span>
+              <span>{finishResult.pushed ? "是" : "否"}</span>
+            </div>
           </div>
         </Modal>
       ) : null}

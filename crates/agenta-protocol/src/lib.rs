@@ -1028,6 +1028,9 @@ pub struct SessionDiff {
     pub path: String,
     pub branch: Option<String>,
     pub base_branch: Option<String>,
+    pub remote: Option<String>,
+    pub github: bool,
+    pub gh_available: bool,
     pub clean: bool,
     pub status: String,
     pub stat: String,
@@ -1046,9 +1049,17 @@ pub struct SessionFinishParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionFinishResult {
     pub merged: bool,
+    /// `merge` for a local merge, `pr` when a GitHub PR was created, and
+    /// `manual` when the branch was pushed but the user needs to open the
+    /// compare URL (for example when `gh` is not installed).
+    pub mode: String,
+    pub pushed: bool,
     pub commit: Option<String>,
     pub branch: Option<String>,
     pub base_branch: Option<String>,
+    pub remote: Option<String>,
+    pub pr_url: Option<String>,
+    pub pr_number: Option<u64>,
     pub message: String,
 }
 

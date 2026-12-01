@@ -163,11 +163,24 @@ impl WorktreeManager {
             }
         }
 
+        let remote = match workspace {
+            Some(workspace) => match workspace.git_remote.clone() {
+                Some(remote) => Some(remote),
+                None => remote_url(Path::new(&workspace.path)).await,
+            },
+            None => None,
+        };
+        let github = remote.as_deref().map(is_github_remote).unwrap_or(false);
+        let gh_available = github && gh_available().await;
+
         Ok(SessionDiff {
             session_id: session.id.clone(),
             path: path.to_string(),
             branch: session.branch.clone(),
             base_branch: workspace.and_then(|workspace| workspace.default_branch.clone()),
+            remote,
+            github,
+            gh_available,
             clean,
             status,
             stat,
@@ -220,6 +233,15 @@ impl WorktreeManager {
             Some(base) => base,
             None => git_ok(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await?,
         };
+
+        let remote = match workspace.git_remote.clone() {
+            Some(remote) => Some(remote),
+            None => remote_url(repo).await,
+        };
+        if let Some(remote) = remote.filter(|remote| is_github_remote(remote)) {
+            return finish_github(cwd, &remote, &base, &branch, todo, commit).await;
+        }
+
         let current = git_ok(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
         if current.trim() != base {
             return Err(anyhow!(
@@ -238,9 +260,14 @@ impl WorktreeManager {
         if count.trim() == "0" {
             return Ok(SessionFinishResult {
                 merged: false,
+                mode: "merge".to_string(),
+                pushed: false,
                 commit,
                 branch: Some(branch),
                 base_branch: Some(base),
+                remote: None,
+                pr_url: None,
+                pr_number: None,
                 message: "没有可合并的提交".to_string(),
             });
         }
@@ -259,9 +286,14 @@ impl WorktreeManager {
 
         Ok(SessionFinishResult {
             merged: true,
+            mode: "merge".to_string(),
+            pushed: false,
             commit,
             branch: Some(branch),
             base_branch: Some(base.clone()),
+            remote: None,
+            pr_url: None,
+            pr_number: None,
             message: format!("已合并到 {base}"),
         })
     }
@@ -410,6 +442,205 @@ async fn git_allow_failure(cwd: &Path, args: &[&str]) -> Result<Output> {
         .with_context(|| format!("git {} 失败：{}", args.join(" "), cwd.display()))
 }
 
+async fn remote_url(repo: &Path) -> Option<String> {
+    git_ok(repo, &["remote", "get-url", "origin"])
+        .await
+        .ok()
+        .map(|remote| remote.trim().to_string())
+        .filter(|remote| !remote.is_empty())
+}
+
+fn is_github_remote(remote: &str) -> bool {
+    remote.contains("github.com")
+}
+
+fn github_slug(remote: &str) -> Option<(String, String)> {
+    let trimmed = remote.trim().trim_end_matches(".git");
+    let path = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("ssh://git@github.com/") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://github.com/") {
+        rest
+    } else {
+        return None;
+    };
+    let mut parts = path.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
+fn compare_url(remote: &str, base: &str, branch: &str) -> Option<String> {
+    let (owner, repo) = github_slug(remote)?;
+    Some(format!(
+        "https://github.com/{owner}/{repo}/compare/{base}...{branch}?expand=1"
+    ))
+}
+
+async fn gh_available() -> bool {
+    tokio::process::Command::new("gh")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn pr_body(todo: Option<&Todo>) -> String {
+    let mut body = String::new();
+    if let Some(todo) = todo {
+        if !todo.description.trim().is_empty() {
+            body.push_str(todo.description.trim());
+            body.push_str("\n\n");
+        }
+        if !todo.done_when.trim().is_empty() {
+            body.push_str("完成标准：");
+            body.push_str(todo.done_when.trim());
+            body.push_str("\n\n");
+        }
+        if let Some(source) = &todo.source {
+            if source.kind == agenta_protocol::SourceKind::Github {
+                if let Some(external_id) = source.external_id.as_deref() {
+                    let number = external_id
+                        .trim_start_matches('#')
+                        .trim_start_matches("issue-")
+                        .trim_start_matches("pr-");
+                    if number.chars().all(|ch| ch.is_ascii_digit()) && !number.is_empty() {
+                        body.push_str(&format!("Fixes #{number}\n\n"));
+                    }
+                }
+                if let Some(url) = source.url.as_deref() {
+                    body.push_str(&format!("来源：{url}\n"));
+                }
+            }
+        }
+    }
+    body.push_str("由 Agenta 自动创建。");
+    body
+}
+
+async fn finish_github(
+    cwd: &Path,
+    remote: &str,
+    base: &str,
+    branch: &str,
+    todo: Option<&Todo>,
+    commit: Option<String>,
+) -> Result<SessionFinishResult> {
+    let title = todo
+        .map(|todo| todo.title.as_str())
+        .unwrap_or("Agenta session changes");
+    let manual_url = compare_url(remote, base, branch);
+    let range = format!("{base}..{branch}");
+    let count = git_ok(cwd, &["rev-list", "--count", &range]).await?;
+    if count.trim() == "0" {
+        return Ok(SessionFinishResult {
+            merged: false,
+            mode: "manual".to_string(),
+            pushed: false,
+            commit,
+            branch: Some(branch.to_string()),
+            base_branch: Some(base.to_string()),
+            remote: Some(remote.to_string()),
+            pr_url: manual_url,
+            pr_number: None,
+            message: "没有可推送的提交".to_string(),
+        });
+    }
+
+    let push = git_allow_failure(cwd, &["push", "-u", "origin", branch]).await?;
+    if !push.status.success() {
+        let stderr = String::from_utf8_lossy(&push.stderr).trim().to_string();
+        return Ok(SessionFinishResult {
+            merged: false,
+            mode: "manual".to_string(),
+            pushed: false,
+            commit,
+            branch: Some(branch.to_string()),
+            base_branch: Some(base.to_string()),
+            remote: Some(remote.to_string()),
+            pr_url: manual_url,
+            pr_number: None,
+            message: format!("分支还没有推送（{stderr}）。可以手动 push 后再用下面的链接创建 PR。"),
+        });
+    }
+
+    if !gh_available().await {
+        return Ok(SessionFinishResult {
+            merged: false,
+            mode: "manual".to_string(),
+            pushed: true,
+            commit,
+            branch: Some(branch.to_string()),
+            base_branch: Some(base.to_string()),
+            remote: Some(remote.to_string()),
+            pr_url: manual_url,
+            pr_number: None,
+            message: "分支已推送。未安装 gh，打开链接创建 PR。".to_string(),
+        });
+    }
+
+    let slug = github_slug(remote).unwrap_or_default();
+    let repo_arg = format!("{}/{}", slug.0, slug.1);
+    let body = pr_body(todo);
+    let output = tokio::process::Command::new("gh")
+        .args([
+            "pr", "create", "--repo", &repo_arg, "--base", base, "--head", branch, "--title",
+            title, "--body", &body,
+        ])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("运行 gh pr create 失败")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Ok(SessionFinishResult {
+            merged: false,
+            mode: "manual".to_string(),
+            pushed: true,
+            commit,
+            branch: Some(branch.to_string()),
+            base_branch: Some(base.to_string()),
+            remote: Some(remote.to_string()),
+            pr_url: manual_url,
+            pr_number: None,
+            message: format!("分支已推送，但 gh 创建 PR 失败：{stderr}"),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let pr_url = stdout
+        .lines()
+        .find(|line| line.trim().starts_with("https://github.com/"))
+        .map(|line| line.trim().to_string())
+        .or_else(|| manual_url.clone());
+    let pr_number = pr_url
+        .as_deref()
+        .and_then(|url| url.split("/pull/").nth(1))
+        .and_then(|rest| rest.split(|ch: char| !ch.is_ascii_digit()).next())
+        .and_then(|number| number.parse::<u64>().ok());
+    Ok(SessionFinishResult {
+        merged: false,
+        mode: "pr".to_string(),
+        pushed: true,
+        commit,
+        branch: Some(branch.to_string()),
+        base_branch: Some(base.to_string()),
+        remote: Some(remote.to_string()),
+        pr_url,
+        pr_number,
+        message: "已创建 GitHub PR".to_string(),
+    })
+}
+
 fn short_id(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -452,6 +683,178 @@ mod tests {
             "qwen3-235b-h20-tpot-15"
         );
         assert_eq!(slugify("中文标题"), "todo");
+    }
+
+    #[test]
+    fn parses_github_remotes() {
+        assert_eq!(
+            github_slug("git@github.com:acme/agenta.git"),
+            Some(("acme".to_string(), "agenta".to_string()))
+        );
+        assert_eq!(
+            github_slug("https://github.com/acme/agenta"),
+            Some(("acme".to_string(), "agenta".to_string()))
+        );
+        assert_eq!(
+            github_slug("ssh://git@github.com/acme/agenta.git"),
+            Some(("acme".to_string(), "agenta".to_string()))
+        );
+        assert_eq!(github_slug("git@gitlab.com:acme/agenta.git"), None);
+        assert_eq!(
+            compare_url("git@github.com:acme/agenta.git", "main", "agenta/fix"),
+            Some("https://github.com/acme/agenta/compare/main...agenta/fix?expand=1".to_string())
+        );
+    }
+
+    #[test]
+    fn pr_body_links_github_issue() {
+        use agenta_protocol::{SourceKind, SourceRef};
+        let mut todo = Todo::new("Fix issue");
+        todo.description = "Details".to_string();
+        todo.done_when = "Tests pass".to_string();
+        todo.source = Some(SourceRef {
+            kind: SourceKind::Github,
+            label: "issue".to_string(),
+            url: Some("https://github.com/acme/agenta/issues/42".to_string()),
+            external_id: Some("42".to_string()),
+            detail: None,
+        });
+        let body = pr_body(Some(&todo));
+        assert!(body.contains("Fixes #42"));
+        assert!(body.contains("Tests pass"));
+    }
+
+    #[tokio::test]
+    async fn github_finish_pushes_branch_without_gh() {
+        use agenta_protocol::{Effort, RuntimeKind, SessionStatus, Workspace, WorkspaceKind};
+        use chrono::Utc;
+
+        if gh_available().await {
+            // This test asserts the no-gh fallback. Do not risk creating a real
+            // PR in an environment where gh is installed and authenticated.
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("agenta-node-gh-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        let remote = root.join("remote.git");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        let bare = tokio::process::Command::new("git")
+            .args(["init", "--bare", remote.to_str().unwrap()])
+            .output()
+            .await
+            .unwrap();
+        assert!(bare.status.success());
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/agenta.git",
+            ],
+        ] {
+            let output = tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        }
+        // Route the fake GitHub URL to a local bare repository so the test can
+        // exercise the push path without network access.
+        let rewrite_target = remote.with_extension("");
+        let rewrite = format!("url.file://{}.insteadOf", rewrite_target.display());
+        let output = tokio::process::Command::new("git")
+            .args(["config", &rewrite, "https://github.com/acme/agenta"])
+            .current_dir(&repo)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+
+        tokio::fs::write(repo.join("README.md"), "hello\n")
+            .await
+            .unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "init"]] {
+            let output = tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        }
+
+        let workspace = Workspace {
+            id: "workspace".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            kind: WorkspaceKind::Repo,
+            git_remote: Some("https://github.com/acme/agenta".to_string()),
+            default_branch: Some("main".to_string()),
+            created_at: Utc::now(),
+        };
+        let todo = Todo::new("GitHub change");
+        let manager = WorktreeManager::new(&root);
+        let info = manager
+            .ensure(Some(&workspace), Some(&todo), "session-gh")
+            .await
+            .unwrap();
+        tokio::fs::write(Path::new(&info.path).join("new.txt"), "new\n")
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let session = Session {
+            id: "session-gh".to_string(),
+            todo_id: Some(todo.id.clone()),
+            agent_id: "agent".to_string(),
+            group_id: None,
+            membership_id: None,
+            workspace_id: Some(workspace.id.clone()),
+            worktree_path: Some(info.path.clone()),
+            branch: info.branch.clone(),
+            runtime: RuntimeKind::Fake,
+            model: "fake".to_string(),
+            effort: Effort::Low,
+            status: SessionStatus::WaitingInput,
+            title: "test".to_string(),
+            codex_thread_id: None,
+            turn_id: None,
+            pending_approval: None,
+            unread: false,
+            event_count: 0,
+            created_at: now,
+            updated_at: now,
+            last_event_at: None,
+        };
+
+        let diff = manager.diff(&session, Some(&workspace)).await.unwrap();
+        assert!(diff.github);
+        assert!(!diff.gh_available);
+        assert_eq!(
+            diff.remote.as_deref(),
+            Some("https://github.com/acme/agenta")
+        );
+
+        let result = manager
+            .finish(&session, &workspace, Some(&todo))
+            .await
+            .unwrap();
+        assert!(!result.merged);
+        assert_eq!(result.mode, "manual");
+        assert!(result.pushed, "{}", result.message);
+        assert!(result
+            .pr_url
+            .as_deref()
+            .unwrap_or_default()
+            .contains("/compare/main...agenta/"));
+
+        tokio::fs::remove_dir_all(&root).await.ok();
     }
 
     #[tokio::test]
@@ -542,6 +945,8 @@ mod tests {
             .await
             .unwrap();
         assert!(result.merged);
+        assert_eq!(result.mode, "merge");
+        assert!(!result.pushed);
         assert!(repo.join("new.txt").exists());
 
         tokio::fs::remove_dir_all(&root).await.ok();
