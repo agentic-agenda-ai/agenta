@@ -1,4 +1,15 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, dialog, shell, Menu } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  globalShortcut,
+  ipcMain,
+  dialog,
+  shell,
+  Menu,
+  Tray,
+  Notification,
+  nativeImage,
+} = require("electron");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -14,6 +25,13 @@ let captureWindow = null;
 let agentad = null;
 let agentPort = DEFAULT_PORT;
 let quitting = false;
+let tray = null;
+let lastBadges = { needsMe: 0, inbox: 0, running: 0, approvals: [] };
+let badgesInitialized = false;
+const notifiedApprovals = new Set();
+
+const TRAY_ICON =
+  "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAJklEQVR42mNgGKzgPw5MtkaiDaLIgP8k4lEDaGHAwKcDqiRl+gMAPZB7hbRsUn0AAAAASUVORK5CYII=";
 
 app.setName("Agenta");
 
@@ -175,6 +193,112 @@ function createMainWindow() {
   loadRenderer(mainWindow);
 }
 
+function showMain() {
+  if (!mainWindow) createMainWindow();
+  if (!mainWindow) return;
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function openTarget(target) {
+  showMain();
+  if (mainWindow) mainWindow.webContents.send("agenta:open-view", target);
+}
+
+function trayMenu() {
+  return Menu.buildFromTemplate([
+    { label: "打开 Agenta", click: showMain },
+    { label: "快速录入", accelerator: "Alt+Space", click: toggleCapture },
+    { type: "separator" },
+    {
+      label: `需要我 · ${lastBadges.needsMe}`,
+      enabled: lastBadges.needsMe > 0,
+      click: () => openTarget({ view: "needs_me" }),
+    },
+    {
+      label: `收件箱 · ${lastBadges.inbox}`,
+      enabled: lastBadges.inbox > 0,
+      click: () => openTarget({ view: "inbox" }),
+    },
+    {
+      label: `运行中 · ${lastBadges.running}`,
+      enabled: lastBadges.running > 0,
+      click: () => openTarget({ view: "sessions" }),
+    },
+    { type: "separator" },
+    { label: "退出 Agenta", role: "quit" },
+  ]);
+}
+
+function createTray() {
+  if (tray) return;
+  const icon = nativeImage.createFromDataURL(`data:image/png;base64,${TRAY_ICON}`);
+  if (process.platform === "darwin") icon.setTemplateImage(true);
+  tray = new Tray(icon);
+  tray.setToolTip("Agenta");
+  tray.on("click", showMain);
+  tray.on("right-click", () => tray?.popUpContextMenu(trayMenu()));
+}
+
+function updateTray(badges) {
+  lastBadges = badges;
+  if (!tray) return;
+  if (process.platform === "darwin") {
+    tray.setTitle(badges.needsMe > 0 ? String(badges.needsMe) : "");
+  }
+  const parts = [];
+  if (badges.needsMe > 0) parts.push(`${badges.needsMe} 件需要你`);
+  if (badges.inbox > 0) parts.push(`${badges.inbox} 条收件箱`);
+  if (badges.running > 0) parts.push(`${badges.running} 个会话运行中`);
+  tray.setToolTip(parts.length ? `Agenta · ${parts.join(" · ")}` : "Agenta");
+  if (process.platform === "darwin" && app.dock) {
+    app.dock.setBadge(badges.needsMe > 0 ? String(badges.needsMe) : "");
+  }
+}
+
+function notifyBadges(badges) {
+  const approvals = Array.isArray(badges.approvals) ? badges.approvals : [];
+  const currentIds = new Set(approvals.map((approval) => approval.id));
+  for (const id of notifiedApprovals) {
+    if (!currentIds.has(id)) notifiedApprovals.delete(id);
+  }
+
+  if (!badgesInitialized) {
+    badgesInitialized = true;
+    for (const approval of approvals) notifiedApprovals.add(approval.id);
+    lastBadges = badges;
+    return;
+  }
+
+  if (!Notification.isSupported() || mainWindow?.isFocused()) {
+    lastBadges = badges;
+    return;
+  }
+
+  const fresh = approvals.filter((approval) => !notifiedApprovals.has(approval.id));
+  for (const approval of fresh) {
+    notifiedApprovals.add(approval.id);
+    const notification = new Notification({
+      title: "Agent 等待批准",
+      body: approval.title || "打开 Agenta 处理这个审批。",
+    });
+    notification.on("click", () =>
+      openTarget({ view: "needs_me", sessionId: approval.sessionId }),
+    );
+    notification.show();
+  }
+
+  if (fresh.length === 0 && badges.needsMe > lastBadges.needsMe) {
+    const notification = new Notification({
+      title: `${badges.needsMe} 件事需要你`,
+      body: "打开 Agenta 查看需要你处理的 Todo。",
+    });
+    notification.on("click", () => openTarget({ view: "needs_me" }));
+    notification.show();
+  }
+  lastBadges = badges;
+}
+
 function createCaptureWindow() {
   captureWindow = new BrowserWindow({
     width: 780,
@@ -297,11 +421,26 @@ ipcMain.on("agenta:todo-created", (_event, todoId) => {
   }
   if (captureWindow) captureWindow.hide();
 });
-ipcMain.on("agenta:focus-main", () => {
-  if (mainWindow) {
-    mainWindow.show();
-    mainWindow.focus();
-  }
+ipcMain.on("agenta:focus-main", showMain);
+ipcMain.on("agenta:update-badges", (_event, badges) => {
+  if (!badges || typeof badges !== "object") return;
+  const safe = {
+    needsMe: Math.max(0, Number(badges.needsMe) || 0),
+    inbox: Math.max(0, Number(badges.inbox) || 0),
+    running: Math.max(0, Number(badges.running) || 0),
+    approvals: Array.isArray(badges.approvals)
+      ? badges.approvals
+          .filter((approval) => approval && typeof approval.id === "string")
+          .slice(0, 12)
+          .map((approval) => ({
+            id: approval.id,
+            sessionId: String(approval.sessionId || ""),
+            title: String(approval.title || ""),
+          }))
+      : [],
+  };
+  updateTray(safe);
+  notifyBadges(safe);
 });
 ipcMain.handle("agenta:open-external", async (_event, url) => {
   if (typeof url === "string" && /^https?:\/\//.test(url)) {
@@ -326,19 +465,21 @@ app.whenReady().then(async () => {
   buildMenu();
   await startAgentad();
   createMainWindow();
+  createTray();
   const registered = globalShortcut.register("Alt+Space", toggleCapture);
   if (!registered) {
     console.warn("Alt+Space 已被其他应用占用");
   }
-  app.on("activate", () => {
-    if (mainWindow) mainWindow.show();
-    else createMainWindow();
-  });
+  app.on("activate", showMain);
 });
 
 app.on("will-quit", () => {
   quitting = true;
   globalShortcut.unregisterAll();
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
   if (agentad) {
     agentad.kill("SIGTERM");
     agentad = null;

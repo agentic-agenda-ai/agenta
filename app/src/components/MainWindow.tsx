@@ -52,6 +52,44 @@ export function MainWindow() {
     return () => off?.();
   }, []);
 
+  useEffect(() => {
+    if (!bootstrap) return;
+    const approvals = bootstrap.sessions
+      .filter((session) => session.pendingApproval)
+      .map((session) => ({
+        id: session.pendingApproval!.id,
+        sessionId: session.id,
+        title: session.pendingApproval!.title,
+      }));
+    window.agenta?.updateBadges?.({
+      needsMe: bootstrap.todos.filter((todo) => todo.status === "needs_me").length,
+      inbox: bootstrap.inbox.filter(
+        (item) => !["archived", "converted", "replied"].includes(item.status),
+      ).length,
+      running: bootstrap.sessions.filter((session) =>
+        ["starting", "running", "waiting_approval"].includes(session.status),
+      ).length,
+      approvals,
+    });
+  }, [bootstrap]);
+
+  useEffect(() => {
+    const off = window.agenta?.onOpenView?.((target) => {
+      if (target.sessionId) {
+        const session = bootstrap?.sessions.find((entry) => entry.id === target.sessionId);
+        if (session) {
+          setView({ kind: "all" });
+          setLayout("list");
+          setSelectedTodoId(session.todoId);
+          setSelectedSessionId(session.id);
+          return;
+        }
+      }
+      setView({ kind: target.view });
+    });
+    return () => off?.();
+  }, [bootstrap]);
+
   if (!bootstrap) return null;
 
   function selectTodo(todo: Todo) {

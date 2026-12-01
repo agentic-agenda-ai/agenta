@@ -13,6 +13,12 @@ contextBridge.exposeInMainWorld("agenta", {
     return () => ipcRenderer.removeListener("agenta:todo-created", listener);
   },
   focusMain: () => ipcRenderer.send("agenta:focus-main"),
+  updateBadges: (badges) => ipcRenderer.send("agenta:update-badges", badges),
+  onOpenView: (callback) => {
+    const listener = (_event, target) => callback(target);
+    ipcRenderer.on("agenta:open-view", listener);
+    return () => ipcRenderer.removeListener("agenta:open-view", listener);
+  },
   openExternal: (url) => ipcRenderer.invoke("agenta:open-external", url),
   openPath: (target) => ipcRenderer.invoke("agenta:open-path", target),
   pickDirectory: () => ipcRenderer.invoke("agenta:pick-directory"),

@@ -1,5 +1,17 @@
 /// <reference types="vite/client" />
 
+interface AgentaBadges {
+  needsMe: number;
+  inbox: number;
+  running: number;
+  approvals: Array<{ id: string; sessionId: string; title: string }>;
+}
+
+type AgentaOpenTarget = {
+  view: "needs_me" | "inbox" | "sessions";
+  sessionId?: string;
+};
+
 interface AgentaBridge {
   getPort(): Promise<number>;
   isCapture(): Promise<boolean>;
@@ -9,6 +21,8 @@ interface AgentaBridge {
   notifyCreated(todoId: string): void;
   onTodoCreated(callback: (todoId: string) => void): () => void;
   focusMain(): void;
+  updateBadges(badges: AgentaBadges): void;
+  onOpenView(callback: (target: AgentaOpenTarget) => void): () => void;
   openExternal(url: string): Promise<void>;
   openPath(target: string): Promise<void>;
   pickDirectory(): Promise<string | null>;
