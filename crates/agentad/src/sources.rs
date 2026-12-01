@@ -196,7 +196,7 @@ fn source_ref(event: &SourceEvent) -> SourceRef {
     }
 }
 
-pub async fn reply_to_inbox(state: &AppState, item: &InboxItem, text: &str) -> Result<()> {
+pub async fn reply_to_inbox(item: &InboxItem, text: &str) -> Result<()> {
     let detail: Value = serde_json::from_str(item.source.detail.as_deref().unwrap_or("{}"))
         .unwrap_or_else(|_| json!({}));
     let message_id = detail
@@ -209,7 +209,6 @@ pub async fn reply_to_inbox(state: &AppState, item: &InboxItem, text: &str) -> R
         .context("这条收件箱消息没有 Bot profile")?;
     let cli = find_lark_cli().context("没有找到 lark-cli，无法回复飞书")?;
     lark::reply(&cli, profile, message_id, text).await?;
-    let _ = state;
     Ok(())
 }
 

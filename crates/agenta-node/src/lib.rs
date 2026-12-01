@@ -508,12 +508,25 @@ fn pr_body(todo: Option<&Todo>) -> String {
         if let Some(source) = &todo.source {
             if source.kind == agenta_protocol::SourceKind::Github {
                 if let Some(external_id) = source.external_id.as_deref() {
-                    let number = external_id
-                        .trim_start_matches('#')
-                        .trim_start_matches("issue-")
-                        .trim_start_matches("pr-");
-                    if number.chars().all(|ch| ch.is_ascii_digit()) && !number.is_empty() {
-                        body.push_str(&format!("Fixes #{number}\n\n"));
+                    // Only an issue is closed by this PR. A review request is
+                    // already a PR; do not emit `Fixes #N` for it.
+                    let issue_number = external_id
+                        .strip_prefix("issue-")
+                        .or_else(|| external_id.strip_prefix('#'))
+                        .or_else(|| {
+                            external_id
+                                .chars()
+                                .all(|ch| ch.is_ascii_digit())
+                                .then_some(external_id)
+                        });
+                    if let Some(number) = issue_number {
+                        if number.chars().all(|ch| ch.is_ascii_digit()) && !number.is_empty() {
+                            body.push_str(&format!("Fixes #{number}\n\n"));
+                        }
+                    } else if let Some(number) = external_id.strip_prefix("pr-") {
+                        if number.chars().all(|ch| ch.is_ascii_digit()) && !number.is_empty() {
+                            body.push_str(&format!("关联 PR #{number}\n\n"));
+                        }
                     }
                 }
                 if let Some(url) = source.url.as_deref() {

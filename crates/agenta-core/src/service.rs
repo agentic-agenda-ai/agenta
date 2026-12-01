@@ -1,9 +1,9 @@
 use agenta_protocol::{
     Agent, AgentPermissions, Bootstrap, CompleteOnboardingParams, CreateTodoParams, Effort, Group,
     InboxActionParams, InboxItem, InboxStatus, Machine, MatchKind, Membership, MembershipRole,
-    PlanStep, Priority, Quadrant, RouterRole, RouterRule, RuntimeInfo, RuntimeKind, SourceKind,
-    SourceRef, StepStatus, Todo, TodoStatus, TriageAction, TriageSuggestion, UpdateTodoParams,
-    Workspace, WorkspaceKind,
+    PlanStep, Priority, Quadrant, RouterRole, RouterRule, RuntimeInfo, RuntimeKind,
+    SessionEventKind, SessionStatus, SourceKind, SourceRef, StepStatus, Todo, TodoStatus,
+    TriageAction, TriageSuggestion, UpdateTodoParams, Workspace, WorkspaceKind,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration, Utc};
@@ -269,6 +269,68 @@ pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo
         todo.needs_me_reason = Some("等你处理".to_string());
     }
     store.save_todo(&todo).await?;
+    Ok(todo)
+}
+
+pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
+    let mut session = store
+        .get_session(session_id)
+        .await?
+        .ok_or_else(|| anyhow!("会话不存在：{session_id}"))?;
+    if session.status == SessionStatus::Archived {
+        return Err(anyhow!("已归档的会话不能升级成 Todo"));
+    }
+    if let Some(todo_id) = session.todo_id.as_deref() {
+        if let Some(todo) = store.get_todo(todo_id).await? {
+            return Ok(todo);
+        }
+    }
+
+    let events = store.list_events(session_id, None).await?;
+    let last_user_message = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == SessionEventKind::UserMessage)
+        .and_then(|event| event.text.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let title = if session.title.trim().is_empty() {
+        last_user_message
+            .and_then(|text| text.lines().next())
+            .map(|line| line.chars().take(80).collect::<String>())
+            .filter(|line| !line.trim().is_empty())
+            .unwrap_or_else(|| "从会话升级的 Todo".to_string())
+    } else {
+        session.title.trim().to_string()
+    };
+    let description = match last_user_message {
+        Some(text) => format!("由未归档会话升级。\n\n最后一条用户消息：\n{text}"),
+        None => "由未归档会话升级。".to_string(),
+    };
+
+    let todo = create_todo(
+        store,
+        CreateTodoParams {
+            title,
+            description: Some(description),
+            done_when: None,
+            status: Some(TodoStatus::Ready),
+            priority: Some(Priority::Medium),
+            quadrant: Some(Quadrant::NotUrgentImportant),
+            due_at: None,
+            group_id: session.group_id.clone(),
+            assignee_agent_id: Some(session.agent_id.clone()),
+            workspace_ids: session.workspace_id.clone().map(|id| vec![id]),
+            source: None,
+            tags: Some(vec!["会话升级".to_string()]),
+            parent_id: None,
+        },
+    )
+    .await?;
+
+    session.todo_id = Some(todo.id.clone());
+    session.updated_at = Utc::now();
+    store.save_session(&session).await?;
     Ok(todo)
 }
 
@@ -661,6 +723,54 @@ mod tests {
                 .unwrap()
                 .onboarded
         );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn promotes_a_standalone_session_into_a_todo() {
+        use agenta_protocol::{Session, SessionEvent, SessionStatus};
+        let dir = temp_dir("promote-session");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let now = Utc::now();
+        let session = Session {
+            id: new_id(),
+            todo_id: None,
+            agent_id: "agent-1".to_string(),
+            group_id: Some("group-1".to_string()),
+            membership_id: None,
+            workspace_id: None,
+            worktree_path: None,
+            branch: None,
+            runtime: RuntimeKind::Fake,
+            model: "fake-smart".to_string(),
+            effort: Effort::Medium,
+            status: SessionStatus::WaitingInput,
+            title: "独立会话".to_string(),
+            codex_thread_id: None,
+            turn_id: None,
+            pending_approval: None,
+            unread: false,
+            event_count: 0,
+            created_at: now,
+            updated_at: now,
+            last_event_at: None,
+        };
+        store.save_session(&session).await.unwrap();
+        let mut event = SessionEvent::new(&session.id, 1, SessionEventKind::UserMessage)
+            .text("帮我把这个会话变成 Todo");
+        store.append_event(&mut event).await.unwrap();
+
+        let todo = promote_session(&store, &session.id).await.unwrap();
+        assert_eq!(todo.title, "独立会话");
+        assert!(todo.description.contains("帮我把这个会话变成 Todo"));
+        assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(todo.group_id.as_deref(), Some("group-1"));
+        assert!(todo.tags.contains(&"会话升级".to_string()));
+
+        let updated = store.get_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(updated.todo_id.as_deref(), Some(todo.id.as_str()));
+        let again = promote_session(&store, &session.id).await.unwrap();
+        assert_eq!(again.id, todo.id);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

@@ -1,4 +1,4 @@
-import type { Session } from "../protocol";
+import type { Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { relativeTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { Avatar, EmptyState } from "./ui";
@@ -8,10 +8,21 @@ export function SessionsView({
 }: {
   onOpenTodo: (todoId: string, sessionId: string) => void;
 }) {
-  const { bootstrap } = useApp();
+  const { bootstrap, rpc, refresh, toast } = useApp();
   const sessions = (bootstrap?.sessions ?? [])
     .filter((session) => session.status !== "archived")
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  async function promote(session: Session) {
+    try {
+      const todo = await rpc<Todo>("session.promote", { sessionId: session.id });
+      await refresh();
+      toast("已升级成 Todo", "success");
+      onOpenTodo(todo.id, session.id);
+    } catch {
+      // handled by rpc
+    }
+  }
 
   return (
     <div className="page">
@@ -79,15 +90,18 @@ export function SessionsView({
                       <td>{session.eventCount}</td>
                       <td style={{ color: "#8a8a90" }}>{relativeTime(session.updatedAt)}</td>
                       <td>
-                        <button
-                          className="ghost-button"
-                          onClick={() => {
-                            if (session.todoId) onOpenTodo(session.todoId, session.id);
-                          }}
-                          disabled={!session.todoId}
-                        >
-                          打开
-                        </button>
+                        {session.todoId ? (
+                          <button
+                            className="ghost-button"
+                            onClick={() => onOpenTodo(session.todoId!, session.id)}
+                          >
+                            打开
+                          </button>
+                        ) : (
+                          <button className="ghost-button" onClick={() => void promote(session)}>
+                            升级成 Todo
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );

@@ -10,7 +10,7 @@ Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Age
 |---|---|---|
 | **M0 技术验证** | 基本完成 | Codex app-server 已打通（流式输出、审批、打断、worktree、事件回放）；DSH 通过 ACP 打通（流式输出、审批、打断、会话恢复能力已探测）；Antigravity 已接 ACP 桥接位，但官方 App 未暴露 ACP 入口；飞书 / GitHub 来源适配器已接入，缺 CLI 时优雅降级。能力矩阵见 [`docs/m0-capability-matrix.md`](docs/m0-capability-matrix.md)。 |
 | **M1 端到端骨架** | 可演示 | 首次启动配置 → 和默认 Agent 对话 → 建 Todo → Codex 在 worktree 里改文件 → 界面实时看到事件 → 标记完成。 |
-| **M2 Todo 可日用** | 部分完成 | 收件箱 / 需要我 / 今天、四象限 / 看板、⌥Space 快速录入、workspace / worktree、diff 审阅 + 本地合并 / GitHub PR、菜单栏计数 + 通知、飞书 Bot / GitHub 来源、SQLite 持久化已具备；未归档会话升级成 Todo、重启后会话恢复尚未实现。 |
+| **M2 Todo 可日用** | 部分完成 | 收件箱 / 需要我 / 今天、四象限 / 看板、⌥Space 快速录入、workspace / worktree、diff 审阅 + 本地合并 / GitHub PR、菜单栏计数 + 通知、飞书 Bot / GitHub 来源、未归档会话升级成 Todo、SQLite 持久化已具备；重启后会话恢复尚未实现。 |
 | **M3–M6** | 未开始 | Agent 与小组的完整编排、飞书 / GitHub、多机、周回顾等。 |
 
 当前版本是 **0.1.0 walking skeleton**，优先验证「控制面 / 执行节点分离 + 协议先行 + 假运行时开发」这条路线。
@@ -217,7 +217,7 @@ npm run build
 
 ## 下一步
 
-1. 未归档会话升级成 Todo，并补上会话恢复（daemon 重启后重新挂上 Codex / ACP thread）。
+1. 会话恢复：daemon 重启后重新挂上 Codex / ACP thread。
 2. 飞书交互卡片与审批回调；GitHub webhook / GitHub App。
 3. 多机执行节点与来源适配器下发。
 4. 周回顾和更完整的编排策略。

@@ -239,6 +239,21 @@ pub async fn dispatch(
                 .map_err(internal)?;
             to_value(result)
         }
+        "session.promote" => {
+            let params: SessionIdParams = parse(params)?;
+            let todo = service::promote_session(&state.store, &params.session_id)
+                .await
+                .map_err(internal)?;
+            let session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+            state.broadcast(ServerEvent::SessionUpserted { session });
+            to_value(todo)
+        }
         "session.archive" => {
             let params: SessionIdParams = parse(params)?;
             let mut session = state
@@ -309,7 +324,7 @@ pub async fn dispatch(
                     .map(str::trim)
                     .filter(|text| !text.is_empty())
                     .ok_or_else(|| invalid_params("回复内容不能为空"))?;
-                crate::sources::reply_to_inbox(state, &item, text)
+                crate::sources::reply_to_inbox(&item, text)
                     .await
                     .map_err(internal)?;
             }

@@ -98,11 +98,12 @@ export function MainWindow() {
   }
 
   function openTodo(todoId: string, sessionId: string) {
-    const todo = bootstrap?.todos.find((entry) => entry.id === todoId);
-    if (!todo) return;
+    // The caller may have just created the Todo (for example by promoting a
+    // standalone session) and this closure can still hold the pre-refresh
+    // bootstrap. Do not gate navigation on finding it here.
     setView({ kind: "all" });
     setLayout("list");
-    setSelectedTodoId(todo.id);
+    setSelectedTodoId(todoId);
     setSelectedSessionId(sessionId);
   }
 
