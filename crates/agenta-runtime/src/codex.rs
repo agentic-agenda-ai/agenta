@@ -803,15 +803,40 @@ pub async fn run(
     if !ctx.agent.system_prompt.trim().is_empty() {
         thread_params["developerInstructions"] = json!(ctx.agent.system_prompt);
     }
-    let thread = if let Some(native_id) = ctx.resume_session_id.clone() {
+    let (thread, resumed) = if let Some(native_id) = ctx.resume_session_id.clone() {
         let mut resume_params = thread_params.clone();
-        resume_params["threadId"] = json!(native_id);
+        resume_params["threadId"] = json!(native_id.clone());
         resume_params["excludeTurns"] = json!(true);
-        match client
-            .request(&mut msg_rx, "thread/resume", resume_params, &tx, &ctx)
-            .await
-        {
-            Ok(thread) => thread,
+        let first = client
+            .request(
+                &mut msg_rx,
+                "thread/resume",
+                resume_params.clone(),
+                &tx,
+                &ctx,
+            )
+            .await;
+        let resume = match first {
+            Err(error) if error.to_string().contains("archived") => {
+                // T3 Code unarchives and retries once; archived threads are
+                // otherwise reported as a plain resume failure.
+                let _ = client
+                    .request(
+                        &mut msg_rx,
+                        "thread/unarchive",
+                        json!({"threadId": native_id}),
+                        &tx,
+                        &ctx,
+                    )
+                    .await;
+                client
+                    .request(&mut msg_rx, "thread/resume", resume_params, &tx, &ctx)
+                    .await
+            }
+            other => other,
+        };
+        match resume {
+            Ok(thread) => (thread, true),
             Err(error) => {
                 simple_event(
                     &tx,
@@ -819,27 +844,33 @@ pub async fn run(
                     SessionEventKind::Notice,
                     format!("恢复 Codex 会话失败，已新建线程：{error:#}"),
                 );
-                client
-                    .request(
-                        &mut msg_rx,
-                        "thread/start",
-                        thread_params.clone(),
-                        &tx,
-                        &ctx,
-                    )
-                    .await?
+                (
+                    client
+                        .request(
+                            &mut msg_rx,
+                            "thread/start",
+                            thread_params.clone(),
+                            &tx,
+                            &ctx,
+                        )
+                        .await?,
+                    false,
+                )
             }
         }
     } else {
-        client
-            .request(
-                &mut msg_rx,
-                "thread/start",
-                thread_params.clone(),
-                &tx,
-                &ctx,
-            )
-            .await?
+        (
+            client
+                .request(
+                    &mut msg_rx,
+                    "thread/start",
+                    thread_params.clone(),
+                    &tx,
+                    &ctx,
+                )
+                .await?,
+            false,
+        )
     };
     let thread_id = thread
         .pointer("/thread/id")
@@ -849,6 +880,14 @@ pub async fn run(
         .ok_or_else(|| anyhow!("thread/start 没有返回 thread id"))?;
     client.thread_id = Some(thread_id.clone());
     emit(&tx, native_session_event(&session_id, &thread_id));
+    if resumed {
+        simple_event(
+            &tx,
+            &session_id,
+            SessionEventKind::Notice,
+            "已恢复 Codex 会话，发消息继续。",
+        );
+    }
     emit(&tx, status_event(&session_id, SessionStatus::Running));
 
     if ctx.send_initial_prompt {
