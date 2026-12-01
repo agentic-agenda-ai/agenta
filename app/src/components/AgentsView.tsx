@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { Agent, CreateAgentParams, Effort, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { effortLabel, runtimeLabel } from "../lib/format";
@@ -9,202 +9,91 @@ import { EditBotModal } from "./EditBotModal";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { SettingsDisclosure, SettingsPage } from "./SettingsPage";
 
-const runtimeSkillsNote = "工作区和内置技能由运行时管理。";
-
 export function AgentsView() {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const agents = bootstrap?.agents ?? [];
-  const [selectedId, setSelectedId] = useState<string | null>(agents[0]?.id ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastViewedId = useRef<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [editingSkillsId, setEditingSkillsId] = useState<string | null>(null);
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
-  const selected = agents.find((agent) => agent.id === selectedId) ?? agents[0];
-  const skillIsolation = selected?.skillIsolation ?? false;
+  const selected = agents.find((agent) => agent.id === selectedId);
   const editingAgent = agents.find((agent) => agent.id === editingAgentId);
   const editingSkills = agents.find((agent) => agent.id === editingSkillsId);
   const editingBot = agents.find((agent) => agent.id === editingBotId);
-  const botGroupId = selected?.bot?.groupId;
-  const botGroupName = botGroupId
-    ? (bootstrap?.groups.find((group) => group.id === botGroupId)?.name ?? t("当前小组不可用"))
-    : t("默认小组");
 
-  const memberships = (bootstrap?.memberships ?? []).filter(
-    (membership) => membership.agentId === selected?.id,
-  );
+  function openAgent(id: string) {
+    lastViewedId.current = id;
+    setSelectedId(id);
+  }
+
+  async function deleteAgent(agent: Agent) {
+    if (bootstrap?.groups.some((group) => group.leadAgentId === agent.id)) {
+      toast(t("这个 Agent 还是小组组长，先更换组长"), "error");
+      return;
+    }
+    if (!window.confirm(t("删除 Agent「{0}」？已归档会话和对应 worktree 也会被清理。", agent.name))) return;
+    try {
+      await rpc("agent.delete", { agentId: agent.id });
+      await refresh();
+      setSelectedId((id) => id === agent.id ? null : id);
+      toast(t("Agent 已删除"), "success");
+    } catch {
+      // The RPC surfaces the error.
+    }
+  }
 
   return (
     <>
-      <SettingsPage title={t("Agent 库")} action={
-        <button className="primary-button" onClick={() => setCreating(true)}>
-          {t("＋ 新建 Agent")}
-        </button>
-      }>
+      <SettingsPage
+        key={selected?.id ?? "library"}
+        title={selected?.name ?? t("Agent 库")}
+        subtitle={selected && [
+          selected.title,
+          runtimeLabel[selected.runtime],
+          selected.model,
+          t(effortLabel[selected.effort]),
+        ].filter(Boolean).join(" · ")}
+        back={selected && (
+          <button className="settings-page-back" type="button" autoFocus onClick={() => setSelectedId(null)}>
+            <span aria-hidden="true">←</span>
+            {t("Agent 库")}
+          </button>
+        )}
+        action={selected ? (
+          <button className="ghost-button" onClick={() => setEditingAgentId(selected.id)}>{t("编辑")}</button>
+        ) : (
+          <button className="primary-button" onClick={() => setCreating(true)}>{t("＋ 新建 Agent")}</button>
+        )}
+      >
         {selected ? (
-          <div className="settings-entity-layout">
-            <div className="settings-panel settings-entity-list" role="group" aria-label={t("Agent 库")}>
-              {agents.map((agent) => (
+          <AgentDetails
+            agent={selected}
+            editSkills={() => setEditingSkillsId(selected.id)}
+            editBot={() => setEditingBotId(selected.id)}
+            remove={() => void deleteAgent(selected)}
+          />
+        ) : agents.length ? (
+          <ul className="settings-panel agent-library-list">
+            {agents.map((agent) => (
+              <li key={agent.id}>
                 <button
-                  key={agent.id}
-                  className="settings-entity-row"
-                  aria-pressed={selected?.id === agent.id}
-                  onClick={() => setSelectedId(agent.id)}
+                  className="agent-library-row"
+                  type="button"
+                  autoFocus={lastViewedId.current === agent.id}
+                  onClick={() => openAgent(agent.id)}
                 >
-                  <Avatar name={agent.name} color={agent.color} />
-                  <span className="settings-entity-label">
-                    <strong title={agent.name}>{agent.name}</strong>
-                    <span className="settings-row-meta">
-                      {runtimeLabel[agent.runtime]} · {agent.model}
-                    </span>
+                  <span aria-hidden="true"><Avatar name={agent.name} color={agent.color} /></span>
+                  <span className="agent-library-name">
+                    <strong>{agent.name}</strong>
+                    {agent.title ? <span className="settings-row-meta">{agent.title}</span> : null}
                   </span>
+                  <span className="settings-row-meta">{runtimeLabel[agent.runtime]} · {agent.model}</span>
                 </button>
-              ))}
-            </div>
-            <div className="settings-entity-detail">
-              <div className="settings-entity-heading">
-                <Avatar name={selected.name} color={selected.color} large />
-                <div className="settings-entity-name">
-                  <h2>{selected.name}</h2>
-                  {selected.title ? <div className="settings-row-meta">{selected.title}</div> : null}
-                  <div className="settings-row-meta">{runtimeLabel[selected.runtime]} · {selected.model} · {t(effortLabel[selected.effort])}</div>
-                </div>
-                <div className="settings-actions">
-                  <button className="ghost-button" onClick={() => setEditingAgentId(selected.id)}>
-                    {t("编辑")}
-                  </button>
-                  <button
-                    className="ghost-button danger"
-                    onClick={() => {
-                      if (bootstrap?.groups.some((group) => group.leadAgentId === selected.id)) {
-                        toast(t("这个 Agent 还是小组组长，先更换组长"), "error");
-                        return;
-                      }
-                      if (
-                        !window.confirm(
-                          t("删除 Agent「{0}」？已归档会话和对应 worktree 也会被清理。", selected.name),
-                        )
-                      ) {
-                        return;
-                      }
-                      void rpc("agent.delete", { agentId: selected.id })
-                        .then(async () => {
-                          setSelectedId(null);
-                          await refresh();
-                          toast(t("Agent 已删除"), "success");
-                        })
-                        .catch(() => undefined);
-                    }}
-                  >
-                    {t("删除")}
-                  </button>
-                </div>
-              </div>
-              <div className="settings-panel settings-detail-block">
-                <h3>{t("人设")}</h3>
-                <div style={{ lineHeight: 1.65, whiteSpace: "pre-wrap" }}>
-                  {selected.description || t("还没有描述。")}
-                </div>
-                {selected.systemPrompt ? (
-                  <SettingsDisclosure label={<span>{t("系统提示词")}</span>}>
-                    <div className="settings-detail-text">{selected.systemPrompt}</div>
-                  </SettingsDisclosure>
-                ) : null}
-              </div>
-              <div className="settings-panel settings-detail-block">
-                <h3>{t("权限（小组只能收紧，不能放宽）")}</h3>
-                <div className="kv">
-                  <span className="k">{t("写文件")}</span>
-                  <span>{selected.permissions.canWrite ? t("允许") : t("只读")}</span>
-                  <span className="k">{t("网络")}</span>
-                  <span>{selected.permissions.canNetwork ? t("允许") : t("禁止")}</span>
-                  <span className="k">{t("执行命令")}</span>
-                  <span>{selected.permissions.canRunCommands ? t("允许") : t("禁止")}</span>
-                  <span className="k">{t("机器")}</span>
-                  <span>{selected.permissions.allowedMachines.join("、") || t("本机")}</span>
-                </div>
-              </div>
-              <div className="settings-panel settings-detail-block">
-                <h3>{t("所在小组")}</h3>
-                {memberships.length === 0 ? (
-                  <div style={{ color: "var(--muted)" }}>{t("还没有加入小组。")}</div>
-                ) : (
-                  <table className="table">
-                    <thead>
-                      <tr>
-                        <th>{t("小组")}</th>
-                        <th>{t("角色")}</th>
-                        <th>{t("职责")}</th>
-                        <th>{t("额外技能")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {memberships.map((membership) => {
-                        const group = bootstrap?.groups.find((entry) => entry.id === membership.groupId);
-                        return (
-                          <tr key={membership.id}>
-                            <td>
-                              {group?.emoji} {group?.name ?? membership.groupId}
-                            </td>
-                            <td>{membership.role === "lead" ? t("组长") : t("成员")}</td>
-                            <td>{membership.duty || "—"}</td>
-                            <td>{membership.extraSkills.join("、") || "—"}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-              <div className="settings-panel settings-detail-block">
-                <div className="settings-section-heading">
-                  <h3>{t("飞书 Bot")}</h3>
-                  <button className="ghost-button" onClick={() => setEditingBotId(selected.id)}>
-                    {selected.bot ? t("编辑绑定") : t("绑定飞书 Bot")}
-                  </button>
-                </div>
-                {selected.bot ? (
-                  <div className="kv">
-                    <span className="k">{t("飞书 profile")}</span>
-                    <span>{selected.bot.larkProfile}</span>
-                    <span className="k">{t("路由")}</span>
-                    <span>
-                      {selected.bot.routeTo === "self_"
-                        ? t("自己处理")
-                        : selected.bot.routeTo === "group"
-                          ? t("交给 {0}", botGroupName)
-                          : t("交给 Router")}
-                    </span>
-                    <span className="k">{t("仅响应")}</span>
-                    <span>{selected.bot.ownerOpenId || t("未配置（消息会被忽略）")}</span>
-                  </div>
-                ) : (
-                  <div style={{ color: "var(--muted)", lineHeight: 1.65 }}>
-                    {t("绑定 Bot 后，Agent 可以接收飞书消息。")}
-                  </div>
-                )}
-              </div>
-              <div className="settings-panel settings-detail-block">
-                <div className="skill-heading">
-                  <h3>{t("技能隔离")}</h3>
-                  <span className={`chip ${skillIsolation ? "purple" : "dim"}`}>
-                    {skillIsolation ? t("已开启") : t("已关闭 · 跟随运行时默认技能")}
-                  </span>
-                  <button className="ghost-button" onClick={() => setEditingSkillsId(selected.id)}>
-                    {t("编辑技能")}
-                  </button>
-                </div>
-                <div className="skill-note">{t(runtimeSkillsNote)}</div>
-                {selected.skills.length > 0 ? (
-                  <div className="skill-summary">
-                    {!skillIsolation ? <span className="skill-note">{t("已保留的选择")}</span> : null}
-                    {selected.skills.map((skill) => <span className="chip purple" key={skill}>{skill}</span>)}
-                  </div>
-                ) : skillIsolation ? (
-                  <div className="skill-note skill-summary">{t("未选择个人技能")}</div>
-                ) : null}
-              </div>
-            </div>
-          </div>
+              </li>
+            ))}
+          </ul>
         ) : (
           <div className="settings-panel"><EmptyState icon="🤖" title={t("还没有 Agent")} /></div>
         )}
@@ -242,15 +131,124 @@ export function AgentsView() {
             setEditingAgentId(null);
           }}
           onSaved={async (agent) => {
+            await refresh();
             setCreating(false);
             setEditingAgentId(null);
-            setSelectedId(agent.id);
-            await refresh();
+            openAgent(agent.id);
             toast(editingAgent ? t("Agent 已更新") : t("Agent 已创建"), "success");
           }}
         />
       ) : null}
     </>
+  );
+}
+
+function AgentDetails({ agent, editSkills, editBot, remove }: {
+  agent: Agent;
+  editSkills: () => void;
+  editBot: () => void;
+  remove: () => void;
+}) {
+  const { bootstrap } = useApp();
+  const { bot, permissions, skillIsolation } = agent;
+  const memberships = (bootstrap?.memberships ?? []).filter((entry) => entry.agentId === agent.id);
+  const botGroupName = bot?.groupId
+    ? bootstrap?.groups.find((group) => group.id === bot.groupId)?.name ?? t("当前小组不可用")
+    : t("默认小组");
+
+  return (
+    <div className="agent-detail">
+      <div className="settings-panel agent-profile">
+        <div className="agent-setting-row">
+          <h2>{t("人设")}</h2>
+          <div className="settings-detail-text">{agent.description || t("还没有描述。")}</div>
+        </div>
+        {agent.systemPrompt ? (
+          <SettingsDisclosure label={t("系统提示词")}>
+            <div className="settings-detail-text">{agent.systemPrompt}</div>
+          </SettingsDisclosure>
+        ) : null}
+        <SettingsDisclosure label={t("权限")}>
+          <dl className="settings-data">
+            <dt>{t("写文件")}</dt>
+            <dd>{t(permissions.canWrite ? "允许" : "只读")}</dd>
+            <dt>{t("网络")}</dt>
+            <dd>{t(permissions.canNetwork ? "允许" : "禁止")}</dd>
+            <dt>{t("执行命令")}</dt>
+            <dd>{t(permissions.canRunCommands ? "允许" : "禁止")}</dd>
+            <dt>{t("机器")}</dt>
+            <dd>{permissions.allowedMachines.map((machine) => machine === "local" ? t("本机") : machine).join("、") || t("本机")}</dd>
+          </dl>
+          <p className="agent-permission-note settings-row-meta">{t("小组可进一步收紧这些权限。")}</p>
+        </SettingsDisclosure>
+        <div className="agent-setting-row agent-setting-action">
+          <div>
+            <h2>{t("技能隔离")}</h2>
+            <div className="settings-row-meta">
+              {t(skillIsolation ? "已开启" : "已关闭 · 跟随运行时默认技能")}
+            </div>
+            {agent.skills.length ? (
+              <div className="skill-summary">
+                {!skillIsolation ? <span className="skill-note">{t("已保留的选择")}</span> : null}
+                {agent.skills.map((skill) => <span className="chip purple" key={skill}>{skill}</span>)}
+              </div>
+            ) : skillIsolation ? (
+              <div className="settings-row-meta">{t("未选择个人技能")}</div>
+            ) : null}
+          </div>
+          <button className="ghost-button" onClick={editSkills}>{t("编辑技能")}</button>
+        </div>
+        <div className="agent-setting-row agent-setting-action">
+          <div>
+            <h2>{t("飞书 Bot")}</h2>
+            {bot ? (
+              <dl className="settings-data agent-bot-data">
+                <dt>{t("飞书 profile")}</dt>
+                <dd>{bot.larkProfile}</dd>
+                <dt>{t("路由")}</dt>
+                <dd>
+                  {bot.routeTo === "self_"
+                    ? t("自己处理")
+                    : bot.routeTo === "group" ? t("交给 {0}", botGroupName) : t("交给 Router")}
+                </dd>
+                <dt>{t("仅响应")}</dt>
+                <dd>{bot.ownerOpenId || t("未配置（消息会被忽略）")}</dd>
+              </dl>
+            ) : (
+              <div className="settings-row-meta">{t("未绑定")}</div>
+            )}
+          </div>
+          <button className="ghost-button" onClick={editBot}>
+            {t(bot ? "编辑绑定" : "绑定飞书 Bot")}
+          </button>
+        </div>
+        {memberships.length ? (
+          <SettingsDisclosure label={t("所在小组")} summary={t("{0} 个小组", memberships.length)}>
+            {memberships.map((membership) => {
+              const group = bootstrap?.groups.find((entry) => entry.id === membership.groupId);
+              return (
+                <div className="settings-member" key={membership.id}>
+                  <div className="settings-member-copy">
+                    <strong>{group?.emoji} {group?.name ?? membership.groupId}</strong>
+                    {membership.duty ? <div className="settings-row-meta">{membership.duty}</div> : null}
+                    {membership.extraSkills.length > 0 ? (
+                      <div className="settings-row-meta">{t("额外技能")} · {membership.extraSkills.join("、")}</div>
+                    ) : null}
+                  </div>
+                  <span className="chip dim">{t(membership.role === "lead" ? "组长" : "成员")}</span>
+                </div>
+              );
+            })}
+          </SettingsDisclosure>
+        ) : (
+          <div className="agent-setting-row agent-setting-action">
+            <h2>{t("所在小组")}</h2>
+            <span className="settings-row-meta">{t("还没有加入小组。")}</span>
+          </div>
+        )}
+      </div>
+      <button className="agent-delete-action" type="button" onClick={remove}>{t("删除 Agent")}</button>
+    </div>
   );
 }
 

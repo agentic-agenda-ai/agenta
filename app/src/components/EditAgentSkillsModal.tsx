@@ -57,6 +57,7 @@ export function EditAgentSkillsModal({
               : t("跟随运行时默认技能，保留已选项。")}
             {t(" 保存后用于新建或重新加载的会话。")}
           </span>
+          <span className="skill-note">{t("工作区和内置技能由运行时管理。")}</span>
         </span>
         <ToggleSwitch aria-labelledby={labelId} checked={skillIsolation} onChange={setSkillIsolation} />
       </label>
