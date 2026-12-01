@@ -100,15 +100,15 @@ export function InboxView() {
                   {item.suggestion ? (
                     <span className="chip blue">建议：{item.suggestion.reason}</span>
                   ) : null}
+                  {item.todoId && item.status !== "converted" ? (
+                    <span className="chip dim">已关联 Todo</span>
+                  ) : null}
                 </div>
                 <div className="title">{item.title}</div>
                 <div className="preview">{item.body}</div>
-                <div className="actions">
-                  {item.status !== "converted" ? (
-                    <button className="primary" onClick={() => void act(item, "todo")}>
-                      转为 Todo
-                    </button>
-                  ) : null}
+              </div>
+              <div className="actions" role="group" aria-label={item.title + "的操作"}>
+                <div className="inbox-secondary-actions">
                   {item.status !== "replied" && item.source.kind === "lark" ? (
                     <button
                       onClick={() => {
@@ -124,12 +124,12 @@ export function InboxView() {
                   ) : null}
                   <button onClick={() => void act(item, "snooze")}>稍后</button>
                   <button onClick={() => void act(item, "archive")}>归档</button>
-                  {item.todoId ? (
-                    <span style={{ color: "#7d7d84", fontSize: 10.5, alignSelf: "center" }}>
-                      已关联 Todo
-                    </span>
-                  ) : null}
                 </div>
+                {item.status !== "converted" ? (
+                  <button className="primary" onClick={() => void act(item, "todo")}>
+                    转为 Todo
+                  </button>
+                ) : null}
               </div>
             </div>
           ))

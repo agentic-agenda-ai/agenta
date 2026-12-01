@@ -2458,24 +2458,66 @@ label.field-label {
 
 .inbox-item .actions {
   display: flex;
+  flex: none;
+  align-items: center;
+  align-self: center;
+  justify-content: flex-end;
   gap: 6px;
-  margin-top: 8px;
-  flex-wrap: wrap;
+}
+
+.inbox-secondary-actions {
+  display: flex;
+  gap: 2px;
+}
+
+@media (hover: hover) {
+  .inbox-item:not(:hover):not(:focus-within) .inbox-secondary-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 .inbox-item .actions button {
-  border: 1px solid var(--border-strong);
-  background: var(--panel-3);
+  min-height: 28px;
+  border: 1px solid transparent;
   border-radius: 6px;
-  padding: 3px 9px;
-  color: #ccc;
-  font-size: 11px;
+  padding: 3px 7px;
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.inbox-item .actions button:hover,
+.inbox-item .actions button:focus-visible {
+  background: var(--panel-4);
+  color: var(--text);
 }
 
 .inbox-item .actions button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  padding-inline: 9px;
+  background: var(--accent-soft);
+  border-color: #355374;
+  color: #d9eaff;
+  font-weight: 600;
+}
+
+.inbox-item .actions button.primary:hover,
+.inbox-item .actions button.primary:focus-visible {
+  background: #304968;
+}
+
+@media (max-width: 900px) {
+  .inbox-item .actions {
+    flex-direction: column-reverse;
+    align-items: flex-end;
+    align-self: flex-start;
+  }
+
+  .inbox-secondary-actions {
+    max-width: 130px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
 }
 
 .toasts {
