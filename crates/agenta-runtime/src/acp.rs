@@ -6,8 +6,8 @@
 //! protocol code here (instead of one module per vendor) means a new runtime
 //! only needs a launch descriptor and a capability probe.
 
-use crate::acp_skills;
 use crate::manager::{native_session_event, status_event, RuntimeCommand, RuntimeContext};
+use crate::{acp_skills, skill_catalog};
 use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, Effort, ModelInfo, SessionEvent,
     SessionEventKind, SessionStatus,
@@ -158,10 +158,10 @@ pub async fn dsh_descriptor(agenta_home: &Path, agent_id: Option<&str>) -> Resul
 
 async fn dsh_launch(ctx: &RuntimeContext, target: PathBuf) -> Result<AcpLaunch> {
     let mut launch = dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id)).await?;
-    let home = dirs::home_dir();
-    let sources = dsh_skill_sources(&ctx.agenta_home)
-        .chain(acp_skills::common_sources(home.as_deref()))
-        .collect::<Vec<_>>();
+    let sources = skill_catalog::roots(
+        Some(agenta_protocol::RuntimeKind::Dsh),
+        &ctx.codex_source_home,
+    );
     let grants = ctx.agent.skills.clone();
     let patch = tokio::task::spawn_blocking(move || prepare_dsh_skills(&target, &grants, &sources))
         .await??;
@@ -187,19 +187,6 @@ fn prepare_dsh_skills(target: &Path, grants: &[String], sources: &[PathBuf]) -> 
         }]))?,
     )?;
     Ok(patch)
-}
-
-fn dsh_skill_sources(agenta_home: &Path) -> impl Iterator<Item = PathBuf> {
-    let configured = std::env::var_os("AGENTA_DSH_HOME").map(PathBuf::from);
-    let user = std::env::var_os("DSH_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))
-        .unwrap_or_else(|| agenta_home.join("dsh-source"));
-    configured
-        .into_iter()
-        .chain([user])
-        .chain(std::env::var_os("DSH_AGENTS_HOME").map(PathBuf::from))
-        .map(|root| root.join("skills"))
 }
 
 fn antigravity_entry() -> Option<(AcpLaunch, bool)> {
@@ -240,7 +227,16 @@ pub(crate) async fn antigravity_descriptor(agenta_home: &Path) -> Result<Option<
         return Ok(None);
     };
     if native {
-        prepare_antigravity_launch(&mut launch, agenta_home, "probe", None, false, &[]).await?;
+        prepare_antigravity_launch(
+            &mut launch,
+            agenta_home,
+            "probe",
+            None,
+            false,
+            Some(&[]),
+            Vec::new(),
+        )
+        .await?;
     }
     Ok(Some(launch))
 }
@@ -251,7 +247,8 @@ async fn prepare_antigravity_launch(
     session_id: &str,
     agent_id: Option<&str>,
     restore_legacy: bool,
-    grants: &[String],
+    grants: Option<&[String]>,
+    sources: Vec<PathBuf>,
 ) -> Result<()> {
     let target = agenta_home
         .join("runtimes/antigravity-sessions")
@@ -260,16 +257,15 @@ async fn prepare_antigravity_launch(
         .join("runtimes/antigravity")
         .join(agent_id.unwrap_or("probe"));
     let home = dirs::home_dir();
-    let sources = acp_skills::common_sources(home.as_deref());
     let user_gemini = home.map(|home| home.join(".gemini"));
-    let grants = grants.to_vec();
+    let grants = grants.map(<[String]>::to_vec);
     let gemini_dir = tokio::task::spawn_blocking(move || {
         crate::antigravity_skills::prepare_gemini_dir(
             &target,
             user_gemini.as_deref(),
             &legacy,
             restore_legacy,
-            &grants,
+            grants.as_deref(),
             &sources,
         )?;
         target
@@ -344,6 +340,14 @@ pub async fn prepare_dsh_home(agenta_home: &Path, agent_id: Option<&str>) -> Res
     }
     for name in [".credentials.yaml", ".anonymous-user-id", "settings.yaml"] {
         link_or_copy(&source.join(name), &target.join(name)).await?;
+    }
+    #[cfg(unix)]
+    if source.join("skills").is_dir() {
+        link_or_copy(
+            &source.join("skills").canonicalize()?,
+            &target.join("skills"),
+        )
+        .await?;
     }
     tokio::fs::create_dir_all(target.join("sessions")).await?;
     tokio::fs::create_dir_all(target.join("storages")).await?;
@@ -1538,6 +1542,10 @@ pub async fn run_dsh(
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
     tx: mpsc::UnboundedSender<SessionEvent>,
 ) -> Result<()> {
+    if !ctx.agent.skill_isolation {
+        let launch = dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id)).await?;
+        return run(ctx, cmd_rx, tx, launch).await;
+    }
     let skills = ctx.agenta_home.join("runtimes/dsh-sessions").join(format!(
         "{}-{}",
         ctx.session_id,
@@ -1573,10 +1581,16 @@ pub async fn run_antigravity(
             &ctx.session_id,
             Some(&ctx.agent.id),
             ctx.resume_session_id.is_some(),
-            &ctx.agent.skills,
+            ctx.agent
+                .skill_isolation
+                .then_some(ctx.agent.skills.as_slice()),
+            skill_catalog::roots(
+                Some(agenta_protocol::RuntimeKind::Antigravity),
+                &ctx.codex_source_home,
+            ),
         )
         .await?;
-    } else {
+    } else if ctx.agent.skill_isolation {
         simple_event(
             &tx,
             &ctx.session_id,

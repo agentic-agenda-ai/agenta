@@ -1,6 +1,5 @@
 use crate::state::AppState;
 use agenta_core::service::{self, new_id};
-use agenta_node::prepare_codex_home;
 use agenta_protocol::*;
 use agenta_runtime::RuntimeContext;
 use chrono::Utc;
@@ -514,6 +513,24 @@ pub async fn dispatch(
             );
             to_value(suggestion)
         }
+        "skills.list" => {
+            let runtime = params
+                .as_ref()
+                .and_then(|params| params.get("runtime"))
+                .filter(|value| !value.is_null())
+                .cloned()
+                .map(serde_json::from_value::<RuntimeKind>)
+                .transpose()
+                .map_err(|error| invalid_params(error.to_string()))?;
+            let source = state.codex_source_home.clone();
+            let skills = tokio::task::spawn_blocking(move || {
+                agenta_runtime::skill_catalog::list(runtime, &source)
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+            to_value(skills)
+        }
         "agent.create" => {
             let params: CreateAgentParams = parse(params)?;
             let now = Utc::now();
@@ -535,6 +552,12 @@ pub async fn dispatch(
                 model: params.model,
                 effort: params.effort.unwrap_or_default(),
                 system_prompt: params.system_prompt.unwrap_or_default(),
+                skill_isolation: params.skill_isolation.unwrap_or_else(|| {
+                    params
+                        .skills
+                        .as_ref()
+                        .is_some_and(|skills| !skills.is_empty())
+                }),
                 skills: params.skills.unwrap_or_default(),
                 permissions: AgentPermissions::default(),
                 bot: None,
@@ -582,6 +605,9 @@ pub async fn dispatch(
             }
             if let Some(system_prompt) = params.system_prompt {
                 agent.system_prompt = system_prompt;
+            }
+            if let Some(isolation) = params.skill_isolation {
+                agent.skill_isolation = isolation;
             }
             if let Some(skills) = params.skills {
                 agent.skills = skills;
@@ -1180,12 +1206,6 @@ async fn create_session(
         }
     };
     let cwd = worktree.path.clone();
-    let codex_home = state.home.join("runtimes/codex").join(&agent.id);
-    if agent.runtime == RuntimeKind::Codex {
-        prepare_codex_home(&state.codex_source_home, &codex_home, &agent.skills)
-            .await
-            .map_err(internal)?;
-    }
     let now = Utc::now();
     let title = params
         .title
@@ -1225,7 +1245,7 @@ async fn create_session(
         todo,
         workspace,
         cwd,
-        codex_home,
+        codex_source_home: state.codex_source_home.clone(),
         agenta_home: state.home.clone(),
         resume_session_id: None,
         send_initial_prompt: true,
@@ -1391,12 +1411,6 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
             .to_string()
     });
     tokio::fs::create_dir_all(&cwd).await.map_err(internal)?;
-    let codex_home = state.home.join("runtimes/codex").join(&agent.id);
-    if agent.runtime == RuntimeKind::Codex {
-        prepare_codex_home(&state.codex_source_home, &codex_home, &agent.skills)
-            .await
-            .map_err(internal)?;
-    }
     state
         .runtime_manager
         .start(RuntimeContext {
@@ -1405,7 +1419,7 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
             todo,
             workspace,
             cwd,
-            codex_home,
+            codex_source_home: state.codex_source_home.clone(),
             agenta_home: state.home.clone(),
             resume_session_id: session.native_session_id.clone(),
             send_initial_prompt: false,

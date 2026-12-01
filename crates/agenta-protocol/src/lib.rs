@@ -199,10 +199,17 @@ pub struct Agent {
     pub effort: Effort,
     pub system_prompt: String,
     pub skills: Vec<String>,
+    // Older agents already had an enforced allowlist, including empty lists.
+    #[serde(default = "legacy_skill_isolation")]
+    pub skill_isolation: bool,
     pub permissions: AgentPermissions,
     pub bot: Option<BotBinding>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+fn legacy_skill_isolation() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -245,7 +252,10 @@ pub struct Group {
 impl Group {
     pub fn allows_workspace(&self, id: &str) -> bool {
         self.allowed_workspace_ids.is_empty()
-            || self.allowed_workspace_ids.iter().any(|allowed| allowed == id)
+            || self
+                .allowed_workspace_ids
+                .iter()
+                .any(|allowed| allowed == id)
     }
 }
 
@@ -966,6 +976,7 @@ pub struct CreateAgentParams {
     pub effort: Option<Effort>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
+    pub skill_isolation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -981,6 +992,7 @@ pub struct UpdateAgentParams {
     pub effort: Option<Effort>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
+    pub skill_isolation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

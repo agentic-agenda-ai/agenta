@@ -16,7 +16,7 @@ pub struct RuntimeContext {
     pub todo: Option<Todo>,
     pub workspace: Option<Workspace>,
     pub cwd: String,
-    pub codex_home: PathBuf,
+    pub codex_source_home: PathBuf,
     pub agenta_home: PathBuf,
     /// Provider-native conversation id to resume, when one was persisted.
     pub resume_session_id: Option<String>,

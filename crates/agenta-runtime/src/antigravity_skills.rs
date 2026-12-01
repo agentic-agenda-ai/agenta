@@ -30,7 +30,7 @@ pub(crate) fn prepare_gemini_dir(
     user_gemini: Option<&Path>,
     legacy_agent_gemini: &Path,
     restore_legacy: bool,
-    grants: &[String],
+    grants: Option<&[String]>,
     common_roots: &[PathBuf],
 ) -> Result<()> {
     let existing = local_dir(target)?;
@@ -54,8 +54,16 @@ pub(crate) fn prepare_gemini_dir(
             local_dir(&target.join(CLI))?
                 .then_some(())
                 .context("missing Antigravity session app-data directory")?;
-            install_config(&staging, target, CONFIG)?;
-            install_config(&staging, target, SETTINGS)?;
+            for name in [
+                CONFIG,
+                SETTINGS,
+                "skills",
+                "antigravity-cli/skills",
+                "antigravity/skills",
+                "antigravity-cli/settings.json",
+            ] {
+                install_config(&staging, target, name)?;
+            }
         } else {
             prepare_state(&staging, user_gemini, legacy_agent_gemini, restore_legacy)?;
             fs::rename(&staging, target)?;
@@ -77,10 +85,35 @@ fn prepare_config(
     staging: &Path,
     user_gemini: Option<&Path>,
     legacy: &Path,
-    grants: &[String],
+    grants: Option<&[String]>,
     common_roots: &[PathBuf],
 ) -> Result<()> {
     let config = staging.join(CONFIG);
+    fs::create_dir(staging.join(CLI))?;
+    fs::create_dir(staging.join(DESKTOP))?;
+    for name in [SETTINGS, "antigravity-cli/settings.json"] {
+        let destination = staging.join(name);
+        if let Some(source) = first_existing(legacy, user_gemini, name, Path::is_file) {
+            if grants.is_some() {
+                copy_settings(&source, &destination)?;
+            } else {
+                fs::copy(source, destination)?;
+            }
+        }
+    }
+    let Some(grants) = grants else {
+        for name in [
+            CONFIG,
+            "skills",
+            "antigravity-cli/skills",
+            "antigravity/skills",
+        ] {
+            if let Some(source) = first_existing(legacy, user_gemini, name, Path::is_dir) {
+                link_state(&source.canonicalize()?, &staging.join(name))?;
+            }
+        }
+        return Ok(());
+    };
     fs::create_dir(&config)?;
     let source = [Some(legacy), user_gemini]
         .into_iter()
@@ -117,15 +150,19 @@ fn prepare_config(
     sources.extend_from_slice(common_roots);
     materialize(&config.join("skills"), grants, &sources)?;
 
-    let legacy_settings = legacy.join(SETTINGS);
-    let settings = Some(legacy_settings)
-        .into_iter()
-        .chain(user_gemini.map(|root| root.join(SETTINGS)))
-        .find(|path| path.is_file());
-    if let Some(source) = settings {
-        copy_settings(&source, &staging.join(SETTINGS))?;
-    }
     Ok(())
+}
+
+fn first_existing(
+    legacy: &Path,
+    user_gemini: Option<&Path>,
+    name: &str,
+    present: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    std::iter::once(legacy)
+        .chain(user_gemini)
+        .map(|home| home.join(name))
+        .find(|path| present(path))
 }
 
 fn discovery_config(name: &str) -> bool {
@@ -153,8 +190,6 @@ fn prepare_state(
 ) -> Result<()> {
     let cli = staging.join(CLI);
     let desktop = staging.join(DESKTOP);
-    fs::create_dir(&cli)?;
-    fs::create_dir(&desktop)?;
     let legacy_cli = legacy.join(CLI);
 
     for name in IDENTITY {
@@ -174,15 +209,6 @@ fn prepare_state(
             &desktop.join(name),
         )?;
     }
-    let cli_settings = [Some(legacy), user_gemini]
-        .into_iter()
-        .flatten()
-        .map(|root| root.join(CLI).join(SETTINGS))
-        .find(|path| path.is_file());
-    if let Some(source) = cli_settings {
-        copy_settings(&source, &cli.join(SETTINGS))?;
-    }
-
     // The old Agenta launcher keeps native trajectories in these two
     // directories. The CLI needs writable access to them for session/load.
     // Only link ordinary directories in the Agenta-owned legacy layout.
@@ -272,7 +298,7 @@ fn install_config(staging: &Path, target: &Path, name: &str) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let replacement = staging.join(name);
-    if replacement.exists() {
+    if fs::symlink_metadata(&replacement).is_ok() {
         if let Err(error) = fs::rename(replacement, &destination) {
             if had_previous {
                 fs::rename(backup, destination).context("restore previous Gemini configuration")?;
@@ -389,7 +415,7 @@ mod tests {
                         Some(&f.path("user")),
                         &f.path("agent"),
                         false,
-                        &grants,
+                        Some(&grants),
                         &[f.path("common")],
                     )
                     .unwrap();
@@ -457,7 +483,7 @@ mod tests {
                 Some(&f.path("user")),
                 &f.path("agent"),
                 true,
-                grants,
+                Some(grants),
                 &[f.path("common")],
             )
         };
@@ -494,6 +520,42 @@ mod tests {
     }
 
     #[test]
+    fn toggling_isolation_replaces_only_skill_discovery() {
+        let f = Fixture::new();
+        f.skill("user/config/skills", "selected", "chosen");
+        f.skill("user/antigravity-cli/skills", "default", "native default");
+        f.write("user/config/skills.json", r#"{"entries":[]}"#);
+        let target = f.path("session");
+        let prepare = |grants: Option<&[String]>| {
+            prepare_gemini_dir(
+                &target,
+                Some(&f.path("user")),
+                &f.path("legacy"),
+                false,
+                grants,
+                &[],
+            )
+        };
+        prepare(None).unwrap();
+        assert!(target.join("config/skills.json").is_file());
+        assert!(target.join(CLI).join("skills/default/SKILL.md").is_file());
+        fs::write(target.join(CLI).join("native-id"), "retained").unwrap();
+
+        prepare(Some(&["selected".to_string()])).unwrap();
+        assert!(target.join("config/skills/selected/SKILL.md").is_file());
+        assert!(!target.join("config/skills.json").exists());
+        assert!(!target.join(CLI).join("skills/default/SKILL.md").exists());
+        assert_eq!(
+            fs::read_to_string(target.join(CLI).join("native-id")).unwrap(),
+            "retained"
+        );
+
+        prepare(None).unwrap();
+        assert!(target.join(CLI).join("skills/default/SKILL.md").is_file());
+        assert!(f.path("user/config/skills.json").is_file());
+    }
+
+    #[test]
     fn restore_copies_redirected_state_and_rejects_redirected_target() {
         let f = Fixture::new();
         f.write("user/antigravity-cli/conversations/old.db", "read only");
@@ -509,7 +571,7 @@ mod tests {
                 Some(&f.path("user")),
                 &f.path("agent"),
                 true,
-                &[],
+                Some(&[]),
                 &[],
             )
         };

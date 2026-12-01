@@ -2,4 +2,4 @@
 import type { Effort } from "./Effort";
 import type { RuntimeKind } from "./RuntimeKind";
 
-export type CreateAgentParams = { name: string, title: string | null, description: string | null, runtime: RuntimeKind, model: string, effort: Effort | null, systemPrompt: string | null, skills: Array<string> | null, };
+export type CreateAgentParams = { name: string, title: string | null, description: string | null, runtime: RuntimeKind, model: string, effort: Effort | null, systemPrompt: string | null, skills: Array<string> | null, skillIsolation: boolean | null, };

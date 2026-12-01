@@ -764,18 +764,37 @@ pub async fn run(
     emit(&tx, status_event(&session_id, SessionStatus::Starting));
 
     let codex_bin = std::env::var("AGENTA_CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
-    tokio::fs::create_dir_all(&ctx.codex_home).await.ok();
+    let codex_home = ctx
+        .agenta_home
+        .join("runtimes/codex-sessions")
+        .join(&session_id);
+    let rollouts = ctx.agenta_home.join("runtimes/codex").join(&ctx.agent.id);
+    agenta_node::prepare_codex_home(
+        &ctx.codex_source_home,
+        &codex_home,
+        &rollouts,
+        &crate::skill_catalog::roots(
+            Some(agenta_protocol::RuntimeKind::Codex),
+            &ctx.codex_source_home,
+        ),
+        ctx.agent
+            .skill_isolation
+            .then_some(ctx.agent.skills.as_slice()),
+    )
+    .await?;
     let mut command = Command::new(&codex_bin);
     command.arg("app-server");
-    if let Some(home) = dirs::home_dir() {
-        if let Some(config) =
-            personal_skill_config(&home.join(".agents/skills"), &ctx.agent.skills)?
-        {
-            command.args(["-c", &config]);
+    if ctx.agent.skill_isolation {
+        if let Some(home) = dirs::home_dir() {
+            if let Some(config) =
+                personal_skill_config(&home.join(".agents/skills"), &ctx.agent.skills)?
+            {
+                command.args(["-c", &config]);
+            }
         }
     }
     let mut child = command
-        .env("CODEX_HOME", &ctx.codex_home)
+        .env("CODEX_HOME", &codex_home)
         .current_dir(&ctx.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

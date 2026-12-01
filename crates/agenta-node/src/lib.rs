@@ -377,70 +377,62 @@ impl WorktreeManager {
     }
 }
 
-/// Prepare a per-agent Codex home.
-///
-/// We share credentials by symlinking `auth.json` (Codex refreshes it in place),
-/// copy the user's config, and expose only the skills this agent is allowed to
-/// see. This is the M0 answer to "per-agent config without logging in again".
+/// Prepare session-owned skill discovery while reusing the Agent's rollout store.
 pub async fn prepare_codex_home(
     source_home: &Path,
     target_home: &Path,
-    skills: &[String],
+    rollout_home: &Path,
+    catalog_roots: &[PathBuf],
+    grants: Option<&[String]>,
 ) -> Result<()> {
-    tokio::fs::create_dir_all(target_home)
-        .await
-        .with_context(|| format!("create CODEX_HOME {}", target_home.display()))?;
-    tokio::fs::create_dir_all(target_home.join("skills")).await?;
-
-    link_or_copy(
-        &source_home.join("auth.json"),
-        &target_home.join("auth.json"),
-    )
-    .await?;
-    link_or_copy(
-        &source_home.join("config.toml"),
-        &target_home.join("config.toml"),
-    )
-    .await?;
-    link_or_copy(
-        &source_home.join("opencodex-catalog.json"),
-        &target_home.join("opencodex-catalog.json"),
-    )
-    .await?;
-
-    let source_skills = source_home.join("skills");
-    let system = source_skills.join(".system");
-    if system.exists() {
-        link_or_copy_dir(&system, &target_home.join("skills/.system")).await?;
-    }
-    let allowed: HashSet<&str> = skills.iter().map(String::as_str).collect();
     let target_skills = target_home.join("skills");
+    tokio::fs::create_dir_all(&target_skills).await?;
+
+    for name in ["auth.json", "config.toml", "opencodex-catalog.json"] {
+        link_or_copy(&source_home.join(name), &target_home.join(name)).await?;
+    }
+    // Old per-Agent rollouts remain reachable by native thread ID. Each
+    // app-server keeps its own SQLite cache and other writable metadata.
+    for name in ["sessions", "archived_sessions"] {
+        let shared = rollout_home.join(name);
+        tokio::fs::create_dir_all(&shared).await?;
+        link_or_copy_dir(&shared.canonicalize()?, &target_home.join(name)).await?;
+    }
+
+    let mut allowed: HashSet<String> = grants
+        .unwrap_or_default()
+        .iter()
+        .filter(|name| valid_skill_directory(name))
+        .cloned()
+        .collect();
+    let source_skills = source_home.join("skills");
+    if grants.is_none() && source_skills.is_dir() {
+        let mut source = tokio::fs::read_dir(&source_skills).await?;
+        while let Some(entry) = source.next_entry().await? {
+            if let Ok(name) = entry.file_name().into_string() {
+                if valid_skill_directory(&name) {
+                    allowed.insert(name);
+                }
+            }
+        }
+    }
+    allowed.insert(".system".to_string());
+
     let mut entries = tokio::fs::read_dir(&target_skills).await?;
     while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".system" || allowed.contains(name.as_str()) {
-            continue;
-        }
         remove_path(&entry.path()).await?;
     }
-    for skill in skills {
-        if skill.is_empty()
-            || skill == "."
-            || skill == ".."
-            || skill.contains('/')
-            || skill.contains('\\')
-        {
-            tracing::warn!(skill, "ignoring invalid skill name");
-            continue;
-        }
-        let source = source_skills.join(skill);
-        if source.exists() {
-            let target = target_skills.join(skill);
-            remove_path(&target).await?;
-            link_or_copy_dir(&source, &target).await?;
+    for name in allowed {
+        let source = if grants.is_none() || name == ".system" {
+            Some(source_skills.join(&name)).filter(|path| path.is_dir())
         } else {
-            // The runtime also resolves grants against HOME/.agents/skills.
-            tracing::debug!(skill, "skill not found in source CODEX_HOME");
+            catalog_roots
+                .iter()
+                .map(|root| root.join(&name))
+                .find(|path| path.join("SKILL.md").is_file())
+        };
+        if let Some(source) = source {
+            link_or_copy_dir(&source.canonicalize()?, &target_skills.join(name)).await?;
         }
     }
 
@@ -452,6 +444,10 @@ pub async fn prepare_codex_home(
         .await?;
     }
     Ok(())
+}
+
+fn valid_skill_directory(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\'])
 }
 
 async fn remove_path(path: &Path) -> Result<()> {
@@ -789,6 +785,54 @@ fn slugify(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_group_views_keep_skills_separate_and_share_rollouts() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("agenta-codex-layout-{}", uuid::Uuid::new_v4()));
+        let native = root.join("codex");
+        let shared = root.join("shared");
+        let rollouts = root.join("rollouts");
+        let first = root.join("first");
+        let second = root.join("second");
+
+        for skill in [
+            native.join("skills/alpha"),
+            native.join("skills/default"),
+            shared.join("beta"),
+        ] {
+            tokio::fs::create_dir_all(&skill).await?;
+            tokio::fs::write(skill.join("SKILL.md"), "---\nname: test\n---").await?;
+        }
+        tokio::fs::create_dir_all(rollouts.join("sessions")).await?;
+        tokio::fs::write(rollouts.join("sessions/existing.jsonl"), "legacy").await?;
+
+        let roots = [native.join("skills"), shared];
+        let alpha = ["alpha".to_string()];
+        let beta = ["beta".to_string()];
+        tokio::try_join!(
+            prepare_codex_home(&native, &first, &rollouts, &roots, Some(&alpha)),
+            prepare_codex_home(&native, &second, &rollouts, &roots, Some(&beta)),
+        )?;
+        assert!(first.join("skills/alpha/SKILL.md").is_file());
+        assert!(second.join("skills/beta/SKILL.md").is_file());
+        assert!(!first.join("skills/beta").exists());
+        assert!(!second.join("skills/alpha").exists());
+        assert_eq!(
+            tokio::fs::read_to_string(first.join("sessions/existing.jsonl")).await?,
+            "legacy"
+        );
+
+        prepare_codex_home(&native, &first, &rollouts, &roots, None).await?;
+        assert!(first.join("skills/default/SKILL.md").is_file());
+        prepare_codex_home(&native, &first, &rollouts, &roots, Some(&[])).await?;
+        assert!(!first.join("skills/default").exists());
+        assert!(second.join("skills/beta/SKILL.md").is_file());
+
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
 
     #[test]
     fn slug_is_branch_safe() {

@@ -38,6 +38,7 @@ pub fn default_agent(
         effort,
         system_prompt: "你是 Agenta 的默认助手。你负责和用户对话、澄清目标、把模糊的想法变成可执行的 Todo，并在用户把 Todo 交给你之后动手完成。回答简洁、具体，优先给出下一步。".to_string(),
         skills: Vec::new(),
+        skill_isolation: false,
         permissions: AgentPermissions::default(),
         bot: None,
         created_at: timestamp,

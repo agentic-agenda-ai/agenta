@@ -273,6 +273,7 @@ mod tests {
             effort: Effort::Low,
             system_prompt: String::new(),
             skills: Vec::new(),
+            skill_isolation: false,
             permissions: AgentPermissions::default(),
             bot: Some(BotBinding {
                 lark_profile: "cli_test".to_string(),

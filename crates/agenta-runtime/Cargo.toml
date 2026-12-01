@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+agenta-node.workspace = true
 agenta-protocol.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -13,6 +14,7 @@ chrono.workspace = true
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml = "0.9"
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

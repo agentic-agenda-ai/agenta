@@ -8,3 +8,5 @@ pub mod manager;
 
 pub use detect::detect_runtimes;
 pub use manager::{status_event, status_name, RuntimeCommand, RuntimeContext, RuntimeManager};
+
+pub mod skill_catalog;

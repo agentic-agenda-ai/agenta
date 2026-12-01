@@ -3,18 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-pub(crate) fn common_sources(home: Option<&Path>) -> Vec<PathBuf> {
-    let agents = home.map(|home| home.join(".agents"));
-    let codex = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.map(|home| home.join(".codex")));
-    [agents, codex]
-        .into_iter()
-        .flatten()
-        .map(|root| root.join("skills"))
-        .collect()
-}
-
 pub(crate) fn materialize(target: &Path, grants: &[String], sources: &[PathBuf]) -> Result<()> {
     fs::create_dir(target)?;
     for name in grants {
