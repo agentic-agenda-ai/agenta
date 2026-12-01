@@ -61,6 +61,36 @@ async fn cleanup(state: AppState) {
 }
 
 #[tokio::test]
+async fn clearing_default_workspace_persists_across_reopen() {
+    let mut state = fixture().await;
+    let repo = workspace(&state, "repo").await;
+    let update = |params| dispatch(&state, "settings.update", Some(params));
+    update(json!({"defaultWorkspaceId": repo.id}))
+        .await
+        .unwrap();
+
+    for params in [json!({}), json!({"defaultWorkspaceId": null})] {
+        let settings = update(params).await.unwrap();
+        assert_eq!(settings["defaultWorkspaceId"], repo.id);
+    }
+
+    let cleared = update(json!({"defaultWorkspaceId": null, "clearDefaultWorkspace": true}))
+        .await
+        .unwrap();
+    assert!(cleared["defaultWorkspaceId"].is_null());
+
+    state.store.pool().close().await;
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let bootstrap = state.bootstrap().await.unwrap();
+    assert_eq!(bootstrap.settings.default_workspace_id, None);
+    assert!(bootstrap
+        .workspaces
+        .iter()
+        .any(|workspace| workspace.id == repo.id));
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn workspace_default_group_is_a_validated_prefill() {
     let state = fixture().await;
     let workspace = workspace(&state, "repo").await;

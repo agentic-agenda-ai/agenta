@@ -1101,6 +1101,9 @@ pub struct UpdateSettingsParams {
     pub default_group_id: Option<Id>,
     pub router_agent_id: Option<Id>,
     pub default_workspace_id: Option<Id>,
+    // When true, clear the default workspace even if an ID is supplied.
+    #[ts(optional = nullable)]
+    pub clear_default_workspace: Option<bool>,
     pub theme: Option<String>,
     pub capture_shortcut: Option<String>,
 }

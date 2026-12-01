@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import type { Bootstrap, SetWorkspaceDefaultGroupParams, Workspace } from "../protocol";
+import type {
+  Bootstrap,
+  SetWorkspaceDefaultGroupParams,
+  UpdateSettingsParams,
+  Workspace,
+} from "../protocol";
 import { useApp } from "../state";
 import { runtimeLabel } from "../lib/format";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -36,14 +41,16 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   async function saveSettings() {
     setSaving(true);
     try {
-      await rpc("settings.update", {
+      const params: UpdateSettingsParams = {
         defaultAgentId: section === "general" ? defaultAgentId || null : null,
         defaultGroupId: section === "general" ? defaultGroupId || null : null,
         routerAgentId: section === "routing" ? routerAgentId || null : null,
         defaultWorkspaceId: section === "general" ? defaultWorkspaceId || null : null,
+        clearDefaultWorkspace: section === "general" && defaultWorkspaceId === "",
         theme: null,
         captureShortcut: null,
-      });
+      };
+      await rpc("settings.update", params);
       await refresh();
       toast("设置已保存", "success");
     } catch {
