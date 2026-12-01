@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { InboxItem, InboxStatus } from "../protocol";
 import { useApp } from "../state";
 import { relativeTime, sourceClass, sourceLabel } from "../lib/format";
@@ -14,13 +14,56 @@ const statusLabel: Record<InboxStatus, string> = {
   archived: "已归档",
 };
 
+const messageTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+
+type InboxAction = "read" | "archive" | "snooze" | "todo" | "reply";
+
+function InboxActions({
+  item,
+  onAction,
+  onReply,
+}: {
+  item: InboxItem;
+  onAction: (item: InboxItem, action: InboxAction) => void;
+  onReply: (item: InboxItem) => void;
+}) {
+  return (
+    <div className="inbox-actions" role="group" aria-label={item.title + "的操作"}>
+      {item.status !== "replied" && item.source.kind === "lark" ? (
+        <button type="button" onClick={() => onReply(item)}>回复</button>
+      ) : null}
+      {item.status === "unread" ? (
+        <button type="button" onClick={() => onAction(item, "read")}>标记已读</button>
+      ) : null}
+      {item.status !== "snoozed" ? (
+        <button type="button" onClick={() => onAction(item, "snooze")}>稍后</button>
+      ) : null}
+      {item.status !== "archived" ? (
+        <button type="button" onClick={() => onAction(item, "archive")}>归档</button>
+      ) : null}
+      {!item.todoId && item.status !== "converted" ? (
+        <button type="button" className="primary" onClick={() => onAction(item, "todo")}>
+          转为 Todo
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function InboxView() {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const [filter, setFilter] = useState<"open" | "all">("open");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [replyFor, setReplyFor] = useState<InboxItem | null>(null);
   const [reply, setReply] = useState("");
+  const listRef = useRef<HTMLDivElement>(null);
+  const listHeadingRef = useRef<HTMLHeadingElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
+  const returnPosition = useRef<{ id: string; scrollTop: number } | null>(null);
 
-  const items = (bootstrap?.inbox ?? [])
+  const inbox = bootstrap?.inbox ?? [];
+  const selected = inbox.find((item) => item.id === selectedId);
+  const items = inbox
     .filter((item) =>
       filter === "open"
         ? !["archived", "converted", "replied"].includes(item.status)
@@ -28,7 +71,32 @@ export function InboxView() {
     )
     .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
 
-  async function act(item: InboxItem, action: string, extra?: { reply?: string }) {
+  useLayoutEffect(() => {
+    if (selected?.id) {
+      backRef.current?.focus();
+      return;
+    }
+    const position = returnPosition.current;
+    const list = listRef.current;
+    if (position && list) {
+      const row = list.querySelector<HTMLButtonElement>(`[data-message-id="${CSS.escape(position.id)}"]`);
+      (row ?? listHeadingRef.current)?.focus({ preventScroll: true });
+      list.scrollTop = position.scrollTop;
+      returnPosition.current = null;
+    }
+  }, [selected?.id]);
+
+  function openMessage(item: InboxItem) {
+    returnPosition.current = { id: item.id, scrollTop: listRef.current?.scrollTop ?? 0 };
+    setSelectedId(item.id);
+  }
+
+  function openReply(item: InboxItem) {
+    setReplyFor(item);
+    setReply(item.suggestion?.replyDraft ?? "");
+  }
+
+  async function act(item: InboxItem, action: InboxAction, extra?: { reply?: string }) {
     try {
       await rpc("inbox.act", {
         id: item.id,
@@ -51,90 +119,88 @@ export function InboxView() {
                 : "已标记已读",
         "success",
       );
+      return true;
     } catch {
       // handled by rpc
+      return false;
     }
   }
 
   return (
     <div className="page">
-      <div className="page-header">
-        <div>
-          <h1>收件箱</h1>
-          <p>飞书、GitHub、定时任务推过来的东西先落这里，规则先分拣，你确认后再进 Todo。</p>
-        </div>
-        <div className="spacer" />
-        <ChoiceSelect
-          className="inbox-choice"
-          aria-label="收件箱筛选"
-          value={filter}
-          options={[
-            { value: "open", label: "待处理" },
-            { value: "all", label: "全部" },
-          ]}
-          onChange={setFilter}
-        />
-      </div>
-      <div className="page-body">
-        {items.length === 0 ? (
-          <EmptyState icon="📥" title="收件箱是空的">
-            接上飞书或 GitHub 后，新消息会先出现在这里；也可以先用「快速录入」记一条。
-          </EmptyState>
-        ) : (
-          items.map((item) => (
-            <div className="inbox-item" key={item.id}>
-              <div style={{ width: 54, flex: "none" }}>
-                <span className={`source-chip ${sourceClass(item.source)}`}>
-                  {sourceLabel(item.source).split(" · ")[0]}
+      {selected ? (
+        <>
+          <div className="page-header inbox-detail-toolbar">
+            <button type="button" className="inbox-back" ref={backRef} onClick={() => setSelectedId(null)}>
+              <span aria-hidden="true">←</span> 返回收件箱
+            </button>
+            <InboxActions item={selected} onAction={act} onReply={openReply} />
+          </div>
+          <div className="page-body">
+            <article className="inbox-detail" aria-labelledby="inbox-subject">
+              <h1 id="inbox-subject">{selected.title}</h1>
+              <div className="inbox-detail-meta">
+                {selected.sender ? <strong>{selected.sender}</strong> : null}
+                <span className={`source-chip ${sourceClass(selected.source)}`}>
+                  {sourceLabel(selected.source)}
                 </span>
-                <div style={{ color: "#7d7d84", fontSize: 10.5, marginTop: 5 }}>
-                  {relativeTime(item.receivedAt)}
-                </div>
-              </div>
-              <div className="body">
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                  <span style={{ color: "#8a8a90", fontSize: 11 }}>
-                    {item.sender ?? item.source.label ?? "未知来源"}
-                  </span>
-                  <span className="chip dim">{statusLabel[item.status]}</span>
-                  {item.suggestion ? (
-                    <span className="chip blue">建议：{item.suggestion.reason}</span>
-                  ) : null}
-                  {item.todoId && item.status !== "converted" ? (
-                    <span className="chip dim">已关联 Todo</span>
-                  ) : null}
-                </div>
-                <div className="title">{item.title}</div>
-                <div className="preview">{item.body}</div>
-              </div>
-              <div className="actions" role="group" aria-label={item.title + "的操作"}>
-                <div className="inbox-secondary-actions">
-                  {item.status !== "replied" && item.source.kind === "lark" ? (
-                    <button
-                      onClick={() => {
-                        setReplyFor(item);
-                        setReply(item.suggestion?.replyDraft ?? "");
-                      }}
-                    >
-                      回复…
-                    </button>
-                  ) : null}
-                  {item.status === "unread" ? (
-                    <button onClick={() => void act(item, "read")}>标记已读</button>
-                  ) : null}
-                  <button onClick={() => void act(item, "snooze")}>稍后</button>
-                  <button onClick={() => void act(item, "archive")}>归档</button>
-                </div>
-                {item.status !== "converted" ? (
-                  <button className="primary" onClick={() => void act(item, "todo")}>
-                    转为 Todo
-                  </button>
+                <span className="chip dim">{statusLabel[selected.status]}</span>
+                {selected.todoId && selected.status !== "converted" ? (
+                  <span className="chip dim">已关联 Todo</span>
                 ) : null}
+                <time dateTime={selected.receivedAt}>{messageTime.format(new Date(selected.receivedAt))}</time>
               </div>
+              {selected.suggestion ? (
+                <p className="inbox-detail-suggestion">分拣建议 · {selected.suggestion.reason}</p>
+              ) : null}
+              <div className="inbox-detail-body">{selected.body}</div>
+            </article>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="page-header inbox-list-header">
+            <h1 ref={listHeadingRef} tabIndex={-1}>收件箱</h1>
+            <ChoiceSelect
+              className="inbox-choice"
+              aria-label="收件箱筛选"
+              value={filter}
+              options={[
+                { value: "open", label: "待处理" },
+                { value: "all", label: "全部" },
+              ]}
+              onChange={setFilter}
+            />
+          </div>
+          <div className="page-body inbox-list" ref={listRef}>
+            {items.length === 0 ? (
+              <EmptyState icon="📥" title="收件箱是空的">
+                接上飞书或 GitHub 后，新消息会先出现在这里；也可以先用「快速录入」记一条。
+              </EmptyState>
+            ) : items.map((item) => (
+              <div className={`inbox-item${item.status === "unread" ? " unread" : ""}`} key={item.id}>
+                <button
+                  type="button"
+                  className="inbox-message-trigger"
+                  data-message-id={item.id}
+                  aria-label={`${item.status === "unread" ? "未读 · " : ""}${item.title}`}
+                  onClick={() => openMessage(item)}
+                >
+                  <span className="inbox-sender">{item.sender ?? sourceLabel(item.source)}</span>
+                  <span className="inbox-summary">
+                    <span className="inbox-subject">{item.title}</span>
+                    {item.body.trim() ? <span className="inbox-preview"> — {item.body}</span> : null}
+                  </span>
+                  <time className="inbox-row-time" dateTime={item.receivedAt}>{relativeTime(item.receivedAt)}</time>
+                </button>
+                <div className="inbox-row-end">
+                  <InboxActions item={item} onAction={act} onReply={openReply} />
+                </div>
+              </div>
+            ))}
             </div>
-          ))
-        )}
-      </div>
+        </>
+      )}
 
       {replyFor ? (
         <div className="modal-backdrop" onMouseDown={() => setReplyFor(null)}>
@@ -165,8 +231,7 @@ export function InboxView() {
               <button
                 className="primary-button"
                 onClick={async () => {
-                  await act(replyFor, "reply", { reply });
-                  setReplyFor(null);
+                  if (await act(replyFor, "reply", { reply })) setReplyFor(null);
                 }}
               >
                 记录回复
