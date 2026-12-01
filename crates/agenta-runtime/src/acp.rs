@@ -1470,16 +1470,7 @@ fn initial_prompt(ctx: &RuntimeContext) -> Option<String> {
         prompt.push_str(ctx.agent.system_prompt.trim());
         prompt.push_str("\n\n");
     }
-    prompt.push_str(&format!(
-        "这是 Agenta 里的 Todo「{}」。\n完成标准：{}\n工作目录：{}\n\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。",
-        todo.title,
-        if todo.done_when.trim().is_empty() {
-            "（未填写，请先向我确认）"
-        } else {
-            todo.done_when.as_str()
-        },
-        ctx.cwd
-    ));
+    prompt.push_str(&crate::manager::todo_prompt(todo, &ctx.cwd));
     Some(prompt)
 }
 
