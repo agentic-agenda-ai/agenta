@@ -121,8 +121,15 @@ npm install
 ### 3. 启动桌面 App
 
 ```bash
-cd app
-npm run dev
+./scripts/dev.sh
+```
+
+`scripts/dev.sh` 会把 `AGENTA_HOME` 固定到仓库下的 `.data`、`CODEX_HOME` 固定到 `.probe/codex-home`，然后启动 Vite + Electron。这样不会误用 `~/.agenta` 里的另一份数据。
+
+它等价于：
+
+```bash
+AGENTA_HOME="$PWD/.data" CODEX_HOME="$PWD/.probe/codex-home" npm --prefix app run dev
 ```
 
 `npm run dev` 会：
@@ -142,7 +149,7 @@ AGENTA_AGENTAD_BIN=/absolute/path/to/agentad npm run dev
 
 ```bash
 # 终端 1
-cargo run -p agentad -- --home .data
+AGENTA_HOME="$PWD/.data" CODEX_HOME="$PWD/.probe/codex-home" cargo run -p agentad
 
 # 终端 2
 cd app
