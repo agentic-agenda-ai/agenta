@@ -27,6 +27,8 @@ Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Age
 
 结论：**现在可以开始用 Agenta 开发 Agenta**；第④条作为接下来一周的使用验收，不再挡开发。
 
+补充验证：飞书真实长连接已在沙箱外跑通，收到用户回复「没看消息，现在回复你」并进入收件箱（`eventCount=1`）。
+
 ## 架构
 
 ```text
@@ -224,7 +226,7 @@ npm run build
 - ACP 恢复按 agent 声明的能力选择 `session/resume` 或 `session/load`；`session/load` 会重放历史，Agenta 会丢弃重放事件，避免时间线重复。没有声明恢复能力的 agent 会新建会话并给出提示。
 - Antigravity 的 ACP 探测按 T3 Code 的要求检查 `loadSession` / `sessionCapabilities.resume` / `auth.logout` / `authMethods`；官方 App 仍没有 ACP 入口。
 - 没装 `gh` 时不会自动建 PR，只 push 并给出 compare 链接；GitHub 来源也会显示为未启用。
-- 飞书长连接依赖 `lark-cli event consume`；如果系统权限阻止 `~/.lark-cli/events`，来源卡片会显示「连接断开，5 秒后重连」，不会假装已收到消息。
+- 飞书长连接依赖 `lark-cli event consume`；已在沙箱外实测收到真实用户消息并进入收件箱。如果系统权限阻止 `~/.lark-cli/events`（例如 agentad 跑在沙箱里），来源卡片会显示「连接断开，5 秒后重连」，不会假装已收到消息。
 - 没有远程节点；来源适配器目前只跑在本机。
 - 审批目前是「命令 / 文件修改」两类；Codex 的表单请求会自动跳过。
 - 前端没有组件测试；目前靠 `tsc`、构建、Playwright 手动脚本和 Rust 单测。
@@ -232,7 +234,7 @@ npm run build
 ## 下一步
 
 1. **用 Agenta 开发 Agenta**：把接下来的真实开发任务直接建在 Agenta 里，用 3 个以上并行 Todo 跑一周，验收 M2 出口条件 ④。
-2. 把仓库迁到 `~/Documents/agenta` 并推到私有仓 `agentic-agenda-ai/agenta`，后续提交以那里为主。
+2. 仓库已迁到 `~/Documents/agenta`，remote 已指向 `agentic-agenda-ai/agenta`；首次 push 还需要 GitHub 凭据，之后以那里为主。
 3. M3：Agent 与小组的完整编排（成员技能并集、权限交集、交接与看板）。
 2. 飞书交互卡片与审批回调；GitHub webhook / GitHub App。
 3. 多机执行节点与来源适配器下发。
