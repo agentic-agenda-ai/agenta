@@ -2958,7 +2958,13 @@ label.field-label {
   width: min(100%, 800px);
 }
 
-.settings-heading,
+.settings-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px 16px;
+}
+
 .settings-section-heading {
   display: flex;
   align-items: center;
@@ -2979,12 +2985,14 @@ label.field-label {
   overflow-wrap: anywhere;
 }
 
-.settings-heading-copy p {
-  margin: 4px 0 0;
+.settings-heading-copy > .settings-row-meta {
+  max-inline-size: 46rem;
+  margin: 6px 0 0;
+  line-height: 1.5;
 }
 
 .settings-heading-back {
-  flex-basis: 100%;
+  grid-column: 1 / -1;
 }
 
 .settings-page-back {
@@ -3042,8 +3050,8 @@ label.field-label {
   font-size: 1rem;
 }
 
-.setting-copy label {
-  font-size: 1.08rem;
+.settings-panel .setting-copy :is(label, .field-label) {
+  font-size: 1.04rem;
   font-weight: 550;
 }
 
@@ -3051,6 +3059,7 @@ label.field-label {
   margin: 3px 0 0;
   color: var(--muted);
   font-size: 0.94rem;
+  line-height: 1.5;
 }
 
 .theme-choices {

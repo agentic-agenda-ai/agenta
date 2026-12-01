@@ -16,11 +16,11 @@ import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage
 
 type SettingsSection = "general" | "workspaces" | "routing" | "sources";
 
-const sectionTitles = {
-  general: "通用",
-  workspaces: "工作区",
-  routing: "路由规则",
-  sources: "来源",
+const sectionHeaders = {
+  general: { title: "通用", description: undefined },
+  workspaces: { title: "工作区", description: "管理 Git 仓库和普通目录。" },
+  routing: { title: "路由规则", description: "配置路由 Agent，查看匹配规则。" },
+  sources: { title: "来源", description: "查看飞书和 GitHub 的连接状态。" },
 };
 
 function runtimeReady(runtime: Bootstrap["runtimes"][number]) {
@@ -79,6 +79,7 @@ function RuntimeSettings({ runtimes, detecting, onDetect }: {
 
 export function SettingsView({ section }: { section: SettingsSection }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
+  const { title, description } = sectionHeaders[section];
   const settings = bootstrap?.settings;
   const [defaultAgentId, setDefaultAgentId] = useState(settings?.defaultAgentId ?? "");
   const [defaultGroupId, setDefaultGroupId] = useState(settings?.defaultGroupId ?? "");
@@ -196,7 +197,8 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   return (
     <>
       <SettingsPage
-        title={t(sectionTitles[section])}
+        title={t(title)}
+        subtitle={description ? t(description) : undefined}
         action={section === "workspaces" ? (
           <button className="primary-button" disabled={workspaceSaving} onClick={() => void addWorkspace()}>
             {t("＋ 添加工作区")}
@@ -210,9 +212,13 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               <h2 className="settings-section-title" id="general-defaults-title">{t("默认值")}</h2>
               <div className="settings-panel">
                 <div className="setting-choice-row">
-                  <div className="field-label" id="settings-default-agent-label">{t("默认 Agent")}</div>
+                  <div className="setting-copy">
+                    <div className="field-label" id="settings-default-agent-label">{t("默认 Agent")}</div>
+                    <p id="settings-default-agent-help">{t("用于独立会话，启动没有指定 Agent 和小组的 Todo 时也会用到。")}</p>
+                  </div>
                   <ChoiceSelect
                     aria-labelledby="settings-default-agent-label"
+                    aria-describedby="settings-default-agent-help"
                     value={defaultAgentId}
                     options={(bootstrap?.agents ?? []).map((agent) => ({
                       value: agent.id,
@@ -222,9 +228,13 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                   />
                 </div>
                 <div className="setting-choice-row">
-                  <div className="field-label" id="settings-default-group-label">{t("默认小组")}</div>
+                  <div className="setting-copy">
+                    <div className="field-label" id="settings-default-group-label">{t("默认小组")}</div>
+                    <p id="settings-default-group-help">{t("全局新建 Todo 时预选。工作区和路由可以指定其他小组。")}</p>
+                  </div>
                   <ChoiceSelect
                     aria-labelledby="settings-default-group-label"
+                    aria-describedby="settings-default-group-help"
                     value={defaultGroupId}
                     options={(bootstrap?.groups ?? []).map((group) => ({
                       value: group.id,
@@ -234,9 +244,13 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                   />
                 </div>
                 <div className="setting-choice-row">
-                  <div className="field-label" id="settings-default-workspace-label">{t("默认工作区")}</div>
+                  <div className="setting-copy">
+                    <div className="field-label" id="settings-default-workspace-label">{t("默认工作区")}</div>
+                    <p id="settings-default-workspace-help">{t("未指定执行目录时优先使用。选「临时目录」会为会话单独创建目录。")}</p>
+                  </div>
                   <ChoiceSelect
                     aria-labelledby="settings-default-workspace-label"
+                    aria-describedby="settings-default-workspace-help"
                     value={defaultWorkspaceId}
                     options={[
                       { value: "", label: t("临时目录") },

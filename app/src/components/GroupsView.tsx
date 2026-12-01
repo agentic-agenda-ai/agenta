@@ -23,11 +23,15 @@ export function GroupsView() {
 
   return (
     <>
-      <SettingsPage title={t("小组")} action={
-        <button className="primary-button" onClick={() => setCreating(true)}>
-          {t("＋ 新建小组")}
-        </button>
-      }>
+      <SettingsPage
+        title={t("小组")}
+        subtitle={t("小组 = 组长 + 成员 + 授予的技能 + 允许的工作区。技能取并集，权限取交集。")}
+        action={
+          <button className="primary-button" onClick={() => setCreating(true)}>
+            {t("＋ 新建小组")}
+          </button>
+        }
+      >
         {selected ? (
           <div className="settings-entity-layout">
             <div className="settings-panel settings-entity-list" role="group" aria-label={t("小组")}>

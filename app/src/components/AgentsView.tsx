@@ -49,12 +49,10 @@ export function AgentsView() {
       <SettingsPage
         key={selected?.id ?? "library"}
         title={selected?.name ?? t("Agent 库")}
-        subtitle={selected && [
-          selected.title,
-          runtimeLabel[selected.runtime],
-          selected.model,
-          t(effortLabel[selected.effort]),
-        ].filter(Boolean).join(" · ")}
+        subtitle={selected
+          ? [selected.title, runtimeLabel[selected.runtime], selected.model, t(effortLabel[selected.effort])]
+            .filter(Boolean).join(" · ")
+          : t("Agent = 运行时 + 模型 + 人设 + 技能 + 权限。小组和 Bot 都只是引用它。")}
         back={selected && (
           <button className="settings-page-back" type="button" autoFocus onClick={() => setSelectedId(null)}>
             <span aria-hidden="true">←</span>
@@ -215,7 +213,7 @@ function AgentDetails({ agent, editSkills, editBot, remove }: {
                 <dd>{bot.ownerOpenId || t("未配置（消息会被忽略）")}</dd>
               </dl>
             ) : (
-              <div className="settings-row-meta">{t("未绑定")}</div>
+              <div className="settings-row-meta">{t("绑定 Bot 后，Agent 可以接收飞书消息。")}</div>
             )}
           </div>
           <button className="ghost-button" onClick={editBot}>
