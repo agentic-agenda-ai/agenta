@@ -17,6 +17,7 @@ export function ChoiceSelect<Value extends string>({
   value,
   options,
   onChange,
+  emptyLabel,
   className = "",
   disabled,
   ...props
@@ -24,19 +25,23 @@ export function ChoiceSelect<Value extends string>({
   value: Value;
   options: readonly ChoiceOption<Value>[];
   onChange: (value: Value) => void;
+  emptyLabel?: string;
 }) {
   const selected = options.find((option) => option.value === value)
     ?? options.find((option) => !option.disabled);
+  const label = (selected?.value === "" ? emptyLabel : undefined)
+    ?? selected?.label ?? t("暂无可选项");
   return (
     <select
       {...props}
       className={`choice-select ${className}`.trim()}
+      title={emptyLabel === undefined ? undefined : label}
       value={value}
       disabled={disabled || options.length === 0}
       onChange={(event) => onChange(event.currentTarget.value as Value)}
     >
       <button type="button">
-        <span className="choice-summary">{selected?.label ?? t("暂无可选项")}</span>
+        <span className="choice-summary">{label}</span>
       </button>
       {options.length === 0 ? <option value={value}>{t("暂无可选项")}</option> : null}
       {options.map((option) => (

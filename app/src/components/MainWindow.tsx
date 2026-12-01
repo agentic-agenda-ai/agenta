@@ -17,7 +17,6 @@ import { SettingsView } from "./SettingsView";
 import { AppearanceSettings } from "./InterfaceSettings";
 import { SessionsView } from "./SessionsView";
 import { QuickCapture } from "./QuickCapture";
-import { ChoiceSelect } from "./ChoiceControls";
 
 const settingsTabs = [
   { id: "general", label: "通用", icon: "settings" },
@@ -55,7 +54,6 @@ export function MainWindow() {
   const [layout, setLayout] = useState<Layout>("list");
   const [selectedScope, setSelectedScope] = useState<TodoShortcut | null>(null);
   const [filters, setFilters] = useState(emptyTodoFilters);
-  const [filtersOpen, setFiltersOpen] = useState(false);
   const [pins, setPins] = useState(readPins);
   const [search, setSearch] = useState("");
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null);
@@ -88,7 +86,6 @@ export function MainWindow() {
     workspaceId: workspaceScope?.id ?? filters.workspaceId,
     groupId: groupScope?.id ?? filters.groupId,
   };
-  const activeFilterCount = Object.values(filters).filter(Boolean).length;
   const todoView = view === "all" || view === "needs_me";
   const todos = todoView ? filterTodos(view === "needs_me" ? needsMeTodos : allTodos, scopedFilters, search) : [];
   const retainedTodo = view === "needs_me" && retainedApprovalTodo?.id === selectedTodoId
@@ -123,7 +120,6 @@ export function MainWindow() {
       setLayout("list");
       setSelectedScope(null);
       setFilters(emptyTodoFilters);
-      setFiltersOpen(false);
       setSearch("");
       setSelectedTodoId(todoId);
       setSelectedSessionId(null);
@@ -158,7 +154,6 @@ export function MainWindow() {
       setRetainedApprovalTodo(null);
       setSelectedScope(null);
       setFilters(emptyTodoFilters);
-      setFiltersOpen(false);
       setSearch("");
       if (session?.todoId) {
         setView("all");
@@ -186,7 +181,6 @@ export function MainWindow() {
     setView(next);
     setSelectedScope(null);
     setFilters(emptyTodoFilters);
-    setFiltersOpen(false);
     setSearch("");
     setSelectedSessionId(null);
   }
@@ -246,7 +240,6 @@ export function MainWindow() {
       setSelectedScope(null);
     }
     setFilters(emptyTodoFilters);
-    setFiltersOpen(false);
     selectTodo(todo);
   }
 
@@ -390,22 +383,26 @@ export function MainWindow() {
             <section className={`list-pane${layout === "board" ? " board-pane" : ""}`}>
               <header className="todo-list-top">
                 <div className="list-header">
-                  <div>
-                    <h2 title={todoTitle}>{todoTitle}</h2>
-                    <div className="list-context">
-                      <span>{t("{0} 项", todos.length)}</span>
-                      {workspaceScope ? (
+                  <div className="list-identity">
+                    <div className="list-title-line">
+                      <h2 title={todoTitle}>{todoTitle}</h2>
+                      <span className="list-count">{t("{0} 项", todos.length)}</span>
+                    </div>
+                    {workspaceScope ? (
+                      <div className="list-context">
                         <button className="list-context-link" onClick={() => manageScope("workspace")}>
                           {defaultGroup ? t("默认小组 · ") + defaultGroup.name : t("设置默认小组")}
                         </button>
-                      ) : null}
-                    </div>
+                      </div>
+                    ) : null}
                   </div>
-                  <button className="primary-button" onClick={() => setCaptureMode("todo")}>{t("＋ 新建 Todo")}</button>
+                  <button className="todo-create-action" type="button" onClick={() => setCaptureMode("todo")}>
+                    <span aria-hidden="true">+</span> {t("新建 Todo")}
+                  </button>
                 </div>
                 <div className="todo-toolbar">
-                  <div className="search">
-                    <span aria-hidden="true">⌕</span>
+                  <label className="todo-search">
+                    <span className="todo-search-icon" aria-hidden="true" />
                     <input
                       value={search}
                       onChange={(event) => {
@@ -415,35 +412,31 @@ export function MainWindow() {
                       placeholder={t("搜索 Todo")}
                       aria-label={t("搜索 Todo")}
                     />
+                  </label>
+                  <div className="todo-layout-switch" role="group" aria-label={t("Todo 视图")}>
+                    {todoLayouts.map(({ value, label }) => (
+                      <button
+                        key={value}
+                        type="button"
+                        title={t(label)}
+                        aria-label={t(label)}
+                        aria-pressed={layout === value}
+                        onClick={() => setLayout(value)}
+                      >
+                        <span className="todo-layout-icon" data-layout={value} aria-hidden="true" />
+                      </button>
+                    ))}
                   </div>
-                  <button
-                    className="ghost-button todo-filter-toggle"
-                    aria-expanded={filtersOpen}
-                    aria-controls={filtersOpen ? "todo-filters" : undefined}
-                    onClick={() => setFiltersOpen((open) => !open)}
-                  >
-                    {t("筛选")}{activeFilterCount > 0 ? " · " + activeFilterCount : ""}
-                  </button>
-                  <ChoiceSelect
-                    className="layout-choice"
-                    aria-label={t("Todo 视图")}
-                    value={layout}
-                    options={todoLayouts.map((option) => ({ ...option, label: t(option.label) }))}
-                    onChange={setLayout}
-                  />
                 </div>
-                {filtersOpen ? (
-                  <TodoFilters
-                    bootstrap={bootstrap}
-                    filters={filters}
-                    scope={scope}
-                    activeCount={activeFilterCount}
-                    onChange={(next) => {
-                      setRetainedApprovalTodo(null);
-                      setFilters(next);
-                    }}
-                  />
-                ) : null}
+                <TodoFilters
+                  bootstrap={bootstrap}
+                  filters={filters}
+                  scope={scope}
+                  onChange={(next) => {
+                    setRetainedApprovalTodo(null);
+                    setFilters(next);
+                  }}
+                />
               </header>
               {layout === "list" ? (
                 <TodoList

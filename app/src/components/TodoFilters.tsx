@@ -3,30 +3,31 @@ import type { Bootstrap } from "../protocol";
 import type { TodoFilters as Filters, TodoShortcut } from "../types";
 import { todoStatusLabel } from "../lib/format";
 import { emptyTodoFilters, todoStages } from "../lib/todos";
-import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
+import { ChoiceSelect } from "./ChoiceControls";
 
 export function TodoFilters({
   bootstrap,
   filters,
   scope,
-  activeCount,
   onChange,
 }: {
   bootstrap: Bootstrap;
   filters: Filters;
   scope: TodoShortcut | null;
-  activeCount: number;
   onChange: (filters: Filters) => void;
 }) {
   const tags = [...new Set(bootstrap.todos.flatMap((todo) => todo.tags).filter(Boolean))].sort();
   const scopes = [
-    { kind: "workspace", field: "workspaceId", label: t("工作区"), entries: bootstrap.workspaces },
-    { kind: "group", field: "groupId", label: t("小组"), entries: bootstrap.groups },
+    { kind: "workspace", field: "workspaceId", label: t("工作区"), allLabel: t("所有工作区"), entries: bootstrap.workspaces },
+    { kind: "group", field: "groupId", label: t("小组"), allLabel: t("所有小组"), entries: bootstrap.groups },
   ] as const;
+  const hasActiveFilters = Object.values(filters).some(Boolean);
 
   return (
-    <div className="todo-filters" id="todo-filters">
+    <div className="todo-filters" role="group" aria-label={t("筛选")}>
       <ChoiceSelect
+        className="todo-filter-choice"
+        emptyLabel={t("阶段")}
         aria-label={t("阶段")}
         value={filters.status}
         options={[
@@ -35,18 +36,16 @@ export function TodoFilters({
         ]}
         onChange={(status) => onChange({ ...filters, status })}
       />
-      <label className="todo-today">
-        {t("今天到期")}
-        <ToggleSwitch checked={filters.today} onChange={(today) => onChange({ ...filters, today })} />
-      </label>
       {scopes.filter(({ kind, entries }) => kind !== scope?.kind && entries.length).map(
-        ({ kind, field, label, entries }) => (
+        ({ kind, field, label, allLabel, entries }) => (
           <ChoiceSelect
             key={kind}
+            className="todo-filter-choice"
+            emptyLabel={label}
             aria-label={label}
             value={filters[field]}
             options={[
-              { value: "", label: t("所有") + label },
+              { value: "", label: allLabel },
               ...entries.map((entry) => ({ value: entry.id, label: entry.name })),
             ]}
             onChange={(value) => onChange({ ...filters, [field]: value })}
@@ -55,6 +54,8 @@ export function TodoFilters({
       )}
       {tags.length > 0 ? (
         <ChoiceSelect
+          className="todo-filter-choice"
+          emptyLabel={t("标签")}
           aria-label={t("标签")}
           value={filters.tag}
           options={[
@@ -64,9 +65,23 @@ export function TodoFilters({
           onChange={(tag) => onChange({ ...filters, tag })}
         />
       ) : null}
-      {activeCount > 0 ? (
-        <button className="side-manage todo-filter-clear" onClick={() => onChange(emptyTodoFilters)}>
-          {t("清除筛选")}
+      <button
+        type="button"
+        className="todo-today"
+        aria-pressed={filters.today}
+        onClick={() => onChange({ ...filters, today: !filters.today })}
+      >
+        {t("今天到期")}
+      </button>
+      {hasActiveFilters ? (
+        <button
+          type="button"
+          className="todo-filter-clear"
+          aria-label={t("清除筛选")}
+          title={t("清除筛选")}
+          onClick={() => onChange(emptyTodoFilters)}
+        >
+          <span aria-hidden="true">×</span>
         </button>
       ) : null}
     </div>
