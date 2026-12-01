@@ -1133,14 +1133,7 @@ async fn create_session(
         .ok_or_else(|| not_found("Agent 不存在"))?;
     let membership = membership(agent_id);
     let membership_id = membership.map(|membership| membership.id.clone());
-    if let Some(group) = &group {
-        agent.skills.extend(group.granted_skills.iter().cloned());
-    }
-    if let Some(membership) = membership {
-        agent.skills.extend(membership.extra_skills.iter().cloned());
-    }
-    agent.skills.sort();
-    agent.skills.dedup();
+    merge_skill_grants(&mut agent, group.as_ref(), membership);
 
     let saved_workspace_id = params
         .workspace_id
@@ -1338,11 +1331,22 @@ async fn cleanup_session_worktree(state: &AppState, session: &Session) -> Result
     Ok(true)
 }
 
+fn merge_skill_grants(agent: &mut Agent, group: Option<&Group>, membership: Option<&Membership>) {
+    if let Some(group) = group {
+        agent.skills.extend(group.granted_skills.iter().cloned());
+    }
+    if let Some(membership) = membership {
+        agent.skills.extend(membership.extra_skills.iter().cloned());
+    }
+    agent.skills.sort();
+    agent.skills.dedup();
+}
+
 async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(), RpcError> {
     if state.runtime_manager.is_running(&session.id).await {
         return Ok(());
     }
-    let agent = state
+    let mut agent = state
         .store
         .get_agent(&session.agent_id)
         .await
@@ -1371,6 +1375,14 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
     tokio::fs::create_dir_all(&cwd).await.map_err(internal)?;
     let codex_home = state.home.join("runtimes/codex").join(&agent.id);
     if agent.runtime == RuntimeKind::Codex {
+        if let Some(group_id) = session.group_id.as_deref() {
+            let group = state.store.get_group(group_id).await.map_err(internal)?;
+            let memberships = state.store.list_memberships().await.map_err(internal)?;
+            let membership = memberships
+                .iter()
+                .find(|member| member.group_id == group_id && member.agent_id == agent.id);
+            merge_skill_grants(&mut agent, group.as_ref(), membership);
+        }
         prepare_codex_home(&state.codex_source_home, &codex_home, &agent.skills)
             .await
             .map_err(internal)?;
