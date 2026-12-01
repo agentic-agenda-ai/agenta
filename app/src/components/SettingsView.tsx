@@ -2,9 +2,7 @@ import { t } from "../lib/i18n";
 import { useEffect, useState } from "react";
 import type {
   Bootstrap,
-  SetWorkspaceDefaultGroupParams,
   UpdateSettingsParams,
-  Workspace,
 } from "../protocol";
 import { useApp } from "../state";
 import { runtimeLabel, sourceKindLabel } from "../lib/format";
@@ -14,11 +12,10 @@ import { Modal } from "./ui";
 import { InterfaceLanguageSetting } from "./InterfaceSettings";
 import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage";
 
-type SettingsSection = "general" | "workspaces" | "routing" | "sources";
+type SettingsSection = "general" | "routing" | "sources";
 
 const sectionHeaders = {
   general: { title: "通用", description: undefined },
-  workspaces: { title: "工作区", description: "管理 Git 仓库和普通目录。" },
   routing: { title: "路由规则", description: "配置路由 Agent，查看匹配规则。" },
   sources: { title: "来源", description: "查看飞书和 GitHub 的连接状态。" },
 };
@@ -87,7 +84,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   const [defaultWorkspaceId, setDefaultWorkspaceId] = useState(settings?.defaultWorkspaceId ?? "");
   const [saving, setSaving] = useState(false);
   const [detecting, setDetecting] = useState(false);
-  const [workspaceSaving, setWorkspaceSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
@@ -132,47 +128,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
     }
   }
 
-  async function changeWorkspace(method: string, params: unknown, message: string) {
-    setWorkspaceSaving(true);
-    try {
-      await rpc(method, params);
-      await refresh();
-      toast(message, "success");
-    } catch {
-      // handled by rpc
-    } finally {
-      setWorkspaceSaving(false);
-    }
-  }
-
-  async function addWorkspace() {
-    const directory = await window.agenta?.pickDirectory();
-    if (!directory) return;
-    await changeWorkspace("workspace.add", { path: directory, name: null }, t("工作区已添加"));
-  }
-
-  async function setWorkspaceDefaultGroup(workspaceId: string, groupId: string) {
-    const params: SetWorkspaceDefaultGroupParams = { workspaceId, groupId: groupId || null };
-    await changeWorkspace("workspace.setDefaultGroup", params, t("工作区默认小组已保存"));
-  }
-
-  async function removeWorkspace(workspace: Workspace) {
-    if (bootstrap?.sessions.some(
-      (session) => session.workspaceId === workspace.id && session.status !== "archived",
-    )) {
-      toast(t("这个工作区还有未归档会话，先归档后再移除"), "error");
-      return;
-    }
-    if (
-      !window.confirm(
-        t("移除工作区「{0}」？归档会话的 worktree 会一并清理，未归档会话需要先归档。", workspace.name),
-      )
-    ) {
-      return;
-    }
-    await changeWorkspace("workspace.remove", { id: workspace.id }, t("工作区已移除"));
-  }
-
   async function seedDemo() {
     try {
       await rpc("app.seedDemo", {});
@@ -199,11 +154,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
       <SettingsPage
         title={t(title)}
         subtitle={description ? t(description) : undefined}
-        action={section === "workspaces" ? (
-          <button className="primary-button" disabled={workspaceSaving} onClick={() => void addWorkspace()}>
-            {t("＋ 添加工作区")}
-          </button>
-        ) : undefined}
       >
         {section === "general" ? (
           <>
@@ -295,61 +245,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               </SettingsDisclosure>
             </div>
           </>
-        ) : null}
-
-        {section === "workspaces" ? (
-          <div className="settings-panel">
-            {bootstrap?.workspaces.map((workspace) => {
-              const groups = bootstrap.groups.filter(
-                (group) => group.allowedWorkspaceIds.length === 0 || group.allowedWorkspaceIds.includes(workspace.id),
-              );
-              const currentGroupId = workspace.defaultGroupId ?? "";
-              const currentGroup = groups.find((group) => group.id === currentGroupId);
-              return (
-                <SettingsDisclosure
-                  key={workspace.id}
-                  label={
-                    <span className="settings-row-info">
-                      <strong>{workspace.name}</strong>
-                      <span className="settings-row-meta">{workspace.kind === "repo" ? t("Git 仓库") : t("普通目录")}</span>
-                    </span>
-                  }
-                  summary={t("默认小组 · ") + (currentGroup?.name ?? t(currentGroupId ? "当前小组不可用" : "未设置"))}
-                >
-                  <dl className="settings-data">
-                    <dt>{t("路径")}</dt>
-                    <dd><code>{workspace.path}</code></dd>
-                    {workspace.defaultBranch ? <><dt>{t("分支")}</dt><dd>{workspace.defaultBranch}</dd></> : null}
-                    {workspace.gitRemote ? <><dt>{t("Git 远端")}</dt><dd>{workspace.gitRemote}</dd></> : null}
-                  </dl>
-                  <label className="setting-choice-row">
-                    <span className="field-label">{t("默认小组")}</span>
-                    <ChoiceSelect
-                      aria-label={t("{0}的默认小组", workspace.name)}
-                      value={currentGroupId}
-                      disabled={workspaceSaving}
-                      options={[
-                        { value: "", label: t("未设置") },
-                        ...(currentGroupId && !currentGroup
-                          ? [{ value: currentGroupId, label: t("当前小组不可用"), disabled: true }]
-                          : []),
-                        ...groups.map((group) => ({ value: group.id, label: `${group.emoji} ${group.name}` })),
-                      ]}
-                      onChange={(groupId) => void setWorkspaceDefaultGroup(workspace.id, groupId)}
-                    />
-                  </label>
-                  <div className="settings-actions">
-                    <button className="ghost-button danger" disabled={workspaceSaving} onClick={() => void removeWorkspace(workspace)}>
-                      {t("移除")}
-                    </button>
-                  </div>
-                </SettingsDisclosure>
-              );
-            })}
-            {!bootstrap?.workspaces.length ? (
-              <p className="settings-empty">{t("还没有工作区。添加 Git 仓库或普通目录后，即可把 Todo 关联到该工作区。")}</p>
-            ) : null}
-          </div>
         ) : null}
 
         {section === "routing" ? (

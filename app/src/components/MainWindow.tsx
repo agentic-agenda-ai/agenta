@@ -17,6 +17,8 @@ import { SettingsView } from "./SettingsView";
 import { AppearanceSettings } from "./InterfaceSettings";
 import { SessionsView } from "./SessionsView";
 import { QuickCapture } from "./QuickCapture";
+import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
+import { WorkspacesView } from "./WorkspacesView";
 
 const settingsTabs = [
   { id: "general", label: "通用", icon: "settings" },
@@ -26,12 +28,6 @@ const settingsTabs = [
   { id: "workspaces", label: "工作区", icon: "folder" },
   { id: "routing", label: "路由规则", icon: "routing" },
   { id: "sources", label: "来源", icon: "inbox" },
-] as const;
-
-const todoLayouts = [
-  { value: "list", label: "列表" },
-  { value: "quadrant", label: "四象限" },
-  { value: "board", label: "看板" },
 ] as const;
 
 const pinStorageKey = "agenta.todo-shortcuts";
@@ -366,6 +362,7 @@ export function MainWindow() {
         {view === "settings" ? (
           settingsTab === "agents" ? <AgentsView />
             : settingsTab === "groups" ? <GroupsView />
+            : settingsTab === "workspaces" ? <WorkspacesView initialWorkspaceId={workspaceScope?.id} />
             : settingsTab === "appearance" ? <AppearanceSettings />
             : <SettingsView key={settingsTab} section={settingsTab} />
         ) : null}
@@ -413,20 +410,7 @@ export function MainWindow() {
                       aria-label={t("搜索 Todo")}
                     />
                   </label>
-                  <div className="todo-layout-switch" role="group" aria-label={t("Todo 视图")}>
-                    {todoLayouts.map(({ value, label }) => (
-                      <button
-                        key={value}
-                        type="button"
-                        title={t(label)}
-                        aria-label={t(label)}
-                        aria-pressed={layout === value}
-                        onClick={() => setLayout(value)}
-                      >
-                        <span className="todo-layout-icon" data-layout={value} aria-hidden="true" />
-                      </button>
-                    ))}
-                  </div>
+                  <TodoLayoutSwitch layout={layout} onChange={setLayout} />
                 </div>
                 <TodoFilters
                   bootstrap={bootstrap}
