@@ -22,7 +22,7 @@ Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Age
 |---|---|---|
 | ① 能并行 3 个以上 Todo，互不干扰 | 已验证 | 3 个 Todo 同时启动，各自拿到独立 worktree / 分支（`agenta/1-…`、`2-…`、`3-…`），各自审批、各自回到 `waiting_input`。 |
 | ② 能在 App 里审 diff 并合并 | 已验证 | Todo 详情「变更」可看 `git diff`、提交并本地合并；有 GitHub remote 时走 push / PR，缺 `gh` 时给 compare 链接。 |
-| ③ 重启 agentad 不丢状态、不重复执行 | 已验证 | 重启时把 `starting/running/waiting_approval` 标成 `interrupted` 并写一条说明；原生会话 id 保留，下一条消息用 `session/resume` / `thread/resume` 恢复，不重放初始 Todo prompt。DSH 实测跨进程恢复后仍记得数字 42。 |
+| ③ 重启 agentad 不丢状态、不重复执行 | 已验证 | 重启时把 `starting/running/waiting_approval` 标成 `interrupted` 并写一条说明；原生会话 id 保留，下一条消息用 `session/resume` / `thread/resume` 恢复，不重放初始 Todo prompt。DSH 跨进程恢复后仍记得 42；Codex 跨进程恢复后仍记得 43。 |
 | ④ 连续一周日常使用，没有阻塞性问题 | 进行中 | 只能靠真实使用积累；代码侧不再有已知阻塞项。 |
 
 结论：**现在可以开始用 Agenta 开发 Agenta**；第④条作为接下来一周的使用验收，不再挡开发。
@@ -220,7 +220,7 @@ npm run build
 
 - Antigravity 官方 App 没有 ACP 入口；需要设置 `AGENTA_ANTIGRAVITY_ACP_CMD` 指向本地 bridge 才会启用，否则 UI 会显示「待接入」。
 - DSH 的 ACP 适配器已可用；它会在 `<AGENTA_HOME>/runtimes/dsh-home` 准备独立 `DSH_HOME`，不会改写 `~/.dsh`。
-- Codex 的 `thread/resume` 已接入并持久化 thread id；本机实测时遇到上游 429，尚未完成一次完整的跨重启对话验证。
+- Codex 的 `thread/resume` 已接入并持久化 thread id；本机已完成跨重启验证（恢复后仍记得 43），并带 `thread/unarchive` 重试。
 - ACP 恢复按 agent 声明的能力选择 `session/resume` 或 `session/load`；`session/load` 会重放历史，Agenta 会丢弃重放事件，避免时间线重复。没有声明恢复能力的 agent 会新建会话并给出提示。
 - Antigravity 的 ACP 探测按 T3 Code 的要求检查 `loadSession` / `sessionCapabilities.resume` / `auth.logout` / `authMethods`；官方 App 仍没有 ACP 入口。
 - 没装 `gh` 时不会自动建 PR，只 push 并给出 compare 链接；GitHub 来源也会显示为未启用。

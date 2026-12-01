@@ -71,8 +71,8 @@ Negative:
 - `session/load` replay is dropped, so an agent that only supports load will
   not re-render history from the provider; Agenta's own persisted timeline is
   the source of truth.
-- The live Codex resume path still needs a full end-to-end run once the
-  upstream rate limit clears.
+- The live Codex resume path is verified on this machine, but it depends on
+  the provider keeping the thread; archived threads are retried once.
 
 ## Verification
 
@@ -81,3 +81,5 @@ Negative:
 - Live DSH: create a session, ask it to remember `42`, restart `agentad`, send
   a follow-up; the reply is `42` and the event log shows
   `已恢复 DeepSeek Harness ACP 会话`.
+- Live Codex: same flow with `43`; the reply is `43` and the event log shows
+  `已恢复 Codex 会话`.

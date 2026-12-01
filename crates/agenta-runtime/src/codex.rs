@@ -805,6 +805,10 @@ pub async fn run(
     }
     let (thread, resumed) = if let Some(native_id) = ctx.resume_session_id.clone() {
         let mut resume_params = thread_params.clone();
+        // `ephemeral` is a thread/start-only field; resume ignores or rejects it.
+        if let Some(object) = resume_params.as_object_mut() {
+            object.remove("ephemeral");
+        }
         resume_params["threadId"] = json!(native_id.clone());
         resume_params["excludeTurns"] = json!(true);
         let first = client

@@ -25,7 +25,7 @@ bridge, but the shipped app does not expose one.
 | Command approval | yes | yes | not verified | yes |
 | File-change approval | yes | yes | not verified | yes |
 | Interrupt | yes | yes (`session/cancel`) | not verified | yes |
-| Resume thread | `thread/resume` with `excludeTurns:true`; wired and persisted | `session/resume`; wired and verified across processes | unknown | n/a |
+| Resume thread | `thread/resume` with `excludeTurns:true`; verified across processes | `session/resume`; wired and verified across processes | unknown | n/a |
 | File change events | yes (`fileChange`) | yes (`diff` tool content) | not verified | yes |
 | Tool events | yes | yes (`tool_call` / `tool_call_update`) | not verified | yes |
 | MCP tool events | yes | yes (ACP `mcpCapabilities.http`) | not verified | no |
