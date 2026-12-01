@@ -15,6 +15,10 @@ export function AgentsView() {
   const selected = agents.find((agent) => agent.id === selectedId) ?? agents[0];
   const editingAgent = agents.find((agent) => agent.id === editingAgentId);
   const editingBot = agents.find((agent) => agent.id === editingBotId);
+  const botGroupId = selected?.bot?.groupId;
+  const botGroupName = botGroupId
+    ? (bootstrap?.groups.find((group) => group.id === botGroupId)?.name ?? "当前小组不可用")
+    : "默认小组";
 
   const memberships = (bootstrap?.memberships ?? []).filter(
     (membership) => membership.agentId === selected?.id,
@@ -183,7 +187,7 @@ export function AgentsView() {
                       {selected.bot.routeTo === "self_"
                         ? "自己处理"
                         : selected.bot.routeTo === "group"
-                          ? `交给小组 ${selected.bot.groupId ?? ""}`
+                          ? `交给 ${botGroupName}`
                           : "交给 Router"}
                     </span>
                     <span className="k">仅响应</span>
@@ -311,7 +315,7 @@ function EditBotModal({
             placeholder="cli_xxxxxxxxxxxxxxxx"
           />
           <div className="step-sub" style={{ marginTop: 6 }}>
-            用 `lark-cli auth list` 查看已有 profile。每个 Bot 会单独起一个长连接。
+            用 `lark-cli profile list` 查看已有 profile。每个 Bot 会单独起一个长连接。
           </div>
         </div>
         <div>
