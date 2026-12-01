@@ -50,11 +50,13 @@ export function TodoDetail({
   selectedSessionId,
   onSelectSession,
   onSessionCreated,
+  onApprove,
 }: {
   todo: Todo;
   selectedSessionId: string | null;
   onSelectSession: (session: Session) => void;
   onSessionCreated: (session: Session) => void;
+  onApprove: (session: Session, approvalId: string, decision: string) => void;
 }) {
   const { bootstrap, rpc, refresh, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>("overview");
@@ -150,20 +152,6 @@ export function TodoDetail({
       // handled by rpc
     } finally {
       setSending(false);
-    }
-  }
-
-  async function approve(approvalId: string, decision: string) {
-    if (!pendingSession) return;
-    try {
-      await rpc("session.approve", {
-        sessionId: pendingSession.id,
-        approvalId,
-        decision,
-      });
-      await refresh();
-    } catch {
-      // handled by rpc
     }
   }
 
@@ -321,7 +309,9 @@ export function TodoDetail({
                 <button
                   key={option.id}
                   className={option.tone === "primary" ? "primary" : option.tone === "danger" ? "danger" : ""}
-                  onClick={() => void approve(pending.id, option.id)}
+                  onClick={() => {
+                    if (pendingSession) onApprove(pendingSession, pending.id, option.id);
+                  }}
                 >
                   {option.label}
                 </button>

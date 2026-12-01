@@ -49,6 +49,7 @@ export function MainWindow() {
   const [search, setSearch] = useState("");
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [retainedApprovalTodo, setRetainedApprovalTodo] = useState<{ id: string } | null>(null);
   const [sessionMode, setSessionMode] = useState<"standalone" | "running">("standalone");
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
   const [captureMode, setCaptureMode] = useState<"todo" | "capture" | null>(null);
@@ -66,7 +67,11 @@ export function MainWindow() {
   }, [bootstrap]);
   const todoView = view === "all" || view === "needs_me";
   const todos = todoView ? filterTodos(view === "needs_me" ? needsMeTodos : allTodos, filters, search) : [];
-  const selectedTodo = todos.find((todo) => todo.id === selectedTodoId);
+  const retainedTodo = view === "needs_me" && retainedApprovalTodo?.id === selectedTodoId
+    ? allTodos.find((todo) => todo.id === selectedTodoId)
+    : undefined;
+  const selectedTodo = todos.find((todo) => todo.id === selectedTodoId)
+    ?? (retainedTodo ? filterTodos([retainedTodo], filters, search)[0] : undefined);
   const todoSessions = selectedTodo ? (bootstrap?.sessions ?? []).filter(
     (session) => session.todoId === selectedTodo.id && session.status !== "archived",
   ) : [];
@@ -91,6 +96,7 @@ export function MainWindow() {
 
   useEffect(() => {
     const off = window.agenta?.onTodoCreated?.((todoId) => {
+      setRetainedApprovalTodo(null);
       setView("all");
       setLayout("list");
       setFilters(emptyTodoFilters);
@@ -125,6 +131,7 @@ export function MainWindow() {
       const session = target.sessionId
         ? bootstrap?.sessions.find((entry) => entry.id === target.sessionId)
         : undefined;
+      setRetainedApprovalTodo(null);
       setFilters(emptyTodoFilters);
       setSearch("");
       if (session?.todoId) {
@@ -151,6 +158,7 @@ export function MainWindow() {
     : [contextWorkspace?.name, contextGroup?.name].filter(Boolean).join(" · ") || "全部 Todo";
 
   function navigate(next: View) {
+    setRetainedApprovalTodo(null);
     setView(next);
     setFilters(emptyTodoFilters);
     setSearch("");
@@ -173,6 +181,7 @@ export function MainWindow() {
   }
 
   function selectTodo(todo: Todo) {
+    setRetainedApprovalTodo(null);
     setSelectedTodoId(todo.id);
     setSelectedSessionId(null);
   }
@@ -206,12 +215,18 @@ export function MainWindow() {
   }
 
   async function approve(session: Session, approvalId: string, decision: string) {
+    // The updated session can arrive before the approval RPC returns.
+    const retention = view === "needs_me" && selectedTodo?.id === session.todoId && !retainedApprovalTodo
+      ? { id: selectedTodo.id }
+      : null;
+    if (retention) setRetainedApprovalTodo(retention);
     try {
       await rpc("session.approve", { sessionId: session.id, approvalId, decision });
-      await refresh();
     } catch {
-      // handled by rpc
+      setRetainedApprovalTodo((current) => current === retention ? null : current);
+      return;
     }
+    await refresh().catch(() => {});
   }
 
   async function interrupt(session: Session) {
@@ -267,7 +282,10 @@ export function MainWindow() {
           <span>⌕</span>
           <input
             value={search}
-            onChange={(event) => setSearch(event.target.value)}
+            onChange={(event) => {
+              setRetainedApprovalTodo(null);
+              setSearch(event.target.value);
+            }}
             placeholder="搜索 Todo…"
             aria-label="搜索 Todo"
           />
@@ -333,7 +351,16 @@ export function MainWindow() {
                 <h2>{todoTitle}</h2>
                 <span>{todos.length} 项</span>
               </div>
-              <TodoFilters bootstrap={bootstrap} filters={filters} pins={pins} onChange={setFilters} onPin={togglePin} />
+              <TodoFilters
+                bootstrap={bootstrap}
+                filters={filters}
+                pins={pins}
+                onChange={(next) => {
+                  setRetainedApprovalTodo(null);
+                  setFilters(next);
+                }}
+                onPin={togglePin}
+              />
               {layout === "list" ? (
                 <TodoList
                   bootstrap={bootstrap}
@@ -356,6 +383,7 @@ export function MainWindow() {
                   selectedSessionId={selectedSessionId}
                   onSelectSession={(session) => setSelectedSessionId(session.id)}
                   onSessionCreated={(session) => setSelectedSessionId(session.id)}
+                  onApprove={approve}
                 />
                 <SessionInspector
                   bootstrap={bootstrap}
