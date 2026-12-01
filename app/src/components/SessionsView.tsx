@@ -1,8 +1,8 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Session, Todo } from "../protocol";
 import { useApp } from "../state";
-import { clockTime, relativeTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
-import { buildTimeline, type TimelineEntry } from "../lib/timeline";
+import { relativeTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
+import { SessionConversation } from "./SessionConversation";
 import { Avatar, EmptyState } from "./ui";
 
 function isActive(session: Session) {
@@ -194,7 +194,6 @@ function StandaloneChat({
   const [sending, setSending] = useState(false);
   const [controlling, setControlling] = useState(false);
   const events = eventsBySession[session.id];
-  const timeline = useMemo(() => buildTimeline(events ?? []), [events]);
   const agent = bootstrap?.agents.find((entry) => entry.id === session.agentId);
   const pending = session.pendingApproval;
   const logRef = useRef<HTMLDivElement>(null);
@@ -203,7 +202,7 @@ function StandaloneChat({
   useLayoutEffect(() => {
     const log = logRef.current;
     if (log && followLatest.current) log.scrollTop = log.scrollHeight;
-  }, [timeline]);
+  }, [events]);
 
   async function send() {
     const value = text.trim();
@@ -258,18 +257,15 @@ function StandaloneChat({
         </button>
       </div>
       <div className="page-body" style={{ overflow: "hidden" }}>
-        <div
-          className="event-log"
-          ref={logRef}
+        <SessionConversation
+          sessionId={session.id}
+          events={events}
+          logRef={logRef}
           onScroll={(event) => {
             const log = event.currentTarget;
             followLatest.current = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
           }}
-        >
-          {timeline.length > 0
-            ? timeline.map((entry, index) => <SessionTimelineEvent key={index} entry={entry} />)
-            : <div className="event dim">{events ? "发第一条消息吧。" : "正在读取会话…"}</div>}
-        </div>
+        />
         {pending ? (
           <div className="approval-card">
             <h3>⚠ {pending.title}</h3>
@@ -311,52 +307,6 @@ function StandaloneChat({
       </div>
     </div>
   );
-}
-
-function SessionTimelineEvent({ entry }: { entry: TimelineEntry }) {
-  switch (entry.kind) {
-    case "tool":
-      return (
-        <div className="tool-event">
-          <span className="tool-name">{entry.name}</span> {entry.title}
-          {entry.output ? `\n${entry.output.slice(0, 1400)}${entry.output.length > 1400 ? "\n…" : ""}` : null}
-        </div>
-      );
-    case "file":
-      return (
-        <div className="tool-event">
-          {entry.changes.map((change) => (
-            <div key={change.path}>
-              <span className="tool-name">edit</span> {change.path}{" "}
-              {change.additions ? <span className="ok">+{change.additions}</span> : null}{" "}
-              {change.deletions ? <span className="err">−{change.deletions}</span> : null}
-            </div>
-          ))}
-        </div>
-      );
-    case "plan":
-      return (
-        <div className="tool-event">
-          <span className="tool-name">plan</span>
-          {"\n"}
-          {entry.steps.map((step) => `${step.status === "completed" ? "✓" : "○"} ${step.title}`).join("\n")}
-        </div>
-      );
-    case "approval":
-      return (
-        <div className="event notice">
-          <span className="event-time">{clockTime(entry.at)}</span>
-          {entry.request.title}
-        </div>
-      );
-    default:
-      return (
-        <div className={`event ${entry.kind === "status" ? "dim" : entry.kind}`} style={{ whiteSpace: "pre-wrap" }}>
-          <span className="event-time">{clockTime(entry.at)}</span>
-          {entry.text}
-        </div>
-      );
-  }
 }
 
 export type { Session };
