@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { Bootstrap } from "../protocol";
 import type { TodoShortcut, View } from "../types";
 
@@ -24,6 +24,125 @@ function SideLink({
       <span className="side-label">{label}</span>
       {count ? <span className="side-count">{count}</span> : null}
     </button>
+  );
+}
+
+function SidebarEntry({
+  name, icon, active, pinned, workspacePath, onSelect, onPin,
+}: {
+  name: string;
+  icon: "folder" | "team";
+  active: boolean;
+  pinned: boolean;
+  workspacePath?: string;
+  onSelect: () => void;
+  onPin: () => void;
+}) {
+  const menuId = useId();
+  const menu = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLElement>(null);
+  const [isOpen, setIsOpen] = useState(false);
+
+  function openMenu(origin: HTMLElement, left: number, top: number) {
+    const popup = menu.current;
+    if (!popup) return;
+    trigger.current = origin;
+    if (!popup.matches(":popover-open")) popup.showPopover();
+    const { width, height } = popup.getBoundingClientRect();
+    const gap = 6;
+    popup.style.left = Math.max(gap, Math.min(left, innerWidth - width - gap)) + "px";
+    popup.style.top = Math.max(gap, Math.min(top, innerHeight - height - gap)) + "px";
+    popup.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+  }
+
+  function openAtButton(button: HTMLElement) {
+    const { right, bottom } = button.getBoundingClientRect();
+    openMenu(button, right - 22, bottom + 4);
+  }
+
+  function closeMenu() {
+    menu.current?.hidePopover();
+    trigger.current?.focus({ preventScroll: true });
+  }
+
+  function handleMenuKeys(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu();
+    } else if (event.key === "Tab") {
+      closeMenu();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const items = Array.from(event.currentTarget.querySelectorAll("button"));
+      const current = items.findIndex((item) => item === document.activeElement);
+      const offset = event.key === "ArrowDown" ? 1 : -1;
+      items[(current + offset + items.length) % items.length]?.focus();
+    }
+  }
+
+  const label = name + "的更多操作";
+  return (
+    <div
+      className="side-entry"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        const target = (event.target as HTMLElement).closest("button");
+        if (target && !menu.current?.contains(target)) {
+          openMenu(target, event.clientX, event.clientY);
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+        const target = event.target as HTMLElement;
+        if (menu.current?.contains(target)) return;
+        event.preventDefault();
+        openAtButton(target);
+      }}
+    >
+      <SideLink label={name} icon={icon} active={active} onClick={onSelect} />
+      <button
+        className="side-more"
+        popoverTarget={menuId}
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-controls={menuId}
+        aria-expanded={isOpen}
+        title={label}
+        onClick={(event) => {
+          event.preventDefault();
+          if (menu.current?.matches(":popover-open")) closeMenu();
+          else openAtButton(event.currentTarget);
+        }}
+      >
+        ⋯
+      </button>
+      <div
+        ref={menu}
+        id={menuId}
+        className="side-context-menu"
+        popover="auto"
+        role="menu"
+        aria-label={label}
+        onToggle={(event) => setIsOpen(event.newState === "open")}
+        onKeyDown={handleMenuKeys}
+      >
+        <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+          closeMenu();
+          onPin();
+        }}>
+          {pinned ? "取消置顶" : "置顶"}
+        </button>
+        {workspacePath && window.agenta?.openPath ? (
+          <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+            closeMenu();
+            void window.agenta?.openPath(workspacePath);
+          }}>
+            在 Finder 中打开
+          </button>
+        ) : null}
+      </div>
+    </div>
   );
 }
 
@@ -73,29 +192,18 @@ export function Sidebar({
                 </button>
               </header>
               <div className="side-links">
-                {ordered.map((entry) => {
-                  const pinned = fixed.has(entry.id);
-                  const pinLabel = pinned ? "取消置顶 " + entry.name : "置顶 " + entry.name;
-                  return (
-                    <div className="side-entry" key={entry.id}>
-                      <SideLink
-                        label={entry.name}
-                        icon={icon}
-                        active={view === "all" && scope?.kind === kind && scope.id === entry.id}
-                        onClick={() => onShortcut({ kind, id: entry.id })}
-                      />
-                      <button
-                        className="side-pin"
-                        aria-label={pinLabel}
-                        aria-pressed={pinned}
-                        title={pinLabel}
-                        onClick={() => onPin({ kind, id: entry.id })}
-                      >
-                        {pinned ? "★" : "☆"}
-                      </button>
-                    </div>
-                  );
-                })}
+                {ordered.map((entry) => (
+                  <SidebarEntry
+                    key={entry.id}
+                    name={entry.name}
+                    icon={icon}
+                    active={view === "all" && scope?.kind === kind && scope.id === entry.id}
+                    pinned={fixed.has(entry.id)}
+                    workspacePath={"path" in entry ? entry.path : undefined}
+                    onSelect={() => onShortcut({ kind, id: entry.id })}
+                    onPin={() => onPin({ kind, id: entry.id })}
+                  />
+                ))}
               </div>
             </section>
           );

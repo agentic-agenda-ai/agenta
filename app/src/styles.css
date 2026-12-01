@@ -247,7 +247,7 @@ select {
   padding-right: 29px;
 }
 
-.side-pin {
+.side-more {
   position: absolute;
   top: 4px;
   right: 5px;
@@ -255,22 +255,47 @@ select {
   height: 23px;
   border-radius: 5px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 16px;
   opacity: 0;
 }
 
-.side-entry:hover .side-pin,
-.side-entry:focus-within .side-pin,
-.side-pin[aria-pressed="true"] {
+.side-entry:hover .side-more,
+.side-entry:focus-within .side-more,
+.side-more[aria-expanded="true"] {
   opacity: 1;
 }
 
-.side-pin:hover {
+.side-more:hover,
+.side-more[aria-expanded="true"] {
   background: var(--panel-3);
 }
 
-.side-pin[aria-pressed="true"] {
-  color: #e8c273;
+.side-context-menu {
+  position: fixed;
+  inset: auto;
+  min-width: 140px;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--panel-3);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+.side-context-menu button {
+  display: block;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 9px;
+  border-radius: 5px;
+  text-align: left;
+}
+
+.side-context-menu button:hover,
+.side-context-menu button:focus-visible {
+  outline: none;
+  background: var(--accent-soft);
 }
 
 .side-label {
