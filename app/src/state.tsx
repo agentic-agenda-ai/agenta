@@ -20,6 +20,7 @@ import type {
   Workspace,
 } from "./protocol";
 import { RpcClient, type ConnectionStatus } from "./lib/rpc";
+import { latestWorkRecord, mergeWorkSnapshot } from "./lib/workSnapshot";
 
 export type ToastLevel = "info" | "success" | "warning" | "error";
 
@@ -45,11 +46,17 @@ type AppContextValue = {
 
 const AppContext = createContext<AppContextValue | null>(null);
 
-function upsert<T extends { id: string }>(list: T[], item: T): T[] {
+function upsert<T extends { id: string }>(
+  list: T[],
+  item: T,
+  pick: (current: T, incoming: T) => T = (_, incoming) => incoming,
+): T[] {
   const index = list.findIndex((entry) => entry.id === item.id);
   if (index === -1) return [item, ...list];
+  const entry = pick(list[index], item);
+  if (entry === list[index]) return list;
   const next = list.slice();
-  next[index] = item;
+  next[index] = entry;
   return next;
 }
 
@@ -93,7 +100,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!client) return;
     try {
       const data = await client.rpc<Bootstrap>("app.bootstrap", {});
-      setBootstrap(data);
+      setBootstrap((current) => mergeWorkSnapshot(current, data));
       setError(null);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
@@ -119,7 +126,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const resync = useCallback(async () => {
     const data = await rpc<Bootstrap>("app.bootstrap", {});
-    setBootstrap(data);
+    setBootstrap((current) => mergeWorkSnapshot(current, data));
     await Promise.all(
       Object.keys(eventsRef.current).map(async (sessionId) => {
         const last = eventsRef.current[sessionId]?.at(-1)?.seq ?? 0;
@@ -133,7 +140,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }));
         setBootstrap((current) =>
           current
-            ? { ...current, sessions: upsert(current.sessions, result.session) }
+            ? { ...current, sessions: upsert(current.sessions, result.session, latestWorkRecord) }
             : current,
         );
       }),
@@ -152,7 +159,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }));
       setBootstrap((current) =>
         current
-          ? { ...current, sessions: upsert(current.sessions, result.session) }
+          ? { ...current, sessions: upsert(current.sessions, result.session, latestWorkRecord) }
           : current,
       );
     },
@@ -178,11 +185,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const offEvent = client.onEvent((event: ServerEvent) => {
       switch (event.type) {
         case "bootstrap":
-          setBootstrap(event.bootstrap);
+          setBootstrap((current) => mergeWorkSnapshot(current, event.bootstrap));
           break;
         case "todoUpserted":
           setBootstrap((current) =>
-            current ? { ...current, todos: upsert(current.todos, event.todo) } : current,
+            current
+              ? { ...current, todos: upsert(current.todos, event.todo, latestWorkRecord) }
+              : current,
           );
           break;
         case "todoRemoved":
@@ -195,7 +204,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         case "sessionUpserted":
           setBootstrap((current) =>
             current
-              ? { ...current, sessions: upsert(current.sessions, event.session) }
+              ? { ...current, sessions: upsert(current.sessions, event.session, latestWorkRecord) }
               : current,
           );
           break;
