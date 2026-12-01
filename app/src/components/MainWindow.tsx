@@ -9,7 +9,6 @@ import { TodoFilters } from "./TodoFilters";
 import { TodoList } from "./TodoList";
 import { TodoBoard } from "./TodoBoard";
 import { TodoDetail } from "./TodoDetail";
-import { SessionInspector } from "./SessionInspector";
 import { InboxView } from "./InboxView";
 import { AgentsView } from "./AgentsView";
 import { GroupsView } from "./GroupsView";
@@ -44,7 +43,7 @@ function readPins(): TodoShortcut[] {
 }
 
 export function MainWindow() {
-  const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
+  const { bootstrap, connection, rpc, refresh, toast } = useApp();
   const [view, setView] = useState<View>("needs_me");
   const viewBeforeSettings = useRef<View>("needs_me");
   const [layout, setLayout] = useState<Layout>("list");
@@ -89,12 +88,6 @@ export function MainWindow() {
     : undefined;
   const selectedTodo = todos.find((todo) => todo.id === selectedTodoId)
     ?? (retainedTodo ? filterTodos([retainedTodo], scopedFilters, search)[0] : undefined);
-  const todoSessions = selectedTodo ? (bootstrap?.sessions ?? []).filter(
-    (session) => session.todoId === selectedTodo.id && session.status !== "archived",
-  ) : [];
-  const selectedSession = selectedSessionId
-    ? todoSessions.find((session) => session.id === selectedSessionId)
-    : todoSessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   useEffect(() => {
     try {
       localStorage.setItem(pinStorageKey, JSON.stringify(pins));
@@ -102,12 +95,6 @@ export function MainWindow() {
       // Pins can still be used in this window when local storage is unavailable.
     }
   }, [pins]);
-
-  useEffect(() => {
-    if (selectedSession && !eventsBySession[selectedSession.id]) {
-      void loadEvents(selectedSession.id).catch(() => {});
-    }
-  }, [selectedSession?.id, eventsBySession, loadEvents]);
 
   useEffect(() => {
     const off = window.agenta?.onTodoCreated?.((todoId) => {
@@ -260,49 +247,12 @@ export function MainWindow() {
     await refresh().catch(() => {});
   }
 
-  async function interrupt(session: Session) {
-    try {
-      await rpc("session.interrupt", { sessionId: session.id });
-      await refresh();
-    } catch {
-      // handled by rpc
-    }
-  }
-
-  async function archive(session: Session) {
-    if (!window.confirm(t("归档这个会话？归档后从列表隐藏，但事件和 worktree 会保留。"))) {
-      return;
-    }
-    try {
-      await rpc("session.archive", { sessionId: session.id });
-      if (selectedSessionId === session.id) setSelectedSessionId(null);
-      await refresh();
-    } catch {
-      // handled by rpc
-    }
-  }
-
-  async function newSession() {
-    if (!selectedTodo) return;
-    try {
-      const session = await rpc<Session>("session.create", { todoId: selectedTodo.id });
-      setSelectedSessionId(session.id);
-      await refresh();
-    } catch {
-      // handled by rpc
-    }
-  }
-
   function openCapture() {
     if (window.agenta?.toggleCapture) {
       window.agenta.toggleCapture();
     } else {
       setCaptureMode("capture");
     }
-  }
-
-  function composeFocus() {
-    document.querySelector<HTMLTextAreaElement>(".compose textarea")?.focus();
   }
 
   return (
@@ -322,7 +272,7 @@ export function MainWindow() {
         ) : null}
       </div>
 
-      <div className="app-main" inert={captureMode === "todo"}>
+      <div className={todoView ? "app-main todo-main" : "app-main"} inert={captureMode === "todo"}>
         <Sidebar
           bootstrap={bootstrap}
           view={view}
@@ -437,30 +387,12 @@ export function MainWindow() {
             </section>
 
             {selectedTodo ? (
-              <>
-                <TodoDetail
-                  key={selectedTodo.id}
-                  todo={selectedTodo}
-                  selectedSessionId={selectedSessionId}
-                  onSelectSession={(session) => setSelectedSessionId(session.id)}
-                  onSessionCreated={(session) => setSelectedSessionId(session.id)}
-                  onApprove={approve}
-                />
-                {todoSessions.length > 0 ? (
-                  <SessionInspector
-                    bootstrap={bootstrap}
-                    todo={selectedTodo}
-                    session={selectedSession}
-                    events={selectedSession ? eventsBySession[selectedSession.id] ?? [] : []}
-                    onSelectSession={(session) => setSelectedSessionId(session.id)}
-                    onApprove={approve}
-                    onInterrupt={interrupt}
-                    onComposeFocus={composeFocus}
-                    onNewSession={() => void newSession()}
-                    onArchive={archive}
-                  />
-                ) : null}
-              </>
+              <TodoDetail
+                key={selectedTodo.id}
+                todo={selectedTodo}
+                initialSessionId={selectedSessionId}
+                onApprove={approve}
+              />
             ) : (
               <div className="detail-pane">
                 <div className="empty-state todo-detail-placeholder">

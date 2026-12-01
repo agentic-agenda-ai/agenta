@@ -1,163 +1,123 @@
+import { useLayoutEffect, useMemo, useRef } from "react";
 import { t } from "../lib/i18n";
-import type { Agent, Bootstrap, Session, SessionEvent, Todo } from "../protocol";
+import type { Agent, Session, SessionEvent } from "../protocol";
+import { effortLabel, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { SessionConversation } from "./SessionConversation";
-import {
-  effortLabel,
-  runtimeLabel,
-  sessionStatusLabel,
-} from "../lib/format";
 import { Avatar, EmptyState } from "./ui";
 
-function agentFor(agents: Agent[], session: Session | undefined): Agent | undefined {
-  return agents.find((agent) => agent.id === session?.agentId);
-}
-
 export function SessionInspector({
-  bootstrap,
-  todo,
+  agents,
+  sessions,
   session,
   events,
+  busy,
   onSelectSession,
-  onApprove,
   onInterrupt,
-  onComposeFocus,
   onNewSession,
   onArchive,
 }: {
-  bootstrap: Bootstrap;
-  todo: Todo;
+  agents: Agent[];
+  sessions: Session[];
   session: Session | undefined;
-  events: SessionEvent[];
-  onSelectSession: (session: Session) => void;
-  onApprove: (session: Session, approvalId: string, decision: string) => void;
+  events: SessionEvent[] | undefined;
+  busy: boolean;
+  onSelectSession: (sessionId: string) => void;
   onInterrupt: (session: Session) => void;
-  onComposeFocus: () => void;
   onNewSession: () => void;
   onArchive: (session: Session) => void;
 }) {
-  const sessions = bootstrap.sessions
-    .filter((entry) => entry.todoId === todo.id && entry.status !== "archived")
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const agent = agentFor(bootstrap.agents, session);
-  const pending = session?.pendingApproval;
+  const agent = agents.find((entry) => entry.id === session?.agentId);
+  const pendingId = session?.pendingApproval?.id;
+  const conversationEvents = useMemo(() => {
+    if (!pendingId) return events;
+    // The actionable request is already shown in the Todo's approval card.
+    return events?.filter((event) =>
+      event.kind !== "approval_requested" ||
+      (event.data as { id?: string } | null)?.id !== pendingId,
+    );
+  }, [events, pendingId]);
+  const logRef = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+
+  useLayoutEffect(() => {
+    followLatest.current = true;
+  }, [session?.id]);
+  useLayoutEffect(() => {
+    const log = logRef.current;
+    if (log && followLatest.current) log.scrollTop = log.scrollHeight;
+  }, [session?.id, conversationEvents]);
+
+  if (!session) {
+    return (
+      <EmptyState
+        icon="💬"
+        title={t("还没有会话")}
+        action={
+          <button className="primary-button" disabled={busy} onClick={onNewSession}>
+            {t("开始会话")}
+          </button>
+        }
+      />
+    );
+  }
 
   return (
-    <aside className="inspector">
-      <div className="inspector-header">
-        <div className="title">
-          {agent ? (
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <Avatar name={agent.name} color={agent.color} />
-              {agent.name}
-            </span>
-          ) : (
-            t("会话")
-          )}
+    <>
+      <div className="todo-session-header">
+        <div className="todo-session-picker">
+          <select
+            aria-label={t("会话")}
+            value={session.id}
+            onChange={(event) => onSelectSession(event.target.value)}
+          >
+            {sessions.map((entry) => (
+              <option key={entry.id} value={entry.id}>
+                {entry.title || t("未命名会话")} · {t(sessionStatusLabel[entry.status])}
+              </option>
+            ))}
+          </select>
+          <button className="ghost-button" disabled={busy} onClick={onNewSession}>
+            {t("新会话")}
+          </button>
         </div>
-        <div className="sub">
-          {session
-            ? `${runtimeLabel[session.runtime]} · ${session.model} · ${t(effortLabel[session.effort])} · ${t(sessionStatusLabel[session.status])}`
-            : t("还没有会话")}
+        <div className="todo-session-meta">
+          {agent ? <><Avatar name={agent.name} color={agent.color} /> {agent.name} · </> : null}
+          {runtimeLabel[session.runtime]} · {session.model} · {t(effortLabel[session.effort])}
         </div>
-        {session?.worktreePath ? (
-          <div className="sub" title={session.worktreePath}>
+        {session.worktreePath ? (
+          <div className="todo-session-meta" title={session.worktreePath}>
             {session.branch ? `${session.branch} · ` : ""}
             {session.worktreePath}
           </div>
         ) : null}
-      </div>
-
-      <div className="session-tabs">
-        {sessions.map((entry) => {
-          const entryAgent = agentFor(bootstrap.agents, entry);
-          return (
-            <button
-              key={entry.id}
-              className={`session-tab${entry.id === session?.id ? " active" : ""}`}
-              onClick={() => onSelectSession(entry)}
-              title={entry.title}
-            >
-              <Avatar name={entryAgent?.name ?? "A"} color={entryAgent?.color} />
-              {t(sessionStatusLabel[entry.status])}
-            </button>
-          );
-        })}
-        <button className="session-tab" onClick={onNewSession} title={t("新会话")}>
-          ＋
-        </button>
-      </div>
-
-      {session ? (
-        <>
-          <SessionConversation sessionId={session.id} events={events} />
-          {pending ? (
-            <div className="approval-card">
-              <h3>{pending.title}</h3>
-              <p>{pending.detail}</p>
-              {pending.command ? <code>{pending.command}</code> : null}
-              <div className="approval-actions">
-                {pending.options.map((option) => (
-                  <button
-                    key={option.id}
-                    className={option.tone === "primary" ? "primary" : option.tone === "danger" ? "danger" : ""}
-                    onClick={() => onApprove(session, pending.id, option.id)}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : null}
-        </>
-      ) : (
-        <div className="event-log">
-          <EmptyState
-            icon="💬"
-            title={t("还没有会话")}
-            action={
-              <button className="primary-button" onClick={onNewSession}>
-                {t("开始会话")}
-              </button>
-            }
+        <div className="inspector-actions" role="group" aria-label={t("会话操作")}>
+          <button onClick={() => onInterrupt(session)}>{t("打断")}</button>
+          <button
+            disabled={!session.worktreePath}
+            title={t("打开工作目录")}
+            onClick={() => {
+              if (session.worktreePath) void window.agenta?.openPath(session.worktreePath);
+            }}
           >
-            {t("开一个会话，让 Agent 在这个 Todo 的 worktree 里干活。")}
-          </EmptyState>
+            {t("工作目录")}
+          </button>
+          <button title={t("复制会话 ID")} onClick={() => void navigator.clipboard.writeText(session.id)}>
+            {t("复制 ID")}
+          </button>
+          <button title={t("归档会话")} onClick={() => onArchive(session)}>
+            {t("归档")}
+          </button>
         </div>
-      )}
-
-      <div className="inspector-actions" role="group" aria-label={t("会话操作")}>
-        <button onClick={onComposeFocus}>{t("插话")}</button>
-        <button onClick={() => session && onInterrupt(session)} disabled={!session}>
-          {t("打断")}
-        </button>
-        <button
-          disabled={!session?.worktreePath}
-          title={t("打开工作目录")}
-          onClick={() => {
-            if (session?.worktreePath) void window.agenta?.openPath(session.worktreePath);
-          }}
-        >
-          {t("工作目录")}
-        </button>
-        <button
-          disabled={!session}
-          title={t("复制会话 ID")}
-          onClick={() => {
-            if (session) void navigator.clipboard.writeText(session.id);
-          }}
-        >
-          {t("复制 ID")}
-        </button>
-        <button
-          disabled={!session}
-          title={t("归档会话")}
-          onClick={() => {
-            if (session) onArchive(session);
-          }}
-        >
-          {t("归档")}
-        </button>
       </div>
-    </aside>
+      <SessionConversation
+        sessionId={session.id}
+        events={conversationEvents}
+        logRef={logRef}
+        onScroll={(event) => {
+          const log = event.currentTarget;
+          followLatest.current = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+        }}
+      />
+    </>
   );
 }

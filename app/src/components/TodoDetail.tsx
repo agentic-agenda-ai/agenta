@@ -1,7 +1,6 @@
 import { t } from "../lib/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
-  ApprovalRequest,
   Priority,
   Session,
   SessionDiff,
@@ -15,16 +14,13 @@ import {
   clockTime,
   dateTime,
   dueLabel,
-  effortLabel,
   priorityLabel,
   quadrantLabel,
-  runtimeLabel,
-  sessionStatusLabel,
   sourceLabel,
   todoStatusLabel,
 } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
-import { SessionConversation } from "./SessionConversation";
+import { SessionInspector } from "./SessionInspector";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
 import { DiffView } from "./DiffView";
@@ -52,20 +48,18 @@ function planIcon(status: string): { className: string; glyph: string } {
 
 export function TodoDetail({
   todo,
-  selectedSessionId,
-  onSelectSession,
-  onSessionCreated,
+  initialSessionId,
   onApprove,
 }: {
   todo: Todo;
-  selectedSessionId: string | null;
-  onSelectSession: (session: Session) => void;
-  onSessionCreated: (session: Session) => void;
+  initialSessionId: string | null;
   onApprove: (session: Session, approvalId: string, decision: string) => void;
 }) {
-  const { bootstrap, rpc, refresh, eventsBySession, toast } = useApp();
-  const [tab, setTab] = useState<Tab>("overview");
+  const { bootstrap, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
+  const [tab, setTab] = useState<Tab>("sessions");
   const [text, setText] = useState("");
+  const [selectedSessionId, setSelectedSessionId] = useState(initialSessionId);
+  const [creating, setCreating] = useState(false);
   const [sending, setSending] = useState(false);
   const [editing, setEditing] = useState(false);
   const [diff, setDiff] = useState<SessionDiff | null>(null);
@@ -76,7 +70,8 @@ export function TodoDetail({
   const [finishing, setFinishing] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [finishResult, setFinishResult] = useState<SessionFinishResult | null>(null);
-  const composeRef = useRef<HTMLTextAreaElement | null>(null);
+  const composeRef = useRef<HTMLTextAreaElement>(null);
+  const focusComposer = useRef(false);
   const title = summarizeTodoTitle(todo.title);
   const fullTitle = todo.title.trim();
   const showFullTitle = title !== fullTitle && !todo.description.includes(fullTitle);
@@ -90,21 +85,33 @@ export function TodoDetail({
   );
   const activeSession =
     sessions.find((session) => session.id === selectedSessionId) ?? sessions[0];
-  const events = activeSession ? eventsBySession[activeSession.id] ?? [] : [];
+  const activeSessionId = activeSession?.id;
+  const events = activeSessionId ? eventsBySession[activeSessionId] : undefined;
   const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
   const assignee = bootstrap?.agents.find((entry) => entry.id === todo.assigneeAgentId);
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
-  const pending: ApprovalRequest | null =
-    activeSession?.pendingApproval ??
-    sessions.find((session) => session.pendingApproval)?.pendingApproval ??
-    null;
-  const pendingSession =
-    sessions.find((session) => session.pendingApproval?.id === pending?.id) ?? activeSession;
+  const pendingSession = activeSession?.pendingApproval
+    ? activeSession
+    : sessions.find((session) => session.pendingApproval);
+  const pending = pendingSession?.pendingApproval;
 
   useEffect(() => {
-    if (activeSession && !selectedSessionId) onSelectSession(activeSession);
-  }, [activeSession, onSelectSession, selectedSessionId]);
+    if (activeSessionId && !selectedSessionId) setSelectedSessionId(activeSessionId);
+  }, [activeSessionId, selectedSessionId]);
+
+  useEffect(() => {
+    if (activeSessionId && tab === "sessions" && !events) {
+      void loadEvents(activeSessionId).catch(() => {});
+    }
+  }, [activeSessionId, events, loadEvents, tab]);
+
+  useEffect(() => {
+    if (tab === "sessions" && focusComposer.current) {
+      focusComposer.current = false;
+      composeRef.current?.focus();
+    }
+  }, [tab]);
 
   useEffect(() => {
     if (tab !== "diff" || !activeSession) return;
@@ -133,19 +140,24 @@ export function TodoDetail({
   }, [activeSession?.id]);
 
   async function startSession() {
+    if (creating || sending) return;
+    setCreating(true);
     try {
       const session = await rpc<Session>("session.create", { todoId: todo.id });
-      onSessionCreated(session);
+      setSelectedSessionId(session.id);
       setTab("sessions");
       toast(t("会话已创建"), "success");
+      await refresh();
     } catch {
       // handled by rpc
+    } finally {
+      setCreating(false);
     }
   }
 
   async function send() {
     const value = text.trim();
-    if (!value || sending) return;
+    if (!value || sending || creating) return;
     setSending(true);
     try {
       const session = activeSession;
@@ -154,12 +166,11 @@ export function TodoDetail({
           todoId: todo.id,
           initialPrompt: value,
         });
-        onSessionCreated(created);
+        setSelectedSessionId(created.id);
       } else {
         await rpc("session.send", { sessionId: session.id, text: value });
       }
-      setText("");
-      setTab("sessions");
+      setText((current) => current === text ? "" : current);
       await refresh();
     } catch {
       // handled by rpc
@@ -168,11 +179,21 @@ export function TodoDetail({
     }
   }
 
-  async function interrupt() {
-    if (!activeSession) return;
+  async function interrupt(session: Session) {
     try {
-      await rpc("session.interrupt", { sessionId: activeSession.id });
+      await rpc("session.interrupt", { sessionId: session.id });
       await refresh();
+    } catch {
+      // handled by rpc
+    }
+  }
+
+  async function archiveSession(session: Session) {
+    if (!window.confirm(t("归档这个会话？归档后从列表隐藏，但事件和 worktree 会保留。"))) return;
+    try {
+      await rpc("session.archive", { sessionId: session.id });
+      await refresh();
+      setSelectedSessionId((current) => current === session.id ? null : current);
     } catch {
       // handled by rpc
     }
@@ -249,9 +270,10 @@ export function TodoDetail({
   }
 
   function onComposeKey(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      void send();
+      if (!event.repeat) void send();
     }
   }
 
@@ -291,21 +313,35 @@ export function TodoDetail({
       </div>
 
       <div className="tabs">
-        <button className={`tab${tab === "overview" ? " active" : ""}`} onClick={() => setTab("overview")}>
-          {t("概览")}
-        </button>
-        <button className={`tab${tab === "plan" ? " active" : ""}`} onClick={() => setTab("plan")}>
-          {t("计划") + " "} {todo.plan.length > 0 ? `· ${todo.plan.length}` : ""}
-        </button>
-        <button className={`tab${tab === "sessions" ? " active" : ""}`} onClick={() => setTab("sessions")}>
+        <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"} onClick={() => setTab("sessions")}>
           {t("会话") + " "} {sessions.length > 0 ? `· ${sessions.length}` : ""}
         </button>
-        <button className={`tab${tab === "diff" ? " active" : ""}`} onClick={() => setTab("diff")}>
+        <button className={`tab${tab === "overview" ? " active" : ""}`} aria-pressed={tab === "overview"} onClick={() => setTab("overview")}>
+          {t("概览")}
+        </button>
+        <button className={`tab${tab === "plan" ? " active" : ""}`} aria-pressed={tab === "plan"} onClick={() => setTab("plan")}>
+          {t("计划") + " "} {todo.plan.length > 0 ? `· ${todo.plan.length}` : ""}
+        </button>
+        <button className={`tab${tab === "diff" ? " active" : ""}`} aria-pressed={tab === "diff"} onClick={() => setTab("diff")}>
           {t("变更") + " "} {diff?.hasChanges ? "·" : ""}
         </button>
       </div>
 
-      <div className="detail-body">
+      <div className={tab === "sessions" ? "detail-body todo-session-body" : "detail-body"}>
+        {tab === "sessions" ? (
+          <SessionInspector
+            agents={bootstrap?.agents ?? []}
+            sessions={sessions}
+            session={activeSession}
+            events={events}
+            busy={creating || sending}
+            onSelectSession={setSelectedSessionId}
+            onNewSession={() => void startSession()}
+            onInterrupt={interrupt}
+            onArchive={archiveSession}
+          />
+        ) : null}
+
         {pending ? (
           <div className="approval-card">
             <h3>⚠ {pending.title}</h3>
@@ -371,7 +407,7 @@ export function TodoDetail({
               </div>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="primary-button" onClick={() => void startSession()}>
+              <button className="primary-button" disabled={creating || sending} onClick={() => void startSession()}>
                 {sessions.length > 0 ? t("新开一个会话") : t("开始处理")}
               </button>
               <button className="ghost-button" onClick={() => void setDone(todo.status !== "done")}>
@@ -398,8 +434,8 @@ export function TodoDetail({
                     className="primary-button"
                     onClick={() => {
                       setText(t("先帮我拆一下计划，按步骤列出，不要直接改代码。"));
+                      focusComposer.current = true;
                       setTab("sessions");
-                      composeRef.current?.focus();
                     }}
                   >
                     {t("让 Agent 拆计划")}
@@ -436,84 +472,6 @@ export function TodoDetail({
                 );
               })
             )}
-          </>
-        ) : null}
-
-        {tab === "sessions" ? (
-          <>
-            {sessions.length === 0 ? (
-              <EmptyState
-                icon="💬"
-                title={t("还没有会话")}
-                action={
-                  <button className="primary-button" onClick={() => void startSession()}>
-                    {t("开始会话")}
-                  </button>
-                }
-              >
-                {t("会话会绑定这个 Todo 的 worktree，右侧能看到工具调用和审批。")}
-              </EmptyState>
-            ) : (
-              sessions.map((session) => {
-                const agent = bootstrap?.agents.find((entry) => entry.id === session.agentId);
-                return (
-                  <button
-                    key={session.id}
-                    className="plan-step"
-                    style={{
-                      textAlign: "left",
-                      borderColor:
-                        session.id === activeSession?.id ? "rgba(10,132,255,0.5)" : undefined,
-                    }}
-                    onClick={() => onSelectSession(session)}
-                  >
-                    <span className={`step-icon ${session.status === "running" ? "running" : session.status === "waiting_approval" ? "waiting" : session.status === "completed" ? "done" : ""}`}>
-                      {session.status === "running" ? "●" : session.status === "waiting_approval" ? "!" : session.status === "completed" ? "✓" : "○"}
-                    </span>
-                    <div className="step-main">
-                      <b>
-                        {agent ? `${agent.name} · ` : ""}
-                        {session.title || t("未命名会话")}
-                      </b>
-                      <div className="step-sub">
-                        <span>{runtimeLabel[session.runtime]}</span>
-                        <span>· {session.model}</span>
-                        <span>· {t(effortLabel[session.effort])}</span>
-                        <span>· {t(sessionStatusLabel[session.status])}</span>
-                        <span>· {session.eventCount} {" " + t("条事件")}</span>
-                      </div>
-                      {session.worktreePath ? (
-                        <div className="step-sub" title={session.worktreePath}>
-                          {session.branch} · {session.worktreePath}
-                        </div>
-                      ) : null}
-                    </div>
-                    <span className="step-time">{clockTime(session.updatedAt)}</span>
-                  </button>
-                );
-              })
-            )}
-            {activeSession ? (
-              <div className="card">
-                <SessionConversation sessionId={activeSession.id} events={events} />
-                <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
-                  <button className="ghost-button" onClick={() => void interrupt()}>
-                    {t("打断")}
-                  </button>
-                  <button
-                    className="ghost-button"
-                    disabled={!activeSession?.worktreePath}
-                    onClick={() => {
-                      if (activeSession?.worktreePath) {
-                        void window.agenta?.openPath(activeSession.worktreePath);
-                      }
-                    }}
-                  >
-                    {t("打开 worktree")}
-                  </button>
-                </div>
-              </div>
-            ) : null}
           </>
         ) : null}
 
@@ -609,21 +567,22 @@ export function TodoDetail({
             ) : null}
           </>
         ) : null}
-      </div>
-
-      <div className="compose">
-        <textarea
-          ref={composeRef}
-          value={text}
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={onComposeKey}
-          placeholder={activeSession ? t("插话或补充要求…（Enter 发送，Shift+Enter 换行）") : t("说点什么，会自动开一个会话…")}
-          rows={1}
-        />
-        <span className="send-hint">⌘↩</span>
-        <button className="send-button" disabled={!text.trim() || sending} onClick={() => void send()}>
-          {sending ? t("发送中") : t("发送")}
-        </button>
+        {tab === "sessions" ? (
+          <div className="compose">
+            <textarea
+              ref={composeRef}
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              onKeyDown={onComposeKey}
+              placeholder={activeSession ? t("插话或补充要求…（Enter 发送，Shift+Enter 换行）") : t("说点什么，会自动开一个会话…")}
+              aria-label={t("发送消息")}
+              rows={2}
+            />
+            <button className="send-button" disabled={!text.trim() || sending || creating} onClick={() => void send()}>
+              {sending ? t("发送中") : t("发送")}
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {confirmMerge && diff ? (
