@@ -1,0 +1,401 @@
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { t } from "../lib/i18n";
+import type { Agent, BotBinding, BotRoute, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
+import { useApp } from "../state";
+import { ChoiceSelect } from "./ChoiceControls";
+import { Modal } from "./ui";
+
+const authorizationHosts = new Set([
+  "accounts.feishu.cn", "open.feishu.cn", "applink.feishu.cn",
+  "accounts.larksuite.com", "open.larksuite.com", "applink.larksuite.com",
+]);
+
+function externalUrl(url: string | null | undefined) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "https:" && !parsed.username && !parsed.password &&
+        !parsed.port && authorizationHosts.has(parsed.hostname)) return url;
+  } catch {
+    // A setup link is optional until the CLI returns one.
+  }
+  return null;
+}
+
+function botDisplayName(name: string) {
+  return /^agenta-[a-f0-9]{32}$/.test(name) ? `Agenta Bot · ${name.slice(7, 15)}` : name;
+}
+
+export function EditBotModal({
+  agent,
+  onClose,
+  onSaved,
+}: {
+  agent: Agent;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { bootstrap, rpc } = useApp();
+  const groups = bootstrap?.groups ?? [];
+  const [profile, setProfile] = useState(agent.bot?.larkProfile ?? "");
+  const [recipient, setRecipient] = useState(agent.bot?.ownerOpenId ?? "");
+  const [route, setRoute] = useState<BotRoute>(agent.bot?.routeTo ?? "router");
+  const [groupId, setGroupId] = useState(agent.bot?.groupId ?? "");
+  const [list, setList] = useState<LarkProfiles>();
+  const [loading, setLoading] = useState(true);
+  const [listFailed, setListFailed] = useState(false);
+  const [setup, setSetup] = useState<LarkSetup>();
+  const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [setupError, setSetupError] = useState<"start" | "poll" | "cancel">();
+  const [openedFailed, setOpenedFailed] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const listRequest = useRef(0);
+  const active = useRef<{ id?: string } | null>(null);
+  const lastAutoUrl = useRef<string | null>(null);
+
+  const profileName = profile.trim();
+  const selected = list?.profiles.find((item) => item.name === profileName);
+  const boundElsewhere = (item: LarkProfile) =>
+    item.boundAgentId !== null && item.boundAgentId !== agent.id;
+  const setupUrl = externalUrl(setup?.url);
+  const setupBusy = starting || cancelling || setup?.status === "starting" || setup?.status === "waiting";
+  const canSave = !saving && !setupBusy && !loading && !!profileName &&
+    !(selected && boundElsewhere(selected)) && (!selected || selected.authorized || !!recipient.trim());
+
+  function changeProfile(value: string) {
+    if (value.trim() !== profileName) {
+      setRecipient("");
+      setSetup(undefined);
+      setSetupError(undefined);
+    }
+    setProfile(value);
+  }
+
+  const refreshList = useCallback(async () => {
+    const request = ++listRequest.current;
+    setLoading(true);
+    setListFailed(false);
+    try {
+      const result = await rpc<LarkProfiles>("lark.listBots", {});
+      if (request === listRequest.current) setList(result);
+    } catch {
+      if (request === listRequest.current) setListFailed(true);
+    } finally {
+      if (request === listRequest.current) setLoading(false);
+    }
+  }, [rpc]);
+
+  const cancelOnClose = useCallback(() => {
+    const run = active.current;
+    active.current = null;
+    ++listRequest.current;
+    if (run?.id) void rpc("lark.cancelSetup", { id: run.id }).catch(() => {});
+  }, [rpc]);
+
+  useEffect(() => {
+    void refreshList();
+    return cancelOnClose;
+  }, [refreshList, cancelOnClose]);
+
+  const receiveSetup = useCallback((result: LarkSetup) => {
+    setSetup(result);
+    if (result.status === "complete" || result.status === "failed") active.current = null;
+    if (result.status === "complete") {
+      setProfile(result.profile);
+      setRecipient("");
+      void refreshList();
+    }
+  }, [refreshList]);
+
+  async function startSetup(name: string | null) {
+    if (active.current) return;
+    const run: { id?: string } = {};
+    active.current = run;
+    lastAutoUrl.current = null;
+    setStarting(true);
+    setSetup(undefined);
+    setSetupError(undefined);
+    setOpenedFailed(false);
+    try {
+      const result = await rpc<LarkSetup>("lark.startSetup", { profile: name });
+      if (active.current !== run) {
+        if (result.status === "starting" || result.status === "waiting") {
+          void rpc("lark.cancelSetup", { id: result.id }).catch(() => {});
+        }
+        return;
+      }
+      run.id = result.id;
+      receiveSetup(result);
+    } catch {
+      if (active.current !== run) return;
+      active.current = null;
+      setSetupError("start");
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  useEffect(() => {
+    const run = active.current;
+    if (!run?.id || cancelling || !setup) return;
+    const id = run.id;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const result = await rpc<LarkSetup>("lark.setupStatus", { id });
+        if (stopped || active.current !== run) return;
+        setSetupError(undefined);
+        receiveSetup(result);
+      } catch {
+        if (stopped || active.current !== run) return;
+        setSetupError("poll");
+        timer = setTimeout(poll, 2000);
+      }
+    }
+    timer = setTimeout(poll, 1000);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [cancelling, receiveSetup, rpc, setup]);
+
+  useEffect(() => {
+    if (!setupUrl || !setupBusy || lastAutoUrl.current === setupUrl || !window.agenta?.openExternal) return;
+    lastAutoUrl.current = setupUrl;
+    setOpenedFailed(false);
+    let stopped = false;
+    void window.agenta.openExternal(setupUrl).catch(() => {
+      if (!stopped) setOpenedFailed(true);
+    });
+    return () => { stopped = true; };
+  }, [setupBusy, setupUrl]);
+
+  async function cancelSetup() {
+    const run = active.current;
+    if (!run?.id) return;
+    setCancelling(true);
+    try {
+      await rpc("lark.cancelSetup", { id: run.id });
+      if (active.current !== run) return;
+      active.current = null;
+      setSetup(undefined);
+      setSetupError(undefined);
+    } catch {
+      if (active.current === run) setSetupError("cancel");
+    } finally {
+      setCancelling(false);
+    }
+  }
+
+  function close() {
+    cancelOnClose();
+    onClose();
+  }
+
+  function openSetupLink(event: MouseEvent<HTMLAnchorElement>) {
+    if (!setupUrl || openedFailed || !window.agenta?.openExternal) return;
+    event.preventDefault();
+    void window.agenta.openExternal(setupUrl).catch(() => setOpenedFailed(true));
+  }
+
+  async function updateBot(bot: BotBinding | null) {
+    setSaving(true);
+    try {
+      await rpc("agent.updateBot", { agentId: agent.id, bot });
+      await onSaved();
+    } catch {
+      // The RPC surfaces the error.
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function save() {
+    if (!canSave) return;
+    void updateBot({
+      larkProfile: profileName,
+      routeTo: route,
+      groupId: route === "group" ? groupId || null : null,
+      // For an authorized profile, updateBot resolves the logged-in user's Open ID.
+      ownerOpenId: recipient.trim() || null,
+    });
+  }
+
+  const profileOptions = [
+    { value: "", label: t("选择本机飞书 Bot") },
+    ...(!selected && profileName ? [{ value: profileName, label: t("{0} · 手动 Profile", profileName) }] : []),
+    ...(list?.profiles.map((item) => {
+      const account = item.authorized ? item.user || t("已授权") : t("未授权");
+      const binding = boundElsewhere(item)
+        ? t("已绑定其他 Agent（{0}）", item.boundAgentName || item.boundAgentId || "")
+        : null;
+      return {
+        value: item.name,
+        label: [botDisplayName(item.name), account, binding].filter(Boolean).join(" · "),
+        disabled: boundElsewhere(item),
+      };
+    }) ?? []),
+  ];
+
+  return (
+    <Modal
+      title={t("绑定飞书 Bot · {0}", agent.name)}
+      onClose={close}
+      footer={
+        <>
+          {agent.bot ? (
+            <button className="ghost-button danger" disabled={saving || setupBusy} onClick={() => void updateBot(null)}>
+              {t("解除绑定")}
+            </button>
+          ) : null}
+          <div className="spacer" />
+          <button className="ghost-button" onClick={close}>{t("取消")}</button>
+          <button className="primary-button" disabled={!canSave} onClick={save}>
+            {saving ? t("保存中…") : t("保存")}
+          </button>
+        </>
+      }
+    >
+      <div>
+        <label className="field-label" htmlFor="bot-profile">{t("飞书 Bot")}</label>
+        <ChoiceSelect
+          id="bot-profile"
+          value={profileName}
+          options={profileOptions}
+          onChange={changeProfile}
+          disabled={setupBusy || saving || loading}
+        />
+      </div>
+      <div className="bot-actions">
+        <button className="ghost-button" disabled={loading || saving} onClick={() => void refreshList()}>
+          {loading ? t("正在刷新…") : t("刷新列表")}
+        </button>
+        <button
+          className="ghost-button"
+          disabled={!list?.available || loading || setupBusy || saving}
+          onClick={() => void startSetup(null)}
+        >
+          {t("添加飞书 Bot")}
+        </button>
+        {selected && !selected.authorized && !boundElsewhere(selected) ? (
+          <button
+            className="ghost-button"
+            disabled={!list?.available || loading || setupBusy || saving}
+            onClick={() => void startSetup(selected.name)}
+          >
+            {t("授权接收账号")}
+          </button>
+        ) : null}
+      </div>
+      {listFailed ? <div className="step-sub" role="status">{t("无法读取飞书 Bot 列表，请重试。")}</div> : null}
+      {list?.error ? <div className="step-sub" role="status">{t(list.error)}</div> : null}
+      {list?.available === false ? (
+        <div className="step-sub">
+          {t("本机未检测到飞书 CLI。安装后请刷新列表。")}
+          <div className="bot-actions">
+            <a href="https://open.feishu.cn/" target="_blank" rel="noreferrer">{t("飞书开放平台")}</a>
+            <a href="https://github.com/larksuite/cli#install" target="_blank" rel="noreferrer">
+              {t("CLI 安装文档")}
+            </a>
+          </div>
+        </div>
+      ) : null}
+      {list?.available && !list.error && list.profiles.length === 0 && !loading ? (
+        <div className="step-sub">{t("本机暂无飞书 Bot。")}</div>
+      ) : null}
+      {starting || setup || setupError ? (
+        <div className="bot-setup">
+          <div className="step-sub" role="status">
+            {starting || setup?.status === "starting" ? t("正在启动飞书配置…") : null}
+            {setup?.status === "waiting" ? t("请在飞书官方页面完成配置，Agenta 会自动刷新。") : null}
+            {setup?.status === "complete" ? t(selected?.authorized
+              ? "账号已授权，可以保存绑定。"
+              : selected ? "Bot 已添加，请授权接收账号。" : "飞书配置已完成。") : null}
+            {setup?.status === "failed" ? t(setup.error || "飞书配置失败，请重试。") : null}
+            {setupError === "start" ? t("无法启动飞书配置，请重试。") : null}
+            {setupError === "poll" ? t("暂时无法获取配置状态，正在重试…") : null}
+            {setupError === "cancel" ? t("取消失败，请重试。") : null}
+          </div>
+          {setupBusy && (setupUrl || setup?.id) ? (
+            <div className="bot-actions">
+              {setupUrl ? (
+                <a href={setupUrl} target="_blank" rel="noreferrer" onClick={openSetupLink}>
+                  {t("打开飞书授权链接")}
+                </a>
+              ) : null}
+              {setup?.id ? (
+                <button className="ghost-button" disabled={cancelling} onClick={() => void cancelSetup()}>
+                  {t("取消授权流程")}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {setupBusy && setup?.qrCode?.startsWith("data:image/png;base64,") ? (
+            <img className="bot-setup-qr" src={setup.qrCode} alt={t("飞书授权二维码")} width={144} height={144} />
+          ) : null}
+          {setupBusy && openedFailed ? (
+            <div className="step-sub" role="status">{t("无法自动打开浏览器，可点击链接或扫描二维码。")}</div>
+          ) : null}
+        </div>
+      ) : null}
+      <div>
+        <label className="field-label" htmlFor="bot-route">{t("消息路由")}</label>
+        <ChoiceSelect
+          id="bot-route"
+          value={route}
+          options={[
+            { value: "router", label: t("交给 Router（先进收件箱）") },
+            { value: "self_", label: t("自己直接处理（建 Todo 并分配给自己）") },
+            { value: "group", label: t("交给指定小组") },
+          ]}
+          onChange={setRoute}
+        />
+      </div>
+      {route === "group" ? (
+        <div>
+          <label className="field-label" htmlFor="bot-group">{t("目标小组")}</label>
+          <ChoiceSelect
+            id="bot-group"
+            value={groupId}
+            options={[
+              { value: "", label: t("默认小组") },
+              ...(groupId && !groups.some((group) => group.id === groupId)
+                ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }]
+                : []),
+              ...groups.map((group) => ({ value: group.id, label: `${group.emoji} ${group.name}` })),
+            ]}
+            onChange={setGroupId}
+          />
+        </div>
+      ) : null}
+      <details className="bot-advanced">
+        <summary>{t("高级配置")}</summary>
+        <div>
+          <label className="field-label" htmlFor="bot-manual-profile">{t("手动 Profile")}</label>
+          <input
+            id="bot-manual-profile"
+            className="text-input"
+            value={profile}
+            disabled={setupBusy || saving}
+            onChange={(event) => changeProfile(event.currentTarget.value)}
+          />
+        </div>
+        <div>
+          <label className="field-label" htmlFor="bot-recipient">{t("接收人 ID")}</label>
+          <input
+            id="bot-recipient"
+            className="text-input"
+            value={recipient}
+            placeholder="ou_xxxxxxxxxxxxxxxx"
+            disabled={setupBusy || saving}
+            onChange={(event) => setRecipient(event.currentTarget.value)}
+          />
+          <div className="step-sub">{t("留空时使用所选 Bot 已登录的飞书账号。")}</div>
+        </div>
+      </details>
+    </Modal>
+  );
+}

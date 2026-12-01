@@ -1,9 +1,10 @@
 import { t } from "../lib/i18n";
 import { useEffect, useRef, useState } from "react";
-import type { Agent, BotBinding, BotRoute, CreateAgentParams, Effort, RuntimeKind } from "../protocol";
+import type { Agent, CreateAgentParams, Effort, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { effortLabel, runtimeLabel } from "../lib/format";
 import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
+import { EditBotModal } from "./EditBotModal";
 import { SkillPicker } from "./SkillPicker";
 import { Avatar, EmptyState, Modal } from "./ui";
 
@@ -246,142 +247,6 @@ export function AgentsView() {
         />
       ) : null}
     </div>
-  );
-}
-
-function EditBotModal({
-  agent,
-  onClose,
-  onSaved,
-}: {
-  agent: Agent;
-  onClose: () => void;
-  onSaved: () => Promise<void>;
-}) {
-  const { bootstrap, rpc } = useApp();
-  const [profile, setProfile] = useState(agent.bot?.larkProfile ?? "");
-  const [route, setRoute] = useState<BotRoute>(agent.bot?.routeTo ?? "router");
-  const [groupId, setGroupId] = useState(agent.bot?.groupId ?? "");
-  const [ownerOpenId, setOwnerOpenId] = useState(agent.bot?.ownerOpenId ?? "");
-  const [saving, setSaving] = useState(false);
-  const groups = bootstrap?.groups ?? [];
-
-  async function save() {
-    if (!profile.trim()) return;
-    setSaving(true);
-    try {
-      const bot: BotBinding = {
-        larkProfile: profile.trim(),
-        routeTo: route,
-        groupId: route === "group" ? groupId || null : null,
-        ownerOpenId: ownerOpenId.trim() || null,
-      };
-      await rpc("agent.updateBot", { agentId: agent.id, bot });
-      await onSaved();
-    } catch {
-      // handled by rpc
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function unbind() {
-    setSaving(true);
-    try {
-      await rpc("agent.updateBot", { agentId: agent.id, bot: null });
-      await onSaved();
-    } catch {
-      // handled by rpc
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <Modal
-      title={t("绑定飞书 Bot · {0}", agent.name)}
-      onClose={onClose}
-      footer={
-        <>
-          {agent.bot ? (
-            <button className="ghost-button danger" disabled={saving} onClick={() => void unbind()}>
-              {t("解除绑定")}
-            </button>
-          ) : null}
-          <div className="spacer" />
-          <button className="ghost-button" onClick={onClose}>
-            {t("取消")}
-          </button>
-          <button className="primary-button" disabled={saving || !profile.trim()} onClick={() => void save()}>
-            {saving ? t("保存中…") : t("保存")}
-          </button>
-        </>
-      }
-    >
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div>
-          <div className="field-label">lark-cli profile</div>
-          <input
-            className="text-input"
-            value={profile}
-            onChange={(event) => setProfile(event.target.value)}
-            placeholder="cli_xxxxxxxxxxxxxxxx"
-          />
-          <div className="step-sub" style={{ marginTop: 6 }}>
-            {t("用 `lark-cli profile list` 查看已有 profile。每个 Bot 会单独起一个长连接。")}
-          </div>
-        </div>
-        <div>
-          <label className="field-label" htmlFor="bot-owner-open-id">owner open_id</label>
-          <input
-            id="bot-owner-open-id"
-            className="text-input"
-            value={ownerOpenId}
-            onChange={(event) => setOwnerOpenId(event.target.value)}
-            placeholder={t("ou_xxxxxxxxxxxxxxxx（留空自动用 whoami 获取）")}
-          />
-          <div className="step-sub" style={{ marginTop: 6 }}>
-            {t("只有这个飞书用户的消息会创建 Todo 或进入收件箱；留空时保存会自动调用 `lark-cli whoami`。")}
-          </div>
-        </div>
-        <div>
-          <div className="field-label" id="bot-route-label">{t("消息路由")}</div>
-          <ChoiceSelect
-            aria-labelledby="bot-route-label"
-            value={route}
-            options={[
-              { value: "router", label: t("交给 Router（先进收件箱）") },
-              { value: "self_", label: t("自己直接处理（建 Todo 并分配给自己）") },
-              { value: "group", label: t("交给指定小组") },
-            ]}
-            onChange={setRoute}
-          />
-        </div>
-        {route === "group" ? (
-          <div>
-            <div className="field-label" id="bot-group-label">{t("目标小组")}</div>
-            <ChoiceSelect
-              aria-labelledby="bot-group-label"
-              value={groupId}
-              options={[
-                { value: "", label: t("默认小组") },
-                ...(groupId && !groups.some((group) => group.id === groupId)
-                  ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }]
-                  : []),
-                ...groups.map((group) => ({
-                  value: group.id,
-                  label: `${group.emoji} ${group.name}`,
-                })),
-              ]}
-              onChange={setGroupId}
-            />
-          </div>
-        ) : null}
-        <div className="step-sub">
-          {t("飞书消息默认进收件箱；选“自己”或“小组”后会直接创建 Todo。GitHub 上带 `agenta` label 的 issue 会直接交给 Router Agent。")}
-        </div>
-      </div>
-    </Modal>
   );
 }
 
