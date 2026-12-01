@@ -106,6 +106,7 @@ async fn gh_path() -> Option<PathBuf> {
     let output = Command::new("gh")
         .arg("--version")
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .ok()?;
@@ -165,6 +166,7 @@ async fn gh_json(gh: &Path, args: &[&str]) -> Result<Value> {
     let output = Command::new(gh)
         .args(args)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("运行 {} 失败", gh.display()))?;

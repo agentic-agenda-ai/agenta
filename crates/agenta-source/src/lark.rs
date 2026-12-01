@@ -48,9 +48,14 @@ pub async fn run_bot(
                 "--as",
                 "bot",
             ])
-            .stdin(Stdio::null())
+            // `event consume` treats stdin EOF as a graceful shutdown. Keep the
+            // pipe open for the lifetime of the child; dropping `Child` closes it.
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // If the task is aborted (unbind / daemon shutdown), do not leak a
+            // long-running `event consume` child.
+            .kill_on_drop(true);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -74,32 +79,93 @@ pub async fn run_bot(
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let stderr_status = status_tx.clone();
-        let stderr_id = id.clone();
-        let stderr_name = name.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let profile = bot.profile.clone();
         let stderr_task = tokio::spawn(async move {
-            let Some(stderr) = stderr else { return };
+            let Some(stderr) = stderr else {
+                return String::new();
+            };
             let mut lines = BufReader::new(stderr).lines();
+            let mut captured: Vec<String> = Vec::new();
+            let mut ready_tx = Some(ready_tx);
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(profile = %stderr_id, "lark-cli: {line}");
-                if line.contains("ready") {
-                    status(
-                        &stderr_status,
-                        &stderr_id,
-                        SourceKind::Lark,
-                        &stderr_name,
-                        true,
-                        true,
-                        "已连接，等待消息",
-                        0,
-                        None,
-                    );
+                tracing::debug!(profile = %profile, "lark-cli: {line}");
+                if line.contains("[event] ready") {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                captured.push(line);
+                if captured.len() > 80 {
+                    captured.remove(0);
                 }
             }
+            stderr_detail(&captured)
         });
 
+        let ready = tokio::select! {
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    shutdown(&mut child).await;
+                    stderr_task.abort();
+                    status(
+                        &status_tx,
+                        &id,
+                        SourceKind::Lark,
+                        &name,
+                        true,
+                        false,
+                        "已停止",
+                        event_count,
+                        last_event_at,
+                    );
+                    return;
+                }
+                false
+            }
+            result = ready_rx => result.is_ok(),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => false,
+        };
+
+        if !ready {
+            shutdown(&mut child).await;
+            let detail = stderr_task
+                .await
+                .ok()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| format!("连接失败：{}", truncate(&line, 180)))
+                .unwrap_or_else(|| "连接失败，5 秒后重连".to_string());
+            status(
+                &status_tx,
+                &id,
+                SourceKind::Lark,
+                &name,
+                true,
+                false,
+                detail,
+                event_count,
+                last_event_at,
+            );
+            if sleep_or_stop(5, &mut stop).await {
+                return;
+            }
+            continue;
+        }
+
+        status(
+            &status_tx,
+            &id,
+            SourceKind::Lark,
+            &name,
+            true,
+            true,
+            "已连接，等待消息",
+            event_count,
+            last_event_at,
+        );
+
         let Some(stdout) = stdout else {
-            let _ = child.kill().await;
+            shutdown(&mut child).await;
             stderr_task.abort();
             if sleep_or_stop(5, &mut stop).await {
                 return;
@@ -111,7 +177,7 @@ pub async fn run_bot(
             tokio::select! {
                 _ = stop.changed() => {
                     if *stop.borrow() {
-                        let _ = child.kill().await;
+                        shutdown(&mut child).await;
                         stderr_task.abort();
                         status(
                             &status_tx,
@@ -157,8 +223,13 @@ pub async fn run_bot(
             }
         }
 
-        let _ = child.kill().await;
-        stderr_task.abort();
+        shutdown(&mut child).await;
+        let detail = stderr_task
+            .await
+            .ok()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| format!("连接断开：{}", truncate(&line, 180)))
+            .unwrap_or_else(|| "连接断开，5 秒后重连".to_string());
         status(
             &status_tx,
             &id,
@@ -166,7 +237,7 @@ pub async fn run_bot(
             &name,
             true,
             false,
-            "连接断开，5 秒后重连",
+            detail,
             event_count,
             last_event_at,
         );
@@ -174,6 +245,55 @@ pub async fn run_bot(
             return;
         }
     }
+}
+
+async fn shutdown(child: &mut tokio::process::Child) {
+    // Closing stdin asks `event consume` to unsubscribe and exit cleanly.
+    drop(child.stdin.take());
+    if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+}
+
+fn stderr_detail(lines: &[String]) -> String {
+    let start = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with('{'))
+        .unwrap_or(0);
+    let text = lines[start..].join("\n");
+    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+        if let Some(error) = value.get("error") {
+            if let Some(message) = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+            {
+                let mut detail = message.to_string();
+                if let Some(hint) = error.get("hint").and_then(Value::as_str) {
+                    detail.push_str("；");
+                    detail.push_str(hint);
+                }
+                return truncate(&detail, 180);
+            }
+        }
+    }
+    lines
+        .iter()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| truncate(line, 180))
+        .unwrap_or_default()
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= limit {
+        return trimmed.to_string();
+    }
+    trimmed.chars().take(limit).collect::<String>() + "…"
 }
 
 fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
@@ -216,8 +336,11 @@ fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
         .unwrap_or_default();
     let received_at = payload
         .get("create_time")
-        .and_then(Value::as_str)
-        .and_then(|value| value.parse::<i64>().ok())
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
+        })
         .and_then(|millis| Utc.timestamp_millis_opt(millis).single())
         .unwrap_or_else(Utc::now);
 
@@ -284,6 +407,7 @@ pub async fn reply(cli: &Path, profile: &str, message_id: &str, text: &str) -> R
             "bot",
         ])
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("运行 {} 回复飞书消息失败", cli.display()))?;
@@ -315,6 +439,20 @@ mod tests {
         assert_eq!(event.chat_id.as_deref(), Some("oc_1"));
         assert_eq!(event.mentions, vec!["严志博"]);
         assert_eq!(event.bot_agent_id.as_deref(), Some("agent-1"));
+    }
+
+    #[test]
+    fn summarizes_stderr_error_envelope() {
+        let lines = vec![
+            "[event] local bus not found".to_string(),
+            r#"{"ok":false,"error": {"#.to_string(),
+            r#"  "type": "permission","subtype": "denied","#.to_string(),
+            r#"  "message": "cannot create event bus","hint": "check permissions"}}"#.to_string(),
+        ];
+        assert_eq!(
+            stderr_detail(&lines),
+            "cannot create event bus；check permissions"
+        );
     }
 
     #[test]

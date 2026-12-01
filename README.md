@@ -166,9 +166,14 @@ npm run build
 
 # fake runtime 端到端（会自己起一个临时 daemon）
 ./scripts/smoke.sh
+
+# 来源适配器端到端（用假 lark-cli，不碰真实租户）
+./scripts/source-smoke.sh
 ```
 
 `scripts/smoke.sh` 覆盖：onboarding → 建 Todo → 启动 fake session → 收到审批 → 批准 → 收到工具结果和最终回复 → 状态回到 `waiting_input`。
+
+`scripts/source-smoke.sh` 覆盖：绑定 Bot → 收到 NDJSON 消息 → 收件箱 → 回复 → 切到 self 路由 → 直接建 Todo → 解绑后子进程退出、来源消失。
 
 ### 变更审阅与合并
 
