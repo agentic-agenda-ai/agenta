@@ -22,6 +22,7 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { Avatar, EmptyState, Modal } from "./ui";
+import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
 
 type Tab = "overview" | "plan" | "sessions" | "diff";
 
@@ -847,83 +848,81 @@ function EditTodoModal({
       </div>
       <div className="row-2">
         <div>
-          <div className="field-label">状态</div>
-          <select className="select" value={status} onChange={(event) => setStatus(event.target.value as TodoStatus)}>
-            {statusOptions.map((option) => (
-              <option key={option} value={option}>
-                {todoStatusLabel[option]}
-              </option>
-            ))}
-          </select>
+          <label className="field-label" htmlFor="edit-todo-status">状态</label>
+          <ChoiceSelect
+            id="edit-todo-status"
+            value={status}
+            options={statusOptions.map((value) => ({ value, label: todoStatusLabel[value] }))}
+            onChange={setStatus}
+          />
         </div>
         <div>
-          <div className="field-label">优先级</div>
-          <select className="select" value={priority} onChange={(event) => setPriority(event.target.value as Priority)}>
-            {priorityOptions.map((option) => (
-              <option key={option} value={option}>
-                {priorityLabel[option]}
-              </option>
-            ))}
-          </select>
+          <label className="field-label" htmlFor="edit-todo-priority">优先级</label>
+          <ChoiceSelect
+            id="edit-todo-priority"
+            value={priority}
+            options={priorityOptions.map((value) => ({ value, label: priorityLabel[value] }))}
+            onChange={setPriority}
+          />
         </div>
       </div>
       <div className="row-2">
         <div>
-          <div className="field-label">截止时间</div>
-          <input className="text-input" type="datetime-local" value={dueAt} onChange={(event) => setDueAt(event.target.value)} />
+          <label className="field-label" htmlFor="edit-todo-due">截止时间</label>
+          <input
+            className="text-input"
+            id="edit-todo-due"
+            type="datetime-local"
+            value={dueAt}
+            onChange={(event) => setDueAt(event.target.value)}
+          />
         </div>
         <div>
           <div className="field-label" id="edit-todo-group-label">小组</div>
-          <select
+          <ChoiceSelect
             aria-labelledby="edit-todo-group-label"
-            className="select"
             value={groupId}
-            onChange={(event) => changeGroup(event.target.value)}
-          >
-            <option value="">未分配</option>
-            {groupId && !group ? <option value={groupId} disabled>当前小组不可用</option> : null}
-            {groups.map((entry) => (
-              <option key={entry.id} value={entry.id} disabled={!compatibleGroupIds.has(entry.id)}>
-                {entry.emoji} {entry.name}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: "未分配" },
+              ...(groupId && !group ? [{ value: groupId, label: "当前小组不可用", disabled: true }] : []),
+              ...groups.map((entry) => ({
+                value: entry.id,
+                label: `${entry.emoji} ${entry.name}`,
+                disabled: !compatibleGroupIds.has(entry.id),
+              })),
+            ]}
+            onChange={changeGroup}
+          />
         </div>
       </div>
       <div>
         <div className="field-label" id="edit-todo-assignee-label">执行 Agent</div>
-        <select aria-labelledby="edit-todo-assignee-label" className="select" value={assigneeId} onChange={(event) => setAssigneeId(event.target.value)}>
-          <option value="">{group ? "由组长决定" : "未指定"}</option>
-          {assigneeId && !agents.some((agent) => agent.id === assigneeId) ? (
-            <option value={assigneeId} disabled>当前 Agent 不可用</option>
-          ) : null}
-          {agents.map((agent) => (
-            <option key={agent.id} value={agent.id}>
-              {agent.name} · {agent.title}
-            </option>
-          ))}
-        </select>
+        <ChoiceSelect
+          aria-labelledby="edit-todo-assignee-label"
+          value={assigneeId}
+          options={[
+            { value: "", label: group ? "由组长决定" : "未指定" },
+            ...(assigneeId && !agents.some((agent) => agent.id === assigneeId)
+              ? [{ value: assigneeId, label: "当前 Agent 不可用", disabled: true }]
+              : []),
+            ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${agent.title}` })),
+          ]}
+          onChange={setAssigneeId}
+        />
       </div>
       <div>
         <div className="field-label" id="edit-todo-workspaces">工作区（可多选）</div>
-        <div role="group" aria-labelledby="edit-todo-workspaces" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {Array.from(workspaceOptions, ([id, name]) => {
-            const selected = workspaceIds.includes(id);
-            const notAllowed = group && group.allowedWorkspaceIds.length > 0 && !group.allowedWorkspaceIds.includes(id);
-            return (
-              <button
-                key={id}
-                type="button"
-                className={`chip ${selected ? "blue" : "dim"}`}
-                aria-pressed={selected}
-                disabled={!selected && notAllowed}
-                onClick={() => toggleWorkspace(id)}
-              >
-                {name}
-              </button>
-            );
-          })}
-        </div>
+        <CheckboxChoices
+          labelId="edit-todo-workspaces"
+          values={workspaceIds}
+          options={Array.from(workspaceOptions, ([value, label]) => ({
+            value,
+            label,
+            disabled: Boolean(group?.allowedWorkspaceIds.length &&
+              !group.allowedWorkspaceIds.includes(value) && !workspaceIds.includes(value)),
+          }))}
+          onToggle={toggleWorkspace}
+        />
         {workspaceConflict ? (
           <div className="step-sub">当前小组的权限未覆盖全部已选工作区。</div>
         ) : workspaceIds.length === 0 ? (

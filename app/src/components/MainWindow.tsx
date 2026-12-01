@@ -15,6 +15,7 @@ import { GroupsView } from "./GroupsView";
 import { SettingsView } from "./SettingsView";
 import { SessionsView } from "./SessionsView";
 import { QuickCapture } from "./QuickCapture";
+import { ChoiceSelect } from "./ChoiceControls";
 import { EmptyState } from "./ui";
 
 const settingsTabs = [
@@ -249,17 +250,19 @@ export function MainWindow() {
     <div className="app">
       <div className="titlebar">
         <span className="brand">Agenta</span>
-        {todoView ? <div className="seg" aria-label="Todo 视图">
-          <button className={layout === "list" ? "active" : ""} onClick={() => setLayout("list")}>
-            列表
-          </button>
-          <button className={layout === "quadrant" ? "active" : ""} onClick={() => setLayout("quadrant")}>
-            四象限
-          </button>
-          <button className={layout === "board" ? "active" : ""} onClick={() => setLayout("board")}>
-            看板
-          </button>
-        </div> : null}
+        {todoView ? (
+          <ChoiceSelect
+            className="layout-choice"
+            aria-label="Todo 视图"
+            value={layout}
+            options={[
+              { value: "list", label: "列表" },
+              { value: "quadrant", label: "四象限" },
+              { value: "board", label: "看板" },
+            ]}
+            onChange={setLayout}
+          />
+        ) : null}
         {todoView ? <div className="search">
           <span>⌕</span>
           <input

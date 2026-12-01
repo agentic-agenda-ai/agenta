@@ -97,7 +97,7 @@ select {
 
 .titlebar button,
 .titlebar input,
-.titlebar .seg,
+.titlebar select,
 .titlebar .machine-pill {
   -webkit-app-region: no-drag;
 }
@@ -111,26 +111,6 @@ select {
 
 .titlebar-spacer {
   flex: 1;
-}
-
-.seg {
-  display: flex;
-  gap: 2px;
-  padding: 2px;
-  background: #38383c;
-  border-radius: 7px;
-}
-
-.seg button {
-  padding: 3px 10px;
-  border-radius: 5px;
-  color: #aaa;
-  font-size: 11.5px;
-}
-
-.seg button.active {
-  background: #5a5a60;
-  color: #fff;
 }
 
 .search {
@@ -373,18 +353,6 @@ select {
   border-bottom: 1px solid var(--border);
 }
 
-.todo-filters .select,
-.capture-context .select {
-  appearance: auto;
-  color-scheme: dark;
-  min-width: 0;
-}
-
-.todo-filters .select {
-  padding: 4px 6px;
-  font-size: 11px;
-}
-
 .todo-scope-filter,
 .todo-today {
   display: flex;
@@ -393,12 +361,11 @@ select {
 }
 
 .todo-today {
-  font-size: 11px;
+  justify-content: space-between;
+  padding: 0 8px;
+  font-size: 11.5px;
   color: var(--muted);
-}
-
-.todo-today input {
-  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .todo-scope-filter .pin-button {
@@ -1302,6 +1269,7 @@ select {
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  align-items: start;
   gap: 14px;
 }
 
@@ -1411,51 +1379,11 @@ select {
   margin-bottom: 6px;
 }
 
-.runtime-grid {
-  display: flex;
-  gap: 8px;
-}
-
-.runtime-option {
-  flex: 1;
-  min-width: 0;
-  border: 1px solid #3c3c41;
-  border-radius: 10px;
-  padding: 10px;
-  background: #2c2c30;
-  text-align: left;
-}
-
-.runtime-option.active {
-  border-color: var(--accent);
-  background: rgba(10, 132, 255, 0.1);
-}
-
-.runtime-option:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.runtime-option .name {
-  font-weight: 600;
-  display: flex;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.runtime-option .desc {
-  color: #8f8f95;
-  font-size: 10.5px;
-  margin-top: 4px;
-  line-height: 1.4;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+label.field-label {
+  display: block;
 }
 
 .text-input,
-.select,
 .textarea {
   width: 100%;
   background: #34343a;
@@ -1477,8 +1405,269 @@ select {
   line-height: 1.5;
 }
 
-.select {
+.choice-select,
+.choice-button,
+.text-input[type="datetime-local"] {
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 32px;
+  padding: 6px 10px;
+  color-scheme: dark;
+  color: var(--text);
+  background: var(--panel-3);
+  border: 1px solid #494951;
+  border-radius: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.choice-select:hover:not(:disabled),
+.choice-button:hover:not(:disabled) {
+  background: var(--panel-4);
+  border-color: #5e5e68;
+}
+
+.choice-select:open,
+.choice-button:has(+ :popover-open) {
+  border-color: #6d8197;
+}
+
+.choice-select:focus-visible,
+.choice-button:focus-visible,
+.text-input[type="datetime-local"]:focus-visible,
+.toggle-switch:focus-visible,
+.choice-check input:focus-visible {
+  outline: 2px solid #7bbaff;
+  outline-offset: 2px;
+}
+
+.choice-select:disabled,
+.choice-button:disabled,
+.toggle-switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.choice-select,
+.choice-select::picker(select) {
+  appearance: base-select;
+}
+
+.choice-select {
+  align-items: center;
+  gap: 8px;
+}
+
+.choice-select > button {
+  flex: 1;
+  min-inline-size: 0;
+  padding: 0;
+  text-align: start;
+  cursor: inherit;
+}
+
+.choice-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+}
+
+.choice-summary {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.choice-count {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: #a4cfff;
+  font-size: 10.5px;
+}
+
+.choice-select::picker-icon,
+.choice-chevron {
+  content: "";
+  flex: none;
+  inline-size: 7px;
+  block-size: 7px;
+  margin-inline: auto 2px;
+  border-inline-end: 1.5px solid var(--muted);
+  border-block-end: 1.5px solid var(--muted);
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.choice-select:open::picker-icon,
+.choice-button:has(+ :popover-open) .choice-chevron {
+  transform: translateY(2px) rotate(225deg);
+}
+
+.choice-select::picker(select),
+.choice-popover {
+  position: fixed;
+  position-area: block-end span-inline-end;
+  position-try-order: normal;
+  position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  justify-self: start;
+  inset: auto;
+  inline-size: max(anchor-size(width), 156px);
+  max-inline-size: calc(100vw - 16px);
+  max-block-size: min(232px, calc(50vh - 26px));
+  margin: 4px 0;
+  padding: 4px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+  border: 1px solid #55555e;
+  border-radius: 9px;
+  background: var(--panel-3);
+  color: var(--text);
+  color-scheme: dark;
+  box-shadow: 0 9px 24px rgba(0, 0, 0, 0.44);
+  font: 12px/1.45 var(--font);
+}
+
+.choice-select option,
+.choice-check {
+  min-block-size: 30px;
+  padding: 6px 9px;
+  align-items: center;
+  gap: 10px;
+  border-radius: 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.choice-select option:checked,
+.choice-check:has(input:checked) {
+  background: var(--accent-soft);
+  color: #c9e3ff;
+}
+
+.choice-select option:not(:disabled):hover,
+.choice-select option:focus-visible,
+.choice-check:not(:has(input:disabled)):hover,
+.choice-check:focus-within {
+  background: #3c4858;
+  outline: none;
+}
+
+.choice-select option:disabled,
+.choice-check:has(input:disabled) {
+  color: var(--muted);
+  cursor: default;
+}
+
+.choice-select option::checkmark {
+  order: 1;
+  margin-inline-start: auto;
+  color: #91c7ff;
+}
+
+.choice-check {
+  display: flex;
+}
+
+.choice-check input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.toggle-switch {
   appearance: none;
+  flex: none;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  border: 1px solid #63636c;
+  border-radius: 999px;
+  background: #45454c;
+  cursor: pointer;
+}
+
+.toggle-switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #f5f6f8;
+  box-shadow: 0 1px 3px #0006;
+}
+
+.toggle-switch:checked {
+  background: #146ac5;
+  border-color: #449aff;
+}
+
+.toggle-switch:checked::before {
+  transform: translateX(14px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .toggle-switch {
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+
+  .toggle-switch::before {
+    transition: transform 140ms ease;
+  }
+}
+
+.layout-choice,
+.inbox-choice {
+  inline-size: 96px;
+  flex: none;
+}
+
+.todo-filters .choice-select,
+.layout-choice {
+  min-block-size: 28px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.setting-choice-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.setting-choice-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 58%);
+  align-items: center;
+  gap: 12px;
+  padding: 9px 0;
+}
+
+.setting-choice-row + .setting-choice-row {
+  border-top: 1px solid var(--border);
+}
+
+.setting-choice-row .field-label {
+  margin: 0;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.setting-choice-row h3 {
+  margin: 0;
+  color: var(--text);
+}
+
+.setting-choice-list > .primary-button {
+  align-self: flex-end;
+  margin-top: 8px;
 }
 
 .row-2 {
@@ -1489,28 +1678,6 @@ select {
 .row-2 > * {
   flex: 1;
   min-width: 0;
-}
-
-.effort {
-  display: flex;
-  background: #34343a;
-  border-radius: 7px;
-  padding: 2px;
-}
-
-.effort button {
-  flex: 1;
-  text-align: center;
-  padding: 5px 0;
-  border-radius: 5px;
-  color: #aaa;
-  font-size: 11.5px;
-}
-
-.effort button.active {
-  background: #5a5a60;
-  color: #fff;
-  font-weight: 600;
 }
 
 .what-box {

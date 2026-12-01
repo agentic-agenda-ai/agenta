@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { InboxItem, InboxStatus } from "../protocol";
 import { useApp } from "../state";
 import { relativeTime, sourceClass, sourceLabel } from "../lib/format";
+import { ChoiceSelect } from "./ChoiceControls";
 import { EmptyState } from "./ui";
 
 const statusLabel: Record<InboxStatus, string> = {
@@ -63,14 +64,16 @@ export function InboxView() {
           <p>飞书、GitHub、定时任务推过来的东西先落这里，规则先分拣，你确认后再进 Todo。</p>
         </div>
         <div className="spacer" />
-        <div className="seg">
-          <button className={filter === "open" ? "active" : ""} onClick={() => setFilter("open")}>
-            待处理
-          </button>
-          <button className={filter === "all" ? "active" : ""} onClick={() => setFilter("all")}>
-            全部
-          </button>
-        </div>
+        <ChoiceSelect
+          className="inbox-choice"
+          aria-label="收件箱筛选"
+          value={filter}
+          options={[
+            { value: "open", label: "待处理" },
+            { value: "all", label: "全部" },
+          ]}
+          onChange={setFilter}
+        />
       </div>
       <div className="page-body">
         {items.length === 0 ? (

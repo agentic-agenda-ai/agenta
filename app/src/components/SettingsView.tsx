@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { Bootstrap, SetWorkspaceDefaultGroupParams } from "../protocol";
 import { useApp } from "../state";
 import { runtimeLabel } from "../lib/format";
+import { ChoiceSelect } from "./ChoiceControls";
 import { Modal } from "./ui";
 
 type SettingsSection = "general" | "workspaces" | "routing" | "sources";
@@ -165,37 +166,45 @@ export function SettingsView({ section }: { section: SettingsSection }) {
 
               <div className="card">
                 <h3>默认值</h3>
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div>
-                    <div className="field-label">默认 Agent</div>
-                    <select className="select" value={defaultAgentId} onChange={(event) => setDefaultAgentId(event.target.value)}>
-                      {(bootstrap?.agents ?? []).map((agent) => (
-                        <option key={agent.id} value={agent.id}>
-                          {agent.name} · {agent.title}
-                        </option>
-                      ))}
-                    </select>
+                <div className="setting-choice-list">
+                  <div className="setting-choice-row">
+                    <div className="field-label" id="settings-default-agent-label">默认 Agent</div>
+                    <ChoiceSelect
+                      aria-labelledby="settings-default-agent-label"
+                      value={defaultAgentId}
+                      options={(bootstrap?.agents ?? []).map((agent) => ({
+                        value: agent.id,
+                        label: `${agent.name} · ${agent.title}`,
+                      }))}
+                      onChange={setDefaultAgentId}
+                    />
                   </div>
-                  <div>
-                    <div className="field-label">默认小组</div>
-                    <select className="select" value={defaultGroupId} onChange={(event) => setDefaultGroupId(event.target.value)}>
-                      {(bootstrap?.groups ?? []).map((group) => (
-                        <option key={group.id} value={group.id}>
-                          {group.emoji} {group.name}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="setting-choice-row">
+                    <div className="field-label" id="settings-default-group-label">默认小组</div>
+                    <ChoiceSelect
+                      aria-labelledby="settings-default-group-label"
+                      value={defaultGroupId}
+                      options={(bootstrap?.groups ?? []).map((group) => ({
+                        value: group.id,
+                        label: `${group.emoji} ${group.name}`,
+                      }))}
+                      onChange={setDefaultGroupId}
+                    />
                   </div>
-                  <div>
-                    <div className="field-label">默认工作区</div>
-                    <select className="select" value={defaultWorkspaceId} onChange={(event) => setDefaultWorkspaceId(event.target.value)}>
-                      <option value="">临时目录</option>
-                      {(bootstrap?.workspaces ?? []).map((workspace) => (
-                        <option key={workspace.id} value={workspace.id}>
-                          {workspace.name}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="setting-choice-row">
+                    <div className="field-label" id="settings-default-workspace-label">默认工作区</div>
+                    <ChoiceSelect
+                      aria-labelledby="settings-default-workspace-label"
+                      value={defaultWorkspaceId}
+                      options={[
+                        { value: "", label: "临时目录" },
+                        ...(bootstrap?.workspaces ?? []).map((workspace) => ({
+                          value: workspace.id,
+                          label: workspace.name,
+                        })),
+                      ]}
+                      onChange={setDefaultWorkspaceId}
+                    />
                   </div>
                   <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>
                     {saving ? "保存中…" : "保存默认值"}
@@ -251,6 +260,8 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     const groups = (bootstrap?.groups ?? []).filter(
                       (group) => group.allowedWorkspaceIds.length === 0 || group.allowedWorkspaceIds.includes(workspace.id),
                     );
+                    const currentGroupId = workspace.defaultGroupId ?? "";
+                    const currentGroupUnavailable = currentGroupId !== "" && !groups.some((group) => group.id === currentGroupId);
                     return (
                       <tr key={workspace.id}>
                         <td>
@@ -261,23 +272,22 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                         <td>{workspace.defaultBranch ?? "—"}</td>
                         <td style={{ color: "#9a9aa0", overflowWrap: "anywhere" }}>{workspace.gitRemote ?? "—"}</td>
                         <td style={{ minWidth: 120 }}>
-                          <select
+                          <ChoiceSelect
                             aria-label={`${workspace.name}的默认小组`}
-                            className="select"
-                            value={workspace.defaultGroupId ?? ""}
+                            value={currentGroupId}
                             disabled={workspaceSaving}
-                            onChange={(event) => void setWorkspaceDefaultGroup(workspace.id, event.target.value)}
-                          >
-                            <option value="">未设置</option>
-                            {workspace.defaultGroupId && !groups.some((group) => group.id === workspace.defaultGroupId) ? (
-                              <option value={workspace.defaultGroupId} disabled>当前小组不可用</option>
-                            ) : null}
-                            {groups.map((group) => (
-                              <option key={group.id} value={group.id}>
-                                {group.emoji} {group.name}
-                              </option>
-                            ))}
-                          </select>
+                            options={[
+                              { value: "", label: "未设置" },
+                              ...(currentGroupUnavailable
+                                ? [{ value: currentGroupId, label: "当前小组不可用", disabled: true }]
+                                : []),
+                              ...groups.map((group) => ({
+                                value: group.id,
+                                label: `${group.emoji} ${group.name}`,
+                              })),
+                            ]}
+                            onChange={(groupId) => void setWorkspaceDefaultGroup(workspace.id, groupId)}
+                          />
                         </td>
                         <td>
                           <button
@@ -312,15 +322,16 @@ export function SettingsView({ section }: { section: SettingsSection }) {
         {section === "routing" ? (
           <>
             <div className="card">
-              <h3>路由 Agent</h3>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <select aria-label="路由 Agent" className="select" value={routerAgentId} onChange={(event) => setRouterAgentId(event.target.value)}>
-                  {(bootstrap?.agents ?? []).map((agent) => (
-                    <option key={agent.id} value={agent.id}>
-                      {agent.name}
-                    </option>
-                  ))}
-                </select>
+              <div className="setting-choice-list">
+                <div className="setting-choice-row">
+                  <h3 id="settings-router-agent-label">路由 Agent</h3>
+                  <ChoiceSelect
+                    aria-labelledby="settings-router-agent-label"
+                    value={routerAgentId}
+                    options={(bootstrap?.agents ?? []).map((agent) => ({ value: agent.id, label: agent.name }))}
+                    onChange={setRouterAgentId}
+                  />
+                </div>
                 <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>
                   {saving ? "保存中…" : "保存路由 Agent"}
                 </button>

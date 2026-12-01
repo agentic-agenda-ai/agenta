@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { Effort, RuntimeInfo, RuntimeKind } from "../protocol";
 import { effortLabel, runtimeLabel } from "../lib/format";
 import { useApp } from "../state";
+import { ChoiceSelect } from "./ChoiceControls";
 
 const effortOptions: Effort[] = ["low", "medium", "high"];
 
@@ -63,21 +64,11 @@ export function Onboarding() {
     if (directory) setWorkingDir(directory);
   }
 
-  function status(runtime: RuntimeInfo) {
-    if (!runtime.available) {
-      return <span className="status-off">● 未安装</span>;
-    }
-    if (!runtime.adapterReady) {
-      return <span className="status-warn">● 待接入</span>;
-    }
-    if (runtime.kind === "fake") {
-      return <span className="status-ok">● 可用</span>;
-    }
-    return runtime.loggedIn ? (
-      <span className="status-ok">● 已登录</span>
-    ) : (
-      <span className="status-warn">● 未登录</span>
-    );
+  function runtimeStatus(runtime: RuntimeInfo) {
+    if (!runtime.available) return "未安装";
+    if (!runtime.adapterReady) return "待接入";
+    if (runtime.kind === "fake") return "可用";
+    return runtime.loggedIn ? "已登录" : "未登录";
   }
 
   return (
@@ -93,31 +84,26 @@ export function Onboarding() {
         </div>
         <div className="onboarding-body">
           <div>
-            <div className="field-label">运行时（已自动检测本机）</div>
-            <div className="runtime-grid">
-              {runtimes.map((runtime) => {
-                const disabled = !runtime.available || !runtime.adapterReady;
-                return (
-                  <button
-                    key={runtime.kind}
-                    className={`runtime-option${runtime.kind === kind ? " active" : ""}`}
-                    disabled={disabled}
-                    onClick={() => setKind(runtime.kind)}
-                    title={runtime.detail}
-                  >
-                    <div className="name">
-                      <span>{runtimeLabel[runtime.kind]}</span>
-                      {status(runtime)}
-                    </div>
-                    <div className="desc">
-                      {runtime.kind === "fake"
-                        ? "本地演示，不消耗 token"
-                        : runtime.path || runtime.detail}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            <div className="field-label" id="onboarding-runtime-label">运行时（已自动检测本机）</div>
+            <ChoiceSelect
+              aria-labelledby="onboarding-runtime-label"
+              value={kind}
+              options={runtimes.map((runtime) => ({
+                value: runtime.kind,
+                label: `${runtimeLabel[runtime.kind]} · ${runtimeStatus(runtime)}`,
+                disabled: !runtime.available || !runtime.adapterReady,
+              }))}
+              onChange={setKind}
+            />
+            {selected ? (
+              <div
+                className="step-sub"
+                style={{ marginTop: 6, overflowWrap: "anywhere" }}
+                title={selected.detail}
+              >
+                {selected.kind === "fake" ? "本地演示，不消耗 token" : selected.path || selected.detail}
+              </div>
+            ) : null}
             {ready.length === 0 ? (
               <div className="what-box" style={{ marginTop: 8, color: "#ffb340" }}>
                 没有可用的运行时。请安装并登录 Codex，或先使用 Fake 运行时体验。
@@ -127,21 +113,17 @@ export function Onboarding() {
 
           <div className="row-2">
             <div>
-              <div className="field-label">模型</div>
+              <div className="field-label" id="onboarding-model-label">模型</div>
               {selected && selected.models.length > 0 ? (
-                <select
-                  className="select"
+                <ChoiceSelect
+                  aria-labelledby="onboarding-model-label"
                   value={model}
-                  onChange={(event) => setModel(event.target.value)}
-                >
-                  {selected.models.map((entry) => (
-                    <option key={entry.id} value={entry.id}>
-                      {entry.name}
-                    </option>
-                  ))}
-                </select>
+                  options={selected.models.map((entry) => ({ value: entry.id, label: entry.name }))}
+                  onChange={setModel}
+                />
               ) : (
                 <input
+                  aria-labelledby="onboarding-model-label"
                   className="text-input"
                   value={model}
                   onChange={(event) => setModel(event.target.value)}
@@ -150,18 +132,13 @@ export function Onboarding() {
               )}
             </div>
             <div>
-              <div className="field-label">思考强度</div>
-              <div className="effort">
-                {effortOptions.map((option) => (
-                  <button
-                    key={option}
-                    className={effort === option ? "active" : ""}
-                    onClick={() => setEffort(option)}
-                  >
-                    {effortLabel[option]}
-                  </button>
-                ))}
-              </div>
+              <div className="field-label" id="onboarding-effort-label">思考强度</div>
+              <ChoiceSelect
+                aria-labelledby="onboarding-effort-label"
+                value={effort}
+                options={effortOptions.map((value) => ({ value, label: effortLabel[value] }))}
+                onChange={setEffort}
+              />
             </div>
           </div>
 

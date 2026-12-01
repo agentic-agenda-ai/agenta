@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Group } from "../protocol";
 import { useApp } from "../state";
+import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
 import { Avatar, EmptyState, Modal } from "./ui";
 
 export function GroupsView() {
@@ -260,31 +261,24 @@ function CreateGroupModal({
         <textarea className="textarea" value={description} onChange={(event) => setDescription(event.target.value)} />
       </div>
       <div>
-        <div className="field-label">组长</div>
-        <select className="select" value={leadId} onChange={(event) => setLeadId(event.target.value)}>
-          {agents.map((agent) => (
-            <option key={agent.id} value={agent.id}>
-              {agent.name} · {agent.title}
-            </option>
-          ))}
-        </select>
+        <div className="field-label" id="group-lead-label">组长</div>
+        <ChoiceSelect
+          aria-labelledby="group-lead-label"
+          value={leadId}
+          options={agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${agent.title}` }))}
+          onChange={setLeadId}
+        />
       </div>
       <div>
-        <div className="field-label">成员（可多选）</div>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {agents
+        <div className="field-label" id="group-members-label">成员（可多选）</div>
+        <CheckboxChoices
+          labelId="group-members-label"
+          values={memberIds}
+          options={agents
             .filter((agent) => agent.id !== leadId)
-            .map((agent) => (
-              <button
-                key={agent.id}
-                className={`chip ${memberIds.includes(agent.id) ? "blue" : "dim"}`}
-                onClick={() => toggleMember(agent.id)}
-                type="button"
-              >
-                {agent.name}
-              </button>
-            ))}
-        </div>
+            .map((agent) => ({ value: agent.id, label: agent.name }))}
+          onToggle={toggleMember}
+        />
       </div>
       <div>
         <div className="field-label">授予的技能（逗号分隔）</div>
@@ -292,19 +286,14 @@ function CreateGroupModal({
       </div>
       {workspaces.length > 0 ? (
         <div>
-          <div className="field-label">允许的工作区</div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {workspaces.map((workspace) => (
-              <button
-                key={workspace.id}
-                className={`chip ${workspaceIds.includes(workspace.id) ? "blue" : "dim"}`}
-                onClick={() => toggleWorkspace(workspace.id)}
-                type="button"
-              >
-                {workspace.name}
-              </button>
-            ))}
-          </div>
+          <div className="field-label" id="group-workspaces-label">允许的工作区</div>
+          <CheckboxChoices
+            labelId="group-workspaces-label"
+            values={workspaceIds}
+            options={workspaces.map((workspace) => ({ value: workspace.id, label: workspace.name }))}
+            onToggle={toggleWorkspace}
+            emptyLabel="不限制"
+          />
         </div>
       ) : null}
     </Modal>

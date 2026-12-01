@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Session, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { dueLabel, quadrantLabel } from "../lib/format";
+import { ChoiceSelect } from "./ChoiceControls";
 
 function stripPrefix(text: string): string {
   return text
@@ -263,27 +264,37 @@ export function QuickCapture({
       </div>
       <div className="capture-body">
         <div className="capture-context">
-          <label>
-            <span className="field-label">工作区</span>
-            <select className="select" value={workspaceId} disabled={submitting}
-              onChange={(event) => setWorkspaceId(event.target.value)}>
-              <option value="">{useDefaultDirectory ? "默认工作目录 · " + defaultDirectory.name : "临时目录"}</option>
-              {workspaces.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-            </select>
-          </label>
-          <label>
-            <span className="field-label">交给谁</span>
-            <select className="select" value={target} disabled={submitting}
-              onChange={(event) => setGroupChoice(event.target.value)}>
-              <option value="">未分配</option>
-              {groups.map((group) => (
-                <option key={group.id} value={group.id} disabled={!canUseWorkspace(group)}>
-                  {group.name}{workspace?.defaultGroupId === group.id ? " · 工作区默认" : ""}
-                </option>
-              ))}
-              {mode === "capture" ? <option value="chat">只开个会话</option> : null}
-            </select>
-          </label>
+          <div>
+            <label htmlFor="capture-workspace" className="field-label">工作区</label>
+            <ChoiceSelect
+              id="capture-workspace"
+              value={workspaceId}
+              disabled={submitting}
+              options={[
+                { value: "", label: useDefaultDirectory ? `默认工作目录 · ${defaultDirectory.name}` : "临时目录" },
+                ...workspaces.map((entry) => ({ value: entry.id, label: entry.name })),
+              ]}
+              onChange={setWorkspaceId}
+            />
+          </div>
+          <div>
+            <label htmlFor="capture-target" className="field-label">交给谁</label>
+            <ChoiceSelect
+              id="capture-target"
+              value={target}
+              disabled={submitting}
+              options={[
+                { value: "", label: "未分配" },
+                ...groups.map((group) => ({
+                  value: group.id,
+                  label: group.name + (workspace?.defaultGroupId === group.id ? " · 工作区默认" : ""),
+                  disabled: !canUseWorkspace(group),
+                })),
+                ...(mode === "capture" ? [{ value: "chat", label: "只开个会话" }] : []),
+              ]}
+              onChange={setGroupChoice}
+            />
+          </div>
           {window.agenta?.pickDirectory ? (
             <button className="ghost-button" disabled={submitting} onClick={() => void addWorkspace()}>
               ＋ 添加工作区

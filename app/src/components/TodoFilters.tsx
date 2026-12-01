@@ -2,6 +2,7 @@ import type { Bootstrap } from "../protocol";
 import type { TodoFilters as Filters, TodoShortcut } from "../types";
 import { todoStatusLabel } from "../lib/format";
 import { todoStages } from "../lib/todos";
+import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
 
 export function TodoFilters({
   bootstrap,
@@ -24,22 +25,21 @@ export function TodoFilters({
 
   return (
     <div className="todo-filters">
-      <select
-        className="select"
+      <ChoiceSelect
         aria-label="阶段"
         value={filters.status}
-        onChange={(event) => onChange({ ...filters, status: event.target.value as Filters["status"] })}
-      >
-        <option value="">全部阶段</option>
-        {todoStages.map((status) => <option key={status} value={status}>{todoStatusLabel[status]}</option>)}
-      </select>
+        options={[
+          { value: "", label: "全部阶段" },
+          ...todoStages.map((status) => ({ value: status, label: todoStatusLabel[status] })),
+        ]}
+        onChange={(status) => onChange({ ...filters, status })}
+      />
       <label className="todo-today">
-        <input
-          type="checkbox"
-          checked={filters.today}
-          onChange={(event) => onChange({ ...filters, today: event.target.checked })}
-        />
         今天到期
+        <ToggleSwitch
+          checked={filters.today}
+          onChange={(today) => onChange({ ...filters, today })}
+        />
       </label>
       {scopes.map(({ kind, field, label, entries }) => {
         const id = filters[field];
@@ -47,15 +47,15 @@ export function TodoFilters({
         const pinLabel = pinned ? `取消固定${label}` : `固定${label}到侧栏`;
         return (
           <div className="todo-scope-filter" key={kind}>
-            <select
-              className="select"
+            <ChoiceSelect
               aria-label={label}
               value={id}
-              onChange={(event) => onChange({ ...filters, [field]: event.target.value })}
-            >
-              <option value="">所有{label}</option>
-              {entries.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-            </select>
+              options={[
+                { value: "", label: `所有${label}` },
+                ...entries.map((entry) => ({ value: entry.id, label: entry.name })),
+              ]}
+              onChange={(value) => onChange({ ...filters, [field]: value })}
+            />
             {id ? (
               <button
                 className="ghost-button pin-button"
@@ -72,15 +72,15 @@ export function TodoFilters({
         );
       })}
       {tags.length > 0 ? (
-        <select
-          className="select"
+        <ChoiceSelect
           aria-label="标签"
           value={filters.tag}
-          onChange={(event) => onChange({ ...filters, tag: event.target.value })}
-        >
-          <option value="">所有标签</option>
-          {tags.map((tag) => <option key={tag} value={tag}>{tag}</option>)}
-        </select>
+          options={[
+            { value: "", label: "所有标签" },
+            ...tags.map((tag) => ({ value: tag, label: tag })),
+          ]}
+          onChange={(tag) => onChange({ ...filters, tag })}
+        />
       ) : null}
     </div>
   );

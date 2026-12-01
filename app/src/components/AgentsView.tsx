@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import type { Agent, BotBinding, BotRoute, Effort, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { effortLabel, runtimeLabel } from "../lib/format";
+import { ChoiceSelect } from "./ChoiceControls";
 import { Avatar, EmptyState, Modal } from "./ui";
 
 export function AgentsView() {
@@ -271,24 +272,33 @@ function EditBotModal({
           </div>
         </div>
         <div>
-          <div className="field-label">消息路由</div>
-          <select className="select" value={route} onChange={(event) => setRoute(event.target.value as BotRoute)}>
-            <option value="router">交给 Router（先进收件箱）</option>
-            <option value="self_">自己直接处理（建 Todo 并分配给自己）</option>
-            <option value="group">交给指定小组</option>
-          </select>
+          <div className="field-label" id="bot-route-label">消息路由</div>
+          <ChoiceSelect
+            aria-labelledby="bot-route-label"
+            value={route}
+            options={[
+              { value: "router", label: "交给 Router（先进收件箱）" },
+              { value: "self_", label: "自己直接处理（建 Todo 并分配给自己）" },
+              { value: "group", label: "交给指定小组" },
+            ]}
+            onChange={setRoute}
+          />
         </div>
         {route === "group" ? (
           <div>
-            <div className="field-label">目标小组</div>
-            <select className="select" value={groupId} onChange={(event) => setGroupId(event.target.value)}>
-              <option value="">默认小组</option>
-              {(bootstrap?.groups ?? []).map((group) => (
-                <option key={group.id} value={group.id}>
-                  {group.emoji} {group.name}
-                </option>
-              ))}
-            </select>
+            <div className="field-label" id="bot-group-label">目标小组</div>
+            <ChoiceSelect
+              aria-labelledby="bot-group-label"
+              value={groupId}
+              options={[
+                { value: "", label: "默认小组" },
+                ...(bootstrap?.groups ?? []).map((group) => ({
+                  value: group.id,
+                  label: `${group.emoji} ${group.name}`,
+                })),
+              ]}
+              onChange={setGroupId}
+            />
           </div>
         ) : null}
         <div className="step-sub">
@@ -390,40 +400,42 @@ function CreateAgentModal({
       </div>
       <div className="row-2">
         <div>
-          <div className="field-label">运行时</div>
-          <select className="select" value={runtime} onChange={(event) => changeRuntime(event.target.value as RuntimeKind)}>
-            {runtimes.map((entry) => (
-              <option key={entry.kind} value={entry.kind}>
-                {runtimeLabel[entry.kind]}
-              </option>
-            ))}
-          </select>
+          <div className="field-label" id="agent-runtime-label">运行时</div>
+          <ChoiceSelect
+            aria-labelledby="agent-runtime-label"
+            value={runtime}
+            options={runtimes.map((entry) => ({ value: entry.kind, label: runtimeLabel[entry.kind] }))}
+            onChange={changeRuntime}
+          />
         </div>
         <div>
-          <div className="field-label">模型</div>
+          <div className="field-label" id="agent-model-label">模型</div>
           {selectedRuntime && selectedRuntime.models.length > 0 ? (
-            <select className="select" value={model} onChange={(event) => setModel(event.target.value)}>
-              {selectedRuntime.models.map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {entry.name}
-                </option>
-              ))}
-            </select>
+            <ChoiceSelect
+              aria-labelledby="agent-model-label"
+              value={model}
+              options={selectedRuntime.models.map((entry) => ({ value: entry.id, label: entry.name }))}
+              onChange={setModel}
+            />
           ) : (
-            <input className="text-input" value={model} onChange={(event) => setModel(event.target.value)} />
+            <input
+              aria-labelledby="agent-model-label"
+              className="text-input"
+              value={model}
+              onChange={(event) => setModel(event.target.value)}
+            />
           )}
         </div>
       </div>
       <div className="row-2">
         <div>
-          <div className="field-label">思考强度</div>
-          <div className="effort">
-            {(["low", "medium", "high"] as Effort[]).map((option) => (
-              <button key={option} className={effort === option ? "active" : ""} onClick={() => setEffort(option)}>
-                {effortLabel[option]}
-              </button>
-            ))}
-          </div>
+          <div className="field-label" id="agent-effort-label">思考强度</div>
+          <ChoiceSelect
+            aria-labelledby="agent-effort-label"
+            value={effort}
+            options={(["low", "medium", "high"] as const).map((value) => ({ value, label: effortLabel[value] }))}
+            onChange={setEffort}
+          />
         </div>
         <div>
           <div className="field-label">技能（逗号分隔）</div>
