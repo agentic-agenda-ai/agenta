@@ -124,34 +124,37 @@ export function SessionInspector({
         </div>
       )}
 
-      <div className="inspector-actions">
+      <div className="inspector-actions" role="group" aria-label="会话操作">
         <button onClick={onComposeFocus}>插话</button>
         <button onClick={() => session && onInterrupt(session)} disabled={!session}>
           打断
         </button>
         <button
           disabled={!session?.worktreePath}
+          title="打开工作目录"
           onClick={() => {
             if (session?.worktreePath) void window.agenta?.openPath(session.worktreePath);
           }}
         >
-          打开 worktree
+          工作目录
         </button>
         <button
           disabled={!session}
+          title="复制会话 ID"
           onClick={() => {
             if (session) void navigator.clipboard.writeText(session.id);
           }}
         >
-          复制会话 ID
+          复制 ID
         </button>
         <button
           disabled={!session}
+          title="归档会话"
           onClick={() => {
             if (session) onArchive(session);
           }}
         >
-          归档会话
+          归档
         </button>
       </div>
     </aside>

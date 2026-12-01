@@ -19,6 +19,12 @@ export const emptyTodoFilters: TodoFilters = {
   tag: "",
 };
 
+export function summarizeTodoTitle(text: string): string {
+  const firstLine = text.trim().split(/\r\n?|\n/, 1)[0].trim();
+  const characters = Array.from(firstLine);
+  return characters.length > 80 ? `${characters.slice(0, 79).join("").trimEnd()}…` : firstLine;
+}
+
 export function pendingApprovalsByTodo(sessions: Session[]): Map<string, Session> {
   const pending = new Map<string, Session>();
   for (const session of sessions) {

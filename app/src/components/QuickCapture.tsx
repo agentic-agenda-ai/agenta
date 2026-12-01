@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Session, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { dueLabel, quadrantLabel } from "../lib/format";
+import { summarizeTodoTitle } from "../lib/todos";
 import { ChoiceSelect } from "./ChoiceControls";
 
 function stripPrefix(text: string): string {
@@ -13,17 +14,17 @@ function stripPrefix(text: string): string {
     .trim();
 }
 
-function draftDoneWhen(title: string): string {
-  if (/周报|报告|文档|总结/.test(title)) {
+function draftDoneWhen(content: string, title: string): string {
+  if (/周报|报告|文档|总结/.test(content)) {
     return "产出一份可分享的文档，包含结论、关键数据和下一步；发到约定的地方。";
   }
-  if (/修复|bug|错误|故障|429|5xx/.test(title)) {
+  if (/修复|bug|错误|故障|429|5xx/.test(content)) {
     return "问题能稳定复现，根因清楚，修复已合入，回归测试通过。";
   }
-  if (/压测|性能|优化|tpot|吞吐|延迟|冷启动/.test(title)) {
+  if (/压测|性能|优化|tpot|吞吐|延迟|冷启动/.test(content)) {
     return "给出优化前后的基线对比数据，说明是否达到目标，并记录复现命令。";
   }
-  if (/调研|看看|评估|方案/.test(title)) {
+  if (/调研|看看|评估|方案/.test(content)) {
     return "给出 2-3 个可选方案、各自代价和推荐结论；先只读分析，不改线上。";
   }
   return `完成「${title}」，并给出可验证的结果。`;
@@ -87,7 +88,8 @@ export function QuickCapture({
   const manualTodo = mode === "todo";
   const suggestion = triage?.text === text ? triage.suggestion : undefined;
   const strippedText = stripPrefix(text.trim());
-  const title = strippedText || text.trim();
+  const todoContent = strippedText || text.trim();
+  const title = summarizeTodoTitle(todoContent);
   const isNote = /^记一下/.test(text.trim());
   const workspaceId = workspaceChoice ??
     workspaces.find((entry) => entry.name.trim() && text.includes(entry.name))?.id ?? "";
@@ -121,8 +123,8 @@ export function QuickCapture({
   }, []);
 
   useEffect(() => {
-    if (!doneWhenEdited) setDoneWhen(title ? draftDoneWhen(title) : "");
-  }, [title, doneWhenEdited]);
+    if (!doneWhenEdited) setDoneWhen(title ? draftDoneWhen(todoContent, title) : "");
+  }, [todoContent, title, doneWhenEdited]);
 
   useEffect(() => {
     if (text.trim().length < 2 || chat) return;

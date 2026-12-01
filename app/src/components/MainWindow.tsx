@@ -460,18 +460,20 @@ export function MainWindow() {
                   onSessionCreated={(session) => setSelectedSessionId(session.id)}
                   onApprove={approve}
                 />
-                <SessionInspector
-                  bootstrap={bootstrap}
-                  todo={selectedTodo}
-                  session={selectedSession}
-                  events={selectedSession ? eventsBySession[selectedSession.id] ?? [] : []}
-                  onSelectSession={(session) => setSelectedSessionId(session.id)}
-                  onApprove={approve}
-                  onInterrupt={interrupt}
-                  onComposeFocus={composeFocus}
-                  onNewSession={() => void newSession()}
-                  onArchive={archive}
-                />
+                {todoSessions.length > 0 ? (
+                  <SessionInspector
+                    bootstrap={bootstrap}
+                    todo={selectedTodo}
+                    session={selectedSession}
+                    events={selectedSession ? eventsBySession[selectedSession.id] ?? [] : []}
+                    onSelectSession={(session) => setSelectedSessionId(session.id)}
+                    onApprove={approve}
+                    onInterrupt={interrupt}
+                    onComposeFocus={composeFocus}
+                    onNewSession={() => void newSession()}
+                    onArchive={archive}
+                  />
+                ) : null}
               </>
             ) : (
               <div className="detail-pane">

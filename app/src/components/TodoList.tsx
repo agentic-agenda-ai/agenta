@@ -5,7 +5,7 @@ import {
   sourceLabel,
   todoStatusLabel,
 } from "../lib/format";
-import { todoStages } from "../lib/todos";
+import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { Avatar, EmptyState } from "./ui";
 
 const priorityOrder: Record<Todo["priority"], number> = {
@@ -59,6 +59,7 @@ export function TodoList({
         <div key={group.status}>
           <div className="list-group-title">{group.label}</div>
           {group.items.map((todo) => {
+            const title = summarizeTodoTitle(todo.title);
             const pending = pendingByTodo.get(todo.id);
             const groupInfo = bootstrap.groups.find((entry) => entry.id === todo.groupId);
             const lead = bootstrap.agents.find((agent) => agent.id === groupInfo?.leadAgentId);
@@ -71,7 +72,7 @@ export function TodoList({
                 className={`todo-row${selectedTodoId === todo.id ? " selected" : ""}`}
                 onClick={() => onSelect(todo)}
               >
-                <div className="todo-title">{todo.title}</div>
+                <span className="todo-title" title={title}>{title}</span>
                 <div className="todo-meta">
                   <span
                     className={`source-chip ${sourceClass(todo.source)}`}

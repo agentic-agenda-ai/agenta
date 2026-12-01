@@ -21,6 +21,7 @@ import {
   sourceLabel,
   todoStatusLabel,
 } from "../lib/format";
+import { summarizeTodoTitle } from "../lib/todos";
 import { SessionConversation } from "./SessionConversation";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
@@ -74,6 +75,9 @@ export function TodoDetail({
   const [cleaning, setCleaning] = useState(false);
   const [finishResult, setFinishResult] = useState<SessionFinishResult | null>(null);
   const composeRef = useRef<HTMLTextAreaElement | null>(null);
+  const title = summarizeTodoTitle(todo.title);
+  const fullTitle = todo.title.trim();
+  const showFullTitle = title !== fullTitle && !todo.description.includes(fullTitle);
 
   const sessions = useMemo(
     () =>
@@ -252,8 +256,8 @@ export function TodoDetail({
   return (
     <div className="detail-pane">
       <div className="detail-header">
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-          <h1 style={{ flex: 1 }}>{todo.title}</h1>
+        <div className="todo-heading-row">
+          <h1 className="todo-heading" title={title}>{title}</h1>
           <button className="ghost-button" onClick={() => setEditing(true)}>
             编辑
           </button>
@@ -282,12 +286,6 @@ export function TodoDetail({
           ))}
           <span className="chip dim">{sourceLabel(todo.source)}</span>
         </div>
-        {todo.doneWhen ? (
-          <div className="done-box">
-            <b>完成标准</b>
-            {todo.doneWhen}
-          </div>
-        ) : null}
       </div>
 
       <div className="tabs">
@@ -329,11 +327,25 @@ export function TodoDetail({
 
         {tab === "overview" ? (
           <>
-            <div className="card">
-              <h3>描述</h3>
-              <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.65 }}>
-                {todo.description || "还没有描述。点右上角「编辑」补上背景和约束。"}
-              </div>
+            <div className="card todo-overview-content">
+              <section>
+                <h3>描述</h3>
+                <div className="todo-field-content">
+                  {todo.description || "还没有描述。点右上角「编辑」补上背景和约束。"}
+                </div>
+              </section>
+              {todo.doneWhen ? (
+                <section>
+                  <h3>完成标准</h3>
+                  <div className="todo-field-content">{todo.doneWhen}</div>
+                </section>
+              ) : null}
+              {showFullTitle ? (
+                <details className="todo-full-title">
+                  <summary>完整标题</summary>
+                  <div className="todo-field-content">{todo.title}</div>
+                </details>
+              ) : null}
             </div>
             <div className="card">
               <h3>属性</h3>

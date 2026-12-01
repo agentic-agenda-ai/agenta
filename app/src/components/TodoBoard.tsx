@@ -1,6 +1,6 @@
 import type { Quadrant, Todo, TodoStatus } from "../protocol";
 import { priorityLabel, quadrantLabel, sourceClass, sourceLabel, todoStatusLabel } from "../lib/format";
-import { todoStages } from "../lib/todos";
+import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { EmptyState } from "./ui";
@@ -27,14 +27,15 @@ function Card({
   onSelect: (todo: Todo) => void;
   onUpdate: (todo: Todo, patch: BoardPatch) => void;
 }) {
+  const title = summarizeTodoTitle(todo.title);
   return (
     <div className="board-card">
       <button className="todo-row" type="button" onClick={() => onSelect(todo)}>
-        <div className="todo-title">
+        <div className="board-card-heading">
           <span className={`source-chip ${sourceClass(todo.source)}`}>
             {sourceLabel(todo.source).split(" · ")[0]}
           </span>
-          <span>{todo.title}</span>
+          <span className="todo-title" title={title}>{title}</span>
         </div>
         <div className="todo-meta">
           <span className={`chip ${todo.priority === "urgent" || todo.priority === "high" ? "orange" : "dim"}`}>
@@ -48,14 +49,14 @@ function Card({
       <div className="board-edit">
         {layout === "board" ? (
           <ChoiceSelect
-            aria-label={`${todo.title}的阶段`}
+            aria-label={`${title}的阶段`}
             value={todo.status}
             options={boardStatuses.map((value) => ({ value, label: todoStatusLabel[value] }))}
             onChange={(status) => onUpdate(todo, { status })}
           />
         ) : (
           <ChoiceSelect
-            aria-label={`${todo.title}的象限`}
+            aria-label={`${title}的象限`}
             value={todo.quadrant}
             options={quadrantOrder.map((value) => ({ value, label: quadrantLabel[value] }))}
             onChange={(quadrant) => onUpdate(todo, { quadrant })}
