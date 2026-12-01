@@ -424,25 +424,52 @@ select {
 }
 
 .side-foot {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
   flex: none;
   margin-top: auto;
   border-top: 1px solid var(--border);
-  padding-top: 7px;
+  padding: 7px 3px 0;
+}
+
+.side-machines {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
 }
 
 .machine-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 8px 2px;
+  gap: 6px;
+  min-height: 26px;
+  padding-left: 4px;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
-.machine-row .machine-detail {
-  margin-left: auto;
-  color: var(--dim);
-  font-size: 10.5px;
+.machine-row .dot {
+  width: 6px;
+  height: 6px;
+}
+
+.side-settings {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.side-settings:hover {
+  background: var(--panel-3);
+  color: var(--text);
 }
 
 .list-pane {
@@ -1398,22 +1425,28 @@ select {
   overflow: hidden;
 }
 
-.settings-shell {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-}
-
 .settings-nav {
   display: flex;
-  flex: 0 0 154px;
   flex-direction: column;
   gap: 3px;
-  padding: 14px 10px;
-  overflow-y: auto;
-  background: var(--panel);
-  border-right: 1px solid var(--border);
+}
+
+.settings-back {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 31px;
+  margin-bottom: 11px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  color: var(--muted);
+  text-align: left;
+}
+
+.settings-back:hover {
+  background: var(--panel-2);
+  color: var(--text);
 }
 
 .settings-nav-item {

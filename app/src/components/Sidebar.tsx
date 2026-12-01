@@ -1,7 +1,8 @@
+import type { ReactNode } from "react";
 import type { Bootstrap } from "../protocol";
 import type { TodoShortcut, View } from "../types";
 
-type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "settings";
+type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team";
 
 function SideLink({
   label, icon, active, count, onClick,
@@ -28,7 +29,7 @@ function SideLink({
 
 export function Sidebar({
   bootstrap, view, scope, pins, inboxCount, needsMeCount, connected,
-  onView, onShortcut, onPin, onManage,
+  settingsMenu, onView, onShortcut, onPin, onManage, onOpenSettings,
 }: {
   bootstrap: Bootstrap;
   view: View;
@@ -37,10 +38,12 @@ export function Sidebar({
   inboxCount: number;
   needsMeCount: number;
   connected: boolean;
+  settingsMenu?: ReactNode;
   onView: (view: View) => void;
   onShortcut: (shortcut: TodoShortcut) => void;
   onPin: (shortcut: TodoShortcut) => void;
   onManage: (kind: TodoShortcut["kind"]) => void;
+  onOpenSettings: () => void;
 }) {
   const sections = [
     { kind: "workspace", label: "工作区", icon: "folder", entries: bootstrap.workspaces },
@@ -49,7 +52,7 @@ export function Sidebar({
 
   return (
     <aside className="sidebar">
-      <nav className="side-nav" aria-label="主导航">
+      {settingsMenu ?? <nav className="side-nav" aria-label="主导航">
         <div className="side-links">
           <SideLink label="收件箱" icon="inbox" active={view === "inbox"} count={inboxCount}
             onClick={() => onView("inbox")} />
@@ -97,19 +100,26 @@ export function Sidebar({
             </section>
           );
         })}
-      </nav>
+      </nav>}
       <div className="side-foot">
-        <SideLink label="设置" icon="settings" active={view === "settings"} onClick={() => onView("settings")} />
-        {bootstrap.machines.map((machine) => {
-          const online = machine.isLocal ? connected : machine.status === "online";
-          return (
-            <div className="machine-row" key={machine.id}>
-              <span className={online ? "dot" : "dot offline"} aria-hidden="true" />
-              <span className="side-label">{machine.name}</span>
-              <span className="machine-detail">{online ? "在线" : "离线"}</span>
-            </div>
-          );
-        })}
+        <div className="side-machines">
+          {bootstrap.machines.map((machine) => {
+            const online = machine.isLocal ? connected : machine.status === "online";
+            const status = `${machine.name} · ${online ? "在线" : "离线"}`;
+            return (
+              <div className="machine-row" key={machine.id} title={status}>
+                <span className={online ? "dot" : "dot offline"} aria-hidden="true" />
+                <span className="side-label">{online ? machine.name : status}</span>
+              </div>
+            );
+          })}
+        </div>
+        {!settingsMenu ? (
+          <button className="side-settings" onClick={() => onOpenSettings()}>
+            <span className="side-icon" data-icon="settings" aria-hidden="true" />
+            设置
+          </button>
+        ) : null}
       </div>
     </aside>
   );

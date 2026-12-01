@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoShortcut, View } from "../types";
@@ -48,6 +48,7 @@ function readPins(): TodoShortcut[] {
 export function MainWindow() {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [view, setView] = useState<View>("needs_me");
+  const viewBeforeSettings = useRef<View>("needs_me");
   const [layout, setLayout] = useState<Layout>("list");
   const [selectedScope, setSelectedScope] = useState<TodoShortcut | null>(null);
   const [filters, setFilters] = useState(emptyTodoFilters);
@@ -199,9 +200,14 @@ export function MainWindow() {
     });
   }
 
+  function openSettings(tab?: typeof settingsTab) {
+    if (view !== "settings") viewBeforeSettings.current = view;
+    if (tab) setSettingsTab(tab);
+    setView("settings");
+  }
+
   function manageScope(kind: TodoShortcut["kind"]) {
-    setSettingsTab(kind === "workspace" ? "workspaces" : "groups");
-    navigate("settings");
+    openSettings(kind === "workspace" ? "workspaces" : "groups");
   }
 
   function togglePin(shortcut: TodoShortcut) {
@@ -231,8 +237,11 @@ export function MainWindow() {
     setView("all");
     setLayout("list");
     setSearch("");
-    if (workspaceScope && !todo.workspaceIds.includes(workspaceScope.id)) setSelectedScope(null);
-    if (groupScope && todo.groupId !== groupScope.id) setSelectedScope(null);
+    if (!todoView ||
+        (workspaceScope && !todo.workspaceIds.includes(workspaceScope.id)) ||
+        (groupScope && todo.groupId !== groupScope.id)) {
+      setSelectedScope(null);
+    }
     setFilters(emptyTodoFilters);
     setFiltersOpen(false);
     selectTodo(todo);
@@ -330,12 +339,14 @@ export function MainWindow() {
           onShortcut={openScope}
           onPin={togglePin}
           onManage={manageScope}
-        />
-
-        {view === "inbox" ? <InboxView /> : null}
-        {view === "settings" ? (
-          <div className="settings-shell">
-            <nav className="settings-nav" aria-label="设置分类">
+          onOpenSettings={openSettings}
+          settingsMenu={view === "settings" ? (
+            <nav className="side-nav settings-nav" aria-label="设置分类">
+              <button className="settings-back" onClick={() => setView(viewBeforeSettings.current)}>
+                <span aria-hidden="true">←</span>
+                返回
+              </button>
+              <div className="side-section">设置</div>
               {settingsTabs.map((tab) => (
                 <button
                   key={tab.id}
@@ -347,10 +358,14 @@ export function MainWindow() {
                 </button>
               ))}
             </nav>
-            {settingsTab === "agents" ? <AgentsView />
-              : settingsTab === "groups" ? <GroupsView />
-              : <SettingsView key={settingsTab} section={settingsTab} />}
-          </div>
+          ) : undefined}
+        />
+
+        {view === "inbox" ? <InboxView /> : null}
+        {view === "settings" ? (
+          settingsTab === "agents" ? <AgentsView />
+            : settingsTab === "groups" ? <GroupsView />
+            : <SettingsView key={settingsTab} section={settingsTab} />
         ) : null}
         {view === "sessions" ? (
           <SessionsView
@@ -486,8 +501,8 @@ export function MainWindow() {
           >
             <QuickCapture
               mode={captureMode}
-              workspaceId={captureMode === "todo" ? scopedFilters.workspaceId : undefined}
-              groupId={captureMode === "todo" && !workspaceScope ? scopedFilters.groupId || undefined : undefined}
+              workspaceId={captureMode === "todo" && todoView ? scopedFilters.workspaceId : undefined}
+              groupId={captureMode === "todo" && todoView && !workspaceScope ? scopedFilters.groupId || undefined : undefined}
               onClose={() => setCaptureMode(null)}
               onCreated={openCreatedTodo}
               onOpenSessions={openStandaloneSessions}
