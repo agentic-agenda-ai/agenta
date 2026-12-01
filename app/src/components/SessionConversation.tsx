@@ -1,0 +1,105 @@
+import { useMemo, useState, type Ref, type UIEventHandler } from "react";
+import type { SessionEvent } from "../protocol";
+import { clockTime } from "../lib/format";
+import { buildTimeline, type TimelineEntry } from "../lib/timeline";
+import { Markdown } from "./Markdown";
+
+type SessionConversationProps = {
+  sessionId: string;
+  events: SessionEvent[] | undefined;
+  logRef?: Ref<HTMLDivElement>;
+  onScroll?: UIEventHandler<HTMLDivElement>;
+};
+
+const emptyEvents: SessionEvent[] = [];
+
+export function SessionConversation(props: SessionConversationProps) {
+  return <ConversationLog key={props.sessionId} {...props} />;
+}
+
+function ConversationLog({ events, logRef, onScroll }: SessionConversationProps) {
+  const [showExecution, setShowExecution] = useState(false);
+  const timeline = useMemo(
+    () => buildTimeline(events ?? emptyEvents, showExecution ? "execution" : "conversation"),
+    [events, showExecution],
+  );
+
+  return (
+    <div className="session-conversation">
+      <div className="session-conversation-toolbar">
+        <button
+          type="button"
+          className="ghost-button"
+          aria-expanded={showExecution}
+          onClick={() => setShowExecution((current) => !current)}
+        >
+          执行记录<span aria-hidden="true">{showExecution ? " ▾" : " ▸"}</span>
+        </button>
+      </div>
+      <div className="event-log" ref={logRef} onScroll={onScroll}>
+        {timeline.map((entry, index) => <TimelineRow key={index} entry={entry} />)}
+        {timeline.length === 0 ? (
+          <div className="event dim">
+            {!events ? "正在读取会话…" : showExecution ? "还没有执行记录。" : "还没有对话。"}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function TimelineRow({ entry }: { entry: TimelineEntry }) {
+  switch (entry.kind) {
+    case "tool": {
+      const output = entry.output.length > 1400
+        ? `${entry.output.slice(0, 1400)}\n…`
+        : entry.output;
+      return (
+        <div className="tool-event">
+          <span className="tool-name">{entry.name}</span> {entry.title}
+          {output ? (
+            <>
+              {"\n"}
+              <span className={entry.status === "completed" ? "ok" : "warn"}>{output}</span>
+            </>
+          ) : null}
+        </div>
+      );
+    }
+    case "file":
+      return (
+        <div className="tool-event">
+          {entry.changes.map((change) => (
+            <div key={change.path}>
+              <span className="tool-name">edit</span> {change.path}{" "}
+              {change.additions ? <span className="ok">+{change.additions}</span> : null}{" "}
+              {change.deletions ? <span className="err">−{change.deletions}</span> : null}
+            </div>
+          ))}
+        </div>
+      );
+    case "plan":
+      return (
+        <div className="tool-event">
+          <span className="tool-name">plan</span>
+          {"\n"}
+          {entry.steps.map((step) => `${step.status === "completed" ? "✓" : "○"} ${step.title}`).join("\n")}
+        </div>
+      );
+    case "approval":
+      return (
+        <div className="event notice">
+          <span className="event-time">{clockTime(entry.at)}</span>
+          {entry.request.title}
+          {entry.request.detail ? <div>{entry.request.detail}</div> : null}
+        </div>
+      );
+    default:
+      return (
+        <div className={`event ${entry.kind === "status" ? "dim" : entry.kind}`}>
+          <span className="event-time">{clockTime(entry.at)}</span>
+          {entry.kind === "assistant" ? <Markdown text={entry.text} /> : entry.text}
+        </div>
+      );
+  }
+}

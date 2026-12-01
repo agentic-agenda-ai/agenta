@@ -27,6 +27,11 @@ export type TimelineEntry =
   | { kind: "error"; text: string; at: string }
   | { kind: "status"; text: string; at: string };
 
+type AssistantItem = {
+  entry: Extract<TimelineEntry, { kind: "assistant" }>;
+  complete: boolean;
+};
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
@@ -49,43 +54,60 @@ function parsePlan(data: unknown): Array<{ title: string; status: string }> {
     .filter((entry) => entry.title);
 }
 
-export function buildTimeline(events: SessionEvent[]): TimelineEntry[] {
+export function buildTimeline(
+  events: readonly SessionEvent[],
+  view: "conversation" | "execution",
+): TimelineEntry[] {
   const entries: TimelineEntry[] = [];
-  let buffer = "";
-  let bufferAt = "";
+  const assistantItems = new Map<string | undefined, AssistantItem>();
+  let lastDelta: AssistantItem | undefined;
   let lastTool: Extract<TimelineEntry, { kind: "tool" }> | null = null;
-
-  const flush = () => {
-    if (buffer.trim()) {
-      entries.push({ kind: "assistant", text: buffer, at: bufferAt });
-    }
-    buffer = "";
-    bufferAt = "";
-  };
 
   for (const event of events) {
     const at = event.createdAt;
-    if (event.kind === "assistant_delta") {
-      if (!buffer) bufferAt = at;
-      buffer += event.text ?? "";
-      continue;
-    }
-    if (event.kind === "assistant_message") {
+    if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
       const text = event.text ?? "";
-      if (buffer.trim()) {
-        entries.push({
-          kind: "assistant",
-          text: text.startsWith(buffer) ? text : buffer,
-          at: bufferAt,
-        });
-        buffer = "";
-        bufferAt = "";
-      } else if (text) {
-        entries.push({ kind: "assistant", text, at });
+      const id = asRecord(event.data).itemId;
+      const itemId = typeof id === "string" && id ? id : undefined;
+      const complete = event.kind === "assistant_message";
+      let item = assistantItems.get(itemId);
+      // Fake streams with an ID, then sends the matching full text without one.
+      if (
+        !item && !itemId && complete && lastDelta && !lastDelta.complete &&
+        text.startsWith(lastDelta.entry.text)
+      ) {
+        item = lastDelta;
+      }
+      if (!item) {
+        if (!text) continue;
+        item = { entry: { kind: "assistant", text: "", at }, complete: false };
+        entries.push(item.entry);
+        if (itemId || !complete) assistantItems.set(itemId, item);
+      }
+      if (complete) {
+        if (text.trim()) item.entry.text = text;
+        item.complete = true;
+        if (!itemId) assistantItems.delete(undefined);
+      } else if (!item.complete) {
+        item.entry.text += text;
+        lastDelta = item;
       }
       continue;
     }
-    flush();
+    if (event.kind === "user_message" || event.kind === "turn_started") {
+      assistantItems.clear();
+      lastTool = null;
+      lastDelta = undefined;
+    }
+    if (
+      view === "conversation" &&
+      event.kind !== "user_message" &&
+      event.kind !== "error" &&
+      event.kind !== "approval_resolved"
+    ) {
+      continue;
+    }
+
     switch (event.kind) {
       case "user_message":
         entries.push({ kind: "user", text: event.text ?? "", at });
@@ -196,6 +218,5 @@ export function buildTimeline(events: SessionEvent[]): TimelineEntry[] {
         break;
     }
   }
-  flush();
-  return entries;
+  return entries.filter((entry) => entry.kind !== "assistant" || entry.text.trim());
 }

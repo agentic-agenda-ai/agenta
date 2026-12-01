@@ -21,6 +21,7 @@ import {
   sourceLabel,
   todoStatusLabel,
 } from "../lib/format";
+import { SessionConversation } from "./SessionConversation";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
 import { DiffView } from "./DiffView";
@@ -480,18 +481,7 @@ export function TodoDetail({
             )}
             {activeSession ? (
               <div className="card">
-                <h3>最近事件</h3>
-                <div style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 260, overflowY: "auto" }}>
-                  {events.slice(-8).map((event) => (
-                    <div key={event.id} style={{ color: "#b9b9be", fontSize: 11.5, whiteSpace: "pre-wrap" }}>
-                      <span style={{ color: "#6f6f76", marginRight: 6 }}>{clockTime(event.createdAt)}</span>
-                      {event.kind === "assistant_delta"
-                        ? event.text
-                        : event.text || event.title || event.kind}
-                    </div>
-                  ))}
-                  {events.length === 0 ? <div style={{ color: "#8a8a90" }}>还没有事件。</div> : null}
-                </div>
+                <SessionConversation sessionId={activeSession.id} events={events} />
                 <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
                   <button className="ghost-button" onClick={() => void interrupt()}>
                     打断
