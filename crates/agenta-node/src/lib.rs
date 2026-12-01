@@ -439,7 +439,8 @@ pub async fn prepare_codex_home(
             remove_path(&target).await?;
             link_or_copy_dir(&source, &target).await?;
         } else {
-            tracing::warn!(skill, "skill not found in source CODEX_HOME");
+            // The runtime also resolves grants against HOME/.agents/skills.
+            tracing::debug!(skill, "skill not found in source CODEX_HOME");
         }
     }
 

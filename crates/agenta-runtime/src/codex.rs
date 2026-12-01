@@ -5,7 +5,8 @@ use agenta_protocol::{
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -700,6 +701,60 @@ fn emit_approval(
     emit(tx, event);
 }
 
+fn personal_skill_config(root: &Path, allowed: &[String]) -> Result<Option<String>> {
+    if !root.try_exists()? {
+        return Ok(None);
+    }
+
+    // Codex discovers this root independently of CODEX_HOME. It resolves
+    // directory symlinks, so use the same physical path for config selectors.
+    let mut skills = BTreeMap::new();
+    let entries = walkdir::WalkDir::new(root)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+        });
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error)
+                if error.loop_ancestor().is_some()
+                    || error
+                        .io_error()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error).context("scan Codex personal skills"),
+        };
+        if entry.file_name() != "SKILL.md"
+            || !entry.file_type().is_file()
+            || entry.path_is_symlink()
+        {
+            continue;
+        }
+        let granted = entry
+            .path()
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| allowed.iter().any(|skill| name == skill.as_str()));
+        let path = entry.path().canonicalize()?;
+        *skills.entry(path).or_insert(false) |= granted;
+    }
+
+    // Codex merges path selectors into the other config layers. Emit only
+    // denials so existing user preferences still apply to granted skills.
+    let mut denials = Vec::new();
+    for (path, granted) in skills {
+        if !granted {
+            let path = serde_json::to_string(&path)?.replace('\u{7f}', "\\u007f");
+            denials.push(format!("{{ path = {path}, enabled = false }}"));
+        }
+    }
+    Ok((!denials.is_empty()).then(|| format!("skills.config=[{}]", denials.join(", "))))
+}
+
 pub async fn run(
     ctx: RuntimeContext,
     mut cmd_rx: mpsc::Receiver<RuntimeCommand>,
@@ -710,8 +765,16 @@ pub async fn run(
 
     let codex_bin = std::env::var("AGENTA_CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
     tokio::fs::create_dir_all(&ctx.codex_home).await.ok();
-    let mut child = Command::new(&codex_bin)
-        .arg("app-server")
+    let mut command = Command::new(&codex_bin);
+    command.arg("app-server");
+    if let Some(home) = dirs::home_dir() {
+        if let Some(config) =
+            personal_skill_config(&home.join(".agents/skills"), &ctx.agent.skills)?
+        {
+            command.args(["-c", &config]);
+        }
+    }
+    let mut child = command
         .env("CODEX_HOME", &ctx.codex_home)
         .current_dir(&ctx.cwd)
         .stdin(Stdio::piped())
@@ -964,4 +1027,160 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod skill_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    fn test_dir() -> PathBuf {
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("agenta-codex-skills-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn write_skill(dir: &Path, name: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Agenta test skill.\n---\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn personal_skill_denials_use_resolved_paths() {
+        let temp = test_dir();
+        let root = temp.join("home/.agents/skills");
+        let blocked = temp.join("external/blocked");
+        write_skill(&blocked, "blocked");
+        write_skill(&root.join("allowed"), "allowed");
+        symlink(&blocked, root.join("blocked-alias")).unwrap();
+
+        let config = personal_skill_config(&root, &["allowed".into()])
+            .unwrap()
+            .unwrap();
+        let path = serde_json::to_string(&blocked.join("SKILL.md")).unwrap();
+        assert_eq!(
+            config,
+            format!("skills.config=[{{ path = {path}, enabled = false }}]")
+        );
+        assert!(
+            personal_skill_config(&root, &["allowed".into(), "blocked-alias".into()])
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Codex CLI"]
+    async fn codex_lists_only_granted_personal_skills_as_enabled() {
+        let temp = test_dir();
+        let home = temp.join("home");
+        let root = home.join(".agents/skills");
+        let workspace = home.join("workspace");
+        let external = temp.join("external");
+        write_skill(&root.join("alpha"), "alpha");
+        write_skill(&root.join("already-disabled"), "already-disabled");
+        write_skill(&external, "beta");
+        symlink(&external, root.join("beta")).unwrap();
+        write_skill(&workspace.join(".agents/skills/project"), "project");
+
+        for (allowed, denied) in [("alpha", "beta"), ("beta", "alpha")] {
+            let codex_home = temp.join(allowed);
+            write_skill(&codex_home.join("skills/legacy-grant"), "legacy-grant");
+            let disabled = root.join("already-disabled/SKILL.md");
+            fs::write(
+                codex_home.join("config.toml"),
+                format!(
+                    "[[skills.config]]\npath = {}\nenabled = false\n",
+                    serde_json::to_string(&disabled).unwrap()
+                ),
+            )
+            .unwrap();
+            let config = personal_skill_config(&root, &[allowed.into(), "already-disabled".into()])
+                .unwrap()
+                .unwrap();
+            let mut child = Command::new("codex")
+                .args(["app-server", "-c", &config])
+                .env("HOME", &home)
+                .env("CODEX_HOME", &codex_home)
+                .current_dir(&workspace)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+            let denied_dir = if denied == "beta" {
+                external.clone()
+            } else {
+                root.join(denied)
+            };
+            let requests = [
+                (
+                    "initialize",
+                    json!({"clientInfo":{"name":"agenta-regression","version":"0"}}),
+                ),
+                (
+                    "skills/config/write",
+                    json!({"path":denied_dir.join("SKILL.md"), "enabled":true}),
+                ),
+                (
+                    "skills/list",
+                    json!({"cwds":[workspace],"forceReload":true}),
+                ),
+            ];
+            let mut result = Value::Null;
+            for (id, (method, params)) in requests.into_iter().enumerate() {
+                let request = json!({"id":id,"method":method,"params":params});
+                stdin
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+                loop {
+                    let line = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        stdout.next_line(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                    let response: Value = serde_json::from_str(&line).unwrap();
+                    if response["id"] == id {
+                        assert!(response.get("error").is_none(), "{response}");
+                        result = response["result"].clone();
+                        break;
+                    }
+                }
+            }
+            let skills = result["data"][0]["skills"].as_array().unwrap();
+            for (name, enabled) in [
+                (allowed, true),
+                (denied, false),
+                ("already-disabled", false),
+                ("project", true),
+                ("legacy-grant", true),
+            ] {
+                assert!(
+                    skills
+                        .iter()
+                        .any(|s| s["name"] == name && s["enabled"] == enabled),
+                    "expected {name}, enabled={enabled}: {skills:?}"
+                );
+            }
+            assert!(skills
+                .iter()
+                .any(|s| s["scope"] == "system" && s["enabled"] == true));
+            child.kill().await.unwrap();
+        }
+        fs::remove_dir_all(temp).unwrap();
+    }
 }
