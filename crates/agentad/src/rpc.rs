@@ -753,7 +753,7 @@ pub async fn dispatch(
             }
             let progress = state
                 .lark_setup
-                .start(cli, input.profile)
+                .start(cli, input.profile, state.broadcast_tx.clone())
                 .await
                 .map_err(internal)?;
             to_value(progress)

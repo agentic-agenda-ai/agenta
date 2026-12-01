@@ -1,15 +1,19 @@
-use agenta_protocol::{Agent, LarkProfile, LarkSetup, LarkSetupStatus};
+use agenta_protocol::{
+    Agent, LarkProfile, LarkSetup, LarkSetupPhase, LarkSetupStatus, ServerEvent,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use axum::http::Uri;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::Value;
+use std::future::{pending, Future};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -94,6 +98,20 @@ struct SetupJob {
     task: JoinHandle<()>,
 }
 
+struct SetupProgress {
+    state: watch::Sender<LarkSetup>,
+    events: broadcast::Sender<ServerEvent>,
+}
+
+impl SetupProgress {
+    fn update(&self, apply: impl FnOnce(&mut LarkSetup)) {
+        self.state.send_modify(apply);
+        // Only the modal following this job needs to retrieve its device-flow URL.
+        let id = self.state.borrow().id.clone();
+        let _ = self.events.send(ServerEvent::LarkSetupChanged { id });
+    }
+}
+
 impl Drop for SetupJob {
     fn drop(&mut self) {
         self.task.abort();
@@ -101,7 +119,12 @@ impl Drop for SetupJob {
 }
 
 impl SetupManager {
-    pub async fn start(&self, cli: PathBuf, existing: Option<String>) -> Result<LarkSetup> {
+    pub async fn start(
+        &self,
+        cli: PathBuf,
+        existing: Option<String>,
+        events: broadcast::Sender<ServerEvent>,
+    ) -> Result<LarkSetup> {
         let mut job = self.job.lock().await;
         if job.as_ref().is_some_and(|current| {
             matches!(
@@ -118,22 +141,31 @@ impl SetupManager {
         let initial = LarkSetup {
             id: id.clone(),
             profile,
+            phase: if create {
+                LarkSetupPhase::ConfiguringBot
+            } else {
+                LarkSetupPhase::AuthorizingAccount
+            },
             status: LarkSetupStatus::Starting,
             url: None,
             qr_code: None,
             error: None,
         };
         let (sender, progress) = watch::channel(initial.clone());
+        let updates = SetupProgress {
+            state: sender,
+            events,
+        };
         let name = initial.profile.clone();
         let task = tokio::spawn(async move {
             let error =
-                match tokio::time::timeout(SETUP_TIMEOUT, authorize(&cli, &name, create, &sender))
+                match tokio::time::timeout(SETUP_TIMEOUT, setup_bot(&cli, &name, create, &updates))
                     .await
                 {
                     Ok(result) => result.err().map(|error| error.to_string()),
                     Err(_) => Some("飞书授权已超时，请重新发起。".to_string()),
                 };
-            sender.send_modify(|state| {
+            updates.update(|state| {
                 state.status = if error.is_some() {
                     LarkSetupStatus::Failed
                 } else {
@@ -181,7 +213,7 @@ async fn authorize(
     cli: &Path,
     profile: &str,
     create: bool,
-    progress: &watch::Sender<LarkSetup>,
+    progress: &SetupProgress,
 ) -> Result<()> {
     let mut command = command(cli);
     if create {
@@ -208,6 +240,7 @@ async fn authorize(
     let mut stdout_open = true;
     let mut stderr_open = true;
     let mut link_published = false;
+    let mut qr: Pin<Box<dyn Future<Output = Result<String>> + Send>> = Box::pin(pending());
     let link_deadline = tokio::time::sleep(LINK_TIMEOUT);
     tokio::pin!(link_deadline);
     while stdout_open || stderr_open {
@@ -225,6 +258,13 @@ async fn authorize(
                 stderr_open = line.is_some();
                 line
             }
+            result = &mut qr => {
+                qr = Box::pin(pending());
+                if let Ok(code) = result {
+                    progress.update(|state| state.qr_code = Some(code));
+                }
+                continue;
+            }
         };
         let Some(url) = line
             .as_deref()
@@ -234,13 +274,11 @@ async fn authorize(
             continue;
         };
         link_published = true;
-        progress.send_modify(|state| {
+        progress.update(|state| {
             state.status = LarkSetupStatus::Waiting;
             state.url = Some(url.clone());
         });
-        if let Ok(qr) = create_qr(cli, &url).await {
-            progress.send_modify(|state| state.qr_code = Some(qr));
-        }
+        qr = Box::pin(async move { create_qr(cli, &url).await });
     }
     if !child
         .wait()
@@ -266,6 +304,24 @@ async fn authorize(
         bail!("飞书没有返回授权链接，请重试。");
     }
     Ok(())
+}
+
+async fn setup_bot(
+    cli: &Path,
+    profile: &str,
+    create: bool,
+    progress: &SetupProgress,
+) -> Result<()> {
+    if create {
+        authorize(cli, profile, true, progress).await?;
+        progress.update(|state| {
+            state.phase = LarkSetupPhase::AuthorizingAccount;
+            state.status = LarkSetupStatus::Starting;
+            state.url = None;
+            state.qr_code = None;
+        });
+    }
+    authorize(cli, profile, false, progress).await
 }
 
 fn authorization_url(line: &str) -> Option<String> {
@@ -353,5 +409,89 @@ mod tests {
         ] {
             assert_eq!(authorization_url(unrelated), None);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_bot_flows_into_account_authorization_and_notifies_each_step() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("agenta-setup-test-{}", Uuid::new_v4())));
+        std::fs::create_dir(&fixture.0).unwrap();
+        let cli = fixture.0.join("lark-cli");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+await_confirmation() {
+  for attempt in $(seq 1 100); do
+    [ -f "$dir/$1" ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+if [ "$1 $2 $3 $4" = 'config init --new --name' ]; then
+  printf '%s\n' "$5" > "$dir/profile"
+  printf '%s\n' 'https://accounts.feishu.cn/test-setup'
+  await_confirmation configured
+elif [ "$1" = --profile ] && [ "$2" = "$(cat "$dir/profile")" ] &&
+     [ "$3 $4 $5 $6 $7" = 'auth login --json --scope contact:user.base:readonly' ]; then
+  printf '%s\n' '{"verification_url":"https://accounts.feishu.cn/test-consent"}'
+  await_confirmation authorized
+else
+  exit 1
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let manager = SetupManager::default();
+        let (events, mut notifications) = broadcast::channel(16);
+        let setup = manager.start(cli, None, events).await.unwrap();
+        assert_eq!(setup.phase, LarkSetupPhase::ConfiguringBot);
+
+        for (phase, path, confirmation) in [
+            (LarkSetupPhase::ConfiguringBot, "test-setup", "configured"),
+            (
+                LarkSetupPhase::AuthorizingAccount,
+                "test-consent",
+                "authorized",
+            ),
+        ] {
+            loop {
+                let change = tokio::time::timeout(Duration::from_secs(4), notifications.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(change, ServerEvent::LarkSetupChanged { id } if id == setup.id));
+                let snapshot = manager.status(&setup.id).await.unwrap();
+                assert_eq!(snapshot.profile, setup.profile);
+                if snapshot.phase == phase && snapshot.status == LarkSetupStatus::Waiting {
+                    assert_eq!(
+                        snapshot.url,
+                        Some(format!("https://accounts.feishu.cn/{path}"))
+                    );
+                    break;
+                }
+            }
+            std::fs::write(fixture.0.join(confirmation), "").unwrap();
+        }
+
+        let change = tokio::time::timeout(Duration::from_secs(4), notifications.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(change, ServerEvent::LarkSetupChanged { id } if id == setup.id));
+        let final_status = manager.status(&setup.id).await.unwrap();
+        assert_eq!(final_status.status, LarkSetupStatus::Complete);
+        assert_eq!(final_status.url, None);
     }
 }

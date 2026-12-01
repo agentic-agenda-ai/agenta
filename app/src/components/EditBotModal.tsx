@@ -35,7 +35,7 @@ export function EditBotModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const { bootstrap, rpc } = useApp();
+  const { bootstrap, connection, onEvent, rpc } = useApp();
   const groups = bootstrap?.groups ?? [];
   const [profile, setProfile] = useState(agent.bot?.larkProfile ?? "");
   const [recipient, setRecipient] = useState(agent.bot?.ownerOpenId ?? "");
@@ -47,12 +47,12 @@ export function EditBotModal({
   const [setup, setSetup] = useState<LarkSetup>();
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  const [setupError, setSetupError] = useState<"start" | "poll" | "cancel">();
+  const [setupError, setSetupError] = useState<"start" | "status" | "cancel">();
   const [openedFailed, setOpenedFailed] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const listRequest = useRef(0);
-  const active = useRef<{ id?: string } | null>(null);
+  const active = useRef<{ id?: string; creating: boolean } | null>(null);
   const lastAutoUrl = useRef<string | null>(null);
 
   const profileName = profile.trim();
@@ -61,6 +61,8 @@ export function EditBotModal({
     item.boundAgentId !== null && item.boundAgentId !== agent.id;
   const setupUrl = externalUrl(setup?.url);
   const setupBusy = starting || cancelling || setup?.status === "starting" || setup?.status === "waiting";
+  const setupId = setupBusy ? setup?.id : undefined;
+  const configuringBot = setup?.phase === "configuringBot";
   const canSave = !saving && !setupBusy && !loading && !!profileName &&
     !(selected && boundElsewhere(selected)) && (!selected || selected.authorized || !!recipient.trim());
 
@@ -101,17 +103,21 @@ export function EditBotModal({
 
   const receiveSetup = useCallback((result: LarkSetup) => {
     setSetup(result);
-    if (result.status === "complete" || result.status === "failed") active.current = null;
-    if (result.status === "complete") {
-      setProfile(result.profile);
-      setRecipient("");
-      void refreshList();
+    if (result.status === "complete" || result.status === "failed") {
+      const creating = active.current?.creating;
+      active.current = null;
+      if (result.phase === "authorizingAccount") {
+        setProfile(result.profile);
+        if (creating || result.status === "complete") setRecipient("");
+        void refreshList();
+      }
+      if (lastAutoUrl.current) window.agenta?.focusMain();
     }
   }, [refreshList]);
 
   async function startSetup(name: string | null) {
     if (active.current) return;
-    const run: { id?: string } = {};
+    const run: { id?: string; creating: boolean } = { creating: name === null };
     active.current = run;
     lastAutoUrl.current = null;
     setStarting(true);
@@ -139,28 +145,31 @@ export function EditBotModal({
 
   useEffect(() => {
     const run = active.current;
-    if (!run?.id || cancelling || !setup) return;
-    const id = run.id;
+    if (!run || !setupId || cancelling || connection !== "online") return;
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
+    let latestRequest = 0;
+    async function readProgress() {
+      const request = ++latestRequest;
       try {
-        const result = await rpc<LarkSetup>("lark.setupStatus", { id });
-        if (stopped || active.current !== run) return;
-        setSetupError(undefined);
+        const result = await rpc<LarkSetup>("lark.setupStatus", { id: setupId });
+        if (stopped || active.current !== run || request !== latestRequest) return;
+        setSetupError((error) => error === "status" ? undefined : error);
         receiveSetup(result);
       } catch {
-        if (stopped || active.current !== run) return;
-        setSetupError("poll");
-        timer = setTimeout(poll, 2000);
+        if (stopped || active.current !== run || request !== latestRequest) return;
+        setSetupError("status");
       }
     }
-    timer = setTimeout(poll, 1000);
+    const unsubscribe = onEvent((event) => {
+      if (event.type === "larkSetupChanged" && event.id === setupId) void readProgress();
+    });
+    // Read the current snapshot in case a change arrived before subscribing.
+    void readProgress();
     return () => {
       stopped = true;
-      clearTimeout(timer);
+      unsubscribe();
     };
-  }, [cancelling, receiveSetup, rpc, setup]);
+  }, [cancelling, connection, onEvent, receiveSetup, rpc, setupId]);
 
   useEffect(() => {
     if (!setupUrl || !setupBusy || lastAutoUrl.current === setupUrl || !window.agenta?.openExternal) return;
@@ -181,8 +190,13 @@ export function EditBotModal({
       await rpc("lark.cancelSetup", { id: run.id });
       if (active.current !== run) return;
       active.current = null;
+      if (setup?.phase === "authorizingAccount") {
+        setProfile(setup.profile);
+        if (run.creating) setRecipient("");
+      }
       setSetup(undefined);
       setSetupError(undefined);
+      void refreshList();
     } catch {
       if (active.current === run) setSetupError("cancel");
     } finally {
@@ -278,7 +292,7 @@ export function EditBotModal({
           disabled={!list?.available || loading || setupBusy || saving}
           onClick={() => void startSetup(null)}
         >
-          {t("添加飞书 Bot")}
+          {t("添加并授权飞书 Bot")}
         </button>
         {selected && !selected.authorized && !boundElsewhere(selected) ? (
           <button
@@ -309,14 +323,17 @@ export function EditBotModal({
       {starting || setup || setupError ? (
         <div className="bot-setup">
           <div className="step-sub" role="status">
-            {starting || setup?.status === "starting" ? t("正在启动飞书配置…") : null}
-            {setup?.status === "waiting" ? t("请在飞书官方页面完成配置，Agenta 会自动刷新。") : null}
-            {setup?.status === "complete" ? t(selected?.authorized
-              ? "账号已授权，可以保存绑定。"
-              : selected ? "Bot 已添加，请授权接收账号。" : "飞书配置已完成。") : null}
+            {starting && !setup ? t("正在启动飞书配置…") : null}
+            {setup?.status === "starting" ? t(configuringBot
+              ? "正在准备 Bot 开通链接…"
+              : "正在准备接收账号授权链接…") : null}
+            {setup?.status === "waiting" ? t(configuringBot
+              ? "请在浏览器选择或开通 Bot，完成后将自动打开账号授权。"
+              : "请在浏览器确认账号授权，完成后将自动回到 Agenta。") : null}
+            {setup?.status === "complete" ? t("账号已授权，可以保存绑定。") : null}
             {setup?.status === "failed" ? t(setup.error || "飞书配置失败，请重试。") : null}
             {setupError === "start" ? t("无法启动飞书配置，请重试。") : null}
-            {setupError === "poll" ? t("暂时无法获取配置状态，正在重试…") : null}
+            {setupError === "status" ? t("无法获取飞书配置状态，可以取消后重试。") : null}
             {setupError === "cancel" ? t("取消失败，请重试。") : null}
           </div>
           {setupBusy && (setupUrl || setup?.id) ? (

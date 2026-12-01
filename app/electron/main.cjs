@@ -486,7 +486,11 @@ ipcMain.on("agenta:todo-created", (_event, todoId) => {
   }
   if (captureWindow) captureWindow.hide();
 });
-ipcMain.on("agenta:focus-main", showMain);
+ipcMain.on("agenta:focus-main", (event) => {
+  if (event.sender !== mainWindow?.webContents && event.sender !== captureWindow?.webContents) return;
+  if (process.platform === "darwin") app.focus({ steal: true });
+  showMain();
+});
 ipcMain.on("agenta:update-badges", (_event, badges) => {
   if (!badges || typeof badges !== "object") return;
   const safe = {

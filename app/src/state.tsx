@@ -39,6 +39,7 @@ type AppContextValue = {
   toasts: Toast[];
   eventsBySession: Record<string, SessionEvent[]>;
   rpc: <T>(method: string, params?: unknown) => Promise<T>;
+  onEvent: (listener: (event: ServerEvent) => void) => () => void;
   refresh: () => Promise<void>;
   loadEvents: (sessionId: string) => Promise<void>;
   toast: (message: string, level?: ToastLevel) => void;
@@ -124,6 +125,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [toast],
   );
+
+  const onEvent = useCallback((listener: (event: ServerEvent) => void) => {
+    return clientRef.current?.onEvent(listener) ?? (() => {});
+  }, []);
 
   const resync = useCallback(async () => {
     const data = await rpc<Bootstrap>("app.bootstrap", {});
@@ -303,6 +308,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     toasts,
     eventsBySession,
     rpc,
+    onEvent,
     refresh,
     loadEvents,
     toast,

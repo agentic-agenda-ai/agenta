@@ -216,12 +216,21 @@ pub enum LarkSetupStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub enum LarkSetupPhase {
+    ConfiguringBot,
+    AuthorizingAccount,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct LarkSetup {
     pub id: Id,
     pub profile: String,
+    pub phase: LarkSetupPhase,
     pub status: LarkSetupStatus,
     pub url: Option<String>,
     pub qr_code: Option<String>,
@@ -896,6 +905,7 @@ pub enum ServerEvent {
     WorkspaceUpserted { workspace: Workspace },
     Runtimes { runtimes: Vec<RuntimeInfo> },
     Sources { sources: Vec<SourceInfo> },
+    LarkSetupChanged { id: Id },
     SettingsUpdated { settings: AppSettings },
     Toast { level: String, message: String },
 }

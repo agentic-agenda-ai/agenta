@@ -25,6 +25,7 @@ export type { InboxStatus } from "./InboxStatus";
 export type { LarkProfile } from "./LarkProfile";
 export type { LarkProfiles } from "./LarkProfiles";
 export type { LarkSetup } from "./LarkSetup";
+export type { LarkSetupPhase } from "./LarkSetupPhase";
 export type { LarkSetupStatus } from "./LarkSetupStatus";
 export type { ListSessionsParams } from "./ListSessionsParams";
 export type { Machine } from "./Machine";
