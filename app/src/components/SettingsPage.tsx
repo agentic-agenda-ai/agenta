@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 
 export function SettingsPage({ title, subtitle, action, children }: {
   title: string;
@@ -20,6 +20,60 @@ export function SettingsPage({ title, subtitle, action, children }: {
           {children}
         </div>
       </main>
+    </div>
+  );
+}
+
+export function SettingsEntityPanel({
+  listLabel, items, selectedId, onSelect, title, subtitle, action, footer, children,
+}: {
+  listLabel: string;
+  items: { id: string; name: string; subtitle: string; icon: ReactNode }[];
+  selectedId: string;
+  onSelect: (id: string) => void;
+  title: string;
+  subtitle?: string;
+  action: ReactNode;
+  footer: ReactNode;
+  children: ReactNode;
+}) {
+  const detailId = useId();
+  const titleId = `${detailId}-title`;
+
+  return (
+    <div className="settings-panel settings-entity-panel">
+      <ul className="settings-entity-list" aria-label={listLabel}>
+        {items.map((item) => (
+          <li key={item.id}>
+            <button
+              className="settings-entity-row"
+              type="button"
+              aria-pressed={item.id === selectedId}
+              aria-controls={detailId}
+              onClick={() => onSelect(item.id)}
+            >
+              <span className="settings-entity-icon" aria-hidden="true">{item.icon}</span>
+              <span className="settings-entity-label">
+                <strong title={item.name}>{item.name}</strong>
+                <span className="settings-row-meta" title={item.subtitle}>{item.subtitle}</span>
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      <article className="settings-entity-detail" id={detailId} key={selectedId} aria-labelledby={titleId}>
+        <header className="settings-entity-heading">
+          <div>
+            <h2 id={titleId}>{title}</h2>
+            {subtitle ? <p className="settings-row-meta">{subtitle}</p> : null}
+          </div>
+          {action}
+        </header>
+        <div className="settings-entity-body">
+          {children}
+          <footer className="settings-entity-footer">{footer}</footer>
+        </div>
+      </article>
     </div>
   );
 }
