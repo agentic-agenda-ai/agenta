@@ -809,6 +809,7 @@ mod tests {
             kind: WorkspaceKind::Repo,
             git_remote: Some("https://github.com/acme/agenta".to_string()),
             default_branch: Some("main".to_string()),
+            default_group_id: None,
             created_at: Utc::now(),
         };
         let todo = Todo::new("GitHub change");
@@ -911,6 +912,7 @@ mod tests {
             kind: WorkspaceKind::Repo,
             git_remote: None,
             default_branch: Some("main".to_string()),
+            default_group_id: None,
             created_at: Utc::now(),
         };
         let todo = Todo::new("Test change");

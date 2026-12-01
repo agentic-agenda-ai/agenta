@@ -1,5 +1,6 @@
-import type { Bootstrap, Quadrant, Todo, TodoStatus } from "../protocol";
-import { priorityLabel, quadrantLabel, sourceClass, sourceLabel } from "../lib/format";
+import type { Quadrant, Todo } from "../protocol";
+import { priorityLabel, quadrantLabel, sourceClass, sourceLabel, todoStatusLabel } from "../lib/format";
+import { todoStages } from "../lib/todos";
 import { EmptyState } from "./ui";
 
 const quadrantOrder: Quadrant[] = [
@@ -8,23 +9,6 @@ const quadrantOrder: Quadrant[] = [
   "urgent_not_important",
   "not_urgent_not_important",
 ];
-
-const boardColumns: Array<{ status: TodoStatus; label: string }> = [
-  { status: "needs_me", label: "需要我" },
-  { status: "in_progress", label: "进行中" },
-  { status: "ready", label: "就绪" },
-  { status: "done", label: "已完成" },
-];
-
-function matches(todo: Todo, search: string): boolean {
-  const query = search.trim().toLowerCase();
-  if (!query) return true;
-  return (
-    todo.title.toLowerCase().includes(query) ||
-    todo.description.toLowerCase().includes(query) ||
-    todo.tags.some((tag) => tag.toLowerCase().includes(query))
-  );
-}
 
 function Card({ todo, onSelect }: { todo: Todo; onSelect: (todo: Todo) => void }) {
   return (
@@ -54,83 +38,63 @@ function Card({ todo, onSelect }: { todo: Todo; onSelect: (todo: Todo) => void }
 }
 
 export function TodoBoard({
-  bootstrap,
+  todos,
   layout,
-  search,
   onSelect,
 }: {
-  bootstrap: Bootstrap;
+  todos: Todo[];
   layout: "quadrant" | "board";
-  search: string;
   onSelect: (todo: Todo) => void;
 }) {
-  const open = bootstrap.todos.filter(
-    (todo) => todo.status !== "archived" && matches(todo, search),
-  );
+  if (todos.length === 0) {
+    return <div className="list-scroll"><EmptyState icon="🗂" title="没有匹配的 Todo" /></div>;
+  }
 
   if (layout === "quadrant") {
     return (
-      <section className="list-pane">
-        <div className="list-header">
-          <h2>四象限</h2>
-          <span>{open.length} 项</span>
-        </div>
-        <div className="list-scroll">
-          {open.length === 0 ? (
-            <EmptyState icon="🗂" title="没有 Todo" />
-          ) : (
-            quadrantOrder.map((quadrant) => {
-              const items = open.filter((todo) => todo.quadrant === quadrant);
-              return (
-                <div key={quadrant} style={{ padding: "6px 10px 10px" }}>
-                  <div className="list-group-title" style={{ padding: "6px 4px" }}>
-                    {quadrantLabel[quadrant]} · {items.length}
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {items.map((todo) => (
-                      <Card key={todo.id} todo={todo} onSelect={onSelect} />
-                    ))}
-                    {items.length === 0 ? (
-                      <div style={{ color: "#6f6f76", fontSize: 11, padding: "4px 6px" }}>空</div>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-      </section>
+      <div className="list-scroll">
+        {quadrantOrder.map((quadrant) => {
+          const items = todos.filter((todo) => todo.quadrant === quadrant);
+          return (
+            <div key={quadrant} style={{ padding: "6px 10px 10px" }}>
+              <div className="list-group-title" style={{ padding: "6px 4px" }}>
+                {quadrantLabel[quadrant]} · {items.length}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {items.map((todo) => (
+                  <Card key={todo.id} todo={todo} onSelect={onSelect} />
+                ))}
+                {items.length === 0 ? (
+                  <div style={{ color: "#6f6f76", fontSize: 11, padding: "4px 6px" }}>空</div>
+                ) : null}
+              </div>
+            </div>
+          );
+        })}
+      </div>
     );
   }
 
   return (
-    <section className="list-pane" style={{ width: 560 }}>
-      <div className="list-header">
-        <h2>看板</h2>
-        <span>{open.length} 项</span>
-      </div>
-      <div className="list-scroll" style={{ padding: "4px 10px 20px" }}>
-        <div style={{ display: "flex", gap: 10, alignItems: "flex-start", minWidth: 520 }}>
-          {boardColumns.map((column) => {
-            const items = open.filter((todo) => todo.status === column.status);
-            return (
-              <div key={column.status} style={{ flex: 1, minWidth: 120 }}>
-                <div className="list-group-title" style={{ padding: "6px 4px" }}>
-                  {column.label} · {items.length}
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {items.map((todo) => (
-                    <Card key={todo.id} todo={todo} onSelect={onSelect} />
-                  ))}
-                  {items.length === 0 ? (
-                    <div style={{ color: "#6f6f76", fontSize: 11, padding: "4px 6px" }}>空</div>
-                  ) : null}
-                </div>
+    <div className="list-scroll" style={{ padding: "4px 10px 20px" }}>
+      <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+        {todoStages.map((status) => {
+          const items = todos.filter((todo) => todo.status === status);
+          if (items.length === 0) return null;
+          return (
+            <div key={status} style={{ flex: 1, minWidth: 120 }}>
+              <div className="list-group-title" style={{ padding: "6px 4px" }}>
+                {todoStatusLabel[status]} · {items.length}
               </div>
-            );
-          })}
-        </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {items.map((todo) => (
+                  <Card key={todo.id} todo={todo} onSelect={onSelect} />
+                ))}
+              </div>
+            </div>
+          );
+        })}
       </div>
-    </section>
+    </div>
   );
 }

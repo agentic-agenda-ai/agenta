@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld("agenta", {
   getPort: () => ipcRenderer.invoke("agenta:port"),
   isCapture: () => ipcRenderer.invoke("agenta:is-capture"),
   closeCapture: () => ipcRenderer.send("agenta:close-capture"),
+  openStandaloneSessions: (sessionId) => ipcRenderer.send("agenta:open-standalone-sessions", sessionId),
   toggleCapture: () => ipcRenderer.send("agenta:toggle-capture"),
   isCaptureVisible: () => ipcRenderer.invoke("agenta:capture-visible"),
   notifyCreated: (todoId) => ipcRenderer.send("agenta:todo-created", todoId),
@@ -17,6 +18,7 @@ contextBridge.exposeInMainWorld("agenta", {
   onOpenView: (callback) => {
     const listener = (_event, target) => callback(target);
     ipcRenderer.on("agenta:open-view", listener);
+    ipcRenderer.send("agenta:open-view-ready");
     return () => ipcRenderer.removeListener("agenta:open-view", listener);
   },
   openExternal: (url) => ipcRenderer.invoke("agenta:open-external", url),

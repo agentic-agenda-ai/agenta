@@ -698,6 +698,7 @@ export function TodoDetail({
 
       {editing ? (
         <EditTodoModal
+          key={todo.id}
           todo={todo}
           onClose={() => setEditing(false)}
           onSaved={async () => {
@@ -720,41 +721,93 @@ function EditTodoModal({
   onSaved: () => Promise<void>;
 }) {
   const { rpc, bootstrap } = useApp();
-  const [title, setTitle] = useState(todo.title);
-  const [description, setDescription] = useState(todo.description);
-  const [doneWhen, setDoneWhen] = useState(todo.doneWhen);
-  const [status, setStatus] = useState<TodoStatus>(todo.status);
-  const [priority, setPriority] = useState<Priority>(todo.priority);
-  const [dueAt, setDueAt] = useState(
-    todo.dueAt ? new Date(todo.dueAt).toISOString().slice(0, 16) : "",
-  );
-  const [groupId, setGroupId] = useState(todo.groupId ?? "");
-  const [assigneeId, setAssigneeId] = useState(todo.assigneeAgentId ?? "");
+  const [original] = useState(todo);
+  const [title, setTitle] = useState(original.title);
+  const [description, setDescription] = useState(original.description);
+  const [doneWhen, setDoneWhen] = useState(original.doneWhen);
+  const [status, setStatus] = useState<TodoStatus>(original.status);
+  const [priority, setPriority] = useState<Priority>(original.priority);
+  const originalDate = original.dueAt ? new Date(original.dueAt) : null;
+  const originalDueAt = originalDate
+    ? new Date(originalDate.getTime() - originalDate.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+    : "";
+  const [dueAt, setDueAt] = useState(originalDueAt);
+  const [groupId, setGroupId] = useState(original.groupId ?? "");
+  const [assigneeId, setAssigneeId] = useState(original.assigneeAgentId ?? "");
+  const [workspaceIds, setWorkspaceIds] = useState(original.workspaceIds);
   const [saving, setSaving] = useState(false);
 
+  const groups = bootstrap?.groups ?? [];
+  const group = groups.find((entry) => entry.id === groupId);
+  const compatibleGroupIds = new Set(
+    groups
+      .filter(
+        (entry) => entry.allowedWorkspaceIds.length === 0 ||
+          workspaceIds.every((id) => entry.allowedWorkspaceIds.includes(id)),
+      )
+      .map((entry) => entry.id),
+  );
+  const agents = bootstrap?.agents ?? [];
+  const workspaceOptions = new Map(original.workspaceIds.map((id) => [id, id]));
+  for (const workspace of bootstrap?.workspaces ?? []) {
+    workspaceOptions.set(workspace.id, workspace.name);
+  }
+
+  const groupChanged = groupId !== (original.groupId ?? "");
+  const assigneeChanged = assigneeId !== (original.assigneeAgentId ?? "");
+  const workspaceIdsChanged =
+    workspaceIds.length !== original.workspaceIds.length ||
+    workspaceIds.some((id) => !original.workspaceIds.includes(id));
+  const workspaceConflict = group && !compatibleGroupIds.has(group.id);
+  const invalidAssignment = workspaceConflict && (groupChanged || workspaceIdsChanged);
+
+  function changeGroup(nextGroupId: string) {
+    if (nextGroupId && !compatibleGroupIds.has(nextGroupId)) return;
+    setGroupId(nextGroupId);
+
+    const nextGroup = groups.find((entry) => entry.id === nextGroupId);
+    if (!nextGroup || !assigneeId || nextGroup.leadAgentId === assigneeId) return;
+    const isMember = bootstrap?.memberships.some(
+      (membership) => membership.groupId === nextGroup.id && membership.agentId === assigneeId,
+    );
+    if (!isMember) setAssigneeId("");
+  }
+
+  function toggleWorkspace(id: string) {
+    setWorkspaceIds((current) =>
+      current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id],
+    );
+  }
+
   async function save() {
+    if (invalidAssignment) return;
     setSaving(true);
     try {
       const params: UpdateTodoParams = {
-        id: todo.id,
-        title: title.trim() || todo.title,
-        description,
-        doneWhen,
-        status,
-        priority,
-        quadrant: todo.quadrant,
-        dueAt: dueAt ? new Date(dueAt).toISOString() : null,
-        clearDueAt: !dueAt,
-        groupId: groupId || null,
-        clearGroup: !groupId,
-        assigneeAgentId: assigneeId || null,
-        clearAssignee: !assigneeId,
-        workspaceIds: todo.workspaceIds,
+        id: original.id,
+        title: title !== original.title ? title.trim() || null : null,
+        description: description !== original.description ? description : null,
+        doneWhen: doneWhen !== original.doneWhen ? doneWhen : null,
+        status: status !== original.status ? status : null,
+        priority: priority !== original.priority ? priority : null,
+        quadrant: null,
+        dueAt: dueAt && dueAt !== originalDueAt ? new Date(dueAt).toISOString() : null,
+        clearDueAt: !dueAt && dueAt !== originalDueAt,
+        groupId: groupChanged ? groupId || null : null,
+        clearGroup: groupChanged && !groupId,
+        assigneeAgentId: assigneeChanged ? assigneeId || null : null,
+        clearAssignee: assigneeChanged && !assigneeId,
+        workspaceIds: workspaceIdsChanged
+          ? [
+              ...original.workspaceIds.filter((id) => workspaceIds.includes(id)),
+              ...workspaceIds.filter((id) => !original.workspaceIds.includes(id)),
+            ]
+          : null,
         needsMeReason: null,
         clearNeedsMe: null,
         progress: null,
         plan: null,
-        tags: todo.tags,
+        tags: null,
       };
       await rpc("todo.update", params);
       await onSaved();
@@ -774,7 +827,7 @@ function EditTodoModal({
           <button className="ghost-button" onClick={onClose}>
             取消
           </button>
-          <button className="primary-button" disabled={saving} onClick={() => void save()}>
+          <button className="primary-button" disabled={saving || invalidAssignment} onClick={() => void save()}>
             {saving ? "保存中…" : "保存"}
           </button>
         </>
@@ -820,27 +873,62 @@ function EditTodoModal({
           <input className="text-input" type="datetime-local" value={dueAt} onChange={(event) => setDueAt(event.target.value)} />
         </div>
         <div>
-          <div className="field-label">小组</div>
-          <select className="select" value={groupId} onChange={(event) => setGroupId(event.target.value)}>
+          <div className="field-label" id="edit-todo-group-label">小组</div>
+          <select
+            aria-labelledby="edit-todo-group-label"
+            className="select"
+            value={groupId}
+            onChange={(event) => changeGroup(event.target.value)}
+          >
             <option value="">未分配</option>
-            {bootstrap?.groups.map((group) => (
-              <option key={group.id} value={group.id}>
-                {group.emoji} {group.name}
+            {groupId && !group ? <option value={groupId} disabled>当前小组不可用</option> : null}
+            {groups.map((entry) => (
+              <option key={entry.id} value={entry.id} disabled={!compatibleGroupIds.has(entry.id)}>
+                {entry.emoji} {entry.name}
               </option>
             ))}
           </select>
         </div>
       </div>
       <div>
-        <div className="field-label">执行 Agent</div>
-        <select className="select" value={assigneeId} onChange={(event) => setAssigneeId(event.target.value)}>
-          <option value="">由组长决定</option>
-          {bootstrap?.agents.map((agent) => (
+        <div className="field-label" id="edit-todo-assignee-label">执行 Agent</div>
+        <select aria-labelledby="edit-todo-assignee-label" className="select" value={assigneeId} onChange={(event) => setAssigneeId(event.target.value)}>
+          <option value="">{group ? "由组长决定" : "未指定"}</option>
+          {assigneeId && !agents.some((agent) => agent.id === assigneeId) ? (
+            <option value={assigneeId} disabled>当前 Agent 不可用</option>
+          ) : null}
+          {agents.map((agent) => (
             <option key={agent.id} value={agent.id}>
               {agent.name} · {agent.title}
             </option>
           ))}
         </select>
+      </div>
+      <div>
+        <div className="field-label" id="edit-todo-workspaces">工作区（可多选）</div>
+        <div role="group" aria-labelledby="edit-todo-workspaces" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {Array.from(workspaceOptions, ([id, name]) => {
+            const selected = workspaceIds.includes(id);
+            const notAllowed = group && group.allowedWorkspaceIds.length > 0 && !group.allowedWorkspaceIds.includes(id);
+            return (
+              <button
+                key={id}
+                type="button"
+                className={`chip ${selected ? "blue" : "dim"}`}
+                aria-pressed={selected}
+                disabled={!selected && notAllowed}
+                onClick={() => toggleWorkspace(id)}
+              >
+                {name}
+              </button>
+            );
+          })}
+        </div>
+        {workspaceConflict ? (
+          <div className="step-sub">当前小组的权限未覆盖全部已选工作区。</div>
+        ) : workspaceIds.length === 0 ? (
+          <div className="step-sub">使用默认工作目录。</div>
+        ) : null}
       </div>
     </Modal>
   );

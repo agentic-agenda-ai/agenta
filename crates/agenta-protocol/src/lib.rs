@@ -243,6 +243,13 @@ pub struct Group {
     pub updated_at: DateTime<Utc>,
 }
 
+impl Group {
+    pub fn allows_workspace(&self, id: &str) -> bool {
+        self.allowed_workspace_ids.is_empty()
+            || self.allowed_workspace_ids.iter().any(|allowed| allowed == id)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export, rename_all = "lowercase")]
@@ -320,6 +327,8 @@ pub struct Workspace {
     pub kind: WorkspaceKind,
     pub git_remote: Option<String>,
     pub default_branch: Option<String>,
+    #[serde(default)]
+    pub default_group_id: Option<Id>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -469,6 +478,9 @@ pub struct Todo {
     pub due_at: Option<DateTime<Utc>>,
     pub group_id: Option<Id>,
     pub assignee_agent_id: Option<Id>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub assignee_is_explicit: bool,
     pub workspace_ids: Vec<Id>,
     pub source: Option<SourceRef>,
     pub tags: Vec<String>,
@@ -495,6 +507,7 @@ impl Todo {
             due_at: None,
             group_id: None,
             assignee_agent_id: None,
+            assignee_is_explicit: false,
             workspace_ids: Vec::new(),
             source: None,
             tags: Vec::new(),
@@ -935,6 +948,15 @@ pub struct ApproveParams {
 pub struct AddWorkspaceParams {
     pub path: String,
     pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SetWorkspaceDefaultGroupParams {
+    pub workspace_id: Id,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub group_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

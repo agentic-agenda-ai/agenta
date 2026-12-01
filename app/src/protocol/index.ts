@@ -52,6 +52,7 @@ export type { SessionFinishResult } from "./SessionFinishResult";
 export type { SessionIdParams } from "./SessionIdParams";
 export type { SessionStatus } from "./SessionStatus";
 export type { SetTodoDoneParams } from "./SetTodoDoneParams";
+export type { SetWorkspaceDefaultGroupParams } from "./SetWorkspaceDefaultGroupParams";
 export type { SourceInfo } from "./SourceInfo";
 export type { SourceKind } from "./SourceKind";
 export type { SourceRef } from "./SourceRef";

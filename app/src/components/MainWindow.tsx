@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Session, Todo } from "../protocol";
 import { useApp } from "../state";
-import type { Layout, View } from "../types";
+import type { Layout, TodoShortcut, View } from "../types";
+import { emptyTodoFilters, filterTodos, pendingApprovalsByTodo } from "../lib/todos";
 import { Sidebar } from "./Sidebar";
+import { TodoFilters } from "./TodoFilters";
 import { TodoList } from "./TodoList";
 import { TodoBoard } from "./TodoBoard";
 import { TodoDetail } from "./TodoDetail";
@@ -15,37 +17,83 @@ import { SessionsView } from "./SessionsView";
 import { QuickCapture } from "./QuickCapture";
 import { EmptyState } from "./ui";
 
-function isTodoView(view: View): boolean {
-  return ["needs_me", "today", "all", "domain", "workspace", "group"].includes(view.kind);
+const settingsTabs = [
+  { id: "general", label: "通用" },
+  { id: "agents", label: "Agent 库" },
+  { id: "groups", label: "小组" },
+  { id: "workspaces", label: "工作区" },
+  { id: "routing", label: "路由规则" },
+  { id: "sources", label: "来源" },
+] as const;
+
+const pinStorageKey = "agenta.todo-shortcuts";
+
+function readPins(): TodoShortcut[] {
+  try {
+    const data: unknown = JSON.parse(localStorage.getItem(pinStorageKey) ?? "[]");
+    return Array.isArray(data) ? data.filter((entry): entry is TodoShortcut =>
+      entry && (entry.kind === "workspace" || entry.kind === "group") && typeof entry.id === "string"
+    ) : [];
+  } catch {
+    return [];
+  }
 }
 
 export function MainWindow() {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
-  const [view, setView] = useState<View>({ kind: "needs_me" });
+  const [view, setView] = useState<View>("needs_me");
   const [layout, setLayout] = useState<Layout>("list");
+  const [filters, setFilters] = useState(emptyTodoFilters);
+  const [pins, setPins] = useState(readPins);
   const [search, setSearch] = useState("");
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [capturing, setCapturing] = useState(false);
+  const [sessionMode, setSessionMode] = useState<"standalone" | "running">("standalone");
+  const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
+  const [captureMode, setCaptureMode] = useState<"todo" | "capture" | null>(null);
 
-  const selectedTodo = bootstrap?.todos.find((todo) => todo.id === selectedTodoId) ?? null;
+  const { allTodos, needsMeTodos, pendingByTodo, inboxCount } = useMemo(() => {
+    const pendingByTodo = pendingApprovalsByTodo(bootstrap?.sessions ?? []);
+    const allTodos = (bootstrap?.todos ?? []).filter((todo) => todo.status !== "archived");
+    const needsMeTodos = allTodos.filter((todo) =>
+      todo.status === "needs_me" || todo.status === "blocked" || pendingByTodo.has(todo.id)
+    );
+    const inboxCount = (bootstrap?.inbox ?? []).filter(
+      (item) => !["archived", "converted", "replied"].includes(item.status),
+    ).length;
+    return { allTodos, needsMeTodos, pendingByTodo, inboxCount };
+  }, [bootstrap]);
+  const todoView = view === "all" || view === "needs_me";
+  const todos = todoView ? filterTodos(view === "needs_me" ? needsMeTodos : allTodos, filters, search) : [];
+  const selectedTodo = todos.find((todo) => todo.id === selectedTodoId);
+  const todoSessions = selectedTodo ? (bootstrap?.sessions ?? []).filter(
+    (session) => session.todoId === selectedTodo.id && session.status !== "archived",
+  ) : [];
   const selectedSession = selectedSessionId
-    ? bootstrap?.sessions.find((session) => session.id === selectedSessionId)
-    : bootstrap?.sessions
-        .filter((session) => session.todoId === selectedTodo?.id && session.status !== "archived")
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    ? todoSessions.find((session) => session.id === selectedSessionId)
+    : todoSessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   const localMachine = bootstrap?.machines.find((machine) => machine.isLocal) ?? bootstrap?.machines[0];
 
   useEffect(() => {
-    if (!selectedSession) return;
-    if (eventsBySession[selectedSession.id]) return;
-    void loadEvents(selectedSession.id);
+    try {
+      localStorage.setItem(pinStorageKey, JSON.stringify(pins));
+    } catch {
+      // Pins can still be used in this window when local storage is unavailable.
+    }
+  }, [pins]);
+
+  useEffect(() => {
+    if (selectedSession && !eventsBySession[selectedSession.id]) {
+      void loadEvents(selectedSession.id).catch(() => {});
+    }
   }, [selectedSession?.id, eventsBySession, loadEvents]);
 
   useEffect(() => {
     const off = window.agenta?.onTodoCreated?.((todoId) => {
-      setView({ kind: "all" });
+      setView("all");
       setLayout("list");
+      setFilters(emptyTodoFilters);
+      setSearch("");
       setSelectedTodoId(todoId);
       setSelectedSessionId(null);
     });
@@ -55,42 +103,73 @@ export function MainWindow() {
   useEffect(() => {
     if (!bootstrap) return;
     const approvals = bootstrap.sessions
-      .filter((session) => session.pendingApproval)
+      .filter((session) => session.status !== "archived" && session.pendingApproval)
       .map((session) => ({
         id: session.pendingApproval!.id,
         sessionId: session.id,
         title: session.pendingApproval!.title,
       }));
     window.agenta?.updateBadges?.({
-      needsMe: bootstrap.todos.filter((todo) => todo.status === "needs_me").length,
-      inbox: bootstrap.inbox.filter(
-        (item) => !["archived", "converted", "replied"].includes(item.status),
-      ).length,
+      needsMe: needsMeTodos.length,
+      inbox: inboxCount,
       running: bootstrap.sessions.filter((session) =>
         ["starting", "running", "waiting_approval"].includes(session.status),
       ).length,
       approvals,
     });
-  }, [bootstrap]);
+  }, [bootstrap, inboxCount, needsMeTodos.length]);
 
   useEffect(() => {
     const off = window.agenta?.onOpenView?.((target) => {
-      if (target.sessionId) {
-        const session = bootstrap?.sessions.find((entry) => entry.id === target.sessionId);
-        if (session) {
-          setView({ kind: "all" });
-          setLayout("list");
-          setSelectedTodoId(session.todoId);
-          setSelectedSessionId(session.id);
-          return;
-        }
+      const session = target.sessionId
+        ? bootstrap?.sessions.find((entry) => entry.id === target.sessionId)
+        : undefined;
+      setFilters(emptyTodoFilters);
+      setSearch("");
+      if (session?.todoId) {
+        setView("all");
+        setLayout("list");
+        setSelectedTodoId(session.todoId);
+        setSelectedSessionId(session.id);
+      } else if (target.view === "sessions" || session) {
+        setSessionMode(target.sessionMode ?? "standalone");
+        setSelectedSessionId(target.sessionId ?? null);
+        setView("sessions");
+      } else {
+        setView(target.view);
       }
-      setView({ kind: target.view });
     });
     return () => off?.();
   }, [bootstrap]);
 
   if (!bootstrap) return null;
+
+  const contextWorkspace = bootstrap.workspaces.find((entry) => entry.id === filters.workspaceId);
+  const contextGroup = bootstrap.groups.find((entry) => entry.id === filters.groupId);
+  const todoTitle = view === "needs_me" ? "需要我"
+    : [contextWorkspace?.name, contextGroup?.name].filter(Boolean).join(" · ") || "全部 Todo";
+
+  function navigate(next: View) {
+    setView(next);
+    setFilters(emptyTodoFilters);
+    setSearch("");
+    setSelectedSessionId(null);
+  }
+
+  function openShortcut(shortcut: TodoShortcut) {
+    navigate("all");
+    setFilters({
+      ...emptyTodoFilters,
+      [shortcut.kind === "workspace" ? "workspaceId" : "groupId"]: shortcut.id,
+    });
+  }
+
+  function togglePin(shortcut: TodoShortcut) {
+    setPins((current) => {
+      const matches = (pin: TodoShortcut) => pin.kind === shortcut.kind && pin.id === shortcut.id;
+      return current.some(matches) ? current.filter((pin) => !matches(pin)) : [...current, shortcut];
+    });
+  }
 
   function selectTodo(todo: Todo) {
     setSelectedTodoId(todo.id);
@@ -101,10 +180,28 @@ export function MainWindow() {
     // The caller may have just created the Todo (for example by promoting a
     // standalone session) and this closure can still hold the pre-refresh
     // bootstrap. Do not gate navigation on finding it here.
-    setView({ kind: "all" });
+    navigate("all");
     setLayout("list");
     setSelectedTodoId(todoId);
     setSelectedSessionId(sessionId);
+  }
+
+  function openCreatedTodo(todo: Todo) {
+    setView("all");
+    setLayout("list");
+    setSearch("");
+    setFilters((current) => ({
+      ...emptyTodoFilters,
+      workspaceId: todo.workspaceIds.includes(current.workspaceId) ? current.workspaceId : "",
+      groupId: todo.groupId === current.groupId ? current.groupId : "",
+    }));
+    selectTodo(todo);
+  }
+
+  function openStandaloneSessions(sessionId?: string) {
+    navigate("sessions");
+    setSessionMode("standalone");
+    setSelectedSessionId(sessionId ?? null);
   }
 
   async function approve(session: Session, approvalId: string, decision: string) {
@@ -140,7 +237,7 @@ export function MainWindow() {
     if (window.agenta?.toggleCapture) {
       window.agenta.toggleCapture();
     } else {
-      setCapturing(true);
+      setCaptureMode("capture");
     }
   }
 
@@ -152,7 +249,7 @@ export function MainWindow() {
     <div className="app">
       <div className="titlebar">
         <span className="brand">Agenta</span>
-        <div className="seg">
+        {todoView ? <div className="seg" aria-label="Todo 视图">
           <button className={layout === "list" ? "active" : ""} onClick={() => setLayout("list")}>
             列表
           </button>
@@ -162,15 +259,16 @@ export function MainWindow() {
           <button className={layout === "board" ? "active" : ""} onClick={() => setLayout("board")}>
             看板
           </button>
-        </div>
-        <div className="search">
+        </div> : null}
+        {todoView ? <div className="search">
           <span>⌕</span>
           <input
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="搜索 Todo、会话、Agent…"
+            placeholder="搜索 Todo…"
+            aria-label="搜索 Todo"
           />
-        </div>
+        </div> : <div className="titlebar-spacer" />}
         <div className="machine-pill" title={connection === "online" ? "agentad 已连接" : "agentad 未连接"}>
           <span className={`dot${connection === "online" ? "" : " offline"}`} />
           {localMachine?.name ?? "本机"}
@@ -178,43 +276,79 @@ export function MainWindow() {
         <button className="ghost-button" onClick={openCapture}>
           ⌥Space 快速录入
         </button>
-        <button className="primary-button" onClick={openCapture}>
+        <button className="primary-button" onClick={() => setCaptureMode("todo")}>
           ＋ 新 Todo
         </button>
       </div>
 
       <div className="app-main">
-        <Sidebar bootstrap={bootstrap} view={view} onView={setView} />
+        <Sidebar
+          bootstrap={bootstrap}
+          view={view}
+          filters={filters}
+          pins={pins}
+          inboxCount={inboxCount}
+          needsMeCount={needsMeTodos.length}
+          allCount={allTodos.length}
+          onView={navigate}
+          onShortcut={openShortcut}
+        />
 
-        {view.kind === "inbox" ? <InboxView /> : null}
-        {view.kind === "agents" ? <AgentsView /> : null}
-        {view.kind === "groups" ? <GroupsView /> : null}
-        {view.kind === "settings" ? <SettingsView /> : null}
-        {view.kind === "sessions" ? <SessionsView onOpenTodo={openTodo} /> : null}
+        {view === "inbox" ? <InboxView /> : null}
+        {view === "settings" ? (
+          <div className="settings-shell">
+            <nav className="settings-tabs" aria-label="设置">
+              {settingsTabs.map((tab) => (
+                <button
+                  key={tab.id}
+                  className={`ghost-button${settingsTab === tab.id ? " active" : ""}`}
+                  aria-pressed={settingsTab === tab.id}
+                  onClick={() => setSettingsTab(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </nav>
+            {settingsTab === "agents" ? <AgentsView />
+              : settingsTab === "groups" ? <GroupsView />
+              : <SettingsView key={settingsTab} section={settingsTab} />}
+          </div>
+        ) : null}
+        {view === "sessions" ? (
+          <SessionsView
+            mode={sessionMode}
+            selectedSessionId={selectedSessionId}
+            onSelectSession={setSelectedSessionId}
+            onOpenTodo={openTodo}
+          />
+        ) : null}
 
-        {isTodoView(view) ? (
+        {todoView ? (
           <>
-            {layout === "list" ? (
-              <TodoList
-                bootstrap={bootstrap}
-                view={view}
-                search={search}
-                selectedTodoId={selectedTodoId}
-                onSelect={selectTodo}
-                onNew={() => setCapturing(true)}
-              />
-            ) : (
-              <TodoBoard
-                bootstrap={bootstrap}
-                layout={layout}
-                search={search}
-                onSelect={selectTodo}
-              />
-            )}
+            <section className={`list-pane${layout === "board" ? " board-pane" : ""}`}>
+              <div className="list-header">
+                <h2>{todoTitle}</h2>
+                <span>{todos.length} 项</span>
+              </div>
+              <TodoFilters bootstrap={bootstrap} filters={filters} pins={pins} onChange={setFilters} onPin={togglePin} />
+              {layout === "list" ? (
+                <TodoList
+                  bootstrap={bootstrap}
+                  todos={todos}
+                  pendingByTodo={pendingByTodo}
+                  needsMeView={view === "needs_me"}
+                  selectedTodoId={selectedTodoId}
+                  onSelect={selectTodo}
+                />
+              ) : (
+                <TodoBoard todos={todos} layout={layout} onSelect={selectTodo} />
+              )}
+            </section>
 
             {selectedTodo ? (
               <>
                 <TodoDetail
+                  key={selectedTodo.id}
                   todo={selectedTodo}
                   selectedSessionId={selectedSessionId}
                   onSelectSession={(session) => setSelectedSessionId(session.id)}
@@ -244,17 +378,16 @@ export function MainWindow() {
         ) : null}
       </div>
 
-      {capturing ? (
-        <div className="modal-backdrop" onMouseDown={() => setCapturing(false)}>
-          <div style={{ width: 780 }} onMouseDown={(event) => event.stopPropagation()}>
+      {captureMode ? (
+        <div className="modal-backdrop" onMouseDown={() => setCaptureMode(null)}>
+          <div className="capture-dialog" onMouseDown={(event) => event.stopPropagation()}>
             <QuickCapture
-              onClose={() => setCapturing(false)}
-              onCreated={(todo) => {
-                setView({ kind: "all" });
-                setLayout("list");
-                setSelectedTodoId(todo.id);
-                setSelectedSessionId(null);
-              }}
+              mode={captureMode}
+              workspaceId={captureMode === "todo" ? contextWorkspace?.id : undefined}
+              groupId={captureMode === "todo" ? contextGroup?.id : undefined}
+              onClose={() => setCaptureMode(null)}
+              onCreated={openCreatedTodo}
+              onOpenSessions={openStandaloneSessions}
             />
           </div>
         </div>

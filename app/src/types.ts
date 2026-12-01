@@ -1,20 +1,14 @@
-export type View =
-  | { kind: "needs_me" }
-  | { kind: "inbox" }
-  | { kind: "today" }
-  | { kind: "all" }
-  | { kind: "sessions" }
-  | { kind: "agents" }
-  | { kind: "groups" }
-  | { kind: "settings" }
-  | { kind: "domain"; value: string }
-  | { kind: "workspace"; value: string }
-  | { kind: "group"; value: string };
+import type { TodoStatus } from "./protocol";
 
+export type View = "inbox" | "needs_me" | "all" | "sessions" | "settings";
 export type Layout = "list" | "quadrant" | "board";
 
-export function viewKey(view: View): string {
-  return view.kind === "domain" || view.kind === "workspace" || view.kind === "group"
-    ? `${view.kind}:${view.value}`
-    : view.kind;
-}
+export type TodoScope = { workspaceId: string; groupId: string };
+
+export type TodoFilters = TodoScope & {
+  status: TodoStatus | "";
+  today: boolean;
+  tag: string;
+};
+
+export type TodoShortcut = { kind: "workspace" | "group"; id: string };

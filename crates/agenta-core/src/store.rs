@@ -5,7 +5,7 @@ use agenta_protocol::{
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::path::Path;
@@ -21,6 +21,26 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+}
+
+// Older Todo rows used the default Agent as a prefill, so the stored id alone
+// cannot tell us whether a nonmember was selected deliberately.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredTodo<T> {
+    #[serde(flatten)]
+    todo: T,
+    #[serde(default)]
+    assignee_is_explicit: bool,
+}
+
+impl StoredTodo<Todo> {
+    fn into_todo(self) -> Todo {
+        Todo {
+            assignee_is_explicit: self.assignee_is_explicit,
+            ..self.todo
+        }
+    }
 }
 
 impl Store {
@@ -256,6 +276,40 @@ impl Store {
         self.put("workspace", &workspace.id, workspace).await
     }
 
+    pub async fn register_workspace(&self, workspace: &Workspace) -> Result<Workspace> {
+        // Re-adding an existing workspace must preserve its saved preferences.
+        let data: String = sqlx::query_scalar(
+            "INSERT INTO entities (kind, id, data, updated_at) VALUES ('workspace', ?, ?, ?)
+             ON CONFLICT(kind, id) DO UPDATE SET data = entities.data RETURNING data",
+        )
+        .bind(&workspace.id)
+        .bind(serde_json::to_string(workspace)?)
+        .bind(Utc::now().to_rfc3339())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(serde_json::from_str(&data)?)
+    }
+
+    pub async fn set_workspace_default_group(
+        &self,
+        workspace_id: &str,
+        group_id: Option<&str>,
+    ) -> Result<Option<Workspace>> {
+        let data: Option<String> = sqlx::query_scalar(
+            "UPDATE entities
+             SET data = json_set(data, '$.defaultGroupId', ?), updated_at = ?
+             WHERE kind = 'workspace' AND id = ? RETURNING data",
+        )
+        .bind(group_id)
+        .bind(Utc::now().to_rfc3339())
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        data.map(|data| serde_json::from_str(&data))
+            .transpose()
+            .context("decode updated workspace")
+    }
+
     pub async fn delete_workspace(&self, id: &str) -> Result<()> {
         self.delete("workspace", id).await?;
         Ok(())
@@ -264,15 +318,48 @@ impl Store {
     // -- todos -----------------------------------------------------------------
 
     pub async fn list_todos(&self) -> Result<Vec<Todo>> {
-        self.list("todo").await
+        Ok(self
+            .list::<StoredTodo<Todo>>("todo")
+            .await?
+            .into_iter()
+            .map(StoredTodo::into_todo)
+            .collect())
     }
 
     pub async fn get_todo(&self, id: &str) -> Result<Option<Todo>> {
-        self.get("todo", id).await
+        Ok(self
+            .get::<StoredTodo<Todo>>("todo", id)
+            .await?
+            .map(StoredTodo::into_todo))
     }
 
     pub async fn save_todo(&self, todo: &Todo) -> Result<()> {
-        self.put("todo", &todo.id, todo).await
+        let stored = StoredTodo {
+            todo,
+            assignee_is_explicit: todo.assignee_is_explicit,
+        };
+        self.put("todo", &todo.id, &stored).await
+    }
+
+    pub async fn mark_todo_started(&self, id: &str) -> Result<Option<Todo>> {
+        let now = Utc::now().to_rfc3339();
+        let data: Option<String> = sqlx::query_scalar(
+            "UPDATE entities
+             SET data = json_set(data, '$.status', 'in_progress', '$.updatedAt', ?), updated_at = ?
+             WHERE kind = 'todo' AND id = ?
+               AND json_extract(data, '$.status') IN ('unscheduled', 'ready')
+             RETURNING data",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        data.map(|data| {
+            serde_json::from_str::<StoredTodo<Todo>>(&data).map(StoredTodo::into_todo)
+        })
+        .transpose()
+        .context("decode started todo")
     }
 
     pub async fn delete_todo(&self, id: &str) -> Result<bool> {

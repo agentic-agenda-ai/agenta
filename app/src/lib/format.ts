@@ -11,7 +11,7 @@ import type {
 
 export const todoStatusLabel: Record<TodoStatus, string> = {
   unscheduled: "未安排",
-  ready: "就绪",
+  ready: "待开始",
   in_progress: "进行中",
   needs_me: "需要我",
   blocked: "阻塞",

@@ -26,6 +26,8 @@ let agentad = null;
 let agentPort = DEFAULT_PORT;
 let quitting = false;
 let tray = null;
+let openViewReady = false;
+let pendingOpenTarget = null;
 let lastBadges = { needsMe: 0, inbox: 0, running: 0, approvals: [] };
 let badgesInitialized = false;
 const notifiedApprovals = new Set();
@@ -178,6 +180,11 @@ function createMainWindow() {
   mainWindow.once("ready-to-show", () => mainWindow.show());
   mainWindow.on("closed", () => {
     mainWindow = null;
+    openViewReady = false;
+    pendingOpenTarget = null;
+  });
+  mainWindow.webContents.on("did-start-loading", () => {
+    openViewReady = false;
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("http://") || url.startsWith("https://")) {
@@ -202,7 +209,12 @@ function showMain() {
 
 function openTarget(target) {
   showMain();
-  if (mainWindow) mainWindow.webContents.send("agenta:open-view", target);
+  if (!openViewReady) {
+    // The main renderer subscribes after its daemon bootstrap.
+    pendingOpenTarget = target;
+    return;
+  }
+  mainWindow.webContents.send("agenta:open-view", target);
 }
 
 function trayMenu() {
@@ -223,7 +235,7 @@ function trayMenu() {
     {
       label: `运行中 · ${lastBadges.running}`,
       enabled: lastBadges.running > 0,
-      click: () => openTarget({ view: "sessions" }),
+      click: () => openTarget({ view: "sessions", sessionMode: "running" }),
     },
     { type: "separator" },
     { label: "退出 Agenta", role: "quit" },
@@ -408,6 +420,22 @@ ipcMain.handle("agenta:is-capture", (event) => {
 });
 ipcMain.on("agenta:close-capture", () => {
   if (captureWindow) captureWindow.hide();
+});
+ipcMain.on("agenta:open-standalone-sessions", (_event, sessionId) => {
+  captureWindow?.hide();
+  openTarget({
+    view: "sessions",
+    sessionId: typeof sessionId === "string" ? sessionId : undefined,
+    sessionMode: "standalone",
+  });
+});
+ipcMain.on("agenta:open-view-ready", (event) => {
+  if (event.sender !== mainWindow?.webContents) return;
+  openViewReady = true;
+  if (pendingOpenTarget) {
+    mainWindow.webContents.send("agenta:open-view", pendingOpenTarget);
+    pendingOpenTarget = null;
+  }
 });
 ipcMain.on("agenta:toggle-capture", () => {
   toggleCapture();

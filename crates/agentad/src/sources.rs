@@ -2,7 +2,7 @@ use crate::state::{find_lark_cli, AppState};
 use agenta_core::{service, Store};
 use agenta_protocol::{
     BotRoute, CreateTodoParams, InboxItem, InboxStatus, Priority, Quadrant, ServerEvent,
-    SourceInfo, SourceKind, SourceRef, TodoStatus,
+    SourceInfo, SourceKind, SourceRef, Todo, TodoStatus,
 };
 use agenta_source::{lark, SourceEvent};
 use anyhow::{Context, Result};
@@ -160,6 +160,38 @@ async fn seen(store: &Store, event: &SourceEvent) -> Result<bool> {
     }))
 }
 
+/// Before Todo rows tracked explicit assignees, direct source routes still
+/// recorded their routing input in SourceRef.
+pub async fn has_legacy_direct_assignee(store: &Store, todo: &Todo, agent_id: &str) -> Result<bool> {
+    let Some(source) = &todo.source else {
+        return Ok(false);
+    };
+    let detail: Value =
+        serde_json::from_str(source.detail.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
+    match source.kind {
+        SourceKind::Github => Ok(detail["labels"].as_array().is_some_and(|labels| {
+            labels.iter().any(|label| {
+                label
+                    .as_str()
+                    .is_some_and(|label| label.eq_ignore_ascii_case("agenta"))
+            })
+        })),
+        SourceKind::Lark => {
+            let Some(profile) = detail["profile"].as_str() else {
+                return Ok(false);
+            };
+            Ok(store
+                .get_agent(agent_id)
+                .await?
+                .and_then(|agent| agent.bot)
+                .is_some_and(|bot| {
+                    bot.route_to != BotRoute::Router && bot.lark_profile.trim() == profile
+                }))
+        }
+        _ => Ok(false),
+    }
+}
+
 fn source_ref(event: &SourceEvent) -> SourceRef {
     let label = match event.source {
         SourceKind::Lark => {
@@ -282,6 +314,8 @@ mod tests {
         };
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
         assert_eq!(todo.source.as_ref().unwrap().kind, SourceKind::Lark);
+        assert!(todo.assignee_is_explicit);
+        assert!(has_legacy_direct_assignee(&store, &todo, "agent-1").await.unwrap());
 
         let second = ingest_into(&store, &root, event(SourceKind::Lark, "om_1", vec![]))
             .await
@@ -304,6 +338,8 @@ mod tests {
             panic!("expected todo");
         };
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
+        assert!(todo.assignee_is_explicit);
+        assert!(has_legacy_direct_assignee(&store, &todo, "agent-1").await.unwrap());
 
         let unlabeled = ingest_into(&store, &root, event(SourceKind::Github, "issue-43", vec![]))
             .await

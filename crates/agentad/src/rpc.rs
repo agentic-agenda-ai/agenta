@@ -6,6 +6,10 @@ use agenta_runtime::RuntimeContext;
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use std::path::Path;
+
+#[cfg(test)]
+mod tests;
 
 pub async fn dispatch(
     state: &AppState,
@@ -227,7 +231,7 @@ pub async fn dispatch(
                 .get_workspace(workspace_id)
                 .await
                 .map_err(internal)?
-                .ok_or_else(|| not_found("仓库不存在"))?;
+                .ok_or_else(|| not_found("工作区不存在"))?;
             let todo = match session.todo_id.as_deref() {
                 Some(id) => state.store.get_todo(id).await.map_err(internal)?,
                 None => None,
@@ -280,12 +284,42 @@ pub async fn dispatch(
             let workspace = service::workspace_from_path(&params.path, &state.store)
                 .await
                 .map_err(internal)?;
-            state
+            let workspace = state
                 .store
-                .save_workspace(&workspace)
+                .register_workspace(&workspace)
                 .await
                 .map_err(internal)?;
             state.refresh_sources().await.map_err(internal)?;
+            state.broadcast(ServerEvent::WorkspaceUpserted {
+                workspace: workspace.clone(),
+            });
+            to_value(workspace)
+        }
+        "workspace.setDefaultGroup" => {
+            let params: SetWorkspaceDefaultGroupParams = parse(params)?;
+            state
+                .store
+                .get_workspace(&params.workspace_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("仓库不存在"))?;
+            if let Some(group_id) = params.group_id.as_deref() {
+                let group = state
+                    .store
+                    .get_group(group_id)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| not_found("小组不存在"))?;
+                if !group.allows_workspace(&params.workspace_id) {
+                    return Err(invalid_params("小组无权访问此工作区"));
+                }
+            }
+            let workspace = state
+                .store
+                .set_workspace_default_group(&params.workspace_id, params.group_id.as_deref())
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("工作区不存在"))?;
             state.broadcast(ServerEvent::WorkspaceUpserted {
                 workspace: workspace.clone(),
             });
@@ -514,16 +548,6 @@ async fn create_session(
         .settings(&state.home.to_string_lossy())
         .await
         .map_err(internal)?;
-    let agent_id = params
-        .agent_id
-        .or(settings.default_agent_id.clone())
-        .ok_or_else(|| invalid_params("还没有默认 Agent，请先完成引导"))?;
-    let agent = state
-        .store
-        .get_agent(&agent_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| not_found("Agent 不存在"))?;
     let todo = match params.todo_id.as_deref() {
         Some(todo_id) => Some(
             state
@@ -535,29 +559,91 @@ async fn create_session(
         ),
         None => None,
     };
-    let workspace_id = params
-        .workspace_id
-        .clone()
-        .or_else(|| {
-            todo.as_ref()
-                .and_then(|todo| todo.workspace_ids.first().cloned())
-        })
-        .or(settings.default_workspace_id.clone());
-    let workspace = match workspace_id.as_deref() {
-        Some(id) => state.store.get_workspace(id).await.map_err(internal)?,
+    let group_id = params.group_id.or_else(|| match &todo {
+        Some(todo) => todo.group_id.clone(),
+        None => settings.default_group_id,
+    });
+    let group = match group_id.as_deref() {
+        Some(id) => Some(
+            state
+                .store
+                .get_group(id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("小组不存在"))?,
+        ),
         None => None,
     };
+    let memberships = if group.is_some() {
+        state.store.list_memberships().await.map_err(internal)?
+    } else {
+        Vec::new()
+    };
+    let membership = |agent_id: &str| {
+        memberships.iter().find(|membership| {
+            membership.agent_id == agent_id && Some(&membership.group_id) == group_id.as_ref()
+        })
+    };
+    let agent_id = if let Some(id) = params.agent_id.as_deref() {
+        Some(id)
+    } else if let Some(todo) = &todo {
+        // A launch override to another group selects that group's lead unless
+        // the request also names an Agent.
+        let saved_id = todo
+            .assignee_agent_id
+            .as_deref()
+            .filter(|_| todo.group_id == group_id);
+        let lead_id = group.as_ref().map(|group| group.lead_agent_id.as_str());
+        match (saved_id, lead_id) {
+            (Some(saved_id), Some(lead_id)) => {
+                let honor_saved = todo.assignee_is_explicit
+                    || saved_id == lead_id
+                    || membership(saved_id).is_some()
+                    || crate::sources::has_legacy_direct_assignee(&state.store, todo, saved_id)
+                        .await
+                        .map_err(internal)?;
+                Some(if honor_saved { saved_id } else { lead_id })
+            }
+            _ => saved_id.or(lead_id),
+        }
+    } else {
+        None
+    }
+    .or(settings.default_agent_id.as_deref())
+    .ok_or_else(|| invalid_params("还没有默认 Agent，请先完成引导"))?;
+    let agent = state
+        .store
+        .get_agent(agent_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Agent 不存在"))?;
+    let membership_id = membership(agent_id).map(|membership| membership.id.clone());
+
+    let saved_workspace_id = params
+        .workspace_id
+        .as_deref()
+        .or_else(|| todo.as_ref()?.workspace_ids.first().map(String::as_str));
+    let default_workspace_id = settings.default_workspace_id.as_deref().filter(|id| {
+        // An unbound Todo can run in scratch when its group cannot use the default.
+        todo.is_none() || group.as_ref().is_none_or(|group| group.allows_workspace(id))
+    });
+    let (workspace, cwd_override) = resolve_session_workspace(
+        state,
+        group.as_ref(),
+        saved_workspace_id,
+        default_workspace_id,
+        params.cwd,
+    )
+    .await?;
     let session_id = new_id();
-    let worktree = if params.cwd.is_none() && todo.is_some() {
+    let worktree = if cwd_override.is_none() && todo.is_some() {
         state
             .worktrees
             .ensure(workspace.as_ref(), todo.as_ref(), &session_id)
             .await
             .map_err(internal)?
     } else {
-        let cwd = params
-            .cwd
-            .clone()
+        let cwd = cwd_override
             .or_else(|| workspace.as_ref().map(|workspace| workspace.path.clone()))
             .unwrap_or_else(|| {
                 state
@@ -575,18 +661,6 @@ async fn create_session(
         }
     };
     let cwd = worktree.path.clone();
-    let group_id = params.group_id.or(settings.default_group_id.clone());
-    let membership_id = match group_id.as_deref() {
-        Some(group_id) => state
-            .store
-            .list_memberships()
-            .await
-            .map_err(internal)?
-            .into_iter()
-            .find(|membership| membership.agent_id == agent.id && membership.group_id == group_id)
-            .map(|membership| membership.id),
-        None => None,
-    };
     let codex_home = state.home.join("runtimes/codex").join(&agent.id);
     if agent.runtime == RuntimeKind::Codex {
         prepare_codex_home(&state.codex_source_home, &codex_home, &agent.skills)
@@ -646,6 +720,64 @@ async fn create_session(
         return Err(internal(error));
     }
     Ok(session)
+}
+
+async fn resolve_session_workspace(
+    state: &AppState,
+    group: Option<&Group>,
+    workspace_id: Option<&str>,
+    default_workspace_id: Option<&str>,
+    cwd: Option<String>,
+) -> Result<(Option<Workspace>, Option<String>), RpcError> {
+    let restricted = group.filter(|group| !group.allowed_workspace_ids.is_empty());
+    let mut workspace = match workspace_id {
+        Some(id) => Some(
+            state
+                .store
+                .get_workspace(id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("工作区不存在"))?,
+        ),
+        None if cwd.is_some() && restricted.is_some() => None,
+        None => match default_workspace_id {
+            Some(id) => state.store.get_workspace(id).await.map_err(internal)?,
+            None => None,
+        },
+    };
+    let Some(group) = restricted else {
+        return Ok((workspace, cwd));
+    };
+    if let Some(workspace) = &workspace {
+        if !group.allows_workspace(&workspace.id) {
+            return Err(invalid_params("小组无权访问此工作区"));
+        }
+    }
+    let Some(cwd) = cwd else {
+        return Ok((workspace, None));
+    };
+
+    // A caller-supplied cwd must satisfy the same workspace policy. Resolve
+    // symlinks before comparing paths so a cwd cannot escape via a symlink.
+    let path = tokio::fs::canonicalize(&cwd)
+        .await
+        .map_err(|_| invalid_params("工作目录不存在或无法解析"))?;
+    if workspace.is_none() {
+        workspace = state
+            .store
+            .list_workspaces()
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .filter(|workspace| path.starts_with(&workspace.path))
+            .max_by_key(|workspace| Path::new(&workspace.path).components().count());
+    }
+    if !workspace.as_ref().is_some_and(|workspace| {
+        group.allows_workspace(&workspace.id) && path.starts_with(&workspace.path)
+    }) {
+        return Err(invalid_params("工作目录不在小组可访问的工作区内"));
+    }
+    Ok((workspace, Some(path.to_string_lossy().into_owned())))
 }
 
 async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(), RpcError> {

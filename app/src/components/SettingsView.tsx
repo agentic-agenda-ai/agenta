@@ -1,17 +1,28 @@
 import { useEffect, useState } from "react";
-import type { Bootstrap } from "../protocol";
+import type { Bootstrap, SetWorkspaceDefaultGroupParams } from "../protocol";
 import { useApp } from "../state";
 import { runtimeLabel } from "../lib/format";
 import { Modal } from "./ui";
 
-export function SettingsView() {
+type SettingsSection = "general" | "workspaces" | "routing" | "sources";
+
+const sectionHeaders = {
+  general: { title: "通用", description: "运行时、全局默认值和本地数据。" },
+  workspaces: { title: "工作区", description: "管理 Git 仓库和普通目录。" },
+  routing: { title: "路由", description: "配置路由 Agent，查看匹配规则。" },
+  sources: { title: "来源", description: "查看飞书和 GitHub 的连接状态。" },
+};
+
+export function SettingsView({ section }: { section: SettingsSection }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const settings = bootstrap?.settings;
+  const header = sectionHeaders[section];
   const [defaultAgentId, setDefaultAgentId] = useState(settings?.defaultAgentId ?? "");
   const [defaultGroupId, setDefaultGroupId] = useState(settings?.defaultGroupId ?? "");
   const [routerAgentId, setRouterAgentId] = useState(settings?.routerAgentId ?? "");
   const [defaultWorkspaceId, setDefaultWorkspaceId] = useState(settings?.defaultWorkspaceId ?? "");
   const [saving, setSaving] = useState(false);
+  const [workspaceSaving, setWorkspaceSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
@@ -25,10 +36,10 @@ export function SettingsView() {
     setSaving(true);
     try {
       await rpc("settings.update", {
-        defaultAgentId: defaultAgentId || null,
-        defaultGroupId: defaultGroupId || null,
-        routerAgentId: routerAgentId || null,
-        defaultWorkspaceId: defaultWorkspaceId || null,
+        defaultAgentId: section === "general" ? defaultAgentId || null : null,
+        defaultGroupId: section === "general" ? defaultGroupId || null : null,
+        routerAgentId: section === "routing" ? routerAgentId || null : null,
+        defaultWorkspaceId: section === "general" ? defaultWorkspaceId || null : null,
         theme: null,
         captureShortcut: null,
       });
@@ -51,26 +62,28 @@ export function SettingsView() {
     }
   }
 
-  async function addWorkspace() {
-    const directory = await window.agenta?.pickDirectory();
-    if (!directory) return;
+  async function changeWorkspace(method: string, params: unknown, message: string) {
+    setWorkspaceSaving(true);
     try {
-      await rpc("workspace.add", { path: directory, name: null });
+      await rpc(method, params);
       await refresh();
-      toast("仓库已添加", "success");
+      toast(message, "success");
     } catch {
       // handled by rpc
+    } finally {
+      setWorkspaceSaving(false);
     }
   }
 
-  async function removeWorkspace(id: string) {
-    try {
-      await rpc("workspace.remove", { id });
-      await refresh();
-      toast("仓库已移除", "success");
-    } catch {
-      // handled by rpc
-    }
+  async function addWorkspace() {
+    const directory = await window.agenta?.pickDirectory();
+    if (!directory) return;
+    await changeWorkspace("workspace.add", { path: directory, name: null }, "工作区已添加");
+  }
+
+  async function setWorkspaceDefaultGroup(workspaceId: string, groupId: string) {
+    const params: SetWorkspaceDefaultGroupParams = { workspaceId, groupId: groupId || null };
+    await changeWorkspace("workspace.setDefaultGroup", params, "工作区默认小组已保存");
   }
 
   async function seedDemo() {
@@ -98,237 +111,293 @@ export function SettingsView() {
     <div className="page">
       <div className="page-header">
         <div>
-          <h1>设置</h1>
-          <p>运行时、默认 Agent / 小组 / 路由、仓库和本地数据。</p>
+          <h1>{header.title}</h1>
+          <p>{header.description}</p>
         </div>
-        <div className="spacer" />
-        <button className="ghost-button" onClick={() => void detectRuntimes()}>
-          重新检测运行时
-        </button>
+        {section === "general" ? (
+          <>
+            <div className="spacer" />
+            <button className="ghost-button" onClick={() => void detectRuntimes()}>
+              重新检测运行时
+            </button>
+          </>
+        ) : null}
       </div>
       <div className="page-body">
-        <div className="settings-grid">
-          <div className="card">
-            <h3>运行时</h3>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {(bootstrap?.runtimes ?? []).map((runtime) => (
-                <div className="runtime-card" key={runtime.kind}>
-                  <div className="head">
-                    {runtimeLabel[runtime.kind]}
-                    <span className={`status ${runtime.available && runtime.adapterReady ? (runtime.loggedIn || runtime.kind === "fake" ? "status-ok" : "status-warn") : runtime.available ? "status-warn" : "status-off"}`}>
-                      {!runtime.available
-                        ? "● 未安装"
-                        : !runtime.adapterReady
-                          ? "● 待接入"
-                          : runtime.kind === "fake"
-                            ? "● 可用"
-                            : runtime.loggedIn
-                              ? "● 已登录"
-                              : "● 未登录"}
-                    </span>
-                  </div>
-                  <div className="detail">
-                    {runtime.version ? `v${runtime.version.replace(/^codex-cli\s+/, "")} · ` : ""}
-                    {runtime.models.length} 个模型
-                    <br />
-                    {runtime.detail}
-                    {runtime.path ? (
-                      <>
+        {section === "general" ? (
+          <>
+            <div className="settings-grid">
+              <div className="card">
+                <h3>运行时</h3>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {(bootstrap?.runtimes ?? []).map((runtime) => (
+                    <div className="runtime-card" key={runtime.kind}>
+                      <div className="head">
+                        {runtimeLabel[runtime.kind]}
+                        <span className={`status ${runtime.available && runtime.adapterReady ? (runtime.loggedIn || runtime.kind === "fake" ? "status-ok" : "status-warn") : runtime.available ? "status-warn" : "status-off"}`}>
+                          {!runtime.available
+                            ? "● 未安装"
+                            : !runtime.adapterReady
+                              ? "● 待接入"
+                              : runtime.kind === "fake"
+                                ? "● 可用"
+                                : runtime.loggedIn
+                                  ? "● 已登录"
+                                  : "● 未登录"}
+                        </span>
+                      </div>
+                      <div className="detail">
+                        {runtime.version ? `v${runtime.version.replace(/^codex-cli\s+/, "")} · ` : ""}
+                        {runtime.models.length} 个模型
                         <br />
-                        <span style={{ color: "#6f6f76" }}>{runtime.path}</span>
-                      </>
-                    ) : null}
-                  </div>
+                        {runtime.detail}
+                        {runtime.path ? (
+                          <>
+                            <br />
+                            <span style={{ color: "#6f6f76" }}>{runtime.path}</span>
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              </div>
+
+              <div className="card">
+                <h3>默认值</h3>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div>
+                    <div className="field-label">默认 Agent</div>
+                    <select className="select" value={defaultAgentId} onChange={(event) => setDefaultAgentId(event.target.value)}>
+                      {(bootstrap?.agents ?? []).map((agent) => (
+                        <option key={agent.id} value={agent.id}>
+                          {agent.name} · {agent.title}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <div className="field-label">默认小组</div>
+                    <select className="select" value={defaultGroupId} onChange={(event) => setDefaultGroupId(event.target.value)}>
+                      {(bootstrap?.groups ?? []).map((group) => (
+                        <option key={group.id} value={group.id}>
+                          {group.emoji} {group.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <div className="field-label">默认工作区</div>
+                    <select className="select" value={defaultWorkspaceId} onChange={(event) => setDefaultWorkspaceId(event.target.value)}>
+                      <option value="">临时目录</option>
+                      {(bootstrap?.workspaces ?? []).map((workspace) => (
+                        <option key={workspace.id} value={workspace.id}>
+                          {workspace.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>
+                    {saving ? "保存中…" : "保存默认值"}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <h3>本地数据</h3>
+              <div className="kv">
+                <span className="k">数据目录</span>
+                <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <code style={{ color: "#b9b9be" }}>{bootstrap?.home}</code>
+                  <button className="ghost-button" onClick={() => bootstrap && window.agenta?.openPath(bootstrap.home)}>
+                    打开
+                  </button>
+                </span>
+                <span className="k">版本</span>
+                <span>{bootstrap?.appVersion}</span>
+                <span className="k">连接</span>
+                <span>agentad · 127.0.0.1</span>
+              </div>
+              <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+                <button className="ghost-button" onClick={() => void seedDemo()}>
+                  载入演示数据
+                </button>
+                <button className="ghost-button danger" onClick={() => setConfirmReset(true)}>
+                  重置本地数据…
+                </button>
+              </div>
+            </div>
+          </>
+        ) : null}
+
+        {section === "workspaces" ? (
+          <div className="card">
+            <h3>工作区</h3>
+            <div style={{ overflowX: "auto" }}>
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>路径</th>
+                    <th>分支</th>
+                    <th>Git 远端</th>
+                    <th>默认小组</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {(bootstrap?.workspaces ?? []).map((workspace) => {
+                    const groups = (bootstrap?.groups ?? []).filter(
+                      (group) => group.allowedWorkspaceIds.length === 0 || group.allowedWorkspaceIds.includes(workspace.id),
+                    );
+                    return (
+                      <tr key={workspace.id}>
+                        <td>
+                          {workspace.name}
+                          <div className="step-sub">{workspace.kind === "repo" ? "Git 仓库" : "普通目录"}</div>
+                        </td>
+                        <td style={{ color: "#9a9aa0", overflowWrap: "anywhere" }}>{workspace.path}</td>
+                        <td>{workspace.defaultBranch ?? "—"}</td>
+                        <td style={{ color: "#9a9aa0", overflowWrap: "anywhere" }}>{workspace.gitRemote ?? "—"}</td>
+                        <td style={{ minWidth: 120 }}>
+                          <select
+                            aria-label={`${workspace.name}的默认小组`}
+                            className="select"
+                            value={workspace.defaultGroupId ?? ""}
+                            disabled={workspaceSaving}
+                            onChange={(event) => void setWorkspaceDefaultGroup(workspace.id, event.target.value)}
+                          >
+                            <option value="">未设置</option>
+                            {workspace.defaultGroupId && !groups.some((group) => group.id === workspace.defaultGroupId) ? (
+                              <option value={workspace.defaultGroupId} disabled>当前小组不可用</option>
+                            ) : null}
+                            {groups.map((group) => (
+                              <option key={group.id} value={group.id}>
+                                {group.emoji} {group.name}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>
+                          <button
+                            className="ghost-button"
+                            disabled={workspaceSaving}
+                            onClick={() => void changeWorkspace("workspace.remove", { id: workspace.id }, "工作区已移除")}
+                          >
+                            移除
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {(bootstrap?.workspaces ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={6} style={{ color: "#8a8a90" }}>
+                        还没有工作区。添加 Git 仓库或普通目录后，即可把 Todo 关联到该工作区。
+                      </td>
+                    </tr>
+                  ) : null}
+                </tbody>
+              </table>
+            </div>
+            <div style={{ marginTop: 10 }}>
+              <button className="ghost-button" disabled={workspaceSaving} onClick={() => void addWorkspace()}>
+                ＋ 添加工作区
+              </button>
             </div>
           </div>
+        ) : null}
 
-          <div className="card">
-            <h3>默认值</h3>
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div>
-                <div className="field-label">默认 Agent</div>
-                <select className="select" value={defaultAgentId} onChange={(event) => setDefaultAgentId(event.target.value)}>
-                  {(bootstrap?.agents ?? []).map((agent) => (
-                    <option key={agent.id} value={agent.id}>
-                      {agent.name} · {agent.title}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <div className="field-label">默认小组</div>
-                <select className="select" value={defaultGroupId} onChange={(event) => setDefaultGroupId(event.target.value)}>
-                  {(bootstrap?.groups ?? []).map((group) => (
-                    <option key={group.id} value={group.id}>
-                      {group.emoji} {group.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <div className="field-label">路由 Agent</div>
-                <select className="select" value={routerAgentId} onChange={(event) => setRouterAgentId(event.target.value)}>
+        {section === "routing" ? (
+          <>
+            <div className="card">
+              <h3>路由 Agent</h3>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <select aria-label="路由 Agent" className="select" value={routerAgentId} onChange={(event) => setRouterAgentId(event.target.value)}>
                   {(bootstrap?.agents ?? []).map((agent) => (
                     <option key={agent.id} value={agent.id}>
                       {agent.name}
                     </option>
                   ))}
                 </select>
+                <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>
+                  {saving ? "保存中…" : "保存路由 Agent"}
+                </button>
               </div>
-              <div>
-                <div className="field-label">默认工作目录</div>
-                <select className="select" value={defaultWorkspaceId} onChange={(event) => setDefaultWorkspaceId(event.target.value)}>
-                  <option value="">临时目录</option>
-                  {(bootstrap?.workspaces ?? []).map((workspace) => (
-                    <option key={workspace.id} value={workspace.id}>
-                      {workspace.name}
-                    </option>
+            </div>
+
+            <div className="card">
+              <h3>路由规则</h3>
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>规则</th>
+                    <th>匹配</th>
+                    <th>目标小组</th>
+                    <th>优先级</th>
+                    <th>启用</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(bootstrap?.router?.rules ?? []).map((rule) => (
+                    <tr key={rule.id}>
+                      <td>{rule.name}</td>
+                      <td>
+                        {rule.matchKind} · {rule.matchValue}
+                      </td>
+                      <td>{bootstrap?.groups.find((group) => group.id === rule.groupId)?.name ?? rule.groupId}</td>
+                      <td>{rule.priority}</td>
+                      <td>{rule.enabled ? "是" : "否"}</td>
+                    </tr>
                   ))}
-                </select>
+                </tbody>
+              </table>
+              <div style={{ marginTop: 8, color: "#8a8a90", fontSize: 11 }}>
+                规则先跑，AI 只做兜底建议，最终由你确认。M1 只读展示。
               </div>
-              <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>
-                {saving ? "保存中…" : "保存默认值"}
-              </button>
+            </div>
+          </>
+        ) : null}
+
+        {section === "sources" ? (
+          <div className="card">
+            <h3>来源</h3>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {(bootstrap?.sources ?? []).map((source) => (
+                <div className="runtime-card" key={source.id}>
+                  <div className="head">
+                    {source.kind === "lark" ? "飞书" : source.kind === "github" ? "GitHub" : source.kind}
+                    <span className={`status ${source.running ? "status-ok" : source.enabled ? "status-warn" : "status-off"}`}>
+                      {source.running ? "● 运行中" : source.enabled ? "● 已配置" : "● 未启用"}
+                    </span>
+                  </div>
+                  <div className="detail">
+                    {source.name}
+                    <br />
+                    {source.detail}
+                    <br />
+                    <span style={{ color: "#6f6f76" }}>
+                      {source.eventCount} 条事件
+                      {source.lastEventAt
+                        ? ` · 最近 ${new Date(source.lastEventAt).toLocaleString()}`
+                        : " · 还没有事件"}
+                    </span>
+                  </div>
+                </div>
+              ))}
+              {(bootstrap?.sources ?? []).length === 0 ? (
+                <div style={{ color: "#8a8a90" }}>还没有来源。给 Agent 绑定飞书 Bot，或添加一个 GitHub 仓库。</div>
+              ) : null}
+            </div>
+            <div className="step-sub" style={{ marginTop: 10, lineHeight: 1.65 }}>
+              飞书复用本机 <code>lark-cli</code> 的登录态；GitHub 复用 <code>gh</code>。两个工具缺失时来源会显示为未启用，不影响本地 Todo 和会话。
             </div>
           </div>
-        </div>
-
-        <div className="card">
-          <h3>来源</h3>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {(bootstrap?.sources ?? []).map((source) => (
-              <div className="runtime-card" key={source.id}>
-                <div className="head">
-                  {source.kind === "lark" ? "飞书" : source.kind === "github" ? "GitHub" : source.kind}
-                  <span className={`status ${source.running ? "status-ok" : source.enabled ? "status-warn" : "status-off"}`}>
-                    {source.running ? "● 运行中" : source.enabled ? "● 已配置" : "● 未启用"}
-                  </span>
-                </div>
-                <div className="detail">
-                  {source.name}
-                  <br />
-                  {source.detail}
-                  <br />
-                  <span style={{ color: "#6f6f76" }}>
-                    {source.eventCount} 条事件
-                    {source.lastEventAt
-                      ? ` · 最近 ${new Date(source.lastEventAt).toLocaleString()}`
-                      : " · 还没有事件"}
-                  </span>
-                </div>
-              </div>
-            ))}
-            {(bootstrap?.sources ?? []).length === 0 ? (
-              <div style={{ color: "#8a8a90" }}>还没有来源。给 Agent 绑定飞书 Bot，或添加一个 GitHub 仓库。</div>
-            ) : null}
-          </div>
-          <div className="step-sub" style={{ marginTop: 10, lineHeight: 1.65 }}>
-            飞书复用本机 <code>lark-cli</code> 的登录态；GitHub 复用 <code>gh</code>。两个工具缺失时来源会显示为未启用，不影响本地 Todo 和会话。
-          </div>
-        </div>
-
-        <div className="card">
-          <h3>仓库</h3>
-          <table className="table">
-            <thead>
-              <tr>
-                <th>名称</th>
-                <th>路径</th>
-                <th>分支</th>
-                <th>GitHub</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {(bootstrap?.workspaces ?? []).map((workspace) => (
-                <tr key={workspace.id}>
-                  <td>{workspace.name}</td>
-                  <td style={{ color: "#9a9aa0" }}>{workspace.path}</td>
-                  <td>{workspace.defaultBranch ?? "—"}</td>
-                  <td style={{ color: "#9a9aa0" }}>{workspace.gitRemote ?? "—"}</td>
-                  <td>
-                    <button className="ghost-button" onClick={() => void removeWorkspace(workspace.id)}>
-                      移除
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {(bootstrap?.workspaces ?? []).length === 0 ? (
-                <tr>
-                  <td colSpan={5} style={{ color: "#8a8a90" }}>
-                    还没有仓库。添加后，会话会为每个 Todo 建独立 worktree。
-                  </td>
-                </tr>
-              ) : null}
-            </tbody>
-          </table>
-          <div style={{ marginTop: 10 }}>
-            <button className="ghost-button" onClick={() => void addWorkspace()}>
-              ＋ 添加仓库目录
-            </button>
-          </div>
-        </div>
-
-        <div className="card">
-          <h3>路由规则</h3>
-          <table className="table">
-            <thead>
-              <tr>
-                <th>规则</th>
-                <th>匹配</th>
-                <th>目标小组</th>
-                <th>优先级</th>
-                <th>启用</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(bootstrap?.router?.rules ?? []).map((rule) => (
-                <tr key={rule.id}>
-                  <td>{rule.name}</td>
-                  <td>
-                    {rule.matchKind} · {rule.matchValue}
-                  </td>
-                  <td>{bootstrap?.groups.find((group) => group.id === rule.groupId)?.name ?? rule.groupId}</td>
-                  <td>{rule.priority}</td>
-                  <td>{rule.enabled ? "是" : "否"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <div style={{ marginTop: 8, color: "#8a8a90", fontSize: 11 }}>
-            规则先跑，AI 只做兜底建议，最终由你确认。M1 只读展示。
-          </div>
-        </div>
-
-        <div className="card">
-          <h3>本地数据</h3>
-          <div className="kv">
-            <span className="k">数据目录</span>
-            <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <code style={{ color: "#b9b9be" }}>{bootstrap?.home}</code>
-              <button className="ghost-button" onClick={() => bootstrap && window.agenta?.openPath(bootstrap.home)}>
-                打开
-              </button>
-            </span>
-            <span className="k">版本</span>
-            <span>{bootstrap?.appVersion}</span>
-            <span className="k">连接</span>
-            <span>agentad · 127.0.0.1</span>
-          </div>
-          <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-            <button className="ghost-button" onClick={() => void seedDemo()}>
-              载入演示数据
-            </button>
-            <button className="ghost-button danger" onClick={() => setConfirmReset(true)}>
-              重置本地数据…
-            </button>
-          </div>
-        </div>
+        ) : null}
       </div>
 
-      {confirmReset ? (
+      {section === "general" && confirmReset ? (
         <Modal
           title="重置本地数据"
           onClose={() => setConfirmReset(false)}

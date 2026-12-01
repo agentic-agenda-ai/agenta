@@ -13,6 +13,7 @@
 | 日历 | 不联动 |
 | 配置 | **全部可配置**；首次启动只需选运行时、模型、思考强度，就能开始对话和建 Todo；高级功能按需再配 |
 | 概念 | 去掉 v2 里的"领域"；**Agent 和小组是多对多关系** |
+| 导航 | **以 Todo 的生命周期为主**。收件箱分拣输入，Todo 追踪执行和验收，设置管理小组、工作区和路由。 |
 
 ---
 
@@ -29,7 +30,9 @@
 | **小组（Workgroup）** | 一组 Agent 加一套协作规则 | 组长（必须有一个）、成员、**小组授予的 skill**、可访问的仓库、并发和预算、工作规则 |
 | **成员关系（Membership）** | Agent 和小组之间的多对多关联 | 角色（组长 / 成员）、在这个小组里的职责说明、可选的额外 skill |
 | **路由** | 一个**角色**，交给某个 Agent 担任，再加上一组规则 | 路由 Agent（默认是"助手"）、规则列表（来源/仓库/关键词 → 小组） |
-| **Todo / Workspace / Session** | 同 v2：Todo 是要做成什么事，Workspace 是在哪儿做，Session 是哪个 Agent 怎么做的 | Todo 可以指定负责的小组；未归档会话可以升级成 Todo |
+| **Todo** | 要做成什么事，怎样才算完成 | 状态、完成标准、负责小组、执行 Agent，可关联一个或多个工作区 |
+| **工作区（Workspace）** | Todo 在哪里做，可以是 Git 仓库或普通目录 | 路径、可选的默认小组 |
+| **会话（Session）** | 某个 Agent 的一次对话和执行记录 | 可以关联一个 Todo，也可以先独立对话，再升级成 Todo |
 
 ### 1.2 三条合并规则
 
@@ -50,10 +53,11 @@ erDiagram
   GROUP }o--o{ SKILL : "granted skills"
   GROUP }o--o{ WORKSPACE : "allowed repos"
   ROUTER_ROLE }o--|| AGENT : "played by"
-  GROUP ||--o{ TODO : "owns"
+  GROUP |o--o{ TODO : "负责"
+  GROUP |o--o{ WORKSPACE : "默认接单"
   TODO }o--o{ WORKSPACE : "works in"
-  TODO ||--o{ SESSION : "tracked by"
-  MEMBERSHIP ||--o{ SESSION : "executes as"
+  TODO |o--o{ SESSION : "记录执行"
+  MEMBERSHIP |o--o{ SESSION : "以此身份执行"
 
   MEMBERSHIP {
     string role "lead | member"
@@ -155,7 +159,7 @@ Agent 在 worktree（独立的分支和目录）里改代码，改完之后，�
 | 层级 | 用户做什么 | 系统自动做什么 |
 |---|---|---|
 | **L0 首次启动（30 秒）** | 选运行时（自动检测本机已装、已登录的）、模型、思考强度；工作目录可选 | 创建 Agent「助手」、小组「默认组」（助手任组长）、路由由助手担任 → **直接进入主界面，可以对话，也可以按 ⌥Space 录入 Todo** |
-| **L1 加仓库** | 第一次建需要改代码的 Todo 时，弹出"选择仓库" | 记住这个 Workspace；之后每个 Todo 自动建 worktree |
+| **L1 加工作区** | 新建 Todo 时选择或添加仓库、普通目录。可在「设置 → 工作区」给它选默认小组。 | 记住路径。Git 仓库中的 Todo 在独立 worktree 中执行。 |
 | **L2 加 Agent** | 在 Agent 库里新建，比如"快手：DSH flash" | 录入 Todo 时，"交给谁"里多一个选项 |
 | **L3 建小组** | 新建小组，从 Agent 库里拉人，设置组长和小组 skill；**也可以从模板一键创建**（推理优化组、工程组、On-call 组），模板会根据本机可用的运行时自动填好模型 | 路由的 AI 推荐会开始考虑这个小组 |
 | **L4 来源与 Bot** | 给某个 Agent 绑飞书 Bot；打开"@我进收件箱"；接入 GitHub | Bot 长连接、定时拉取 |
@@ -169,10 +173,39 @@ Agent 在 worktree（独立的分支和目录）里改代码，改完之后，�
 
 ---
 
-## 3. Todo 工作流与界面（沿用 v2）
+## 3. Todo 工作流与界面
 
-- Todo、Workspace、Session 三者分开管理；未归档会话可以随时升级成 Todo；每个 Todo 在每个仓库里有自己的 worktree，所以同一个仓库里的多个 Todo 可以并行。
-- 界面采用三栏加一个可收起的右侧面板：侧边栏（收件箱、**需要我**、今天、全部、未归档会话、小组、仓库、机器）、Todo 列表、Todo 详情、会话检查器。
+### 3.1 一条 Todo 从录入到完成
+
+| 阶段 | 用户怎么做 |
+|---|---|
+| **录入** | 在收件箱决定是否把外部输入转为 Todo，也可以直接新建 Todo。 |
+| **安排** | 写清完成标准，按需设置时间、工作区和负责小组。已有明确安排时，Todo 进入待开始。 |
+| **执行** | Agent 开始执行时，未安排或待开始的 Todo 转为进行中。从详情查看计划、Agent 对话和变更。一个 Todo 可以有多次会话。Git 仓库中的并行 Todo 各用自己的 worktree。 |
+| **需要我** | 在「需要我」找到等审批、补充信息、解除阻塞或验收的 Todo。可以在执行过程中多次回来处理。 |
+| **完成** | 验收后标记完成，在原 Todo 查看产出和会话记录。 |
+
+主窗口由左栏、Todo 列表、Todo 详情和会话检查器组成。
+
+- 左栏放「收件箱」「Todo」和「设置」。「Todo」下有「需要我」「全部 Todo」，也可以固定常用工作区和小组。本机与执行节点状态显示在栏底。
+- Todo 列表支持阶段、今天到期、工作区、小组和标签筛选。列表、四象限和看板共用筛选结果。「全部 Todo」包含已完成的 Todo，归档后从该视图移出。
+- Agent 库、小组、路由规则、工作区和来源均从设置进入。小组配置负责成员与可访问的工作区。
+- Todo 的会话从 Todo 详情打开。快速录入的「只开个会话」用于先聊几句，「独立会话」可打开已有独立对话。升级后，同一个会话连同原有记录挂到新 Todo 下。
+
+### 3.2 从小组或工作区新建
+
+| 入口 | 新建表单自动带入 |
+|---|---|
+| **小组筛选或快捷入口** | 当前小组。需要在某个目录执行时，再选工作区。 |
+| **工作区筛选或快捷入口** | 当前工作区及其默认小组。没有配置默认小组时，可手动选择或留空。 |
+| **同时选中小组和工作区** | 当前小组和工作区。用户在表单里的选择优先。 |
+
+工作区的默认小组用于新建时预填。允许访问哪些工作区由小组权限决定。改默认小组只影响以后使用该默认值的新建表单。Todo 保存自己的小组和工作区后，「只创建」保存任务，「创建并开始」启动执行。启动 Todo 会话时使用保存的工作区和小组，有明确指定的执行 Agent 时沿用该选择，否则使用组长。未绑定工作区的 Todo 可以使用小组有权访问的默认工作目录，也可以在临时目录中执行。
+
+### 3.3 历史设计稿
+
+这些设计稿记录了初版布局，当前侧栏和新建行为按上文执行。
+
 - 设计稿：
   - [主窗口](/Users/bytedance/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/1792318d-d774-4c8a-b2e0-9cf664982cfa/mockups/main.png)
   - [快速录入](/Users/bytedance/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/1792318d-d774-4c8a-b2e0-9cf664982cfa/mockups/capture.png)
@@ -291,7 +324,7 @@ agenta/
 |---|---|---|
 | **M0 技术验证** | ① Rust 分别驱动 codex app-server（复用其协议类型）、`dsh acp`、`antigravity acp`：启动、流式输出、审批、中断、恢复；② 每个 Agent 专属配置目录隔离 skill，并验证登录凭证能否共享；③ `lark-cli` 子进程收消息 + Rust 发卡片；④ Electron ↔ agentad 的 WebSocket 骨架 | 三个运行时的"能力矩阵"填完；3 篇 ADR；录好真实会话作为回放用例 |
 | **M1 端到端骨架** | agentad 支持 Todo 增删改查、启动会话、事件流、SQLite；Electron 三栏雏形；**L0 首次启动**；和默认 Agent 对话 | 首次启动选好 Codex → 和助手对话 → 手动建 Todo → Codex 在 worktree 里改代码 → 界面实时看到 → 标记完成 |
-| **M2 Todo 可日用** | 收件箱 / 需要我 / 今天；Workspace 与 worktree；**diff 审阅，合并或提 PR**；未归档会话及升级成 Todo；⌥Space 快速录入；菜单栏计数；重启后能恢复 | 见下方切换标准 |
+| **M2 Todo 可日用** | 收件箱 / 需要我 / Todo 筛选；从小组或工作区新建；Workspace 与 worktree；**diff 审阅，合并或提 PR**；独立会话及升级成 Todo；⌥Space 快速录入；菜单栏计数；重启后能恢复 | 见下方切换标准 |
 | **★ 切换到 Agenta 开发 Agenta** | **M2 完成后**。此前用 T3 Code 开发；此后 Agenta 的需求、bug 一律作为 Todo 录入 Agenta，由 Agenta 驱动 Codex、DSH、Antigravity 来完成，T3 Code 只作为后备 | 切换标准：① 能并行 3 个以上 Todo，互不干扰；② 能在 App 里审 diff 并合并；③ 重启 agentad 不丢状态、不重复执行；④ 连续一周日常使用，没有阻塞性问题 |
 | **M3 Agent 与小组** | Agent 库、小组（多对多）、模板、组长 MCP 工具（delegate / check / steer / accept / ask_user / report）、看门狗、skill 物化、路由规则 | 用模板一键建"推理优化组"，完整跑完一个"调研 + 改代码 + 等我批准"的 Todo |
 | **M4 飞书与 GitHub** | Agent 绑定 Bot、私聊 Bot 派活、我 @我自己、别人 @我进收件箱、卡片回写、在飞书卡片上批准；GitHub 指派的 Issue 和 review 请求 | 手机上在飞书里私聊 Bot 建 Todo，在卡片上批准，最后在原话题收到结论 |

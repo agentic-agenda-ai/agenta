@@ -19,8 +19,8 @@ export function GroupsView() {
     <div className="page">
       <div className="page-header">
         <div>
-          <h1>小组与路由</h1>
-          <p>小组 = 组长 + 成员 + 授予的技能 + 允许的仓库。技能取并集，权限取交集。</p>
+          <h1>小组</h1>
+          <p>小组 = 组长 + 成员 + 授予的技能 + 允许的工作区。技能取并集，权限取交集。</p>
         </div>
         <div className="spacer" />
         <button className="primary-button" onClick={() => setCreating(true)}>
@@ -127,10 +127,10 @@ export function GroupsView() {
               </div>
 
               <div className="card">
-                <h3>允许的仓库</h3>
+                <h3>允许的工作区</h3>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {selected.allowedWorkspaceIds.length === 0 ? (
-                    <span style={{ color: "#8a8a90" }}>不限制，按 Todo 的 workspace 来。</span>
+                    <span style={{ color: "#8a8a90" }}>不限制，按 Todo 的工作区 来。</span>
                   ) : (
                     selected.allowedWorkspaceIds.map((id) => {
                       const workspace = bootstrap?.workspaces.find((entry) => entry.id === id);
@@ -155,42 +155,6 @@ export function GroupsView() {
                     ))}
                   </ul>
                 )}
-              </div>
-
-              <div className="card">
-                <h3>路由规则</h3>
-                <div style={{ color: "#8a8a90", marginBottom: 8 }}>
-                  路由 Agent：{bootstrap?.agents.find((agent) => agent.id === bootstrap.router?.agentId)?.name ?? "未设置"}
-                </div>
-                <table className="table">
-                  <thead>
-                    <tr>
-                      <th>规则</th>
-                      <th>匹配</th>
-                      <th>目标</th>
-                      <th>优先级</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(bootstrap?.router?.rules ?? []).map((rule) => (
-                      <tr key={rule.id}>
-                        <td>{rule.name}</td>
-                        <td>
-                          {rule.matchKind} · {rule.matchValue}
-                        </td>
-                        <td>
-                          {bootstrap?.groups.find((group) => group.id === rule.groupId)?.name ?? rule.groupId}
-                        </td>
-                        <td>{rule.priority}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <div style={{ marginTop: 8 }}>
-                  <button className="ghost-button" onClick={() => toast("M1 暂不支持可视化编辑路由规则")}>
-                    编辑规则…
-                  </button>
-                </div>
               </div>
             </>
           )}
@@ -328,7 +292,7 @@ function CreateGroupModal({
       </div>
       {workspaces.length > 0 ? (
         <div>
-          <div className="field-label">允许的仓库</div>
+          <div className="field-label">允许的工作区</div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {workspaces.map((workspace) => (
               <button

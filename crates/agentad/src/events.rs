@@ -64,6 +64,13 @@ async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()
         session.last_event_at = Some(event.created_at);
         session.updated_at = Utc::now();
         state.store.save_session(&session).await?;
+        if event.kind == SessionEventKind::Status && session.status == SessionStatus::Running {
+            if let Some(todo_id) = &session.todo_id {
+                if let Some(todo) = state.store.mark_todo_started(todo_id).await? {
+                    state.broadcast(ServerEvent::TodoUpserted { todo });
+                }
+            }
+        }
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
         });

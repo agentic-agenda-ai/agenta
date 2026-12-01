@@ -211,6 +211,7 @@ pub async fn workspace_from_path(path: &str, store: &Store) -> Result<Workspace>
         },
         git_remote,
         default_branch,
+        default_group_id: None,
         created_at: Utc::now(),
     })
 }
@@ -254,11 +255,12 @@ pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo
             settings.default_group_id.clone()
         }
     });
+    todo.assignee_is_explicit = params.assignee_agent_id.is_some();
     todo.assignee_agent_id = params.assignee_agent_id.or_else(|| {
-        if todo.status == TodoStatus::Unscheduled {
-            None
-        } else {
+        if todo.group_id.is_none() && todo.status != TodoStatus::Unscheduled {
             settings.default_agent_id.clone()
+        } else {
+            None
         }
     });
     todo.workspace_ids = params.workspace_ids.unwrap_or_default();
@@ -407,7 +409,12 @@ pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo
     }
     if params.clear_assignee.unwrap_or(false) {
         todo.assignee_agent_id = None;
+        todo.assignee_is_explicit = false;
     } else if let Some(agent_id) = params.assignee_agent_id {
+        // The editor can resend the existing value when changing other fields.
+        if todo.assignee_agent_id.as_ref() != Some(&agent_id) {
+            todo.assignee_is_explicit = true;
+        }
         todo.assignee_agent_id = Some(agent_id);
     }
     if let Some(workspace_ids) = params.workspace_ids {
@@ -536,8 +543,6 @@ pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Res
                     .and_then(|suggestion| suggestion.group_id.clone())
             });
             todo.status = TodoStatus::Ready;
-            let settings = store.settings("").await?;
-            todo.assignee_agent_id = settings.default_agent_id.clone();
             store.save_todo(&todo).await?;
             item.status = InboxStatus::Converted;
             item.todo_id = Some(todo.id);

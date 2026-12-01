@@ -10,12 +10,14 @@ interface AgentaBadges {
 type AgentaOpenTarget = {
   view: "needs_me" | "inbox" | "sessions";
   sessionId?: string;
+  sessionMode?: "standalone" | "running";
 };
 
 interface AgentaBridge {
   getPort(): Promise<number>;
   isCapture(): Promise<boolean>;
   closeCapture(): void;
+  openStandaloneSessions(sessionId?: string): void;
   toggleCapture(): void;
   isCaptureVisible(): Promise<boolean>;
   notifyCreated(todoId: string): void;

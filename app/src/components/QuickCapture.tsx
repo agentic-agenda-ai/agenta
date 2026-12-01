@@ -1,14 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Group, Todo, TriageSuggestion } from "../protocol";
+import type { Session, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { dueLabel, quadrantLabel } from "../lib/format";
-
-type Target = "self" | "chat" | string;
 
 function stripPrefix(text: string): string {
   return text
     .replace(/^帮我做[：:\s]*/, "")
     .replace(/^记一下[：:\s]*/, "")
+    .replace(/^只开个会话[：:\s]*/, "")
     .replace(/^帮我[：:\s]*/, "")
     .trim();
 }
@@ -57,26 +56,55 @@ function parseDue(text: string): string | null {
 
 export function QuickCapture({
   standalone = false,
+  mode = "capture",
+  workspaceId: initialWorkspaceId = "",
+  groupId: initialGroupId,
   onClose,
   onCreated,
+  onOpenSessions,
 }: {
   standalone?: boolean;
+  mode?: "todo" | "capture";
+  workspaceId?: string;
+  groupId?: string;
   onClose?: () => void;
   onCreated?: (todo: Todo) => void;
+  onOpenSessions?: (sessionId?: string) => void;
 }) {
-  const { bootstrap, rpc, toast } = useApp();
+  const { bootstrap, rpc, refresh, toast } = useApp();
   const groups = bootstrap?.groups ?? [];
-  const defaultGroupId = bootstrap?.settings.defaultGroupId ?? null;
+  const workspaces = bootstrap?.workspaces ?? [];
   const [text, setText] = useState("");
   const [doneWhen, setDoneWhen] = useState("");
   const [doneWhenEdited, setDoneWhenEdited] = useState(false);
-  const [target, setTarget] = useState<Target>(defaultGroupId ?? "self");
-  const [suggestion, setSuggestion] = useState<TriageSuggestion | null>(null);
+  const [workspaceId, setWorkspaceId] = useState(initialWorkspaceId);
+  const [groupChoice, setGroupChoice] = useState(initialGroupId);
+  const [triage, setTriage] = useState<{ text: string; suggestion: TriageSuggestion } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const textarea = useRef<HTMLTextAreaElement | null>(null);
 
-  const title = useMemo(() => stripPrefix(text) || text.trim(), [text]);
+  const suggestion = triage?.text === text ? triage.suggestion : undefined;
+  const strippedText = stripPrefix(text.trim());
+  const title = strippedText || text.trim();
   const isNote = /^记一下/.test(text.trim());
+  const workspace = workspaces.find((entry) => entry.id === workspaceId);
+  const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
+  const suggestedGroupId = workspaceId
+    ? workspace?.defaultGroupId
+    : isNote ? null : suggestion?.groupId ?? bootstrap?.settings.defaultGroupId;
+  const wantsChat = mode === "capture" && /^只开个会话/.test(text.trim());
+  const target = groupChoice ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
+  const chat = target === "chat";
+  const groupId = chat || !target ? null : target;
+  const targetGroup = groups.find((group) => group.id === groupId);
+  const allowsWorkspace = (group: (typeof groups)[number], id: string) =>
+    group.allowedWorkspaceIds.length === 0 || group.allowedWorkspaceIds.includes(id);
+  const canUseWorkspace = (group: (typeof groups)[number]) =>
+    !workspaceId || allowsWorkspace(group, workspaceId);
+  const useDefaultDirectory = defaultDirectory && (!targetGroup || allowsWorkspace(targetGroup, defaultDirectory.id));
+  const invalidGroup = !!groupId && (!targetGroup || !canUseWorkspace(targetGroup));
+  const canCreate = !invalidGroup && (chat || !!title) && !submitting;
+  const canStart = !!groupId && !isNote;
   const due = useMemo(() => parseDue(text), [text]);
 
   useEffect(() => {
@@ -89,63 +117,94 @@ export function QuickCapture({
   }, []);
 
   useEffect(() => {
-    if (!doneWhenEdited && title) {
-      setDoneWhen(draftDoneWhen(title));
-    }
+    if (!doneWhenEdited) setDoneWhen(title ? draftDoneWhen(title) : "");
   }, [title, doneWhenEdited]);
 
   useEffect(() => {
-    if (text.trim().length < 2) {
-      setSuggestion(null);
-      return;
-    }
+    if (text.trim().length < 2 || chat) return;
+    let cancelled = false;
     const handle = window.setTimeout(async () => {
       try {
         const result = await rpc<TriageSuggestion>("router.suggest", { text });
-        setSuggestion(result);
-        if (result.groupId && target === defaultGroupId) {
-          setTarget(result.groupId);
-        }
+        if (!cancelled) setTriage({ text, suggestion: result });
       } catch {
-        // router.suggest is best-effort
+        // RPC failures are shown by useApp.
       }
-    }, 350);
-    return () => window.clearTimeout(handle);
-  }, [text, rpc]);
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [text, rpc, chat]);
 
   function close() {
     if (standalone) window.agenta?.closeCapture();
     onClose?.();
   }
 
-  async function create(start: boolean) {
-    if (!title || submitting) return;
+  function resetDraft() {
+    setText("");
+    setDoneWhenEdited(false);
+    setWorkspaceId(initialWorkspaceId);
+    setGroupChoice(initialGroupId);
+    setTriage(null);
+  }
+
+  function openSessions(sessionId?: string) {
+    if (standalone) window.agenta?.openStandaloneSessions(sessionId);
+    else onOpenSessions?.(sessionId);
+    close();
+  }
+
+  async function addWorkspace() {
     setSubmitting(true);
     try {
-      if (target === "chat") {
-        await rpc("session.create", {
-          title,
-          groupId: defaultGroupId,
+      const path = await window.agenta?.pickDirectory();
+      if (!path) return;
+      const added = await rpc<Workspace>("workspace.add", { path, name: null });
+      await refresh();
+      setWorkspaceId(added.id);
+    } catch {
+      // RPC failures are shown by useApp.
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function create(start: boolean) {
+    if (!canCreate) return;
+    setSubmitting(true);
+    try {
+      if (chat) {
+        const session = await rpc<Session>("session.create", {
+          title: strippedText || "新会话",
+          workspaceId: workspaceId || null,
         });
-        toast("会话已创建", "success");
-        close();
+        if (strippedText) {
+          try {
+            await rpc("session.send", { sessionId: session.id, text: strippedText });
+          } catch {
+            // The session already exists and can be opened to retry.
+          }
+        }
+        resetDraft();
+        openSessions(session.id);
         return;
       }
-      const groupId = target === "self" || isNote ? null : target;
       const todo = await rpc<Todo>("todo.create", {
         title,
         description: text.trim(),
         doneWhen: doneWhen.trim() || null,
-        status: isNote || target === "self" ? "unscheduled" : "ready",
+        status: canStart ? "ready" : "unscheduled",
         priority: suggestion?.priority ?? "medium",
         quadrant: suggestion?.quadrant ?? "not_urgent_important",
         dueAt: due,
         groupId,
         assigneeAgentId: null,
-        workspaceIds: null,
+        workspaceIds: workspaceId ? [workspaceId] : [],
         source: {
-          kind: "capture",
-          label: "快速录入",
+          kind: mode === "todo" ? "manual" : "capture",
+          label: mode === "todo" ? "手动" : "快速录入",
           url: null,
           externalId: null,
           detail: null,
@@ -153,22 +212,29 @@ export function QuickCapture({
         tags: null,
         parentId: null,
       });
+      if (start && canStart) {
+        try {
+          await rpc("session.create", { todoId: todo.id });
+          toast("已创建并开始", "success");
+        } catch {
+          toast("Todo 已创建，可在详情里重试启动", "info");
+        }
+      } else {
+        toast("Todo 已创建", "success");
+      }
+      resetDraft();
       onCreated?.(todo);
       if (standalone) window.agenta?.notifyCreated(todo.id);
-      if (start && !isNote && target !== "self") {
-        await rpc("session.create", { todoId: todo.id });
-      }
-      toast(start ? "已创建并开始" : "已记下", "success");
-      window.agenta?.focusMain();
       close();
     } catch {
-      // errors are surfaced by the rpc wrapper
+      // RPC failures are shown by useApp.
     } finally {
       setSubmitting(false);
     }
   }
 
   function onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing) return;
     if (event.key === "Escape") {
       event.preventDefault();
       close();
@@ -180,123 +246,102 @@ export function QuickCapture({
     }
   }
 
-  const groupOptions: Group[] = groups;
-
   return (
     <div className="capture-panel">
       <div className="capture-input">
-        <span className="plus">＋</span>
+        <span className="plus" aria-hidden="true">＋</span>
         <textarea
           ref={textarea}
           value={text}
+          disabled={submitting}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={onKeyDown}
-          placeholder="说点什么：帮我做 X / 记一下 X / 只开个会话…"
+          aria-label={chat ? "第一条消息" : "Todo 内容"}
+          placeholder={mode === "todo" ? "想完成什么？" : "帮我做 X / 记一下 X / 只开个会话…"}
           rows={2}
         />
       </div>
       <div className="capture-body">
-        <div className="capture-fields">
-          <div className="capture-field ai">
-            <b>交给</b>
-            {target === "self"
-              ? "我自己"
-              : target === "chat"
-                ? "只开会话"
-                : groupOptions.find((group) => group.id === target)?.name ?? "默认组"}
-          </div>
-          <div className="capture-field ai">
-            <b>优先级</b>
-            {suggestion?.priority === "high"
-              ? "高"
-              : suggestion?.priority === "urgent"
-                ? "紧急"
-                : "中"}
-          </div>
-          <div className="capture-field ai">
-            <b>象限</b>
-            {quadrantLabel[suggestion?.quadrant ?? "not_urgent_important"]}
-          </div>
-          <div className="capture-field">
-            <b>截止</b>
-            {due ? dueLabel(due) : "未设置"}
-          </div>
-          <div className="capture-field">
-            <b>机器</b>
-            本机（自动）
-          </div>
-        </div>
-
-        <div>
-          <div className="field-label" style={{ marginBottom: 4 }}>
-            完成标准（可以直接改）
-          </div>
-          <textarea
-            className="textarea"
-            style={{ minHeight: 54 }}
-            value={doneWhen}
-            onChange={(event) => {
-              setDoneWhen(event.target.value);
-              setDoneWhenEdited(true);
-            }}
-            placeholder="怎样算做完？"
-          />
-        </div>
-
-        <div>
-          <div className="field-label" style={{ marginBottom: 6 }}>
-            交给谁
-          </div>
-          <div className="capture-options">
-            <button
-              className={`capture-option${target === "self" ? " active" : ""}`}
-              onClick={() => setTarget("self")}
-            >
-              <div className="title">🙋 我自己</div>
-              <div className="desc">只记下来，不派活</div>
+        <div className="capture-context">
+          <label>
+            <span className="field-label">工作区</span>
+            <select className="select" value={workspaceId} disabled={submitting}
+              onChange={(event) => setWorkspaceId(event.target.value)}>
+              <option value="">{useDefaultDirectory ? "默认工作目录 · " + defaultDirectory.name : "临时目录"}</option>
+              {workspaces.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+            </select>
+          </label>
+          <label>
+            <span className="field-label">交给谁</span>
+            <select className="select" value={target} disabled={submitting}
+              onChange={(event) => setGroupChoice(event.target.value)}>
+              <option value="">未分配</option>
+              {groups.map((group) => (
+                <option key={group.id} value={group.id} disabled={!canUseWorkspace(group)}>
+                  {group.name}{workspace?.defaultGroupId === group.id ? " · 工作区默认" : ""}
+                </option>
+              ))}
+              {mode === "capture" ? <option value="chat">只开个会话</option> : null}
+            </select>
+          </label>
+          {window.agenta?.pickDirectory ? (
+            <button className="ghost-button" disabled={submitting} onClick={() => void addWorkspace()}>
+              ＋ 添加工作区
             </button>
-            {groupOptions.slice(0, 2).map((group) => (
-              <button
-                key={group.id}
-                className={`capture-option${target === group.id ? " active" : ""}`}
-                onClick={() => setTarget(group.id)}
-              >
-                <div className="title">
-                  {group.emoji} {group.name}
-                </div>
-                <div className="desc">
-                  {group.id === suggestion?.groupId ? "推荐 · " : ""}
-                  组长判断要不要拆
-                </div>
-              </button>
-            ))}
-            <button
-              className={`capture-option${target === "chat" ? " active" : ""}`}
-              onClick={() => setTarget("chat")}
-            >
-              <div className="title">💬 只开个会话</div>
-              <div className="desc">先聊聊，不建 Todo</div>
-            </button>
-          </div>
+          ) : null}
+          {invalidGroup ? (
+            <p className="capture-error" role="alert">当前小组无法使用这个工作区，请更换小组或工作区。</p>
+          ) : null}
         </div>
+        {!chat ? (
+          <>
+            <div className="capture-fields">
+              <div className="capture-field ai">
+                <b>优先级</b>
+                {suggestion?.priority === "high" ? "高" : suggestion?.priority === "urgent" ? "紧急" : "中"}
+              </div>
+              <div className="capture-field ai">
+                <b>象限</b>
+                {quadrantLabel[suggestion?.quadrant ?? "not_urgent_important"]}
+              </div>
+              <div className="capture-field">
+                <b>截止</b>
+                {due ? dueLabel(due) : "未设置"}
+              </div>
+            </div>
+            <label>
+              <span className="field-label">完成标准</span>
+              <textarea
+                className="textarea"
+                style={{ minHeight: 54 }}
+                disabled={submitting}
+                value={doneWhen}
+                onChange={(event) => {
+                  setDoneWhen(event.target.value);
+                  setDoneWhenEdited(true);
+                }}
+                placeholder="怎样算做完？"
+              />
+            </label>
+          </>
+        ) : null}
       </div>
       <div className="capture-footer">
-        <span className="kbd">⇥</span> 切换字段
-        <span className="kbd">⌘↩</span> 创建并开始
-        <span className="kbd">↩</span> 只创建
-        <button
-          className="primary-button"
-          disabled={!title || submitting}
-          onClick={() => void create(true)}
-        >
-          {submitting
-            ? "创建中…"
-            : target === "chat"
-              ? "创建会话"
-              : isNote
-                ? "记下来"
-                : "创建并开始"}
-        </button>
+        {mode === "capture" ? (
+          <button className="ghost-button" disabled={submitting} onClick={() => openSessions()}>
+            独立会话
+          </button>
+        ) : null}
+        <div className="capture-actions">
+          {!chat && canStart ? (
+            <button className="ghost-button" disabled={!canCreate} onClick={() => void create(false)}>
+              只创建
+            </button>
+          ) : null}
+          <button className="primary-button" disabled={!canCreate} onClick={() => void create(true)}>
+            {submitting ? "创建中…" : chat ? "开始对话" : canStart ? "创建并开始" : "只创建"}
+          </button>
+        </div>
       </div>
     </div>
   );
