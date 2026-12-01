@@ -1086,6 +1086,8 @@ pub struct SessionDiff {
     pub github: bool,
     pub gh_available: bool,
     pub clean: bool,
+    #[serde(default)]
+    pub has_commits: bool,
     pub status: String,
     pub stat: String,
     pub diff: String,

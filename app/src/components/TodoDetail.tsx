@@ -306,7 +306,7 @@ export function TodoDetail({
           会话 {sessions.length > 0 ? `· ${sessions.length}` : ""}
         </button>
         <button className={`tab${tab === "diff" ? " active" : ""}`} onClick={() => setTab("diff")}>
-          变更 {diff && !diff.clean ? "·" : ""}
+          变更 {diff && (!diff.clean || diff.hasCommits) ? "·" : ""}
         </button>
       </div>
 
@@ -538,8 +538,11 @@ export function TodoDetail({
                         ? `${diff.github ? "GitHub" : "其他远端"} · ${diff.ghAvailable ? "gh 已安装" : "gh 未安装"}`
                         : "本地仓库"}
                     </span>
-                    <span className="k">状态</span>
-                    <span>{diff.clean ? "没有未提交变更" : "有未提交变更"}</span>
+                    <span className="k">工作树</span>
+                    <span>
+                      {diff.clean ? "没有未提交变更" : "有未提交变更"}
+                      {diff.hasCommits ? " · 分支包含待交付的提交" : ""}
+                    </span>
                   </div>
                   <div className="step-sub" title={diff.path} style={{ marginTop: 8 }}>
                     {diff.path}
@@ -558,7 +561,7 @@ export function TodoDetail({
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button
                     className="primary-button"
-                    disabled={diff.clean || finishing}
+                    disabled={(diff.clean && !diff.hasCommits) || finishing}
                     onClick={() => setConfirmMerge(true)}
                   >
                     {finishing

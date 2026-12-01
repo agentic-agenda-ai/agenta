@@ -110,9 +110,8 @@ impl WorktreeManager {
 
     /// Review the changes a session made in its worktree.
     ///
-    /// `git diff HEAD` covers staged and unstaged tracked changes. Untracked
-    /// files are appended with `--no-index` so a brand-new file is reviewable
-    /// before the first commit.
+    /// Compare with the branch's merge base so committed and uncommitted
+    /// changes are both reviewable. Untracked files are appended separately.
     pub async fn diff(
         &self,
         session: &Session,
@@ -132,11 +131,29 @@ impl WorktreeManager {
             .unwrap_or_default();
         let clean = status.trim().is_empty();
 
-        let mut stat = git_ok(cwd, &["diff", "--stat", "HEAD"])
+        let base_branch = match workspace {
+            Some(workspace) if workspace.kind == WorkspaceKind::Repo => {
+                workspace_base(workspace).await.ok()
+            }
+            _ => None,
+        };
+        let head = git_ok(cwd, &["rev-parse", "--verify", "HEAD"]).await.ok();
+        let merge_base = match base_branch.as_deref() {
+            Some(base) => git_ok(cwd, &["merge-base", "HEAD", &format!("refs/heads/{base}")])
+                .await
+                .ok(),
+            None => None,
+        };
+        let has_commits = merge_base.is_some() && merge_base != head;
+        let comparison = merge_base.as_deref().or(head.as_deref()).unwrap_or("HEAD");
+
+        let mut stat = git_ok(cwd, &["diff", "--stat", comparison, "--"])
             .await
             .unwrap_or_default();
-        let mut diff = git_ok(cwd, &["diff", "HEAD"]).await.unwrap_or_default();
-        if stat.is_empty() && diff.is_empty() {
+        let mut diff = git_ok(cwd, &["diff", comparison, "--"])
+            .await
+            .unwrap_or_default();
+        if head.is_none() {
             // Empty repository: no HEAD yet.
             stat = git_ok(cwd, &["diff", "--stat"]).await.unwrap_or_default();
             diff = git_ok(cwd, &["diff"]).await.unwrap_or_default();
@@ -177,11 +194,12 @@ impl WorktreeManager {
             session_id: session.id.clone(),
             path: path.to_string(),
             branch: session.branch.clone(),
-            base_branch: workspace.and_then(|workspace| workspace.default_branch.clone()),
+            base_branch,
             remote,
             github,
             gh_available,
             clean,
+            has_commits,
             status,
             stat,
             diff,
@@ -229,10 +247,7 @@ impl WorktreeManager {
         }
 
         let repo = Path::new(&workspace.path);
-        let base = match workspace.default_branch.clone() {
-            Some(base) => base,
-            None => git_ok(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await?,
-        };
+        let base = workspace_base(workspace).await?;
 
         let remote = match workspace.git_remote.clone() {
             Some(remote) => Some(remote),
@@ -448,6 +463,19 @@ async fn remote_url(repo: &Path) -> Option<String> {
         .ok()
         .map(|remote| remote.trim().to_string())
         .filter(|remote| !remote.is_empty())
+}
+
+async fn workspace_base(workspace: &Workspace) -> Result<String> {
+    match workspace.default_branch.clone() {
+        Some(base) => Ok(base),
+        None => {
+            git_ok(
+                Path::new(&workspace.path),
+                &["rev-parse", "--abbrev-ref", "HEAD"],
+            )
+            .await
+        }
+    }
 }
 
 fn is_github_remote(remote: &str) -> bool {
@@ -952,7 +980,27 @@ mod tests {
 
         let diff = manager.diff(&session, Some(&workspace)).await.unwrap();
         assert!(!diff.clean);
+        assert!(!diff.has_commits);
         assert!(diff.diff.contains("new.txt"));
+        assert!(diff.diff.contains("+new"));
+
+        // A failed merge can leave the worktree committed. It must still be
+        // reviewable and eligible for a retry after the base becomes clean.
+        let local_draft = repo.join("local-draft.txt");
+        tokio::fs::write(&local_draft, "base checkout only\n")
+            .await
+            .unwrap();
+        let error = manager
+            .finish(&session, &workspace, Some(&todo))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("主仓库有未提交改动"));
+        tokio::fs::remove_file(local_draft).await.unwrap();
+
+        let diff = manager.diff(&session, Some(&workspace)).await.unwrap();
+        assert!(diff.clean);
+        assert!(diff.has_commits);
+        assert!(diff.stat.contains("new.txt"));
         assert!(diff.diff.contains("+new"));
 
         let result = manager
@@ -963,6 +1011,10 @@ mod tests {
         assert_eq!(result.mode, "merge");
         assert!(!result.pushed);
         assert!(repo.join("new.txt").exists());
+        let merged_diff = manager.diff(&session, Some(&workspace)).await.unwrap();
+        assert!(merged_diff.clean);
+        assert!(!merged_diff.has_commits);
+        assert!(merged_diff.diff.is_empty());
 
         tokio::fs::remove_dir_all(&root).await.ok();
     }
