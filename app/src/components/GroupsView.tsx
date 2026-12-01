@@ -4,6 +4,7 @@ import type { CreateGroupParams, Group, UpdateGroupParams } from "../protocol";
 import { useApp } from "../state";
 import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
 import { SkillPicker } from "./SkillPicker";
+import { SettingsPage } from "./SettingsPage";
 import { Avatar, EmptyState, Modal } from "./ui";
 
 export function GroupsView() {
@@ -21,120 +22,105 @@ export function GroupsView() {
   const lead = bootstrap?.agents.find((agent) => agent.id === selected?.leadAgentId);
 
   return (
-    <div className="page">
-      <div className="page-header">
-        <div>
-          <h1>{t("小组")}</h1>
-          <p>{t("小组 = 组长 + 成员 + 授予的技能 + 允许的工作区。技能取并集，权限取交集。")}</p>
-        </div>
-        <div className="spacer" />
+    <>
+      <SettingsPage title={t("小组")} action={
         <button className="primary-button" onClick={() => setCreating(true)}>
           {t("＋ 新建小组")}
         </button>
-      </div>
-      <div className="group-layout">
-        <div className="group-side">
-          <div className="section">{t("小组 ·") + " "} {groups.length}</div>
-          {groups.map((group) => (
-            <button
-              key={group.id}
-              className={`group-row${selected?.id === group.id ? " active" : ""}`}
-              onClick={() => setSelectedId(group.id)}
-            >
-              <span style={{ fontSize: "1.44rem" }}>{group.emoji}</span>
-              <div style={{ minWidth: 0 }}>
-                <div className="name">{group.name}</div>
-                <div className="sub">
-                  {(bootstrap?.memberships ?? []).filter((entry) => entry.groupId === group.id).length} {" " + t("人")}
-                </div>
-              </div>
-            </button>
-          ))}
-        </div>
-        <div className="group-detail">
-          {!selected ? (
-            <EmptyState icon="👥" title={t("还没有小组")}>
-              {t("完成 onboarding 后会自动创建一个默认组。")}
-            </EmptyState>
-          ) : (
-            <>
-              <div className="detail-title-row">
-                <span style={{ fontSize: "2.4rem" }}>{selected.emoji}</span>
-                <div style={{ flex: 1 }}>
-                  <h2>{selected.name}</h2>
-                  <div className="sub">{selected.description || t("没有描述")}</div>
-                </div>
-                <span className="chip dim">{memberships.length} {" " + t("位成员")}</span>
-                <button className="ghost-button" onClick={() => setEditingId(selected.id)}>
-                  {t("编辑")}
-                </button>
+      }>
+        {selected ? (
+          <div className="settings-entity-layout">
+            <div className="settings-panel settings-entity-list" role="group" aria-label={t("小组")}>
+              {groups.map((group) => (
                 <button
-                  className="ghost-button danger"
-                  onClick={() => {
-                    if (!window.confirm(t("删除小组「{0}」？已归档会话会保留，但不再属于这个小组。", selected.name))) return;
-                    void rpc("group.delete", { groupId: selected.id })
-                      .then(async () => {
-                        setSelectedId(null);
-                        await refresh();
-                        toast(t("小组已删除"), "success");
-                      })
-                      .catch(() => undefined);
-                  }}
+                  key={group.id}
+                  className="settings-entity-row"
+                  aria-pressed={selected?.id === group.id}
+                  onClick={() => setSelectedId(group.id)}
                 >
-                  {t("删除")}
+                  <span className="settings-entity-emoji" aria-hidden="true">{group.emoji}</span>
+                  <span className="settings-entity-label">
+                    <strong title={group.name}>{group.name}</strong>
+                    <span className="settings-row-meta">
+                      {(bootstrap?.memberships ?? []).filter((entry) => entry.groupId === group.id).length} {" " + t("人")}
+                    </span>
+                  </span>
                 </button>
+              ))}
+            </div>
+            <div className="settings-entity-detail">
+              <div className="settings-entity-heading">
+                <span className="settings-entity-emoji large" aria-hidden="true">{selected.emoji}</span>
+                <div className="settings-entity-name">
+                  <h2>{selected.name}</h2>
+                  {selected.description ? <div className="settings-row-meta">{selected.description}</div> : null}
+                </div>
+                <div className="settings-actions">
+                  <button className="ghost-button" onClick={() => setEditingId(selected.id)}>
+                    {t("编辑")}
+                  </button>
+                  <button
+                    className="ghost-button danger"
+                    onClick={() => {
+                      if (!window.confirm(t("删除小组「{0}」？已归档会话会保留，但不再属于这个小组。", selected.name))) return;
+                      void rpc("group.delete", { groupId: selected.id })
+                        .then(async () => {
+                          setSelectedId(null);
+                          await refresh();
+                          toast(t("小组已删除"), "success");
+                        })
+                        .catch(() => undefined);
+                    }}
+                  >
+                    {t("删除")}
+                  </button>
+                </div>
               </div>
 
-              <div className="card">
-                <h3>{t("组长")}</h3>
+              <div className="settings-panel settings-detail-block">
+                <h3>{t("成员")}</h3>
                 {lead ? (
-                  <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
-                    <Avatar name={lead.name} color={lead.color} large />
-                    <div>
-                      <div style={{ fontWeight: 600 }}>{lead.name}</div>
-                      <div style={{ color: "var(--muted)", fontSize: "0.92rem" }}>
+                  <div className="settings-member">
+                    <Avatar name={lead.name} color={lead.color} />
+                    <div className="settings-member-copy">
+                      <strong>{lead.name}</strong>
+                      <div className="settings-row-meta">
                         {lead.title} · {leadMembership?.duty || t("负责分派、汇总、对用户回话")}
                       </div>
+                      {leadMembership?.extraSkills.length ? (
+                        <div className="skill-summary">
+                          {leadMembership.extraSkills.map((skill) => <span className="chip purple" key={skill}>{skill}</span>)}
+                        </div>
+                      ) : null}
                     </div>
+                    <span className="chip dim">{t("组长")}</span>
                   </div>
                 ) : (
                   <div style={{ color: "var(--muted)" }}>{t("没有组长。")}</div>
                 )}
-              </div>
-
-              <div>
-                <div className="field-label">{t("成员")}</div>
-                <div className="member-grid">
-                  {memberships.map((membership) => {
-                    const agent = bootstrap?.agents.find((entry) => entry.id === membership.agentId);
-                    return (
-                      <div className="member-card" key={membership.id}>
-                        <div className="head">
-                          <Avatar name={agent?.name ?? "?"} color={agent?.color} />
-                          {agent?.name ?? membership.agentId}
-                          <span className={`role${membership.role === "member" ? " member" : ""}`}>
-                            {membership.role === "lead" ? t("组长") : t("成员")}
-                          </span>
-                        </div>
-                        <div className="body">
-                          {membership.duty || agent?.title || "—"}
-                          {membership.extraSkills.length > 0 ? (
-                            <div style={{ marginTop: 5 }}>
-                              {membership.extraSkills.map((skill) => (
-                                <span className="chip purple" key={skill} style={{ marginRight: 4 }}>
-                                  {skill}
-                                </span>
-                              ))}
-                            </div>
-                          ) : null}
-                        </div>
+                {memberships.filter((membership) => membership.agentId !== lead?.id).map((membership) => {
+                  const agent = bootstrap?.agents.find((entry) => entry.id === membership.agentId);
+                  return (
+                    <div className="settings-member" key={membership.id}>
+                      <Avatar name={agent?.name ?? "?"} color={agent?.color} />
+                      <div className="settings-member-copy">
+                        <strong>{agent?.name ?? membership.agentId}</strong>
+                        <div className="settings-row-meta">{membership.duty || agent?.title || "—"}</div>
+                        {membership.extraSkills.length > 0 ? (
+                          <div className="skill-summary">
+                            {membership.extraSkills.map((skill) => (
+                              <span className="chip purple" key={skill}>{skill}</span>
+                            ))}
+                          </div>
+                        ) : null}
                       </div>
-                    );
-                  })}
-                </div>
+                      <span className="chip dim">{membership.role === "lead" ? t("组长") : t("成员")}</span>
+                    </div>
+                  );
+                })}
               </div>
 
-              <div className="card">
+              <div className="settings-panel settings-detail-block">
                 <h3>{t("授予的技能（并集）")}</h3>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {selected.grantedSkills.length === 0 ? (
@@ -149,7 +135,7 @@ export function GroupsView() {
                 </div>
               </div>
 
-              <div className="card">
+              <div className="settings-panel settings-detail-block">
                 <h3>{t("允许的工作区")}</h3>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {selected.allowedWorkspaceIds.length === 0 ? (
@@ -167,7 +153,7 @@ export function GroupsView() {
                 </div>
               </div>
 
-              <div className="card">
+              <div className="settings-panel settings-detail-block">
                 <h3>{t("组规")}</h3>
                 {selected.rules.length === 0 ? (
                   <div style={{ color: "var(--muted)" }}>{t("没有组规。M1 先靠组长的人设。")}</div>
@@ -179,10 +165,12 @@ export function GroupsView() {
                   </ul>
                 )}
               </div>
-            </>
-          )}
-        </div>
-      </div>
+            </div>
+          </div>
+        ) : (
+          <div className="settings-panel"><EmptyState icon="👥" title={t("还没有小组")} /></div>
+        )}
+      </SettingsPage>
       {creating || editingGroup ? (
         <GroupFormModal
           key={editingGroup?.id ?? "create"}
@@ -200,7 +188,7 @@ export function GroupsView() {
           }}
         />
       ) : null}
-    </div>
+    </>
   );
 }
 

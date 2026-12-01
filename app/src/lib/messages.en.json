@@ -544,5 +544,16 @@
   "飞书没有及时返回授权链接，请重试。": "Feishu didn't return an authorization link in time. Try again.",
   "飞书没有返回授权链接，请重试。": "Feishu didn't return an authorization link. Try again.",
   "飞书 Bot 配置失败，请确认飞书页面中的权限或审批状态后重试。": "Bot setup failed. Check permissions or the approval status in Feishu, then try again.",
-  "接收账号授权失败，请确认飞书页面中的权限或审批状态后重试。": "Account authorization failed. Check permissions or the approval status in Feishu, then try again."
+  "接收账号授权失败，请确认飞书页面中的权限或审批状态后重试。": "Account authorization failed. Check permissions or the approval status in Feishu, then try again.",
+  "系统提示词": "System prompt",
+  "检测中…": "Detecting…",
+  "暂无运行时信息": "No runtime information",
+  "{0} 个模型": "{0} models",
+  "匹配规则": "Matching rules",
+  "已启用": "Enabled",
+  "未启用": "Disabled",
+  "还没有路由规则": "No routing rules yet",
+  "已配置": "Configured",
+  "{0} 条事件": "{0} events",
+  "绑定 Bot 后，Agent 可以接收飞书消息。": "Connect a bot to let the agent receive Feishu messages."
 }

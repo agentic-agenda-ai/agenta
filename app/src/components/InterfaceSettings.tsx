@@ -1,13 +1,14 @@
 import { t } from "../lib/i18n";
 import { updatePreferences, usePreferences, type Preferences } from "../lib/preferences";
 import { ChoiceSelect } from "./ChoiceControls";
+import { SettingsPage } from "./SettingsPage";
 
 export function InterfaceLanguageSetting() {
   const preferences = usePreferences();
   return (
     <section aria-labelledby="settings-language-title">
-      <h2 className="general-settings-heading" id="settings-language-title">{t("语言")}</h2>
-      <div className="general-settings-panel">
+      <h2 className="settings-section-title" id="settings-language-title">{t("语言")}</h2>
+      <div className="settings-panel">
         <div className="setting-choice-row">
           <div className="setting-copy">
             <label htmlFor="settings-language">{t("界面语言")}</label>
@@ -39,74 +40,69 @@ export function AppearanceSettings() {
   ];
 
   return (
-    <div className="page">
-      <div className="page-body general-settings-scroll">
-        <main className="general-settings-content">
-          <h1>{t("外观")}</h1>
-          <section aria-labelledby="settings-theme-label">
-            <h2 className="general-settings-heading" id="settings-theme-label">{t("主题")}</h2>
-            <div className="theme-choices" role="radiogroup" aria-labelledby="settings-theme-label">
-              {themes.map(({ value, label }) => (
-                <label key={value} className="theme-choice">
-                  <input
-                    type="radio"
-                    name="interface-theme"
-                    value={value}
-                    checked={preferences.theme === value}
-                    onChange={() => updatePreferences({ theme: value })}
-                  />
-                  <span className="theme-choice-content">
-                    <span className={`theme-thumbnail theme-thumbnail-${value}`} aria-hidden="true">
-                      <span className="theme-thumbnail-sidebar" />
-                      <span className="theme-thumbnail-content" />
-                    </span>
-                    <span className="theme-choice-caption">{label}</span>
-                  </span>
-                </label>
-              ))}
+    <SettingsPage title={t("外观")}>
+      <section aria-labelledby="settings-theme-label">
+        <h2 className="settings-section-title" id="settings-theme-label">{t("主题")}</h2>
+        <div className="theme-choices" role="radiogroup" aria-labelledby="settings-theme-label">
+          {themes.map(({ value, label }) => (
+            <label key={value} className="theme-choice">
+              <input
+                type="radio"
+                name="interface-theme"
+                value={value}
+                checked={preferences.theme === value}
+                onChange={() => updatePreferences({ theme: value })}
+              />
+              <span className="theme-choice-content">
+                <span className={`theme-thumbnail theme-thumbnail-${value}`} aria-hidden="true">
+                  <span className="theme-thumbnail-sidebar" />
+                  <span className="theme-thumbnail-content" />
+                </span>
+                <span className="theme-choice-caption">{label}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </section>
+      <section aria-labelledby="settings-font-title">
+        <h2 className="settings-section-title" id="settings-font-title">{t("字体排版")}</h2>
+        <div className="settings-panel">
+          <div className="setting-choice-row">
+            <div className="setting-copy">
+              <label htmlFor="settings-font">{t("界面字体")}</label>
+              <p id="settings-font-help">{t("用于侧栏、任务和对话正文。")}</p>
             </div>
-          </section>
-          <section aria-labelledby="settings-font-title">
-            <h2 className="general-settings-heading" id="settings-font-title">{t("字体排版")}</h2>
-            <div className="general-settings-panel">
-              <div className="setting-choice-row">
-                <div className="setting-copy">
-                  <label htmlFor="settings-font">{t("界面字体")}</label>
-                  <p id="settings-font-help">{t("用于侧栏、任务和对话正文。")}</p>
-                </div>
-                <div className="settings-font-controls">
-                  <ChoiceSelect
-                    id="settings-font"
-                    aria-describedby="settings-font-help"
-                    value={preferences.font}
-                    options={[
-                      { value: "system", label: t("系统字体") },
-                      { value: "serif", label: t("衬线") },
-                      { value: "mono", label: t("等宽") },
-                    ]}
-                    onChange={(font) => updatePreferences({ font })}
-                  />
-                  <ChoiceSelect
-                    aria-label={t("字号")}
-                    value={preferences.textSize}
-                    options={[
-                      { value: "small", label: t("小") },
-                      { value: "default", label: t("标准") },
-                      { value: "large", label: t("大") },
-                    ]}
-                    onChange={(textSize) => updatePreferences({ textSize })}
-                  />
-                </div>
-              </div>
-              <figure className="settings-font-preview">
-                <figcaption>{t("字体预览")}</figcaption>
-                <strong>{t("整理本周项目进展")}</strong>
-                <p>{t("检查待办事项，记录下一步。")}</p>
-              </figure>
+            <div className="settings-font-controls">
+              <ChoiceSelect
+                id="settings-font"
+                aria-describedby="settings-font-help"
+                value={preferences.font}
+                options={[
+                  { value: "system", label: t("系统字体") },
+                  { value: "serif", label: t("衬线") },
+                  { value: "mono", label: t("等宽") },
+                ]}
+                onChange={(font) => updatePreferences({ font })}
+              />
+              <ChoiceSelect
+                aria-label={t("字号")}
+                value={preferences.textSize}
+                options={[
+                  { value: "small", label: t("小") },
+                  { value: "default", label: t("标准") },
+                  { value: "large", label: t("大") },
+                ]}
+                onChange={(textSize) => updatePreferences({ textSize })}
+              />
             </div>
-          </section>
-        </main>
-      </div>
-    </div>
+          </div>
+          <figure className="settings-font-preview">
+            <figcaption>{t("字体预览")}</figcaption>
+            <strong>{t("整理本周项目进展")}</strong>
+            <p>{t("检查待办事项，记录下一步。")}</p>
+          </figure>
+        </div>
+      </section>
+    </SettingsPage>
   );
 }

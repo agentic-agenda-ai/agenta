@@ -7,6 +7,7 @@ import { ChoiceSelect } from "./ChoiceControls";
 import { EditAgentSkillsModal } from "./EditAgentSkillsModal";
 import { EditBotModal } from "./EditBotModal";
 import { Avatar, EmptyState, Modal } from "./ui";
+import { SettingsDisclosure, SettingsPage } from "./SettingsPage";
 
 const runtimeSkillsNote = "工作区和内置技能由运行时管理。";
 
@@ -33,93 +34,83 @@ export function AgentsView() {
   );
 
   return (
-    <div className="page">
-      <div className="page-header">
-        <div>
-          <h1>Agent</h1>
-          <p>{t("Agent = 运行时 + 模型 + 人设 + 技能 + 权限。小组和 Bot 都只是引用它。")}</p>
-        </div>
-        <div className="spacer" />
+    <>
+      <SettingsPage title={t("Agent 库")} action={
         <button className="primary-button" onClick={() => setCreating(true)}>
           {t("＋ 新建 Agent")}
         </button>
-      </div>
-      <div className="agent-layout">
-        <div className="agent-side">
-          <div className="section">{t("全部 Agent ·") + " "} {agents.length}</div>
-          {agents.map((agent) => (
-            <button
-              key={agent.id}
-              className={`agent-row${selected?.id === agent.id ? " active" : ""}`}
-              onClick={() => setSelectedId(agent.id)}
-            >
-              <Avatar name={agent.name} color={agent.color} />
-              <div style={{ minWidth: 0 }}>
-                <div className="name">{agent.name}</div>
-                <div className="sub">
-                  {runtimeLabel[agent.runtime]} · {agent.model}
-                </div>
-              </div>
-            </button>
-          ))}
-        </div>
-        <div className="agent-detail">
-          {!selected ? (
-            <EmptyState icon="🤖" title={t("还没有 Agent")}>
-              {t("完成 onboarding 后会自动创建一个默认 Agent。")}
-            </EmptyState>
-          ) : (
-            <>
-              <div className="detail-title-row">
-                <Avatar name={selected.name} color={selected.color} large />
-                <div style={{ flex: 1 }}>
-                  <h2>{selected.name}</h2>
-                  <div className="sub">{selected.title}</div>
-                </div>
-                <span className="chip blue">{runtimeLabel[selected.runtime]}</span>
-                <span className="chip dim">{selected.model}</span>
-                <span className="chip dim">{t(effortLabel[selected.effort])}</span>
-                <button className="ghost-button" onClick={() => setEditingAgentId(selected.id)}>
-                  {t("编辑")}
-                </button>
+      }>
+        {selected ? (
+          <div className="settings-entity-layout">
+            <div className="settings-panel settings-entity-list" role="group" aria-label={t("Agent 库")}>
+              {agents.map((agent) => (
                 <button
-                  className="ghost-button danger"
-                  onClick={() => {
-                    if (bootstrap?.groups.some((group) => group.leadAgentId === selected.id)) {
-                      toast(t("这个 Agent 还是小组组长，先更换组长"), "error");
-                      return;
-                    }
-                    if (
-                      !window.confirm(
-                        t("删除 Agent「{0}」？已归档会话和对应 worktree 也会被清理。", selected.name),
-                      )
-                    ) {
-                      return;
-                    }
-                    void rpc("agent.delete", { agentId: selected.id })
-                      .then(async () => {
-                        setSelectedId(null);
-                        await refresh();
-                        toast(t("Agent 已删除"), "success");
-                      })
-                      .catch(() => undefined);
-                  }}
+                  key={agent.id}
+                  className="settings-entity-row"
+                  aria-pressed={selected?.id === agent.id}
+                  onClick={() => setSelectedId(agent.id)}
                 >
-                  {t("删除")}
+                  <Avatar name={agent.name} color={agent.color} />
+                  <span className="settings-entity-label">
+                    <strong title={agent.name}>{agent.name}</strong>
+                    <span className="settings-row-meta">
+                      {runtimeLabel[agent.runtime]} · {agent.model}
+                    </span>
+                  </span>
                 </button>
+              ))}
+            </div>
+            <div className="settings-entity-detail">
+              <div className="settings-entity-heading">
+                <Avatar name={selected.name} color={selected.color} large />
+                <div className="settings-entity-name">
+                  <h2>{selected.name}</h2>
+                  {selected.title ? <div className="settings-row-meta">{selected.title}</div> : null}
+                  <div className="settings-row-meta">{runtimeLabel[selected.runtime]} · {selected.model} · {t(effortLabel[selected.effort])}</div>
+                </div>
+                <div className="settings-actions">
+                  <button className="ghost-button" onClick={() => setEditingAgentId(selected.id)}>
+                    {t("编辑")}
+                  </button>
+                  <button
+                    className="ghost-button danger"
+                    onClick={() => {
+                      if (bootstrap?.groups.some((group) => group.leadAgentId === selected.id)) {
+                        toast(t("这个 Agent 还是小组组长，先更换组长"), "error");
+                        return;
+                      }
+                      if (
+                        !window.confirm(
+                          t("删除 Agent「{0}」？已归档会话和对应 worktree 也会被清理。", selected.name),
+                        )
+                      ) {
+                        return;
+                      }
+                      void rpc("agent.delete", { agentId: selected.id })
+                        .then(async () => {
+                          setSelectedId(null);
+                          await refresh();
+                          toast(t("Agent 已删除"), "success");
+                        })
+                        .catch(() => undefined);
+                    }}
+                  >
+                    {t("删除")}
+                  </button>
+                </div>
               </div>
-              <div className="card">
+              <div className="settings-panel settings-detail-block">
                 <h3>{t("人设")}</h3>
                 <div style={{ lineHeight: 1.65, whiteSpace: "pre-wrap" }}>
                   {selected.description || t("还没有描述。")}
                 </div>
                 {selected.systemPrompt ? (
-                  <div style={{ marginTop: 10, color: "var(--text-subtle)", whiteSpace: "pre-wrap", lineHeight: 1.6 }}>
-                    {selected.systemPrompt}
-                  </div>
+                  <SettingsDisclosure label={<span>{t("系统提示词")}</span>}>
+                    <div className="settings-detail-text">{selected.systemPrompt}</div>
+                  </SettingsDisclosure>
                 ) : null}
               </div>
-              <div className="card">
+              <div className="settings-panel settings-detail-block">
                 <h3>{t("权限（小组只能收紧，不能放宽）")}</h3>
                 <div className="kv">
                   <span className="k">{t("写文件")}</span>
@@ -132,7 +123,7 @@ export function AgentsView() {
                   <span>{selected.permissions.allowedMachines.join("、") || t("本机")}</span>
                 </div>
               </div>
-              <div className="card">
+              <div className="settings-panel settings-detail-block">
                 <h3>{t("所在小组")}</h3>
                 {memberships.length === 0 ? (
                   <div style={{ color: "var(--muted)" }}>{t("还没有加入小组。")}</div>
@@ -164,10 +155,9 @@ export function AgentsView() {
                   </table>
                 )}
               </div>
-              <div className="card">
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <h3 style={{ margin: 0 }}>Bot</h3>
-                  <div className="spacer" />
+              <div className="settings-panel settings-detail-block">
+                <div className="settings-section-heading">
+                  <h3>{t("飞书 Bot")}</h3>
                   <button className="ghost-button" onClick={() => setEditingBotId(selected.id)}>
                     {selected.bot ? t("编辑绑定") : t("绑定飞书 Bot")}
                   </button>
@@ -189,17 +179,16 @@ export function AgentsView() {
                   </div>
                 ) : (
                   <div style={{ color: "var(--muted)", lineHeight: 1.65 }}>
-                    {t("没有绑定 Bot。绑定后，这个 Agent 会用对应的 lark-cli profile 长连接接收飞书消息，并按路由策略处理。")}
+                    {t("绑定 Bot 后，Agent 可以接收飞书消息。")}
                   </div>
                 )}
               </div>
-              <div className="card">
+              <div className="settings-panel settings-detail-block">
                 <div className="skill-heading">
                   <h3>{t("技能隔离")}</h3>
                   <span className={`chip ${skillIsolation ? "purple" : "dim"}`}>
                     {skillIsolation ? t("已开启") : t("已关闭 · 跟随运行时默认技能")}
                   </span>
-                  <div className="spacer" />
                   <button className="ghost-button" onClick={() => setEditingSkillsId(selected.id)}>
                     {t("编辑技能")}
                   </button>
@@ -214,10 +203,12 @@ export function AgentsView() {
                   <div className="skill-note skill-summary">{t("未选择个人技能")}</div>
                 ) : null}
               </div>
-            </>
-          )}
-        </div>
-      </div>
+            </div>
+          </div>
+        ) : (
+          <div className="settings-panel"><EmptyState icon="🤖" title={t("还没有 Agent")} /></div>
+        )}
+      </SettingsPage>
       {editingSkills ? (
         <EditAgentSkillsModal
           key={editingSkills.id}
@@ -259,7 +250,7 @@ export function AgentsView() {
           }}
         />
       ) : null}
-    </div>
+    </>
   );
 }
 
