@@ -2445,12 +2445,12 @@ label.field-label {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  min-height: 42px;
+  min-height: 40px;
   border-bottom: 1px solid var(--border);
 }
 
 .inbox-item.unread {
-  background: var(--panel-2);
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg));
 }
 
 .inbox-item:hover,
@@ -2459,10 +2459,11 @@ label.field-label {
 }
 
 .inbox-message-trigger {
+  position: relative;
   align-self: stretch;
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   min-width: 0;
   padding: 0 24px;
   text-align: left;
@@ -2473,6 +2474,32 @@ label.field-label {
   outline-offset: -2px;
 }
 
+.inbox-item.unread .inbox-message-trigger::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 10px;
+  inset-block-start: calc(50% - 2.5px);
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.inbox-origin {
+  flex: 0 0 clamp(126px, 11vw, 156px);
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.inbox-source {
+  justify-self: start;
+  padding: 2px 6px;
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .inbox-sender,
 .inbox-summary {
   overflow: hidden;
@@ -2481,7 +2508,7 @@ label.field-label {
 }
 
 .inbox-sender {
-  flex: 0 0 clamp(88px, 14vw, 184px);
+  color: var(--muted);
 }
 
 .inbox-summary {
@@ -2489,7 +2516,7 @@ label.field-label {
   min-width: 0;
 }
 
-.inbox-item.unread :is(.inbox-sender, .inbox-subject) {
+.inbox-item.unread .inbox-subject {
   font-weight: 650;
 }
 

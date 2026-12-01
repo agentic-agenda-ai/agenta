@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { InboxItem, InboxStatus } from "../protocol";
 import { useApp } from "../state";
-import { relativeTime, sourceClass, sourceLabel } from "../lib/format";
+import { relativeTime, sourceClass, sourceKindLabel, sourceLabel } from "../lib/format";
 import { ChoiceSelect } from "./ChoiceControls";
 import { EmptyState } from "./ui";
 
@@ -140,10 +140,10 @@ export function InboxView() {
             <article className="inbox-detail" aria-labelledby="inbox-subject">
               <h1 id="inbox-subject">{selected.title}</h1>
               <div className="inbox-detail-meta">
-                {selected.sender ? <strong>{selected.sender}</strong> : null}
-                <span className={`source-chip ${sourceClass(selected.source)}`}>
+                <span className={`source-chip inbox-source ${sourceClass(selected.source)}`}>
                   {sourceLabel(selected.source)}
                 </span>
+                {selected.sender ? <strong>{selected.sender}</strong> : null}
                 <span className="chip dim">{statusLabel[selected.status]}</span>
                 {selected.todoId && selected.status !== "converted" ? (
                   <span className="chip dim">已关联 Todo</span>
@@ -177,28 +177,38 @@ export function InboxView() {
               <EmptyState icon="📥" title="收件箱是空的">
                 接上飞书或 GitHub 后，新消息会先出现在这里；也可以先用「快速录入」记一条。
               </EmptyState>
-            ) : items.map((item) => (
-              <div className={`inbox-item${item.status === "unread" ? " unread" : ""}`} key={item.id}>
-                <button
-                  type="button"
-                  className="inbox-message-trigger"
-                  data-message-id={item.id}
-                  aria-label={`${item.status === "unread" ? "未读 · " : ""}${item.title}`}
-                  onClick={() => openMessage(item)}
-                >
-                  <span className="inbox-sender">{item.sender ?? sourceLabel(item.source)}</span>
-                  <span className="inbox-summary">
-                    <span className="inbox-subject">{item.title}</span>
-                    {item.body.trim() ? <span className="inbox-preview"> — {item.body}</span> : null}
-                  </span>
-                  <time className="inbox-row-time" dateTime={item.receivedAt}>{relativeTime(item.receivedAt)}</time>
-                </button>
-                <div className="inbox-row-end">
-                  <InboxActions item={item} onAction={act} onReply={openReply} />
+            ) : items.map((item) => {
+              const unread = item.status === "unread";
+              const platform = sourceKindLabel[item.source.kind];
+              const sender = item.sender?.trim();
+              return (
+                <div className={`inbox-item${unread ? " unread" : ""}`} key={item.id}>
+                  <button
+                    type="button"
+                    className="inbox-message-trigger"
+                    data-message-id={item.id}
+                    aria-label={[unread ? "未读" : null, platform, sender, item.title].filter(Boolean).join(" · ")}
+                    onClick={() => openMessage(item)}
+                  >
+                    <span className="inbox-origin">
+                      <span className={`source-chip inbox-source ${sourceClass(item.source)}`} title={sourceLabel(item.source)}>
+                        {platform}
+                      </span>
+                      {sender ? <span className="inbox-sender" title={sender}>{sender}</span> : null}
+                    </span>
+                    <span className="inbox-summary">
+                      <span className="inbox-subject">{item.title}</span>
+                      {item.body.trim() ? <span className="inbox-preview"> — {item.body}</span> : null}
+                    </span>
+                    <time className="inbox-row-time" dateTime={item.receivedAt}>{relativeTime(item.receivedAt)}</time>
+                  </button>
+                  <div className="inbox-row-end">
+                    <InboxActions item={item} onAction={act} onReply={openReply} />
+                  </div>
                 </div>
-              </div>
-            ))}
-            </div>
+              );
+            })}
+          </div>
         </>
       )}
 
