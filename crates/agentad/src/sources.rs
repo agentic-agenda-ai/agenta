@@ -1,8 +1,8 @@
 use crate::state::{find_lark_cli, AppState};
 use agenta_core::{service, Store};
 use agenta_protocol::{
-    BotRoute, CreateTodoParams, InboxItem, InboxStatus, Priority, Quadrant, ServerEvent,
-    SourceInfo, SourceKind, SourceRef, Todo, TodoStatus,
+    BotRoute, CreateSessionParams, CreateTodoParams, InboxItem, InboxStatus, Priority, Quadrant,
+    ServerEvent, SourceInfo, SourceKind, SourceRef, Todo, TodoStatus, UpdateTodoParams,
 };
 use agenta_source::{lark, SourceEvent};
 use anyhow::{Context, Result};
@@ -13,8 +13,11 @@ use tokio::sync::mpsc;
 pub async fn consume_events(state: AppState, mut rx: mpsc::UnboundedReceiver<SourceEvent>) {
     while let Some(event) = rx.recv().await {
         match ingest_into(&state.store, &state.home, event).await {
-            Ok(IngestOutcome::Todo(todo)) => {
-                state.broadcast(ServerEvent::TodoUpserted { todo });
+            Ok(IngestOutcome::Todo { todo, start }) => {
+                state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+                if start {
+                    start_lark_todo(&state, &todo).await;
+                }
             }
             Ok(IngestOutcome::Inbox(item)) => {
                 state.broadcast(ServerEvent::InboxUpserted { item });
@@ -26,9 +29,34 @@ pub async fn consume_events(state: AppState, mut rx: mpsc::UnboundedReceiver<Sou
 }
 
 enum IngestOutcome {
-    Todo(agenta_protocol::Todo),
+    Todo { todo: Todo, start: bool },
     Inbox(InboxItem),
     Duplicate,
+}
+
+async fn start_lark_todo(state: &AppState, todo: &Todo) {
+    let params = CreateSessionParams {
+        todo_id: Some(todo.id.clone()),
+        agent_id: None,
+        group_id: None,
+        workspace_id: None,
+        cwd: None,
+        title: None,
+        initial_prompt: None,
+    };
+    if let Err(error) = crate::rpc::create_session(state, params).await {
+        tracing::warn!(todo_id = %todo.id, reason = %error.message, "could not start a Feishu Todo");
+        let update = UpdateTodoParams {
+            id: todo.id.clone(),
+            status: Some(TodoStatus::NeedsMe),
+            needs_me_reason: Some(crate::events::FAILED_REASON.to_string()),
+            ..Default::default()
+        };
+        match service::update_todo(&state.store, update).await {
+            Ok(todo) => state.broadcast(ServerEvent::TodoUpserted { todo }),
+            Err(error) => tracing::warn!("failed to mark a source Todo for review: {error:#}"),
+        }
+    }
 }
 
 pub async fn consume_status(state: AppState, mut rx: mpsc::UnboundedReceiver<SourceInfo>) {
@@ -65,70 +93,152 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         .bot_agent_id
         .as_deref()
         .and_then(|id| agents.iter().find(|agent| agent.id == id));
-    let route = bot_agent
-        .and_then(|agent| agent.bot.as_ref())
-        .map(|bot| bot.route_to)
-        .unwrap_or(BotRoute::Router);
-
+    let explicit_task = event
+        .body
+        .trim_start()
+        .strip_prefix("帮我做")
+        .map(|body| {
+            body.trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '：' | ':'))
+        })
+        .filter(|body| !body.is_empty());
+    let owner_bot = bot_agent.and_then(|agent| {
+        let bot = agent.bot.as_ref()?;
+        let owner = bot.owner_open_id.as_deref()?.trim();
+        (!owner.is_empty()
+            && event.sender.as_deref() == Some(owner)
+            && event.profile.as_deref() == Some(bot.lark_profile.trim()))
+        .then_some((agent, bot))
+    });
+    let start = event.source == SourceKind::Lark
+        && event.chat_type.as_deref() == Some("p2p")
+        && owner_bot.is_some()
+        && explicit_task.is_some();
     let is_agenta_label = event
         .labels
         .iter()
         .any(|label| label.eq_ignore_ascii_case("agenta"));
-    let direct = match event.source {
-        SourceKind::Lark => bot_agent.is_some() && route != BotRoute::Router,
-        SourceKind::Github => is_agenta_label,
-        _ => false,
-    };
-
     let source = source_ref(&event);
-    if direct {
-        let (assignee, group_id) = match event.source {
-            SourceKind::Lark => {
-                let group_id = if route == BotRoute::Group {
-                    bot_agent
-                        .and_then(|agent| agent.bot.as_ref())
-                        .and_then(|bot| bot.group_id.clone())
-                        .or_else(|| settings.default_group_id.clone())
-                } else {
-                    settings.default_group_id.clone()
-                };
-                (bot_agent.map(|agent| agent.id.clone()), group_id)
-            }
-            SourceKind::Github => (
-                settings
-                    .router_agent_id
-                    .clone()
-                    .or_else(|| settings.default_agent_id.clone()),
-                settings.default_group_id.clone(),
-            ),
-            _ => (None, settings.default_group_id.clone()),
-        };
+    let text = format!("{} {}", event.title, event.body);
+    let requested_workspace = explicit_task.filter(|_| start).and_then(|body| {
+        body.lines().skip(1).find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("工作区：")
+                .or_else(|| line.strip_prefix("工作区:"))
+                .map(str::trim)
+        })
+    });
+    let mut matches = workspaces
+        .iter()
+        .filter(|workspace| requested_workspace.is_some_and(|name| workspace.name == name));
+    let named_workspace = matches.next().filter(|_| matches.next().is_none());
+    let workspace_id = named_workspace
+        .map(|workspace| workspace.id.clone())
+        .or(event.workspace_id.clone());
+    let workspace = workspace_id
+        .as_deref()
+        .and_then(|id| workspaces.iter().find(|workspace| workspace.id == id));
+    let eligible: Vec<_> = groups
+        .into_iter()
+        .filter(|group| {
+            workspace.is_none_or(|workspace| group.allows_workspace(&workspace.id))
+                && agents.iter().any(|agent| agent.id == group.lead_agent_id)
+        })
+        .collect();
+    let eligible_group_id = |id: Option<&str>| {
+        id.filter(|id| eligible.iter().any(|group| group.id == *id))
+            .map(str::to_owned)
+    };
+    let default_group = eligible_group_id(settings.default_group_id.as_deref());
+    let mut suggestion = service::triage(&text, &eligible, &workspaces, default_group.as_deref());
+    if let Some(preferred) =
+        workspace.and_then(|workspace| eligible_group_id(workspace.default_group_id.as_deref()))
+    {
+        suggestion.group_id = Some(preferred);
+        suggestion.reason = "按工作区的默认小组分配".to_string();
+    }
+    let assignment = match (event.source, owner_bot) {
+        (SourceKind::Lark, Some((agent, bot))) => match bot.route_to {
+            BotRoute::Self_ => Some((Some(agent.id.clone()), None)),
+            BotRoute::Group => eligible_group_id(
+                bot.group_id
+                    .as_deref()
+                    .or(settings.default_group_id.as_deref()),
+            )
+            .map(|group_id| (None, Some(group_id))),
+            BotRoute::Router if start => suggestion
+                .group_id
+                .clone()
+                .map(|id| (None, Some(id)))
+                .or_else(|| {
+                    if workspace.is_some() {
+                        return None;
+                    }
+                    [
+                        settings.router_agent_id.as_ref(),
+                        settings.default_agent_id.as_ref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find(|id| agents.iter().any(|agent| agent.id == **id))
+                    .map(|id| (Some(id.clone()), None))
+                }),
+            BotRoute::Router => None,
+        },
+        (SourceKind::Github, _) if is_agenta_label => Some((
+            settings
+                .router_agent_id
+                .clone()
+                .or_else(|| settings.default_agent_id.clone()),
+            settings.default_group_id.clone(),
+        )),
+        _ => None,
+    };
+    if let Some((assignee, group_id)) =
+        assignment.filter(|_| requested_workspace.is_none() || named_workspace.is_some())
+    {
+        let content = explicit_task.filter(|_| start).unwrap_or(&event.body);
         let todo = service::create_todo(
             store,
             CreateTodoParams {
-                title: event.title.clone(),
-                description: Some(event.body.clone()),
+                title: if start {
+                    content
+                        .lines()
+                        .next()
+                        .unwrap_or(content)
+                        .chars()
+                        .take(80)
+                        .collect()
+                } else {
+                    event.title
+                },
+                description: Some(content.to_string()),
                 status: Some(TodoStatus::Ready),
-                priority: Some(Priority::Medium),
-                quadrant: Some(Quadrant::NotUrgentImportant),
+                priority: Some(if start {
+                    suggestion.priority
+                } else {
+                    Priority::Medium
+                }),
+                quadrant: Some(if start {
+                    suggestion.quadrant
+                } else {
+                    Quadrant::NotUrgentImportant
+                }),
                 group_id,
                 assignee_agent_id: assignee,
                 source: Some(source),
                 tags: Some(event.labels.clone()),
-                workspace_ids: event.workspace_id.clone().map(|id| vec![id]),
+                workspace_ids: workspace_id.map(|id| vec![id]),
                 ..Default::default()
             },
         )
         .await?;
-        return Ok(IngestOutcome::Todo(todo));
+        return Ok(IngestOutcome::Todo { todo, start });
     }
-
-    let suggestion = service::triage(
-        &format!("{} {}", event.title, event.body),
-        &groups,
-        &workspaces,
-        settings.default_group_id.as_deref(),
-    );
+    if requested_workspace.is_some() && named_workspace.is_none() {
+        suggestion.reason = "找不到唯一的同名工作区，请确认后再开始".to_string();
+    } else if start || owner_bot.is_some_and(|(_, bot)| bot.route_to == BotRoute::Group) {
+        suggestion.reason = "没有可用的小组或 Agent，请确认分配后再开始".to_string();
+    }
     let item = InboxItem {
         id: service::new_id(),
         source,
@@ -139,7 +249,7 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         status: InboxStatus::Unread,
         suggestion: Some(suggestion),
         todo_id: None,
-        workspace_id: event.workspace_id,
+        workspace_id,
     };
     store.save_inbox(&item).await?;
     Ok(IngestOutcome::Inbox(item))
@@ -320,7 +430,7 @@ mod tests {
         let first = ingest_into(&store, &root, event(SourceKind::Lark, "om_1", vec![]))
             .await
             .unwrap();
-        let IngestOutcome::Todo(todo) = first else {
+        let IngestOutcome::Todo { todo, start: false } = first else {
             panic!("expected todo");
         };
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
@@ -338,12 +448,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lark_router_starts_only_explicit_owner_private_requests() {
+        let (store, root) = fixture().await;
+        let mut agent = store.get_agent("agent-1").await.unwrap().unwrap();
+        agent.bot.as_mut().unwrap().route_to = BotRoute::Router;
+        store.save_agent(&agent).await.unwrap();
+
+        let command = |id: &str| {
+            let mut request = event(SourceKind::Lark, id, vec![]);
+            request.body = "帮我做：私聊测试\n这是完整描述".into();
+            request
+        };
+        let request = command("om_direct");
+        let first = ingest_into(&store, &root, request).await.unwrap();
+        let IngestOutcome::Todo { todo, start: true } = first else {
+            panic!("expected automatic Todo")
+        };
+        assert_eq!(todo.title, "私聊测试");
+        assert_eq!(todo.description, "私聊测试\n这是完整描述");
+        assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
+        assert!(matches!(
+            ingest_into(&store, &root, command("om_direct"))
+                .await
+                .unwrap(),
+            IngestOutcome::Duplicate
+        ));
+
+        let mut group = command("om_group");
+        group.chat_type = Some("group".into());
+        let mut someone_else = command("om_other_sender");
+        someone_else.sender = Some("another-user".into());
+        let mut missing_workspace = command("om_missing_workspace");
+        missing_workspace.body.push_str("\n工作区：不存在");
+        for record in [
+            group,
+            someone_else,
+            missing_workspace,
+            event(SourceKind::Lark, "om_note", vec![]),
+        ] {
+            assert!(matches!(
+                ingest_into(&store, &root, record).await.unwrap(),
+                IngestOutcome::Inbox(_)
+            ));
+        }
+        tokio::fs::remove_dir_all(root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn lark_named_workspace_prefers_its_group_and_checks_access() {
+        let (store, root) = fixture().await;
+        let mut agent = store.get_agent("agent-1").await.unwrap().unwrap();
+        agent.bot.as_mut().unwrap().route_to = BotRoute::Router;
+        store.save_agent(&agent).await.unwrap();
+        let mut workspace = service::workspace_from_path(root.to_str().unwrap(), &store)
+            .await
+            .unwrap();
+        workspace.name = "目标项目".to_string();
+        workspace.default_group_id = Some("workspace-group".to_string());
+        store.save_workspace(&workspace).await.unwrap();
+        let now = Utc::now();
+        let mut group = agenta_protocol::Group {
+            id: "workspace-group".to_string(),
+            name: "项目组".to_string(),
+            emoji: String::new(),
+            color: String::new(),
+            description: String::new(),
+            lead_agent_id: agent.id.clone(),
+            granted_skills: Vec::new(),
+            allowed_workspace_ids: vec![workspace.id.clone()],
+            rules: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        store.save_group(&group).await.unwrap();
+        let command = |id: &str| {
+            let mut request = event(SourceKind::Lark, id, vec![]);
+            request.body = "帮我做：工作区测试\n工作区：目标项目".into();
+            request
+        };
+        let result = ingest_into(&store, &root, command("om_workspace"))
+            .await
+            .unwrap();
+        let IngestOutcome::Todo { todo, start: true } = result else {
+            panic!("expected assigned Todo")
+        };
+        assert_eq!(todo.group_id.as_deref(), Some(group.id.as_str()));
+        assert_eq!(todo.workspace_ids, [workspace.id]);
+        assert_eq!(todo.assignee_agent_id, None);
+
+        group.allowed_workspace_ids = vec!["other-workspace".to_string()];
+        store.save_group(&group).await.unwrap();
+        assert!(matches!(
+            ingest_into(&store, &root, command("om_restricted"))
+                .await
+                .unwrap(),
+            IngestOutcome::Inbox(_)
+        ));
+        tokio::fs::remove_dir_all(root).await.ok();
+    }
+
+    #[tokio::test]
     async fn github_label_routes_to_router_and_other_goes_to_inbox() {
         let (store, root) = fixture().await;
         let mut labeled_event = event(SourceKind::Github, "issue-42", vec!["agenta".to_string()]);
         labeled_event.workspace_id = Some("workspace-1".to_string());
         let labeled = ingest_into(&store, &root, labeled_event).await.unwrap();
-        let IngestOutcome::Todo(todo) = labeled else {
+        let IngestOutcome::Todo { todo, start: false } = labeled else {
             panic!("expected todo");
         };
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));

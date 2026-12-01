@@ -17,6 +17,12 @@ fn assistant(tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str, text: &
     emit(tx, event);
 }
 
+fn user_message(tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str, text: &str) {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::UserMessage);
+    event.text = Some(text.to_string());
+    emit(tx, event);
+}
+
 fn notice(tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str, text: &str) {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Notice);
     event.text = Some(text.to_string());
@@ -118,6 +124,9 @@ pub async fn run(
     emit(&tx, status_event(&session_id, SessionStatus::Running));
 
     let mut pending_approval: Option<String> = None;
+    if let Some(prompt) = ctx.initial_prompt.as_deref().filter(|_| ctx.send_initial_prompt) {
+        user_message(&tx, &session_id, prompt);
+    }
 
     if let Some(todo) = &ctx.todo {
         assistant(
@@ -209,9 +218,7 @@ pub async fn run(
         let Some(command) = command else { break };
         match command {
             RuntimeCommand::Send(text) => {
-                let mut user = SessionEvent::new(&session_id, 0, SessionEventKind::UserMessage);
-                user.text = Some(text.clone());
-                emit(&tx, user);
+                user_message(&tx, &session_id, &text);
                 emit(&tx, status_event(&session_id, SessionStatus::Running));
                 let mut turn = SessionEvent::new(&session_id, 0, SessionEventKind::TurnStarted);
                 turn.status = Some("inProgress".to_string());

@@ -364,12 +364,16 @@ export function EditBotModal({
           id="bot-route"
           value={route}
           options={[
-            { value: "router", label: t("交给 Router（先进收件箱）") },
+            { value: "router", label: t("按意图分拣") },
             { value: "self_", label: t("自己直接处理（建 Todo 并分配给自己）") },
             { value: "group", label: t("交给指定小组") },
           ]}
           onChange={setRoute}
         />
+        <p className="step-sub">
+          {t("私聊以「帮我做」开头会自动建 Todo 并开始，可另起一行指定「工作区：名称」。")}
+        </p>
+        {route === "router" ? <p className="step-sub">{t("其他消息进入收件箱。")}</p> : null}
       </div>
       {route === "group" ? (
         <div>

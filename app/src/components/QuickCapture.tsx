@@ -83,33 +83,33 @@ export function QuickCapture({
   const [doneWhenEdited, setDoneWhenEdited] = useState(false);
   const [workspaceChoice, setWorkspaceChoice] = useState<string | null>(initialWorkspaceId || null);
   const [groupChoice, setGroupChoice] = useState(initialGroupId);
-  const [triage, setTriage] = useState<{ text: string; suggestion: TriageSuggestion } | null>(null);
+  const [triage, setTriage] = useState<{ text: string; workspaceId: string; suggestion: TriageSuggestion } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const textarea = useRef<HTMLTextAreaElement | null>(null);
 
   const manualTodo = mode === "todo";
   const locale = interfaceLanguage();
-  const suggestion = triage?.text === text ? triage.suggestion : undefined;
   const strippedText = stripPrefix(text.trim());
   const todoContent = strippedText || text.trim();
   const title = summarizeTodoTitle(todoContent);
   const isNote = /^记一下/.test(text.trim());
   const workspaceId = workspaceChoice ??
-    workspaces.find((entry) => entry.name.trim() && text.includes(entry.name))?.id ?? "";
+    (manualTodo ? "" : workspaces.find((entry) => entry.name.trim() && text.includes(entry.name))?.id ?? "");
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
   const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
-  const suggestedGroupId = workspaceId && (manualTodo || !isNote)
-    ? workspace?.defaultGroupId
-    : isNote ? null : suggestion?.groupId ?? bootstrap?.settings.defaultGroupId;
+  const allowsWorkspace = (group: (typeof groups)[number], id: string) =>
+    group.allowedWorkspaceIds.length === 0 || group.allowedWorkspaceIds.includes(id);
+  const canUseWorkspace = (group: (typeof groups)[number]) =>
+    !workspaceId || allowsWorkspace(group, workspaceId);
+  const eligible = (id?: string | null) => groups.find((group) => group.id === id && canUseWorkspace(group))?.id;
+  const suggestion = triage?.text === text && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
+  const suggestedGroupId = isNote ? null : eligible(workspace?.defaultGroupId) ??
+    (manualTodo ? undefined : eligible(suggestion?.groupId)) ?? eligible(bootstrap?.settings.defaultGroupId);
   const wantsChat = mode === "capture" && /^只开个会话/.test(text.trim());
   const target = groupChoice ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
   const chat = target === "chat";
   const groupId = chat || !target ? null : target;
   const targetGroup = groups.find((group) => group.id === groupId);
-  const allowsWorkspace = (group: (typeof groups)[number], id: string) =>
-    group.allowedWorkspaceIds.length === 0 || group.allowedWorkspaceIds.includes(id);
-  const canUseWorkspace = (group: (typeof groups)[number]) =>
-    !workspaceId || allowsWorkspace(group, workspaceId);
   const useDefaultDirectory = defaultDirectory && (!targetGroup || allowsWorkspace(targetGroup, defaultDirectory.id));
   const invalidGroup = !!groupId && (!targetGroup || !canUseWorkspace(targetGroup));
   const canCreate = !invalidGroup && (chat || !!title) && !submitting;
@@ -135,7 +135,7 @@ export function QuickCapture({
     const handle = window.setTimeout(async () => {
       try {
         const result = await rpc<TriageSuggestion>("router.suggest", { text, workspaceId: workspaceId || null });
-        if (!cancelled) setTriage({ text, suggestion: result });
+        if (!cancelled) setTriage({ text, workspaceId, suggestion: result });
       } catch {
         // RPC failures are shown by useApp.
       }

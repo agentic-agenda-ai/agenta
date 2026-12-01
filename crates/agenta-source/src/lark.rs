@@ -285,8 +285,8 @@ fn truncate(text: &str, limit: usize) -> String {
 
 fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
     let value: Value = serde_json::from_str(line).ok()?;
-    let payload = value.get("event").unwrap_or(&value);
-    let payload = payload.get("message").unwrap_or(payload);
+    let event = value.get("event").unwrap_or(&value);
+    let payload = event.get("message").unwrap_or(event);
 
     let message_id = payload
         .get("message_id")
@@ -301,8 +301,7 @@ fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .or_else(|| {
-            payload
-                .get("sender")
+            event.get("sender").or_else(|| payload.get("sender"))
                 .and_then(|sender| sender.get("sender_id"))
                 .and_then(|sender_id| {
                     sender_id

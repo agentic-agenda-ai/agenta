@@ -498,19 +498,37 @@ pub async fn dispatch(
         }
         "router.suggest" => {
             let params: TriageParams = parse(params)?;
-            let groups = state.store.list_groups().await.map_err(internal)?;
+            let mut groups = state.store.list_groups().await.map_err(internal)?;
             let workspaces = state.store.list_workspaces().await.map_err(internal)?;
             let settings = state
                 .store
                 .settings(&state.home.to_string_lossy())
                 .await
                 .map_err(internal)?;
-            let suggestion = agenta_orch::Router::suggest(
+            let workspace = params
+                .workspace_id
+                .as_deref()
+                .and_then(|id| workspaces.iter().find(|workspace| workspace.id == id));
+            if let Some(workspace) = workspace {
+                groups.retain(|group| group.allows_workspace(&workspace.id));
+            }
+            let eligible_group = |id: Option<&str>| {
+                id.filter(|id| groups.iter().any(|group| group.id == *id))
+                    .map(str::to_owned)
+            };
+            let default_group = eligible_group(settings.default_group_id.as_deref());
+            let mut suggestion = agenta_orch::Router::suggest(
                 &params.text,
                 &groups,
                 &workspaces,
-                settings.default_group_id.as_deref(),
+                default_group.as_deref(),
             );
+            if let Some(preferred) =
+                workspace.and_then(|workspace| eligible_group(workspace.default_group_id.as_deref()))
+            {
+                suggestion.group_id = Some(preferred);
+                suggestion.reason = "按工作区的默认小组分配".to_string();
+            }
             to_value(suggestion)
         }
         "skills.list" => {
@@ -1170,7 +1188,7 @@ pub async fn dispatch(
     }
 }
 
-async fn create_session(
+pub(crate) async fn create_session(
     state: &AppState,
     params: CreateSessionParams,
 ) -> Result<Session, RpcError> {

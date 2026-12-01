@@ -250,7 +250,7 @@ pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo
     todo.quadrant = params.quadrant.unwrap_or_default();
     todo.due_at = params.due_at;
     todo.group_id = params.group_id.or_else(|| {
-        if todo.status == TodoStatus::Unscheduled {
+        if todo.status == TodoStatus::Unscheduled || params.assignee_agent_id.is_some() {
             None
         } else {
             settings.default_group_id.clone()

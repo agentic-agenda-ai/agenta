@@ -7,7 +7,7 @@ use chrono::Utc;
 use tokio::sync::mpsc;
 
 const WAITING_APPROVAL_REASON: &str = "等待审批";
-const FAILED_REASON: &str = "会话失败，需要处理";
+pub(crate) const FAILED_REASON: &str = "会话失败，需要处理";
 const RESTART_REASON: &str = "agentad 重启，会话已中断，需要继续";
 
 pub async fn consume(state: AppState, mut rx: mpsc::UnboundedReceiver<SessionEvent>) {
