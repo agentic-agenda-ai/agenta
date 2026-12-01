@@ -38,6 +38,10 @@ if [[ "${1:-}" == "--version" ]]; then
   echo "fake-lark 0.0.1"
   exit 0
 fi
+if [[ "$*" == *"whoami"* ]]; then
+  echo '{"onBehalfOf":{"openId":"ou_fake"}}'
+  exit 0
+fi
 if [[ "$*" == *"+messages-reply"* ]]; then
   echo '{"ok":true,"message_id":"om_reply"}'
   exit 0
@@ -69,6 +73,7 @@ rpc() {
   local method="$1"
   local params="$2"
   curl -sS -X POST "http://127.0.0.1:$PORT/rpc" \
+    -H "authorization: Bearer $TOKEN" \
     -H 'content-type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
 }
@@ -84,6 +89,8 @@ if ! curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
   cat "$LOG" >&2
   exit 1
 fi
+
+TOKEN="$(cat "$HOME_DIR/auth.token")"
 
 BOOTSTRAP="$(rpc app.completeOnboarding '{"runtime":"fake","model":"fake-smart","effort":"medium","workingDir":null,"agentName":"Lark 测试"}')"
 AGENT_ID="$(jq -r '.result.agents[0].id' <<<"$BOOTSTRAP")"

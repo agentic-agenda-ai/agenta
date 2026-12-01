@@ -342,7 +342,7 @@ async fn detect_dsh(home: &Path) -> RuntimeInfo {
         mcp: false,
         images: false,
     };
-    let detail = match acp::dsh_descriptor(home).await {
+    let detail = match acp::dsh_descriptor(home, None).await {
         Ok(launch) => match acp::probe(&launch, home, Duration::from_secs(18)).await {
             Ok(probe) => {
                 adapter_ready = true;
@@ -392,7 +392,7 @@ async fn detect_antigravity(home: &Path) -> RuntimeInfo {
         is_default: true,
         efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
     }];
-    let Some(launch) = acp::antigravity_descriptor() else {
+    let Some(launch) = acp::antigravity_descriptor(home, None).await else {
         return RuntimeInfo {
             kind: RuntimeKind::Antigravity,
             name: "Antigravity".to_string(),

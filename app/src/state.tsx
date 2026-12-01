@@ -68,7 +68,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [eventsBySession, setEventsBySession] = useState<Record<string, SessionEvent[]>>({});
   const clientRef = useRef<RpcClient | null>(null);
+  const eventsRef = useRef<Record<string, SessionEvent[]>>({});
+  const wasOffline = useRef(false);
   const toastId = useRef(1);
+  eventsRef.current = eventsBySession;
 
   const dismissToast = useCallback((id: number) => {
     setToasts((current) => current.filter((toast) => toast.id !== id));
@@ -114,6 +117,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [toast],
   );
 
+  const resync = useCallback(async () => {
+    const data = await rpc<Bootstrap>("app.bootstrap", {});
+    setBootstrap(data);
+    await Promise.all(
+      Object.keys(eventsRef.current).map(async (sessionId) => {
+        const last = eventsRef.current[sessionId]?.at(-1)?.seq ?? 0;
+        const result = await rpc<SessionEventsResult>("session.events", {
+          sessionId,
+          afterSeq: last,
+        });
+        setEventsBySession((current) => ({
+          ...current,
+          [sessionId]: mergeEvents(current[sessionId] ?? [], result.events),
+        }));
+        setBootstrap((current) =>
+          current
+            ? { ...current, sessions: upsert(current.sessions, result.session) }
+            : current,
+        );
+      }),
+    );
+  }, [rpc]);
+
   const loadEvents = useCallback(
     async (sessionId: string) => {
       const result = await rpc<SessionEventsResult>("session.events", {
@@ -132,6 +158,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [rpc],
   );
+
+  useEffect(() => {
+    if (connection === "offline") {
+      wasOffline.current = true;
+      return;
+    }
+    if (connection !== "online" || !wasOffline.current) return;
+    wasOffline.current = false;
+    void resync().catch(() => {
+      // rpc already surfaced the error; the next reconnect retries.
+    });
+  }, [connection, resync]);
 
   useEffect(() => {
     const client = new RpcClient();
@@ -165,6 +203,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const incoming = event.event;
           setEventsBySession((current) => {
             const list = current[incoming.sessionId] ?? [];
+            const last = list[list.length - 1];
+            if (!last || incoming.seq > last.seq) {
+              return { ...current, [incoming.sessionId]: [...list, incoming] };
+            }
             if (list.some((entry) => entry.seq === incoming.seq)) return current;
             return {
               ...current,
@@ -212,6 +254,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           break;
         case "toast":
           toast(event.message, event.level as ToastLevel);
+          if (event.message.includes("事件积压")) {
+            void resync().catch(() => undefined);
+          }
           break;
         default:
           break;
@@ -238,7 +283,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       client.close();
       clientRef.current = null;
     };
-  }, [refresh, toast]);
+  }, [refresh, resync, toast]);
 
   const value: AppContextValue = {
     bootstrap,

@@ -14,6 +14,7 @@ type StatusListener = (status: ConnectionStatus) => void;
 export class RpcClient {
   private ws: WebSocket | null = null;
   private port = 4719;
+  private token = "";
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private listeners = new Set<EventListener>();
@@ -24,14 +25,20 @@ export class RpcClient {
   private openReject: ((error: Error) => void) | null = null;
   private openTimer: number | null = null;
   private reconnectTimer: number | null = null;
+  private reconnecting = false;
   private started = false;
   private closed = false;
 
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
-    this.port = await this.resolvePort();
+    await this.refreshEndpoint();
     this.connect();
+  }
+
+  private async refreshEndpoint(): Promise<void> {
+    this.port = await this.resolvePort();
+    this.token = await this.resolveToken();
   }
 
   private async resolvePort(): Promise<number> {
@@ -49,6 +56,20 @@ export class RpcClient {
     return Number.isFinite(envPort) && envPort > 0 ? envPort : 4719;
   }
 
+  private async resolveToken(): Promise<string> {
+    const queryToken = new URLSearchParams(window.location.search).get("token");
+    if (queryToken) return queryToken;
+    try {
+      if (window.agenta?.getToken) {
+        const token = await window.agenta.getToken();
+        if (token) return token;
+      }
+    } catch {
+      // fall through
+    }
+    return import.meta.env.VITE_AGENTAD_TOKEN || "";
+  }
+
   private setStatus(status: ConnectionStatus) {
     if (this.status === status) return;
     this.status = status;
@@ -61,7 +82,8 @@ export class RpcClient {
       return;
     }
     this.setStatus("connecting");
-    const socket = new WebSocket(`ws://127.0.0.1:${this.port}/ws`);
+    const token = this.token ? `?token=${encodeURIComponent(this.token)}` : "";
+    const socket = new WebSocket(`ws://127.0.0.1:${this.port}/ws${token}`);
     this.ws = socket;
 
     socket.onopen = () => {
@@ -135,8 +157,21 @@ export class RpcClient {
     if (this.reconnectTimer || this.closed) return;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect();
+      void this.reconnect();
     }, 1200);
+  }
+
+  private async reconnect(): Promise<void> {
+    if (this.closed || this.reconnecting) return;
+    this.reconnecting = true;
+    try {
+      // agentad rotates auth.token on every start. Re-read it so a daemon
+      // restart recovers without reloading the Electron window.
+      await this.refreshEndpoint();
+    } finally {
+      this.reconnecting = false;
+    }
+    if (!this.closed) this.connect();
   }
 
   private ensureOpen(): Promise<void> {

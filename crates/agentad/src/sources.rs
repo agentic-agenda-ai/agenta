@@ -115,6 +115,7 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
                 assignee_agent_id: assignee,
                 source: Some(source),
                 tags: Some(event.labels.clone()),
+                workspace_ids: event.workspace_id.clone().map(|id| vec![id]),
                 ..Default::default()
             },
         )
@@ -138,6 +139,7 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         status: InboxStatus::Unread,
         suggestion: Some(suggestion),
         todo_id: None,
+        workspace_id: event.workspace_id,
     };
     store.save_inbox(&item).await?;
     Ok(IngestOutcome::Inbox(item))
@@ -162,7 +164,11 @@ async fn seen(store: &Store, event: &SourceEvent) -> Result<bool> {
 
 /// Before Todo rows tracked explicit assignees, direct source routes still
 /// recorded their routing input in SourceRef.
-pub async fn has_legacy_direct_assignee(store: &Store, todo: &Todo, agent_id: &str) -> Result<bool> {
+pub async fn has_legacy_direct_assignee(
+    store: &Store,
+    todo: &Todo,
+    agent_id: &str,
+) -> Result<bool> {
     let Some(source) = &todo.source else {
         return Ok(false);
     };
@@ -272,14 +278,17 @@ mod tests {
                 lark_profile: "cli_test".to_string(),
                 route_to: BotRoute::Self_,
                 group_id: None,
+                owner_open_id: Some("sender".to_string()),
             }),
             created_at: now,
             updated_at: now,
         };
         store.save_agent(&agent).await.unwrap();
-        let mut settings = AppSettings::default();
-        settings.default_agent_id = Some("agent-1".to_string());
-        settings.router_agent_id = Some("agent-1".to_string());
+        let settings = AppSettings {
+            default_agent_id: Some("agent-1".to_string()),
+            router_agent_id: Some("agent-1".to_string()),
+            ..Default::default()
+        };
         store.save_settings(&settings).await.unwrap();
         (store, root)
     }
@@ -296,6 +305,7 @@ mod tests {
             chat_type: Some("p2p".to_string()),
             mentions: Vec::new(),
             labels,
+            workspace_id: None,
             bot_agent_id: (source == SourceKind::Lark).then(|| "agent-1".to_string()),
             profile: (source == SourceKind::Lark).then(|| "cli_test".to_string()),
             received_at: Utc::now(),
@@ -315,7 +325,9 @@ mod tests {
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
         assert_eq!(todo.source.as_ref().unwrap().kind, SourceKind::Lark);
         assert!(todo.assignee_is_explicit);
-        assert!(has_legacy_direct_assignee(&store, &todo, "agent-1").await.unwrap());
+        assert!(has_legacy_direct_assignee(&store, &todo, "agent-1")
+            .await
+            .unwrap());
 
         let second = ingest_into(&store, &root, event(SourceKind::Lark, "om_1", vec![]))
             .await
@@ -327,27 +339,27 @@ mod tests {
     #[tokio::test]
     async fn github_label_routes_to_router_and_other_goes_to_inbox() {
         let (store, root) = fixture().await;
-        let labeled = ingest_into(
-            &store,
-            &root,
-            event(SourceKind::Github, "issue-42", vec!["agenta".to_string()]),
-        )
-        .await
-        .unwrap();
+        let mut labeled_event = event(SourceKind::Github, "issue-42", vec!["agenta".to_string()]);
+        labeled_event.workspace_id = Some("workspace-1".to_string());
+        let labeled = ingest_into(&store, &root, labeled_event).await.unwrap();
         let IngestOutcome::Todo(todo) = labeled else {
             panic!("expected todo");
         };
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
         assert!(todo.assignee_is_explicit);
-        assert!(has_legacy_direct_assignee(&store, &todo, "agent-1").await.unwrap());
-
-        let unlabeled = ingest_into(&store, &root, event(SourceKind::Github, "issue-43", vec![]))
+        assert!(has_legacy_direct_assignee(&store, &todo, "agent-1")
             .await
-            .unwrap();
+            .unwrap());
+        assert_eq!(todo.workspace_ids, vec!["workspace-1"]);
+
+        let mut unlabeled_event = event(SourceKind::Github, "issue-43", vec![]);
+        unlabeled_event.workspace_id = Some("workspace-2".to_string());
+        let unlabeled = ingest_into(&store, &root, unlabeled_event).await.unwrap();
         let IngestOutcome::Inbox(item) = unlabeled else {
             panic!("expected inbox");
         };
         assert_eq!(item.source.external_id.as_deref(), Some("issue-43"));
+        assert_eq!(item.workspace_id.as_deref(), Some("workspace-2"));
         assert!(item.suggestion.is_some());
         tokio::fs::remove_dir_all(root).await.ok();
     }

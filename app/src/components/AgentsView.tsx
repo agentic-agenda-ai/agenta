@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import type { Agent, BotBinding, BotRoute, Effort, RuntimeKind } from "../protocol";
+import { useState } from "react";
+import type { Agent, BotBinding, BotRoute, CreateAgentParams, Effort, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { effortLabel, runtimeLabel } from "../lib/format";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -10,8 +10,11 @@ export function AgentsView() {
   const agents = bootstrap?.agents ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(agents[0]?.id ?? null);
   const [creating, setCreating] = useState(false);
-  const [editingBot, setEditingBot] = useState(false);
+  const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const [editingBotId, setEditingBotId] = useState<string | null>(null);
   const selected = agents.find((agent) => agent.id === selectedId) ?? agents[0];
+  const editingAgent = agents.find((agent) => agent.id === editingAgentId);
+  const editingBot = agents.find((agent) => agent.id === editingBotId);
 
   const memberships = (bootstrap?.memberships ?? []).filter(
     (membership) => membership.agentId === selected?.id,
@@ -64,6 +67,34 @@ export function AgentsView() {
                 <span className="chip blue">{runtimeLabel[selected.runtime]}</span>
                 <span className="chip dim">{selected.model}</span>
                 <span className="chip dim">{effortLabel[selected.effort]}</span>
+                <button className="ghost-button" onClick={() => setEditingAgentId(selected.id)}>
+                  编辑
+                </button>
+                <button
+                  className="ghost-button danger"
+                  onClick={() => {
+                    if (bootstrap?.groups.some((group) => group.leadAgentId === selected.id)) {
+                      toast("这个 Agent 还是小组组长，先更换组长", "error");
+                      return;
+                    }
+                    if (
+                      !window.confirm(
+                        `删除 Agent「${selected.name}」？已归档会话和对应 worktree 也会被清理。`,
+                      )
+                    ) {
+                      return;
+                    }
+                    void rpc("agent.delete", { agentId: selected.id })
+                      .then(async () => {
+                        setSelectedId(null);
+                        await refresh();
+                        toast("Agent 已删除", "success");
+                      })
+                      .catch(() => undefined);
+                  }}
+                >
+                  删除
+                </button>
               </div>
               <div className="card">
                 <h3>人设</h3>
@@ -139,7 +170,7 @@ export function AgentsView() {
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <h3 style={{ margin: 0 }}>Bot</h3>
                   <div className="spacer" />
-                  <button className="ghost-button" onClick={() => setEditingBot(true)}>
+                  <button className="ghost-button" onClick={() => setEditingBotId(selected.id)}>
                     {selected.bot ? "编辑绑定" : "绑定飞书 Bot"}
                   </button>
                 </div>
@@ -155,6 +186,8 @@ export function AgentsView() {
                           ? `交给小组 ${selected.bot.groupId ?? ""}`
                           : "交给 Router"}
                     </span>
+                    <span className="k">仅响应</span>
+                    <span>{selected.bot.ownerOpenId || "未配置（消息会被忽略）"}</span>
                   </div>
                 ) : (
                   <div style={{ color: "#8a8a90", lineHeight: 1.65 }}>
@@ -166,25 +199,32 @@ export function AgentsView() {
           )}
         </div>
       </div>
-      {editingBot && selected ? (
+      {editingBot ? (
         <EditBotModal
-          agent={selected}
-          onClose={() => setEditingBot(false)}
+          key={editingBot.id}
+          agent={editingBot}
+          onClose={() => setEditingBotId(null)}
           onSaved={async () => {
-            setEditingBot(false);
+            setEditingBotId(null);
             await refresh();
             toast("Bot 绑定已更新", "success");
           }}
         />
       ) : null}
-      {creating ? (
-        <CreateAgentModal
-          onClose={() => setCreating(false)}
-          onCreated={async (agent) => {
+      {creating || editingAgent ? (
+        <AgentFormModal
+          key={editingAgent?.id ?? "create"}
+          agent={editingAgent}
+          onClose={() => {
             setCreating(false);
+            setEditingAgentId(null);
+          }}
+          onSaved={async (agent) => {
+            setCreating(false);
+            setEditingAgentId(null);
             setSelectedId(agent.id);
             await refresh();
-            toast("Agent 已创建", "success");
+            toast(editingAgent ? "Agent 已更新" : "Agent 已创建", "success");
           }}
         />
       ) : null}
@@ -205,7 +245,9 @@ function EditBotModal({
   const [profile, setProfile] = useState(agent.bot?.larkProfile ?? "");
   const [route, setRoute] = useState<BotRoute>(agent.bot?.routeTo ?? "router");
   const [groupId, setGroupId] = useState(agent.bot?.groupId ?? "");
+  const [ownerOpenId, setOwnerOpenId] = useState(agent.bot?.ownerOpenId ?? "");
   const [saving, setSaving] = useState(false);
+  const groups = bootstrap?.groups ?? [];
 
   async function save() {
     if (!profile.trim()) return;
@@ -215,6 +257,7 @@ function EditBotModal({
         larkProfile: profile.trim(),
         routeTo: route,
         groupId: route === "group" ? groupId || null : null,
+        ownerOpenId: ownerOpenId.trim() || null,
       };
       await rpc("agent.updateBot", { agentId: agent.id, bot });
       await onSaved();
@@ -272,6 +315,19 @@ function EditBotModal({
           </div>
         </div>
         <div>
+          <label className="field-label" htmlFor="bot-owner-open-id">owner open_id</label>
+          <input
+            id="bot-owner-open-id"
+            className="text-input"
+            value={ownerOpenId}
+            onChange={(event) => setOwnerOpenId(event.target.value)}
+            placeholder="ou_xxxxxxxxxxxxxxxx（留空自动用 whoami 获取）"
+          />
+          <div className="step-sub" style={{ marginTop: 6 }}>
+            只有这个飞书用户的消息会创建 Todo 或进入收件箱；留空时保存会自动调用 `lark-cli whoami`。
+          </div>
+        </div>
+        <div>
           <div className="field-label" id="bot-route-label">消息路由</div>
           <ChoiceSelect
             aria-labelledby="bot-route-label"
@@ -292,7 +348,10 @@ function EditBotModal({
               value={groupId}
               options={[
                 { value: "", label: "默认小组" },
-                ...(bootstrap?.groups ?? []).map((group) => ({
+                ...(groupId && !groups.some((group) => group.id === groupId)
+                  ? [{ value: groupId, label: "当前小组不可用", disabled: true }]
+                  : []),
+                ...groups.map((group) => ({
                   value: group.id,
                   label: `${group.emoji} ${group.name}`,
                 })),
@@ -309,33 +368,45 @@ function EditBotModal({
   );
 }
 
-function CreateAgentModal({
+function AgentFormModal({
+  agent,
   onClose,
-  onCreated,
+  onSaved,
 }: {
+  agent?: Agent;
   onClose: () => void;
-  onCreated: (agent: Agent) => Promise<void>;
+  onSaved: (agent: Agent) => Promise<void>;
 }) {
   const { bootstrap, rpc } = useApp();
   const runtimes = (bootstrap?.runtimes ?? []).filter(
     (runtime) => runtime.available && runtime.adapterReady,
   );
-  const [name, setName] = useState("");
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [runtime, setRuntime] = useState<RuntimeKind>(runtimes[0]?.kind ?? "fake");
-  const [model, setModel] = useState(
-    runtimes[0]?.models.find((entry) => entry.isDefault)?.id ?? runtimes[0]?.models[0]?.id ?? "",
+  const [name, setName] = useState(agent?.name ?? "");
+  const [title, setTitle] = useState(agent?.title ?? "");
+  const [description, setDescription] = useState(agent?.description ?? "");
+  const [runtime, setRuntime] = useState<RuntimeKind>(
+    agent?.runtime ?? runtimes[0]?.kind ?? "fake",
   );
-  const [effort, setEffort] = useState<Effort>("medium");
-  const [skills, setSkills] = useState("");
-  const [systemPrompt, setSystemPrompt] = useState("");
+  const [model, setModel] = useState(
+    agent?.model ??
+      runtimes[0]?.models.find((entry) => entry.isDefault)?.id ??
+      runtimes[0]?.models[0]?.id ??
+      "",
+  );
+  const [effort, setEffort] = useState<Effort>(agent?.effort ?? "medium");
+  const [skills, setSkills] = useState(agent?.skills.join(", ") ?? "");
+  const [systemPrompt, setSystemPrompt] = useState(agent?.systemPrompt ?? "");
   const [saving, setSaving] = useState(false);
 
-  const selectedRuntime = useMemo(
-    () => runtimes.find((entry) => entry.kind === runtime),
-    [runtime, runtimes],
-  );
+  const selectedRuntime = runtimes.find((entry) => entry.kind === runtime);
+  const runtimeOptions = runtimes.map((entry) => ({ value: entry.kind, label: runtimeLabel[entry.kind] }));
+  if (agent && runtime === agent.runtime && !selectedRuntime) {
+    runtimeOptions.unshift({ value: runtime, label: `${runtimeLabel[runtime]}（当前不可用）` });
+  }
+  const modelOptions = (selectedRuntime?.models ?? []).map((entry) => ({ value: entry.id, label: entry.name }));
+  if (model && modelOptions.length > 0 && !modelOptions.some((entry) => entry.value === model)) {
+    modelOptions.unshift({ value: model, label: model });
+  }
 
   function changeRuntime(kind: RuntimeKind) {
     setRuntime(kind);
@@ -345,23 +416,26 @@ function CreateAgentModal({
   }
 
   async function save() {
-    if (!name.trim() || !model) return;
+    if (!name.trim() || !model.trim()) return;
     setSaving(true);
     try {
-      const agent = await rpc<Agent>("agent.create", {
+      const payload: CreateAgentParams = {
         name: name.trim(),
-        title: title.trim() || null,
-        description: description.trim() || null,
+        title: title.trim() || "Agent",
+        description: description.trim(),
         runtime,
-        model,
+        model: model.trim(),
         effort,
-        systemPrompt: systemPrompt.trim() || null,
+        systemPrompt: systemPrompt.trim(),
         skills: skills
           .split(/[,，\s]+/)
           .map((entry) => entry.trim())
           .filter(Boolean),
-      });
-      await onCreated(agent);
+      };
+      const saved = agent
+        ? await rpc<Agent>("agent.update", { agentId: agent.id, ...payload })
+        : await rpc<Agent>("agent.create", payload);
+      await onSaved(saved);
     } catch {
       // handled by rpc
     } finally {
@@ -371,15 +445,15 @@ function CreateAgentModal({
 
   return (
     <Modal
-      title="新建 Agent"
+      title={agent ? "编辑 Agent" : "新建 Agent"}
       onClose={onClose}
       footer={
         <>
           <button className="ghost-button" onClick={onClose}>
             取消
           </button>
-          <button className="primary-button" disabled={saving || !name.trim() || !model} onClick={() => void save()}>
-            {saving ? "创建中…" : "创建"}
+          <button className="primary-button" disabled={saving || !name.trim() || !model.trim()} onClick={() => void save()}>
+            {saving ? (agent ? "保存中…" : "创建中…") : agent ? "保存" : "创建"}
           </button>
         </>
       }
@@ -404,17 +478,17 @@ function CreateAgentModal({
           <ChoiceSelect
             aria-labelledby="agent-runtime-label"
             value={runtime}
-            options={runtimes.map((entry) => ({ value: entry.kind, label: runtimeLabel[entry.kind] }))}
+            options={runtimeOptions}
             onChange={changeRuntime}
           />
         </div>
         <div>
           <div className="field-label" id="agent-model-label">模型</div>
-          {selectedRuntime && selectedRuntime.models.length > 0 ? (
+          {modelOptions.length > 0 ? (
             <ChoiceSelect
               aria-labelledby="agent-model-label"
               value={model}
-              options={selectedRuntime.models.map((entry) => ({ value: entry.id, label: entry.name }))}
+              options={modelOptions}
               onChange={setModel}
             />
           ) : (

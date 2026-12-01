@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("agenta", {
   getPort: () => ipcRenderer.invoke("agenta:port"),
+  getToken: () => ipcRenderer.invoke("agenta:token"),
   isCapture: () => ipcRenderer.invoke("agenta:is-capture"),
   closeCapture: () => ipcRenderer.send("agenta:close-capture"),
   openStandaloneSessions: (sessionId) => ipcRenderer.send("agenta:open-standalone-sessions", sessionId),

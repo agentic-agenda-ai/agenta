@@ -121,8 +121,15 @@ npm install
 ### 3. 启动桌面 App
 
 ```bash
-cd app
-npm run dev
+./scripts/dev.sh
+```
+
+`scripts/dev.sh` 会把 `AGENTA_HOME` 固定到仓库下的 `.data`、`CODEX_HOME` 固定到 `.probe/codex-home`，然后启动 Vite + Electron。这样不会误用 `~/.agenta` 里的另一份数据。
+
+它等价于：
+
+```bash
+AGENTA_HOME="$PWD/.data" CODEX_HOME="$PWD/.probe/codex-home" npm --prefix app run dev
 ```
 
 `npm run dev` 会：
@@ -142,7 +149,7 @@ AGENTA_AGENTAD_BIN=/absolute/path/to/agentad npm run dev
 
 ```bash
 # 终端 1
-cargo run -p agentad -- --home .data
+AGENTA_HOME="$PWD/.data" CODEX_HOME="$PWD/.probe/codex-home" cargo run -p agentad
 
 # 终端 2
 cd app
@@ -234,7 +241,7 @@ npm run build
 ## 下一步
 
 1. **用 Agenta 开发 Agenta**：把接下来的真实开发任务直接建在 Agenta 里，用 3 个以上并行 Todo 跑一周，验收 M2 出口条件 ④。
-2. 仓库已迁到 `~/Documents/agenta`，remote 已指向 `agentic-agenda-ai/agenta`；首次 push 还需要 GitHub 凭据，之后以那里为主。
+2. 仓库已迁到 `~/Documents/agenta`，并已推送到私有仓 `agentic-agenda-ai/agenta`；后续提交以那里为主。
 3. M3：Agent 与小组的完整编排（成员技能并集、权限交集、交接与看板）。
 2. 飞书交互卡片与审批回调；GitHub webhook / GitHub App。
 3. 多机执行节点与来源适配器下发。

@@ -69,6 +69,10 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    state.runtime_manager.stop_all().await;
+    if let Some(manager) = state.source_manager.lock().await.take() {
+        manager.shutdown().await;
+    }
     Ok(())
 }
 

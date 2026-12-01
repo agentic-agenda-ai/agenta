@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { Bootstrap, SetWorkspaceDefaultGroupParams } from "../protocol";
+import type { Bootstrap, SetWorkspaceDefaultGroupParams, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { runtimeLabel } from "../lib/format";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -85,6 +85,23 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   async function setWorkspaceDefaultGroup(workspaceId: string, groupId: string) {
     const params: SetWorkspaceDefaultGroupParams = { workspaceId, groupId: groupId || null };
     await changeWorkspace("workspace.setDefaultGroup", params, "工作区默认小组已保存");
+  }
+
+  async function removeWorkspace(workspace: Workspace) {
+    if (bootstrap?.sessions.some(
+      (session) => session.workspaceId === workspace.id && session.status !== "archived",
+    )) {
+      toast("这个工作区还有未归档会话，先归档后再移除", "error");
+      return;
+    }
+    if (
+      !window.confirm(
+        `移除工作区「${workspace.name}」？归档会话的 worktree 会一并清理，未归档会话需要先归档。`,
+      )
+    ) {
+      return;
+    }
+    await changeWorkspace("workspace.remove", { id: workspace.id }, "工作区已移除");
   }
 
   async function seedDemo() {
@@ -293,7 +310,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                           <button
                             className="ghost-button"
                             disabled={workspaceSaving}
-                            onClick={() => void changeWorkspace("workspace.remove", { id: workspace.id }, "工作区已移除")}
+                            onClick={() => void removeWorkspace(workspace)}
                           >
                             移除
                           </button>

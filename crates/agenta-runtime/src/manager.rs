@@ -23,6 +23,9 @@ pub struct RuntimeContext {
     /// Only a brand-new Agenta session gets the Todo prompt. Restarts and
     /// resumed sessions must never replay it.
     pub send_initial_prompt: bool,
+    /// Explicit first user message. Takes precedence over the generated Todo
+    /// prompt when `send_initial_prompt` is true.
+    pub initial_prompt: Option<String>,
 }
 
 #[derive(Debug)]
@@ -176,6 +179,36 @@ impl RuntimeManager {
     }
 }
 
+/// Build the first message for a brand-new Todo session.
+///
+/// Keep this in one place: Codex and ACP both need the same context, and a
+/// GitHub issue's body lives in `todo.description`. Dropping it here makes
+/// issue-driven work lose the actual request.
+pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
+    let mut prompt = format!("这是 Agenta 里的 Todo「{}」。\n", todo.title);
+    if !todo.description.trim().is_empty() {
+        prompt.push_str("\n背景与要求：\n");
+        prompt.push_str(todo.description.trim());
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!(
+        "\n完成标准：{}\n工作目录：{}\n",
+        if todo.done_when.trim().is_empty() {
+            "（未填写，请先向我确认）"
+        } else {
+            todo.done_when.trim()
+        },
+        cwd
+    ));
+    if let Some(source) = &todo.source {
+        if let Some(url) = source.url.as_deref().filter(|url| !url.trim().is_empty()) {
+            prompt.push_str(&format!("来源：{url}\n"));
+        }
+    }
+    prompt.push_str("\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。");
+    prompt
+}
+
 /// A status event carrying the provider-native conversation id. It has no
 /// status text, so the timeline ignores it; the daemon persists the id.
 pub fn native_session_event(session_id: &str, native_id: &str) -> SessionEvent {
@@ -200,5 +233,31 @@ pub fn status_name(status: SessionStatus) -> &'static str {
         SessionStatus::Failed => "failed",
         SessionStatus::Interrupted => "interrupted",
         SessionStatus::Archived => "archived",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenta_protocol::{SourceKind, SourceRef};
+
+    #[test]
+    fn todo_prompt_keeps_description_and_source() {
+        let mut todo = Todo::new("#42 Fix reconnect");
+        todo.description = "After a daemon restart the UI stays offline.".to_string();
+        todo.done_when = "Reconnect without a reload".to_string();
+        todo.source = Some(SourceRef {
+            kind: SourceKind::Github,
+            label: "GitHub · Issue".to_string(),
+            url: Some("https://github.com/acme/agenta/issues/42".to_string()),
+            external_id: Some("issue-42".to_string()),
+            detail: None,
+        });
+
+        let prompt = todo_prompt(&todo, "/tmp/agenta");
+        assert!(prompt.contains("After a daemon restart"));
+        assert!(prompt.contains("Reconnect without a reload"));
+        assert!(prompt.contains("https://github.com/acme/agenta/issues/42"));
+        assert!(prompt.contains("/tmp/agenta"));
     }
 }

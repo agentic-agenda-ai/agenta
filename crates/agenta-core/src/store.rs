@@ -168,8 +168,10 @@ impl Store {
         match self.kv_get("settings").await? {
             Some(value) => Ok(serde_json::from_str(&value)?),
             None => {
-                let mut settings = AppSettings::default();
-                settings.agenta_home = home.to_string();
+                let settings = AppSettings {
+                    agenta_home: home.to_string(),
+                    ..Default::default()
+                };
                 self.save_settings(&settings).await?;
                 Ok(settings)
             }
@@ -227,6 +229,11 @@ impl Store {
         self.put("agent", &agent.id, agent).await
     }
 
+    pub async fn delete_agent(&self, id: &str) -> Result<()> {
+        self.delete("agent", id).await?;
+        Ok(())
+    }
+
     // -- groups & memberships --------------------------------------------------
 
     pub async fn list_groups(&self) -> Result<Vec<Group>> {
@@ -239,6 +246,11 @@ impl Store {
 
     pub async fn save_group(&self, group: &Group) -> Result<()> {
         self.put("group", &group.id, group).await
+    }
+
+    pub async fn delete_group(&self, id: &str) -> Result<()> {
+        self.delete("group", id).await?;
+        Ok(())
     }
 
     pub async fn list_memberships(&self) -> Result<Vec<Membership>> {
@@ -378,6 +390,15 @@ impl Store {
 
     pub async fn save_session(&self, session: &Session) -> Result<()> {
         self.put("session", &session.id, session).await
+    }
+
+    pub async fn delete_session(&self, id: &str) -> Result<()> {
+        self.delete("session", id).await?;
+        sqlx::query("DELETE FROM session_events WHERE session_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn append_event(&self, event: &mut SessionEvent) -> Result<i64> {

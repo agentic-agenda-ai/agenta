@@ -28,6 +28,8 @@ pub struct SourceEvent {
     pub chat_type: Option<String>,
     pub mentions: Vec<String>,
     pub labels: Vec<String>,
+    /// Workspace this source item belongs to (GitHub repo binding).
+    pub workspace_id: Option<String>,
     pub bot_agent_id: Option<String>,
     pub profile: Option<String>,
     pub received_at: DateTime<Utc>,
@@ -39,6 +41,8 @@ pub struct LarkBotConfig {
     pub agent_id: String,
     pub agent_name: String,
     pub profile: String,
+    /// Feishu open_id of the human allowed to drive this bot.
+    pub owner_open_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +142,16 @@ impl SourceManager {
     pub fn stop(&self) {
         let _ = self.stop.send(true);
     }
+
+    /// Ask every source loop to stop and wait briefly for graceful child
+    /// shutdown (lark-cli exits on stdin EOF). Falls back to abort on timeout.
+    pub async fn shutdown(mut self) {
+        self.stop();
+        for handle in self.handles.drain(..) {
+            // On timeout the JoinHandle is dropped, which aborts the task.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await;
+        }
+    }
 }
 
 impl Drop for SourceManager {
@@ -159,6 +173,7 @@ pub(crate) async fn sleep_or_stop(seconds: u64, stop: &mut watch::Receiver<bool>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn status(
     tx: &mpsc::UnboundedSender<SourceInfo>,
     id: &str,

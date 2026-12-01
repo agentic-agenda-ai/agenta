@@ -36,6 +36,7 @@ rpc() {
   local params="${3:-}"
   if [[ -z "$params" ]]; then params='{}'; fi
   curl -sS -X POST "http://127.0.0.1:$PORT/rpc" \
+    -H "authorization: Bearer $TOKEN" \
     -H 'content-type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
 }
@@ -52,6 +53,8 @@ if ! curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
   cat "$LOG" >&2
   exit 1
 fi
+
+TOKEN="$(cat "$HOME_DIR/auth.token")"
 
 BOOTSTRAP="$(rpc 1 app.completeOnboarding '{"runtime":"fake","model":"fake-smart","effort":"medium","workingDir":null,"agentName":"Smoke"}')"
 AGENT_ID="$(jq -r '.result.agents[0].id' <<<"$BOOTSTRAP")"

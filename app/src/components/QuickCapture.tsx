@@ -78,7 +78,7 @@ export function QuickCapture({
   const [text, setText] = useState("");
   const [doneWhen, setDoneWhen] = useState("");
   const [doneWhenEdited, setDoneWhenEdited] = useState(false);
-  const [workspaceId, setWorkspaceId] = useState(initialWorkspaceId);
+  const [workspaceChoice, setWorkspaceChoice] = useState<string | null>(initialWorkspaceId || null);
   const [groupChoice, setGroupChoice] = useState(initialGroupId);
   const [triage, setTriage] = useState<{ text: string; suggestion: TriageSuggestion } | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -88,11 +88,13 @@ export function QuickCapture({
   const strippedText = stripPrefix(text.trim());
   const title = strippedText || text.trim();
   const isNote = /^记一下/.test(text.trim());
+  const workspaceId = workspaceChoice ??
+    workspaces.find((entry) => entry.name.trim() && text.includes(entry.name))?.id ?? "";
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
   const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
-  const suggestedGroupId = workspaceId
+  const suggestedGroupId = isNote ? null : workspaceId
     ? workspace?.defaultGroupId
-    : isNote ? null : suggestion?.groupId ?? bootstrap?.settings.defaultGroupId;
+    : suggestion?.groupId ?? bootstrap?.settings.defaultGroupId;
   const wantsChat = mode === "capture" && /^只开个会话/.test(text.trim());
   const target = groupChoice ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
   const chat = target === "chat";
@@ -126,7 +128,7 @@ export function QuickCapture({
     let cancelled = false;
     const handle = window.setTimeout(async () => {
       try {
-        const result = await rpc<TriageSuggestion>("router.suggest", { text });
+        const result = await rpc<TriageSuggestion>("router.suggest", { text, workspaceId: workspaceId || null });
         if (!cancelled) setTriage({ text, suggestion: result });
       } catch {
         // RPC failures are shown by useApp.
@@ -136,7 +138,7 @@ export function QuickCapture({
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [text, rpc, chat]);
+  }, [text, rpc, chat, workspaceId]);
 
   function close() {
     if (standalone) window.agenta?.closeCapture();
@@ -146,7 +148,7 @@ export function QuickCapture({
   function resetDraft() {
     setText("");
     setDoneWhenEdited(false);
-    setWorkspaceId(initialWorkspaceId);
+    setWorkspaceChoice(initialWorkspaceId || null);
     setGroupChoice(initialGroupId);
     setTriage(null);
   }
@@ -164,7 +166,7 @@ export function QuickCapture({
       if (!path) return;
       const added = await rpc<Workspace>("workspace.add", { path, name: null });
       await refresh();
-      setWorkspaceId(added.id);
+      setWorkspaceChoice(added.id);
     } catch {
       // RPC failures are shown by useApp.
     } finally {
@@ -180,14 +182,8 @@ export function QuickCapture({
         const session = await rpc<Session>("session.create", {
           title: strippedText || "新会话",
           workspaceId: workspaceId || null,
+          initialPrompt: strippedText || null,
         });
-        if (strippedText) {
-          try {
-            await rpc("session.send", { sessionId: session.id, text: strippedText });
-          } catch {
-            // The session already exists and can be opened to retry.
-          }
-        }
         resetDraft();
         openSessions(session.id);
         return;
@@ -274,7 +270,7 @@ export function QuickCapture({
                 { value: "", label: useDefaultDirectory ? `默认工作目录 · ${defaultDirectory.name}` : "临时目录" },
                 ...workspaces.map((entry) => ({ value: entry.id, label: entry.name })),
               ]}
-              onChange={setWorkspaceId}
+              onChange={setWorkspaceChoice}
             />
           </div>
           <div>

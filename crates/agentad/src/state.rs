@@ -5,7 +5,8 @@ use agenta_protocol::{Bootstrap, Machine, RuntimeInfo, ServerEvent, SourceInfo};
 use agenta_runtime::{detect_runtimes, RuntimeManager};
 use agenta_source::{github, LarkBotConfig, SourceConfig, SourceEvent, SourceManager};
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use chrono::Utc;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
@@ -14,6 +15,7 @@ use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 pub struct AppState {
     pub store: Store,
     pub home: PathBuf,
+    pub auth_token: String,
     pub codex_source_home: PathBuf,
     pub runtimes: Arc<RwLock<Vec<RuntimeInfo>>>,
     pub machines: Vec<Machine>,
@@ -34,6 +36,7 @@ impl AppState {
             .await
             .with_context(|| format!("create AGENTA_HOME {}", home.display()))?;
         let store = Store::open(&home.join("agenta.db")).await?;
+        let auth_token = write_auth_token(&home).await?;
         let codex_source_home = std::env::var("CODEX_HOME")
             .map(PathBuf::from)
             .ok()
@@ -70,6 +73,7 @@ impl AppState {
         let state = Self {
             store,
             home,
+            auth_token,
             codex_source_home,
             runtimes: Arc::new(RwLock::new(runtimes)),
             machines: vec![machine],
@@ -124,8 +128,42 @@ impl AppState {
     /// Called after onboarding and after any mutation that can add or remove a
     /// Lark bot binding or a GitHub-backed workspace.
     pub async fn refresh_sources(&self) -> Result<()> {
-        let agents = self.store.list_agents().await?;
+        let mut agents = self.store.list_agents().await?;
         let workspaces = self.store.list_workspaces().await?;
+        let lark_cli = find_cli("AGENTA_LARK_CLI", "lark-cli");
+
+        // Older bindings predate owner_open_id. Resolve it once from the
+        // existing lark-cli login and persist it; if that fails the bot stays
+        // connected but drops every message (fail closed).
+        if let Some(cli) = &lark_cli {
+            for agent in &mut agents {
+                let Some(bot) = agent.bot.as_ref() else {
+                    continue;
+                };
+                let profile = bot.lark_profile.trim().to_string();
+                let has_owner = bot
+                    .owner_open_id
+                    .as_deref()
+                    .is_some_and(|owner| !owner.trim().is_empty());
+                if profile.is_empty() || has_owner {
+                    continue;
+                }
+                match agenta_source::lark::whoami_open_id(cli, &profile).await {
+                    Some(owner) => {
+                        if let Some(bot) = agent.bot.as_mut() {
+                            bot.owner_open_id = Some(owner);
+                        }
+                        agent.updated_at = Utc::now();
+                        self.store.save_agent(agent).await?;
+                    }
+                    None => tracing::warn!(
+                        profile,
+                        agent = %agent.name,
+                        "无法自动获取飞书 owner_open_id，消息将被忽略"
+                    ),
+                }
+            }
+        }
 
         let bots = agents
             .iter()
@@ -138,6 +176,7 @@ impl AppState {
                     agent_id: agent.id.clone(),
                     agent_name: agent.name.clone(),
                     profile: bot.lark_profile.trim().to_string(),
+                    owner_open_id: bot.owner_open_id.clone(),
                 })
             })
             .collect();
@@ -157,14 +196,14 @@ impl AppState {
             .collect();
 
         let config = SourceConfig {
-            lark_cli: find_cli("AGENTA_LARK_CLI", "lark-cli"),
+            lark_cli,
             bots,
             github,
         };
 
         let mut manager = self.source_manager.lock().await;
         if let Some(previous) = manager.take() {
-            previous.stop();
+            previous.shutdown().await;
         }
         *self.sources.write().await = Vec::new();
         *manager = Some(SourceManager::start(
@@ -212,6 +251,24 @@ pub fn find_cli(env: &str, name: &str) -> Option<PathBuf> {
 
 pub fn find_lark_cli() -> Option<PathBuf> {
     find_cli("AGENTA_LARK_CLI", "lark-cli")
+}
+
+/// A per-daemon bearer token. It is written with mode 0600 so the Electron
+/// shell (same user) can read it, while a web page cannot.
+async fn write_auth_token(home: &Path) -> Result<String> {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let path = home.join("auth.token");
+    tokio::fs::write(&path, &token)
+        .await
+        .with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .with_context(|| format!("chmod {}", path.display()))?;
+    }
+    Ok(token)
 }
 
 pub fn agenta_home() -> PathBuf {

@@ -12,6 +12,7 @@ async fn fixture() -> AppState {
     let (source_status_tx, _) = mpsc::unbounded_channel();
     AppState {
         store,
+        auth_token: "test-token".to_string(),
         codex_source_home: home.join("codex-source"),
         runtimes: Default::default(),
         machines: Vec::new(),
@@ -114,6 +115,20 @@ async fn workspace_default_group_is_a_validated_prefill() {
         .await
         .unwrap();
     assert!(cleared["defaultGroupId"].is_null());
+    set(json!({"workspaceId": workspace.id, "groupId": group.id}))
+        .await
+        .unwrap();
+    dispatch(&state, "group.delete", Some(json!({"groupId": group.id})))
+        .await
+        .unwrap();
+    assert!(state
+        .store
+        .get_workspace(&workspace.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .default_group_id
+        .is_none());
     state.store.delete_workspace(&workspace.id).await.unwrap();
     let params = json!({"workspaceId": workspace.id, "groupId": group.id});
     assert_eq!(set(params.clone()).await.unwrap_err().code, -32004);
@@ -299,11 +314,75 @@ async fn todo_start_updates_only_the_initial_stages() {
         let persisted = state.store.get_todo(&todo.id).await.unwrap().unwrap();
         assert_eq!(
             persisted.status,
-            if can_start { TodoStatus::InProgress } else { status },
+            if can_start {
+                TodoStatus::InProgress
+            } else {
+                status
+            },
         );
         assert_eq!(persisted.assignee_agent_id, todo.assignee_agent_id);
         assert!(persisted.assignee_is_explicit);
-        assert!(state.store.mark_todo_started(&todo.id).await.unwrap().is_none());
+        assert!(state
+            .store
+            .mark_todo_started(&todo.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn session_events_preserve_manual_attention_and_reconcile_overlapping_approvals() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut todo = Todo::new("Preserve manual attention");
+    todo.group_id = Some(group.id.clone());
+    todo.assignee_agent_id = Some(group.lead_agent_id);
+    todo.assignee_is_explicit = true;
+    todo.status = TodoStatus::NeedsMe;
+    todo.needs_me_reason = Some("Manual review".to_string());
+    state.store.save_todo(&todo).await.unwrap();
+    let first = launch(&state, json!({"todoId": todo.id})).await.unwrap();
+    let second = launch(&state, json!({"todoId": todo.id})).await.unwrap();
+
+    for (event, status, reason) in [
+        (
+            agenta_runtime::status_event(&first.id, SessionStatus::Running),
+            TodoStatus::NeedsMe,
+            Some("Manual review"),
+        ),
+        (
+            agenta_runtime::status_event(&first.id, SessionStatus::WaitingApproval),
+            TodoStatus::NeedsMe,
+            Some("等待审批"),
+        ),
+        (
+            agenta_runtime::status_event(&second.id, SessionStatus::WaitingApproval),
+            TodoStatus::NeedsMe,
+            Some("等待审批"),
+        ),
+        (
+            SessionEvent::new(&first.id, 0, SessionEventKind::ApprovalResolved),
+            TodoStatus::NeedsMe,
+            Some("等待审批"),
+        ),
+        (
+            SessionEvent::new(&second.id, 0, SessionEventKind::ApprovalResolved),
+            TodoStatus::InProgress,
+            None,
+        ),
+    ] {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(event).unwrap();
+        drop(tx);
+        crate::events::consume(state.clone(), rx).await;
+
+        let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, status);
+        assert_eq!(saved.needs_me_reason.as_deref(), reason);
+        assert_eq!(saved.assignee_agent_id, todo.assignee_agent_id);
+        assert!(saved.assignee_is_explicit);
     }
     cleanup(state).await;
 }

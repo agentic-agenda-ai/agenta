@@ -110,6 +110,26 @@ pub fn antigravity_binary() -> Option<PathBuf> {
             }
         }
     }
+    if let Some(home) = dirs::home_dir() {
+        let root = home.join(".t3/tools/antigravity-acp");
+        if let Ok(platforms) = std::fs::read_dir(&root) {
+            for platform in platforms.flatten() {
+                let versions = platform.path().join("versions");
+                let Ok(entries) = std::fs::read_dir(&versions) else {
+                    continue;
+                };
+                let mut candidates: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path().join("antigravity"))
+                    .filter(|candidate| candidate.exists())
+                    .collect();
+                candidates.sort();
+                if let Some(candidate) = candidates.pop() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
     [
         "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
         "/opt/homebrew/bin/antigravity",
@@ -124,56 +144,86 @@ pub fn antigravity_binary() -> Option<PathBuf> {
 /// DSH writes a composed `cordis.yml` into `$DSH_HOME/profiles/acp` on every
 /// boot. We therefore give it an Agenta-owned, writable DSH home and symlink
 /// the user's credentials into it instead of mutating `~/.dsh`.
-pub async fn dsh_descriptor(agenta_home: &Path) -> Result<AcpLaunch> {
+pub async fn dsh_descriptor(agenta_home: &Path, agent_id: Option<&str>) -> Result<AcpLaunch> {
     let binary = dsh_binary().ok_or_else(|| anyhow!("没有找到 dsh CLI"))?;
-    let home = prepare_dsh_home(agenta_home).await?;
+    let home = prepare_dsh_home(agenta_home, agent_id).await?;
     Ok(AcpLaunch {
         program: binary.to_string_lossy().to_string(),
-        args: vec!["acp".to_string()],
+        args: vec!["--profile".to_string(), "acp".to_string()],
         env: vec![("DSH_HOME".to_string(), home.to_string_lossy().to_string())],
         label: "DeepSeek Harness ACP".to_string(),
     })
 }
 
 pub async fn dsh_launch(ctx: &RuntimeContext) -> Result<AcpLaunch> {
-    dsh_descriptor(&ctx.agenta_home).await
+    dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id)).await
 }
 
 /// Build the launch descriptor for Antigravity.
 ///
-/// The shipped Antigravity `language_server` does not expose ACP. Users can
-/// point Agenta at a local ACP bridge with `AGENTA_ANTIGRAVITY_ACP_CMD`, or put
-/// an `antigravity-acp` executable on `PATH`. Without one we fail clearly
-/// instead of pretending the runtime is ready.
-pub fn antigravity_descriptor() -> Option<AcpLaunch> {
+/// The shipped Antigravity `language_server` does not expose ACP. T3 Code's
+/// `antigravity-acp` tool does, so prefer that installation and pass a
+/// per-agent `--gemini-dir` that shares the user's existing login state.
+pub async fn antigravity_descriptor(
+    agenta_home: &Path,
+    agent_id: Option<&str>,
+) -> Option<AcpLaunch> {
     if let Ok(command) = std::env::var("AGENTA_ANTIGRAVITY_ACP_CMD") {
         if !command.trim().is_empty() {
             return Some(AcpLaunch::shell("Antigravity ACP bridge", command));
         }
     }
-    if let Some(binary) = antigravity_binary() {
-        let name = binary
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if name.contains("acp") {
-            return Some(AcpLaunch {
-                program: binary.to_string_lossy().to_string(),
-                args: Vec::new(),
-                env: Vec::new(),
-                label: "Antigravity ACP".to_string(),
-            });
-        }
+    let binary = antigravity_binary()?;
+    let name = binary
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if name.contains("acp") {
+        return Some(AcpLaunch {
+            program: binary.to_string_lossy().to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            label: "Antigravity ACP".to_string(),
+        });
+    }
+    if name == "antigravity" {
+        let gemini_dir = prepare_antigravity_home(agenta_home, agent_id).await.ok()?;
+        return Some(AcpLaunch {
+            program: binary.to_string_lossy().to_string(),
+            args: vec![
+                "acp".to_string(),
+                "--gemini-dir".to_string(),
+                gemini_dir.to_string_lossy().to_string(),
+            ],
+            env: Vec::new(),
+            label: "Antigravity ACP".to_string(),
+        });
     }
     None
 }
 
-pub async fn antigravity_launch(_ctx: &RuntimeContext) -> Result<AcpLaunch> {
-    antigravity_descriptor().ok_or_else(|| {
-        anyhow!(
-            "Antigravity 没有找到 ACP 入口。请设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge，或把 antigravity-acp 放到 PATH。"
-        )
-    })
+pub async fn antigravity_launch(ctx: &RuntimeContext) -> Result<AcpLaunch> {
+    antigravity_descriptor(&ctx.agenta_home, Some(&ctx.agent.id))
+        .await
+        .ok_or_else(|| {
+            anyhow!(
+                "Antigravity 没有找到 ACP 入口。请设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge，或安装 T3 Code 的 antigravity-acp。"
+            )
+        })
+}
+
+async fn prepare_antigravity_home(agenta_home: &Path, agent_id: Option<&str>) -> Result<PathBuf> {
+    let target = agenta_home
+        .join("runtimes/antigravity")
+        .join(agent_id.unwrap_or("probe"));
+    tokio::fs::create_dir_all(&target).await?;
+    let Some(source) = dirs::home_dir().map(|home| home.join(".gemini")) else {
+        return Ok(target);
+    };
+    for name in ["antigravity", "config", "settings.json"] {
+        link_or_copy(&source.join(name), &target.join(name)).await?;
+    }
+    Ok(target)
 }
 
 async fn copy_if_exists(source: &Path, target: &Path) -> Result<()> {
@@ -210,7 +260,7 @@ async fn link_or_copy(source: &Path, target: &Path) -> Result<()> {
 
 /// Prepare an Agenta-owned DSH home. This keeps DSH's generated profile files
 /// out of the user's real `~/.dsh`, while sharing credentials and settings.
-pub async fn prepare_dsh_home(agenta_home: &Path) -> Result<PathBuf> {
+pub async fn prepare_dsh_home(agenta_home: &Path, agent_id: Option<&str>) -> Result<PathBuf> {
     if let Ok(home) = std::env::var("AGENTA_DSH_HOME") {
         let home = PathBuf::from(home);
         tokio::fs::create_dir_all(&home).await?;
@@ -221,7 +271,9 @@ pub async fn prepare_dsh_home(agenta_home: &Path) -> Result<PathBuf> {
         .ok()
         .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))
         .unwrap_or_else(|| agenta_home.join("dsh-source"));
-    let target = agenta_home.join("runtimes/dsh-home");
+    let target = agenta_home
+        .join("runtimes/dsh")
+        .join(agent_id.unwrap_or("probe"));
     if source == target {
         tokio::fs::create_dir_all(&target).await?;
         return Ok(target);
@@ -1255,7 +1307,7 @@ fn tool_text(update: &Value) -> Option<String> {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&format!("{path}"));
+            out.push_str(path);
         }
     }
     if out.is_empty() {
@@ -1405,22 +1457,20 @@ async fn configure_session(
 }
 
 fn initial_prompt(ctx: &RuntimeContext) -> Option<String> {
+    if let Some(prompt) = ctx
+        .initial_prompt
+        .as_ref()
+        .filter(|prompt| !prompt.trim().is_empty())
+    {
+        return Some(prompt.clone());
+    }
     let todo = ctx.todo.as_ref()?;
     let mut prompt = String::new();
     if !ctx.agent.system_prompt.trim().is_empty() {
         prompt.push_str(ctx.agent.system_prompt.trim());
         prompt.push_str("\n\n");
     }
-    prompt.push_str(&format!(
-        "这是 Agenta 里的 Todo「{}」。\n完成标准：{}\n工作目录：{}\n\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。",
-        todo.title,
-        if todo.done_when.trim().is_empty() {
-            "（未填写，请先向我确认）"
-        } else {
-            todo.done_when.as_str()
-        },
-        ctx.cwd
-    ));
+    prompt.push_str(&crate::manager::todo_prompt(todo, &ctx.cwd));
     Some(prompt)
 }
 

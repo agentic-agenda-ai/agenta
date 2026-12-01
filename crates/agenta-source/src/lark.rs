@@ -108,17 +108,6 @@ pub async fn run_bot(
                 if *stop.borrow() {
                     shutdown(&mut child).await;
                     stderr_task.abort();
-                    status(
-                        &status_tx,
-                        &id,
-                        SourceKind::Lark,
-                        &name,
-                        true,
-                        false,
-                        "已停止",
-                        event_count,
-                        last_event_at,
-                    );
                     return;
                 }
                 false
@@ -152,6 +141,15 @@ pub async fn run_bot(
             continue;
         }
 
+        let detail = if bot
+            .owner_open_id
+            .as_deref()
+            .is_some_and(|owner| !owner.trim().is_empty())
+        {
+            "已连接，只接收本人消息"
+        } else {
+            "已连接，但未配置 owner，消息会被忽略"
+        };
         status(
             &status_tx,
             &id,
@@ -159,7 +157,7 @@ pub async fn run_bot(
             &name,
             true,
             true,
-            "已连接，等待消息",
+            detail,
             event_count,
             last_event_at,
         );
@@ -179,17 +177,6 @@ pub async fn run_bot(
                     if *stop.borrow() {
                         shutdown(&mut child).await;
                         stderr_task.abort();
-                        status(
-                            &status_tx,
-                            &id,
-                            SourceKind::Lark,
-                            &name,
-                            true,
-                            false,
-                            "已停止",
-                            event_count,
-                            last_event_at,
-                        );
                         return;
                     }
                 }
@@ -273,7 +260,7 @@ fn stderr_detail(lines: &[String]) -> String {
             {
                 let mut detail = message.to_string();
                 if let Some(hint) = error.get("hint").and_then(Value::as_str) {
-                    detail.push_str("；");
+                    detail.push('；');
                     detail.push_str(hint);
                 }
                 return truncate(&detail, 180);
@@ -307,6 +294,43 @@ fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
         .and_then(Value::as_str)?
         .to_string();
     if message_id.is_empty() {
+        return None;
+    }
+    let sender = payload
+        .get("sender_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| {
+            payload
+                .get("sender")
+                .and_then(|sender| sender.get("sender_id"))
+                .and_then(|sender_id| {
+                    sender_id
+                        .get("open_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| sender_id.as_str())
+                })
+                .map(ToString::to_string)
+        });
+    let Some(owner) = bot
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+    else {
+        tracing::warn!(
+            profile = %bot.profile,
+            "飞书 Bot 没有配置 owner_open_id，消息已丢弃"
+        );
+        return None;
+    };
+    if sender.as_deref() != Some(owner) {
+        tracing::warn!(
+            profile = %bot.profile,
+            sender = sender.as_deref().unwrap_or("unknown"),
+            owner,
+            "飞书消息发送者不是 Bot owner，已丢弃"
+        );
         return None;
     }
     let content = payload
@@ -349,10 +373,7 @@ fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
         external_id: message_id.clone(),
         title,
         body: content,
-        sender: payload
-            .get("sender_id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
+        sender,
         url: Some(format!(
             "https://applink.feishu.cn/client/message/open?message_id={message_id}"
         )),
@@ -366,6 +387,7 @@ fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
             .map(ToString::to_string),
         mentions,
         labels: Vec::new(),
+        workspace_id: None,
         bot_agent_id: Some(bot.agent_id.clone()),
         profile: Some(bot.profile.clone()),
         received_at,
@@ -390,6 +412,32 @@ fn value_to_text(value: &Value) -> String {
             .unwrap_or_else(|| value.to_string()),
         other => other.to_string(),
     }
+}
+
+/// Resolve the human behind a lark-cli profile. Used once when a Bot is
+/// bound, so a stranger can never create Todos through the bot.
+pub async fn whoami_open_id(cli: &Path, profile: &str) -> Option<String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        Command::new(cli)
+            .args(["--profile", profile, "whoami"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&output.stdout).ok()?;
+    value
+        .get("onBehalfOf")
+        .and_then(|value| value.get("openId"))
+        .or_else(|| value.get("openId"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
 }
 
 pub async fn reply(cli: &Path, profile: &str, message_id: &str, text: &str) -> Result<String> {
@@ -427,6 +475,7 @@ mod tests {
             agent_id: "agent-1".to_string(),
             agent_name: "小助手".to_string(),
             profile: "cli_test".to_string(),
+            owner_open_id: Some("ou_1".to_string()),
         }
     }
 
@@ -458,9 +507,32 @@ mod tests {
     #[test]
     fn parses_wrapped_event() {
         let line =
-            r#"{"event":{"message_id":"om_2","content":{"text":"hello"},"sender_id":"ou_2"}}"#;
+            r#"{"event":{"message_id":"om_2","content":{"text":"hello"},"sender_id":"ou_1"}}"#;
         let event = parse_event(line, &bot()).unwrap();
         assert_eq!(event.external_id, "om_2");
         assert_eq!(event.body, "hello");
+    }
+
+    #[test]
+    fn parses_native_feishu_sender_shape() {
+        let line = r#"{"event":{"message":{"message_id":"om_native","content":"{\"text\":\"hello\"}","sender":{"sender_id":{"open_id":"ou_1","union_id":"on_1"},"sender_type":"user"},"chat_id":"oc_1","chat_type":"p2p"}}}"#;
+        let event = parse_event(line, &bot()).unwrap();
+        assert_eq!(event.external_id, "om_native");
+        assert_eq!(event.body, "hello");
+        assert_eq!(event.sender.as_deref(), Some("ou_1"));
+    }
+
+    #[test]
+    fn rejects_messages_from_other_senders() {
+        let line = r#"{"message_id":"om_3","content":"hi","sender_id":"ou_stranger"}"#;
+        assert!(parse_event(line, &bot()).is_none());
+    }
+
+    #[test]
+    fn rejects_when_owner_is_not_configured() {
+        let mut bot = bot();
+        bot.owner_open_id = None;
+        let line = r#"{"message_id":"om_4","content":"hi","sender_id":"ou_1"}"#;
+        assert!(parse_event(line, &bot).is_none());
     }
 }

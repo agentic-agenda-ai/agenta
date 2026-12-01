@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Keep the development instance on this checkout's data and provider homes.
+export AGENTA_HOME="${AGENTA_HOME:-$ROOT/.data}"
+export CODEX_HOME="${CODEX_HOME:-$ROOT/.probe/codex-home}"
+mkdir -p "$AGENTA_HOME" "$CODEX_HOME"
+
+if [[ ! -x "$ROOT/target/debug/agentad" ]]; then
+  echo "agentad 还没构建，先运行：cargo build -p agentad" >&2
+  exit 1
+fi
+
+if curl -sf http://127.0.0.1:4719/health >/dev/null 2>&1; then
+  echo "注意：127.0.0.1:4719 已有 agentad，Electron 会复用它。"
+  echo "如果要使用 $AGENTA_HOME，请先停掉旧 daemon。"
+fi
+
+echo "AGENTA_HOME=$AGENTA_HOME"
+echo "CODEX_HOME=$CODEX_HOME"
+cd "$ROOT/app"
+exec npm run dev

@@ -238,6 +238,19 @@ export function MainWindow() {
     }
   }
 
+  async function archive(session: Session) {
+    if (!window.confirm("归档这个会话？归档后从列表隐藏，但事件和 worktree 会保留。")) {
+      return;
+    }
+    try {
+      await rpc("session.archive", { sessionId: session.id });
+      if (selectedSessionId === session.id) setSelectedSessionId(null);
+      await refresh();
+    } catch {
+      // handled by rpc
+    }
+  }
+
   async function newSession() {
     if (!selectedTodo) return;
     try {
@@ -395,7 +408,7 @@ export function MainWindow() {
                   onInterrupt={interrupt}
                   onComposeFocus={composeFocus}
                   onNewSession={() => void newSession()}
-                  onToast={(message) => toast(message)}
+                  onArchive={archive}
                 />
               </>
             ) : (

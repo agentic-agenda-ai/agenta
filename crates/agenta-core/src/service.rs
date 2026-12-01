@@ -299,6 +299,16 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         session.last_event_at = Some(event.created_at);
         session.updated_at = Utc::now();
         store.save_session(&session).await?;
+        if let Some(todo_id) = session.todo_id.as_deref() {
+            if let Some(mut todo) = store.get_todo(todo_id).await? {
+                if !matches!(todo.status, TodoStatus::Done | TodoStatus::Archived) {
+                    todo.status = TodoStatus::NeedsMe;
+                    todo.needs_me_reason = Some("agentad 重启，会话已中断，需要继续".to_string());
+                    todo.updated_at = Utc::now();
+                    store.save_todo(&todo).await?;
+                }
+            }
+        }
         recovered += 1;
     }
     Ok(recovered)
@@ -389,6 +399,9 @@ pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo
             todo.progress = 100;
         } else if todo.completed_at.is_some() {
             todo.completed_at = None;
+            if todo.progress == 100 {
+                todo.progress = 0;
+            }
         }
     }
     if let Some(priority) = params.priority {
@@ -542,6 +555,7 @@ pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Res
                     .as_ref()
                     .and_then(|suggestion| suggestion.group_id.clone())
             });
+            todo.workspace_ids = item.workspace_id.clone().into_iter().collect();
             todo.status = TodoStatus::Ready;
             store.save_todo(&todo).await?;
             item.status = InboxStatus::Converted;
@@ -687,6 +701,7 @@ pub async fn seed_demo(store: &Store) -> Result<()> {
             reason: "他人 @我，建议先回复；需要的话再转成 Todo".to_string(),
         }),
         todo_id: None,
+        workspace_id: None,
     };
     store.save_inbox(&inbox).await?;
 
@@ -714,6 +729,7 @@ pub async fn seed_demo(store: &Store) -> Result<()> {
             reason: "review 请求，建议转成 Todo 并安排时间".to_string(),
         }),
         todo_id: None,
+        workspace_id: None,
     };
     store.save_inbox(&inbox).await?;
 
@@ -810,6 +826,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn converting_inbox_item_keeps_workspace_binding() {
+        let dir = temp_dir("inbox-workspace");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let item = InboxItem {
+            id: "inbox-1".to_string(),
+            source: SourceRef {
+                kind: SourceKind::Github,
+                label: "GitHub · acme/agenta".to_string(),
+                url: None,
+                external_id: Some("issue-1".to_string()),
+                detail: None,
+            },
+            title: "Fix 429".to_string(),
+            body: "details".to_string(),
+            sender: None,
+            received_at: Utc::now(),
+            status: InboxStatus::Unread,
+            suggestion: None,
+            todo_id: None,
+            workspace_id: Some("workspace-1".to_string()),
+        };
+        store.save_inbox(&item).await.unwrap();
+        let converted = apply_inbox_action(
+            &store,
+            InboxActionParams {
+                id: item.id,
+                action: "todo".to_string(),
+                group_id: None,
+                priority: None,
+                quadrant: None,
+                reply: None,
+            },
+        )
+        .await
+        .unwrap();
+        let todo = store
+            .get_todo(converted.todo_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(todo.workspace_ids, vec!["workspace-1"]);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reopening_a_done_todo_resets_progress() {
+        let dir = temp_dir("reopen-todo");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let mut todo = Todo::new("完成后再打开");
+        todo.status = TodoStatus::Done;
+        todo.progress = 100;
+        todo.completed_at = Some(Utc::now());
+        store.save_todo(&todo).await.unwrap();
+        let updated = update_todo(
+            &store,
+            UpdateTodoParams {
+                id: todo.id,
+                status: Some(TodoStatus::InProgress),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.progress, 0);
+        assert!(updated.completed_at.is_none());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
     async fn recovers_only_mid_flight_sessions_and_keeps_native_ids() {
         use agenta_protocol::{Session, SessionStatus};
         let dir = temp_dir("recover-sessions");
@@ -838,6 +923,10 @@ mod tests {
             updated_at: now,
             last_event_at: None,
         };
+        let mut todo = Todo::new("恢复中的 Todo");
+        todo.id = "todo-1".to_string();
+        todo.status = TodoStatus::InProgress;
+        store.save_todo(&todo).await.unwrap();
         store
             .save_session(&base("active", SessionStatus::Running, "native-1"))
             .await
@@ -857,6 +946,9 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, SessionEventKind::Notice);
         assert!(events[0].text.as_deref().unwrap().contains("不会重放"));
+        let todo = store.get_todo("todo-1").await.unwrap().unwrap();
+        assert_eq!(todo.status, TodoStatus::NeedsMe);
+        assert!(todo.needs_me_reason.as_deref().unwrap().contains("重启"));
 
         let idle = store.get_session("idle").await.unwrap().unwrap();
         assert_eq!(idle.status, SessionStatus::WaitingInput);

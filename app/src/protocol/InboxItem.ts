@@ -3,4 +3,8 @@ import type { InboxStatus } from "./InboxStatus";
 import type { SourceRef } from "./SourceRef";
 import type { TriageSuggestion } from "./TriageSuggestion";
 
-export type InboxItem = { id: string, source: SourceRef, title: string, body: string, sender: string | null, receivedAt: string, status: InboxStatus, suggestion: TriageSuggestion | null, todoId: string | null, };
+export type InboxItem = { id: string, source: SourceRef, title: string, body: string, sender: string | null, receivedAt: string, status: InboxStatus, suggestion: TriageSuggestion | null, todoId: string | null,
+/**
+ * Workspace inferred from the source (for example a GitHub repo binding).
+ */
+workspaceId: string | null, };
