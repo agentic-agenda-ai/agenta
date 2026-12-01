@@ -196,6 +196,40 @@ export function SettingsView() {
         </div>
 
         <div className="card">
+          <h3>来源</h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {(bootstrap?.sources ?? []).map((source) => (
+              <div className="runtime-card" key={source.id}>
+                <div className="head">
+                  {source.kind === "lark" ? "飞书" : source.kind === "github" ? "GitHub" : source.kind}
+                  <span className={`status ${source.running ? "status-ok" : source.enabled ? "status-warn" : "status-off"}`}>
+                    {source.running ? "● 运行中" : source.enabled ? "● 已配置" : "● 未启用"}
+                  </span>
+                </div>
+                <div className="detail">
+                  {source.name}
+                  <br />
+                  {source.detail}
+                  <br />
+                  <span style={{ color: "#6f6f76" }}>
+                    {source.eventCount} 条事件
+                    {source.lastEventAt
+                      ? ` · 最近 ${new Date(source.lastEventAt).toLocaleString()}`
+                      : " · 还没有事件"}
+                  </span>
+                </div>
+              </div>
+            ))}
+            {(bootstrap?.sources ?? []).length === 0 ? (
+              <div style={{ color: "#8a8a90" }}>还没有来源。给 Agent 绑定飞书 Bot，或添加一个 GitHub 仓库。</div>
+            ) : null}
+          </div>
+          <div className="step-sub" style={{ marginTop: 10, lineHeight: 1.65 }}>
+            飞书复用本机 <code>lark-cli</code> 的登录态；GitHub 复用 <code>gh</code>。两个工具缺失时来源会显示为未启用，不影响本地 Todo 和会话。
+          </div>
+        </div>
+
+        <div className="card">
           <h3>仓库</h3>
           <table className="table">
             <thead>

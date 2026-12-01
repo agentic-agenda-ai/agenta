@@ -8,7 +8,8 @@ import type { Membership } from "./Membership";
 import type { RouterRole } from "./RouterRole";
 import type { RuntimeInfo } from "./RuntimeInfo";
 import type { Session } from "./Session";
+import type { SourceInfo } from "./SourceInfo";
 import type { Todo } from "./Todo";
 import type { Workspace } from "./Workspace";
 
-export type Bootstrap = { settings: AppSettings, agents: Array<Agent>, groups: Array<Group>, memberships: Array<Membership>, router: RouterRole | null, workspaces: Array<Workspace>, todos: Array<Todo>, sessions: Array<Session>, inbox: Array<InboxItem>, runtimes: Array<RuntimeInfo>, machines: Array<Machine>, appVersion: string, home: string, };
+export type Bootstrap = { settings: AppSettings, agents: Array<Agent>, groups: Array<Group>, memberships: Array<Membership>, router: RouterRole | null, workspaces: Array<Workspace>, todos: Array<Todo>, sessions: Array<Session>, inbox: Array<InboxItem>, runtimes: Array<RuntimeInfo>, machines: Array<Machine>, sources: Array<SourceInfo>, appVersion: string, home: string, };

@@ -106,7 +106,7 @@ export function InboxView() {
                       转为 Todo
                     </button>
                   ) : null}
-                  {item.status !== "replied" ? (
+                  {item.status !== "replied" && item.source.kind === "lark" ? (
                     <button
                       onClick={() => {
                         setReplyFor(item);
@@ -151,8 +151,8 @@ export function InboxView() {
                 onChange={(event) => setReply(event.target.value)}
                 placeholder="写回复…"
               />
-              <div style={{ color: "#8a8a90", fontSize: 11 }}>
-                M1 会记录回复动作；真正的飞书发送在 M2 接上 Bot 后生效。
+              <div style={{ color: "#8a8a90", fontSize: 11, lineHeight: 1.6 }}>
+                飞书来源会通过绑定的 lark-cli Bot 真正回复到原消息；其他来源只记录回复动作。
               </div>
             </div>
             <div className="modal-foot">

@@ -28,6 +28,7 @@ pub async fn dispatch(
             service::complete_onboarding(&state.store, &params, &state.home.to_string_lossy())
                 .await
                 .map_err(internal)?;
+            state.refresh_sources().await.map_err(internal)?;
             let bootstrap = state.bootstrap().await.map_err(internal)?;
             state.broadcast(ServerEvent::Bootstrap {
                 bootstrap: bootstrap.clone(),
@@ -57,6 +58,7 @@ pub async fn dispatch(
             }
             state.runtime_manager.stop_all().await;
             state.store.clear_all().await.map_err(internal)?;
+            state.refresh_sources().await.map_err(internal)?;
             let bootstrap = state.bootstrap().await.map_err(internal)?;
             state.broadcast(ServerEvent::Bootstrap {
                 bootstrap: bootstrap.clone(),
@@ -268,6 +270,7 @@ pub async fn dispatch(
                 .save_workspace(&workspace)
                 .await
                 .map_err(internal)?;
+            state.refresh_sources().await.map_err(internal)?;
             state.broadcast(ServerEvent::WorkspaceUpserted {
                 workspace: workspace.clone(),
             });
@@ -280,6 +283,7 @@ pub async fn dispatch(
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid_params("缺少 workspace id"))?;
             state.store.delete_workspace(id).await.map_err(internal)?;
+            state.refresh_sources().await.map_err(internal)?;
             let bootstrap = state.bootstrap().await.map_err(internal)?;
             state.broadcast(ServerEvent::Bootstrap {
                 bootstrap: bootstrap.clone(),
@@ -292,6 +296,23 @@ pub async fn dispatch(
         }
         "inbox.act" => {
             let params: InboxActionParams = parse(params)?;
+            if params.action == "reply" {
+                let item = state
+                    .store
+                    .get_inbox(&params.id)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| not_found("收件箱条目不存在"))?;
+                let text = params
+                    .reply
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| invalid_params("回复内容不能为空"))?;
+                crate::sources::reply_to_inbox(state, &item, text)
+                    .await
+                    .map_err(internal)?;
+            }
             let item = service::apply_inbox_action(&state.store, params)
                 .await
                 .map_err(internal)?;
@@ -340,6 +361,31 @@ pub async fn dispatch(
                 updated_at: now,
             };
             state.store.save_agent(&agent).await.map_err(internal)?;
+            state.refresh_sources().await.map_err(internal)?;
+            state.broadcast(ServerEvent::AgentUpserted {
+                agent: agent.clone(),
+            });
+            to_value(agent)
+        }
+        "agent.updateBot" => {
+            let params: UpdateAgentBotParams = parse(params)?;
+            let mut agent = state
+                .store
+                .get_agent(&params.agent_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("Agent 不存在"))?;
+            if let Some(bot) = params.bot {
+                if bot.lark_profile.trim().is_empty() {
+                    return Err(invalid_params("飞书 Bot profile 不能为空"));
+                }
+                agent.bot = Some(bot);
+            } else {
+                agent.bot = None;
+            }
+            agent.updated_at = Utc::now();
+            state.store.save_agent(&agent).await.map_err(internal)?;
+            state.refresh_sources().await.map_err(internal)?;
             state.broadcast(ServerEvent::AgentUpserted {
                 agent: agent.clone(),
             });
@@ -421,6 +467,7 @@ pub async fn dispatch(
                 .save_settings(&settings)
                 .await
                 .map_err(internal)?;
+            state.refresh_sources().await.map_err(internal)?;
             state.broadcast(ServerEvent::SettingsUpdated {
                 settings: settings.clone(),
             });

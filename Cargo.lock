@@ -77,6 +77,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agenta-source"
+version = "0.1.0"
+dependencies = [
+ "agenta-protocol",
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "agentad"
 version = "0.1.0"
 dependencies = [
@@ -85,6 +98,7 @@ dependencies = [
  "agenta-orch",
  "agenta-protocol",
  "agenta-runtime",
+ "agenta-source",
  "anyhow",
  "axum",
  "chrono",

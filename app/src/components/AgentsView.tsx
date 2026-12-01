@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { Agent, Effort, RuntimeKind } from "../protocol";
+import type { Agent, BotBinding, BotRoute, Effort, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { effortLabel, runtimeLabel } from "../lib/format";
 import { Avatar, EmptyState, Modal } from "./ui";
@@ -9,6 +9,7 @@ export function AgentsView() {
   const agents = bootstrap?.agents ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(agents[0]?.id ?? null);
   const [creating, setCreating] = useState(false);
+  const [editingBot, setEditingBot] = useState(false);
   const selected = agents.find((agent) => agent.id === selectedId) ?? agents[0];
 
   const memberships = (bootstrap?.memberships ?? []).filter(
@@ -134,7 +135,13 @@ export function AgentsView() {
                 )}
               </div>
               <div className="card">
-                <h3>Bot</h3>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <h3 style={{ margin: 0 }}>Bot</h3>
+                  <div className="spacer" />
+                  <button className="ghost-button" onClick={() => setEditingBot(true)}>
+                    {selected.bot ? "编辑绑定" : "绑定飞书 Bot"}
+                  </button>
+                </div>
                 {selected.bot ? (
                   <div className="kv">
                     <span className="k">飞书 profile</span>
@@ -149,8 +156,8 @@ export function AgentsView() {
                     </span>
                   </div>
                 ) : (
-                  <div style={{ color: "#8a8a90" }}>
-                    没有绑定 Bot。M2 接飞书后，可以给 Agent 绑定一个 profile 和路由策略。
+                  <div style={{ color: "#8a8a90", lineHeight: 1.65 }}>
+                    没有绑定 Bot。绑定后，这个 Agent 会用对应的 lark-cli profile 长连接接收飞书消息，并按路由策略处理。
                   </div>
                 )}
               </div>
@@ -158,6 +165,17 @@ export function AgentsView() {
           )}
         </div>
       </div>
+      {editingBot && selected ? (
+        <EditBotModal
+          agent={selected}
+          onClose={() => setEditingBot(false)}
+          onSaved={async () => {
+            setEditingBot(false);
+            await refresh();
+            toast("Bot 绑定已更新", "success");
+          }}
+        />
+      ) : null}
       {creating ? (
         <CreateAgentModal
           onClose={() => setCreating(false)}
@@ -170,6 +188,114 @@ export function AgentsView() {
         />
       ) : null}
     </div>
+  );
+}
+
+function EditBotModal({
+  agent,
+  onClose,
+  onSaved,
+}: {
+  agent: Agent;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { bootstrap, rpc } = useApp();
+  const [profile, setProfile] = useState(agent.bot?.larkProfile ?? "");
+  const [route, setRoute] = useState<BotRoute>(agent.bot?.routeTo ?? "router");
+  const [groupId, setGroupId] = useState(agent.bot?.groupId ?? "");
+  const [saving, setSaving] = useState(false);
+
+  async function save() {
+    if (!profile.trim()) return;
+    setSaving(true);
+    try {
+      const bot: BotBinding = {
+        larkProfile: profile.trim(),
+        routeTo: route,
+        groupId: route === "group" ? groupId || null : null,
+      };
+      await rpc("agent.updateBot", { agentId: agent.id, bot });
+      await onSaved();
+    } catch {
+      // handled by rpc
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function unbind() {
+    setSaving(true);
+    try {
+      await rpc("agent.updateBot", { agentId: agent.id, bot: null });
+      await onSaved();
+    } catch {
+      // handled by rpc
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      title={`绑定飞书 Bot · ${agent.name}`}
+      onClose={onClose}
+      footer={
+        <>
+          {agent.bot ? (
+            <button className="ghost-button danger" disabled={saving} onClick={() => void unbind()}>
+              解除绑定
+            </button>
+          ) : null}
+          <div className="spacer" />
+          <button className="ghost-button" onClick={onClose}>
+            取消
+          </button>
+          <button className="primary-button" disabled={saving || !profile.trim()} onClick={() => void save()}>
+            {saving ? "保存中…" : "保存"}
+          </button>
+        </>
+      }
+    >
+      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div>
+          <div className="field-label">lark-cli profile</div>
+          <input
+            className="text-input"
+            value={profile}
+            onChange={(event) => setProfile(event.target.value)}
+            placeholder="cli_xxxxxxxxxxxxxxxx"
+          />
+          <div className="step-sub" style={{ marginTop: 6 }}>
+            用 `lark-cli auth list` 查看已有 profile。每个 Bot 会单独起一个长连接。
+          </div>
+        </div>
+        <div>
+          <div className="field-label">消息路由</div>
+          <select className="select" value={route} onChange={(event) => setRoute(event.target.value as BotRoute)}>
+            <option value="router">交给 Router（先进收件箱）</option>
+            <option value="self_">自己直接处理（建 Todo 并分配给自己）</option>
+            <option value="group">交给指定小组</option>
+          </select>
+        </div>
+        {route === "group" ? (
+          <div>
+            <div className="field-label">目标小组</div>
+            <select className="select" value={groupId} onChange={(event) => setGroupId(event.target.value)}>
+              <option value="">默认小组</option>
+              {(bootstrap?.groups ?? []).map((group) => (
+                <option key={group.id} value={group.id}>
+                  {group.emoji} {group.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
+        <div className="step-sub">
+          飞书消息默认进收件箱；选“自己”或“小组”后会直接创建 Todo。GitHub 上带 `agenta` label 的 issue 会直接交给 Router Agent。
+        </div>
+      </div>
+    </Modal>
   );
 }
 

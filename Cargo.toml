@@ -5,6 +5,7 @@ members = [
   "crates/agenta-core",
   "crates/agenta-runtime",
   "crates/agenta-node",
+  "crates/agenta-source",
   "crates/agenta-orch",
   "crates/agentad",
 ]
@@ -20,6 +21,7 @@ agenta-protocol = { path = "crates/agenta-protocol" }
 agenta-core = { path = "crates/agenta-core" }
 agenta-runtime = { path = "crates/agenta-runtime" }
 agenta-node = { path = "crates/agenta-node" }
+agenta-source = { path = "crates/agenta-source" }
 agenta-orch = { path = "crates/agenta-orch" }
 
 anyhow = "1"

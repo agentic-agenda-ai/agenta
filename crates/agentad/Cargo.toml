@@ -15,6 +15,7 @@ agenta-node.workspace = true
 agenta-orch.workspace = true
 agenta-protocol.workspace = true
 agenta-runtime.workspace = true
+agenta-source.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -26,4 +27,7 @@ tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
 uuid.workspace = true

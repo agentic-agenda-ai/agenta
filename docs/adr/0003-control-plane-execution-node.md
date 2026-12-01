@@ -45,6 +45,6 @@ Negative:
 
 ## Not decided yet
 
-- How to finish a worktree: in-app merge vs. GitHub PR (design v3 says choose
-  based on whether the repo has a GitHub remote).
-- How to reattach a Codex thread after daemon restart.
+- How to reattach a Codex / ACP thread after daemon restart.
+- How to finish a worktree is resolved by ADR 0004: local merge when there is
+  no GitHub remote, push + PR when `gh` is available, otherwise a compare URL.

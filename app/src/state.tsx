@@ -200,6 +200,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             current ? { ...current, runtimes: event.runtimes } : current,
           );
           break;
+        case "sources":
+          setBootstrap((current) =>
+            current ? { ...current, sources: event.sources } : current,
+          );
+          break;
         case "settingsUpdated":
           setBootstrap((current) =>
             current ? { ...current, settings: event.settings } : current,

@@ -8,9 +8,9 @@ Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Age
 
 | 里程碑 | 状态 | 说明 |
 |---|---|---|
-| **M0 技术验证** | 基本完成 | Codex app-server 已打通（流式输出、审批、打断、worktree、事件回放）；DSH 通过 ACP 打通（流式输出、审批、打断、会话恢复能力已探测）；Antigravity 已接 ACP 桥接位，但官方 App 未暴露 ACP 入口；`lark-cli` 来源适配器进行中。能力矩阵见 [`docs/m0-capability-matrix.md`](docs/m0-capability-matrix.md)。 |
+| **M0 技术验证** | 基本完成 | Codex app-server 已打通（流式输出、审批、打断、worktree、事件回放）；DSH 通过 ACP 打通（流式输出、审批、打断、会话恢复能力已探测）；Antigravity 已接 ACP 桥接位，但官方 App 未暴露 ACP 入口；飞书 / GitHub 来源适配器已接入，缺 CLI 时优雅降级。能力矩阵见 [`docs/m0-capability-matrix.md`](docs/m0-capability-matrix.md)。 |
 | **M1 端到端骨架** | 可演示 | 首次启动配置 → 和默认 Agent 对话 → 建 Todo → Codex 在 worktree 里改文件 → 界面实时看到事件 → 标记完成。 |
-| **M2 Todo 可日用** | 部分完成 | 收件箱 / 需要我 / 今天、四象限 / 看板、⌥Space 快速录入、workspace / worktree、diff 审阅 + 本地合并、未归档会话、SQLite 持久化已具备；提 PR、菜单栏计数、会话升级成 Todo 尚未实现。 |
+| **M2 Todo 可日用** | 部分完成 | 收件箱 / 需要我 / 今天、四象限 / 看板、⌥Space 快速录入、workspace / worktree、diff 审阅 + 本地合并 / GitHub PR、菜单栏计数 + 通知、飞书 Bot / GitHub 来源、SQLite 持久化已具备；未归档会话升级成 Todo、重启后会话恢复尚未实现。 |
 | **M3–M6** | 未开始 | Agent 与小组的完整编排、飞书 / GitHub、多机、周回顾等。 |
 
 当前版本是 **0.1.0 walking skeleton**，优先验证「控制面 / 执行节点分离 + 协议先行 + 假运行时开发」这条路线。
@@ -32,6 +32,7 @@ Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Age
 │  - Group / Membership       │
 │  - Router / Triage          │
 │  - Session 事件流            │
+│  - Source 事件 / 路由        │
 │  - SQLite Store             │
 └──────┬──────────────┬───────┘
        │              │
@@ -41,6 +42,12 @@ Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Age
 │             │  │ ACP (DSH / AG)     │
 │             │  │ Fake (offline)     │
 └─────────────┘  └───────────────────┘
+       │
+┌──────▼─────────────────────────────┐
+│ source adapters (subprocess)       │
+│ lark-cli event consume (per Bot)   │
+│ gh issue/pr poll (per repo)        │
+└────────────────────────────────────┘
 ```
 
 关键约束：
@@ -59,6 +66,7 @@ crates/
   agenta-core/       # SQLite store, service, triage, seed
   agenta-runtime/    # Codex app-server / fake / detect / manager
   agenta-node/       # worktree + per-agent CODEX_HOME
+  agenta-source/     # lark-cli / gh subprocess source adapters
   agenta-orch/       # Router / Watchdog seams
   agentad/           # axum HTTP + WebSocket daemon
 app/
@@ -167,11 +175,13 @@ npm run build
 打开一个绑定了 git 仓库的会话，切到 Todo 详情的「变更」：
 
 - 看 `git diff HEAD` 和未跟踪文件；
-- 点「合并到 main」会先把 worktree 的改动提交成 `Agenta: <todo>`，再合并到仓库基线分支；
-- 主仓库必须干净且停在基线分支，否则会拒绝合并；
+- 没有 GitHub remote 时，点「合并到 main」会先把 worktree 的改动提交成 `Agenta: <todo>`，再合并到仓库基线分支；
+- 有 GitHub remote 时，按钮变成「创建 PR」：提交、push，再用 `gh pr create` 建 PR；Todo 来自 GitHub issue 时会自动加 `Fixes #N`；
+- 没装 `gh` 时只 push，并给出 compare 链接（`mode: manual`），由你手动建 PR；
+- 主仓库必须干净且停在基线分支，否则会拒绝本地合并；
 - 合并失败会自动 `git merge --abort`，不会留下半合并状态。
 
-目前只做本地合并，不 push、不建 PR。非 git 工作区或 scratch 会话没有这个入口。
+非 git 工作区或 scratch 会话没有这个入口。
 
 ## 环境变量
 
@@ -184,6 +194,9 @@ npm run build
 | `AGENTA_DEV_URL` | Electron 开发时加载的 Vite URL |
 | `VITE_AGENTAD_PORT` | 浏览器 UI 连接 daemon 的端口 |
 | `AGENTA_CODEX_BIN` | Codex CLI 路径，默认 `codex` |
+| `AGENTA_LARK_CLI` | `lark-cli` 路径，默认从 `PATH` 查找 |
+| `AGENTA_DSH_BIN` | DSH CLI 路径，默认使用 App 内置 runtime |
+| `AGENTA_ANTIGRAVITY_ACP_CMD` | Antigravity 本地 ACP bridge 命令 |
 | `CODEX_HOME` | 共享的 Codex 登录配置来源；agentad 会为每个 Agent 准备独立目录并软链凭证 |
 
 ## 已知限制
@@ -191,17 +204,18 @@ npm run build
 - Antigravity 官方 App 没有 ACP 入口；需要设置 `AGENTA_ANTIGRAVITY_ACP_CMD` 指向本地 bridge 才会启用，否则 UI 会显示「待接入」。
 - DSH 的 ACP 适配器已可用；它会在 `<AGENTA_HOME>/runtimes/dsh-home` 准备独立 `DSH_HOME`，不会改写 `~/.dsh`。
 - Codex 的「恢复会话」尚未做；daemon 重启后历史事件还在，但不会自动重新挂上正在跑的 turn。
-- 没有提 PR；本地 diff 审阅 + 合并已支持，但不会自动 push。
-- 没有菜单栏计数、没有飞书 / GitHub、没有远程节点。
+- 没装 `gh` 时不会自动建 PR，只 push 并给出 compare 链接；GitHub 来源也会显示为未启用。
+- 飞书长连接依赖 `lark-cli event consume`；如果系统权限阻止 `~/.lark-cli/events`，来源卡片会显示「连接断开，5 秒后重连」，不会假装已收到消息。
+- 没有远程节点；来源适配器目前只跑在本机。
 - 审批目前是「命令 / 文件修改」两类；Codex 的表单请求会自动跳过。
 - 前端没有组件测试；目前靠 `tsc`、构建、Playwright 手动脚本和 Rust 单测。
 
 ## 下一步
 
-1. 做 GitHub PR 流程（本地 diff + 合并已支持）。
-2. 会话恢复：daemon 重启后能重新挂上 Codex thread。
-3. 菜单栏计数 + 通知。
-4. 飞书 Bot / GitHub 来源（M4）。
+1. 未归档会话升级成 Todo，并补上会话恢复（daemon 重启后重新挂上 Codex / ACP thread）。
+2. 飞书交互卡片与审批回调；GitHub webhook / GitHub App。
+3. 多机执行节点与来源适配器下发。
+4. 周回顾和更完整的编排策略。
 
 ## 设计文档
 

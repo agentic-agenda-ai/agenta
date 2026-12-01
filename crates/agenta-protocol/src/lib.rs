@@ -414,6 +414,23 @@ pub struct SourceRef {
     pub detail: Option<String>,
 }
 
+/// A live source adapter (Lark bot, GitHub poller, ...). This is a status
+/// snapshot, not configuration: configuration lives on Agent.bot and on
+/// Workspace.git_remote.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SourceInfo {
+    pub id: String,
+    pub kind: SourceKind,
+    pub name: String,
+    pub enabled: bool,
+    pub running: bool,
+    pub detail: String,
+    pub last_event_at: Option<DateTime<Utc>>,
+    pub event_count: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export, rename_all = "lowercase")]
@@ -757,6 +774,8 @@ pub struct Bootstrap {
     pub inbox: Vec<InboxItem>,
     pub runtimes: Vec<RuntimeInfo>,
     pub machines: Vec<Machine>,
+    #[serde(default)]
+    pub sources: Vec<SourceInfo>,
     pub app_version: String,
     pub home: String,
 }
@@ -814,6 +833,7 @@ pub enum ServerEvent {
     GroupUpserted { group: Group },
     WorkspaceUpserted { workspace: Workspace },
     Runtimes { runtimes: Vec<RuntimeInfo> },
+    Sources { sources: Vec<SourceInfo> },
     SettingsUpdated { settings: AppSettings },
     Toast { level: String, message: String },
 }
@@ -926,6 +946,15 @@ pub struct CreateAgentParams {
     pub effort: Option<Effort>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UpdateAgentBotParams {
+    pub agent_id: Id,
+    /// `None` clears the binding.
+    pub bot: Option<BotBinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

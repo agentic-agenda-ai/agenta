@@ -1,13 +1,14 @@
 use agenta_core::service;
 use agenta_core::Store;
 use agenta_node::WorktreeManager;
-use agenta_protocol::{Bootstrap, Machine, RuntimeInfo, ServerEvent};
+use agenta_protocol::{Bootstrap, Machine, RuntimeInfo, ServerEvent, SourceInfo};
 use agenta_runtime::{detect_runtimes, RuntimeManager};
+use agenta_source::{github, LarkBotConfig, SourceConfig, SourceEvent, SourceManager};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,6 +20,10 @@ pub struct AppState {
     pub runtime_manager: RuntimeManager,
     pub worktrees: WorktreeManager,
     pub broadcast_tx: broadcast::Sender<ServerEvent>,
+    pub sources: Arc<RwLock<Vec<SourceInfo>>>,
+    pub source_manager: Arc<Mutex<Option<SourceManager>>>,
+    pub source_event_tx: mpsc::UnboundedSender<SourceEvent>,
+    pub source_status_tx: mpsc::UnboundedSender<SourceInfo>,
     pub started_at: Instant,
 }
 
@@ -38,6 +43,8 @@ impl AppState {
         let (broadcast_tx, _) = broadcast::channel(512);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let runtime_manager = RuntimeManager::new(event_tx, home.join("runtimes/codex"));
+        let (source_event_tx, source_event_rx) = mpsc::unbounded_channel();
+        let (source_status_tx, source_status_rx) = mpsc::unbounded_channel();
 
         let runtimes = detect_runtimes(&home).await;
         for runtime in &runtimes {
@@ -69,21 +76,91 @@ impl AppState {
             runtime_manager,
             worktrees,
             broadcast_tx,
+            sources: Arc::new(RwLock::new(Vec::new())),
+            source_manager: Arc::new(Mutex::new(None)),
+            source_event_tx,
+            source_status_tx,
             started_at: Instant::now(),
         };
         tokio::spawn(crate::events::consume(state.clone(), event_rx));
+        tokio::spawn(crate::sources::consume_events(
+            state.clone(),
+            source_event_rx,
+        ));
+        tokio::spawn(crate::sources::consume_status(
+            state.clone(),
+            source_status_rx,
+        ));
+        state.refresh_sources().await?;
         Ok(state)
     }
 
     pub async fn bootstrap(&self) -> Result<Bootstrap> {
         let runtimes = self.runtimes.read().await.clone();
-        service::snapshot(
+        let mut bootstrap = service::snapshot(
             &self.store,
             &runtimes,
             &self.machines,
             &self.home.to_string_lossy(),
         )
-        .await
+        .await?;
+        bootstrap.sources = self.sources.read().await.clone();
+        Ok(bootstrap)
+    }
+
+    /// Rebuild the source adapters from the current Agent/Workspace state.
+    /// Called after onboarding and after any mutation that can add or remove a
+    /// Lark bot binding or a GitHub-backed workspace.
+    pub async fn refresh_sources(&self) -> Result<()> {
+        let agents = self.store.list_agents().await?;
+        let workspaces = self.store.list_workspaces().await?;
+
+        let bots = agents
+            .iter()
+            .filter_map(|agent| {
+                let bot = agent.bot.as_ref()?;
+                if bot.lark_profile.trim().is_empty() {
+                    return None;
+                }
+                Some(LarkBotConfig {
+                    agent_id: agent.id.clone(),
+                    agent_name: agent.name.clone(),
+                    profile: bot.lark_profile.trim().to_string(),
+                })
+            })
+            .collect();
+
+        let github = workspaces
+            .iter()
+            .filter_map(|workspace| {
+                let remote = workspace.git_remote.as_deref()?;
+                let repo = github::repo_slug(remote)?;
+                Some(agenta_source::GithubRepoConfig {
+                    workspace_id: workspace.id.clone(),
+                    name: workspace.name.clone(),
+                    path: PathBuf::from(&workspace.path),
+                    repo,
+                })
+            })
+            .collect();
+
+        let config = SourceConfig {
+            lark_cli: find_cli("AGENTA_LARK_CLI", "lark-cli"),
+            bots,
+            github,
+        };
+
+        let mut manager = self.source_manager.lock().await;
+        if let Some(previous) = manager.take() {
+            previous.stop();
+        }
+        *self.sources.write().await = Vec::new();
+        *manager = Some(SourceManager::start(
+            config,
+            self.source_event_tx.clone(),
+            self.source_status_tx.clone(),
+        ));
+        Ok(())
     }
 
     pub async fn refresh_runtimes(&self) -> Vec<RuntimeInfo> {
@@ -102,6 +179,27 @@ impl AppState {
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
+}
+
+pub fn find_cli(env: &str, name: &str) -> Option<PathBuf> {
+    if let Ok(path) = std::env::var(env) {
+        if !path.trim().is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    let output = std::process::Command::new("which")
+        .arg(name)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+pub fn find_lark_cli() -> Option<PathBuf> {
+    find_cli("AGENTA_LARK_CLI", "lark-cli")
 }
 
 pub fn agenta_home() -> PathBuf {

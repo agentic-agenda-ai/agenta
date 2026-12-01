@@ -172,6 +172,7 @@ pub async fn snapshot(
         inbox: store.list_inbox().await?,
         runtimes: runtimes.to_vec(),
         machines: machines.to_vec(),
+        sources: Vec::new(),
         app_version: APP_VERSION.to_string(),
         home: home.to_string(),
     })
