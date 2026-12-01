@@ -1,4 +1,4 @@
-use crate::manager::{status_event, RuntimeCommand, RuntimeContext};
+use crate::manager::{native_session_event, status_event, RuntimeCommand, RuntimeContext};
 use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, SessionEvent, SessionEventKind, SessionStatus,
 };
@@ -803,19 +803,57 @@ pub async fn run(
     if !ctx.agent.system_prompt.trim().is_empty() {
         thread_params["developerInstructions"] = json!(ctx.agent.system_prompt);
     }
-    let thread = client
-        .request(&mut msg_rx, "thread/start", thread_params, &tx, &ctx)
-        .await?;
+    let thread = if let Some(native_id) = ctx.resume_session_id.clone() {
+        let mut resume_params = thread_params.clone();
+        resume_params["threadId"] = json!(native_id);
+        resume_params["excludeTurns"] = json!(true);
+        match client
+            .request(&mut msg_rx, "thread/resume", resume_params, &tx, &ctx)
+            .await
+        {
+            Ok(thread) => thread,
+            Err(error) => {
+                simple_event(
+                    &tx,
+                    &session_id,
+                    SessionEventKind::Notice,
+                    format!("恢复 Codex 会话失败，已新建线程：{error:#}"),
+                );
+                client
+                    .request(
+                        &mut msg_rx,
+                        "thread/start",
+                        thread_params.clone(),
+                        &tx,
+                        &ctx,
+                    )
+                    .await?
+            }
+        }
+    } else {
+        client
+            .request(
+                &mut msg_rx,
+                "thread/start",
+                thread_params.clone(),
+                &tx,
+                &ctx,
+            )
+            .await?
+    };
     let thread_id = thread
         .pointer("/thread/id")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("thread/start 没有返回 thread id"))?
-        .to_string();
+        .map(str::to_string)
+        .or_else(|| ctx.resume_session_id.clone())
+        .ok_or_else(|| anyhow!("thread/start 没有返回 thread id"))?;
     client.thread_id = Some(thread_id.clone());
+    emit(&tx, native_session_event(&session_id, &thread_id));
     emit(&tx, status_event(&session_id, SessionStatus::Running));
 
-    if let Some(todo) = &ctx.todo {
-        let prompt = format!(
+    if ctx.send_initial_prompt {
+        if let Some(todo) = &ctx.todo {
+            let prompt = format!(
             "这是 Agenta 里的 Todo「{}」。\n完成标准：{}\n工作目录：{}\n\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。",
             todo.title,
             if todo.done_when.trim().is_empty() {
@@ -825,7 +863,8 @@ pub async fn run(
             },
             ctx.cwd
         );
-        client.send_turn(&prompt, &ctx).await?;
+            client.send_turn(&prompt, &ctx).await?;
+        }
     }
 
     loop {

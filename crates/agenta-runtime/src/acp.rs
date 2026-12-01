@@ -6,7 +6,7 @@
 //! protocol code here (instead of one module per vendor) means a new runtime
 //! only needs a launch descriptor and a capability probe.
 
-use crate::manager::{status_event, RuntimeCommand, RuntimeContext};
+use crate::manager::{native_session_event, status_event, RuntimeCommand, RuntimeContext};
 use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, Effort, ModelInfo, SessionEvent,
     SessionEventKind, SessionStatus,
@@ -247,8 +247,53 @@ pub struct AcpProbe {
     pub models: Vec<ModelInfo>,
     pub efforts: Vec<String>,
     pub resume: bool,
+    pub load_session: bool,
     pub images: bool,
     pub mcp: bool,
+}
+
+/// Capabilities advertised by an ACP agent in `initialize`.
+#[derive(Debug, Clone, Default)]
+struct AcpCapabilities {
+    load_session: bool,
+    resume: bool,
+    images: bool,
+    mcp: bool,
+    auth_logout: bool,
+    auth_methods: Vec<String>,
+}
+
+fn capabilities_from_init(init: &Value) -> AcpCapabilities {
+    let auth_methods = init
+        .get("authMethods")
+        .and_then(Value::as_array)
+        .map(|methods| {
+            methods
+                .iter()
+                .filter_map(|method| method.get("id").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    AcpCapabilities {
+        load_session: init
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        resume: init
+            .pointer("/agentCapabilities/sessionCapabilities/resume")
+            .is_some(),
+        images: init
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        mcp: init
+            .pointer("/agentCapabilities/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        auth_logout: init.pointer("/agentCapabilities/auth/logout").is_some(),
+        auth_methods,
+    }
 }
 
 pub async fn probe(launch: &AcpLaunch, cwd: &Path, timeout: Duration) -> Result<AcpProbe> {
@@ -328,17 +373,17 @@ async fn probe_inner(launch: &AcpLaunch, cwd: &Path) -> Result<AcpProbe> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let resume = init_result
-        .pointer("/agentCapabilities/sessionCapabilities/resume")
-        .is_some();
-    let images = init_result
-        .pointer("/agentCapabilities/promptCapabilities/image")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mcp = init_result
-        .pointer("/agentCapabilities/mcpCapabilities/http")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let capabilities = capabilities_from_init(&init_result);
+    if launch.label.contains("Antigravity")
+        && (!capabilities.load_session
+            || !capabilities.resume
+            || !capabilities.auth_logout
+            || capabilities.auth_methods.is_empty())
+    {
+        return Err(anyhow!(
+            "Antigravity ACP 缺少 T3 Code 要求的 loadSession/resume/auth.logout/authMethods 能力"
+        ));
+    }
 
     let new_session = json!({
         "jsonrpc": "2.0",
@@ -397,9 +442,10 @@ async fn probe_inner(launch: &AcpLaunch, cwd: &Path) -> Result<AcpProbe> {
         agent_version,
         models,
         efforts,
-        resume,
-        images,
-        mcp,
+        resume: capabilities.resume,
+        load_session: capabilities.load_session,
+        images: capabilities.images,
+        mcp: capabilities.mcp,
     })
 }
 
@@ -508,6 +554,9 @@ struct AcpClient {
     tool_meta: HashMap<String, Value>,
     assistant_text: String,
     thought_text: String,
+    /// `session/load` replays history. Suppress those updates so Agenta does
+    /// not duplicate the timeline it already persisted.
+    suppress_updates: bool,
 }
 
 impl AcpClient {
@@ -663,6 +712,9 @@ impl AcpClient {
         ctx: &RuntimeContext,
     ) -> Result<()> {
         let session_id = &ctx.session_id;
+        if self.suppress_updates && method == "session/update" {
+            return Ok(());
+        }
         match method {
             "session/update" => {
                 let update = params.get("update").cloned().unwrap_or(Value::Null);
@@ -1125,6 +1177,15 @@ impl AcpClient {
         tx: &mpsc::UnboundedSender<SessionEvent>,
         ctx: &RuntimeContext,
     ) -> Result<()> {
+        if self.pending_prompt_id.is_none() {
+            simple_event(
+                tx,
+                &ctx.session_id,
+                SessionEventKind::Notice,
+                "当前没有正在运行的回合。",
+            );
+            return Ok(());
+        }
         let Some(session_id) = self.session_id.clone() else {
             simple_event(
                 tx,
@@ -1280,6 +1341,23 @@ fn effort_name(effort: Effort) -> &'static str {
     }
 }
 
+async fn open_new_acp_session(
+    client: &mut AcpClient,
+    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+    tx: &mpsc::UnboundedSender<SessionEvent>,
+    ctx: &RuntimeContext,
+) -> Result<Value> {
+    client
+        .request_until(
+            msg_rx,
+            "session/new",
+            json!({"cwd": ctx.cwd, "mcpServers": []}),
+            tx,
+            ctx,
+        )
+        .await
+}
+
 async fn configure_session(
     client: &mut AcpClient,
     msg_rx: &mut mpsc::UnboundedReceiver<Value>,
@@ -1429,6 +1507,7 @@ pub async fn run(
         tool_meta: HashMap::new(),
         assistant_text: String::new(),
         thought_text: String::new(),
+        suppress_updates: false,
     };
 
     let init = client
@@ -1453,22 +1532,106 @@ pub async fn run(
         .await?;
     tracing::info!(?init, "ACP initialized");
 
-    let new_session = client
-        .request_until(
-            &mut msg_rx,
-            "session/new",
-            json!({"cwd": ctx.cwd, "mcpServers": []}),
-            &tx,
-            &ctx,
-        )
-        .await?;
-    let acp_session_id = new_session
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("session/new 没有返回 sessionId"))?
-        .to_string();
-    client.session_id = Some(acp_session_id);
-    let config_options = new_session
+    let capabilities = capabilities_from_init(&init);
+    let resume_id = ctx.resume_session_id.clone();
+    let (session_result, resumed) = match resume_id.as_deref() {
+        Some(native_id) if capabilities.resume => {
+            let resume = client
+                .request_until(
+                    &mut msg_rx,
+                    "session/resume",
+                    json!({
+                        "sessionId": native_id,
+                        "cwd": ctx.cwd,
+                        "mcpServers": []
+                    }),
+                    &tx,
+                    &ctx,
+                )
+                .await;
+            match resume {
+                Ok(result) => (result, true),
+                Err(error) => {
+                    simple_event(
+                        &tx,
+                        &session_id,
+                        SessionEventKind::Notice,
+                        format!("恢复 ACP 会话失败，已新建会话：{error:#}"),
+                    );
+                    (
+                        open_new_acp_session(&mut client, &mut msg_rx, &tx, &ctx).await?,
+                        false,
+                    )
+                }
+            }
+        }
+        Some(native_id) if capabilities.load_session => {
+            // `session/load` replays the conversation as session/update
+            // notifications. Agenta already persisted those events, so drop
+            // the replay and keep the native id.
+            client.suppress_updates = true;
+            let loaded = client
+                .request_until(
+                    &mut msg_rx,
+                    "session/load",
+                    json!({
+                        "sessionId": native_id,
+                        "cwd": ctx.cwd,
+                        "mcpServers": []
+                    }),
+                    &tx,
+                    &ctx,
+                )
+                .await;
+            client.suppress_updates = false;
+            match loaded {
+                Ok(result) => (result, true),
+                Err(error) => {
+                    simple_event(
+                        &tx,
+                        &session_id,
+                        SessionEventKind::Notice,
+                        format!("加载 ACP 会话失败，已新建会话：{error:#}"),
+                    );
+                    (
+                        open_new_acp_session(&mut client, &mut msg_rx, &tx, &ctx).await?,
+                        false,
+                    )
+                }
+            }
+        }
+        Some(_) => {
+            simple_event(
+                &tx,
+                &session_id,
+                SessionEventKind::Notice,
+                "这个 ACP agent 没有声明会话恢复能力，已新建会话。",
+            );
+            (
+                open_new_acp_session(&mut client, &mut msg_rx, &tx, &ctx).await?,
+                false,
+            )
+        }
+        None => (
+            open_new_acp_session(&mut client, &mut msg_rx, &tx, &ctx).await?,
+            false,
+        ),
+    };
+    let acp_session_id = if resumed {
+        resume_id.clone().unwrap_or_default()
+    } else {
+        session_result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("session/new 没有返回 sessionId"))?
+            .to_string()
+    };
+    if acp_session_id.is_empty() {
+        return Err(anyhow!("ACP 没有返回 session id"));
+    }
+    client.session_id = Some(acp_session_id.clone());
+    emit(&tx, native_session_event(&session_id, &acp_session_id));
+    let config_options = session_result
         .get("configOptions")
         .and_then(Value::as_array)
         .cloned()
@@ -1477,13 +1640,23 @@ pub async fn run(
 
     emit(&tx, status_event(&session_id, SessionStatus::Running));
 
-    if let Some(prompt) = initial_prompt(&ctx) {
-        if let Err(error) = client.prompt(&prompt, &tx, &ctx).await {
+    if ctx.send_initial_prompt {
+        if let Some(prompt) = initial_prompt(&ctx) {
+            if let Err(error) = client.prompt(&prompt, &tx, &ctx).await {
+                simple_event(
+                    &tx,
+                    &session_id,
+                    SessionEventKind::Error,
+                    format!("发送初始任务失败：{error:#}"),
+                );
+                emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+            }
+        } else {
             simple_event(
                 &tx,
                 &session_id,
-                SessionEventKind::Error,
-                format!("发送初始任务失败：{error:#}"),
+                SessionEventKind::Notice,
+                format!("{} 已就绪，发消息开始。", launch.label),
             );
             emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
         }
@@ -1492,7 +1665,11 @@ pub async fn run(
             &tx,
             &session_id,
             SessionEventKind::Notice,
-            format!("{} 已就绪，发消息开始。", launch.label),
+            if resumed {
+                format!("已恢复 {} 会话，发消息继续。", launch.label)
+            } else {
+                format!("{} 已就绪，发消息开始。", launch.label)
+            },
         );
         emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
     }
@@ -1558,6 +1735,28 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_acp_capabilities() {
+        let init = json!({
+            "agentInfo": {"name": "antigravity", "version": "1"},
+            "authMethods": [{"id": "oauth"}],
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": {"resume": {}, "close": {}, "list": {}},
+                "promptCapabilities": {"image": true},
+                "mcpCapabilities": {"http": true},
+                "auth": {"logout": {}}
+            }
+        });
+        let caps = capabilities_from_init(&init);
+        assert!(caps.load_session);
+        assert!(caps.resume);
+        assert!(caps.images);
+        assert!(caps.mcp);
+        assert!(caps.auth_logout);
+        assert_eq!(caps.auth_methods, vec!["oauth"]);
+    }
 
     #[test]
     fn parses_grouped_model_options() {

@@ -18,6 +18,11 @@ pub struct RuntimeContext {
     pub cwd: String,
     pub codex_home: PathBuf,
     pub agenta_home: PathBuf,
+    /// Provider-native conversation id to resume, when one was persisted.
+    pub resume_session_id: Option<String>,
+    /// Only a brand-new Agenta session gets the Todo prompt. Restarts and
+    /// resumed sessions must never replay it.
+    pub send_initial_prompt: bool,
 }
 
 #[derive(Debug)]
@@ -169,6 +174,14 @@ impl RuntimeManager {
             .await
             .map_err(|_| anyhow!("会话已结束：{session_id}"))
     }
+}
+
+/// A status event carrying the provider-native conversation id. It has no
+/// status text, so the timeline ignores it; the daemon persists the id.
+pub fn native_session_event(session_id: &str, native_id: &str) -> SessionEvent {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Status);
+    event.data = Some(serde_json::json!({"nativeSessionId": native_id}));
+    event
 }
 
 pub fn status_event(session_id: &str, status: SessionStatus) -> SessionEvent {

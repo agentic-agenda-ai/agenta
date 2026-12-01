@@ -10,10 +10,22 @@ Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Age
 |---|---|---|
 | **M0 技术验证** | 基本完成 | Codex app-server 已打通（流式输出、审批、打断、worktree、事件回放）；DSH 通过 ACP 打通（流式输出、审批、打断、会话恢复能力已探测）；Antigravity 已接 ACP 桥接位，但官方 App 未暴露 ACP 入口；飞书 / GitHub 来源适配器已接入，缺 CLI 时优雅降级。能力矩阵见 [`docs/m0-capability-matrix.md`](docs/m0-capability-matrix.md)。 |
 | **M1 端到端骨架** | 可演示 | 首次启动配置 → 和默认 Agent 对话 → 建 Todo → Codex 在 worktree 里改文件 → 界面实时看到事件 → 标记完成。 |
-| **M2 Todo 可日用** | 部分完成 | 收件箱 / 需要我 / 今天、四象限 / 看板、⌥Space 快速录入、workspace / worktree、diff 审阅 + 本地合并 / GitHub PR、菜单栏计数 + 通知、飞书 Bot / GitHub 来源、未归档会话升级成 Todo、SQLite 持久化已具备；重启后会话恢复尚未实现。 |
+| **M2 Todo 可日用** | 完成（可转用） | 收件箱 / 需要我 / 今天、四象限 / 看板、⌥Space 快速录入、workspace / worktree、diff 审阅 + 本地合并 / GitHub PR、菜单栏计数 + 通知、飞书 Bot / GitHub 来源、未归档会话升级成 Todo、SQLite 持久化、daemon 重启后的原生会话恢复。 |
+| **★ 切换到 Agenta 开发 Agenta** | 达到入口 | 设计 §5 的 ①②③ 已实测；④「连续一周日常使用」只能靠真实使用积累，见下方出口检查。 |
 | **M3–M6** | 未开始 | Agent 与小组的完整编排、飞书 / GitHub、多机、周回顾等。 |
 
 当前版本是 **0.1.0 walking skeleton**，优先验证「控制面 / 执行节点分离 + 协议先行 + 假运行时开发」这条路线。
+
+### M2 出口检查（设计 §5）
+
+| 条件 | 状态 | 证据 |
+|---|---|---|
+| ① 能并行 3 个以上 Todo，互不干扰 | 已验证 | 3 个 Todo 同时启动，各自拿到独立 worktree / 分支（`agenta/1-…`、`2-…`、`3-…`），各自审批、各自回到 `waiting_input`。 |
+| ② 能在 App 里审 diff 并合并 | 已验证 | Todo 详情「变更」可看 `git diff`、提交并本地合并；有 GitHub remote 时走 push / PR，缺 `gh` 时给 compare 链接。 |
+| ③ 重启 agentad 不丢状态、不重复执行 | 已验证 | 重启时把 `starting/running/waiting_approval` 标成 `interrupted` 并写一条说明；原生会话 id 保留，下一条消息用 `session/resume` / `thread/resume` 恢复，不重放初始 Todo prompt。DSH 实测跨进程恢复后仍记得数字 42。 |
+| ④ 连续一周日常使用，没有阻塞性问题 | 进行中 | 只能靠真实使用积累；代码侧不再有已知阻塞项。 |
+
+结论：**现在可以开始用 Agenta 开发 Agenta**；第④条作为接下来一周的使用验收，不再挡开发。
 
 ## 架构
 
@@ -208,7 +220,9 @@ npm run build
 
 - Antigravity 官方 App 没有 ACP 入口；需要设置 `AGENTA_ANTIGRAVITY_ACP_CMD` 指向本地 bridge 才会启用，否则 UI 会显示「待接入」。
 - DSH 的 ACP 适配器已可用；它会在 `<AGENTA_HOME>/runtimes/dsh-home` 准备独立 `DSH_HOME`，不会改写 `~/.dsh`。
-- Codex 的「恢复会话」尚未做；daemon 重启后历史事件还在，但不会自动重新挂上正在跑的 turn。
+- Codex 的 `thread/resume` 已接入并持久化 thread id；本机实测时遇到上游 429，尚未完成一次完整的跨重启对话验证。
+- ACP 恢复按 agent 声明的能力选择 `session/resume` 或 `session/load`；`session/load` 会重放历史，Agenta 会丢弃重放事件，避免时间线重复。没有声明恢复能力的 agent 会新建会话并给出提示。
+- Antigravity 的 ACP 探测按 T3 Code 的要求检查 `loadSession` / `sessionCapabilities.resume` / `auth.logout` / `authMethods`；官方 App 仍没有 ACP 入口。
 - 没装 `gh` 时不会自动建 PR，只 push 并给出 compare 链接；GitHub 来源也会显示为未启用。
 - 飞书长连接依赖 `lark-cli event consume`；如果系统权限阻止 `~/.lark-cli/events`，来源卡片会显示「连接断开，5 秒后重连」，不会假装已收到消息。
 - 没有远程节点；来源适配器目前只跑在本机。
@@ -217,7 +231,9 @@ npm run build
 
 ## 下一步
 
-1. 会话恢复：daemon 重启后重新挂上 Codex / ACP thread。
+1. **用 Agenta 开发 Agenta**：把接下来的真实开发任务直接建在 Agenta 里，用 3 个以上并行 Todo 跑一周，验收 M2 出口条件 ④。
+2. 把仓库迁到 `~/Documents/agenta` 并推到私有仓 `agentic-agenda-ai/agenta`，后续提交以那里为主。
+3. M3：Agent 与小组的完整编排（成员技能并集、权限交集、交接与看板）。
 2. 飞书交互卡片与审批回调；GitHub webhook / GitHub App。
 3. 多机执行节点与来源适配器下发。
 4. 周回顾和更完整的编排策略。

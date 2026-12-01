@@ -587,7 +587,10 @@ pub struct Session {
     pub effort: Effort,
     pub status: SessionStatus,
     pub title: String,
-    pub codex_thread_id: Option<String>,
+    /// Provider-native conversation id. Codex stores a thread id; ACP stores
+    /// an ACP session id. Kept generic because both are resumed the same way.
+    #[serde(default, alias = "codexThreadId")]
+    pub native_session_id: Option<String>,
     pub turn_id: Option<String>,
     pub pending_approval: Option<ApprovalRequest>,
     pub unread: bool,

@@ -82,6 +82,7 @@ impl AppState {
             source_status_tx,
             started_at: Instant::now(),
         };
+        state.recover_sessions().await?;
         tokio::spawn(crate::events::consume(state.clone(), event_rx));
         tokio::spawn(crate::sources::consume_events(
             state.clone(),
@@ -93,6 +94,17 @@ impl AppState {
         ));
         state.refresh_sources().await?;
         Ok(state)
+    }
+
+    /// A daemon restart cannot keep provider processes alive. The service
+    /// marks mid-flight sessions interrupted while preserving their native
+    /// conversation ids for the next send.
+    async fn recover_sessions(&self) -> Result<()> {
+        let recovered = service::recover_active_sessions(&self.store).await?;
+        if recovered > 0 {
+            tracing::info!(recovered, "marked interrupted sessions after restart");
+        }
+        Ok(())
     }
 
     pub async fn bootstrap(&self) -> Result<Bootstrap> {

@@ -4,4 +4,9 @@ import type { Effort } from "./Effort";
 import type { RuntimeKind } from "./RuntimeKind";
 import type { SessionStatus } from "./SessionStatus";
 
-export type Session = { id: string, todoId: string | null, agentId: string, groupId: string | null, membershipId: string | null, workspaceId: string | null, worktreePath: string | null, branch: string | null, runtime: RuntimeKind, model: string, effort: Effort, status: SessionStatus, title: string, codexThreadId: string | null, turnId: string | null, pendingApproval: ApprovalRequest | null, unread: boolean, eventCount: number, createdAt: string, updatedAt: string, lastEventAt: string | null, };
+export type Session = { id: string, todoId: string | null, agentId: string, groupId: string | null, membershipId: string | null, workspaceId: string | null, worktreePath: string | null, branch: string | null, runtime: RuntimeKind, model: string, effort: Effort, status: SessionStatus, title: string, 
+/**
+ * Provider-native conversation id. Codex stores a thread id; ACP stores
+ * an ACP session id. Kept generic because both are resumed the same way.
+ */
+nativeSessionId: string | null, turnId: string | null, pendingApproval: ApprovalRequest | null, unread: boolean, eventCount: number, createdAt: string, updatedAt: string, lastEventAt: string | null, };

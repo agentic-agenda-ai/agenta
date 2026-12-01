@@ -350,14 +350,18 @@ async fn detect_dsh(home: &Path) -> RuntimeInfo {
                 if !probe.models.is_empty() {
                     models = probe.models;
                 }
-                capabilities.resume = probe.resume;
+                capabilities.resume = probe.resume || probe.load_session;
                 capabilities.mcp = probe.mcp;
                 capabilities.images = probe.images;
                 format!(
                     "已通过 ACP 验证（{} {}），支持流式输出、审批、打断{}。",
                     probe.agent_name,
                     probe.agent_version,
-                    if probe.resume { "、会话恢复" } else { "" }
+                    if capabilities.resume {
+                        "、会话恢复"
+                    } else {
+                        ""
+                    }
                 )
             }
             Err(error) => format!("找到 dsh CLI，但 ACP 探测失败：{error:#}"),
@@ -426,7 +430,7 @@ async fn detect_antigravity(home: &Path) -> RuntimeInfo {
                 streaming: true,
                 approvals: true,
                 interrupt: true,
-                resume: probe.resume,
+                resume: probe.resume || probe.load_session,
                 plan: false,
                 mcp: probe.mcp,
                 images: probe.images,

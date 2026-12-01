@@ -1,7 +1,7 @@
 use agenta_protocol::{
     Agent, AgentPermissions, Bootstrap, CompleteOnboardingParams, CreateTodoParams, Effort, Group,
     InboxActionParams, InboxItem, InboxStatus, Machine, MatchKind, Membership, MembershipRole,
-    PlanStep, Priority, Quadrant, RouterRole, RouterRule, RuntimeInfo, RuntimeKind,
+    PlanStep, Priority, Quadrant, RouterRole, RouterRule, RuntimeInfo, RuntimeKind, SessionEvent,
     SessionEventKind, SessionStatus, SourceKind, SourceRef, StepStatus, Todo, TodoStatus,
     TriageAction, TriageSuggestion, UpdateTodoParams, Workspace, WorkspaceKind,
 };
@@ -270,6 +270,36 @@ pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo
     }
     store.save_todo(&todo).await?;
     Ok(todo)
+}
+
+/// Mark sessions that were mid-flight when agentad stopped as interrupted.
+/// Their native conversation id is kept, so sending a new message resumes the
+/// provider thread instead of replaying the original Todo prompt.
+pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
+    let sessions = store.list_sessions().await?;
+    let mut recovered = 0usize;
+    for mut session in sessions {
+        if !matches!(
+            session.status,
+            SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
+        ) {
+            continue;
+        }
+        session.status = SessionStatus::Interrupted;
+        session.pending_approval = None;
+        let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+        event.text = Some(
+            "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。"
+                .to_string(),
+        );
+        store.append_event(&mut event).await?;
+        session.event_count += 1;
+        session.last_event_at = Some(event.created_at);
+        session.updated_at = Utc::now();
+        store.save_session(&session).await?;
+        recovered += 1;
+    }
+    Ok(recovered)
 }
 
 pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
@@ -746,7 +776,7 @@ mod tests {
             effort: Effort::Medium,
             status: SessionStatus::WaitingInput,
             title: "独立会话".to_string(),
-            codex_thread_id: None,
+            native_session_id: None,
             turn_id: None,
             pending_approval: None,
             unread: false,
@@ -771,6 +801,62 @@ mod tests {
         assert_eq!(updated.todo_id.as_deref(), Some(todo.id.as_str()));
         let again = promote_session(&store, &session.id).await.unwrap();
         assert_eq!(again.id, todo.id);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn recovers_only_mid_flight_sessions_and_keeps_native_ids() {
+        use agenta_protocol::{Session, SessionStatus};
+        let dir = temp_dir("recover-sessions");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let now = Utc::now();
+        let base = |id: &str, status: SessionStatus, native: &str| Session {
+            id: id.to_string(),
+            todo_id: Some("todo-1".to_string()),
+            agent_id: "agent-1".to_string(),
+            group_id: None,
+            membership_id: None,
+            workspace_id: None,
+            worktree_path: None,
+            branch: None,
+            runtime: RuntimeKind::Codex,
+            model: "gpt-test".to_string(),
+            effort: Effort::Medium,
+            status,
+            title: id.to_string(),
+            native_session_id: Some(native.to_string()),
+            turn_id: None,
+            pending_approval: None,
+            unread: false,
+            event_count: 2,
+            created_at: now,
+            updated_at: now,
+            last_event_at: None,
+        };
+        store
+            .save_session(&base("active", SessionStatus::Running, "native-1"))
+            .await
+            .unwrap();
+        store
+            .save_session(&base("idle", SessionStatus::WaitingInput, "native-2"))
+            .await
+            .unwrap();
+
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+
+        let active = store.get_session("active").await.unwrap().unwrap();
+        assert_eq!(active.status, SessionStatus::Interrupted);
+        assert_eq!(active.native_session_id.as_deref(), Some("native-1"));
+        assert_eq!(active.event_count, 3);
+        let events = store.list_events("active", None).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, SessionEventKind::Notice);
+        assert!(events[0].text.as_deref().unwrap().contains("不会重放"));
+
+        let idle = store.get_session("idle").await.unwrap().unwrap();
+        assert_eq!(idle.status, SessionStatus::WaitingInput);
+        assert_eq!(idle.event_count, 2);
+        assert!(store.list_events("idle", None).await.unwrap().is_empty());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

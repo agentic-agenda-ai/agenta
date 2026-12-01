@@ -612,7 +612,7 @@ async fn create_session(
         effort: agent.effort,
         status: SessionStatus::Starting,
         title,
-        codex_thread_id: None,
+        native_session_id: None,
         turn_id: None,
         pending_approval: None,
         unread: false,
@@ -634,6 +634,8 @@ async fn create_session(
         cwd,
         codex_home,
         agenta_home: state.home.clone(),
+        resume_session_id: None,
+        send_initial_prompt: true,
     };
     if let Err(error) = state.runtime_manager.start(context).await {
         let mut failed = session.clone();
@@ -693,6 +695,8 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
             cwd,
             codex_home,
             agenta_home: state.home.clone(),
+            resume_session_id: session.native_session_id.clone(),
+            send_initial_prompt: false,
         })
         .await
         .map_err(internal)?;

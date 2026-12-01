@@ -20,6 +20,14 @@ async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()
     if let Some(mut session) = session {
         match event.kind {
             SessionEventKind::Status => {
+                if let Some(native_id) = event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("nativeSessionId"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    session.native_session_id = Some(native_id.to_string());
+                }
                 if let Some(status) = event.status.as_deref().and_then(parse_status) {
                     session.status = status;
                     if !matches!(status, SessionStatus::WaitingApproval) {
