@@ -1403,20 +1403,37 @@ select {
   flex: 1;
   min-width: 0;
   min-height: 0;
-  flex-direction: column;
 }
 
-.settings-tabs {
+.settings-nav {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 8px 24px;
-  border-bottom: 1px solid var(--border);
+  flex: 0 0 154px;
+  flex-direction: column;
+  gap: 3px;
+  padding: 14px 10px;
+  overflow-y: auto;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
 }
 
-.settings-tabs button.active {
-  background: var(--accent-soft);
+.settings-nav-item {
+  flex: none;
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  color: var(--muted);
+  text-align: left;
+}
+
+.settings-nav-item:hover {
+  background: var(--panel-2);
   color: var(--text);
+}
+
+.settings-nav-item[aria-current="page"] {
+  background: var(--accent-soft);
+  color: #d9eaff;
+  font-weight: 600;
 }
 
 .page-header {

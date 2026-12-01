@@ -335,12 +335,12 @@ export function MainWindow() {
         {view === "inbox" ? <InboxView /> : null}
         {view === "settings" ? (
           <div className="settings-shell">
-            <nav className="settings-tabs" aria-label="设置">
+            <nav className="settings-nav" aria-label="设置分类">
               {settingsTabs.map((tab) => (
                 <button
                   key={tab.id}
-                  className={`ghost-button${settingsTab === tab.id ? " active" : ""}`}
-                  aria-pressed={settingsTab === tab.id}
+                  className="settings-nav-item"
+                  aria-current={settingsTab === tab.id ? "page" : undefined}
                   onClick={() => setSettingsTab(tab.id)}
                 >
                   {tab.label}
