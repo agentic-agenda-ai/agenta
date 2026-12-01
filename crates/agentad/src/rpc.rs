@@ -571,6 +571,7 @@ async fn create_session(
         workspace,
         cwd,
         codex_home,
+        agenta_home: state.home.clone(),
     };
     if let Err(error) = state.runtime_manager.start(context).await {
         let mut failed = session.clone();
@@ -629,6 +630,7 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
             workspace,
             cwd,
             codex_home,
+            agenta_home: state.home.clone(),
         })
         .await
         .map_err(internal)?;

@@ -8,7 +8,7 @@ Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Age
 
 | 里程碑 | 状态 | 说明 |
 |---|---|---|
-| **M0 技术验证** | 部分完成 | Codex app-server 已打通（流式输出、审批、打断、worktree、事件回放）；DSH / Antigravity 只完成检测，ACP 适配器尚未接入；`lark-cli` 未接。能力矩阵见 [`docs/m0-capability-matrix.md`](docs/m0-capability-matrix.md)。 |
+| **M0 技术验证** | 基本完成 | Codex app-server 已打通（流式输出、审批、打断、worktree、事件回放）；DSH 通过 ACP 打通（流式输出、审批、打断、会话恢复能力已探测）；Antigravity 已接 ACP 桥接位，但官方 App 未暴露 ACP 入口；`lark-cli` 来源适配器进行中。能力矩阵见 [`docs/m0-capability-matrix.md`](docs/m0-capability-matrix.md)。 |
 | **M1 端到端骨架** | 可演示 | 首次启动配置 → 和默认 Agent 对话 → 建 Todo → Codex 在 worktree 里改文件 → 界面实时看到事件 → 标记完成。 |
 | **M2 Todo 可日用** | 部分完成 | 收件箱 / 需要我 / 今天、四象限 / 看板、⌥Space 快速录入、workspace / worktree、diff 审阅 + 本地合并、未归档会话、SQLite 持久化已具备；提 PR、菜单栏计数、会话升级成 Todo 尚未实现。 |
 | **M3–M6** | 未开始 | Agent 与小组的完整编排、飞书 / GitHub、多机、周回顾等。 |
@@ -188,7 +188,8 @@ npm run build
 
 ## 已知限制
 
-- DSH / Antigravity 的 ACP 适配器尚未实现，UI 会显示「待接入」并禁用。
+- Antigravity 官方 App 没有 ACP 入口；需要设置 `AGENTA_ANTIGRAVITY_ACP_CMD` 指向本地 bridge 才会启用，否则 UI 会显示「待接入」。
+- DSH 的 ACP 适配器已可用；它会在 `<AGENTA_HOME>/runtimes/dsh-home` 准备独立 `DSH_HOME`，不会改写 `~/.dsh`。
 - Codex 的「恢复会话」尚未做；daemon 重启后历史事件还在，但不会自动重新挂上正在跑的 turn。
 - 没有提 PR；本地 diff 审阅 + 合并已支持，但不会自动 push。
 - 没有菜单栏计数、没有飞书 / GitHub、没有远程节点。
@@ -197,11 +198,10 @@ npm run build
 
 ## 下一步
 
-1. 接入 DSH / Antigravity 的 ACP adapter，补齐 M0 能力矩阵。
-2. 做 GitHub PR 流程（本地 diff + 合并已支持）。
-3. 会话恢复：daemon 重启后能重新挂上 Codex thread。
-4. 菜单栏计数 + 通知。
-5. 飞书 Bot / GitHub 来源（M4）。
+1. 做 GitHub PR 流程（本地 diff + 合并已支持）。
+2. 会话恢复：daemon 重启后能重新挂上 Codex thread。
+3. 菜单栏计数 + 通知。
+4. 飞书 Bot / GitHub 来源（M4）。
 
 ## 设计文档
 

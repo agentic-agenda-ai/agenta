@@ -1,0 +1,1624 @@
+//! Agent Client Protocol (ACP) adapter.
+//!
+//! ACP is a small JSON-RPC 2.0 protocol spoken over stdio. This module is a
+//! deliberately generic client: DSH and Antigravity both plug in by providing
+//! an [`AcpLaunch`] describing how to start their ACP endpoint. Keeping the
+//! protocol code here (instead of one module per vendor) means a new runtime
+//! only needs a launch descriptor and a capability probe.
+
+use crate::manager::{status_event, RuntimeCommand, RuntimeContext};
+use agenta_protocol::{
+    ApprovalKind, ApprovalOption, ApprovalRequest, Effort, ModelInfo, SessionEvent,
+    SessionEventKind, SessionStatus,
+};
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::mpsc;
+
+const PROTOCOL_VERSION: u64 = 1;
+
+fn emit(tx: &mpsc::UnboundedSender<SessionEvent>, event: SessionEvent) {
+    let _ = tx.send(event);
+}
+
+fn simple_event(
+    tx: &mpsc::UnboundedSender<SessionEvent>,
+    session_id: &str,
+    kind: SessionEventKind,
+    text: impl Into<String>,
+) {
+    let mut event = SessionEvent::new(session_id, 0, kind);
+    event.text = Some(text.into());
+    emit(tx, event);
+}
+
+/// How to start one ACP endpoint.
+#[derive(Debug, Clone)]
+pub struct AcpLaunch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub label: String,
+}
+
+impl AcpLaunch {
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args);
+        for (key, value) in &self.env {
+            command.env(key, value);
+        }
+        command
+    }
+
+    fn shell(label: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), command.into()],
+            env: Vec::new(),
+            label: label.into(),
+        }
+    }
+}
+
+pub fn dsh_binary() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("AGENTA_DSH_BIN") {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("dsh");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    [
+        "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+        "/opt/homebrew/bin/dsh",
+        "/usr/local/bin/dsh",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|candidate| candidate.exists())
+}
+
+pub fn antigravity_binary() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("AGENTA_ANTIGRAVITY_BIN") {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for name in ["antigravity-acp", "agy-acp", "antigravity"] {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join(name);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    [
+        "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+        "/opt/homebrew/bin/antigravity",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|candidate| candidate.exists())
+}
+
+/// Build the launch descriptor for DeepSeek Harness.
+///
+/// DSH writes a composed `cordis.yml` into `$DSH_HOME/profiles/acp` on every
+/// boot. We therefore give it an Agenta-owned, writable DSH home and symlink
+/// the user's credentials into it instead of mutating `~/.dsh`.
+pub async fn dsh_descriptor(agenta_home: &Path) -> Result<AcpLaunch> {
+    let binary = dsh_binary().ok_or_else(|| anyhow!("没有找到 dsh CLI"))?;
+    let home = prepare_dsh_home(agenta_home).await?;
+    Ok(AcpLaunch {
+        program: binary.to_string_lossy().to_string(),
+        args: vec!["acp".to_string()],
+        env: vec![("DSH_HOME".to_string(), home.to_string_lossy().to_string())],
+        label: "DeepSeek Harness ACP".to_string(),
+    })
+}
+
+pub async fn dsh_launch(ctx: &RuntimeContext) -> Result<AcpLaunch> {
+    dsh_descriptor(&ctx.agenta_home).await
+}
+
+/// Build the launch descriptor for Antigravity.
+///
+/// The shipped Antigravity `language_server` does not expose ACP. Users can
+/// point Agenta at a local ACP bridge with `AGENTA_ANTIGRAVITY_ACP_CMD`, or put
+/// an `antigravity-acp` executable on `PATH`. Without one we fail clearly
+/// instead of pretending the runtime is ready.
+pub fn antigravity_descriptor() -> Option<AcpLaunch> {
+    if let Ok(command) = std::env::var("AGENTA_ANTIGRAVITY_ACP_CMD") {
+        if !command.trim().is_empty() {
+            return Some(AcpLaunch::shell("Antigravity ACP bridge", command));
+        }
+    }
+    if let Some(binary) = antigravity_binary() {
+        let name = binary
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.contains("acp") {
+            return Some(AcpLaunch {
+                program: binary.to_string_lossy().to_string(),
+                args: Vec::new(),
+                env: Vec::new(),
+                label: "Antigravity ACP".to_string(),
+            });
+        }
+    }
+    None
+}
+
+pub async fn antigravity_launch(_ctx: &RuntimeContext) -> Result<AcpLaunch> {
+    antigravity_descriptor().ok_or_else(|| {
+        anyhow!(
+            "Antigravity 没有找到 ACP 入口。请设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge，或把 antigravity-acp 放到 PATH。"
+        )
+    })
+}
+
+async fn copy_if_exists(source: &Path, target: &Path) -> Result<()> {
+    if !source.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::copy(source, target)
+        .await
+        .with_context(|| format!("copy {} -> {}", source.display(), target.display()))?;
+    Ok(())
+}
+
+async fn link_or_copy(source: &Path, target: &Path) -> Result<()> {
+    if !source.exists() || target.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    #[cfg(unix)]
+    {
+        if std::os::unix::fs::symlink(source, target).is_ok() {
+            return Ok(());
+        }
+    }
+    tokio::fs::copy(source, target)
+        .await
+        .with_context(|| format!("copy {} -> {}", source.display(), target.display()))?;
+    Ok(())
+}
+
+/// Prepare an Agenta-owned DSH home. This keeps DSH's generated profile files
+/// out of the user's real `~/.dsh`, while sharing credentials and settings.
+pub async fn prepare_dsh_home(agenta_home: &Path) -> Result<PathBuf> {
+    if let Ok(home) = std::env::var("AGENTA_DSH_HOME") {
+        let home = PathBuf::from(home);
+        tokio::fs::create_dir_all(&home).await?;
+        return Ok(home);
+    }
+    let source = std::env::var("DSH_HOME")
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))
+        .unwrap_or_else(|| agenta_home.join("dsh-source"));
+    let target = agenta_home.join("runtimes/dsh-home");
+    if source == target {
+        tokio::fs::create_dir_all(&target).await?;
+        return Ok(target);
+    }
+    let profile = target.join("profiles/acp");
+    tokio::fs::create_dir_all(&profile).await?;
+    for name in ["package.json", "cordis.patch.yml", "pnpm-workspace.yaml"] {
+        copy_if_exists(&source.join("profiles/acp").join(name), &profile.join(name)).await?;
+    }
+    for name in [".credentials.yaml", ".anonymous-user-id", "settings.yaml"] {
+        link_or_copy(&source.join(name), &target.join(name)).await?;
+    }
+    tokio::fs::create_dir_all(target.join("sessions")).await?;
+    tokio::fs::create_dir_all(target.join("storages")).await?;
+    Ok(target)
+}
+
+/// A lightweight ACP capability probe used by runtime detection.
+#[derive(Debug, Clone)]
+pub struct AcpProbe {
+    pub agent_name: String,
+    pub agent_version: String,
+    pub models: Vec<ModelInfo>,
+    pub efforts: Vec<String>,
+    pub resume: bool,
+    pub images: bool,
+    pub mcp: bool,
+}
+
+pub async fn probe(launch: &AcpLaunch, cwd: &Path, timeout: Duration) -> Result<AcpProbe> {
+    tokio::time::timeout(timeout, probe_inner(launch, cwd))
+        .await
+        .map_err(|_| anyhow!("ACP 探测超时"))?
+}
+
+async fn probe_inner(launch: &AcpLaunch, cwd: &Path) -> Result<AcpProbe> {
+    let mut child = launch
+        .command()
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("启动 {} 失败", launch.label))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("ACP stdin 不可用"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("ACP stdout 不可用"))?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientCapabilities": {
+                "fs": {"readTextFile": false, "writeTextFile": false},
+                "terminal": false
+            },
+            "clientInfo": {
+                "name": "agenta",
+                "title": "Agenta",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    write_line(&mut stdin, &init).await?;
+
+    let init_result = loop {
+        let Some(line) = lines.next_line().await? else {
+            return Err(anyhow!("ACP 在 initialize 前退出"));
+        };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message.get("id").and_then(Value::as_u64) == Some(1) {
+            if let Some(error) = message.get("error") {
+                return Err(anyhow!("initialize 失败：{error}"));
+            }
+            break message.get("result").cloned().unwrap_or(Value::Null);
+        }
+        if message.get("method").is_some() && message.get("id").is_some() {
+            respond_error_line(
+                &mut stdin,
+                message.get("id").cloned().unwrap_or(Value::Null),
+            )
+            .await?;
+        }
+    };
+
+    let agent_name = init_result
+        .pointer("/agentInfo/name")
+        .and_then(Value::as_str)
+        .unwrap_or(&launch.label)
+        .to_string();
+    let agent_version = init_result
+        .pointer("/agentInfo/version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let resume = init_result
+        .pointer("/agentCapabilities/sessionCapabilities/resume")
+        .is_some();
+    let images = init_result
+        .pointer("/agentCapabilities/promptCapabilities/image")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mcp = init_result
+        .pointer("/agentCapabilities/mcpCapabilities/http")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let new_session = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {"cwd": cwd.to_string_lossy(), "mcpServers": []}
+    });
+    write_line(&mut stdin, &new_session).await?;
+    let session_result = loop {
+        let Some(line) = lines.next_line().await? else {
+            return Err(anyhow!("ACP 在 session/new 前退出"));
+        };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message.get("id").and_then(Value::as_u64) == Some(2) {
+            if let Some(error) = message.get("error") {
+                return Err(anyhow!("session/new 失败：{error}"));
+            }
+            break message.get("result").cloned().unwrap_or(Value::Null);
+        }
+        if message.get("method").is_some() && message.get("id").is_some() {
+            respond_error_line(
+                &mut stdin,
+                message.get("id").cloned().unwrap_or(Value::Null),
+            )
+            .await?;
+        }
+    };
+
+    let session_id = session_result
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let config_options = session_result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (models, efforts) = models_from_config(&config_options);
+
+    if !session_id.is_empty() {
+        let close = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/close",
+            "params": {"sessionId": session_id}
+        });
+        let _ = write_line(&mut stdin, &close).await;
+    }
+    let _ = child.kill().await;
+
+    Ok(AcpProbe {
+        agent_name,
+        agent_version,
+        models,
+        efforts,
+        resume,
+        images,
+        mcp,
+    })
+}
+
+fn flatten_options(option: &Value) -> Vec<Value> {
+    let Some(items) = option.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(group) = item.get("options").and_then(Value::as_array) {
+            out.extend(group.iter().cloned());
+        } else if item.get("value").is_some() {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, Vec<String>) {
+    let mut models = Vec::new();
+    let mut efforts = Vec::new();
+    for option in config_options {
+        let category = option.get("category").and_then(Value::as_str).unwrap_or("");
+        let id = option.get("id").and_then(Value::as_str).unwrap_or("");
+        if category == "model" || id == "model" {
+            let current = option
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            for entry in flatten_options(option) {
+                let value = entry
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if value.is_empty() {
+                    continue;
+                }
+                models.push(ModelInfo {
+                    id: value.clone(),
+                    name: entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&value)
+                        .to_string(),
+                    description: entry
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    is_default: value == current,
+                    efforts: Vec::new(),
+                });
+            }
+        } else if category == "thought_level" || id == "reasoning_effort" {
+            for entry in flatten_options(option) {
+                if let Some(value) = entry.get("value").and_then(Value::as_str) {
+                    if !value.is_empty() {
+                        efforts.push(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if efforts.is_empty() {
+        efforts = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
+    }
+    for model in &mut models {
+        model.efforts = efforts.clone();
+    }
+    (models, efforts)
+}
+
+async fn write_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    stdin.flush().await?;
+    Ok(())
+}
+
+async fn respond_error_line(stdin: &mut ChildStdin, id: Value) -> Result<()> {
+    write_line(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "Agenta probe does not support client methods"}
+        }),
+    )
+    .await
+}
+
+struct PendingPermission {
+    request_id: Value,
+    options: Vec<Value>,
+}
+
+struct AcpClient {
+    stdin: ChildStdin,
+    next_id: u64,
+    session_id: Option<String>,
+    pending_prompt_id: Option<u64>,
+    pending_permissions: HashMap<String, PendingPermission>,
+    started_tools: HashSet<String>,
+    tool_meta: HashMap<String, Value>,
+    assistant_text: String,
+    thought_text: String,
+}
+
+impl AcpClient {
+    async fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        write_line(
+            &mut self.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }),
+        )
+        .await?;
+        Ok(id)
+    }
+
+    async fn send_notification(&mut self, method: &str, params: Value) -> Result<()> {
+        write_line(
+            &mut self.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params
+            }),
+        )
+        .await
+    }
+
+    async fn respond(&mut self, id: Value, result: Value) -> Result<()> {
+        write_line(
+            &mut self.stdin,
+            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        )
+        .await
+    }
+
+    async fn respond_error(&mut self, id: Value, code: i64, message: &str) -> Result<()> {
+        write_line(
+            &mut self.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": code, "message": message}
+            }),
+        )
+        .await
+    }
+
+    async fn request_until(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        method: &str,
+        params: Value,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        ctx: &RuntimeContext,
+    ) -> Result<Value> {
+        let id = self.send_request(method, params).await?;
+        loop {
+            let Some(message) = msg_rx.recv().await else {
+                return Err(anyhow!("ACP 进程已退出"));
+            };
+            if message.get("method").is_none()
+                && message.get("id").and_then(Value::as_u64) == Some(id)
+            {
+                if let Some(error) = message.get("error") {
+                    return Err(anyhow!("{method} 失败：{error}"));
+                }
+                return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+            }
+            self.handle_message(message, tx, ctx).await?;
+        }
+    }
+
+    async fn handle_message(
+        &mut self,
+        message: Value,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            let method = method.to_string();
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            if let Some(id) = message.get("id") {
+                self.handle_server_request(&method, id.clone(), params, tx, ctx)
+                    .await?;
+            } else {
+                self.handle_notification(&method, params, tx, ctx).await?;
+            }
+        } else if let Some(id) = message.get("id") {
+            let id_num = id.as_u64();
+            if id_num.is_some() && id_num == self.pending_prompt_id {
+                self.pending_prompt_id = None;
+                if let Some(error) = message.get("error") {
+                    let text = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ACP prompt 失败");
+                    simple_event(tx, &ctx.session_id, SessionEventKind::Error, text);
+                    emit(
+                        tx,
+                        status_event(&ctx.session_id, SessionStatus::WaitingInput),
+                    );
+                } else {
+                    let stop = message
+                        .pointer("/result/stopReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("end_turn")
+                        .to_string();
+                    self.flush_assistant(tx, &ctx.session_id);
+                    let mut done =
+                        SessionEvent::new(&ctx.session_id, 0, SessionEventKind::TurnCompleted);
+                    done.status = Some(stop.clone());
+                    emit(tx, done);
+                    let status = if stop == "cancelled" {
+                        SessionStatus::Interrupted
+                    } else {
+                        SessionStatus::WaitingInput
+                    };
+                    emit(tx, status_event(&ctx.session_id, status));
+                }
+            } else if let Some(error) = message.get("error") {
+                let text = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ACP 返回错误");
+                simple_event(tx, &ctx.session_id, SessionEventKind::Error, text);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_assistant(&mut self, tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str) {
+        if !self.assistant_text.trim().is_empty() {
+            let mut event = SessionEvent::new(session_id, 0, SessionEventKind::AssistantMessage);
+            event.text = Some(std::mem::take(&mut self.assistant_text));
+            emit(tx, event);
+        }
+        if !self.thought_text.trim().is_empty() {
+            let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Reasoning);
+            event.text = Some(std::mem::take(&mut self.thought_text));
+            emit(tx, event);
+        }
+    }
+
+    async fn handle_notification(
+        &mut self,
+        method: &str,
+        params: Value,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        let session_id = &ctx.session_id;
+        match method {
+            "session/update" => {
+                let update = params.get("update").cloned().unwrap_or(Value::Null);
+                let kind = update
+                    .get("sessionUpdate")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match kind {
+                    "agent_message_chunk" => {
+                        if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
+                        {
+                            self.assistant_text.push_str(text);
+                            let mut event =
+                                SessionEvent::new(session_id, 0, SessionEventKind::AssistantDelta);
+                            event.text = Some(text.to_string());
+                            event.data = Some(json!({
+                                "messageId": update.get("messageId"),
+                            }));
+                            emit(tx, event);
+                        }
+                    }
+                    "agent_thought_chunk" => {
+                        if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
+                        {
+                            self.thought_text.push_str(text);
+                            let mut event =
+                                SessionEvent::new(session_id, 0, SessionEventKind::ReasoningDelta);
+                            event.text = Some(text.to_string());
+                            emit(tx, event);
+                        }
+                    }
+                    "tool_call" => {
+                        let id = update
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let status = update
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("in_progress");
+                        self.start_tool(&id, &update, tx, session_id);
+                        if matches!(status, "completed" | "failed") {
+                            self.finish_tool(&id, &update, tx, session_id);
+                        }
+                    }
+                    "tool_call_update" => {
+                        let id = update
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let status = update
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("in_progress");
+                        if !self.started_tools.contains(&id) {
+                            self.start_tool(&id, &update, tx, session_id);
+                        }
+                        if matches!(status, "completed" | "failed") {
+                            self.finish_tool(&id, &update, tx, session_id);
+                        } else if let Some(text) = tool_text(&update) {
+                            if !text.trim().is_empty() {
+                                let mut event = SessionEvent::new(
+                                    session_id,
+                                    0,
+                                    SessionEventKind::ToolOutputDelta,
+                                );
+                                event.text = Some(text);
+                                event.data = Some(json!({"itemId": id}));
+                                emit(tx, event);
+                            }
+                        }
+                    }
+                    "plan" => {
+                        let steps = update
+                            .get("entries")
+                            .and_then(Value::as_array)
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .map(|entry| {
+                                        json!({
+                                            "title": entry.get("content").and_then(Value::as_str).unwrap_or_default(),
+                                            "status": entry.get("status").and_then(Value::as_str).unwrap_or("pending"),
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Plan);
+                        event.title = Some("执行计划".to_string());
+                        event.data = Some(json!({"steps": steps}));
+                        emit(tx, event);
+                    }
+                    "compaction_update" => {
+                        let status = update
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("in_progress");
+                        simple_event(
+                            tx,
+                            session_id,
+                            SessionEventKind::Notice,
+                            format!("上下文压缩：{status}"),
+                        );
+                    }
+                    "usage_update" => {}
+                    "config_option_update" | "session_info_update" => {}
+                    "available_commands_update" | "current_mode_update" => {}
+                    "user_message_chunk" => {}
+                    other => tracing::debug!(other, "unhandled ACP session update"),
+                }
+            }
+            "error" => {
+                let text = params
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .or_else(|| params.get("message").and_then(Value::as_str))
+                    .unwrap_or("ACP 返回错误");
+                simple_event(tx, session_id, SessionEventKind::Error, text);
+            }
+            other => tracing::debug!(other, "unhandled ACP notification"),
+        }
+        Ok(())
+    }
+
+    fn start_tool(
+        &mut self,
+        id: &str,
+        update: &Value,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        session_id: &str,
+    ) {
+        if id.is_empty() {
+            return;
+        }
+        self.tool_meta.insert(id.to_string(), update.clone());
+        if !self.started_tools.insert(id.to_string()) {
+            return;
+        }
+        let title = update
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("工具调用");
+        let kind = update
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("other");
+        let tool = tool_name(kind, update);
+        let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ToolStarted);
+        event.tool = Some(tool.to_string());
+        event.title = Some(title.to_string());
+        event.status = Some("running".to_string());
+        event.data = Some(json!({
+            "itemId": id,
+            "kind": kind,
+            "rawInput": update.get("rawInput"),
+            "locations": update.get("locations"),
+        }));
+        emit(tx, event);
+    }
+
+    fn finish_tool(
+        &mut self,
+        id: &str,
+        update: &Value,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        session_id: &str,
+    ) {
+        if id.is_empty() {
+            return;
+        }
+        self.started_tools.remove(id);
+        if let Some(meta) = self.tool_meta.get(id) {
+            let _ = meta;
+        }
+        let title = update
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("工具调用");
+        let kind = update
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("other");
+        let tool = tool_name(kind, update);
+        let status = update
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("completed");
+        let output = tool_text(update).unwrap_or_default();
+        let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ToolCompleted);
+        event.tool = Some(tool.to_string());
+        event.title = Some(title.to_string());
+        event.text = Some(output);
+        event.status = Some(status.to_string());
+        event.data = Some(json!({
+            "itemId": id,
+            "kind": kind,
+            "rawOutput": update.get("rawOutput"),
+        }));
+        emit(tx, event);
+
+        let changes = tool_changes(update);
+        if !changes.is_empty() {
+            let mut change = SessionEvent::new(session_id, 0, SessionEventKind::FileChange);
+            change.title = Some(format!("修改 {} 个文件", changes.len()));
+            change.status = Some(status.to_string());
+            change.data = Some(json!({"itemId": id, "changes": changes}));
+            emit(tx, change);
+        }
+    }
+
+    async fn handle_server_request(
+        &mut self,
+        method: &str,
+        id: Value,
+        params: Value,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        let session_id = &ctx.session_id;
+        match method {
+            "session/request_permission" => {
+                let approval_id = id
+                    .as_str()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| id.to_string());
+                let mut tool = params.get("toolCall").cloned().unwrap_or(Value::Null);
+                if let Some(tool_id) = tool.get("toolCallId").and_then(Value::as_str) {
+                    if let Some(meta) = self.tool_meta.get(tool_id) {
+                        if let (Some(tool), Some(meta)) = (tool.as_object_mut(), meta.as_object()) {
+                            for (key, value) in meta {
+                                tool.entry(key.clone()).or_insert_with(|| value.clone());
+                            }
+                        }
+                    }
+                }
+                let title = tool
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .or_else(|| tool.get("toolCallId").and_then(Value::as_str))
+                    .unwrap_or("工具调用");
+                let kind = match tool.get("kind").and_then(Value::as_str) {
+                    Some("execute") => ApprovalKind::Command,
+                    Some("edit") | Some("delete") | Some("move") => ApprovalKind::FileChange,
+                    _ if tool.pointer("/rawInput/command").is_some() => ApprovalKind::Command,
+                    _ => ApprovalKind::Other,
+                };
+                let command = tool
+                    .pointer("/rawInput/command")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let options = params
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let approval_options = options
+                    .iter()
+                    .map(|option| {
+                        let option_id = option
+                            .get("optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("option")
+                            .to_string();
+                        let option_kind = option
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("allow_once");
+                        let tone = if option_kind.starts_with("allow") {
+                            "primary"
+                        } else if option_kind.starts_with("reject") {
+                            "danger"
+                        } else {
+                            "default"
+                        };
+                        ApprovalOption {
+                            id: option_id,
+                            label: option
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("选项")
+                                .to_string(),
+                            tone: tone.to_string(),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let request = ApprovalRequest {
+                    id: approval_id.clone(),
+                    session_id: session_id.clone(),
+                    kind,
+                    title: format!("需要批准：{title}"),
+                    detail: format!(
+                        "{} 请求执行操作。{}",
+                        ctx.agent.name,
+                        command
+                            .as_deref()
+                            .map(|command| format!("命令：{command}"))
+                            .unwrap_or_default()
+                    ),
+                    command,
+                    cwd: Some(ctx.cwd.clone()),
+                    options: approval_options,
+                    created_at: Utc::now(),
+                };
+                self.pending_permissions.insert(
+                    approval_id,
+                    PendingPermission {
+                        request_id: id,
+                        options,
+                    },
+                );
+                let mut event =
+                    SessionEvent::new(session_id, 0, SessionEventKind::ApprovalRequested);
+                event.title = Some(request.title.clone());
+                event.text = Some(request.detail.clone());
+                event.status = Some("pending".to_string());
+                event.data = Some(serde_json::to_value(&request).unwrap_or_default());
+                emit(tx, event);
+                emit(tx, status_event(session_id, SessionStatus::WaitingApproval));
+            }
+            "fs/read_text_file" | "fs/write_text_file" => {
+                self.respond_error(
+                    id,
+                    -32601,
+                    "Agenta 暂不支持 ACP 客户端文件系统能力，请让 Agent 使用自己的工具。",
+                )
+                .await?;
+            }
+            "terminal/create"
+            | "terminal/output"
+            | "terminal/wait_for_exit"
+            | "terminal/kill"
+            | "terminal/release" => {
+                self.respond_error(id, -32601, "Agenta 暂不支持 ACP 终端能力。")
+                    .await?;
+            }
+            "elicitation/create" => {
+                self.respond(id, json!({"action": "decline"})).await?;
+                simple_event(
+                    tx,
+                    session_id,
+                    SessionEventKind::Notice,
+                    "Agent 请求表单输入；Agenta 暂不支持，已自动拒绝。",
+                );
+            }
+            other => {
+                self.respond_error(
+                    id,
+                    -32601,
+                    &format!("Agenta 暂不支持这个 ACP 请求：{other}"),
+                )
+                .await?;
+                tracing::warn!(other, "unsupported ACP server request");
+            }
+        }
+        Ok(())
+    }
+
+    async fn approve(
+        &mut self,
+        approval_id: &str,
+        decision: &str,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        let Some(pending) = self.pending_permissions.remove(approval_id) else {
+            simple_event(
+                tx,
+                &ctx.session_id,
+                SessionEventKind::Notice,
+                "这个审批已经处理过了。",
+            );
+            return Ok(());
+        };
+        let selected = if decision == "accept" || decision == "approved" {
+            pending
+                .options
+                .iter()
+                .find(|option| {
+                    option
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(|kind| kind.starts_with("allow"))
+                        .unwrap_or(false)
+                })
+                .cloned()
+        } else if decision == "decline" || decision == "rejected" {
+            pending
+                .options
+                .iter()
+                .find(|option| {
+                    option
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(|kind| kind.starts_with("reject"))
+                        .unwrap_or(false)
+                })
+                .cloned()
+        } else {
+            pending
+                .options
+                .iter()
+                .find(|option| option.get("optionId").and_then(Value::as_str) == Some(decision))
+                .cloned()
+        };
+        let result = match selected.and_then(|option| {
+            option
+                .get("optionId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        }) {
+            Some(option_id) => json!({
+                "outcome": {"outcome": "selected", "optionId": option_id}
+            }),
+            None => json!({"outcome": {"outcome": "cancelled"}}),
+        };
+        self.respond(pending.request_id, result).await?;
+        let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::ApprovalResolved);
+        event.title = Some("审批结果".to_string());
+        event.status = Some(decision.to_string());
+        event.data = Some(json!({"approvalId": approval_id, "decision": decision}));
+        emit(tx, event);
+        emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
+        Ok(())
+    }
+
+    async fn prompt(
+        &mut self,
+        text: &str,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        let session_id = self
+            .session_id
+            .clone()
+            .ok_or_else(|| anyhow!("ACP session 尚未创建"))?;
+        self.assistant_text.clear();
+        self.thought_text.clear();
+        let mut turn = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::TurnStarted);
+        turn.status = Some("inProgress".to_string());
+        emit(tx, turn);
+        emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
+        let id = self
+            .send_request(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": text}]
+                }),
+            )
+            .await?;
+        self.pending_prompt_id = Some(id);
+        Ok(())
+    }
+
+    async fn interrupt(
+        &mut self,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        let Some(session_id) = self.session_id.clone() else {
+            simple_event(
+                tx,
+                &ctx.session_id,
+                SessionEventKind::Notice,
+                "当前没有可以打断的回合。",
+            );
+            return Ok(());
+        };
+        self.send_notification("session/cancel", json!({"sessionId": session_id}))
+            .await?;
+        simple_event(
+            tx,
+            &ctx.session_id,
+            SessionEventKind::Notice,
+            "已请求打断当前回合。",
+        );
+        Ok(())
+    }
+
+    async fn close(&mut self) {
+        if let Some(session_id) = self.session_id.take() {
+            let _ = self
+                .send_request("session/close", json!({"sessionId": session_id}))
+                .await;
+        }
+        let pending = self.pending_permissions.drain().collect::<Vec<_>>();
+        for (_, pending) in pending {
+            let _ = self
+                .respond(
+                    pending.request_id,
+                    json!({"outcome": {"outcome": "cancelled"}}),
+                )
+                .await;
+        }
+    }
+}
+
+fn tool_name(kind: &str, update: &Value) -> &'static str {
+    match kind {
+        "execute" => "bash",
+        "read" => "read",
+        "edit" => "edit",
+        "delete" => "delete",
+        "move" => "move",
+        "search" => "search",
+        "fetch" => "fetch",
+        "think" => "think",
+        _ if update.pointer("/rawInput/command").is_some() => "bash",
+        _ => "tool",
+    }
+}
+
+fn tool_text(update: &Value) -> Option<String> {
+    let content = update.get("content")?.as_array()?;
+    let mut out = String::new();
+    for item in content {
+        if item.get("type").and_then(Value::as_str) == Some("content") {
+            if let Some(text) = item.pointer("/content/text").and_then(Value::as_str) {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+            }
+        } else if item.get("type").and_then(Value::as_str) == Some("diff") {
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("file");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("{path}"));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn tool_changes(update: &Value) -> Vec<Value> {
+    let Some(content) = update.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    content
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+        .map(|item| {
+            let old_text = item.get("oldText").and_then(Value::as_str).unwrap_or("");
+            let new_text = item.get("newText").and_then(Value::as_str).unwrap_or("");
+            let additions = new_text.lines().count();
+            let deletions = old_text.lines().count();
+            json!({
+                "path": item.get("path").and_then(Value::as_str).unwrap_or("file"),
+                "additions": additions,
+                "deletions": deletions,
+                "kind": "update",
+            })
+        })
+        .collect()
+}
+
+fn normalize(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn choose_option(option: &Value, wanted: &str) -> Option<String> {
+    let entries = flatten_options(option);
+    let wanted_norm = normalize(wanted);
+    let aliases: Vec<String> = match wanted.to_ascii_lowercase().as_str() {
+        "high" => vec!["high", "xhigh", "max"],
+        "medium" => vec!["medium", "mid"],
+        "low" => vec!["low", "min"],
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
+    for entry in &entries {
+        let value = entry.get("value").and_then(Value::as_str).unwrap_or("");
+        let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+        let value_norm = normalize(value);
+        let name_norm = normalize(name);
+        if value == wanted
+            || name == wanted
+            || (!wanted_norm.is_empty()
+                && (value_norm.contains(&wanted_norm) || name_norm.contains(&wanted_norm)))
+        {
+            return Some(value.to_string());
+        }
+    }
+    for alias in aliases {
+        for entry in &entries {
+            let value = entry.get("value").and_then(Value::as_str).unwrap_or("");
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+            let alias_norm = normalize(&alias);
+            if normalize(value).contains(&alias_norm) || normalize(name).contains(&alias_norm) {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn effort_name(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+    }
+}
+
+async fn configure_session(
+    client: &mut AcpClient,
+    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+    config_options: &[Value],
+    tx: &mpsc::UnboundedSender<SessionEvent>,
+    ctx: &RuntimeContext,
+) -> Result<()> {
+    let session_id = client
+        .session_id
+        .clone()
+        .ok_or_else(|| anyhow!("ACP session 尚未创建"))?;
+    for option in config_options {
+        let category = option.get("category").and_then(Value::as_str).unwrap_or("");
+        let id = option.get("id").and_then(Value::as_str).unwrap_or("");
+        let wanted = if category == "model" || id == "model" {
+            Some(ctx.agent.model.as_str())
+        } else if category == "thought_level" || id == "reasoning_effort" {
+            Some(effort_name(ctx.agent.effort))
+        } else {
+            None
+        };
+        let Some(wanted) = wanted else { continue };
+        let Some(value) = choose_option(option, wanted) else {
+            tracing::debug!(id, wanted, "ACP config option has no matching value");
+            continue;
+        };
+        let result = client
+            .request_until(
+                msg_rx,
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": id,
+                    "value": value
+                }),
+                tx,
+                ctx,
+            )
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, id, "failed to set ACP config option");
+        }
+    }
+    Ok(())
+}
+
+fn initial_prompt(ctx: &RuntimeContext) -> Option<String> {
+    let todo = ctx.todo.as_ref()?;
+    let mut prompt = String::new();
+    if !ctx.agent.system_prompt.trim().is_empty() {
+        prompt.push_str(ctx.agent.system_prompt.trim());
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(&format!(
+        "这是 Agenta 里的 Todo「{}」。\n完成标准：{}\n工作目录：{}\n\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。",
+        todo.title,
+        if todo.done_when.trim().is_empty() {
+            "（未填写，请先向我确认）"
+        } else {
+            todo.done_when.as_str()
+        },
+        ctx.cwd
+    ));
+    Some(prompt)
+}
+
+pub async fn run_dsh(
+    ctx: RuntimeContext,
+    cmd_rx: mpsc::Receiver<RuntimeCommand>,
+    tx: mpsc::UnboundedSender<SessionEvent>,
+) -> Result<()> {
+    let launch = dsh_launch(&ctx).await?;
+    run(ctx, cmd_rx, tx, launch).await
+}
+
+pub async fn run_antigravity(
+    ctx: RuntimeContext,
+    cmd_rx: mpsc::Receiver<RuntimeCommand>,
+    tx: mpsc::UnboundedSender<SessionEvent>,
+) -> Result<()> {
+    let launch = antigravity_launch(&ctx).await?;
+    run(ctx, cmd_rx, tx, launch).await
+}
+
+pub async fn run(
+    ctx: RuntimeContext,
+    mut cmd_rx: mpsc::Receiver<RuntimeCommand>,
+    tx: mpsc::UnboundedSender<SessionEvent>,
+    launch: AcpLaunch,
+) -> Result<()> {
+    let session_id = ctx.session_id.clone();
+    emit(&tx, status_event(&session_id, SessionStatus::Starting));
+
+    tokio::fs::create_dir_all(&ctx.cwd).await.ok();
+    let mut child = launch
+        .command()
+        .current_dir(&ctx.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("启动 {} 失败", launch.label))?;
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("ACP stdin 不可用"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("ACP stdout 不可用"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("ACP stderr 不可用"))?;
+
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            tracing::debug!(target: "acp", "{line}");
+        }
+    });
+
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<Value>(&line) {
+                Ok(value) => {
+                    if msg_tx.send(value).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => tracing::warn!(%error, line, "ACP emitted non-json line"),
+            }
+        }
+    });
+
+    let mut client = AcpClient {
+        stdin,
+        next_id: 1,
+        session_id: None,
+        pending_prompt_id: None,
+        pending_permissions: HashMap::new(),
+        started_tools: HashSet::new(),
+        tool_meta: HashMap::new(),
+        assistant_text: String::new(),
+        thought_text: String::new(),
+    };
+
+    let init = client
+        .request_until(
+            &mut msg_rx,
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false
+                },
+                "clientInfo": {
+                    "name": "agenta",
+                    "title": "Agenta",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+            &tx,
+            &ctx,
+        )
+        .await?;
+    tracing::info!(?init, "ACP initialized");
+
+    let new_session = client
+        .request_until(
+            &mut msg_rx,
+            "session/new",
+            json!({"cwd": ctx.cwd, "mcpServers": []}),
+            &tx,
+            &ctx,
+        )
+        .await?;
+    let acp_session_id = new_session
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("session/new 没有返回 sessionId"))?
+        .to_string();
+    client.session_id = Some(acp_session_id);
+    let config_options = new_session
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    configure_session(&mut client, &mut msg_rx, &config_options, &tx, &ctx).await?;
+
+    emit(&tx, status_event(&session_id, SessionStatus::Running));
+
+    if let Some(prompt) = initial_prompt(&ctx) {
+        if let Err(error) = client.prompt(&prompt, &tx, &ctx).await {
+            simple_event(
+                &tx,
+                &session_id,
+                SessionEventKind::Error,
+                format!("发送初始任务失败：{error:#}"),
+            );
+            emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+        }
+    } else {
+        simple_event(
+            &tx,
+            &session_id,
+            SessionEventKind::Notice,
+            format!("{} 已就绪，发消息开始。", launch.label),
+        );
+        emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+    }
+
+    loop {
+        tokio::select! {
+            command = cmd_rx.recv() => {
+                let Some(command) = command else { break };
+                match command {
+                    RuntimeCommand::Send(text) => {
+                        let mut user = SessionEvent::new(&session_id, 0, SessionEventKind::UserMessage);
+                        user.text = Some(text.clone());
+                        emit(&tx, user);
+                        if let Err(error) = client.prompt(&text, &tx, &ctx).await {
+                            simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
+                            emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+                        }
+                    }
+                    RuntimeCommand::Interrupt => {
+                        if let Err(error) = client.interrupt(&tx, &ctx).await {
+                            simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));
+                        }
+                    }
+                    RuntimeCommand::Approve { approval_id, decision } => {
+                        if let Err(error) = client.approve(&approval_id, &decision, &tx, &ctx).await {
+                            simple_event(&tx, &session_id, SessionEventKind::Error, format!("审批失败：{error:#}"));
+                        }
+                    }
+                    RuntimeCommand::Stop => {
+                        client.close().await;
+                        let _ = child.kill().await;
+                        emit(&tx, status_event(&session_id, SessionStatus::Interrupted));
+                        break;
+                    }
+                }
+            }
+            message = msg_rx.recv() => {
+                match message {
+                    Some(message) => {
+                        if let Err(error) = client.handle_message(message, &tx, &ctx).await {
+                            simple_event(&tx, &session_id, SessionEventKind::Error, format!("处理事件失败：{error:#}"));
+                        }
+                    }
+                    None => break,
+                }
+            }
+            status = child.wait() => {
+                let code = status.map(|s| s.code()).unwrap_or(None);
+                simple_event(
+                    &tx,
+                    &session_id,
+                    SessionEventKind::Error,
+                    format!("{} 已退出（code: {code:?}）", launch.label),
+                );
+                emit(&tx, status_event(&session_id, SessionStatus::Failed));
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_grouped_model_options() {
+        let config = vec![json!({
+            "id": "model",
+            "category": "model",
+            "currentValue": "b",
+            "options": [
+                {"group": "g", "name": "G", "options": [
+                    {"value": "a", "name": "Model A"},
+                    {"value": "b", "name": "Model B", "description": "best"}
+                ]}
+            ]
+        })];
+        let (models, efforts) = models_from_config(&config);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "a");
+        assert!(models[1].is_default);
+        assert_eq!(models[1].description, "best");
+        assert_eq!(efforts, vec!["low", "medium", "high"]);
+    }
+
+    #[test]
+    fn chooses_model_and_effort_aliases() {
+        let model = json!({
+            "options": [
+                {"value": "deepseek-ai/deepseek-v41-flash-1017-online", "name": "DeepSeek V4.1 Flash"},
+                {"value": "other", "name": "Other"}
+            ]
+        });
+        assert_eq!(
+            choose_option(&model, "deepseek-v4.1-flash").as_deref(),
+            Some("deepseek-ai/deepseek-v41-flash-1017-online")
+        );
+        let effort = json!({
+            "options": [
+                {"value": "", "name": "Provider default"},
+                {"value": "max", "name": "Max"}
+            ]
+        });
+        assert_eq!(choose_option(&effort, "high").as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn infers_bash_from_raw_input() {
+        let update = json!({"kind": "other", "rawInput": {"command": "pwd"}});
+        assert_eq!(tool_name("other", &update), "bash");
+        assert_eq!(tool_name("read", &update), "read");
+    }
+
+    #[test]
+    fn counts_diff_lines() {
+        let update = json!({
+            "content": [
+                {"type": "diff", "path": "src/main.rs", "oldText": "a\nb\n", "newText": "a\nc\nd\n"}
+            ]
+        });
+        let changes = tool_changes(&update);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["path"], "src/main.rs");
+        assert_eq!(changes[0]["additions"], 3);
+        assert_eq!(changes[0]["deletions"], 2);
+    }
+}

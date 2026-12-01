@@ -39,7 +39,7 @@ impl AppState {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let runtime_manager = RuntimeManager::new(event_tx, home.join("runtimes/codex"));
 
-        let runtimes = detect_runtimes().await;
+        let runtimes = detect_runtimes(&home).await;
         for runtime in &runtimes {
             tracing::info!(
                 kind = runtime.kind.as_str(),
@@ -87,7 +87,7 @@ impl AppState {
     }
 
     pub async fn refresh_runtimes(&self) -> Vec<RuntimeInfo> {
-        let runtimes = detect_runtimes().await;
+        let runtimes = detect_runtimes(&self.home).await;
         *self.runtimes.write().await = runtimes.clone();
         let _ = self.broadcast_tx.send(ServerEvent::Runtimes {
             runtimes: runtimes.clone(),

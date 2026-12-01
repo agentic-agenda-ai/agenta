@@ -1,16 +1,17 @@
+use crate::acp;
 use agenta_protocol::{ModelInfo, RuntimeCapabilities, RuntimeInfo, RuntimeKind};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-pub async fn detect_runtimes() -> Vec<RuntimeInfo> {
+pub async fn detect_runtimes(home: &Path) -> Vec<RuntimeInfo> {
     let codex = detect_codex().await;
-    let dsh = detect_dsh().await;
-    let antigravity = detect_antigravity().await;
+    let dsh = detect_dsh(home).await;
+    let antigravity = detect_antigravity(home).await;
     let fake = RuntimeInfo {
         kind: RuntimeKind::Fake,
         name: "Fake Agent".to_string(),
@@ -298,71 +299,150 @@ fn fallback_codex_models() -> Vec<ModelInfo> {
     ]
 }
 
-async fn detect_dsh() -> RuntimeInfo {
-    let known = ["/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"];
-    let path = find_binary("dsh", &known);
+async fn detect_dsh(home: &Path) -> RuntimeInfo {
+    let path = acp::dsh_binary();
     let version = match &path {
         Some(path) => command_version(path, &["--version"]).await,
         None => None,
     };
-    let logged_in = dirs::home_dir()
+    let credentials = dirs::home_dir()
         .map(|home| home.join(".dsh/.credentials.yaml").exists())
         .unwrap_or(false);
+    let fallback = vec![ModelInfo {
+        id: "deepseek-v4.1-flash".to_string(),
+        name: "DeepSeek-V4.1-Flash".to_string(),
+        description: "DSH 默认模型。".to_string(),
+        is_default: true,
+        efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+    }];
+    let Some(path) = path else {
+        return RuntimeInfo {
+            kind: RuntimeKind::Dsh,
+            name: "DeepSeek Harness".to_string(),
+            available: false,
+            logged_in: false,
+            adapter_ready: false,
+            path: None,
+            version: None,
+            detail: "没有找到 dsh CLI。安装 DeepSeek Harness 后重启 Agenta。".to_string(),
+            models: fallback,
+            capabilities: RuntimeCapabilities::default(),
+        };
+    };
+
+    let mut adapter_ready = false;
+    let mut logged_in = credentials;
+    let mut models = fallback;
+    let mut capabilities = RuntimeCapabilities {
+        streaming: true,
+        approvals: true,
+        interrupt: true,
+        resume: false,
+        plan: false,
+        mcp: false,
+        images: false,
+    };
+    let detail = match acp::dsh_descriptor(home).await {
+        Ok(launch) => match acp::probe(&launch, home, Duration::from_secs(18)).await {
+            Ok(probe) => {
+                adapter_ready = true;
+                logged_in = true;
+                if !probe.models.is_empty() {
+                    models = probe.models;
+                }
+                capabilities.resume = probe.resume;
+                capabilities.mcp = probe.mcp;
+                capabilities.images = probe.images;
+                format!(
+                    "已通过 ACP 验证（{} {}），支持流式输出、审批、打断{}。",
+                    probe.agent_name,
+                    probe.agent_version,
+                    if probe.resume { "、会话恢复" } else { "" }
+                )
+            }
+            Err(error) => format!("找到 dsh CLI，但 ACP 探测失败：{error:#}"),
+        },
+        Err(error) => format!("找到 dsh CLI，但无法准备 ACP 运行环境：{error:#}"),
+    };
+
     RuntimeInfo {
         kind: RuntimeKind::Dsh,
         name: "DeepSeek Harness".to_string(),
-        available: path.is_some(),
+        available: true,
         logged_in,
-        adapter_ready: false,
-        path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
+        adapter_ready,
+        path: Some(path.to_string_lossy().to_string()),
         version,
-        detail: if path.is_some() {
-            "已安装。ACP 适配器在 M0 验证后接入；当前版本先展示检测结果。".to_string()
-        } else {
-            "没有找到 dsh CLI。".to_string()
-        },
-        models: vec![ModelInfo {
-            id: "deepseek-v4.1-flash".to_string(),
-            name: "DeepSeek-V4.1-Flash".to_string(),
-            description: "DSH 默认模型（待 ACP 适配器接入）。".to_string(),
-            is_default: true,
-            efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
-        }],
-        capabilities: RuntimeCapabilities {
-            streaming: true,
-            approvals: true,
-            interrupt: true,
-            resume: false,
-            plan: true,
-            mcp: false,
-            images: false,
-        },
+        detail,
+        models,
+        capabilities,
     }
 }
 
-async fn detect_antigravity() -> RuntimeInfo {
-    let known = ["/Applications/Antigravity.app/Contents/Resources/bin/language_server"];
-    let path = find_binary("antigravity", &known);
-    RuntimeInfo {
-        kind: RuntimeKind::Antigravity,
-        name: "Antigravity".to_string(),
-        available: path.is_some(),
-        logged_in: false,
-        adapter_ready: false,
-        path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
-        version: None,
-        detail: if path.is_some() {
-            "找到 Antigravity App，但 ACP 入口尚未确认；M0 会先验证再接入。".to_string()
-        } else {
-            "没有找到 Antigravity CLI / ACP 入口。".to_string()
+async fn detect_antigravity(home: &Path) -> RuntimeInfo {
+    let path = acp::antigravity_binary();
+    let fallback = vec![ModelInfo {
+        id: "gemini-pro".to_string(),
+        name: "Gemini Pro".to_string(),
+        description: "Antigravity 默认模型。".to_string(),
+        is_default: true,
+        efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+    }];
+    let Some(launch) = acp::antigravity_descriptor() else {
+        return RuntimeInfo {
+            kind: RuntimeKind::Antigravity,
+            name: "Antigravity".to_string(),
+            available: path.is_some(),
+            logged_in: false,
+            adapter_ready: false,
+            path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
+            version: None,
+            detail: if path.is_some() {
+                "找到 Antigravity App，但它没有暴露 ACP 入口。设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge 后即可接入。".to_string()
+            } else {
+                "没有找到 Antigravity CLI / ACP 入口。".to_string()
+            },
+            models: fallback,
+            capabilities: RuntimeCapabilities::default(),
+        };
+    };
+
+    match acp::probe(&launch, home, Duration::from_secs(18)).await {
+        Ok(probe) => RuntimeInfo {
+            kind: RuntimeKind::Antigravity,
+            name: "Antigravity".to_string(),
+            available: true,
+            logged_in: true,
+            adapter_ready: true,
+            path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
+            version: Some(probe.agent_version.clone()).filter(|version| !version.is_empty()),
+            detail: format!("已通过 ACP 验证（{}）。", probe.agent_name),
+            models: if probe.models.is_empty() {
+                fallback
+            } else {
+                probe.models
+            },
+            capabilities: RuntimeCapabilities {
+                streaming: true,
+                approvals: true,
+                interrupt: true,
+                resume: probe.resume,
+                plan: false,
+                mcp: probe.mcp,
+                images: probe.images,
+            },
         },
-        models: vec![ModelInfo {
-            id: "gemini-pro".to_string(),
-            name: "Gemini Pro".to_string(),
-            description: "Antigravity 默认模型（待 ACP 适配器接入）。".to_string(),
-            is_default: true,
-            efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
-        }],
-        capabilities: RuntimeCapabilities::default(),
+        Err(error) => RuntimeInfo {
+            kind: RuntimeKind::Antigravity,
+            name: "Antigravity".to_string(),
+            available: true,
+            logged_in: false,
+            adapter_ready: false,
+            path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
+            version: None,
+            detail: format!("找到 ACP 入口，但探测失败：{error:#}"),
+            models: fallback,
+            capabilities: RuntimeCapabilities::default(),
+        },
     }
 }

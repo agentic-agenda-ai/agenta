@@ -1,33 +1,35 @@
 # M0 runtime capability matrix
 
-- Date: 2026-11-30
+- Date: 2026-12-01
 - Host: macOS arm64
 - Codex: `codex-cli 0.172.0`, logged in with ChatGPT
-- DSH: `0.2.2-rc.1`, installed and logged in
-- Antigravity: app found, `language_server` binary found
+- DSH: `0.2.2-rc.1`, installed and logged in; ACP verified end-to-end
+- Antigravity: app found, `language_server` binary found; no ACP endpoint
 - Fake: built into agentad
 
 This is the current **implementation** state, not a claim that M0 is complete.
-M0 still needs the DSH and Antigravity ACP adapters and the `lark-cli` path.
+M0 now has a working DSH ACP adapter. Antigravity is wired to an optional ACP
+bridge, but the shipped app does not expose one.
 
 ## Matrix
 
-| Capability | Codex (app-server) | DSH (ACP) | Antigravity (ACP) | Fake |
+| Capability | Codex (app-server) | DSH (ACP) | Antigravity (ACP bridge) | Fake |
 |---|---|---|---|---|
-| Transport | JSON-RPC over stdio | ACP over stdio (planned) | ACP over stdio (planned) | In-process script |
-| Detected | yes | yes | yes | yes |
+| Transport | JSON-RPC over stdio | ACP over stdio | ACP over stdio via external bridge | In-process script |
+| Detected | yes | yes | yes (app only) | yes |
 | Logged in | yes | yes | no | n/a |
-| Adapter ready | **yes** | **no** | **no** | **yes** |
-| Models listed | 10 | 1 | 1 | 2 |
-| Streaming text | yes | not wired | not wired | yes |
-| Plan events | yes | not wired | not wired | yes |
-| Command approval | yes | not wired | not wired | yes |
-| File-change approval | yes | not wired | not wired | yes |
-| Interrupt | yes | not wired | not wired | yes |
-| Resume thread | protocol supports; app not wired | unknown | unknown | n/a |
-| File change events | yes (`fileChange`) | unknown | unknown | yes |
-| MCP tool events | yes | unknown | unknown | no |
-| Worktree execution | yes | n/a | n/a | yes (scratch) |
+| Adapter ready | **yes** | **yes** | **no** | **yes** |
+| Models listed | 2 | 1 (from `session/new`) | 1 fallback | 2 |
+| Streaming text | yes | yes | not verified | yes |
+| Plan events | yes | no (DSH does not emit a plan) | not verified | yes |
+| Command approval | yes | yes | not verified | yes |
+| File-change approval | yes | yes | not verified | yes |
+| Interrupt | yes | yes (`session/cancel`) | not verified | yes |
+| Resume thread | protocol supports; app not wired | protocol supports; app not wired | unknown | n/a |
+| File change events | yes (`fileChange`) | yes (`diff` tool content) | not verified | yes |
+| Tool events | yes | yes (`tool_call` / `tool_call_update`) | not verified | yes |
+| MCP tool events | yes | yes (ACP `mcpCapabilities.http`) | not verified | no |
+| Worktree execution | yes | yes | n/a | yes (scratch) |
 
 ## Codex notes
 
@@ -50,18 +52,41 @@ this may not trigger; the approval path is still valid and tested.
 
 ## DSH notes
 
-- `dsh acp` is the intended transport.
-- Current detection only reports the binary, version, login state, and a model.
-- `adapter_ready=false` so the UI disables it in onboarding and settings.
-- Next step: implement the ACP client (initialize, session/new, prompt,
-  request_permission, cancel) and map its events to `SessionEvent`.
+Validated end-to-end on 2026-12-01 through `agentad`:
+
+1. `initialize` with `protocolVersion=1`, no client fs/terminal capabilities.
+2. `session/new` with the session worktree as `cwd`; DSH returns `sessionId`
+   and `configOptions` for model + reasoning effort.
+3. `session/set_config_option` selects the agent's model and effort. The
+   adapter matches model ids by normalized substring, so
+   `deepseek-v4.1-flash` matches DSH's longer provider-qualified value.
+4. `session/prompt` streams `agent_message_chunk`, `agent_thought_chunk`,
+   `tool_call`, `tool_call_update`, `plan`, and `usage_update`.
+5. `session/request_permission` becomes an approval card. Accepting sends
+   `{"outcome":{"outcome":"selected","optionId":"allow-once"}}`.
+6. `session/cancel` requests an interrupt; the prompt resolves with
+   `stopReason="cancelled"` and the session becomes `interrupted`.
+7. `session/close` is sent on stop.
+
+DSH writes a composed `cordis.yml` into `$DSH_HOME/profiles/acp` on boot. To
+avoid mutating `~/.dsh`, the adapter prepares an Agenta-owned DSH home under
+`<AGENTA_HOME>/runtimes/dsh-home`, copies the profile package files, and
+symlinks `.credentials.yaml` / `.anonymous-user-id` / `settings.yaml`.
+
+Observed environment quirk: DSH's own `workspace-write` sandbox backend is not
+usable in this development shell, so it asks to escalate to `danger-full-access`
+and every command surfaces an approval. The approval path works; on a normal
+Mac the sandbox may be available and fewer approvals will appear.
 
 ## Antigravity notes
 
-- The app binary exists, but no ACP entry point was confirmed.
-- `logged_in=false`, `adapter_ready=false`.
-- Next step: locate/confirm the ACP entry and auth flow before writing the
-  adapter. Do not fake capability in the UI.
+- The shipped `language_server` is a Go LSP/agent server, not an ACP endpoint.
+  No ACP entry was found in the app bundle.
+- The adapter is wired but reports `adapter_ready=false` until the user supplies
+  a bridge: `AGENTA_ANTIGRAVITY_ACP_CMD` (a shell command) or an
+  `antigravity-acp` executable on `PATH`.
+- Once a bridge is supplied, detection runs the same ACP handshake and fills in
+  models/capabilities. Do not fake capability in the UI.
 
 ## Fake notes
 

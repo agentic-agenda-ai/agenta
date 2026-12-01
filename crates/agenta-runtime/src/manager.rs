@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
 
-use crate::{codex, fake};
+use crate::{acp, codex, fake};
 
 /// Everything a runtime needs to start one session.
 #[derive(Debug, Clone)]
@@ -17,6 +17,7 @@ pub struct RuntimeContext {
     pub workspace: Option<Workspace>,
     pub cwd: String,
     pub codex_home: PathBuf,
+    pub agenta_home: PathBuf,
 }
 
 #[derive(Debug)]
@@ -76,18 +77,11 @@ impl RuntimeManager {
                 agenta_protocol::RuntimeKind::Codex => {
                     codex::run(ctx.clone(), cmd_rx, event_tx.clone()).await
                 }
-                other => {
-                    let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
-                    event.text = Some(format!(
-                        "{} 适配器尚未接入。M0 会先补齐能力矩阵，再打开这个运行时。",
-                        other.display_name()
-                    ));
-                    let _ = event_tx.send(event);
-                    let mut status =
-                        SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
-                    status.status = Some("failed".to_string());
-                    let _ = event_tx.send(status);
-                    Ok(())
+                agenta_protocol::RuntimeKind::Dsh => {
+                    acp::run_dsh(ctx.clone(), cmd_rx, event_tx.clone()).await
+                }
+                agenta_protocol::RuntimeKind::Antigravity => {
+                    acp::run_antigravity(ctx.clone(), cmd_rx, event_tx.clone()).await
                 }
             };
             if let Err(error) = result {
