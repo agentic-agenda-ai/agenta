@@ -2429,6 +2429,72 @@ label.field-label {
   border-top: 1px solid #3a3a3f;
 }
 
+.skill-settings {
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.skill-picker,
+.skill-row-text {
+  display: grid;
+  gap: 6px;
+}
+
+.skill-row-text {
+  min-width: 0;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.skill-picker-list {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.skill-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.skill-row + .skill-row {
+  border-top: 1px solid var(--border);
+}
+
+.skill-row .toggle-switch {
+  flex-shrink: 0;
+}
+
+.skill-note {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.skill-heading,
+.skill-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.skill-heading h3 {
+  margin: 0;
+}
+
+.skill-summary {
+  margin: 8px 0 0;
+}
+
 .inbox-list-header,
 .inbox-detail-toolbar {
   align-items: center;

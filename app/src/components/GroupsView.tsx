@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { CreateGroupParams, Group, UpdateGroupParams } from "../protocol";
 import { useApp } from "../state";
 import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
+import { SkillPicker } from "./SkillPicker";
 import { Avatar, EmptyState, Modal } from "./ui";
 
 export function GroupsView() {
@@ -223,7 +224,7 @@ function GroupFormModal({
       .filter((membership) => membership.groupId === group?.id)
       .map((membership) => membership.agentId),
   );
-  const [skills, setSkills] = useState(group?.grantedSkills.join(", ") ?? "");
+  const [skills, setSkills] = useState<string[]>(group?.grantedSkills ?? []);
   const [workspaceIds, setWorkspaceIds] = useState<string[]>(
     group?.allowedWorkspaceIds ?? [],
   );
@@ -251,10 +252,7 @@ function GroupFormModal({
         description: description.trim(),
         leadAgentId: leadId,
         memberIds: memberIds.filter((id) => id !== leadId),
-        grantedSkills: skills
-          .split(/[,，\s]+/)
-          .map((entry) => entry.trim())
-          .filter(Boolean),
+        grantedSkills: skills,
         allowedWorkspaceIds: workspaceIds,
       };
       const saved = group
@@ -322,8 +320,8 @@ function GroupFormModal({
         />
       </div>
       <div>
-        <div className="field-label">授予的技能（逗号分隔）</div>
-        <input className="text-input" value={skills} onChange={(event) => setSkills(event.target.value)} placeholder="lark-doc, inference-opt" />
+        <div className="field-label" id="group-skills-label">授予的技能</div>
+        <SkillPicker value={skills} onChange={setSkills} labelledBy="group-skills-label" />
       </div>
       {workspaces.length > 0 ? (
         <div>
