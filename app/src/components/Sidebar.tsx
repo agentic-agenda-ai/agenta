@@ -168,6 +168,7 @@ export function Sidebar({
     { kind: "workspace", label: "工作区", icon: "folder", entries: bootstrap.workspaces },
     { kind: "group", label: "小组", icon: "team", entries: bootstrap.groups },
   ] as const;
+  const showMachines = !connected || bootstrap.machines.some((machine) => !machine.isLocal);
 
   return (
     <aside className="sidebar">
@@ -209,26 +210,32 @@ export function Sidebar({
           );
         })}
       </nav>}
-      <div className="side-foot">
-        <div className="side-machines">
-          {bootstrap.machines.map((machine) => {
-            const online = machine.isLocal ? connected : machine.status === "online";
-            const status = `${machine.name} · ${online ? "在线" : "离线"}`;
-            return (
-              <div className="machine-row" key={machine.id} title={status}>
-                <span className={online ? "dot" : "dot offline"} aria-hidden="true" />
-                <span className="side-label">{online ? machine.name : status}</span>
-              </div>
-            );
-          })}
+      {!settingsMenu || showMachines ? (
+        <div className="side-foot">
+          {!settingsMenu ? (
+            <button className="side-settings" onClick={() => onOpenSettings()}>
+              <span className="side-icon" data-icon="settings" aria-hidden="true" />
+              设置
+            </button>
+          ) : null}
+          {showMachines ? (
+            <div className="side-machines">
+              {bootstrap.machines.map((machine) => {
+                const online = machine.isLocal ? connected : machine.status === "online";
+                const status = online ? "在线" : machine.isLocal ? "未连接" : "离线";
+                const description = machine.name + " · " + status;
+                const label = online ? machine.name : machine.isLocal ? status : description;
+                return (
+                  <div className="machine-row" key={machine.id} title={description}>
+                    <span className={online ? "dot" : "dot offline"} aria-hidden="true" />
+                    <span className="side-label">{label}</span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
-        {!settingsMenu ? (
-          <button className="side-settings" onClick={() => onOpenSettings()}>
-            <span className="side-icon" data-icon="settings" aria-hidden="true" />
-            设置
-          </button>
-        ) : null}
-      </div>
+      ) : null}
     </aside>
   );
 }
