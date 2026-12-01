@@ -90,7 +90,7 @@ IPC bridge, so restarting the daemon does not require restarting the window.
 
 ## UI conventions
 
-- Dark theme only for now. Use the CSS variables in `app/src/styles.css`
+- Light and dark themes share the CSS variables in `app/src/styles.css`
   (`--bg`, `--panel`, `--border`, `--text`, `--muted`, `--accent`, etc.).
 - Layout: 218px sidebar / 372px list / flexible detail / 350px inspector.
   The inspector hides below 1280px; the sidebar narrows below 1020px.

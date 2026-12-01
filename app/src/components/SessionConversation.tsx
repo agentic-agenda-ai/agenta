@@ -1,6 +1,8 @@
+import { t } from "../lib/i18n";
 import { useMemo, useState, type Ref, type UIEventHandler } from "react";
 import type { SessionEvent } from "../protocol";
 import { clockTime } from "../lib/format";
+import { interfaceLanguage } from "../lib/preferences";
 import { buildTimeline, type TimelineEntry } from "../lib/timeline";
 import { Markdown } from "./Markdown";
 
@@ -19,9 +21,10 @@ export function SessionConversation(props: SessionConversationProps) {
 
 function ConversationLog({ events, logRef, onScroll }: SessionConversationProps) {
   const [showExecution, setShowExecution] = useState(false);
+  const language = interfaceLanguage();
   const timeline = useMemo(
     () => buildTimeline(events ?? emptyEvents, showExecution ? "execution" : "conversation"),
-    [events, showExecution],
+    [events, showExecution, language],
   );
 
   return (
@@ -33,14 +36,14 @@ function ConversationLog({ events, logRef, onScroll }: SessionConversationProps)
           aria-expanded={showExecution}
           onClick={() => setShowExecution((current) => !current)}
         >
-          执行记录<span aria-hidden="true">{showExecution ? " ▾" : " ▸"}</span>
+          {t("执行记录")}<span aria-hidden="true">{showExecution ? " ▾" : " ▸"}</span>
         </button>
       </div>
       <div className="event-log" ref={logRef} onScroll={onScroll}>
         {timeline.map((entry, index) => <TimelineRow key={index} entry={entry} />)}
         {timeline.length === 0 ? (
           <div className="event dim">
-            {!events ? "正在读取会话…" : showExecution ? "还没有执行记录。" : "还没有对话。"}
+            {!events ? t("正在读取会话…") : showExecution ? t("还没有执行记录。") : t("还没有对话。")}
           </div>
         ) : null}
       </div>

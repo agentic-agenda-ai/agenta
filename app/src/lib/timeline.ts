@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type { ApprovalRequest, SessionEvent } from "../protocol";
 import { sessionStatusLabel } from "./format";
 
@@ -178,7 +179,7 @@ export function buildTimeline(
         const decision = String(data.decision ?? event.status ?? "");
         entries.push({
           kind: "notice",
-          text: decision === "accept" || decision === "approved" ? "已批准" : "已拒绝",
+          text: decision === "accept" || decision === "approved" ? t("已批准") : t("已拒绝"),
           at,
         });
         break;
@@ -186,27 +187,27 @@ export function buildTimeline(
       case "status": {
         const status = event.status as keyof typeof sessionStatusLabel;
         if (status && sessionStatusLabel[status]) {
-          entries.push({ kind: "status", text: sessionStatusLabel[status], at });
+          entries.push({ kind: "status", text: t(sessionStatusLabel[status]), at });
         }
         break;
       }
       case "turn_started":
-        entries.push({ kind: "status", text: "开始处理", at });
+        entries.push({ kind: "status", text: t("开始处理"), at });
         break;
       case "turn_completed":
         entries.push({
           kind: "status",
           text:
             event.status === "interrupted"
-              ? "已打断"
+              ? t("已打断")
               : event.status === "failed"
-                ? "回合失败"
-                : "回合结束",
+                ? t("回合失败")
+                : t("回合结束"),
           at,
         });
         break;
       case "error":
-        entries.push({ kind: "error", text: event.text ?? "未知错误", at });
+        entries.push({ kind: "error", text: event.text ?? t("未知错误"), at });
         break;
       case "notice":
         entries.push({ kind: "notice", text: event.text ?? "", at });

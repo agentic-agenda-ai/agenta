@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useEffect, useMemo, useState } from "react";
 import type { Effort, RuntimeInfo, RuntimeKind } from "../protocol";
 import { effortLabel, runtimeLabel } from "../lib/format";
@@ -17,7 +18,7 @@ export function Onboarding() {
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<Effort>("medium");
   const [workingDir, setWorkingDir] = useState("");
-  const [agentName, setAgentName] = useState("助手");
+  const [agentName, setAgentName] = useState(t("助手"));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,7 +50,7 @@ export function Onboarding() {
         model,
         effort,
         workingDir: workingDir.trim() || null,
-        agentName: agentName.trim() || "助手",
+        agentName: agentName.trim() || t("助手"),
       });
       await refresh();
     } catch (cause) {
@@ -65,10 +66,10 @@ export function Onboarding() {
   }
 
   function runtimeStatus(runtime: RuntimeInfo) {
-    if (!runtime.available) return "未安装";
-    if (!runtime.adapterReady) return "待接入";
-    if (runtime.kind === "fake") return "可用";
-    return runtime.loggedIn ? "已登录" : "未登录";
+    if (!runtime.available) return t("未安装");
+    if (!runtime.adapterReady) return t("待接入");
+    if (runtime.kind === "fake") return t("可用");
+    return runtime.loggedIn ? t("已登录") : t("未登录");
   }
 
   return (
@@ -79,12 +80,12 @@ export function Onboarding() {
           <i />
         </div>
         <div className="onboarding-head">
-          <h1>欢迎使用 Agenta</h1>
-          <p>先配一个默认 Agent，它会帮你对话、分拣 Todo、干活。其他的以后再配。</p>
+          <h1>{t("欢迎使用 Agenta")}</h1>
+          <p>{t("先配一个默认 Agent，它会帮你对话、分拣 Todo、干活。其他的以后再配。")}</p>
         </div>
         <div className="onboarding-body">
           <div>
-            <div className="field-label" id="onboarding-runtime-label">运行时（已自动检测本机）</div>
+            <div className="field-label" id="onboarding-runtime-label">{t("运行时（已自动检测本机）")}</div>
             <ChoiceSelect
               aria-labelledby="onboarding-runtime-label"
               value={kind}
@@ -101,19 +102,19 @@ export function Onboarding() {
                 style={{ marginTop: 6, overflowWrap: "anywhere" }}
                 title={selected.detail}
               >
-                {selected.kind === "fake" ? "本地演示，不消耗 token" : selected.path || selected.detail}
+                {selected.kind === "fake" ? t("本地演示，不消耗 token") : selected.path || selected.detail}
               </div>
             ) : null}
             {ready.length === 0 ? (
-              <div className="what-box" style={{ marginTop: 8, color: "#ffb340" }}>
-                没有可用的运行时。请安装并登录 Codex，或先使用 Fake 运行时体验。
+              <div className="what-box" style={{ marginTop: 8, color: "var(--text-warning)" }}>
+                {t("没有可用的运行时。请安装并登录 Codex，或先使用 Fake 运行时体验。")}
               </div>
             ) : null}
           </div>
 
           <div className="row-2">
             <div>
-              <div className="field-label" id="onboarding-model-label">模型</div>
+              <div className="field-label" id="onboarding-model-label">{t("模型")}</div>
               {selected && selected.models.length > 0 ? (
                 <ChoiceSelect
                   aria-labelledby="onboarding-model-label"
@@ -127,23 +128,23 @@ export function Onboarding() {
                   className="text-input"
                   value={model}
                   onChange={(event) => setModel(event.target.value)}
-                  placeholder="模型 ID"
+                  placeholder={t("模型 ID")}
                 />
               )}
             </div>
             <div>
-              <div className="field-label" id="onboarding-effort-label">思考强度</div>
+              <div className="field-label" id="onboarding-effort-label">{t("思考强度")}</div>
               <ChoiceSelect
                 aria-labelledby="onboarding-effort-label"
                 value={effort}
-                options={effortOptions.map((value) => ({ value, label: effortLabel[value] }))}
+                options={effortOptions.map((value) => ({ value, label: t(effortLabel[value]) }))}
                 onChange={setEffort}
               />
             </div>
           </div>
 
           <div>
-            <div className="field-label">默认工作目录（可选）</div>
+            <div className="field-label">{t("默认工作目录（可选）")}</div>
             <div style={{ display: "flex", gap: 8 }}>
               <input
                 className="text-input"
@@ -152,46 +153,46 @@ export function Onboarding() {
                 placeholder="~/Documents/projects/..."
               />
               <button className="ghost-button" onClick={pickDirectory} type="button">
-                选择…
+                {t("选择…")}
               </button>
             </div>
           </div>
 
           <div>
-            <div className="field-label">Agent 名称</div>
+            <div className="field-label">{t("Agent 名称")}</div>
             <input
               className="text-input"
               value={agentName}
               onChange={(event) => setAgentName(event.target.value)}
-              placeholder="助手"
+              placeholder={t("助手")}
             />
           </div>
 
           <div className="what-box">
-            完成后会自动创建：
-            <br />· <b>Agent「{agentName || "助手"}」</b>：使用 {runtimeLabel[kind]} · {model || "模型"}
-            <br />· <b>小组「默认组」</b>：{agentName || "助手"} 当组长
-            <br />· <b>路由</b>：由 {agentName || "助手"} 负责分拣
+            {t("完成后会自动创建：")}
+            <br />· <b>Agent「{agentName || t("助手")}」</b>{t("：使用") + " "} {runtimeLabel[kind]} · {model || t("模型")}
+            <br />· <b>{t("小组「默认组」")}</b>：{agentName || t("助手")} {" " + t("当组长")}
+            <br />· <b>{t("路由")}</b>{t("：由") + " "} {agentName || t("助手")} {" " + t("负责分拣")}
             <br />
-            <span style={{ color: "#8a8a90" }}>
-              之后可以在 设置 › Agent / 小组 / 路由 里分别改
+            <span style={{ color: "var(--muted)" }}>
+              {t("之后可以在 设置 › Agent / 小组 / 路由 里分别改")}
             </span>
           </div>
 
           {error ? (
-            <div className="what-box" style={{ color: "#ff8a84" }}>
+            <div className="what-box" style={{ color: "var(--text-danger)" }}>
               {error}
             </div>
           ) : null}
         </div>
         <div className="onboarding-foot">
-          <span className="hint">也可以从模板开始 ›</span>
+          <span className="hint">{t("也可以从模板开始 ›")}</span>
           <button
             className="primary-button"
             disabled={!canSubmit || submitting}
             onClick={submit}
           >
-            {submitting ? "正在创建…" : "开始使用"}
+            {submitting ? t("正在创建…") : t("开始使用")}
           </button>
         </div>
       </div>

@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { Bootstrap } from "../protocol";
 import type { TodoShortcut, View } from "../types";
@@ -81,7 +82,7 @@ function SidebarEntry({
     }
   }
 
-  const label = name + "的更多操作";
+  const label = name + t("的更多操作");
   return (
     <div
       className="side-entry"
@@ -131,14 +132,14 @@ function SidebarEntry({
           closeMenu();
           onPin();
         }}>
-          {pinned ? "取消置顶" : "置顶"}
+          {pinned ? t("取消置顶") : t("置顶")}
         </button>
         {workspacePath && window.agenta?.openPath ? (
           <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
             closeMenu();
             void window.agenta?.openPath(workspacePath);
           }}>
-            在 Finder 中打开
+            {t("在 Finder 中打开")}
           </button>
         ) : null}
       </div>
@@ -165,20 +166,20 @@ export function Sidebar({
   onOpenSettings: () => void;
 }) {
   const sections = [
-    { kind: "workspace", label: "工作区", icon: "folder", entries: bootstrap.workspaces },
-    { kind: "group", label: "小组", icon: "team", entries: bootstrap.groups },
+    { kind: "workspace", label: t("工作区"), icon: "folder", entries: bootstrap.workspaces },
+    { kind: "group", label: t("小组"), icon: "team", entries: bootstrap.groups },
   ] as const;
   const showMachines = !connected || bootstrap.machines.some((machine) => !machine.isLocal);
 
   return (
     <aside className="sidebar">
-      {settingsMenu ?? <nav className="side-nav" aria-label="主导航">
+      {settingsMenu ?? <nav className="side-nav" aria-label={t("主导航")}>
         <div className="side-links">
-          <SideLink label="收件箱" icon="inbox" active={view === "inbox"} count={inboxCount}
+          <SideLink label={t("收件箱")} icon="inbox" active={view === "inbox"} count={inboxCount}
             onClick={() => onView("inbox")} />
-          <SideLink label="需要我" icon="attention" active={view === "needs_me"} count={needsMeCount}
+          <SideLink label={t("需要我")} icon="attention" active={view === "needs_me"} count={needsMeCount}
             onClick={() => onView("needs_me")} />
-          <SideLink label="全部 Todo" icon="tasks" active={view === "all" && !scope}
+          <SideLink label={t("全部 Todo")} icon="tasks" active={view === "all" && !scope}
             onClick={() => onView("all")} />
         </div>
         {sections.map(({ kind, label, icon, entries }) => {
@@ -188,8 +189,8 @@ export function Sidebar({
             <section className="side-collection" key={kind} aria-label={label}>
               <header className="side-section">
                 <span>{label}</span>
-                <button className="side-manage" aria-label={"管理" + label} onClick={() => onManage(kind)}>
-                  管理
+                <button className="side-manage" aria-label={t("管理{0}", label)} onClick={() => onManage(kind)}>
+                  {t("管理")}
                 </button>
               </header>
               <div className="side-links">
@@ -215,14 +216,14 @@ export function Sidebar({
           {!settingsMenu ? (
             <button className="side-settings" onClick={() => onOpenSettings()}>
               <span className="side-icon" data-icon="settings" aria-hidden="true" />
-              设置
+              {t("设置")}
             </button>
           ) : null}
           {showMachines ? (
             <div className="side-machines">
               {bootstrap.machines.map((machine) => {
                 const online = machine.isLocal ? connected : machine.status === "online";
-                const status = online ? "在线" : machine.isLocal ? "未连接" : "离线";
+                const status = online ? t("在线") : machine.isLocal ? t("未连接") : t("离线");
                 const description = machine.name + " · " + status;
                 const label = online ? machine.name : machine.isLocal ? status : description;
                 return (

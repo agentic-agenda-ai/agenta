@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import type { Agent, Bootstrap, Session, SessionEvent, Todo } from "../protocol";
 import { SessionConversation } from "./SessionConversation";
 import {
@@ -50,13 +51,13 @@ export function SessionInspector({
               {agent.name}
             </span>
           ) : (
-            "会话"
+            t("会话")
           )}
         </div>
         <div className="sub">
           {session
-            ? `${runtimeLabel[session.runtime]} · ${session.model} · ${effortLabel[session.effort]} · ${sessionStatusLabel[session.status]}`
-            : "还没有会话"}
+            ? `${runtimeLabel[session.runtime]} · ${session.model} · ${t(effortLabel[session.effort])} · ${t(sessionStatusLabel[session.status])}`
+            : t("还没有会话")}
         </div>
         {session?.worktreePath ? (
           <div className="sub" title={session.worktreePath}>
@@ -77,11 +78,11 @@ export function SessionInspector({
               title={entry.title}
             >
               <Avatar name={entryAgent?.name ?? "A"} color={entryAgent?.color} />
-              {sessionStatusLabel[entry.status]}
+              {t(sessionStatusLabel[entry.status])}
             </button>
           );
         })}
-        <button className="session-tab" onClick={onNewSession} title="新会话">
+        <button className="session-tab" onClick={onNewSession} title={t("新会话")}>
           ＋
         </button>
       </div>
@@ -112,49 +113,49 @@ export function SessionInspector({
         <div className="event-log">
           <EmptyState
             icon="💬"
-            title="还没有会话"
+            title={t("还没有会话")}
             action={
               <button className="primary-button" onClick={onNewSession}>
-                开始会话
+                {t("开始会话")}
               </button>
             }
           >
-            开一个会话，让 Agent 在这个 Todo 的 worktree 里干活。
+            {t("开一个会话，让 Agent 在这个 Todo 的 worktree 里干活。")}
           </EmptyState>
         </div>
       )}
 
-      <div className="inspector-actions" role="group" aria-label="会话操作">
-        <button onClick={onComposeFocus}>插话</button>
+      <div className="inspector-actions" role="group" aria-label={t("会话操作")}>
+        <button onClick={onComposeFocus}>{t("插话")}</button>
         <button onClick={() => session && onInterrupt(session)} disabled={!session}>
-          打断
+          {t("打断")}
         </button>
         <button
           disabled={!session?.worktreePath}
-          title="打开工作目录"
+          title={t("打开工作目录")}
           onClick={() => {
             if (session?.worktreePath) void window.agenta?.openPath(session.worktreePath);
           }}
         >
-          工作目录
+          {t("工作目录")}
         </button>
         <button
           disabled={!session}
-          title="复制会话 ID"
+          title={t("复制会话 ID")}
           onClick={() => {
             if (session) void navigator.clipboard.writeText(session.id);
           }}
         >
-          复制 ID
+          {t("复制 ID")}
         </button>
         <button
           disabled={!session}
-          title="归档会话"
+          title={t("归档会话")}
           onClick={() => {
             if (session) onArchive(session);
           }}
         >
-          归档
+          {t("归档")}
         </button>
       </div>
     </aside>

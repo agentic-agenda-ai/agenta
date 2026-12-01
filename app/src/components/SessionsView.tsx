@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Session, Todo } from "../protocol";
 import { useApp } from "../state";
@@ -18,7 +19,7 @@ function SessionStatusChip({ session }: { session: Session }) {
         : session.status === "completed"
           ? "green"
           : "dim";
-  return <span className={`chip ${tone}`}>{sessionStatusLabel[session.status]}</span>;
+  return <span className={`chip ${tone}`}>{t(sessionStatusLabel[session.status])}</span>;
 }
 
 export function SessionsView({
@@ -67,7 +68,7 @@ export function SessionsView({
     try {
       const todo = await rpc<Todo>("session.promote", { sessionId: session.id });
       await refresh();
-      toast("已升级成 Todo", "success");
+      toast(t("已升级成 Todo"), "success");
       onOpenTodo(todo.id, session.id);
     } catch {
       // handled by rpc
@@ -96,31 +97,31 @@ export function SessionsView({
   return (
     <div className="page">
       <div className="page-header">
-        <h1>{mode === "running" ? "运行中的会话" : "独立会话"}</h1>
+        <h1>{mode === "running" ? t("运行中的会话") : t("独立会话")}</h1>
         <div className="spacer" />
-        <span className="chip dim">{sessions.length} 个会话</span>
+        <span className="chip dim">{sessions.length} {" " + t("个会话")}</span>
         {mode === "standalone" ? (
           <button className="primary-button" disabled={saving} onClick={() => void createSession()}>
-            新会话
+            {t("新会话")}
           </button>
         ) : null}
       </div>
       <div className="page-body">
         {sessions.length === 0 ? (
-          <EmptyState icon="💬" title={mode === "running" ? "没有运行中的会话" : "还没有独立会话"}>
-            {mode === "standalone" ? "点击「新会话」开始对话。" : null}
+          <EmptyState icon="💬" title={mode === "running" ? t("没有运行中的会话") : t("还没有独立会话")}>
+            {mode === "standalone" ? t("点击「新会话」开始对话。") : null}
           </EmptyState>
         ) : (
           <div className="card" style={{ padding: 0, overflow: "hidden" }}>
             <table className="table">
               <thead>
                 <tr>
-                  <th style={{ paddingLeft: 16 }}>状态</th>
-                  <th>会话</th>
+                  <th style={{ paddingLeft: 16 }}>{t("状态")}</th>
+                  <th>{t("会话")}</th>
                   <th>Agent</th>
-                  <th>运行时</th>
-                  <th>事件</th>
-                  <th>更新</th>
+                  <th>{t("运行时")}</th>
+                  <th>{t("事件")}</th>
+                  <th>{t("更新")}</th>
                   <th />
                 </tr>
               </thead>
@@ -134,10 +135,10 @@ export function SessionsView({
                         <SessionStatusChip session={session} />
                       </td>
                       <td>
-                        <div style={{ fontWeight: 600 }}>{session.title || "未命名会话"}</div>
+                        <div style={{ fontWeight: 600 }}>{session.title || t("未命名会话")}</div>
                         {mode === "running" ? (
-                          <div style={{ color: "var(--muted)", fontSize: 11 }}>
-                            {todo?.title ?? "独立会话"}
+                          <div style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+                            {todo?.title ?? t("独立会话")}
                           </div>
                         ) : null}
                       </td>
@@ -154,7 +155,7 @@ export function SessionsView({
                       <td style={{ color: "var(--muted)" }}>{relativeTime(session.updatedAt)}</td>
                       <td>
                         <button className="ghost-button" disabled={saving} onClick={() => openSession(session)}>
-                          打开
+                          {t("打开")}
                         </button>
                         {mode === "standalone" ? (
                           <button
@@ -162,7 +163,7 @@ export function SessionsView({
                             disabled={saving}
                             onClick={() => void promote(session)}
                           >
-                            升级成 Todo
+                            {t("升级成 Todo")}
                           </button>
                         ) : null}
                       </td>
@@ -239,21 +240,21 @@ function StandaloneChat({
     <div className="page">
       <div className="page-header">
         <button className="ghost-button" onClick={onBack}>
-          ← 会话列表
+          {t("← 会话列表")}
         </button>
         <div>
-          <h1>{session.title || "未命名会话"}</h1>
+          <h1>{session.title || t("未命名会话")}</h1>
           <p>{[agent?.name, runtimeLabel[session.runtime], session.model].filter(Boolean).join(" · ")}</p>
         </div>
         <div className="spacer" />
         <SessionStatusChip session={session} />
         {isActive(session) ? (
           <button className="ghost-button" disabled={controlling} onClick={() => void control("interrupt")}>
-            打断
+            {t("打断")}
           </button>
         ) : null}
         <button className="ghost-button" disabled={saving} onClick={onPromote}>
-          升级成 Todo
+          {t("升级成 Todo")}
         </button>
       </div>
       <div className="page-body" style={{ overflow: "hidden" }}>
@@ -287,7 +288,7 @@ function StandaloneChat({
         ) : null}
         <div className="compose">
           <textarea
-            aria-label="消息"
+            aria-label={t("消息")}
             value={text}
             readOnly={sending}
             onChange={(event) => setText(event.target.value)}
@@ -297,11 +298,11 @@ function StandaloneChat({
                 void send();
               }
             }}
-            placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"
+            placeholder={t("输入消息…（Enter 发送，Shift+Enter 换行）")}
             rows={2}
           />
           <button className="send-button" disabled={!text.trim() || sending} onClick={() => void send()}>
-            {sending ? "发送中" : "发送"}
+            {sending ? t("发送中") : t("发送")}
           </button>
         </div>
       </div>

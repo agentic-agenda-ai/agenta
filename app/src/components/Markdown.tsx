@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useState, type ReactNode } from "react";
 
 function inline(text: string): ReactNode[] {
@@ -26,7 +27,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
             });
           }}
         >
-          {copied ? "已复制" : "复制"}
+          {copied ? t("已复制") : t("复制")}
         </button>
       </div>
       <pre>

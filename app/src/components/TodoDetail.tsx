@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalRequest,
@@ -12,6 +13,7 @@ import type {
 import { useApp } from "../state";
 import {
   clockTime,
+  dateTime,
   dueLabel,
   effortLabel,
   priorityLabel,
@@ -114,7 +116,7 @@ export function TodoDetail({
         if (!cancelled) setDiff(result);
       })
       .catch((error: unknown) => {
-        if (!cancelled) setDiffError(error instanceof Error ? error.message : "读取变更失败");
+        if (!cancelled) setDiffError(error instanceof Error ? error.message : t("读取变更失败"));
       })
       .finally(() => {
         if (!cancelled) setDiffLoading(false);
@@ -135,7 +137,7 @@ export function TodoDetail({
       const session = await rpc<Session>("session.create", { todoId: todo.id });
       onSessionCreated(session);
       setTab("sessions");
-      toast("会话已创建", "success");
+      toast(t("会话已创建"), "success");
     } catch {
       // handled by rpc
     }
@@ -180,7 +182,7 @@ export function TodoDetail({
     try {
       await rpc("todo.complete", { id: todo.id, done });
       await refresh();
-      toast(done ? "已标记完成" : "已重新打开", "success");
+      toast(done ? t("已标记完成") : t("已重新打开"), "success");
     } catch {
       // handled by rpc
     }
@@ -210,7 +212,7 @@ export function TodoDetail({
         tags: null,
       });
       await refresh();
-      toast("已归档", "success");
+      toast(t("已归档"), "success");
     } catch {
       // handled by rpc
     }
@@ -259,15 +261,15 @@ export function TodoDetail({
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={title}>{title}</h1>
           <button className="ghost-button" onClick={() => setEditing(true)}>
-            编辑
+            {t("编辑")}
           </button>
         </div>
         <div className="detail-meta">
           <span className={`chip ${todo.status === "needs_me" ? "orange" : todo.status === "done" ? "green" : "blue"}`}>
-            {todoStatusLabel[todo.status]}
+            {t(todoStatusLabel[todo.status])}
           </span>
-          <span className="chip">{priorityLabel[todo.priority]}</span>
-          <span className="chip dim">{quadrantLabel[todo.quadrant]}</span>
+          <span className="chip">{t(priorityLabel[todo.priority])}</span>
+          <span className="chip dim">{t(quadrantLabel[todo.quadrant])}</span>
           {group ? (
             <span className="chip dim">
               {group.emoji} {group.name}
@@ -278,7 +280,7 @@ export function TodoDetail({
               <Avatar name={assignee.name} color={assignee.color} /> {assignee.name}
             </span>
           ) : null}
-          {todo.dueAt ? <span className="chip orange">截止 {dueLabel(todo.dueAt)}</span> : null}
+          {todo.dueAt ? <span className="chip orange">{t("截止") + " "} {dueLabel(todo.dueAt)}</span> : null}
           {workspaces.map((workspace) => (
             <span className="chip dim" key={workspace.id}>
               ⌥ {workspace.name}
@@ -290,16 +292,16 @@ export function TodoDetail({
 
       <div className="tabs">
         <button className={`tab${tab === "overview" ? " active" : ""}`} onClick={() => setTab("overview")}>
-          概览
+          {t("概览")}
         </button>
         <button className={`tab${tab === "plan" ? " active" : ""}`} onClick={() => setTab("plan")}>
-          计划 {todo.plan.length > 0 ? `· ${todo.plan.length}` : ""}
+          {t("计划") + " "} {todo.plan.length > 0 ? `· ${todo.plan.length}` : ""}
         </button>
         <button className={`tab${tab === "sessions" ? " active" : ""}`} onClick={() => setTab("sessions")}>
-          会话 {sessions.length > 0 ? `· ${sessions.length}` : ""}
+          {t("会话") + " "} {sessions.length > 0 ? `· ${sessions.length}` : ""}
         </button>
         <button className={`tab${tab === "diff" ? " active" : ""}`} onClick={() => setTab("diff")}>
-          变更 {diff?.hasChanges ? "·" : ""}
+          {t("变更") + " "} {diff?.hasChanges ? "·" : ""}
         </button>
       </div>
 
@@ -329,57 +331,57 @@ export function TodoDetail({
           <>
             <div className="card todo-overview-content">
               <section>
-                <h3>描述</h3>
+                <h3>{t("描述")}</h3>
                 <div className="todo-field-content">
-                  {todo.description || "还没有描述。点右上角「编辑」补上背景和约束。"}
+                  {todo.description || t("还没有描述。点右上角「编辑」补上背景和约束。")}
                 </div>
               </section>
               {todo.doneWhen ? (
                 <section>
-                  <h3>完成标准</h3>
+                  <h3>{t("完成标准")}</h3>
                   <div className="todo-field-content">{todo.doneWhen}</div>
                 </section>
               ) : null}
               {showFullTitle ? (
                 <details className="todo-full-title">
-                  <summary>完整标题</summary>
+                  <summary>{t("完整标题")}</summary>
                   <div className="todo-field-content">{todo.title}</div>
                 </details>
               ) : null}
             </div>
             <div className="card">
-              <h3>属性</h3>
+              <h3>{t("属性")}</h3>
               <div className="kv">
-                <span className="k">状态</span>
-                <span>{todoStatusLabel[todo.status]}</span>
-                <span className="k">优先级</span>
-                <span>{priorityLabel[todo.priority]}</span>
-                <span className="k">象限</span>
-                <span>{quadrantLabel[todo.quadrant]}</span>
-                <span className="k">小组</span>
-                <span>{group ? `${group.emoji} ${group.name}` : "未分配"}</span>
-                <span className="k">执行 Agent</span>
-                <span>{assignee ? assignee.name : "由组长决定"}</span>
-                <span className="k">工作区</span>
-                <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : "临时目录"}</span>
-                <span className="k">来源</span>
+                <span className="k">{t("状态")}</span>
+                <span>{t(todoStatusLabel[todo.status])}</span>
+                <span className="k">{t("优先级")}</span>
+                <span>{t(priorityLabel[todo.priority])}</span>
+                <span className="k">{t("象限")}</span>
+                <span>{t(quadrantLabel[todo.quadrant])}</span>
+                <span className="k">{t("小组")}</span>
+                <span>{group ? `${group.emoji} ${group.name}` : t("未分配")}</span>
+                <span className="k">{t("执行 Agent")}</span>
+                <span>{assignee ? assignee.name : t("由组长决定")}</span>
+                <span className="k">{t("工作区")}</span>
+                <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("临时目录")}</span>
+                <span className="k">{t("来源")}</span>
                 <span>{sourceLabel(todo.source)}</span>
-                <span className="k">创建时间</span>
-                <span>{new Date(todo.createdAt).toLocaleString("zh-CN")}</span>
+                <span className="k">{t("创建时间")}</span>
+                <span>{dateTime(todo.createdAt)}</span>
               </div>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <button className="primary-button" onClick={() => void startSession()}>
-                {sessions.length > 0 ? "新开一个会话" : "开始处理"}
+                {sessions.length > 0 ? t("新开一个会话") : t("开始处理")}
               </button>
               <button className="ghost-button" onClick={() => void setDone(todo.status !== "done")}>
-                {todo.status === "done" ? "重新打开" : "标记完成"}
+                {todo.status === "done" ? t("重新打开") : t("标记完成")}
               </button>
               <button className="ghost-button" onClick={() => setTab("plan")}>
-                查看计划
+                {t("查看计划")}
               </button>
               <button className="ghost-button danger" onClick={() => void archive()}>
-                归档
+                {t("归档")}
               </button>
             </div>
           </>
@@ -390,21 +392,21 @@ export function TodoDetail({
             {todo.plan.length === 0 ? (
               <EmptyState
                 icon="🧭"
-                title="还没有计划"
+                title={t("还没有计划")}
                 action={
                   <button
                     className="primary-button"
                     onClick={() => {
-                      setText("先帮我拆一下计划，按步骤列出，不要直接改代码。");
+                      setText(t("先帮我拆一下计划，按步骤列出，不要直接改代码。"));
                       setTab("sessions");
                       composeRef.current?.focus();
                     }}
                   >
-                    让 Agent 拆计划
+                    {t("让 Agent 拆计划")}
                   </button>
                 }
               >
-                开一个会话，让 Agent 先只读分析、拆出可验证的步骤。
+                {t("开一个会话，让 Agent 先只读分析、拆出可验证的步骤。")}
               </EmptyState>
             ) : (
               todo.plan.map((step) => {
@@ -419,7 +421,7 @@ export function TodoDetail({
                       <b>{step.title}</b>
                       {step.detail ? <div className="step-sub">{step.detail}</div> : null}
                       <div className="step-sub">
-                        <span>{step.status === "done" ? "完成" : step.status === "running" ? "进行中" : step.status === "blocked" ? "阻塞" : step.status === "failed" ? "失败" : "待开始"}</span>
+                        <span>{step.status === "done" ? t("完成") : step.status === "running" ? t("进行中") : step.status === "blocked" ? t("阻塞") : step.status === "failed" ? t("失败") : t("待开始")}</span>
                         {step.agentId ? (
                           <span>
                             · {bootstrap?.agents.find((agent) => agent.id === step.agentId)?.name ?? step.agentId}
@@ -442,14 +444,14 @@ export function TodoDetail({
             {sessions.length === 0 ? (
               <EmptyState
                 icon="💬"
-                title="还没有会话"
+                title={t("还没有会话")}
                 action={
                   <button className="primary-button" onClick={() => void startSession()}>
-                    开始会话
+                    {t("开始会话")}
                   </button>
                 }
               >
-                会话会绑定这个 Todo 的 worktree，右侧能看到工具调用和审批。
+                {t("会话会绑定这个 Todo 的 worktree，右侧能看到工具调用和审批。")}
               </EmptyState>
             ) : (
               sessions.map((session) => {
@@ -471,14 +473,14 @@ export function TodoDetail({
                     <div className="step-main">
                       <b>
                         {agent ? `${agent.name} · ` : ""}
-                        {session.title || "未命名会话"}
+                        {session.title || t("未命名会话")}
                       </b>
                       <div className="step-sub">
                         <span>{runtimeLabel[session.runtime]}</span>
                         <span>· {session.model}</span>
-                        <span>· {effortLabel[session.effort]}</span>
-                        <span>· {sessionStatusLabel[session.status]}</span>
-                        <span>· {session.eventCount} 条事件</span>
+                        <span>· {t(effortLabel[session.effort])}</span>
+                        <span>· {t(sessionStatusLabel[session.status])}</span>
+                        <span>· {session.eventCount} {" " + t("条事件")}</span>
                       </div>
                       {session.worktreePath ? (
                         <div className="step-sub" title={session.worktreePath}>
@@ -496,7 +498,7 @@ export function TodoDetail({
                 <SessionConversation sessionId={activeSession.id} events={events} />
                 <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
                   <button className="ghost-button" onClick={() => void interrupt()}>
-                    打断
+                    {t("打断")}
                   </button>
                   <button
                     className="ghost-button"
@@ -507,7 +509,7 @@ export function TodoDetail({
                       }
                     }}
                   >
-                    打开 worktree
+                    {t("打开 worktree")}
                   </button>
                 </div>
               </div>
@@ -518,38 +520,38 @@ export function TodoDetail({
         {tab === "diff" ? (
           <>
             {!activeSession ? (
-              <EmptyState icon="🌿" title="还没有会话">
-                先开一个会话，Agent 的改动会出现在这里。
+              <EmptyState icon="🌿" title={t("还没有会话")}>
+                {t("先开一个会话，Agent 的改动会出现在这里。")}
               </EmptyState>
             ) : !activeSession.worktreePath ? (
-              <EmptyState icon="📁" title="这个会话没有独立工作目录">
-                临时目录或非 git 工作区不支持 diff 合并。
+              <EmptyState icon="📁" title={t("这个会话没有独立工作目录")}>
+                {t("临时目录或非 git 工作区不支持 diff 合并。")}
               </EmptyState>
             ) : diffLoading ? (
-              <div className="card" style={{ color: "#9a9aa0" }}>读取变更…</div>
+              <div className="card" style={{ color: "var(--muted)" }}>{t("读取变更…")}</div>
             ) : diffError ? (
               <div className="card" style={{ color: "var(--red)" }}>{diffError}</div>
             ) : diff ? (
               <>
                 <div className="card">
-                  <h3>工作区</h3>
+                  <h3>{t("工作区")}</h3>
                   <div className="kv">
-                    <span className="k">分支</span>
+                    <span className="k">{t("分支")}</span>
                     <span>{diff.branch ?? "—"}</span>
-                    <span className="k">基线</span>
+                    <span className="k">{t("基线")}</span>
                     <span>{diff.baseBranch ?? "—"}</span>
-                    <span className="k">远端</span>
+                    <span className="k">{t("远端")}</span>
                     <span title={diff.remote ?? undefined}>
                       {diff.remote
-                        ? `${diff.github ? "GitHub" : "其他远端"} · ${diff.ghAvailable ? "gh 已安装" : "gh 未安装"}`
-                        : "本地仓库"}
+                        ? `${diff.github ? "GitHub" : t("其他远端")} · ${diff.ghAvailable ? t("gh 已安装") : t("gh 未安装")}`
+                        : t("本地仓库")}
                     </span>
-                    <span className="k">状态</span>
+                    <span className="k">{t("状态")}</span>
                     <span>
                       {diff.aheadCommits > 0
-                        ? `领先基线 ${diff.aheadCommits} 个提交`
-                        : "与基线一致"}
-                      {diff.clean ? "" : "，有未提交变更"}
+                        ? t("领先基线 {0} 个提交", diff.aheadCommits)
+                        : t("与基线一致")}
+                      {diff.clean ? "" : t("，有未提交变更")}
                     </span>
                   </div>
                   <div className="step-sub" title={diff.path} style={{ marginTop: 8 }}>
@@ -557,8 +559,8 @@ export function TodoDetail({
                   </div>
                 </div>
                 <div className="card">
-                  <h3>变更统计</h3>
-                  <pre className="diff-stat">{diff.stat.trim() || "没有变更"}</pre>
+                  <h3>{t("变更统计")}</h3>
+                  <pre className="diff-stat">{diff.stat.trim() || t("没有变更")}</pre>
                 </div>
                 {diff.diff.trim() ? (
                   <div className="card">
@@ -574,33 +576,33 @@ export function TodoDetail({
                   >
                     {finishing
                       ? diff.github
-                        ? "处理中…"
-                        : "合并中…"
+                        ? t("处理中…")
+                        : t("合并中…")
                       : diff.github
                         ? diff.ghAvailable
-                          ? "创建 PR"
-                          : "推送分支"
-                        : `合并到 ${diff.baseBranch ?? "主分支"}`}
+                          ? t("创建 PR")
+                          : t("推送分支")
+                        : t("合并到 {0}", diff.baseBranch ?? "主分支")}
                   </button>
                   <button className="ghost-button" onClick={() => setDiffNonce((value) => value + 1)}>
-                    刷新
+                    {t("刷新")}
                   </button>
                   <button
                     className="ghost-button"
                     disabled={diff.hasChanges || cleaning}
-                    title={diff.hasChanges ? "先合并或清空改动，避免丢失工作" : "删除 worktree 和已合并的 agenta 分支"}
+                    title={diff.hasChanges ? t("先合并或清空改动，避免丢失工作") : t("删除 worktree 和已合并的 agenta 分支")}
                     onClick={() => {
                       if (!activeSession) return;
                       setCleaning(true);
                       void rpc("session.cleanup", { sessionId: activeSession.id })
                         .then(async () => {
                           await refresh();
-                          toast("已清理 worktree");
+                          toast(t("已清理 worktree"));
                         })
                         .finally(() => setCleaning(false));
                     }}
                   >
-                    {cleaning ? "清理中…" : "清理 worktree"}
+                    {cleaning ? t("清理中…") : t("清理 worktree")}
                   </button>
                 </div>
               </>
@@ -615,12 +617,12 @@ export function TodoDetail({
           value={text}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={onComposeKey}
-          placeholder={activeSession ? "插话或补充要求…（Enter 发送，Shift+Enter 换行）" : "说点什么，会自动开一个会话…"}
+          placeholder={activeSession ? t("插话或补充要求…（Enter 发送，Shift+Enter 换行）") : t("说点什么，会自动开一个会话…")}
           rows={1}
         />
         <span className="send-hint">⌘↩</span>
         <button className="send-button" disabled={!text.trim() || sending} onClick={() => void send()}>
-          {sending ? "发送中" : "发送"}
+          {sending ? t("发送中") : t("发送")}
         </button>
       </div>
 
@@ -629,24 +631,24 @@ export function TodoDetail({
           title={
             diff.github
               ? diff.ghAvailable
-                ? "创建 GitHub PR"
-                : "推送分支"
-              : `合并到 ${diff.baseBranch ?? "主分支"}`
+                ? t("创建 GitHub PR")
+                : t("推送分支")
+              : t("合并到 {0}", diff.baseBranch ?? "主分支")
           }
           onClose={() => setConfirmMerge(false)}
           footer={
             <>
               <button className="ghost-button" onClick={() => setConfirmMerge(false)}>
-                取消
+                {t("取消")}
               </button>
               <button className="primary-button" disabled={finishing} onClick={() => void merge()}>
                 {finishing
-                  ? "处理中…"
+                  ? t("处理中…")
                   : diff.github
                     ? diff.ghAvailable
-                      ? "确认创建"
-                      : "确认推送"
-                    : "确认合并"}
+                      ? t("确认创建")
+                      : t("确认推送")
+                    : t("确认合并")}
               </button>
             </>
           }
@@ -654,17 +656,17 @@ export function TodoDetail({
           <div style={{ lineHeight: 1.65 }}>
             {diff.github ? (
               <>
-                会把会话 worktree 里的改动提交到 <code>{diff.branch}</code>，推送到{" "}
+                {t("会把会话 worktree 里的改动提交到") + " "} <code>{diff.branch}</code>{t("，推送到")}{" "}
                 <code>origin</code>
                 {diff.ghAvailable
-                  ? "，然后用 gh 创建 PR。"
-                  : "。当前没有安装 gh，推送后会给出 compare 链接，由你手动创建 PR。"}
-                不会直接改动 <code>{diff.baseBranch ?? "主分支"}</code>。
+                  ? t("，然后用 gh 创建 PR。")
+                  : t("。当前没有安装 gh，推送后会给出 compare 链接，由你手动创建 PR。")}
+                {t("不会直接改动") + " "} <code>{diff.baseBranch ?? t("主分支")}</code>。
               </>
             ) : (
               <>
-                会把会话 worktree 里的改动提交到 <code>{diff.branch}</code>，再合并到{" "}
-                <code>{diff.baseBranch}</code>。主仓库必须干净且停在基线分支。
+                {t("会把会话 worktree 里的改动提交到") + " "} <code>{diff.branch}</code>{t("，再合并到")}{" "}
+                <code>{diff.baseBranch}</code>{t("。主仓库必须干净且停在基线分支。")}
               </>
             )}
           </div>
@@ -675,10 +677,10 @@ export function TodoDetail({
         <Modal
           title={
             finishResult.mode === "pr"
-              ? "PR 已创建"
+              ? t("PR 已创建")
               : finishResult.mode === "manual"
-                ? "分支已处理"
-                : "合并完成"
+                ? t("分支已处理")
+                : t("合并完成")
           }
           onClose={() => setFinishResult(null)}
           footer={
@@ -688,11 +690,11 @@ export function TodoDetail({
                   className="primary-button"
                   onClick={() => openLink(finishResult.prUrl!)}
                 >
-                  打开链接
+                  {t("打开链接")}
                 </button>
               ) : null}
               <button className="ghost-button" onClick={() => setFinishResult(null)}>
-                关闭
+                {t("关闭")}
               </button>
             </>
           }
@@ -701,7 +703,7 @@ export function TodoDetail({
             <p>{finishResult.message}</p>
             {finishResult.prUrl ? (
               <div className="card">
-                <div className="step-sub">PR / Compare 链接</div>
+                <div className="step-sub">{t("PR / Compare 链接")}</div>
                 <a
                   href={finishResult.prUrl}
                   onClick={(event) => {
@@ -714,12 +716,12 @@ export function TodoDetail({
               </div>
             ) : null}
             <div className="kv" style={{ marginTop: 10 }}>
-              <span className="k">分支</span>
+              <span className="k">{t("分支")}</span>
               <span>{finishResult.branch ?? "—"}</span>
-              <span className="k">基线</span>
+              <span className="k">{t("基线")}</span>
               <span>{finishResult.baseBranch ?? "—"}</span>
-              <span className="k">已推送</span>
-              <span>{finishResult.pushed ? "是" : "否"}</span>
+              <span className="k">{t("已推送")}</span>
+              <span>{finishResult.pushed ? t("是") : t("否")}</span>
             </div>
           </div>
         </Modal>
@@ -849,54 +851,54 @@ function EditTodoModal({
 
   return (
     <Modal
-      title="编辑 Todo"
+      title={t("编辑 Todo")}
       onClose={onClose}
       footer={
         <>
           <button className="ghost-button" onClick={onClose}>
-            取消
+            {t("取消")}
           </button>
           <button className="primary-button" disabled={saving || invalidAssignment} onClick={() => void save()}>
-            {saving ? "保存中…" : "保存"}
+            {saving ? t("保存中…") : t("保存")}
           </button>
         </>
       }
     >
       <div>
-        <div className="field-label">标题</div>
+        <div className="field-label">{t("标题")}</div>
         <input className="text-input" value={title} onChange={(event) => setTitle(event.target.value)} />
       </div>
       <div>
-        <div className="field-label">描述</div>
+        <div className="field-label">{t("描述")}</div>
         <textarea className="textarea" value={description} onChange={(event) => setDescription(event.target.value)} />
       </div>
       <div>
-        <div className="field-label">完成标准</div>
+        <div className="field-label">{t("完成标准")}</div>
         <textarea className="textarea" value={doneWhen} onChange={(event) => setDoneWhen(event.target.value)} />
       </div>
       <div className="row-2">
         <div>
-          <label className="field-label" htmlFor="edit-todo-status">状态</label>
+          <label className="field-label" htmlFor="edit-todo-status">{t("状态")}</label>
           <ChoiceSelect
             id="edit-todo-status"
             value={status}
-            options={statusOptions.map((value) => ({ value, label: todoStatusLabel[value] }))}
+            options={statusOptions.map((value) => ({ value, label: t(todoStatusLabel[value]) }))}
             onChange={setStatus}
           />
         </div>
         <div>
-          <label className="field-label" htmlFor="edit-todo-priority">优先级</label>
+          <label className="field-label" htmlFor="edit-todo-priority">{t("优先级")}</label>
           <ChoiceSelect
             id="edit-todo-priority"
             value={priority}
-            options={priorityOptions.map((value) => ({ value, label: priorityLabel[value] }))}
+            options={priorityOptions.map((value) => ({ value, label: t(priorityLabel[value]) }))}
             onChange={setPriority}
           />
         </div>
       </div>
       <div className="row-2">
         <div>
-          <label className="field-label" htmlFor="edit-todo-due">截止时间</label>
+          <label className="field-label" htmlFor="edit-todo-due">{t("截止时间")}</label>
           <input
             className="text-input"
             id="edit-todo-due"
@@ -906,13 +908,13 @@ function EditTodoModal({
           />
         </div>
         <div>
-          <div className="field-label" id="edit-todo-group-label">小组</div>
+          <div className="field-label" id="edit-todo-group-label">{t("小组")}</div>
           <ChoiceSelect
             aria-labelledby="edit-todo-group-label"
             value={groupId}
             options={[
-              { value: "", label: "未分配" },
-              ...(groupId && !group ? [{ value: groupId, label: "当前小组不可用", disabled: true }] : []),
+              { value: "", label: t("未分配") },
+              ...(groupId && !group ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
               ...groups.map((entry) => ({
                 value: entry.id,
                 label: `${entry.emoji} ${entry.name}`,
@@ -924,14 +926,14 @@ function EditTodoModal({
         </div>
       </div>
       <div>
-        <div className="field-label" id="edit-todo-assignee-label">执行 Agent</div>
+        <div className="field-label" id="edit-todo-assignee-label">{t("执行 Agent")}</div>
         <ChoiceSelect
           aria-labelledby="edit-todo-assignee-label"
           value={assigneeId}
           options={[
-            { value: "", label: group ? "由组长决定" : "未指定" },
+            { value: "", label: group ? t("由组长决定") : t("未指定") },
             ...(assigneeId && !agents.some((agent) => agent.id === assigneeId)
-              ? [{ value: assigneeId, label: "当前 Agent 不可用", disabled: true }]
+              ? [{ value: assigneeId, label: t("当前 Agent 不可用"), disabled: true }]
               : []),
             ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${agent.title}` })),
           ]}
@@ -939,7 +941,7 @@ function EditTodoModal({
         />
       </div>
       <div>
-        <div className="field-label" id="edit-todo-workspaces">工作区（可多选）</div>
+        <div className="field-label" id="edit-todo-workspaces">{t("工作区（可多选）")}</div>
         <CheckboxChoices
           labelId="edit-todo-workspaces"
           values={workspaceIds}
@@ -952,9 +954,9 @@ function EditTodoModal({
           onToggle={toggleWorkspace}
         />
         {workspaceConflict ? (
-          <div className="step-sub">当前小组的权限未覆盖全部已选工作区。</div>
+          <div className="step-sub">{t("当前小组的权限未覆盖全部已选工作区。")}</div>
         ) : workspaceIds.length === 0 ? (
-          <div className="step-sub">使用默认工作目录。</div>
+          <div className="step-sub">{t("使用默认工作目录。")}</div>
         ) : null}
       </div>
     </Modal>

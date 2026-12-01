@@ -9,11 +9,13 @@ const {
   Tray,
   Notification,
   nativeImage,
+  nativeTheme,
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const { spawn } = require("child_process");
+const english = require("../src/lib/messages.en.json");
 
 const appRoot = path.join(__dirname, "..");
 const isDev = Boolean(process.env.AGENTA_DEV_URL);
@@ -31,7 +33,17 @@ let openViewReady = false;
 let pendingOpenTarget = null;
 let lastBadges = { needsMe: 0, inbox: 0, running: 0, approvals: [] };
 let badgesInitialized = false;
+let interfaceLanguage = "zh-CN";
 const notifiedApprovals = new Set();
+
+function text(message, count) {
+  const label = interfaceLanguage === "en" ? english[message] ?? message : message;
+  return count === undefined ? label : label.replace("{0}", String(count));
+}
+
+function backgroundColor() {
+  return nativeTheme.shouldUseDarkColors ? "#232326" : "#f7f8fb";
+}
 
 const TRAY_ICON =
   "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAJklEQVR42mNgGKzgPw5MtkaiDaLIgP8k4lEDaGHAwKcDqiRl+gMAPZB7hbRsUn0AAAAASUVORK5CYII=";
@@ -180,7 +192,7 @@ function createMainWindow() {
     minWidth: 1180,
     minHeight: 760,
     show: false,
-    backgroundColor: "#232326",
+    backgroundColor: backgroundColor(),
     titleBarStyle: "hiddenInset",
     trafficLightPosition: { x: 16, y: 16 },
     webPreferences: {
@@ -232,26 +244,26 @@ function openTarget(target) {
 
 function trayMenu() {
   return Menu.buildFromTemplate([
-    { label: "打开 Agenta", click: showMain },
-    { label: "快速录入", accelerator: "Alt+Space", click: toggleCapture },
+    { label: text("打开 Agenta"), click: showMain },
+    { label: text("快速录入"), accelerator: "Alt+Space", click: toggleCapture },
     { type: "separator" },
     {
-      label: `需要我 · ${lastBadges.needsMe}`,
+      label: `${text("需要我")} · ${lastBadges.needsMe}`,
       enabled: lastBadges.needsMe > 0,
       click: () => openTarget({ view: "needs_me" }),
     },
     {
-      label: `收件箱 · ${lastBadges.inbox}`,
+      label: `${text("收件箱")} · ${lastBadges.inbox}`,
       enabled: lastBadges.inbox > 0,
       click: () => openTarget({ view: "inbox" }),
     },
     {
-      label: `运行中 · ${lastBadges.running}`,
+      label: `${text("运行中")} · ${lastBadges.running}`,
       enabled: lastBadges.running > 0,
       click: () => openTarget({ view: "sessions", sessionMode: "running" }),
     },
     { type: "separator" },
-    { label: "退出 Agenta", role: "quit" },
+    { label: text("退出 Agenta"), role: "quit" },
   ]);
 }
 
@@ -272,9 +284,9 @@ function updateTray(badges) {
     tray.setTitle(badges.needsMe > 0 ? String(badges.needsMe) : "");
   }
   const parts = [];
-  if (badges.needsMe > 0) parts.push(`${badges.needsMe} 件需要你`);
-  if (badges.inbox > 0) parts.push(`${badges.inbox} 条收件箱`);
-  if (badges.running > 0) parts.push(`${badges.running} 个会话运行中`);
+  if (badges.needsMe > 0) parts.push(text("{0} 件需要你", badges.needsMe));
+  if (badges.inbox > 0) parts.push(text("{0} 条收件箱", badges.inbox));
+  if (badges.running > 0) parts.push(text("{0} 个会话运行中", badges.running));
   tray.setToolTip(parts.length ? `Agenta · ${parts.join(" · ")}` : "Agenta");
   if (process.platform === "darwin" && app.dock) {
     app.dock.setBadge(badges.needsMe > 0 ? String(badges.needsMe) : "");
@@ -304,8 +316,8 @@ function notifyBadges(badges) {
   for (const approval of fresh) {
     notifiedApprovals.add(approval.id);
     const notification = new Notification({
-      title: "Agent 等待批准",
-      body: approval.title || "打开 Agenta 处理这个审批。",
+      title: text("Agent 等待批准"),
+      body: approval.title || text("打开 Agenta 处理这个审批。"),
     });
     notification.on("click", () =>
       openTarget({ view: "needs_me", sessionId: approval.sessionId }),
@@ -315,8 +327,8 @@ function notifyBadges(badges) {
 
   if (fresh.length === 0 && badges.needsMe > lastBadges.needsMe) {
     const notification = new Notification({
-      title: `${badges.needsMe} 件事需要你`,
-      body: "打开 Agenta 查看需要你处理的 Todo。",
+      title: text("{0} 件需要你", badges.needsMe),
+      body: text("打开 Agenta 查看需要你处理的 Todo。"),
     });
     notification.on("click", () => openTarget({ view: "needs_me" }));
     notification.show();
@@ -334,7 +346,7 @@ function createCaptureWindow() {
     movable: true,
     alwaysOnTop: true,
     skipTaskbar: true,
-    backgroundColor: "#26262a",
+    backgroundColor: backgroundColor(),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -385,7 +397,7 @@ function buildMenu() {
         ]
       : []),
     {
-      label: "编辑",
+      label: text("编辑"),
       submenu: [
         { role: "undo" },
         { role: "redo" },
@@ -397,7 +409,7 @@ function buildMenu() {
       ],
     },
     {
-      label: "视图",
+      label: text("视图"),
       submenu: [
         { role: "reload" },
         { role: "toggleDevTools" },
@@ -410,13 +422,13 @@ function buildMenu() {
       ],
     },
     {
-      label: "窗口",
+      label: text("窗口"),
       submenu: [
         { role: "minimize" },
         { role: "zoom" },
         { type: "separator" },
         {
-          label: "快速录入",
+          label: text("快速录入"),
           accelerator: "Alt+Space",
           click: toggleCapture,
         },
@@ -429,6 +441,17 @@ function buildMenu() {
 
 ipcMain.handle("agenta:port", () => agentPort);
 ipcMain.handle("agenta:token", () => readAuthToken());
+ipcMain.on("agenta:interface-preferences", (event, theme, language) => {
+  if (event.sender !== mainWindow?.webContents && event.sender !== captureWindow?.webContents) return;
+  if (["system", "light", "dark"].includes(theme) && theme !== nativeTheme.themeSource) {
+    nativeTheme.themeSource = theme;
+  }
+  if (["zh-CN", "en"].includes(language) && language !== interfaceLanguage) {
+    interfaceLanguage = language;
+    buildMenu();
+    updateTray(lastBadges);
+  }
+});
 ipcMain.handle("agenta:is-capture", (event) => {
   return BrowserWindow.fromWebContents(event.sender) === captureWindow;
 });
@@ -497,13 +520,17 @@ ipcMain.handle("agenta:open-path", async (_event, target) => {
 ipcMain.handle("agenta:pick-directory", async () => {
   const result = await dialog.showOpenDialog(mainWindow || captureWindow, {
     properties: ["openDirectory", "createDirectory"],
-    title: "选择默认工作目录",
+    title: text("选择默认工作目录"),
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   return result.filePaths[0];
 });
 
 app.whenReady().then(async () => {
+  nativeTheme.on("updated", () => {
+    mainWindow?.setBackgroundColor(backgroundColor());
+    captureWindow?.setBackgroundColor(backgroundColor());
+  });
   buildMenu();
   await startAgentad();
   createMainWindow();
@@ -519,11 +546,11 @@ app.on("before-quit", (event) => {
   if (quitting || lastBadges.running === 0) return;
   const choice = dialog.showMessageBoxSync({
     type: "warning",
-    buttons: ["取消", "仍然退出"],
+    buttons: [text("取消"), text("仍然退出")],
     defaultId: 0,
     cancelId: 0,
-    message: `还有 ${lastBadges.running} 个会话在运行`,
-    detail: "退出 Agenta 会中断这些会话。关闭窗口则只会隐藏到托盘，agentad 会继续运行。",
+    message: text("还有 {0} 个会话在运行", lastBadges.running),
+    detail: text("退出 Agenta 会中断这些会话。关闭窗口则只会隐藏到托盘，agentad 会继续运行。"),
   });
   if (choice === 0) event.preventDefault();
 });

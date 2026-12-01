@@ -1,5 +1,7 @@
+import { t } from "../lib/i18n";
 import type { Bootstrap, Session, Todo } from "../protocol";
 import {
+  dueLabel,
   priorityLabel,
   sourceClass,
   sourceLabel,
@@ -39,7 +41,7 @@ export function TodoList({
   const groups = todoStages
     .map((status) => ({
       status,
-      label: todoStatusLabel[status],
+      label: t(todoStatusLabel[status]),
       items: sorted.filter((todo) => {
         if (needsMeView && pendingByTodo.has(todo.id)) {
           return status === "needs_me";
@@ -50,7 +52,7 @@ export function TodoList({
     .filter((group) => group.items.length > 0);
 
   if (groups.length === 0) {
-    return <div className="list-scroll"><EmptyState icon="🗂" title="没有匹配的 Todo" /></div>;
+    return <div className="list-scroll"><EmptyState icon="🗂" title={t("没有匹配的 Todo")} /></div>;
   }
 
   return (
@@ -86,14 +88,14 @@ export function TodoList({
                     </span>
                   ) : null}
                   {todo.priority === "high" || todo.priority === "urgent" ? (
-                    <span className="chip orange">{priorityLabel[todo.priority]}</span>
+                    <span className="chip orange">{t(priorityLabel[todo.priority])}</span>
                   ) : null}
                   {todo.tags.slice(0, 2).map((tag) => (
                     <span className="chip" key={tag}>
                       {tag}
                     </span>
                   ))}
-                  {todo.dueAt ? <span>{new Date(todo.dueAt).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })}</span> : null}
+                  {todo.dueAt ? <span>{dueLabel(todo.dueAt)}</span> : null}
                   <span className="avatar-stack" style={{ marginLeft: "auto" }}>
                     {lead ? <Avatar name={lead.name} color={lead.color} /> : null}
                     {assignee && assignee.id !== lead?.id ? (
@@ -103,7 +105,7 @@ export function TodoList({
                 </div>
                 {pending ? (
                   <div className="need-line">
-                    ● 待批准：{pending.pendingApproval?.title ?? "需要你的决定"}
+                    {t("● 待批准：")}{pending.pendingApproval?.title ?? t("需要你的决定")}
                   </div>
                 ) : todo.status === "needs_me" && todo.needsMeReason ? (
                   <div className="need-line">● {todo.needsMeReason}</div>

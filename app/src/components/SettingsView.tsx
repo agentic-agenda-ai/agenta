@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useEffect, useState } from "react";
 import type {
   Bootstrap,
@@ -7,13 +8,15 @@ import type {
 } from "../protocol";
 import { useApp } from "../state";
 import { runtimeLabel } from "../lib/format";
+import { interfaceLanguage } from "../lib/preferences";
 import { ChoiceSelect } from "./ChoiceControls";
 import { Modal } from "./ui";
+import { InterfaceSettings } from "./InterfaceSettings";
 
 type SettingsSection = "general" | "workspaces" | "routing" | "sources";
 
 const sectionHeaders = {
-  general: { title: "通用", description: "运行时、全局默认值和本地数据。" },
+  general: { title: "通用", description: "外观、语言、运行时和应用默认值。" },
   workspaces: { title: "工作区", description: "管理 Git 仓库和普通目录。" },
   routing: { title: "路由", description: "配置路由 Agent，查看匹配规则。" },
   sources: { title: "来源", description: "查看飞书和 GitHub 的连接状态。" },
@@ -52,7 +55,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
       };
       await rpc("settings.update", params);
       await refresh();
-      toast("设置已保存", "success");
+      toast(t("设置已保存"), "success");
     } catch {
       // handled by rpc
     } finally {
@@ -63,7 +66,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   async function detectRuntimes() {
     try {
       const runtimes = await rpc<Bootstrap["runtimes"]>("app.detectRuntimes", {});
-      toast(`检测完成：${runtimes.filter((runtime) => runtime.available).length} 个可用`, "success");
+      toast(t("检测完成：{0} 个可用", runtimes.filter((runtime) => runtime.available).length), "success");
       await refresh();
     } catch {
       // handled by rpc
@@ -86,36 +89,36 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   async function addWorkspace() {
     const directory = await window.agenta?.pickDirectory();
     if (!directory) return;
-    await changeWorkspace("workspace.add", { path: directory, name: null }, "工作区已添加");
+    await changeWorkspace("workspace.add", { path: directory, name: null }, t("工作区已添加"));
   }
 
   async function setWorkspaceDefaultGroup(workspaceId: string, groupId: string) {
     const params: SetWorkspaceDefaultGroupParams = { workspaceId, groupId: groupId || null };
-    await changeWorkspace("workspace.setDefaultGroup", params, "工作区默认小组已保存");
+    await changeWorkspace("workspace.setDefaultGroup", params, t("工作区默认小组已保存"));
   }
 
   async function removeWorkspace(workspace: Workspace) {
     if (bootstrap?.sessions.some(
       (session) => session.workspaceId === workspace.id && session.status !== "archived",
     )) {
-      toast("这个工作区还有未归档会话，先归档后再移除", "error");
+      toast(t("这个工作区还有未归档会话，先归档后再移除"), "error");
       return;
     }
     if (
       !window.confirm(
-        `移除工作区「${workspace.name}」？归档会话的 worktree 会一并清理，未归档会话需要先归档。`,
+        t("移除工作区「{0}」？归档会话的 worktree 会一并清理，未归档会话需要先归档。", workspace.name),
       )
     ) {
       return;
     }
-    await changeWorkspace("workspace.remove", { id: workspace.id }, "工作区已移除");
+    await changeWorkspace("workspace.remove", { id: workspace.id }, t("工作区已移除"));
   }
 
   async function seedDemo() {
     try {
       await rpc("app.seedDemo", {});
       await refresh();
-      toast("演示数据已载入", "success");
+      toast(t("演示数据已载入"), "success");
     } catch {
       // handled by rpc
     }
@@ -126,7 +129,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
       await rpc("app.reset", { confirm: true });
       setConfirmReset(false);
       await refresh();
-      toast("本地数据已重置", "success");
+      toast(t("本地数据已重置"), "success");
     } catch {
       // handled by rpc
     }
@@ -136,14 +139,14 @@ export function SettingsView({ section }: { section: SettingsSection }) {
     <div className="page">
       <div className="page-header">
         <div>
-          <h1>{header.title}</h1>
-          <p>{header.description}</p>
+          <h1>{t(header.title)}</h1>
+          <p>{t(header.description)}</p>
         </div>
         {section === "general" ? (
           <>
             <div className="spacer" />
             <button className="ghost-button" onClick={() => void detectRuntimes()}>
-              重新检测运行时
+              {t("重新检测运行时")}
             </button>
           </>
         ) : null}
@@ -151,9 +154,10 @@ export function SettingsView({ section }: { section: SettingsSection }) {
       <div className="page-body">
         {section === "general" ? (
           <>
+            <InterfaceSettings />
             <div className="settings-grid">
               <div className="card">
-                <h3>运行时</h3>
+                <h3>{t("运行时")}</h3>
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   {(bootstrap?.runtimes ?? []).map((runtime) => (
                     <div className="runtime-card" key={runtime.kind}>
@@ -161,25 +165,25 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                         {runtimeLabel[runtime.kind]}
                         <span className={`status ${runtime.available && runtime.adapterReady ? (runtime.loggedIn || runtime.kind === "fake" ? "status-ok" : "status-warn") : runtime.available ? "status-warn" : "status-off"}`}>
                           {!runtime.available
-                            ? "● 未安装"
+                            ? t("● 未安装")
                             : !runtime.adapterReady
-                              ? "● 待接入"
+                              ? t("● 待接入")
                               : runtime.kind === "fake"
-                                ? "● 可用"
+                                ? t("● 可用")
                                 : runtime.loggedIn
-                                  ? "● 已登录"
-                                  : "● 未登录"}
+                                  ? t("● 已登录")
+                                  : t("● 未登录")}
                         </span>
                       </div>
                       <div className="detail">
                         {runtime.version ? `v${runtime.version.replace(/^codex-cli\s+/, "")} · ` : ""}
-                        {runtime.models.length} 个模型
+                        {runtime.models.length} {" " + t("个模型")}
                         <br />
                         {runtime.detail}
                         {runtime.path ? (
                           <>
                             <br />
-                            <span style={{ color: "#6f6f76" }}>{runtime.path}</span>
+                            <span style={{ color: "var(--dim)" }}>{runtime.path}</span>
                           </>
                         ) : null}
                       </div>
@@ -189,10 +193,10 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               </div>
 
               <div className="card">
-                <h3>默认值</h3>
+                <h3>{t("默认值")}</h3>
                 <div className="setting-choice-list">
                   <div className="setting-choice-row">
-                    <div className="field-label" id="settings-default-agent-label">默认 Agent</div>
+                    <div className="field-label" id="settings-default-agent-label">{t("默认 Agent")}</div>
                     <ChoiceSelect
                       aria-labelledby="settings-default-agent-label"
                       value={defaultAgentId}
@@ -204,7 +208,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     />
                   </div>
                   <div className="setting-choice-row">
-                    <div className="field-label" id="settings-default-group-label">默认小组</div>
+                    <div className="field-label" id="settings-default-group-label">{t("默认小组")}</div>
                     <ChoiceSelect
                       aria-labelledby="settings-default-group-label"
                       value={defaultGroupId}
@@ -216,12 +220,12 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     />
                   </div>
                   <div className="setting-choice-row">
-                    <div className="field-label" id="settings-default-workspace-label">默认工作区</div>
+                    <div className="field-label" id="settings-default-workspace-label">{t("默认工作区")}</div>
                     <ChoiceSelect
                       aria-labelledby="settings-default-workspace-label"
                       value={defaultWorkspaceId}
                       options={[
-                        { value: "", label: "临时目录" },
+                        { value: "", label: t("临时目录") },
                         ...(bootstrap?.workspaces ?? []).map((workspace) => ({
                           value: workspace.id,
                           label: workspace.name,
@@ -231,33 +235,33 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     />
                   </div>
                   <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>
-                    {saving ? "保存中…" : "保存默认值"}
+                    {saving ? t("保存中…") : t("保存默认值")}
                   </button>
                 </div>
               </div>
             </div>
 
             <div className="card">
-              <h3>本地数据</h3>
+              <h3>{t("本地数据")}</h3>
               <div className="kv">
-                <span className="k">数据目录</span>
+                <span className="k">{t("数据目录")}</span>
                 <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <code style={{ color: "#b9b9be" }}>{bootstrap?.home}</code>
+                  <code style={{ color: "var(--text-subtle)" }}>{bootstrap?.home}</code>
                   <button className="ghost-button" onClick={() => bootstrap && window.agenta?.openPath(bootstrap.home)}>
-                    打开
+                    {t("打开")}
                   </button>
                 </span>
-                <span className="k">版本</span>
+                <span className="k">{t("版本")}</span>
                 <span>{bootstrap?.appVersion}</span>
-                <span className="k">连接</span>
+                <span className="k">{t("连接")}</span>
                 <span>agentad · 127.0.0.1</span>
               </div>
               <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
                 <button className="ghost-button" onClick={() => void seedDemo()}>
-                  载入演示数据
+                  {t("载入演示数据")}
                 </button>
                 <button className="ghost-button danger" onClick={() => setConfirmReset(true)}>
-                  重置本地数据…
+                  {t("重置本地数据…")}
                 </button>
               </div>
             </div>
@@ -266,16 +270,16 @@ export function SettingsView({ section }: { section: SettingsSection }) {
 
         {section === "workspaces" ? (
           <div className="card">
-            <h3>工作区</h3>
+            <h3>{t("工作区")}</h3>
             <div style={{ overflowX: "auto" }}>
               <table className="table">
                 <thead>
                   <tr>
-                    <th>名称</th>
-                    <th>路径</th>
-                    <th>分支</th>
-                    <th>Git 远端</th>
-                    <th>默认小组</th>
+                    <th>{t("名称")}</th>
+                    <th>{t("路径")}</th>
+                    <th>{t("分支")}</th>
+                    <th>{t("Git 远端")}</th>
+                    <th>{t("默认小组")}</th>
                     <th />
                   </tr>
                 </thead>
@@ -290,20 +294,20 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                       <tr key={workspace.id}>
                         <td>
                           {workspace.name}
-                          <div className="step-sub">{workspace.kind === "repo" ? "Git 仓库" : "普通目录"}</div>
+                          <div className="step-sub">{workspace.kind === "repo" ? t("Git 仓库") : t("普通目录")}</div>
                         </td>
-                        <td style={{ color: "#9a9aa0", overflowWrap: "anywhere" }}>{workspace.path}</td>
+                        <td style={{ color: "var(--muted)", overflowWrap: "anywhere" }}>{workspace.path}</td>
                         <td>{workspace.defaultBranch ?? "—"}</td>
-                        <td style={{ color: "#9a9aa0", overflowWrap: "anywhere" }}>{workspace.gitRemote ?? "—"}</td>
+                        <td style={{ color: "var(--muted)", overflowWrap: "anywhere" }}>{workspace.gitRemote ?? "—"}</td>
                         <td style={{ minWidth: 120 }}>
                           <ChoiceSelect
-                            aria-label={`${workspace.name}的默认小组`}
+                            aria-label={t("{0}的默认小组", workspace.name)}
                             value={currentGroupId}
                             disabled={workspaceSaving}
                             options={[
-                              { value: "", label: "未设置" },
+                              { value: "", label: t("未设置") },
                               ...(currentGroupUnavailable
-                                ? [{ value: currentGroupId, label: "当前小组不可用", disabled: true }]
+                                ? [{ value: currentGroupId, label: t("当前小组不可用"), disabled: true }]
                                 : []),
                               ...groups.map((group) => ({
                                 value: group.id,
@@ -319,7 +323,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                             disabled={workspaceSaving}
                             onClick={() => void removeWorkspace(workspace)}
                           >
-                            移除
+                            {t("移除")}
                           </button>
                         </td>
                       </tr>
@@ -327,8 +331,8 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                   })}
                   {(bootstrap?.workspaces ?? []).length === 0 ? (
                     <tr>
-                      <td colSpan={6} style={{ color: "#8a8a90" }}>
-                        还没有工作区。添加 Git 仓库或普通目录后，即可把 Todo 关联到该工作区。
+                      <td colSpan={6} style={{ color: "var(--muted)" }}>
+                        {t("还没有工作区。添加 Git 仓库或普通目录后，即可把 Todo 关联到该工作区。")}
                       </td>
                     </tr>
                   ) : null}
@@ -337,7 +341,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
             </div>
             <div style={{ marginTop: 10 }}>
               <button className="ghost-button" disabled={workspaceSaving} onClick={() => void addWorkspace()}>
-                ＋ 添加工作区
+                {t("＋ 添加工作区")}
               </button>
             </div>
           </div>
@@ -348,7 +352,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
             <div className="card">
               <div className="setting-choice-list">
                 <div className="setting-choice-row">
-                  <h3 id="settings-router-agent-label">路由 Agent</h3>
+                  <h3 id="settings-router-agent-label">{t("路由 Agent")}</h3>
                   <ChoiceSelect
                     aria-labelledby="settings-router-agent-label"
                     value={routerAgentId}
@@ -357,21 +361,21 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                   />
                 </div>
                 <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>
-                  {saving ? "保存中…" : "保存路由 Agent"}
+                  {saving ? t("保存中…") : t("保存路由 Agent")}
                 </button>
               </div>
             </div>
 
             <div className="card">
-              <h3>路由规则</h3>
+              <h3>{t("路由规则")}</h3>
               <table className="table">
                 <thead>
                   <tr>
-                    <th>规则</th>
-                    <th>匹配</th>
-                    <th>目标小组</th>
-                    <th>优先级</th>
-                    <th>启用</th>
+                    <th>{t("规则")}</th>
+                    <th>{t("匹配")}</th>
+                    <th>{t("目标小组")}</th>
+                    <th>{t("优先级")}</th>
+                    <th>{t("启用")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -383,13 +387,13 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                       </td>
                       <td>{bootstrap?.groups.find((group) => group.id === rule.groupId)?.name ?? rule.groupId}</td>
                       <td>{rule.priority}</td>
-                      <td>{rule.enabled ? "是" : "否"}</td>
+                      <td>{rule.enabled ? t("是") : t("否")}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-              <div style={{ marginTop: 8, color: "#8a8a90", fontSize: 11 }}>
-                规则先跑，AI 只做兜底建议，最终由你确认。M1 只读展示。
+              <div style={{ marginTop: 8, color: "var(--muted)", fontSize: "0.88rem" }}>
+                {t("规则先跑，AI 只做兜底建议，最终由你确认。M1 只读展示。")}
               </div>
             </div>
           </>
@@ -397,14 +401,14 @@ export function SettingsView({ section }: { section: SettingsSection }) {
 
         {section === "sources" ? (
           <div className="card">
-            <h3>来源</h3>
+            <h3>{t("来源")}</h3>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {(bootstrap?.sources ?? []).map((source) => (
                 <div className="runtime-card" key={source.id}>
                   <div className="head">
-                    {source.kind === "lark" ? "飞书" : source.kind === "github" ? "GitHub" : source.kind}
+                    {source.kind === "lark" ? t("飞书") : source.kind === "github" ? "GitHub" : source.kind}
                     <span className={`status ${source.running ? "status-ok" : source.enabled ? "status-warn" : "status-off"}`}>
-                      {source.running ? "● 运行中" : source.enabled ? "● 已配置" : "● 未启用"}
+                      {source.running ? t("● 运行中") : source.enabled ? t("● 已配置") : t("● 未启用")}
                     </span>
                   </div>
                   <div className="detail">
@@ -412,21 +416,21 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     <br />
                     {source.detail}
                     <br />
-                    <span style={{ color: "#6f6f76" }}>
-                      {source.eventCount} 条事件
+                    <span style={{ color: "var(--dim)" }}>
+                      {source.eventCount} {" " + t("条事件")}
                       {source.lastEventAt
-                        ? ` · 最近 ${new Date(source.lastEventAt).toLocaleString()}`
-                        : " · 还没有事件"}
+                        ? t(" · 最近 {0}", new Date(source.lastEventAt).toLocaleString(interfaceLanguage()))
+                        : t(" · 还没有事件")}
                     </span>
                   </div>
                 </div>
               ))}
               {(bootstrap?.sources ?? []).length === 0 ? (
-                <div style={{ color: "#8a8a90" }}>还没有来源。给 Agent 绑定飞书 Bot，或添加一个 GitHub 仓库。</div>
+                <div style={{ color: "var(--muted)" }}>{t("还没有来源。给 Agent 绑定飞书 Bot，或添加一个 GitHub 仓库。")}</div>
               ) : null}
             </div>
             <div className="step-sub" style={{ marginTop: 10, lineHeight: 1.65 }}>
-              飞书复用本机 <code>lark-cli</code> 的登录态；GitHub 复用 <code>gh</code>。两个工具缺失时来源会显示为未启用，不影响本地 Todo 和会话。
+              {t("飞书复用本机") + " "} <code>lark-cli</code> {" " + t("的登录态；GitHub 复用") + " "} <code>gh</code>{t("。两个工具缺失时来源会显示为未启用，不影响本地 Todo 和会话。")}
             </div>
           </div>
         ) : null}
@@ -434,21 +438,21 @@ export function SettingsView({ section }: { section: SettingsSection }) {
 
       {section === "general" && confirmReset ? (
         <Modal
-          title="重置本地数据"
+          title={t("重置本地数据")}
           onClose={() => setConfirmReset(false)}
           footer={
             <>
               <button className="ghost-button" onClick={() => setConfirmReset(false)}>
-                取消
+                {t("取消")}
               </button>
               <button className="primary-button" onClick={() => void reset()}>
-                确认重置
+                {t("确认重置")}
               </button>
             </>
           }
         >
           <div style={{ lineHeight: 1.65 }}>
-            会清空 Agent、小组、Todo、会话和收件箱，并重新进入 onboarding。worktree 目录不会自动删除。
+            {t("会清空 Agent、小组、Todo、会话和收件箱，并重新进入 onboarding。worktree 目录不会自动删除。")}
           </div>
         </Modal>
       ) : null}

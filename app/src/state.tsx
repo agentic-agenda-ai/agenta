@@ -1,3 +1,4 @@
+import { t } from "./lib/i18n";
 import {
   createContext,
   useCallback,
@@ -112,7 +113,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const rpc = useCallback(
     async <T,>(method: string, params?: unknown): Promise<T> => {
       const client = clientRef.current;
-      if (!client) throw new Error("agentad 客户端尚未初始化");
+      if (!client) throw new Error(t("agentad 客户端尚未初始化"));
       try {
         return await client.rpc<T>(method, params);
       } catch (cause) {

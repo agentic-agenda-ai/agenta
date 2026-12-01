@@ -25,6 +25,7 @@ interface AgentaBridge {
   onTodoCreated(callback: (todoId: string) => void): () => void;
   focusMain(): void;
   updateBadges(badges: AgentaBadges): void;
+  updateInterfacePreferences(theme: "system" | "light" | "dark", language: "en" | "zh-CN"): void;
   onOpenView(callback: (target: AgentaOpenTarget) => void): () => void;
   openExternal(url: string): Promise<void>;
   openPath(target: string): Promise<void>;

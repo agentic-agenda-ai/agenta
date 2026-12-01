@@ -1,7 +1,9 @@
+import { t } from "../lib/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Session, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { dueLabel, quadrantLabel } from "../lib/format";
+import { interfaceLanguage } from "../lib/preferences";
 import { summarizeTodoTitle } from "../lib/todos";
 import { ChoiceSelect } from "./ChoiceControls";
 
@@ -16,18 +18,18 @@ function stripPrefix(text: string): string {
 
 function draftDoneWhen(content: string, title: string): string {
   if (/周报|报告|文档|总结/.test(content)) {
-    return "产出一份可分享的文档，包含结论、关键数据和下一步；发到约定的地方。";
+    return t("产出一份可分享的文档，包含结论、关键数据和下一步；发到约定的地方。");
   }
   if (/修复|bug|错误|故障|429|5xx/.test(content)) {
-    return "问题能稳定复现，根因清楚，修复已合入，回归测试通过。";
+    return t("问题能稳定复现，根因清楚，修复已合入，回归测试通过。");
   }
   if (/压测|性能|优化|tpot|吞吐|延迟|冷启动/.test(content)) {
-    return "给出优化前后的基线对比数据，说明是否达到目标，并记录复现命令。";
+    return t("给出优化前后的基线对比数据，说明是否达到目标，并记录复现命令。");
   }
   if (/调研|看看|评估|方案/.test(content)) {
-    return "给出 2-3 个可选方案、各自代价和推荐结论；先只读分析，不改线上。";
+    return t("给出 2-3 个可选方案、各自代价和推荐结论；先只读分析，不改线上。");
   }
-  return `完成「${title}」，并给出可验证的结果。`;
+  return t("完成「{0}」，并给出可验证的结果。", title);
 }
 
 function parseDue(text: string): string | null {
@@ -86,6 +88,7 @@ export function QuickCapture({
   const textarea = useRef<HTMLTextAreaElement | null>(null);
 
   const manualTodo = mode === "todo";
+  const locale = interfaceLanguage();
   const suggestion = triage?.text === text ? triage.suggestion : undefined;
   const strippedText = stripPrefix(text.trim());
   const todoContent = strippedText || text.trim();
@@ -124,7 +127,7 @@ export function QuickCapture({
 
   useEffect(() => {
     if (!doneWhenEdited) setDoneWhen(title ? draftDoneWhen(todoContent, title) : "");
-  }, [todoContent, title, doneWhenEdited]);
+  }, [todoContent, title, doneWhenEdited, locale]);
 
   useEffect(() => {
     if (text.trim().length < 2 || chat) return;
@@ -183,7 +186,7 @@ export function QuickCapture({
     try {
       if (chat) {
         const session = await rpc<Session>("session.create", {
-          title: strippedText || "新会话",
+          title: strippedText || t("新会话"),
           workspaceId: workspaceId || null,
           initialPrompt: strippedText || null,
         });
@@ -215,12 +218,12 @@ export function QuickCapture({
       if (start && canStart) {
         try {
           await rpc("session.create", { todoId: todo.id });
-          toast("已创建并开始", "success");
+          toast(t("已创建并开始"), "success");
         } catch {
-          toast("Todo 已创建，可在详情里重试启动", "info");
+          toast(t("Todo 已创建，可在详情里重试启动"), "info");
         }
       } else {
-        toast("Todo 已创建", "success");
+        toast(t("Todo 已创建"), "success");
       }
       resetDraft();
       onCreated?.(todo);
@@ -248,7 +251,7 @@ export function QuickCapture({
 
   return (
     <div className={manualTodo ? "capture-panel todo-create" : "capture-panel"}>
-      {manualTodo ? <h2 id="todo-create-title">新建 Todo</h2> : null}
+      {manualTodo ? <h2 id="todo-create-title">{t("新建 Todo")}</h2> : null}
       <div className="capture-input">
         {!manualTodo ? <span className="plus" aria-hidden="true">＋</span> : null}
         <textarea
@@ -257,71 +260,71 @@ export function QuickCapture({
           disabled={submitting}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={onKeyDown}
-          aria-label={chat ? "第一条消息" : "Todo 内容"}
-          placeholder={mode === "todo" ? "想完成什么？" : "帮我做 X / 记一下 X / 只开个会话…"}
+          aria-label={chat ? t("第一条消息") : t("Todo 内容")}
+          placeholder={mode === "todo" ? t("想完成什么？") : t("帮我做 X / 记一下 X / 只开个会话…")}
           rows={2}
         />
       </div>
       <div className="capture-body">
         <div className="capture-context">
           <div>
-            <label htmlFor="capture-workspace" className="field-label">工作区</label>
+            <label htmlFor="capture-workspace" className="field-label">{t("工作区")}</label>
             <ChoiceSelect
               id="capture-workspace"
               value={workspaceId}
               disabled={submitting}
               options={[
-                { value: "", label: useDefaultDirectory ? `默认工作目录 · ${defaultDirectory.name}` : "临时目录" },
+                { value: "", label: useDefaultDirectory ? t("默认工作目录 · {0}", defaultDirectory.name) : t("临时目录") },
                 ...workspaces.map((entry) => ({ value: entry.id, label: entry.name })),
               ]}
               onChange={setWorkspaceChoice}
             />
           </div>
           <div>
-            <label htmlFor="capture-target" className="field-label">交给谁</label>
+            <label htmlFor="capture-target" className="field-label">{t("交给谁")}</label>
             <ChoiceSelect
               id="capture-target"
               value={target}
               disabled={submitting}
               options={[
-                { value: "", label: "未分配" },
+                { value: "", label: t("未分配") },
                 ...groups.map((group) => ({
                   value: group.id,
-                  label: group.name + (workspace?.defaultGroupId === group.id ? " · 工作区默认" : ""),
+                  label: group.name + (workspace?.defaultGroupId === group.id ? t(" · 工作区默认") : ""),
                   disabled: !canUseWorkspace(group),
                 })),
-                ...(mode === "capture" ? [{ value: "chat", label: "只开个会话" }] : []),
+                ...(mode === "capture" ? [{ value: "chat", label: t("只开个会话") }] : []),
               ]}
               onChange={setGroupChoice}
             />
           </div>
           {window.agenta?.pickDirectory ? (
             <button className="ghost-button" disabled={submitting} onClick={() => void addWorkspace()}>
-              ＋ 添加工作区
+              {t("＋ 添加工作区")}
             </button>
           ) : null}
           {invalidGroup ? (
-            <p className="capture-error" role="alert">当前小组无法使用这个工作区，请更换小组或工作区。</p>
+            <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p>
           ) : null}
         </div>
         {!chat ? (
           <>
             {!manualTodo ? <div className="capture-fields">
               <div className="capture-field ai">
-                <b>优先级</b>
-                {suggestion?.priority === "high" ? "高" : suggestion?.priority === "urgent" ? "紧急" : "中"}
+                <b>{t("优先级")}</b>
+                {suggestion?.priority === "high" ? t("高") : suggestion?.priority === "urgent" ? t("紧急") : t("中")}
               </div>
               <div className="capture-field ai">
-                <b>象限</b>
-                {quadrantLabel[suggestion?.quadrant ?? "not_urgent_important"]}
+                <b>{t("象限")}</b>
+                {t(quadrantLabel[suggestion?.quadrant ?? "not_urgent_important"])}
               </div>
               <div className="capture-field">
-                <b>截止</b>
-                {due ? dueLabel(due) : "未设置"}
+                <b>{t("截止")}</b>
+                {due ? dueLabel(due) : t("未设置")}
               </div>
             </div> : null}
             <label>
-              <span className="field-label">完成标准</span>
+              <span className="field-label">{t("完成标准")}</span>
               <textarea
                 className="textarea"
                 style={{ minHeight: 54 }}
@@ -331,7 +334,7 @@ export function QuickCapture({
                   setDoneWhen(event.target.value);
                   setDoneWhenEdited(true);
                 }}
-                placeholder="怎样算做完？"
+                placeholder={t("怎样算做完？")}
               />
             </label>
           </>
@@ -339,20 +342,20 @@ export function QuickCapture({
       </div>
       <div className="capture-footer">
         {manualTodo ? (
-          <button className="ghost-button" disabled={submitting} onClick={close}>取消</button>
+          <button className="ghost-button" disabled={submitting} onClick={close}>{t("取消")}</button>
         ) : (
           <button className="ghost-button" disabled={submitting} onClick={() => openSessions()}>
-            独立会话
+            {t("独立会话")}
           </button>
         )}
         <div className="capture-actions">
           {!chat && canStart ? (
             <button className="ghost-button" disabled={!canCreate} onClick={() => void create(manualTodo)}>
-              {manualTodo ? "创建并开始" : "只创建"}
+              {manualTodo ? t("创建并开始") : t("只创建")}
             </button>
           ) : null}
           <button className="primary-button" disabled={!canCreate} onClick={() => void create(!manualTodo)}>
-            {submitting ? "创建中…" : manualTodo ? "创建 Todo" : chat ? "开始对话" : canStart ? "创建并开始" : "只创建"}
+            {submitting ? t("创建中…") : manualTodo ? t("创建 Todo") : chat ? t("开始对话") : canStart ? t("创建并开始") : t("只创建")}
           </button>
         </div>
       </div>

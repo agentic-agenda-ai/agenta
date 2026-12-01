@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Session, Todo } from "../protocol";
 import { useApp } from "../state";
@@ -176,7 +177,7 @@ export function MainWindow() {
   if (!bootstrap) return null;
 
   const defaultGroup = bootstrap.groups.find((group) => group.id === workspaceScope?.defaultGroupId);
-  const todoTitle = view === "needs_me" ? "需要我" : workspaceScope?.name ?? groupScope?.name ?? "全部 Todo";
+  const todoTitle = view === "needs_me" ? t("需要我") : workspaceScope?.name ?? groupScope?.name ?? t("全部 Todo");
 
   function navigate(next: View) {
     setRetainedApprovalTodo(null);
@@ -278,7 +279,7 @@ export function MainWindow() {
   }
 
   async function archive(session: Session) {
-    if (!window.confirm("归档这个会话？归档后从列表隐藏，但事件和 worktree 会保留。")) {
+    if (!window.confirm(t("归档这个会话？归档后从列表隐藏，但事件和 worktree 会保留。"))) {
       return;
     }
     try {
@@ -319,10 +320,10 @@ export function MainWindow() {
         <span className="brand">Agenta</span>
         <div className="titlebar-spacer" />
         <button className="titlebar-capture" onClick={openCapture}>
-          快速录入 <kbd>⌥ Space</kbd>
+          {t("快速录入") + " "} <kbd>⌥ Space</kbd>
         </button>
         {!todoView ? (
-          <button className="primary-button" onClick={() => setCaptureMode("todo")}>新建 Todo</button>
+          <button className="primary-button" onClick={() => setCaptureMode("todo")}>{t("新建 Todo")}</button>
         ) : null}
       </div>
 
@@ -341,12 +342,12 @@ export function MainWindow() {
           onManage={manageScope}
           onOpenSettings={openSettings}
           settingsMenu={view === "settings" ? (
-            <nav className="side-nav settings-nav" aria-label="设置分类">
+            <nav className="side-nav settings-nav" aria-label={t("设置分类")}>
               <button className="settings-back" onClick={() => setView(viewBeforeSettings.current)}>
                 <span aria-hidden="true">←</span>
-                返回
+                {t("返回")}
               </button>
-              <div className="side-section">设置</div>
+              <div className="side-section">{t("设置")}</div>
               {settingsTabs.map((tab) => (
                 <button
                   key={tab.id}
@@ -354,7 +355,7 @@ export function MainWindow() {
                   aria-current={settingsTab === tab.id ? "page" : undefined}
                   onClick={() => setSettingsTab(tab.id)}
                 >
-                  {tab.label}
+                  {t(tab.label)}
                 </button>
               ))}
             </nav>
@@ -384,15 +385,15 @@ export function MainWindow() {
                   <div>
                     <h2 title={todoTitle}>{todoTitle}</h2>
                     <div className="list-context">
-                      <span>{todos.length} 项</span>
+                      <span>{t("{0} 项", todos.length)}</span>
                       {workspaceScope ? (
                         <button className="list-context-link" onClick={() => manageScope("workspace")}>
-                          {defaultGroup ? "默认小组 · " + defaultGroup.name : "设置默认小组"}
+                          {defaultGroup ? t("默认小组 · ") + defaultGroup.name : t("设置默认小组")}
                         </button>
                       ) : null}
                     </div>
                   </div>
-                  <button className="primary-button" onClick={() => setCaptureMode("todo")}>＋ 新建 Todo</button>
+                  <button className="primary-button" onClick={() => setCaptureMode("todo")}>{t("＋ 新建 Todo")}</button>
                 </div>
                 <div className="todo-toolbar">
                   <div className="search">
@@ -403,8 +404,8 @@ export function MainWindow() {
                         setRetainedApprovalTodo(null);
                         setSearch(event.target.value);
                       }}
-                      placeholder="搜索 Todo"
-                      aria-label="搜索 Todo"
+                      placeholder={t("搜索 Todo")}
+                      aria-label={t("搜索 Todo")}
                     />
                   </div>
                   <button
@@ -413,13 +414,13 @@ export function MainWindow() {
                     aria-controls={filtersOpen ? "todo-filters" : undefined}
                     onClick={() => setFiltersOpen((open) => !open)}
                   >
-                    筛选{activeFilterCount > 0 ? " · " + activeFilterCount : ""}
+                    {t("筛选")}{activeFilterCount > 0 ? " · " + activeFilterCount : ""}
                   </button>
                   <ChoiceSelect
                     className="layout-choice"
-                    aria-label="Todo 视图"
+                    aria-label={t("Todo 视图")}
                     value={layout}
-                    options={todoLayouts}
+                    options={todoLayouts.map((option) => ({ ...option, label: t(option.label) }))}
                     onChange={setLayout}
                   />
                 </div>
@@ -479,7 +480,7 @@ export function MainWindow() {
               <div className="detail-pane">
                 <div className="empty-state todo-detail-placeholder">
                   <span className="side-icon" data-icon="tasks" aria-hidden="true" />
-                  <h3>选择一条 Todo</h3>
+                  <h3>{t("选择一条 Todo")}</h3>
                 </div>
               </div>
             )}

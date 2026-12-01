@@ -1,4 +1,5 @@
-import { createElement, useId, type AriaAttributes } from "react";
+import { t } from "../lib/i18n";
+import { useId, type AriaAttributes } from "react";
 
 type ControlProps = Pick<AriaAttributes, "aria-label" | "aria-labelledby"> & {
   className?: string;
@@ -24,6 +25,8 @@ export function ChoiceSelect<Value extends string>({
   options: readonly ChoiceOption<Value>[];
   onChange: (value: Value) => void;
 }) {
+  const selected = options.find((option) => option.value === value)
+    ?? options.find((option) => !option.disabled);
   return (
     <select
       {...props}
@@ -33,9 +36,9 @@ export function ChoiceSelect<Value extends string>({
       onChange={(event) => onChange(event.currentTarget.value as Value)}
     >
       <button type="button">
-        {createElement("selectedcontent", { className: "choice-summary" })}
+        <span className="choice-summary">{selected?.label ?? t("暂无可选项")}</span>
       </button>
-      {options.length === 0 ? <option value={value}>暂无可选项</option> : null}
+      {options.length === 0 ? <option value={value}>{t("暂无可选项")}</option> : null}
       {options.map((option) => (
         <option key={option.value} value={option.value} disabled={option.disabled}>
           {option.label}
@@ -71,7 +74,7 @@ export function CheckboxChoices({
   options,
   onToggle,
   labelId,
-  emptyLabel = "未选择",
+  emptyLabel = t("未选择"),
 }: {
   values: readonly string[];
   options: readonly ChoiceOption<string>[];

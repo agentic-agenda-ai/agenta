@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type { RpcResponse, ServerEvent } from "../protocol";
 
 export type ConnectionStatus = "connecting" | "online" | "offline";
@@ -137,7 +138,7 @@ export class RpcClient {
       if (this.ws === socket) this.ws = null;
       this.setStatus("offline");
       this.openPromise = null;
-      this.openReject?.(new Error("与 agentad 的连接已断开"));
+      this.openReject?.(new Error(t("与 agentad 的连接已断开")));
       this.openResolve = null;
       this.openReject = null;
       if (this.openTimer) {
@@ -146,7 +147,7 @@ export class RpcClient {
       }
       for (const [id, pending] of this.pending) {
         window.clearTimeout(pending.timer);
-        pending.reject(new Error("与 agentad 的连接已断开"));
+        pending.reject(new Error(t("与 agentad 的连接已断开")));
         this.pending.delete(id);
       }
       if (!this.closed) this.scheduleReconnect();
@@ -181,7 +182,7 @@ export class RpcClient {
         this.openResolve = resolve;
         this.openReject = reject;
         this.openTimer = window.setTimeout(() => {
-          this.openReject?.(new Error("连接 agentad 超时"));
+          this.openReject?.(new Error(t("连接 agentad 超时")));
           this.openPromise = null;
           this.openResolve = null;
           this.openReject = null;
@@ -198,12 +199,12 @@ export class RpcClient {
     const id = this.nextId++;
     const socket = this.ws;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      throw new Error("agentad 未连接");
+      throw new Error(t("agentad 未连接"));
     }
     return new Promise<T>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`请求超时：${method}`));
+        reject(new Error(t("请求超时：{0}", method)));
       }, 60000);
       this.pending.set(id, {
         resolve: (value) => resolve(value as T),

@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useState } from "react";
 import type { CreateGroupParams, Group, UpdateGroupParams } from "../protocol";
 import { useApp } from "../state";
@@ -23,28 +24,28 @@ export function GroupsView() {
     <div className="page">
       <div className="page-header">
         <div>
-          <h1>小组</h1>
-          <p>小组 = 组长 + 成员 + 授予的技能 + 允许的工作区。技能取并集，权限取交集。</p>
+          <h1>{t("小组")}</h1>
+          <p>{t("小组 = 组长 + 成员 + 授予的技能 + 允许的工作区。技能取并集，权限取交集。")}</p>
         </div>
         <div className="spacer" />
         <button className="primary-button" onClick={() => setCreating(true)}>
-          ＋ 新建小组
+          {t("＋ 新建小组")}
         </button>
       </div>
       <div className="group-layout">
         <div className="group-side">
-          <div className="section">小组 · {groups.length}</div>
+          <div className="section">{t("小组 ·") + " "} {groups.length}</div>
           {groups.map((group) => (
             <button
               key={group.id}
               className={`group-row${selected?.id === group.id ? " active" : ""}`}
               onClick={() => setSelectedId(group.id)}
             >
-              <span style={{ fontSize: 18 }}>{group.emoji}</span>
+              <span style={{ fontSize: "1.44rem" }}>{group.emoji}</span>
               <div style={{ minWidth: 0 }}>
                 <div className="name">{group.name}</div>
                 <div className="sub">
-                  {(bootstrap?.memberships ?? []).filter((entry) => entry.groupId === group.id).length} 人
+                  {(bootstrap?.memberships ?? []).filter((entry) => entry.groupId === group.id).length} {" " + t("人")}
                 </div>
               </div>
             </button>
@@ -52,57 +53,57 @@ export function GroupsView() {
         </div>
         <div className="group-detail">
           {!selected ? (
-            <EmptyState icon="👥" title="还没有小组">
-              完成 onboarding 后会自动创建一个默认组。
+            <EmptyState icon="👥" title={t("还没有小组")}>
+              {t("完成 onboarding 后会自动创建一个默认组。")}
             </EmptyState>
           ) : (
             <>
               <div className="detail-title-row">
-                <span style={{ fontSize: 30 }}>{selected.emoji}</span>
+                <span style={{ fontSize: "2.4rem" }}>{selected.emoji}</span>
                 <div style={{ flex: 1 }}>
                   <h2>{selected.name}</h2>
-                  <div className="sub">{selected.description || "没有描述"}</div>
+                  <div className="sub">{selected.description || t("没有描述")}</div>
                 </div>
-                <span className="chip dim">{memberships.length} 位成员</span>
+                <span className="chip dim">{memberships.length} {" " + t("位成员")}</span>
                 <button className="ghost-button" onClick={() => setEditingId(selected.id)}>
-                  编辑
+                  {t("编辑")}
                 </button>
                 <button
                   className="ghost-button danger"
                   onClick={() => {
-                    if (!window.confirm(`删除小组「${selected.name}」？已归档会话会保留，但不再属于这个小组。`)) return;
+                    if (!window.confirm(t("删除小组「{0}」？已归档会话会保留，但不再属于这个小组。", selected.name))) return;
                     void rpc("group.delete", { groupId: selected.id })
                       .then(async () => {
                         setSelectedId(null);
                         await refresh();
-                        toast("小组已删除", "success");
+                        toast(t("小组已删除"), "success");
                       })
                       .catch(() => undefined);
                   }}
                 >
-                  删除
+                  {t("删除")}
                 </button>
               </div>
 
               <div className="card">
-                <h3>组长</h3>
+                <h3>{t("组长")}</h3>
                 {lead ? (
                   <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
                     <Avatar name={lead.name} color={lead.color} large />
                     <div>
                       <div style={{ fontWeight: 600 }}>{lead.name}</div>
-                      <div style={{ color: "#8a8a90", fontSize: 11.5 }}>
-                        {lead.title} · {leadMembership?.duty || "负责分派、汇总、对用户回话"}
+                      <div style={{ color: "var(--muted)", fontSize: "0.92rem" }}>
+                        {lead.title} · {leadMembership?.duty || t("负责分派、汇总、对用户回话")}
                       </div>
                     </div>
                   </div>
                 ) : (
-                  <div style={{ color: "#8a8a90" }}>没有组长。</div>
+                  <div style={{ color: "var(--muted)" }}>{t("没有组长。")}</div>
                 )}
               </div>
 
               <div>
-                <div className="field-label">成员</div>
+                <div className="field-label">{t("成员")}</div>
                 <div className="member-grid">
                   {memberships.map((membership) => {
                     const agent = bootstrap?.agents.find((entry) => entry.id === membership.agentId);
@@ -112,7 +113,7 @@ export function GroupsView() {
                           <Avatar name={agent?.name ?? "?"} color={agent?.color} />
                           {agent?.name ?? membership.agentId}
                           <span className={`role${membership.role === "member" ? " member" : ""}`}>
-                            {membership.role === "lead" ? "组长" : "成员"}
+                            {membership.role === "lead" ? t("组长") : t("成员")}
                           </span>
                         </div>
                         <div className="body">
@@ -134,10 +135,10 @@ export function GroupsView() {
               </div>
 
               <div className="card">
-                <h3>授予的技能（并集）</h3>
+                <h3>{t("授予的技能（并集）")}</h3>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {selected.grantedSkills.length === 0 ? (
-                    <span style={{ color: "#8a8a90" }}>没有单独授予，成员用自己的技能。</span>
+                    <span style={{ color: "var(--muted)" }}>{t("没有单独授予，成员用自己的技能。")}</span>
                   ) : (
                     selected.grantedSkills.map((skill) => (
                       <span className="chip purple" key={skill}>
@@ -149,10 +150,10 @@ export function GroupsView() {
               </div>
 
               <div className="card">
-                <h3>允许的工作区</h3>
+                <h3>{t("允许的工作区")}</h3>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {selected.allowedWorkspaceIds.length === 0 ? (
-                    <span style={{ color: "#8a8a90" }}>不限制，按 Todo 的工作区来。</span>
+                    <span style={{ color: "var(--muted)" }}>{t("不限制，按 Todo 的工作区来。")}</span>
                   ) : (
                     selected.allowedWorkspaceIds.map((id) => {
                       const workspace = bootstrap?.workspaces.find((entry) => entry.id === id);
@@ -167,9 +168,9 @@ export function GroupsView() {
               </div>
 
               <div className="card">
-                <h3>组规</h3>
+                <h3>{t("组规")}</h3>
                 {selected.rules.length === 0 ? (
-                  <div style={{ color: "#8a8a90" }}>没有组规。M1 先靠组长的人设。</div>
+                  <div style={{ color: "var(--muted)" }}>{t("没有组规。M1 先靠组长的人设。")}</div>
                 ) : (
                   <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.7 }}>
                     {selected.rules.map((rule) => (
@@ -195,7 +196,7 @@ export function GroupsView() {
             setEditingId(null);
             setSelectedId(group.id);
             await refresh();
-            toast(editingGroup ? "小组已更新" : "小组已创建", "success");
+            toast(editingGroup ? t("小组已更新") : t("小组已创建"), "success");
           }}
         />
       ) : null}
@@ -272,15 +273,15 @@ function GroupFormModal({
 
   return (
     <Modal
-      title={group ? "编辑小组" : "新建小组"}
+      title={group ? t("编辑小组") : t("新建小组")}
       onClose={onClose}
       footer={
         <>
           <button className="ghost-button" onClick={onClose}>
-            取消
+            {t("取消")}
           </button>
           <button className="primary-button" disabled={saving || !name.trim() || !leadId} onClick={() => void save()}>
-            {saving ? (group ? "保存中…" : "创建中…") : group ? "保存" : "创建"}
+            {saving ? (group ? t("保存中…") : t("创建中…")) : group ? t("保存") : t("创建")}
           </button>
         </>
       }
@@ -291,16 +292,16 @@ function GroupFormModal({
           <input className="text-input" value={emoji} onChange={(event) => setEmoji(event.target.value)} />
         </div>
         <div>
-          <div className="field-label">小组名</div>
-          <input className="text-input" value={name} onChange={(event) => setName(event.target.value)} placeholder="推理优化" />
+          <div className="field-label">{t("小组名")}</div>
+          <input className="text-input" value={name} onChange={(event) => setName(event.target.value)} placeholder={t("推理优化")} />
         </div>
       </div>
       <div>
-        <div className="field-label">描述</div>
+        <div className="field-label">{t("描述")}</div>
         <textarea className="textarea" value={description} onChange={(event) => setDescription(event.target.value)} />
       </div>
       <div>
-        <div className="field-label" id="group-lead-label">组长</div>
+        <div className="field-label" id="group-lead-label">{t("组长")}</div>
         <ChoiceSelect
           aria-labelledby="group-lead-label"
           value={leadId}
@@ -309,7 +310,7 @@ function GroupFormModal({
         />
       </div>
       <div>
-        <div className="field-label" id="group-members-label">成员（可多选）</div>
+        <div className="field-label" id="group-members-label">{t("成员（可多选）")}</div>
         <CheckboxChoices
           labelId="group-members-label"
           values={memberIds}
@@ -320,18 +321,18 @@ function GroupFormModal({
         />
       </div>
       <div>
-        <div className="field-label" id="group-skills-label">授予的技能</div>
+        <div className="field-label" id="group-skills-label">{t("授予的技能")}</div>
         <SkillPicker value={skills} onChange={setSkills} labelledBy="group-skills-label" />
       </div>
       {workspaces.length > 0 ? (
         <div>
-          <div className="field-label" id="group-workspaces-label">允许的工作区</div>
+          <div className="field-label" id="group-workspaces-label">{t("允许的工作区")}</div>
           <CheckboxChoices
             labelId="group-workspaces-label"
             values={workspaceIds}
             options={workspaces.map((workspace) => ({ value: workspace.id, label: workspace.name }))}
             onToggle={toggleWorkspace}
-            emptyLabel="不限制"
+            emptyLabel={t("不限制")}
           />
         </div>
       ) : null}

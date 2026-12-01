@@ -1,3 +1,5 @@
+import { t } from "./i18n";
+import { interfaceLanguage } from "./preferences";
 import type {
   Agent,
   Effort,
@@ -67,11 +69,12 @@ export const sourceKindLabel: Record<SourceRef["kind"], string> = {
 };
 
 export function sourceLabel(source: SourceRef | null): string {
-  if (!source) return "手动";
-  const base = sourceKindLabel[source.kind] ?? source.kind;
-  if (!source.label || source.label === base) return base;
-  if (source.label.startsWith(base)) return source.label;
-  return `${base} · ${source.label}`;
+  if (!source) return t("手动");
+  const kind = sourceKindLabel[source.kind] ?? source.kind;
+  const label = t(kind);
+  if (!source.label || source.label === kind) return label;
+  if (source.label.startsWith(kind)) return label + source.label.slice(kind.length);
+  return `${label} · ${source.label}`;
 }
 
 export function sourceClass(source: SourceRef | null): string {
@@ -110,17 +113,17 @@ export function relativeTime(value: string | null | undefined): string {
   const diff = now - date.getTime();
   if (Number.isNaN(diff)) return "";
   const minute = 60_000;
-  if (diff < minute) return "刚刚";
-  if (diff < 60 * minute) return `${Math.floor(diff / minute)} 分钟前`;
-  if (diff < 24 * 60 * minute) return `${Math.floor(diff / (60 * minute))} 小时前`;
-  if (diff < 48 * 60 * minute) return "昨天";
-  if (diff < 7 * 24 * 60 * minute) return `${Math.floor(diff / (24 * 60 * minute))} 天前`;
-  return date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
+  if (diff < minute) return t("刚刚");
+  if (diff < 60 * minute) return t("{0} 分钟前", Math.floor(diff / minute));
+  if (diff < 24 * 60 * minute) return t("{0} 小时前", Math.floor(diff / (60 * minute)));
+  if (diff < 48 * 60 * minute) return t("昨天");
+  if (diff < 7 * 24 * 60 * minute) return t("{0} 天前", Math.floor(diff / (24 * 60 * minute)));
+  return date.toLocaleDateString(interfaceLanguage(), { month: "short", day: "numeric" });
 }
 
 export function clockTime(value: string | null | undefined): string {
   if (!value) return "";
-  return new Date(value).toLocaleTimeString("zh-CN", {
+  return new Date(value).toLocaleTimeString(interfaceLanguage(), {
     hour: "2-digit",
     minute: "2-digit",
   });
@@ -129,7 +132,11 @@ export function clockTime(value: string | null | undefined): string {
 export function dueLabel(value: string | null): string {
   if (!value) return "";
   const date = new Date(value);
-  return date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
+  return date.toLocaleDateString(interfaceLanguage(), { month: "short", day: "numeric" });
+}
+
+export function dateTime(value: string): string {
+  return new Date(value).toLocaleString(interfaceLanguage(), { dateStyle: "medium", timeStyle: "short" });
 }
 
 export function truncate(value: string, length: number): string {

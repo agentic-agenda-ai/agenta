@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import type { Quadrant, Todo, TodoStatus } from "../protocol";
 import { priorityLabel, quadrantLabel, sourceClass, sourceLabel, todoStatusLabel } from "../lib/format";
 import { summarizeTodoTitle, todoStages } from "../lib/todos";
@@ -39,7 +40,7 @@ function Card({
         </div>
         <div className="todo-meta">
           <span className={`chip ${todo.priority === "urgent" || todo.priority === "high" ? "orange" : "dim"}`}>
-            {priorityLabel[todo.priority]}
+            {t(priorityLabel[todo.priority])}
           </span>
           {todo.tags.slice(0, 1).map((tag) => (
             <span className="chip" key={tag}>{tag}</span>
@@ -49,16 +50,16 @@ function Card({
       <div className="board-edit">
         {layout === "board" ? (
           <ChoiceSelect
-            aria-label={`${title}的阶段`}
+            aria-label={t("{0}的阶段", title)}
             value={todo.status}
-            options={boardStatuses.map((value) => ({ value, label: todoStatusLabel[value] }))}
+            options={boardStatuses.map((value) => ({ value, label: t(todoStatusLabel[value]) }))}
             onChange={(status) => onUpdate(todo, { status })}
           />
         ) : (
           <ChoiceSelect
-            aria-label={`${title}的象限`}
+            aria-label={t("{0}的象限", title)}
             value={todo.quadrant}
-            options={quadrantOrder.map((value) => ({ value, label: quadrantLabel[value] }))}
+            options={quadrantOrder.map((value) => ({ value, label: t(quadrantLabel[value]) }))}
             onChange={(quadrant) => onUpdate(todo, { quadrant })}
           />
         )}
@@ -88,7 +89,7 @@ export function TodoBoard({
   }
 
   if (todos.length === 0) {
-    return <div className="list-scroll"><EmptyState icon="🗂" title="没有匹配的 Todo" /></div>;
+    return <div className="list-scroll"><EmptyState icon="🗂" title={t("没有匹配的 Todo")} /></div>;
   }
 
   if (layout === "quadrant") {
@@ -99,14 +100,14 @@ export function TodoBoard({
           return (
             <div key={quadrant} style={{ padding: "6px 10px 10px" }}>
               <div className="list-group-title" style={{ padding: "6px 4px" }}>
-                {quadrantLabel[quadrant]} · {items.length}
+                {t(quadrantLabel[quadrant])} · {items.length}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {items.map((todo) => (
                   <Card key={todo.id} todo={todo} layout={layout} onSelect={onSelect} onUpdate={update} />
                 ))}
                 {items.length === 0 ? (
-                  <div style={{ color: "#6f6f76", fontSize: 11, padding: "4px 6px" }}>空</div>
+                  <div style={{ color: "var(--dim)", fontSize: "0.88rem", padding: "4px 6px" }}>{t("空")}</div>
                 ) : null}
               </div>
             </div>
@@ -125,7 +126,7 @@ export function TodoBoard({
           return (
             <div key={status} style={{ flex: 1, minWidth: 120 }}>
               <div className="list-group-title" style={{ padding: "6px 4px" }}>
-                {todoStatusLabel[status]} · {items.length}
+                {t(todoStatusLabel[status])} · {items.length}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {items.map((todo) => (

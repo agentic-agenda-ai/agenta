@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useEffect, type ReactNode } from "react";
 import { useApp } from "../state";
 import { initials } from "../lib/format";
@@ -57,7 +58,7 @@ export function Modal({
       >
         <div className="modal-head">
           <h2>{title}</h2>
-          <button className="close" onClick={onClose} aria-label="关闭">
+          <button className="close" onClick={onClose} aria-label={t("关闭")}>
             ✕
           </button>
         </div>
@@ -93,9 +94,9 @@ export function Splash({ error }: { error?: string | null }) {
       <div>Agenta</div>
       {error ? (
         <div className="error">
-          <p>无法连接 agentad：{error}</p>
-          <p style={{ color: "#8a8a90" }}>
-            请确认后端已启动，或在项目根目录运行 `cargo build -p agentad`。
+          <p>{t("无法连接 agentad：")}{error}</p>
+          <p style={{ color: "var(--muted)" }}>
+            {t("请确认后端已启动，或在项目根目录运行 `cargo build -p agentad`。")}
           </p>
         </div>
       ) : (

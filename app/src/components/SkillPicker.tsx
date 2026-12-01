@@ -1,3 +1,4 @@
+import { t } from "../lib/i18n";
 import { useEffect, useState } from "react";
 import type { RuntimeKind } from "../protocol";
 import { useApp } from "../state";
@@ -43,7 +44,7 @@ export function SkillPicker({
   const selected = new Set(value);
   for (const name of selected) {
     if (!skillsByName.has(name)) {
-      skillsByName.set(name, { name, description: catalog ? "本机目录中未找到此技能" : null });
+      skillsByName.set(name, { name, description: catalog ? t("本机目录中未找到此技能") : null });
     }
   }
   const search = query.trim().toLowerCase();
@@ -51,13 +52,13 @@ export function SkillPicker({
     name.toLowerCase().includes(search) || description?.toLowerCase().includes(search),
   );
   const status = loadFailed
-    ? "无法加载本机技能目录"
+    ? t("无法加载本机技能目录")
     : !catalog
-      ? "正在加载本机技能…"
+      ? t("正在加载本机技能…")
       : skillsByName.size === 0
-        ? "暂无本机技能"
+        ? t("暂无本机技能")
         : matching.length === 0
-          ? "没有匹配的技能"
+          ? t("没有匹配的技能")
           : null;
 
   return (
@@ -65,8 +66,8 @@ export function SkillPicker({
       <input
         type="search"
         className="text-input"
-        aria-label="搜索本机技能"
-        placeholder="搜索技能名称或说明"
+        aria-label={t("搜索本机技能")}
+        placeholder={t("搜索技能名称或说明")}
         value={query}
         onChange={(event) => setQuery(event.currentTarget.value)}
       />
