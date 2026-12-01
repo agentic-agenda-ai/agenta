@@ -1342,16 +1342,34 @@ fn merge_skill_grants(agent: &mut Agent, group: Option<&Group>, membership: Opti
     agent.skills.dedup();
 }
 
+async fn recovery_agent(
+    store: &agenta_core::Store,
+    agent_id: &str,
+    group_id: Option<&str>,
+) -> Result<Agent, RpcError> {
+    let mut agent = store
+        .get_agent(agent_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Agent 不存在"))?;
+    let Some(group_id) = group_id else {
+        return Ok(agent);
+    };
+    let group = store.get_group(group_id).await.map_err(internal)?;
+    let memberships = store.list_memberships().await.map_err(internal)?;
+    let membership = memberships
+        .iter()
+        .find(|member| member.group_id == group_id && member.agent_id == agent_id);
+    merge_skill_grants(&mut agent, group.as_ref(), membership);
+    Ok(agent)
+}
+
 async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(), RpcError> {
     if state.runtime_manager.is_running(&session.id).await {
         return Ok(());
     }
-    let mut agent = state
-        .store
-        .get_agent(&session.agent_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| not_found("Agent 不存在"))?;
+    let agent =
+        recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
     let todo = match session.todo_id.as_deref() {
         Some(todo_id) => state.store.get_todo(todo_id).await.map_err(internal)?,
         None => None,
@@ -1375,14 +1393,6 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
     tokio::fs::create_dir_all(&cwd).await.map_err(internal)?;
     let codex_home = state.home.join("runtimes/codex").join(&agent.id);
     if agent.runtime == RuntimeKind::Codex {
-        if let Some(group_id) = session.group_id.as_deref() {
-            let group = state.store.get_group(group_id).await.map_err(internal)?;
-            let memberships = state.store.list_memberships().await.map_err(internal)?;
-            let membership = memberships
-                .iter()
-                .find(|member| member.group_id == group_id && member.agent_id == agent.id);
-            merge_skill_grants(&mut agent, group.as_ref(), membership);
-        }
         prepare_codex_home(&state.codex_source_home, &codex_home, &agent.skills)
             .await
             .map_err(internal)?;
@@ -1404,6 +1414,58 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
         .await
         .map_err(internal)?;
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn acp_recovery_merges_only_the_sessions_group_and_membership_grants() {
+    let home = std::env::temp_dir().join(format!("agenta-recovery-{}", new_id()));
+    let store = agenta_core::Store::open(&home.join("agenta.db"))
+        .await
+        .unwrap();
+
+    for runtime in [RuntimeKind::Dsh, RuntimeKind::Antigravity] {
+        let mut agent = service::default_agent(runtime, "test", Effort::Medium, "test");
+        agent.skills = vec!["agent".into(), "shared".into()];
+        store.save_agent(&agent).await.unwrap();
+
+        let mut group = service::default_group(&agent.id);
+        group.granted_skills = vec!["group".into(), "shared".into()];
+        store.save_group(&group).await.unwrap();
+        let mut member = service::default_membership(&agent.id, &group.id);
+        member.extra_skills = vec!["member".into(), "shared".into()];
+        store.save_membership(&member).await.unwrap();
+
+        let mut other_group = service::default_group(&agent.id);
+        other_group.granted_skills = vec!["other-group".into()];
+        store.save_group(&other_group).await.unwrap();
+        let mut other_member = service::default_membership(&agent.id, &other_group.id);
+        other_member.extra_skills = vec!["other-member".into()];
+        store.save_membership(&other_member).await.unwrap();
+
+        let (first, second) = tokio::join!(
+            recovery_agent(&store, &agent.id, Some(&group.id)),
+            recovery_agent(&store, &agent.id, Some(&other_group.id)),
+        );
+        assert_eq!(
+            first.unwrap().skills,
+            ["agent", "group", "member", "shared"]
+        );
+        assert_eq!(
+            second.unwrap().skills,
+            ["agent", "other-group", "other-member", "shared"]
+        );
+        assert_eq!(
+            recovery_agent(&store, &agent.id, None)
+                .await
+                .unwrap()
+                .skills,
+            agent.skills
+        );
+    }
+
+    store.pool().close().await;
+    tokio::fs::remove_dir_all(home).await.unwrap();
 }
 
 fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {

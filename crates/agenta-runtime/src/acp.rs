@@ -6,6 +6,7 @@
 //! protocol code here (instead of one module per vendor) means a new runtime
 //! only needs a launch descriptor and a capability probe.
 
+use crate::acp_skills;
 use crate::manager::{native_session_event, status_event, RuntimeCommand, RuntimeContext};
 use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, Effort, ModelInfo, SessionEvent,
@@ -155,75 +156,133 @@ pub async fn dsh_descriptor(agenta_home: &Path, agent_id: Option<&str>) -> Resul
     })
 }
 
-pub async fn dsh_launch(ctx: &RuntimeContext) -> Result<AcpLaunch> {
-    dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id)).await
+async fn dsh_launch(ctx: &RuntimeContext, target: PathBuf) -> Result<AcpLaunch> {
+    let mut launch = dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id)).await?;
+    let home = dirs::home_dir();
+    let sources = dsh_skill_sources(&ctx.agenta_home)
+        .chain(acp_skills::common_sources(home.as_deref()))
+        .collect::<Vec<_>>();
+    let grants = ctx.agent.skills.clone();
+    let patch = tokio::task::spawn_blocking(move || prepare_dsh_skills(&target, &grants, &sources))
+        .await??;
+    launch
+        .args
+        .extend(["--patch".into(), patch.to_string_lossy().into_owned()]);
+    Ok(launch)
 }
 
-/// Build the launch descriptor for Antigravity.
-///
-/// The shipped Antigravity `language_server` does not expose ACP. T3 Code's
-/// `antigravity-acp` tool does, so prefer that installation and pass a
-/// per-agent `--gemini-dir` that shares the user's existing login state.
-pub async fn antigravity_descriptor(
-    agenta_home: &Path,
-    agent_id: Option<&str>,
-) -> Option<AcpLaunch> {
+fn prepare_dsh_skills(target: &Path, grants: &[String], sources: &[PathBuf]) -> Result<PathBuf> {
+    std::fs::create_dir_all(target)?;
+    let target = target.canonicalize()?;
+    acp_skills::materialize(&target.join("skills"), grants, sources)?;
+    let empty = target.join("empty");
+    std::fs::create_dir(&empty)?;
+    let patch = target.join("agenta-skills.yml");
+    // JSON is valid YAML and keeps paths with spaces or special characters intact.
+    std::fs::write(
+        &patch,
+        serde_json::to_vec(&json!([{
+            "id": "skill-filesystem",
+            "config": {"dshHome": target, "agentsHome": empty, "customSkillDirs": []}
+        }]))?,
+    )?;
+    Ok(patch)
+}
+
+fn dsh_skill_sources(agenta_home: &Path) -> impl Iterator<Item = PathBuf> {
+    let configured = std::env::var_os("AGENTA_DSH_HOME").map(PathBuf::from);
+    let user = std::env::var_os("DSH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))
+        .unwrap_or_else(|| agenta_home.join("dsh-source"));
+    configured
+        .into_iter()
+        .chain([user])
+        .chain(std::env::var_os("DSH_AGENTS_HOME").map(PathBuf::from))
+        .map(|root| root.join("skills"))
+}
+
+fn antigravity_entry() -> Option<(AcpLaunch, bool)> {
     if let Ok(command) = std::env::var("AGENTA_ANTIGRAVITY_ACP_CMD") {
         if !command.trim().is_empty() {
-            return Some(AcpLaunch::shell("Antigravity ACP bridge", command));
+            return Some((AcpLaunch::shell("Antigravity ACP bridge", command), false));
         }
     }
     let binary = antigravity_binary()?;
-    let name = binary
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if name.contains("acp") {
-        return Some(AcpLaunch {
-            program: binary.to_string_lossy().to_string(),
+    let name = binary.file_name()?.to_string_lossy();
+    let native = name == "antigravity"
+        || binary
+            .canonicalize()
+            .ok()
+            .is_some_and(|path| path.file_name().is_some_and(|name| name == "antigravity"));
+    if !native && !name.contains("acp") {
+        return None;
+    }
+
+    Some((
+        AcpLaunch {
+            program: binary.to_string_lossy().into_owned(),
             args: Vec::new(),
             env: Vec::new(),
-            label: "Antigravity ACP".to_string(),
-        });
-    }
-    if name == "antigravity" {
-        let gemini_dir = prepare_antigravity_home(agenta_home, agent_id).await.ok()?;
-        return Some(AcpLaunch {
-            program: binary.to_string_lossy().to_string(),
-            args: vec![
-                "acp".to_string(),
-                "--gemini-dir".to_string(),
-                gemini_dir.to_string_lossy().to_string(),
-            ],
-            env: Vec::new(),
-            label: "Antigravity ACP".to_string(),
-        });
-    }
-    None
+            label: if native {
+                "Antigravity ACP"
+            } else {
+                "Antigravity ACP bridge"
+            }
+            .into(),
+        },
+        native,
+    ))
 }
 
-pub async fn antigravity_launch(ctx: &RuntimeContext) -> Result<AcpLaunch> {
-    antigravity_descriptor(&ctx.agenta_home, Some(&ctx.agent.id))
-        .await
-        .ok_or_else(|| {
-            anyhow!(
-                "Antigravity 没有找到 ACP 入口。请设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge，或安装 T3 Code 的 antigravity-acp。"
-            )
-        })
+pub(crate) async fn antigravity_descriptor(agenta_home: &Path) -> Result<Option<AcpLaunch>> {
+    let Some((mut launch, native)) = antigravity_entry() else {
+        return Ok(None);
+    };
+    if native {
+        prepare_antigravity_launch(&mut launch, agenta_home, "probe", None, false, &[]).await?;
+    }
+    Ok(Some(launch))
 }
 
-async fn prepare_antigravity_home(agenta_home: &Path, agent_id: Option<&str>) -> Result<PathBuf> {
+async fn prepare_antigravity_launch(
+    launch: &mut AcpLaunch,
+    agenta_home: &Path,
+    session_id: &str,
+    agent_id: Option<&str>,
+    restore_legacy: bool,
+    grants: &[String],
+) -> Result<()> {
     let target = agenta_home
+        .join("runtimes/antigravity-sessions")
+        .join(session_id);
+    let legacy = agenta_home
         .join("runtimes/antigravity")
         .join(agent_id.unwrap_or("probe"));
-    tokio::fs::create_dir_all(&target).await?;
-    let Some(source) = dirs::home_dir().map(|home| home.join(".gemini")) else {
-        return Ok(target);
-    };
-    for name in ["antigravity", "config", "settings.json"] {
-        link_or_copy(&source.join(name), &target.join(name)).await?;
-    }
-    Ok(target)
+    let home = dirs::home_dir();
+    let sources = acp_skills::common_sources(home.as_deref());
+    let user_gemini = home.map(|home| home.join(".gemini"));
+    let grants = grants.to_vec();
+    let gemini_dir = tokio::task::spawn_blocking(move || {
+        crate::antigravity_skills::prepare_gemini_dir(
+            &target,
+            user_gemini.as_deref(),
+            &legacy,
+            restore_legacy,
+            &grants,
+            &sources,
+        )?;
+        target
+            .canonicalize()
+            .with_context(|| format!("resolve Gemini directory {}", target.display()))
+    })
+    .await??;
+    launch.args.extend([
+        "acp".into(),
+        "--gemini-dir".into(),
+        gemini_dir.to_string_lossy().into_owned(),
+    ]);
+    Ok(())
 }
 
 async fn copy_if_exists(source: &Path, target: &Path) -> Result<()> {
@@ -1479,8 +1538,22 @@ pub async fn run_dsh(
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
     tx: mpsc::UnboundedSender<SessionEvent>,
 ) -> Result<()> {
-    let launch = dsh_launch(&ctx).await?;
-    run(ctx, cmd_rx, tx, launch).await
+    let skills = ctx.agenta_home.join("runtimes/dsh-sessions").join(format!(
+        "{}-{}",
+        ctx.session_id,
+        uuid::Uuid::new_v4()
+    ));
+    let result = async {
+        let launch = dsh_launch(&ctx, skills.clone()).await?;
+        run(ctx, cmd_rx, tx, launch).await
+    }
+    .await;
+    if let Err(error) = tokio::fs::remove_dir_all(&skills).await {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %skills.display(), %error, "remove DSH session skills");
+        }
+    }
+    result
 }
 
 pub async fn run_antigravity(
@@ -1488,7 +1561,29 @@ pub async fn run_antigravity(
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
     tx: mpsc::UnboundedSender<SessionEvent>,
 ) -> Result<()> {
-    let launch = antigravity_launch(&ctx).await?;
+    let (mut launch, native) = antigravity_entry().ok_or_else(|| {
+        anyhow!(
+            "Antigravity 没有找到 ACP 入口。请设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge，或安装 T3 Code 的 antigravity-acp。"
+        )
+    })?;
+    if native {
+        prepare_antigravity_launch(
+            &mut launch,
+            &ctx.agenta_home,
+            &ctx.session_id,
+            Some(&ctx.agent.id),
+            ctx.resume_session_id.is_some(),
+            &ctx.agent.skills,
+        )
+        .await?;
+    } else {
+        simple_event(
+            &tx,
+            &ctx.session_id,
+            SessionEventKind::Notice,
+            "当前使用自定义 Antigravity ACP bridge。技能发现和白名单由该 bridge 管理。",
+        );
+    }
     run(ctx, cmd_rx, tx, launch).await
 }
 
@@ -1585,21 +1680,25 @@ pub async fn run(
     let capabilities = capabilities_from_init(&init);
     let resume_id = ctx.resume_session_id.clone();
     let (session_result, resumed) = match resume_id.as_deref() {
-        Some(native_id) if capabilities.resume => {
-            let resume = client
-                .request_until(
-                    &mut msg_rx,
-                    "session/resume",
-                    json!({
-                        "sessionId": native_id,
-                        "cwd": ctx.cwd,
-                        "mcpServers": []
-                    }),
-                    &tx,
-                    &ctx,
-                )
-                .await;
-            match resume {
+        Some(native_id) if capabilities.resume || capabilities.load_session => {
+            let params = json!({"sessionId": native_id, "cwd": ctx.cwd, "mcpServers": []});
+            let mut restored = if capabilities.resume {
+                client
+                    .request_until(&mut msg_rx, "session/resume", params.clone(), &tx, &ctx)
+                    .await
+            } else {
+                Err(anyhow!("ACP agent did not advertise session/resume"))
+            };
+            // A provider can advertise resume but only be able to load some
+            // stored conversations. Agenta already has the replayed events.
+            if restored.is_err() && capabilities.load_session {
+                client.suppress_updates = true;
+                restored = client
+                    .request_until(&mut msg_rx, "session/load", params, &tx, &ctx)
+                    .await;
+                client.suppress_updates = false;
+            }
+            match restored {
                 Ok(result) => (result, true),
                 Err(error) => {
                     simple_event(
@@ -1607,41 +1706,6 @@ pub async fn run(
                         &session_id,
                         SessionEventKind::Notice,
                         format!("恢复 ACP 会话失败，已新建会话：{error:#}"),
-                    );
-                    (
-                        open_new_acp_session(&mut client, &mut msg_rx, &tx, &ctx).await?,
-                        false,
-                    )
-                }
-            }
-        }
-        Some(native_id) if capabilities.load_session => {
-            // `session/load` replays the conversation as session/update
-            // notifications. Agenta already persisted those events, so drop
-            // the replay and keep the native id.
-            client.suppress_updates = true;
-            let loaded = client
-                .request_until(
-                    &mut msg_rx,
-                    "session/load",
-                    json!({
-                        "sessionId": native_id,
-                        "cwd": ctx.cwd,
-                        "mcpServers": []
-                    }),
-                    &tx,
-                    &ctx,
-                )
-                .await;
-            client.suppress_updates = false;
-            match loaded {
-                Ok(result) => (result, true),
-                Err(error) => {
-                    simple_event(
-                        &tx,
-                        &session_id,
-                        SessionEventKind::Notice,
-                        format!("加载 ACP 会话失败，已新建会话：{error:#}"),
                     );
                     (
                         open_new_acp_session(&mut client, &mut msg_rx, &tx, &ctx).await?,
@@ -1785,6 +1849,42 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsh_patches_only_skill_roots_for_each_session() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("agenta dsh {}", uuid::Uuid::new_v4()));
+        let source = root.join("personal");
+        for name in ["group-one", "group-two", "private"] {
+            let skill = source.join(name);
+            std::fs::create_dir_all(skill.join("scripts"))?;
+            std::fs::write(skill.join("SKILL.md"), name)?;
+            std::fs::write(skill.join("scripts/resource.txt"), name)?;
+        }
+
+        for (session, allowed) in [("one", "group-one"), ("two", "group-two")] {
+            let target = root.join(session);
+            let patch =
+                prepare_dsh_skills(&target, &[allowed.into()], std::slice::from_ref(&source))?;
+            let overlay: Value = serde_json::from_slice(&std::fs::read(patch)?)?;
+            let target = target.canonicalize()?;
+            assert_eq!(
+                overlay,
+                json!([{
+                    "id": "skill-filesystem",
+                    "config": {"dshHome": target, "agentsHome": target.join("empty"), "customSkillDirs": []}
+                }])
+            );
+            let skills = target.join("skills");
+            assert_eq!(std::fs::read_dir(&skills)?.count(), 1);
+            assert_eq!(
+                std::fs::read_to_string(skills.join(allowed).join("scripts/resource.txt"))?,
+                allowed
+            );
+            assert_eq!(std::fs::read_dir(target.join("empty"))?.count(), 0);
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn parses_acp_capabilities() {

@@ -1,4 +1,6 @@
 pub mod acp;
+mod acp_skills;
+mod antigravity_skills;
 pub mod codex;
 pub mod detect;
 pub mod fake;
