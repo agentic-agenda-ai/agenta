@@ -1015,7 +1015,9 @@ pub async fn dispatch(
             if let Some(value) = params.router_agent_id {
                 settings.router_agent_id = Some(value);
             }
-            if let Some(value) = params.default_workspace_id {
+            if params.clear_default_workspace == Some(true) {
+                settings.default_workspace_id = None;
+            } else if let Some(value) = params.default_workspace_id {
                 settings.default_workspace_id = Some(value);
             }
             if let Some(value) = params.theme {
