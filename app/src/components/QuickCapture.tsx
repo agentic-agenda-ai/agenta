@@ -84,6 +84,7 @@ export function QuickCapture({
   const [submitting, setSubmitting] = useState(false);
   const textarea = useRef<HTMLTextAreaElement | null>(null);
 
+  const manualTodo = mode === "todo";
   const suggestion = triage?.text === text ? triage.suggestion : undefined;
   const strippedText = stripPrefix(text.trim());
   const title = strippedText || text.trim();
@@ -92,9 +93,9 @@ export function QuickCapture({
     workspaces.find((entry) => entry.name.trim() && text.includes(entry.name))?.id ?? "";
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
   const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
-  const suggestedGroupId = isNote ? null : workspaceId
+  const suggestedGroupId = workspaceId && (manualTodo || !isNote)
     ? workspace?.defaultGroupId
-    : suggestion?.groupId ?? bootstrap?.settings.defaultGroupId;
+    : isNote ? null : suggestion?.groupId ?? bootstrap?.settings.defaultGroupId;
   const wantsChat = mode === "capture" && /^只开个会话/.test(text.trim());
   const target = groupChoice ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
   const chat = target === "chat";
@@ -244,9 +245,10 @@ export function QuickCapture({
   }
 
   return (
-    <div className="capture-panel">
+    <div className={manualTodo ? "capture-panel todo-create" : "capture-panel"}>
+      {manualTodo ? <h2 id="todo-create-title">新建 Todo</h2> : null}
       <div className="capture-input">
-        <span className="plus" aria-hidden="true">＋</span>
+        {!manualTodo ? <span className="plus" aria-hidden="true">＋</span> : null}
         <textarea
           ref={textarea}
           value={text}
@@ -302,7 +304,7 @@ export function QuickCapture({
         </div>
         {!chat ? (
           <>
-            <div className="capture-fields">
+            {!manualTodo ? <div className="capture-fields">
               <div className="capture-field ai">
                 <b>优先级</b>
                 {suggestion?.priority === "high" ? "高" : suggestion?.priority === "urgent" ? "紧急" : "中"}
@@ -315,7 +317,7 @@ export function QuickCapture({
                 <b>截止</b>
                 {due ? dueLabel(due) : "未设置"}
               </div>
-            </div>
+            </div> : null}
             <label>
               <span className="field-label">完成标准</span>
               <textarea
@@ -334,19 +336,21 @@ export function QuickCapture({
         ) : null}
       </div>
       <div className="capture-footer">
-        {mode === "capture" ? (
+        {manualTodo ? (
+          <button className="ghost-button" disabled={submitting} onClick={close}>取消</button>
+        ) : (
           <button className="ghost-button" disabled={submitting} onClick={() => openSessions()}>
             独立会话
           </button>
-        ) : null}
+        )}
         <div className="capture-actions">
           {!chat && canStart ? (
-            <button className="ghost-button" disabled={!canCreate} onClick={() => void create(false)}>
-              只创建
+            <button className="ghost-button" disabled={!canCreate} onClick={() => void create(manualTodo)}>
+              {manualTodo ? "创建并开始" : "只创建"}
             </button>
           ) : null}
-          <button className="primary-button" disabled={!canCreate} onClick={() => void create(true)}>
-            {submitting ? "创建中…" : chat ? "开始对话" : canStart ? "创建并开始" : "只创建"}
+          <button className="primary-button" disabled={!canCreate} onClick={() => void create(!manualTodo)}>
+            {submitting ? "创建中…" : manualTodo ? "创建 Todo" : chat ? "开始对话" : canStart ? "创建并开始" : "只创建"}
           </button>
         </div>
       </div>

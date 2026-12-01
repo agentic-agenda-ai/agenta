@@ -16,7 +16,6 @@ import { SettingsView } from "./SettingsView";
 import { SessionsView } from "./SessionsView";
 import { QuickCapture } from "./QuickCapture";
 import { ChoiceSelect } from "./ChoiceControls";
-import { EmptyState } from "./ui";
 
 const settingsTabs = [
   { id: "general", label: "通用" },
@@ -25,6 +24,12 @@ const settingsTabs = [
   { id: "workspaces", label: "工作区" },
   { id: "routing", label: "路由规则" },
   { id: "sources", label: "来源" },
+] as const;
+
+const todoLayouts = [
+  { value: "list", label: "列表" },
+  { value: "quadrant", label: "四象限" },
+  { value: "board", label: "看板" },
 ] as const;
 
 const pinStorageKey = "agenta.todo-shortcuts";
@@ -44,7 +49,9 @@ export function MainWindow() {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [view, setView] = useState<View>("needs_me");
   const [layout, setLayout] = useState<Layout>("list");
+  const [selectedScope, setSelectedScope] = useState<TodoShortcut | null>(null);
   const [filters, setFilters] = useState(emptyTodoFilters);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [pins, setPins] = useState(readPins);
   const [search, setSearch] = useState("");
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null);
@@ -65,21 +72,32 @@ export function MainWindow() {
     ).length;
     return { allTodos, needsMeTodos, pendingByTodo, inboxCount };
   }, [bootstrap]);
+  const workspaceScope = selectedScope?.kind === "workspace"
+    ? bootstrap?.workspaces.find((workspace) => workspace.id === selectedScope.id)
+    : undefined;
+  const groupScope = selectedScope?.kind === "group"
+    ? bootstrap?.groups.find((group) => group.id === selectedScope.id)
+    : undefined;
+  const scope = workspaceScope || groupScope ? selectedScope : null;
+  const scopedFilters = {
+    ...filters,
+    workspaceId: workspaceScope?.id ?? filters.workspaceId,
+    groupId: groupScope?.id ?? filters.groupId,
+  };
+  const activeFilterCount = Object.values(filters).filter(Boolean).length;
   const todoView = view === "all" || view === "needs_me";
-  const todos = todoView ? filterTodos(view === "needs_me" ? needsMeTodos : allTodos, filters, search) : [];
+  const todos = todoView ? filterTodos(view === "needs_me" ? needsMeTodos : allTodos, scopedFilters, search) : [];
   const retainedTodo = view === "needs_me" && retainedApprovalTodo?.id === selectedTodoId
     ? allTodos.find((todo) => todo.id === selectedTodoId)
     : undefined;
   const selectedTodo = todos.find((todo) => todo.id === selectedTodoId)
-    ?? (retainedTodo ? filterTodos([retainedTodo], filters, search)[0] : undefined);
+    ?? (retainedTodo ? filterTodos([retainedTodo], scopedFilters, search)[0] : undefined);
   const todoSessions = selectedTodo ? (bootstrap?.sessions ?? []).filter(
     (session) => session.todoId === selectedTodo.id && session.status !== "archived",
   ) : [];
   const selectedSession = selectedSessionId
     ? todoSessions.find((session) => session.id === selectedSessionId)
     : todoSessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-  const localMachine = bootstrap?.machines.find((machine) => machine.isLocal) ?? bootstrap?.machines[0];
-
   useEffect(() => {
     try {
       localStorage.setItem(pinStorageKey, JSON.stringify(pins));
@@ -99,7 +117,9 @@ export function MainWindow() {
       setRetainedApprovalTodo(null);
       setView("all");
       setLayout("list");
+      setSelectedScope(null);
       setFilters(emptyTodoFilters);
+      setFiltersOpen(false);
       setSearch("");
       setSelectedTodoId(todoId);
       setSelectedSessionId(null);
@@ -132,7 +152,9 @@ export function MainWindow() {
         ? bootstrap?.sessions.find((entry) => entry.id === target.sessionId)
         : undefined;
       setRetainedApprovalTodo(null);
+      setSelectedScope(null);
       setFilters(emptyTodoFilters);
+      setFiltersOpen(false);
       setSearch("");
       if (session?.todoId) {
         setView("all");
@@ -152,25 +174,34 @@ export function MainWindow() {
 
   if (!bootstrap) return null;
 
-  const contextWorkspace = bootstrap.workspaces.find((entry) => entry.id === filters.workspaceId);
-  const contextGroup = bootstrap.groups.find((entry) => entry.id === filters.groupId);
-  const todoTitle = view === "needs_me" ? "需要我"
-    : [contextWorkspace?.name, contextGroup?.name].filter(Boolean).join(" · ") || "全部 Todo";
+  const defaultGroup = bootstrap.groups.find((group) => group.id === workspaceScope?.defaultGroupId);
+  const todoTitle = view === "needs_me" ? "需要我" : workspaceScope?.name ?? groupScope?.name ?? "全部 Todo";
 
   function navigate(next: View) {
     setRetainedApprovalTodo(null);
     setView(next);
+    setSelectedScope(null);
     setFilters(emptyTodoFilters);
+    setFiltersOpen(false);
     setSearch("");
     setSelectedSessionId(null);
   }
 
-  function openShortcut(shortcut: TodoShortcut) {
+  function openScope(shortcut: TodoShortcut) {
     navigate("all");
-    setFilters({
-      ...emptyTodoFilters,
-      [shortcut.kind === "workspace" ? "workspaceId" : "groupId"]: shortcut.id,
+    setSelectedScope(shortcut);
+    const scopedTodos = allTodos.filter((todo) => shortcut.kind === "workspace"
+      ? todo.workspaceIds.includes(shortcut.id)
+      : todo.groupId === shortcut.id);
+    setSelectedTodoId((current) => {
+      if (scopedTodos.some((todo) => todo.id === current)) return current;
+      return (scopedTodos.find((todo) => todo.status !== "done") ?? scopedTodos[0])?.id ?? null;
     });
+  }
+
+  function manageScope(kind: TodoShortcut["kind"]) {
+    setSettingsTab(kind === "workspace" ? "workspaces" : "groups");
+    navigate("settings");
   }
 
   function togglePin(shortcut: TodoShortcut) {
@@ -200,11 +231,10 @@ export function MainWindow() {
     setView("all");
     setLayout("list");
     setSearch("");
-    setFilters((current) => ({
-      ...emptyTodoFilters,
-      workspaceId: todo.workspaceIds.includes(current.workspaceId) ? current.workspaceId : "",
-      groupId: todo.groupId === current.groupId ? current.groupId : "",
-    }));
+    if (workspaceScope && !todo.workspaceIds.includes(workspaceScope.id)) setSelectedScope(null);
+    if (groupScope && todo.groupId !== groupScope.id) setSelectedScope(null);
+    setFilters(emptyTodoFilters);
+    setFiltersOpen(false);
     selectTodo(todo);
   }
 
@@ -276,56 +306,30 @@ export function MainWindow() {
 
   return (
     <div className="app">
-      <div className="titlebar">
+      <div className="titlebar" inert={captureMode === "todo"}>
         <span className="brand">Agenta</span>
-        {todoView ? (
-          <ChoiceSelect
-            className="layout-choice"
-            aria-label="Todo 视图"
-            value={layout}
-            options={[
-              { value: "list", label: "列表" },
-              { value: "quadrant", label: "四象限" },
-              { value: "board", label: "看板" },
-            ]}
-            onChange={setLayout}
-          />
+        <div className="titlebar-spacer" />
+        <button className="titlebar-capture" onClick={openCapture}>
+          快速录入 <kbd>⌥ Space</kbd>
+        </button>
+        {!todoView ? (
+          <button className="primary-button" onClick={() => setCaptureMode("todo")}>新建 Todo</button>
         ) : null}
-        {todoView ? <div className="search">
-          <span>⌕</span>
-          <input
-            value={search}
-            onChange={(event) => {
-              setRetainedApprovalTodo(null);
-              setSearch(event.target.value);
-            }}
-            placeholder="搜索 Todo…"
-            aria-label="搜索 Todo"
-          />
-        </div> : <div className="titlebar-spacer" />}
-        <div className="machine-pill" title={connection === "online" ? "agentad 已连接" : "agentad 未连接"}>
-          <span className={`dot${connection === "online" ? "" : " offline"}`} />
-          {localMachine?.name ?? "本机"}
-        </div>
-        <button className="ghost-button" onClick={openCapture}>
-          ⌥Space 快速录入
-        </button>
-        <button className="primary-button" onClick={() => setCaptureMode("todo")}>
-          ＋ 新 Todo
-        </button>
       </div>
 
-      <div className="app-main">
+      <div className="app-main" inert={captureMode === "todo"}>
         <Sidebar
           bootstrap={bootstrap}
           view={view}
-          filters={filters}
+          scope={scope}
           pins={pins}
           inboxCount={inboxCount}
           needsMeCount={needsMeTodos.length}
-          allCount={allTodos.length}
+          connected={connection === "online"}
           onView={navigate}
-          onShortcut={openShortcut}
+          onShortcut={openScope}
+          onPin={togglePin}
+          onManage={manageScope}
         />
 
         {view === "inbox" ? <InboxView /> : null}
@@ -360,20 +364,63 @@ export function MainWindow() {
         {todoView ? (
           <>
             <section className={`list-pane${layout === "board" ? " board-pane" : ""}`}>
-              <div className="list-header">
-                <h2>{todoTitle}</h2>
-                <span>{todos.length} 项</span>
-              </div>
-              <TodoFilters
-                bootstrap={bootstrap}
-                filters={filters}
-                pins={pins}
-                onChange={(next) => {
-                  setRetainedApprovalTodo(null);
-                  setFilters(next);
-                }}
-                onPin={togglePin}
-              />
+              <header className="todo-list-top">
+                <div className="list-header">
+                  <div>
+                    <h2 title={todoTitle}>{todoTitle}</h2>
+                    <div className="list-context">
+                      <span>{todos.length} 项</span>
+                      {workspaceScope ? (
+                        <button className="list-context-link" onClick={() => manageScope("workspace")}>
+                          {defaultGroup ? "默认小组 · " + defaultGroup.name : "设置默认小组"}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <button className="primary-button" onClick={() => setCaptureMode("todo")}>＋ 新建 Todo</button>
+                </div>
+                <div className="todo-toolbar">
+                  <div className="search">
+                    <span aria-hidden="true">⌕</span>
+                    <input
+                      value={search}
+                      onChange={(event) => {
+                        setRetainedApprovalTodo(null);
+                        setSearch(event.target.value);
+                      }}
+                      placeholder="搜索 Todo"
+                      aria-label="搜索 Todo"
+                    />
+                  </div>
+                  <button
+                    className="ghost-button todo-filter-toggle"
+                    aria-expanded={filtersOpen}
+                    aria-controls={filtersOpen ? "todo-filters" : undefined}
+                    onClick={() => setFiltersOpen((open) => !open)}
+                  >
+                    筛选{activeFilterCount > 0 ? " · " + activeFilterCount : ""}
+                  </button>
+                  <ChoiceSelect
+                    className="layout-choice"
+                    aria-label="Todo 视图"
+                    value={layout}
+                    options={todoLayouts}
+                    onChange={setLayout}
+                  />
+                </div>
+                {filtersOpen ? (
+                  <TodoFilters
+                    bootstrap={bootstrap}
+                    filters={filters}
+                    scope={scope}
+                    activeCount={activeFilterCount}
+                    onChange={(next) => {
+                      setRetainedApprovalTodo(null);
+                      setFilters(next);
+                    }}
+                  />
+                ) : null}
+              </header>
               {layout === "list" ? (
                 <TodoList
                   bootstrap={bootstrap}
@@ -413,9 +460,10 @@ export function MainWindow() {
               </>
             ) : (
               <div className="detail-pane">
-                <EmptyState icon="🗂" title="选一个 Todo">
-                  左边是队列。也可以按 ⌥Space 记一条，或点右上角「新 Todo」。
-                </EmptyState>
+                <div className="empty-state todo-detail-placeholder">
+                  <span className="side-icon" data-icon="tasks" aria-hidden="true" />
+                  <h3>选择一条 Todo</h3>
+                </div>
               </div>
             )}
           </>
@@ -424,11 +472,22 @@ export function MainWindow() {
 
       {captureMode ? (
         <div className="modal-backdrop" onMouseDown={() => setCaptureMode(null)}>
-          <div className="capture-dialog" onMouseDown={(event) => event.stopPropagation()}>
+          <div
+            className={captureMode === "todo" ? "capture-dialog todo-create-dialog" : "capture-dialog"}
+            role={captureMode === "todo" ? "dialog" : undefined}
+            aria-modal={captureMode === "todo" ? true : undefined}
+            aria-labelledby={captureMode === "todo" ? "todo-create-title" : undefined}
+            onKeyDown={(event) => {
+              if (captureMode === "todo" && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+                setCaptureMode(null);
+              }
+            }}
+            onMouseDown={(event) => event.stopPropagation()}
+          >
             <QuickCapture
               mode={captureMode}
-              workspaceId={captureMode === "todo" ? contextWorkspace?.id : undefined}
-              groupId={captureMode === "todo" ? contextGroup?.id : undefined}
+              workspaceId={captureMode === "todo" ? scopedFilters.workspaceId : undefined}
+              groupId={captureMode === "todo" && !workspaceScope ? scopedFilters.groupId || undefined : undefined}
               onClose={() => setCaptureMode(null)}
               onCreated={openCreatedTodo}
               onOpenSessions={openStandaloneSessions}

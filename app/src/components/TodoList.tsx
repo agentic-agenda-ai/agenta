@@ -54,7 +54,7 @@ export function TodoList({
   }
 
   return (
-    <div className="list-scroll">
+    <div className="list-scroll todo-rows">
       {groups.map((group) => (
         <div key={group.status}>
           <div className="list-group-title">{group.label}</div>
@@ -71,19 +71,17 @@ export function TodoList({
                 className={`todo-row${selectedTodoId === todo.id ? " selected" : ""}`}
                 onClick={() => onSelect(todo)}
               >
-                <div className="todo-title">
+                <div className="todo-title">{todo.title}</div>
+                <div className="todo-meta">
                   <span
                     className={`source-chip ${sourceClass(todo.source)}`}
                     title={sourceLabel(todo.source)}
                   >
                     {sourceLabel(todo.source).split(" · ")[0]}
                   </span>
-                  <span>{todo.title}</span>
-                </div>
-                <div className="todo-meta">
                   {groupInfo ? (
                     <span className="chip dim">
-                      {groupInfo.emoji} {groupInfo.name}
+                      {groupInfo.name}
                     </span>
                   ) : null}
                   {todo.priority === "high" || todo.priority === "urgent" ? (
