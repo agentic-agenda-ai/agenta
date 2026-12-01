@@ -2991,26 +2991,6 @@ label.field-label {
   line-height: 1.5;
 }
 
-.settings-heading-back {
-  grid-column: 1 / -1;
-}
-
-.settings-page-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 26px;
-  padding: 0 5px;
-  margin-inline-start: -5px;
-  border-radius: 5px;
-  color: var(--muted);
-}
-
-.settings-page-back:hover {
-  color: var(--text-accent-strong);
-  background: var(--panel-2);
-}
-
 .settings-section-title {
   margin: 0 0 10px;
   font-size: 1.22rem;
@@ -3242,7 +3222,6 @@ label.field-label {
 
 .settings-disclosure summary:focus-visible,
 .settings-entity-row:focus-visible,
-.settings-page-back:focus-visible,
 .agent-library-row:focus-visible,
 .agent-delete-action:focus-visible {
   outline: 2px solid var(--accent);
@@ -3366,47 +3345,52 @@ label.field-label {
   gap: 6px 10px;
 }
 
-.agent-library-list {
-  margin: 0;
+.agent-library {
+  display: grid;
+  grid-template-columns: minmax(160px, 28%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  max-block-size: max(360px, calc(100dvh - 212px));
   padding: 0;
   overflow: hidden;
-  list-style: none;
 }
 
-.agent-library-list > li + li,
-.agent-profile > * + * {
-  border-top: 1px solid var(--border);
+.agent-library-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 8px;
+  overflow: auto;
+  border-inline-end: 1px solid var(--border);
+  background: var(--bg);
+  list-style: none;
 }
 
 .agent-library-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 12px;
+  gap: 9px;
   width: 100%;
-  min-height: 60px;
-  padding: 10px 16px;
+  min-height: 50px;
+  padding: 7px 9px;
+  border-radius: 7px;
   text-align: start;
-  overflow-wrap: anywhere;
 }
 
 .agent-library-row:hover {
   background: var(--panel-2);
 }
 
-.agent-library-row .avatar {
-  width: 30px;
-  height: 30px;
-  font-size: 0.96rem;
+.agent-library-row[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--text-accent-strong);
 }
 
-.agent-library-row::after {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border: solid var(--muted);
-  border-width: 1px 1px 0 0;
-  transform: rotate(45deg);
+.agent-library-row .avatar {
+  width: 28px;
+  height: 28px;
+  font-size: 0.96rem;
 }
 
 .agent-library-name {
@@ -3414,14 +3398,51 @@ label.field-label {
   gap: 2px;
 }
 
+.agent-library-name > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .agent-library-name strong {
   font-size: 1.08rem;
   font-weight: 600;
 }
 
-.agent-library-row > .settings-row-meta {
-  max-inline-size: min(26vw, 240px);
-  text-align: end;
+.agent-detail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.agent-detail-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.agent-detail-heading h2 {
+  margin: 0;
+  font-size: 1.42rem;
+  font-weight: 640;
+}
+
+.agent-detail-heading p {
+  margin: 3px 0 0;
+}
+
+.agent-profile {
+  overflow: auto;
+  padding-inline: 18px;
+}
+
+.agent-profile > * + * {
+  border-top: 1px solid var(--border);
 }
 
 .agent-setting-row {
@@ -3429,13 +3450,13 @@ label.field-label {
   overflow-wrap: anywhere;
 }
 
-.agent-setting-row h2 {
+.agent-setting-row h3 {
   margin: 0;
   font-size: 1rem;
   font-weight: 550;
 }
 
-.agent-setting-row h2 + :is(.settings-detail-text, .settings-row-meta, dl) {
+.agent-setting-row h3 + :is(.settings-detail-text, .settings-row-meta, dl) {
   margin-top: 4px;
 }
 
@@ -3464,9 +3485,14 @@ label.field-label {
   overflow-wrap: anywhere;
 }
 
+.agent-detail-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-block: 7px;
+}
+
 .agent-delete-action {
   min-height: 28px;
-  margin-top: 10px;
   padding: 4px 8px;
   border-radius: 6px;
   color: var(--text-danger);
@@ -3587,6 +3613,18 @@ label.field-label {
 }
 
 @media (max-width: 850px) {
+  .agent-library {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    max-block-size: none;
+  }
+
+  .agent-library-list {
+    max-block-size: 164px;
+    border-inline-end: 0;
+    border-block-end: 1px solid var(--border);
+  }
+
   .settings-entity-layout {
     grid-template-columns: minmax(0, 1fr);
   }

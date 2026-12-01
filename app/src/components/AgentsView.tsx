@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import type { Agent, CreateAgentParams, Effort, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { effortLabel, runtimeLabel } from "../lib/format";
@@ -13,20 +13,16 @@ export function AgentsView() {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const agents = bootstrap?.agents ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const lastViewedId = useRef<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [editingSkillsId, setEditingSkillsId] = useState<string | null>(null);
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
-  const selected = agents.find((agent) => agent.id === selectedId);
+  const selected = agents.find((agent) => agent.id === selectedId)
+    ?? agents.find((agent) => agent.id === bootstrap?.settings.defaultAgentId)
+    ?? agents[0];
   const editingAgent = agents.find((agent) => agent.id === editingAgentId);
   const editingSkills = agents.find((agent) => agent.id === editingSkillsId);
   const editingBot = agents.find((agent) => agent.id === editingBotId);
-
-  function openAgent(id: string) {
-    lastViewedId.current = id;
-    setSelectedId(id);
-  }
 
   async function deleteAgent(agent: Agent) {
     if (bootstrap?.groups.some((group) => group.leadAgentId === agent.id)) {
@@ -47,51 +43,42 @@ export function AgentsView() {
   return (
     <>
       <SettingsPage
-        key={selected?.id ?? "library"}
-        title={selected?.name ?? t("Agent 库")}
-        subtitle={selected
-          ? [selected.title, runtimeLabel[selected.runtime], selected.model, t(effortLabel[selected.effort])]
-            .filter(Boolean).join(" · ")
-          : t("Agent = 运行时 + 模型 + 人设 + 技能 + 权限。小组和 Bot 都只是引用它。")}
-        back={selected && (
-          <button className="settings-page-back" type="button" autoFocus onClick={() => setSelectedId(null)}>
-            <span aria-hidden="true">←</span>
-            {t("Agent 库")}
-          </button>
-        )}
-        action={selected ? (
-          <button className="ghost-button" onClick={() => setEditingAgentId(selected.id)}>{t("编辑")}</button>
-        ) : (
+        title={t("Agent 库")}
+        subtitle={t("Agent = 运行时 + 模型 + 人设 + 技能 + 权限。小组和 Bot 都只是引用它。")}
+        action={(
           <button className="primary-button" onClick={() => setCreating(true)}>{t("＋ 新建 Agent")}</button>
         )}
       >
         {selected ? (
-          <AgentDetails
-            agent={selected}
-            editSkills={() => setEditingSkillsId(selected.id)}
-            editBot={() => setEditingBotId(selected.id)}
-            remove={() => void deleteAgent(selected)}
-          />
-        ) : agents.length ? (
-          <ul className="settings-panel agent-library-list">
-            {agents.map((agent) => (
-              <li key={agent.id}>
-                <button
-                  className="agent-library-row"
-                  type="button"
-                  autoFocus={lastViewedId.current === agent.id}
-                  onClick={() => openAgent(agent.id)}
-                >
-                  <span aria-hidden="true"><Avatar name={agent.name} color={agent.color} /></span>
-                  <span className="agent-library-name">
-                    <strong>{agent.name}</strong>
-                    {agent.title ? <span className="settings-row-meta">{agent.title}</span> : null}
-                  </span>
-                  <span className="settings-row-meta">{runtimeLabel[agent.runtime]} · {agent.model}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <div className="settings-panel agent-library">
+            <ul className="agent-library-list" aria-label={t("Agent 列表")}>
+              {agents.map((agent) => (
+                <li key={agent.id}>
+                  <button
+                    className="agent-library-row"
+                    type="button"
+                    aria-pressed={agent.id === selected.id}
+                    aria-controls="agent-detail"
+                    onClick={() => setSelectedId(agent.id)}
+                  >
+                    <span aria-hidden="true"><Avatar name={agent.name} color={agent.color} /></span>
+                    <span className="agent-library-name">
+                      <strong title={agent.name}>{agent.name}</strong>
+                      <span className="settings-row-meta" title={agent.model}>{runtimeLabel[agent.runtime]} · {agent.model}</span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <AgentDetails
+              key={selected.id}
+              agent={selected}
+              edit={() => setEditingAgentId(selected.id)}
+              editSkills={() => setEditingSkillsId(selected.id)}
+              editBot={() => setEditingBotId(selected.id)}
+              remove={() => void deleteAgent(selected)}
+            />
+          </div>
         ) : (
           <div className="settings-panel"><EmptyState icon="🤖" title={t("还没有 Agent")} /></div>
         )}
@@ -132,7 +119,7 @@ export function AgentsView() {
             await refresh();
             setCreating(false);
             setEditingAgentId(null);
-            openAgent(agent.id);
+            setSelectedId(agent.id);
             toast(editingAgent ? t("Agent 已更新") : t("Agent 已创建"), "success");
           }}
         />
@@ -141,8 +128,9 @@ export function AgentsView() {
   );
 }
 
-function AgentDetails({ agent, editSkills, editBot, remove }: {
+function AgentDetails({ agent, edit, editSkills, editBot, remove }: {
   agent: Agent;
+  edit: () => void;
   editSkills: () => void;
   editBot: () => void;
   remove: () => void;
@@ -155,10 +143,19 @@ function AgentDetails({ agent, editSkills, editBot, remove }: {
     : t("默认小组");
 
   return (
-    <div className="agent-detail">
-      <div className="settings-panel agent-profile">
+    <article className="agent-detail" id="agent-detail" aria-labelledby="agent-detail-title">
+      <header className="agent-detail-heading">
+        <div>
+          <h2 id="agent-detail-title">{agent.name}</h2>
+          <p className="settings-row-meta">
+            {[agent.title, runtimeLabel[agent.runtime], agent.model, t(effortLabel[agent.effort])].filter(Boolean).join(" · ")}
+          </p>
+        </div>
+        <button className="ghost-button" type="button" onClick={edit}>{t("编辑")}</button>
+      </header>
+      <div className="agent-profile">
         <div className="agent-setting-row">
-          <h2>{t("人设")}</h2>
+          <h3>{t("人设")}</h3>
           <div className="settings-detail-text">{agent.description || t("还没有描述。")}</div>
         </div>
         {agent.systemPrompt ? (
@@ -181,7 +178,7 @@ function AgentDetails({ agent, editSkills, editBot, remove }: {
         </SettingsDisclosure>
         <div className="agent-setting-row agent-setting-action">
           <div>
-            <h2>{t("技能隔离")}</h2>
+            <h3>{t("技能隔离")}</h3>
             <div className="settings-row-meta">
               {t(skillIsolation ? "已开启" : "已关闭 · 跟随运行时默认技能")}
             </div>
@@ -198,7 +195,7 @@ function AgentDetails({ agent, editSkills, editBot, remove }: {
         </div>
         <div className="agent-setting-row agent-setting-action">
           <div>
-            <h2>{t("飞书 Bot")}</h2>
+            <h3>{t("飞书 Bot")}</h3>
             {bot ? (
               <dl className="settings-data agent-bot-data">
                 <dt>{t("飞书 profile")}</dt>
@@ -240,13 +237,15 @@ function AgentDetails({ agent, editSkills, editBot, remove }: {
           </SettingsDisclosure>
         ) : (
           <div className="agent-setting-row agent-setting-action">
-            <h2>{t("所在小组")}</h2>
+            <h3>{t("所在小组")}</h3>
             <span className="settings-row-meta">{t("还没有加入小组。")}</span>
           </div>
         )}
+        <footer className="agent-detail-footer">
+          <button className="agent-delete-action" type="button" onClick={remove}>{t("删除 Agent")}</button>
+        </footer>
       </div>
-      <button className="agent-delete-action" type="button" onClick={remove}>{t("删除 Agent")}</button>
-    </div>
+    </article>
   );
 }
 

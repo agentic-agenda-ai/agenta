@@ -1,9 +1,8 @@
 import type { ReactNode } from "react";
 
-export function SettingsPage({ title, subtitle, back, action, children }: {
+export function SettingsPage({ title, subtitle, action, children }: {
   title: string;
   subtitle?: string;
-  back?: ReactNode;
   action?: ReactNode;
   children: ReactNode;
 }) {
@@ -12,7 +11,6 @@ export function SettingsPage({ title, subtitle, back, action, children }: {
       <main className="page-body settings-page-scroll">
         <div className="settings-page-content">
           <header className="settings-heading">
-            {back ? <div className="settings-heading-back">{back}</div> : null}
             <div className="settings-heading-copy">
               <h1>{title}</h1>
               {subtitle ? <p className="settings-row-meta">{subtitle}</p> : null}
