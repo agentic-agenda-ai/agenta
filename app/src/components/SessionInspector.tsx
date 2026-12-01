@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef } from "react";
 import { t } from "../lib/i18n";
 import type { Agent, Session, SessionEvent } from "../protocol";
 import { effortLabel, runtimeLabel, sessionStatusLabel } from "../lib/format";
+import { ChoiceSelect } from "./ChoiceControls";
 import { SessionConversation } from "./SessionConversation";
 import { Avatar, EmptyState } from "./ui";
 
@@ -65,17 +66,15 @@ export function SessionInspector({
     <>
       <div className="todo-session-header">
         <div className="todo-session-picker">
-          <select
+          <ChoiceSelect
             aria-label={t("会话")}
             value={session.id}
-            onChange={(event) => onSelectSession(event.target.value)}
-          >
-            {sessions.map((entry) => (
-              <option key={entry.id} value={entry.id}>
-                {entry.title || t("未命名会话")} · {t(sessionStatusLabel[entry.status])}
-              </option>
-            ))}
-          </select>
+            options={sessions.map((entry) => ({
+              value: entry.id,
+              label: `${entry.title || t("未命名会话")} · ${t(sessionStatusLabel[entry.status])}`,
+            }))}
+            onChange={onSelectSession}
+          />
           <button className="ghost-button" disabled={busy} onClick={onNewSession}>
             {t("新会话")}
           </button>
@@ -91,7 +90,9 @@ export function SessionInspector({
           </div>
         ) : null}
         <div className="inspector-actions" role="group" aria-label={t("会话操作")}>
-          <button onClick={() => onInterrupt(session)}>{t("打断")}</button>
+          <button disabled={!["starting", "running", "waiting_approval"].includes(session.status)} onClick={() => onInterrupt(session)}>
+            {t("打断")}
+          </button>
           <button
             disabled={!session.worktreePath}
             title={t("打开工作目录")}

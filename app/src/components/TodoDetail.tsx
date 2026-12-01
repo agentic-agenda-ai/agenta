@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type {
   Priority,
   Session,
@@ -48,17 +48,18 @@ function planIcon(status: string): { className: string; glyph: string } {
 
 export function TodoDetail({
   todo,
-  initialSessionId,
+  selectedSessionId,
+  setSelectedSessionId,
   onApprove,
 }: {
   todo: Todo;
-  initialSessionId: string | null;
+  selectedSessionId: string | null;
+  setSelectedSessionId: Dispatch<SetStateAction<string | null>>;
   onApprove: (session: Session, approvalId: string, decision: string) => void;
 }) {
   const { bootstrap, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>("sessions");
   const [text, setText] = useState("");
-  const [selectedSessionId, setSelectedSessionId] = useState(initialSessionId);
   const [creating, setCreating] = useState(false);
   const [sending, setSending] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -89,6 +90,7 @@ export function TodoDetail({
   const events = activeSessionId ? eventsBySession[activeSessionId] : undefined;
   const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
   const assignee = bootstrap?.agents.find((entry) => entry.id === todo.assigneeAgentId);
+  const lead = bootstrap?.agents.find((entry) => entry.id === group?.leadAgentId);
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
   const pendingSession = activeSession?.pendingApproval
@@ -98,7 +100,7 @@ export function TodoDetail({
 
   useEffect(() => {
     if (activeSessionId && !selectedSessionId) setSelectedSessionId(activeSessionId);
-  }, [activeSessionId, selectedSessionId]);
+  }, [activeSessionId, selectedSessionId, setSelectedSessionId]);
 
   useEffect(() => {
     if (activeSessionId && tab === "sessions" && !events) {
@@ -397,7 +399,7 @@ export function TodoDetail({
                 <span className="k">{t("小组")}</span>
                 <span>{group ? `${group.emoji} ${group.name}` : t("未分配")}</span>
                 <span className="k">{t("执行 Agent")}</span>
-                <span>{assignee ? assignee.name : t("由组长决定")}</span>
+                <span>{assignee?.name ?? lead?.name ?? t("启动时使用默认 Agent")}</span>
                 <span className="k">{t("工作区")}</span>
                 <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("临时目录")}</span>
                 <span className="k">{t("来源")}</span>

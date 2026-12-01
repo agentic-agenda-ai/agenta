@@ -390,7 +390,8 @@ export function MainWindow() {
               <TodoDetail
                 key={selectedTodo.id}
                 todo={selectedTodo}
-                initialSessionId={selectedSessionId}
+                selectedSessionId={selectedSessionId}
+                setSelectedSessionId={setSelectedSessionId}
                 onApprove={approve}
               />
             ) : (

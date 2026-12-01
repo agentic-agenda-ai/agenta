@@ -510,6 +510,7 @@
   "飞书消息默认进收件箱；选“自己”或“小组”后会直接创建 Todo。GitHub 上带 `agenta` label 的 issue 会直接交给 Router Agent。": "Feishu messages go to the inbox by default. Direct and group routing create a Todo. GitHub issues with the agenta label go straight to the router.",
   "高": "High",
   "默认 Agent": "Default agent",
+  "启动时使用默认 Agent": "Use the default agent when started",
   "用于独立会话，启动没有指定 Agent 和小组的 Todo 时也会用到。": "Used for standalone sessions and for starting Todos with neither an agent nor a group assigned.",
   "默认值": "Defaults",
   "默认小组": "Default group",

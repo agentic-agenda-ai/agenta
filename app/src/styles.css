@@ -1492,13 +1492,6 @@ select {
 .todo-session-picker select {
   flex: 1;
   min-width: 0;
-  padding: 5px 8px;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  background: var(--panel-2);
-  color: var(--text);
-  font: inherit;
-  text-overflow: ellipsis;
 }
 
 .todo-session-meta {
