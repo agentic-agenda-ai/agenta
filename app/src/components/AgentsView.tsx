@@ -1,11 +1,11 @@
 import { t } from "../lib/i18n";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import type { Agent, CreateAgentParams, Effort, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { effortLabel, runtimeLabel } from "../lib/format";
-import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
+import { ChoiceSelect } from "./ChoiceControls";
+import { EditAgentSkillsModal } from "./EditAgentSkillsModal";
 import { EditBotModal } from "./EditBotModal";
-import { SkillPicker } from "./SkillPicker";
 import { Avatar, EmptyState, Modal } from "./ui";
 
 const runtimeSkillsNote = "工作区和内置技能由运行时管理。";
@@ -15,11 +15,13 @@ export function AgentsView() {
   const agents = bootstrap?.agents ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(agents[0]?.id ?? null);
   const [creating, setCreating] = useState(false);
-  const [agentEdit, setAgentEdit] = useState<{ id: string; focusSkills?: boolean } | null>(null);
+  const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const [editingSkillsId, setEditingSkillsId] = useState<string | null>(null);
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
   const selected = agents.find((agent) => agent.id === selectedId) ?? agents[0];
   const skillIsolation = selected?.skillIsolation ?? false;
-  const editingAgent = agents.find((agent) => agent.id === agentEdit?.id);
+  const editingAgent = agents.find((agent) => agent.id === editingAgentId);
+  const editingSkills = agents.find((agent) => agent.id === editingSkillsId);
   const editingBot = agents.find((agent) => agent.id === editingBotId);
   const botGroupId = selected?.bot?.groupId;
   const botGroupName = botGroupId
@@ -77,7 +79,7 @@ export function AgentsView() {
                 <span className="chip blue">{runtimeLabel[selected.runtime]}</span>
                 <span className="chip dim">{selected.model}</span>
                 <span className="chip dim">{t(effortLabel[selected.effort])}</span>
-                <button className="ghost-button" onClick={() => setAgentEdit({ id: selected.id })}>
+                <button className="ghost-button" onClick={() => setEditingAgentId(selected.id)}>
                   {t("编辑")}
                 </button>
                 <button
@@ -198,7 +200,7 @@ export function AgentsView() {
                     {skillIsolation ? t("已开启") : t("已关闭 · 跟随运行时默认技能")}
                   </span>
                   <div className="spacer" />
-                  <button className="ghost-button" onClick={() => setAgentEdit({ id: selected.id, focusSkills: true })}>
+                  <button className="ghost-button" onClick={() => setEditingSkillsId(selected.id)}>
                     {t("编辑技能")}
                   </button>
                 </div>
@@ -216,6 +218,18 @@ export function AgentsView() {
           )}
         </div>
       </div>
+      {editingSkills ? (
+        <EditAgentSkillsModal
+          key={editingSkills.id}
+          agent={editingSkills}
+          onClose={() => setEditingSkillsId(null)}
+          onSaved={async () => {
+            setEditingSkillsId(null);
+            await refresh();
+            toast(t("Agent 已更新"), "success");
+          }}
+        />
+      ) : null}
       {editingBot ? (
         <EditBotModal
           key={editingBot.id}
@@ -232,14 +246,13 @@ export function AgentsView() {
         <AgentFormModal
           key={editingAgent?.id ?? "create"}
           agent={editingAgent}
-          focusSkills={agentEdit?.focusSkills}
           onClose={() => {
             setCreating(false);
-            setAgentEdit(null);
+            setEditingAgentId(null);
           }}
           onSaved={async (agent) => {
             setCreating(false);
-            setAgentEdit(null);
+            setEditingAgentId(null);
             setSelectedId(agent.id);
             await refresh();
             toast(editingAgent ? t("Agent 已更新") : t("Agent 已创建"), "success");
@@ -252,12 +265,10 @@ export function AgentsView() {
 
 function AgentFormModal({
   agent,
-  focusSkills,
   onClose,
   onSaved,
 }: {
   agent?: Agent;
-  focusSkills?: boolean;
   onClose: () => void;
   onSaved: (agent: Agent) => Promise<void>;
 }) {
@@ -278,15 +289,8 @@ function AgentFormModal({
       "",
   );
   const [effort, setEffort] = useState<Effort>(agent?.effort ?? "medium");
-  const [skillIsolation, setSkillIsolation] = useState(agent?.skillIsolation ?? false);
-  const [skills, setSkills] = useState(agent?.skills ?? []);
   const [systemPrompt, setSystemPrompt] = useState(agent?.systemPrompt ?? "");
   const [saving, setSaving] = useState(false);
-
-  const skillsSection = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (focusSkills) skillsSection.current?.scrollIntoView({ block: "nearest" });
-  }, [focusSkills]);
 
   const selectedRuntime = runtimes.find((entry) => entry.kind === runtime);
   const runtimeOptions = runtimes.map((entry) => ({ value: entry.kind, label: runtimeLabel[entry.kind] }));
@@ -309,7 +313,7 @@ function AgentFormModal({
     if (!name.trim() || !model.trim()) return;
     setSaving(true);
     try {
-      const payload: CreateAgentParams = {
+      const payload: Omit<CreateAgentParams, "skills" | "skillIsolation"> = {
         name: name.trim(),
         title: title.trim() || "Agent",
         description: description.trim(),
@@ -317,8 +321,6 @@ function AgentFormModal({
         model: model.trim(),
         effort,
         systemPrompt: systemPrompt.trim(),
-        skills,
-        skillIsolation,
       };
       const saved = agent
         ? await rpc<Agent>("agent.update", { agentId: agent.id, ...payload })
@@ -401,33 +403,6 @@ function AgentFormModal({
       <div>
         <div className="field-label">{t("系统提示词（可选）")}</div>
         <textarea className="textarea" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} placeholder={t("你是一个…")} />
-      </div>
-      <div className="skill-settings" ref={skillsSection}>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span id="agent-skill-isolation-label">{t("技能隔离")}</span>
-            <span className="skill-note">
-              {skillIsolation
-                ? t("启用所选技能，并叠加小组和成员授权。")
-                : t("跟随运行时默认技能，保留已选项。")}
-              {t(" 保存后用于新建或重新加载的会话。")}
-            </span>
-          </span>
-          <ToggleSwitch
-            aria-labelledby="agent-skill-isolation-label"
-            checked={skillIsolation}
-            onChange={setSkillIsolation}
-          />
-        </label>
-        {skillIsolation ? (
-          <SkillPicker
-            key={runtime}
-            runtime={runtime}
-            value={skills}
-            onChange={setSkills}
-            labelledBy="agent-skill-isolation-label"
-          />
-        ) : null}
       </div>
     </Modal>
   );
