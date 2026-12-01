@@ -2,38 +2,72 @@ use crate::rpc;
 use crate::state::AppState;
 use agenta_protocol::{RpcError, RpcRequest, RpcResponse, ServerEvent};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::response::Response;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use tokio::sync::{broadcast, mpsc};
-use tower_http::cors::CorsLayer;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/rpc", post(rpc_http))
         .route("/ws", get(ws_handler))
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
-async fn health(State(state): State<AppState>) -> Json<Value> {
+async fn health() -> Json<Value> {
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
-        "home": state.home.to_string_lossy(),
-        "uptimeSecs": state.uptime_secs(),
     }))
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+/// Browser pages must not be able to drive the local daemon even if they
+/// somehow learn the token. Native callers (CLI, smoke tests) send no Origin.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    matches!(
+        origin,
+        "null"
+            | "file://"
+            | "http://127.0.0.1:5173"
+            | "http://localhost:5173"
+            | "http://127.0.0.1:4173"
+            | "http://localhost:4173"
+    )
+}
+
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    bearer_token(headers).is_some_and(|value| value == token) && origin_allowed(headers)
 }
 
 async fn rpc_http(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<RpcRequest>,
-) -> Json<RpcResponse> {
-    Json(handle_request(&state, request).await)
+) -> Response {
+    if !authorized(&headers, &state.auth_token) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(handle_request(&state, request).await).into_response()
 }
 
 async fn handle_request(state: &AppState, request: RpcRequest) -> RpcResponse {
@@ -54,7 +88,19 @@ async fn handle_request(state: &AppState, request: RpcRequest) -> RpcResponse {
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let query_ok = query
+        .get("token")
+        .is_some_and(|token| token == &state.auth_token);
+    let header_ok = bearer_token(&headers).is_some_and(|token| token == state.auth_token);
+    if !(query_ok || header_ok) || !origin_allowed(&headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
@@ -139,4 +185,45 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     }
     drop(out_tx);
     writer.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn origin_policy_allows_native_and_loopback_only() {
+        let mut headers = HeaderMap::new();
+        assert!(origin_allowed(&headers));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("file://"));
+        assert!(origin_allowed(&headers));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:5173"),
+        );
+        assert!(origin_allowed(&headers));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9999"),
+        );
+        assert!(!origin_allowed(&headers));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!origin_allowed(&headers));
+    }
+
+    #[test]
+    fn bearer_auth_requires_matching_token() {
+        let mut headers = HeaderMap::new();
+        assert!(!authorized(&headers, "secret"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret"),
+        );
+        assert!(authorized(&headers, "secret"));
+        assert!(!authorized(&headers, "other"));
+    }
 }

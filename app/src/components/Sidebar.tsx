@@ -82,7 +82,7 @@ export function Sidebar({
 
       {domains.length > 0 ? (
         <>
-          <div className="side-section">领域</div>
+          <div className="side-section">标签</div>
           {domains.map((domain) => (
             <button
               key={domain}

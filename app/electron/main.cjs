@@ -24,6 +24,7 @@ let mainWindow = null;
 let captureWindow = null;
 let agentad = null;
 let agentPort = DEFAULT_PORT;
+let agentHome = process.env.AGENTA_HOME || "";
 let quitting = false;
 let tray = null;
 let lastBadges = { needsMe: 0, inbox: 0, running: 0, approvals: [] };
@@ -79,7 +80,21 @@ async function waitForHealth(port, timeoutMs = 25000) {
   return null;
 }
 
+function resolveAgentHome() {
+  return agentHome || process.env.AGENTA_HOME || path.join(app.getPath("home"), ".agenta");
+}
+
+function readAuthToken() {
+  try {
+    return fs.readFileSync(path.join(resolveAgentHome(), "auth.token"), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
 async function startAgentad() {
+  const home = resolveAgentHome();
+  agentHome = home;
   const existing = await health(DEFAULT_PORT);
   if (existing?.ok) {
     agentPort = DEFAULT_PORT;
@@ -96,8 +111,6 @@ async function startAgentad() {
     return;
   }
 
-  const home =
-    process.env.AGENTA_HOME || path.join(app.getPath("home"), ".agenta");
   const env = {
     ...process.env,
     AGENTA_HOME: home,
@@ -403,6 +416,7 @@ function buildMenu() {
 }
 
 ipcMain.handle("agenta:port", () => agentPort);
+ipcMain.handle("agenta:token", () => readAuthToken());
 ipcMain.handle("agenta:is-capture", (event) => {
   return BrowserWindow.fromWebContents(event.sender) === captureWindow;
 });
@@ -471,6 +485,19 @@ app.whenReady().then(async () => {
     console.warn("Alt+Space 已被其他应用占用");
   }
   app.on("activate", showMain);
+});
+
+app.on("before-quit", (event) => {
+  if (quitting || lastBadges.running === 0) return;
+  const choice = dialog.showMessageBoxSync({
+    type: "warning",
+    buttons: ["取消", "仍然退出"],
+    defaultId: 0,
+    cancelId: 0,
+    message: `还有 ${lastBadges.running} 个会话在运行`,
+    detail: "退出 Agenta 会中断这些会话。关闭窗口则只会隐藏到托盘，agentad 会继续运行。",
+  });
+  if (choice === 0) event.preventDefault();
 });
 
 app.on("will-quit", () => {

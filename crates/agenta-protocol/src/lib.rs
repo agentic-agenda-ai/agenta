@@ -63,19 +63,14 @@ impl std::str::FromStr for RuntimeKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export, rename_all = "lowercase")]
 pub enum Effort {
     Low,
+    #[default]
     Medium,
     High,
-}
-
-impl Default for Effort {
-    fn default() -> Self {
-        Self::Medium
-    }
 }
 
 impl Effort {
@@ -183,6 +178,10 @@ pub struct BotBinding {
     pub lark_profile: String,
     pub route_to: BotRoute,
     pub group_id: Option<Id>,
+    /// Only messages from this Feishu user may create Todos or inbox items.
+    /// Empty means "not configured yet"; the source drops every message.
+    #[serde(default)]
+    pub owner_open_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -346,36 +345,26 @@ impl TodoStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export, rename_all = "lowercase")]
 pub enum Priority {
     Low,
+    #[default]
     Medium,
     High,
     Urgent,
 }
 
-impl Default for Priority {
-    fn default() -> Self {
-        Self::Medium
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename_all = "snake_case")]
 pub enum Quadrant {
     UrgentImportant,
+    #[default]
     NotUrgentImportant,
     UrgentNotImportant,
     NotUrgentNotImportant,
-}
-
-impl Default for Quadrant {
-    fn default() -> Self {
-        Self::NotUrgentImportant
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -713,6 +702,9 @@ pub struct InboxItem {
     pub status: InboxStatus,
     pub suggestion: Option<TriageSuggestion>,
     pub todo_id: Option<Id>,
+    /// Workspace inferred from the source (for example a GitHub repo binding).
+    #[serde(default)]
+    pub workspace_id: Option<Id>,
 }
 
 // ---------------------------------------------------------------------------
@@ -910,6 +902,9 @@ pub struct CreateSessionParams {
     pub workspace_id: Option<Id>,
     pub cwd: Option<String>,
     pub title: Option<String>,
+    /// First user message. When present it replaces the generated Todo prompt,
+    /// so creating a session from the composer starts exactly one turn.
+    pub initial_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -949,6 +944,50 @@ pub struct CreateAgentParams {
     pub effort: Option<Effort>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UpdateAgentParams {
+    pub agent_id: Id,
+    pub name: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub runtime: Option<RuntimeKind>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub system_prompt: Option<String>,
+    pub skills: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct DeleteAgentParams {
+    pub agent_id: Id,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UpdateGroupParams {
+    pub group_id: Id,
+    pub name: Option<String>,
+    pub emoji: Option<String>,
+    pub description: Option<String>,
+    pub lead_agent_id: Option<Id>,
+    pub member_ids: Option<Vec<Id>>,
+    pub granted_skills: Option<Vec<String>>,
+    pub allowed_workspace_ids: Option<Vec<Id>>,
+    pub rules: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct DeleteGroupParams {
+    pub group_id: Id,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -1064,6 +1103,10 @@ pub struct SessionDiff {
     pub github: bool,
     pub gh_available: bool,
     pub clean: bool,
+    /// True when the worktree has uncommitted changes or commits ahead of the
+    /// workspace base branch.
+    pub has_changes: bool,
+    pub ahead_commits: u32,
     pub status: String,
     pub stat: String,
     pub diff: String,

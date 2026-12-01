@@ -8,6 +8,7 @@ export function GroupsView() {
   const groups = bootstrap?.groups ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(groups[0]?.id ?? null);
   const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState(false);
   const selected = groups.find((group) => group.id === selectedId) ?? groups[0];
   const memberships = (bootstrap?.memberships ?? []).filter(
     (membership) => membership.groupId === selected?.id,
@@ -60,6 +61,24 @@ export function GroupsView() {
                   <div className="sub">{selected.description || "没有描述"}</div>
                 </div>
                 <span className="chip dim">{memberships.length} 位成员</span>
+                <button className="ghost-button" onClick={() => setEditing(true)}>
+                  编辑
+                </button>
+                <button
+                  className="ghost-button danger"
+                  onClick={() => {
+                    if (!window.confirm(`删除小组「${selected.name}」？已归档会话会保留，但不再属于这个小组。`)) return;
+                    void rpc("group.delete", { groupId: selected.id })
+                      .then(async () => {
+                        setSelectedId(null);
+                        await refresh();
+                        toast("小组已删除", "success");
+                      })
+                      .catch(() => undefined);
+                  }}
+                >
+                  删除
+                </button>
               </div>
 
               <div className="card">
@@ -186,24 +205,24 @@ export function GroupsView() {
                     ))}
                   </tbody>
                 </table>
-                <div style={{ marginTop: 8 }}>
-                  <button className="ghost-button" onClick={() => toast("M1 暂不支持可视化编辑路由规则")}>
-                    编辑规则…
-                  </button>
-                </div>
               </div>
             </>
           )}
         </div>
       </div>
-      {creating ? (
+      {creating || editing ? (
         <CreateGroupModal
-          onClose={() => setCreating(false)}
+          group={editing ? selected : undefined}
+          onClose={() => {
+            setCreating(false);
+            setEditing(false);
+          }}
           onCreated={async (group) => {
             setCreating(false);
+            setEditing(false);
             setSelectedId(group.id);
             await refresh();
-            toast("小组已创建", "success");
+            toast(editing ? "小组已更新" : "小组已创建", "success");
           }}
         />
       ) : null}
@@ -212,22 +231,30 @@ export function GroupsView() {
 }
 
 function CreateGroupModal({
+  group,
   onClose,
   onCreated,
 }: {
+  group?: Group;
   onClose: () => void;
   onCreated: (group: Group) => Promise<void>;
 }) {
   const { bootstrap, rpc } = useApp();
   const agents = bootstrap?.agents ?? [];
   const workspaces = bootstrap?.workspaces ?? [];
-  const [name, setName] = useState("");
-  const [emoji, setEmoji] = useState("🧠");
-  const [description, setDescription] = useState("");
-  const [leadId, setLeadId] = useState(agents[0]?.id ?? "");
-  const [memberIds, setMemberIds] = useState<string[]>([]);
-  const [skills, setSkills] = useState("");
-  const [workspaceIds, setWorkspaceIds] = useState<string[]>([]);
+  const [name, setName] = useState(group?.name ?? "");
+  const [emoji, setEmoji] = useState(group?.emoji ?? "🧠");
+  const [description, setDescription] = useState(group?.description ?? "");
+  const [leadId, setLeadId] = useState(group?.leadAgentId ?? agents[0]?.id ?? "");
+  const [memberIds, setMemberIds] = useState<string[]>(
+    (bootstrap?.memberships ?? [])
+      .filter((membership) => membership.groupId === group?.id && membership.role === "member")
+      .map((membership) => membership.agentId),
+  );
+  const [skills, setSkills] = useState(group?.grantedSkills.join(", ") ?? "");
+  const [workspaceIds, setWorkspaceIds] = useState<string[]>(
+    group?.allowedWorkspaceIds ?? [],
+  );
   const [saving, setSaving] = useState(false);
 
   function toggleMember(id: string) {
@@ -246,10 +273,10 @@ function CreateGroupModal({
     if (!name.trim() || !leadId) return;
     setSaving(true);
     try {
-      const group = await rpc<Group>("group.create", {
+      const payload = {
         name: name.trim(),
         emoji,
-        description: description.trim() || null,
+        description: description.trim(),
         leadAgentId: leadId,
         memberIds,
         grantedSkills: skills
@@ -257,8 +284,11 @@ function CreateGroupModal({
           .map((entry) => entry.trim())
           .filter(Boolean),
         allowedWorkspaceIds: workspaceIds,
-      });
-      await onCreated(group);
+      };
+      const saved = group
+        ? await rpc<Group>("group.update", { groupId: group.id, ...payload })
+        : await rpc<Group>("group.create", payload);
+      await onCreated(saved);
     } catch {
       // handled by rpc
     } finally {
@@ -268,7 +298,7 @@ function CreateGroupModal({
 
   return (
     <Modal
-      title="新建小组"
+      title={group ? "编辑小组" : "新建小组"}
       onClose={onClose}
       footer={
         <>
@@ -276,7 +306,7 @@ function CreateGroupModal({
             取消
           </button>
           <button className="primary-button" disabled={saving || !name.trim() || !leadId} onClick={() => void save()}>
-            {saving ? "创建中…" : "创建"}
+            {saving ? "保存中…" : group ? "保存" : "创建"}
           </button>
         </>
       }

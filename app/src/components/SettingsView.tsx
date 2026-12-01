@@ -64,6 +64,14 @@ export function SettingsView() {
   }
 
   async function removeWorkspace(id: string) {
+    const workspace = bootstrap?.workspaces.find((entry) => entry.id === id);
+    if (
+      !window.confirm(
+        `移除仓库「${workspace?.name ?? id}」？归档会话的 worktree 会一并清理，未归档会话需要先归档。`,
+      )
+    ) {
+      return;
+    }
     try {
       await rpc("workspace.remove", { id });
       await refresh();

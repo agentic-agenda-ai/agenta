@@ -8,6 +8,7 @@ import {
   sessionStatusLabel,
 } from "../lib/format";
 import { Avatar, EmptyState } from "./ui";
+import { Markdown } from "./Markdown";
 
 function agentFor(agents: Agent[], session: Session | undefined): Agent | undefined {
   return agents.find((agent) => agent.id === session?.agentId);
@@ -23,7 +24,7 @@ export function SessionInspector({
   onInterrupt,
   onComposeFocus,
   onNewSession,
-  onToast,
+  onArchive,
 }: {
   bootstrap: Bootstrap;
   todo: Todo;
@@ -34,7 +35,7 @@ export function SessionInspector({
   onInterrupt: (session: Session) => void;
   onComposeFocus: () => void;
   onNewSession: () => void;
-  onToast: (message: string) => void;
+  onArchive: (session: Session) => void;
 }) {
   const sessions = bootstrap.sessions
     .filter((entry) => entry.todoId === todo.id && entry.status !== "archived")
@@ -115,9 +116,9 @@ export function SessionInspector({
             }
             if (entry.kind === "assistant") {
               return (
-                <div className="event assistant" key={index} style={{ whiteSpace: "pre-wrap" }}>
+                <div className="event assistant" key={index}>
                   <span className="event-time">{clockTime(entry.at)}</span>
-                  {entry.text}
+                  <Markdown text={entry.text} />
                 </div>
               );
             }
@@ -211,8 +212,30 @@ export function SessionInspector({
         <button onClick={() => session && onInterrupt(session)} disabled={!session}>
           打断
         </button>
-        <button onClick={() => onToast("M1 暂不支持接管会话")}>接管</button>
-        <button onClick={() => onToast("M1 暂不支持独立窗口")}>新窗口 ↗</button>
+        <button
+          disabled={!session?.worktreePath}
+          onClick={() => {
+            if (session?.worktreePath) void window.agenta?.openPath(session.worktreePath);
+          }}
+        >
+          打开 worktree
+        </button>
+        <button
+          disabled={!session}
+          onClick={() => {
+            if (session) void navigator.clipboard.writeText(session.id);
+          }}
+        >
+          复制会话 ID
+        </button>
+        <button
+          disabled={!session}
+          onClick={() => {
+            if (session) onArchive(session);
+          }}
+        >
+          归档会话
+        </button>
       </div>
     </aside>
   );

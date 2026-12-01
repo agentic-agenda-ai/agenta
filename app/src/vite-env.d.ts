@@ -14,6 +14,7 @@ type AgentaOpenTarget = {
 
 interface AgentaBridge {
   getPort(): Promise<number>;
+  getToken(): Promise<string>;
   isCapture(): Promise<boolean>;
   closeCapture(): void;
   toggleCapture(): void;

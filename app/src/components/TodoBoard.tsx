@@ -1,5 +1,6 @@
 import type { Bootstrap, Quadrant, Todo, TodoStatus } from "../protocol";
-import { priorityLabel, quadrantLabel, sourceClass, sourceLabel } from "../lib/format";
+import { useApp } from "../state";
+import { priorityLabel, quadrantLabel, sourceClass, sourceLabel, todoStatusLabel } from "../lib/format";
 import { EmptyState } from "./ui";
 
 const quadrantOrder: Quadrant[] = [
@@ -26,12 +27,37 @@ function matches(todo: Todo, search: string): boolean {
   );
 }
 
-function Card({ todo, onSelect }: { todo: Todo; onSelect: (todo: Todo) => void }) {
+const statusOptions: TodoStatus[] = [
+  "unscheduled",
+  "ready",
+  "in_progress",
+  "needs_me",
+  "blocked",
+  "done",
+  "archived",
+];
+
+function Card({
+  todo,
+  onSelect,
+  onUpdate,
+  layout,
+}: {
+  todo: Todo;
+  onSelect: (todo: Todo) => void;
+  onUpdate: (todo: Todo, patch: { status?: TodoStatus; quadrant?: Quadrant }) => void;
+  layout: "quadrant" | "board";
+}) {
   return (
-    <button
+    <div
       className="todo-row"
-      style={{ width: "100%", margin: 0, background: "#2a2a2e" }}
+      role="button"
+      tabIndex={0}
+      style={{ width: "100%", margin: 0, background: "#2a2a2e", cursor: "pointer" }}
       onClick={() => onSelect(todo)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") onSelect(todo);
+      }}
     >
       <div className="todo-title">
         <span className={`source-chip ${sourceClass(todo.source)}`}>
@@ -49,7 +75,34 @@ function Card({ todo, onSelect }: { todo: Todo; onSelect: (todo: Todo) => void }
           </span>
         ))}
       </div>
-    </button>
+      <div className="board-edit" onClick={(event) => event.stopPropagation()}>
+        {layout === "board" ? (
+          <select
+            className="capture-select"
+            value={todo.status}
+            onChange={(event) => onUpdate(todo, { status: event.target.value as TodoStatus })}
+          >
+            {statusOptions.map((status) => (
+              <option key={status} value={status}>
+                {todoStatusLabel[status]}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <select
+            className="capture-select"
+            value={todo.quadrant}
+            onChange={(event) => onUpdate(todo, { quadrant: event.target.value as Quadrant })}
+          >
+            {quadrantOrder.map((quadrant) => (
+              <option key={quadrant} value={quadrant}>
+                {quadrantLabel[quadrant]}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -64,9 +117,18 @@ export function TodoBoard({
   search: string;
   onSelect: (todo: Todo) => void;
 }) {
+  const { rpc, refresh } = useApp();
   const open = bootstrap.todos.filter(
     (todo) => todo.status !== "archived" && matches(todo, search),
   );
+  async function update(todo: Todo, patch: { status?: TodoStatus; quadrant?: Quadrant }) {
+    try {
+      await rpc("todo.update", { id: todo.id, ...patch });
+      await refresh();
+    } catch {
+      // handled by rpc
+    }
+  }
 
   if (layout === "quadrant") {
     return (
@@ -88,7 +150,13 @@ export function TodoBoard({
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {items.map((todo) => (
-                      <Card key={todo.id} todo={todo} onSelect={onSelect} />
+                      <Card
+                        key={todo.id}
+                        todo={todo}
+                        onSelect={onSelect}
+                        onUpdate={update}
+                        layout="quadrant"
+                      />
                     ))}
                     {items.length === 0 ? (
                       <div style={{ color: "#6f6f76", fontSize: 11, padding: "4px 6px" }}>空</div>
@@ -120,7 +188,13 @@ export function TodoBoard({
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   {items.map((todo) => (
-                    <Card key={todo.id} todo={todo} onSelect={onSelect} />
+                    <Card
+                      key={todo.id}
+                      todo={todo}
+                      onSelect={onSelect}
+                      onUpdate={update}
+                      layout="board"
+                    />
                   ))}
                   {items.length === 0 ? (
                     <div style={{ color: "#6f6f76", fontSize: 11, padding: "4px 6px" }}>空</div>

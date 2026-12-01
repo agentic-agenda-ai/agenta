@@ -66,11 +66,16 @@ export function QuickCapture({
 }) {
   const { bootstrap, rpc, toast } = useApp();
   const groups = bootstrap?.groups ?? [];
+  const workspaces = bootstrap?.workspaces ?? [];
   const defaultGroupId = bootstrap?.settings.defaultGroupId ?? null;
+  const defaultWorkspaceId = bootstrap?.settings.defaultWorkspaceId ?? null;
   const [text, setText] = useState("");
   const [doneWhen, setDoneWhen] = useState("");
   const [doneWhenEdited, setDoneWhenEdited] = useState(false);
   const [target, setTarget] = useState<Target>(defaultGroupId ?? "self");
+  const [targetEdited, setTargetEdited] = useState(false);
+  const [workspaceId, setWorkspaceId] = useState(defaultWorkspaceId ?? "");
+  const [workspaceEdited, setWorkspaceEdited] = useState(false);
   const [suggestion, setSuggestion] = useState<TriageSuggestion | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const textarea = useRef<HTMLTextAreaElement | null>(null);
@@ -89,10 +94,24 @@ export function QuickCapture({
   }, []);
 
   useEffect(() => {
+    if (!targetEdited && defaultGroupId) {
+      setTarget(defaultGroupId);
+    }
+  }, [defaultGroupId, targetEdited]);
+
+  useEffect(() => {
     if (!doneWhenEdited && title) {
       setDoneWhen(draftDoneWhen(title));
     }
   }, [title, doneWhenEdited]);
+
+  useEffect(() => {
+    if (workspaceEdited) return;
+    const matched = workspaces.find(
+      (workspace) => workspace.name.trim() && text.includes(workspace.name),
+    );
+    setWorkspaceId(matched?.id ?? defaultWorkspaceId ?? "");
+  }, [text, workspaces, defaultWorkspaceId, workspaceEdited]);
 
   useEffect(() => {
     if (text.trim().length < 2) {
@@ -126,6 +145,7 @@ export function QuickCapture({
         await rpc("session.create", {
           title,
           groupId: defaultGroupId,
+          workspaceId: workspaceId || null,
         });
         toast("会话已创建", "success");
         close();
@@ -142,7 +162,7 @@ export function QuickCapture({
         dueAt: due,
         groupId,
         assigneeAgentId: null,
-        workspaceIds: null,
+        workspaceIds: workspaceId ? [workspaceId] : null,
         source: {
           kind: "capture",
           label: "快速录入",
@@ -222,6 +242,24 @@ export function QuickCapture({
             {due ? dueLabel(due) : "未设置"}
           </div>
           <div className="capture-field">
+            <b>仓库</b>
+            <select
+              className="capture-select"
+              value={workspaceId}
+              onChange={(event) => {
+                setWorkspaceId(event.target.value);
+                setWorkspaceEdited(true);
+              }}
+            >
+              <option value="">临时目录</option>
+              {workspaces.map((workspace) => (
+                <option key={workspace.id} value={workspace.id}>
+                  {workspace.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="capture-field">
             <b>机器</b>
             本机（自动）
           </div>
@@ -250,16 +288,22 @@ export function QuickCapture({
           <div className="capture-options">
             <button
               className={`capture-option${target === "self" ? " active" : ""}`}
-              onClick={() => setTarget("self")}
+              onClick={() => {
+                setTargetEdited(true);
+                setTarget("self");
+              }}
             >
               <div className="title">🙋 我自己</div>
               <div className="desc">只记下来，不派活</div>
             </button>
-            {groupOptions.slice(0, 2).map((group) => (
+            {groupOptions.map((group) => (
               <button
                 key={group.id}
                 className={`capture-option${target === group.id ? " active" : ""}`}
-                onClick={() => setTarget(group.id)}
+                onClick={() => {
+                  setTargetEdited(true);
+                  setTarget(group.id);
+                }}
               >
                 <div className="title">
                   {group.emoji} {group.name}
@@ -272,7 +316,10 @@ export function QuickCapture({
             ))}
             <button
               className={`capture-option${target === "chat" ? " active" : ""}`}
-              onClick={() => setTarget("chat")}
+              onClick={() => {
+                setTargetEdited(true);
+                setTarget("chat");
+              }}
             >
               <div className="title">💬 只开个会话</div>
               <div className="desc">先聊聊，不建 Todo</div>

@@ -82,17 +82,11 @@ pub async fn run_poll(
 
 pub fn repo_slug(remote: &str) -> Option<String> {
     let trimmed = remote.trim().trim_end_matches(".git");
-    let path = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("ssh://git@github.com/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("http://github.com/") {
-        rest
-    } else {
-        return None;
-    };
+    let path = trimmed
+        .strip_prefix("git@github.com:")
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| trimmed.strip_prefix("https://github.com/"))
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))?;
     let mut parts = path.split('/');
     let owner = parts.next()?.trim();
     let repo = parts.next()?.trim();
@@ -177,7 +171,7 @@ async fn gh_json(gh: &Path, args: &[&str]) -> Result<Value> {
     serde_json::from_slice(&output.stdout).context("解析 gh 输出失败")
 }
 
-fn item_to_event(kind: &str, item: &Value, _repo: &GithubRepoConfig) -> Option<SourceEvent> {
+fn item_to_event(kind: &str, item: &Value, repo: &GithubRepoConfig) -> Option<SourceEvent> {
     let number = item.get("number").and_then(Value::as_u64)?;
     let title = item.get("title").and_then(Value::as_str).unwrap_or("");
     let labels = item
@@ -216,6 +210,7 @@ fn item_to_event(kind: &str, item: &Value, _repo: &GithubRepoConfig) -> Option<S
         chat_type: None,
         mentions: Vec::new(),
         labels,
+        workspace_id: Some(repo.workspace_id.clone()),
         bot_agent_id: None,
         profile: None,
         received_at,
@@ -260,6 +255,7 @@ mod tests {
         assert_eq!(event.external_id, "issue-42");
         assert_eq!(event.title, "#42 Fix 429");
         assert_eq!(event.labels, vec!["agenta"]);
+        assert_eq!(event.workspace_id.as_deref(), Some("w"));
         assert!(event.url.unwrap().ends_with("/issues/42"));
     }
 }

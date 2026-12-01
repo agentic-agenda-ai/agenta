@@ -23,6 +23,9 @@ pub struct RuntimeContext {
     /// Only a brand-new Agenta session gets the Todo prompt. Restarts and
     /// resumed sessions must never replay it.
     pub send_initial_prompt: bool,
+    /// Explicit first user message. Takes precedence over the generated Todo
+    /// prompt when `send_initial_prompt` is true.
+    pub initial_prompt: Option<String>,
 }
 
 #[derive(Debug)]

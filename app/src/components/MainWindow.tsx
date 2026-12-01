@@ -62,7 +62,9 @@ export function MainWindow() {
         title: session.pendingApproval!.title,
       }));
     window.agenta?.updateBadges?.({
-      needsMe: bootstrap.todos.filter((todo) => todo.status === "needs_me").length,
+      needsMe: bootstrap.todos.filter(
+        (todo) => todo.status === "needs_me" || todo.status === "blocked",
+      ).length,
       inbox: bootstrap.inbox.filter(
         (item) => !["archived", "converted", "replied"].includes(item.status),
       ).length,
@@ -119,6 +121,19 @@ export function MainWindow() {
   async function interrupt(session: Session) {
     try {
       await rpc("session.interrupt", { sessionId: session.id });
+      await refresh();
+    } catch {
+      // handled by rpc
+    }
+  }
+
+  async function archive(session: Session) {
+    if (!window.confirm("归档这个会话？归档后从列表隐藏，但事件和 worktree 会保留。")) {
+      return;
+    }
+    try {
+      await rpc("session.archive", { sessionId: session.id });
+      if (selectedSessionId === session.id) setSelectedSessionId(null);
       await refresh();
     } catch {
       // handled by rpc
@@ -230,7 +245,7 @@ export function MainWindow() {
                   onInterrupt={interrupt}
                   onComposeFocus={composeFocus}
                   onNewSession={() => void newSession()}
-                  onToast={(message) => toast(message)}
+                  onArchive={archive}
                 />
               </>
             ) : (

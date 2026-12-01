@@ -22,6 +22,7 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { Avatar, EmptyState, Modal } from "./ui";
+import { DiffView } from "./DiffView";
 
 type Tab = "overview" | "plan" | "sessions" | "diff";
 
@@ -66,6 +67,7 @@ export function TodoDetail({
   const [diffNonce, setDiffNonce] = useState(0);
   const [confirmMerge, setConfirmMerge] = useState(false);
   const [finishing, setFinishing] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
   const [finishResult, setFinishResult] = useState<SessionFinishResult | null>(null);
   const composeRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -136,12 +138,16 @@ export function TodoDetail({
     if (!value || sending) return;
     setSending(true);
     try {
-      let session = activeSession;
+      const session = activeSession;
       if (!session) {
-        session = await rpc<Session>("session.create", { todoId: todo.id });
-        onSessionCreated(session);
+        const created = await rpc<Session>("session.create", {
+          todoId: todo.id,
+          initialPrompt: value,
+        });
+        onSessionCreated(created);
+      } else {
+        await rpc("session.send", { sessionId: session.id, text: value });
       }
-      await rpc("session.send", { sessionId: session.id, text: value });
       setText("");
       setTab("sessions");
       await refresh();
@@ -305,7 +311,7 @@ export function TodoDetail({
           会话 {sessions.length > 0 ? `· ${sessions.length}` : ""}
         </button>
         <button className={`tab${tab === "diff" ? " active" : ""}`} onClick={() => setTab("diff")}>
-          变更 {diff && !diff.clean ? "·" : ""}
+          变更 {diff?.hasChanges ? "·" : ""}
         </button>
       </div>
 
@@ -499,8 +505,16 @@ export function TodoDetail({
                   <button className="ghost-button" onClick={() => void interrupt()}>
                     打断
                   </button>
-                  <button className="ghost-button" onClick={() => toast("M1 暂不支持接管会话")}>
-                    接管
+                  <button
+                    className="ghost-button"
+                    disabled={!activeSession?.worktreePath}
+                    onClick={() => {
+                      if (activeSession?.worktreePath) {
+                        void window.agenta?.openPath(activeSession.worktreePath);
+                      }
+                    }}
+                  >
+                    打开 worktree
                   </button>
                 </div>
               </div>
@@ -538,7 +552,12 @@ export function TodoDetail({
                         : "本地仓库"}
                     </span>
                     <span className="k">状态</span>
-                    <span>{diff.clean ? "没有未提交变更" : "有未提交变更"}</span>
+                    <span>
+                      {diff.aheadCommits > 0
+                        ? `领先基线 ${diff.aheadCommits} 个提交`
+                        : "与基线一致"}
+                      {diff.clean ? "" : "，有未提交变更"}
+                    </span>
                   </div>
                   <div className="step-sub" title={diff.path} style={{ marginTop: 8 }}>
                     {diff.path}
@@ -551,13 +570,13 @@ export function TodoDetail({
                 {diff.diff.trim() ? (
                   <div className="card">
                     <h3>Diff</h3>
-                    <pre className="diff-view">{diff.diff}</pre>
+                    <DiffView diff={diff.diff} />
                   </div>
                 ) : null}
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button
                     className="primary-button"
-                    disabled={diff.clean || finishing}
+                    disabled={!diff.hasChanges || finishing}
                     onClick={() => setConfirmMerge(true)}
                   >
                     {finishing
@@ -572,6 +591,23 @@ export function TodoDetail({
                   </button>
                   <button className="ghost-button" onClick={() => setDiffNonce((value) => value + 1)}>
                     刷新
+                  </button>
+                  <button
+                    className="ghost-button"
+                    disabled={diff.hasChanges || cleaning}
+                    title={diff.hasChanges ? "先合并或清空改动，避免丢失工作" : "删除 worktree 和已合并的 agenta 分支"}
+                    onClick={() => {
+                      if (!activeSession) return;
+                      setCleaning(true);
+                      void rpc("session.cleanup", { sessionId: activeSession.id })
+                        .then(async () => {
+                          await refresh();
+                          toast("已清理 worktree");
+                        })
+                        .finally(() => setCleaning(false));
+                    }}
+                  >
+                    {cleaning ? "清理中…" : "清理 worktree"}
                   </button>
                 </div>
               </>

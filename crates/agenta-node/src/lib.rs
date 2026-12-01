@@ -1,5 +1,6 @@
 use agenta_protocol::{Session, SessionDiff, SessionFinishResult, Todo, Workspace, WorkspaceKind};
 use anyhow::{anyhow, Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
@@ -74,8 +75,9 @@ impl WorktreeManager {
         tokio::fs::create_dir_all(target.parent().unwrap_or(&self.root)).await?;
 
         let target_str = target.to_string_lossy().to_string();
+        let base = workspace.default_branch.as_deref().unwrap_or("HEAD");
         let output = tokio::process::Command::new("git")
-            .args(["worktree", "add", "-b", &branch, &target_str, "HEAD"])
+            .args(["worktree", "add", "-b", &branch, &target_str, base])
             .current_dir(&repo)
             .stdin(Stdio::null())
             .output()
@@ -132,14 +134,48 @@ impl WorktreeManager {
             .unwrap_or_default();
         let clean = status.trim().is_empty();
 
-        let mut stat = git_ok(cwd, &["diff", "--stat", "HEAD"])
+        let base_ref = workspace
+            .and_then(|workspace| workspace.default_branch.as_deref())
+            .unwrap_or("HEAD");
+        let has_head = git_ok(cwd, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .is_ok();
+        let mut ahead_commits = 0u32;
+        let mut stat = String::new();
+        let mut diff = String::new();
+        if has_head {
+            let range = format!("{base_ref}...HEAD");
+            stat = git_ok(cwd, &["diff", "--stat", &range])
+                .await
+                .unwrap_or_default();
+            diff = git_ok(cwd, &["diff", &range]).await.unwrap_or_default();
+            if let Ok(count) =
+                git_ok(cwd, &["rev-list", "--count", &format!("{base_ref}..HEAD")]).await
+            {
+                ahead_commits = count.trim().parse().unwrap_or(0);
+            }
+        }
+
+        let mut working_stat = git_ok(cwd, &["diff", "--stat", "HEAD"])
             .await
             .unwrap_or_default();
-        let mut diff = git_ok(cwd, &["diff", "HEAD"]).await.unwrap_or_default();
-        if stat.is_empty() && diff.is_empty() {
+        let mut working_diff = git_ok(cwd, &["diff", "HEAD"]).await.unwrap_or_default();
+        if working_stat.is_empty() && working_diff.is_empty() {
             // Empty repository: no HEAD yet.
-            stat = git_ok(cwd, &["diff", "--stat"]).await.unwrap_or_default();
-            diff = git_ok(cwd, &["diff"]).await.unwrap_or_default();
+            working_stat = git_ok(cwd, &["diff", "--stat"]).await.unwrap_or_default();
+            working_diff = git_ok(cwd, &["diff"]).await.unwrap_or_default();
+        }
+        if !working_stat.is_empty() {
+            if !stat.is_empty() {
+                stat.push('\n');
+            }
+            stat.push_str(&working_stat);
+        }
+        if !working_diff.is_empty() {
+            if !diff.is_empty() {
+                diff.push('\n');
+            }
+            diff.push_str(&working_diff);
         }
 
         for line in status.lines() {
@@ -182,6 +218,8 @@ impl WorktreeManager {
             github,
             gh_available,
             clean,
+            has_changes: !clean || ahead_commits > 0,
+            ahead_commits,
             status,
             stat,
             diff,
@@ -309,9 +347,43 @@ impl WorktreeManager {
             .output()
             .await?;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if !Path::new(path).exists() {
+                // The directory is already gone; prune the stale registration
+                // instead of failing a cleanup that has nothing left to do.
+                let _ = git_ok(Path::new(&workspace.path), &["worktree", "prune"]).await;
+                tracing::warn!(path, %stderr, "worktree directory already gone");
+                return Ok(());
+            }
+            return Err(anyhow!("无法移除 worktree {path}：{stderr}"));
+        }
+        Ok(())
+    }
+
+    /// Remove a session worktree and delete its `agenta/*` branch when Git
+    /// considers it merged. `git branch -d` is intentionally used instead of
+    /// `-D`: an unmerged branch is kept so no work is silently lost.
+    pub async fn cleanup(
+        &self,
+        workspace: &Workspace,
+        path: &str,
+        branch: Option<&str>,
+    ) -> Result<()> {
+        self.remove(workspace, path).await?;
+        let Some(branch) = branch.filter(|branch| branch.starts_with("agenta/")) else {
+            return Ok(());
+        };
+        let output = tokio::process::Command::new("git")
+            .args(["branch", "-d", branch])
+            .current_dir(&workspace.path)
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        if !output.status.success() {
             tracing::warn!(
+                branch,
                 stderr = %String::from_utf8_lossy(&output.stderr),
-                "failed to remove worktree"
+                "kept unmerged agenta branch"
             );
         }
         Ok(())
@@ -354,10 +426,31 @@ pub async fn prepare_codex_home(
     if system.exists() {
         link_or_copy_dir(&system, &target_home.join("skills/.system")).await?;
     }
+    let allowed: HashSet<&str> = skills.iter().map(String::as_str).collect();
+    let target_skills = target_home.join("skills");
+    let mut entries = tokio::fs::read_dir(&target_skills).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".system" || allowed.contains(name.as_str()) {
+            continue;
+        }
+        remove_path(&entry.path()).await?;
+    }
     for skill in skills {
+        if skill.is_empty()
+            || skill == "."
+            || skill == ".."
+            || skill.contains('/')
+            || skill.contains('\\')
+        {
+            tracing::warn!(skill, "ignoring invalid skill name");
+            continue;
+        }
         let source = source_skills.join(skill);
         if source.exists() {
-            link_or_copy_dir(&source, &target_home.join("skills").join(skill)).await?;
+            let target = target_skills.join(skill);
+            remove_path(&target).await?;
+            link_or_copy_dir(&source, &target).await?;
         } else {
             tracing::warn!(skill, "skill not found in source CODEX_HOME");
         }
@@ -369,6 +462,20 @@ pub async fn prepare_codex_home(
             "model_reasoning_summary = \"detailed\"\n",
         )
         .await?;
+    }
+    Ok(())
+}
+
+async fn remove_path(path: &Path) -> Result<()> {
+    let metadata = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || metadata.is_file() {
+        tokio::fs::remove_file(path).await?;
+    } else if metadata.is_dir() {
+        tokio::fs::remove_dir_all(path).await?;
     }
     Ok(())
 }
@@ -456,17 +563,11 @@ fn is_github_remote(remote: &str) -> bool {
 
 fn github_slug(remote: &str) -> Option<(String, String)> {
     let trimmed = remote.trim().trim_end_matches(".git");
-    let path = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("ssh://git@github.com/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("http://github.com/") {
-        rest
-    } else {
-        return None;
-    };
+    let path = trimmed
+        .strip_prefix("git@github.com:")
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| trimmed.strip_prefix("https://github.com/"))
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))?;
     let mut parts = path.split('/');
     let owner = parts.next()?.trim();
     let repo = parts.next()?.trim();
@@ -950,8 +1051,28 @@ mod tests {
 
         let diff = manager.diff(&session, Some(&workspace)).await.unwrap();
         assert!(!diff.clean);
+        assert!(diff.has_changes);
+        assert_eq!(diff.ahead_commits, 0);
         assert!(diff.diff.contains("new.txt"));
         assert!(diff.diff.contains("+new"));
+
+        // An agent may commit on its own. The review view must still show the
+        // change and allow finishing.
+        for args in [vec!["add", "."], vec!["commit", "-m", "agent commit"]] {
+            let output = tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&info.path)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        }
+        let committed = manager.diff(&session, Some(&workspace)).await.unwrap();
+        assert!(committed.clean);
+        assert!(committed.has_changes);
+        assert_eq!(committed.ahead_commits, 1);
+        assert!(committed.diff.contains("new.txt"));
+        assert!(committed.diff.contains("+new"));
 
         let result = manager
             .finish(&session, &workspace, Some(&todo))
@@ -961,6 +1082,19 @@ mod tests {
         assert_eq!(result.mode, "merge");
         assert!(!result.pushed);
         assert!(repo.join("new.txt").exists());
+
+        manager
+            .cleanup(&workspace, &info.path, info.branch.as_deref())
+            .await
+            .unwrap();
+        assert!(!Path::new(&info.path).exists());
+        let branches = tokio::process::Command::new("git")
+            .args(["branch", "--list", "agenta/*"])
+            .current_dir(&repo)
+            .output()
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
 
         tokio::fs::remove_dir_all(&root).await.ok();
     }

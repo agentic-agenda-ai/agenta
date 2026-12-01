@@ -63,14 +63,26 @@ inherited, unset it first (`env -u ELECTRON_RUN_AS_NODE ...`).
 
 Do not hand-write a second copy of a protocol type in the UI.
 
+## Daemon auth
+
+`agentad` binds `127.0.0.1` and rotates `<AGENTA_HOME>/auth.token` on every
+start (mode `0600`). `/rpc` requires `Authorization: Bearer <token>`; `/ws`
+accepts the same header or `?token=`. Browser Origins are limited to
+`file://`, `null`, and Vite `http://127.0.0.1:5173` / `:4173`; native CLI
+callers send no Origin. Electron reads the token through the `agenta:token`
+IPC bridge, so restarting the daemon does not require restarting the window.
+
 ## Runtime rules
 
 - `fake` is the default for UI work and tests. Do not burn Codex tokens for
   layout changes.
 - Codex uses `codex app-server` over stdio. Keep `CODEX_HOME` isolated per
   Agent; only symlink credentials/config from the source home.
-- DSH and Antigravity are detected but **not adapter-ready**. Do not enable
-  them in onboarding or settings until the ACP adapter exists.
+- DSH and Antigravity speak ACP. Each Agent gets an isolated runtime home
+  (`runtimes/dsh/<agent_id>`, `runtimes/antigravity/<agent_id>`) with only
+  credentials/config linked in. Antigravity prefers T3 Code's
+  `~/.t3/tools/antigravity-acp/.../antigravity acp` and reuses `~/.gemini`
+  login state; `AGENTA_ANTIGRAVITY_ACP_CMD` overrides the launch command.
 - Every session must have a cwd. Git workspaces get a worktree; otherwise use a
   scratch directory.
 - Persist every `SessionEvent` before broadcasting it. The event log is the
@@ -102,11 +114,11 @@ Do not hand-write a second copy of a protocol type in the UI.
 
 ## Current known gaps
 
-- DSH / Antigravity ACP adapters.
-- PR creation (local diff review + merge exists).
-- Session reattach after daemon restart.
+- Session reattach after daemon restart (active sessions are marked
+  interrupted, not reattached).
+- GitHub PR creation depends on a logged-in `gh`; the local merge path is
+  covered by tests, the PR path is not.
 - Menu bar count / notifications.
-- Lark / GitHub sources.
 - Component tests and a committed Playwright suite.
 
 ## Style

@@ -1,6 +1,7 @@
 use crate::state::AppState;
 use agenta_protocol::{
-    ApprovalRequest, ServerEvent, SessionEvent, SessionEventKind, SessionStatus,
+    ApprovalRequest, PlanStep, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
+    StepStatus, TodoStatus,
 };
 use chrono::Utc;
 use tokio::sync::mpsc;
@@ -64,6 +65,9 @@ async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()
         session.last_event_at = Some(event.created_at);
         session.updated_at = Utc::now();
         state.store.save_session(&session).await?;
+        if let Err(error) = sync_todo(state, &session, event).await {
+            tracing::warn!(%error, session_id = session.id, "failed to sync parent todo");
+        }
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
         });
@@ -74,6 +78,190 @@ async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()
         });
     }
     Ok(())
+}
+
+async fn sync_todo(
+    state: &AppState,
+    session: &Session,
+    event: &SessionEvent,
+) -> anyhow::Result<()> {
+    let Some(todo_id) = session.todo_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(mut todo) = state.store.get_todo(todo_id).await? else {
+        return Ok(());
+    };
+    if matches!(todo.status, TodoStatus::Done | TodoStatus::Archived) {
+        return Ok(());
+    }
+
+    let mut changed = false;
+    match event.kind {
+        SessionEventKind::Status => {
+            if let Some(status) = event.status.as_deref().and_then(parse_status) {
+                match status {
+                    SessionStatus::Running => {
+                        if let Some(reason) =
+                            other_pending_reason(state, todo_id, &session.id).await?
+                        {
+                            if todo.status != TodoStatus::NeedsMe
+                                || todo.needs_me_reason.as_deref() != Some(reason.as_str())
+                            {
+                                todo.status = TodoStatus::NeedsMe;
+                                todo.needs_me_reason = Some(reason);
+                                changed = true;
+                            }
+                        } else if matches!(
+                            todo.status,
+                            TodoStatus::Ready | TodoStatus::Unscheduled | TodoStatus::NeedsMe
+                        ) {
+                            todo.status = TodoStatus::InProgress;
+                            todo.needs_me_reason = None;
+                            changed = true;
+                        }
+                    }
+                    SessionStatus::Failed => {
+                        if todo.status != TodoStatus::NeedsMe
+                            || todo.needs_me_reason.as_deref() != Some("会话失败，需要处理")
+                        {
+                            todo.status = TodoStatus::NeedsMe;
+                            todo.needs_me_reason = Some("会话失败，需要处理".to_string());
+                            changed = true;
+                        }
+                    }
+                    SessionStatus::WaitingApproval => {
+                        let reason = session
+                            .pending_approval
+                            .as_ref()
+                            .map(|approval| approval.title.clone())
+                            .or_else(|| event.title.clone())
+                            .unwrap_or_else(|| "等待审批".to_string());
+                        if todo.status != TodoStatus::NeedsMe
+                            || todo.needs_me_reason.as_deref() != Some(reason.as_str())
+                        {
+                            todo.status = TodoStatus::NeedsMe;
+                            todo.needs_me_reason = Some(reason);
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        SessionEventKind::ApprovalRequested => {
+            if let Some(approval) = session.pending_approval.as_ref() {
+                if todo.status != TodoStatus::NeedsMe
+                    || todo.needs_me_reason.as_deref() != Some(approval.title.as_str())
+                {
+                    todo.status = TodoStatus::NeedsMe;
+                    todo.needs_me_reason = Some(approval.title.clone());
+                    changed = true;
+                }
+            }
+        }
+        SessionEventKind::ApprovalResolved => {
+            if let Some(reason) = other_pending_reason(state, todo_id, &session.id).await? {
+                if todo.needs_me_reason.as_deref() != Some(reason.as_str()) {
+                    todo.status = TodoStatus::NeedsMe;
+                    todo.needs_me_reason = Some(reason);
+                    changed = true;
+                }
+            } else if todo.status == TodoStatus::NeedsMe {
+                todo.status = TodoStatus::InProgress;
+                todo.needs_me_reason = None;
+                changed = true;
+            }
+        }
+        SessionEventKind::Plan => {
+            let steps = parse_plan(event);
+            if !steps.is_empty() {
+                let done = steps
+                    .iter()
+                    .filter(|step| step.status == StepStatus::Done)
+                    .count();
+                todo.progress = ((done * 100) / steps.len()) as i32;
+                todo.plan = steps;
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+
+    if changed {
+        todo.updated_at = Utc::now();
+        state.store.save_todo(&todo).await?;
+        state.broadcast(ServerEvent::TodoUpserted { todo });
+    }
+    Ok(())
+}
+
+async fn other_pending_reason(
+    state: &AppState,
+    todo_id: &str,
+    current_session_id: &str,
+) -> anyhow::Result<Option<String>> {
+    for session in state.store.list_sessions().await? {
+        if session.todo_id.as_deref() != Some(todo_id)
+            || session.id == current_session_id
+            || session.status == SessionStatus::Archived
+        {
+            continue;
+        }
+        if let Some(approval) = session.pending_approval {
+            return Ok(Some(approval.title));
+        }
+        if session.status == SessionStatus::WaitingApproval {
+            return Ok(Some("等待审批".to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_plan(event: &SessionEvent) -> Vec<PlanStep> {
+    let Some(data) = event.data.as_ref() else {
+        return Vec::new();
+    };
+    let items = data
+        .get("steps")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| data.get("plan").and_then(serde_json::Value::as_array));
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let title = item
+                .get("title")
+                .or_else(|| item.get("step"))
+                .or_else(|| item.get("content"))
+                .and_then(serde_json::Value::as_str)?
+                .trim();
+            if title.is_empty() {
+                return None;
+            }
+            let status = match item
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("pending")
+            {
+                "completed" | "done" | "success" => StepStatus::Done,
+                "in_progress" | "inProgress" | "running" | "active" => StepStatus::Running,
+                "blocked" => StepStatus::Blocked,
+                "failed" | "error" => StepStatus::Failed,
+                _ => StepStatus::Pending,
+            };
+            Some(PlanStep {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: title.to_string(),
+                status,
+                agent_id: None,
+                detail: None,
+                started_at: None,
+                completed_at: None,
+            })
+        })
+        .collect()
 }
 
 pub fn parse_status(value: &str) -> Option<SessionStatus> {
