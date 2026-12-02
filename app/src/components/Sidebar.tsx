@@ -173,16 +173,25 @@ export function Sidebar({
     { kind: "group", label: t("小组"), icon: "team", entries: bootstrap.groups },
   ] as const;
   const showMachines = !connected || bootstrap.machines.some((machine) => !machine.isLocal);
+  const newConversationLabel = t("新对话");
 
   return (
     <aside className="sidebar">
       {settingsMenu ?? <nav className="side-nav" aria-label={t("主导航")}>
         <div className="side-links">
-          <button className="side-item side-new-conversation" type="button" onClick={onNewConversation}>
-            <span className="create-icon" aria-hidden="true" />{t("新对话")}
-          </button>
-          <SideLink label={t("对话")} icon="conversation" active={view === "sessions"}
-            onClick={() => onView("sessions")} />
+          <div className="side-entry">
+            <SideLink label={t("对话")} icon="conversation" active={view === "sessions"}
+              onClick={() => onView("sessions")} />
+            <button
+              className="side-new-conversation"
+              type="button"
+              aria-label={newConversationLabel}
+              data-tooltip={newConversationLabel}
+              onClick={onNewConversation}
+            >
+              <span className="create-icon" aria-hidden="true" />
+            </button>
+          </div>
           <SideLink label={t("收件箱")} icon="inbox" active={view === "inbox"} count={inboxCount}
             onClick={() => onView("inbox")} />
           <SideLink label={t("需要我")} icon="attention" active={view === "needs_me"} count={needsMeCount}

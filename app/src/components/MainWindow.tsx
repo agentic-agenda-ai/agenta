@@ -500,11 +500,11 @@ export function MainWindow() {
                       </div>
                     ) : null}
                   </div>
-                  {todoView ? (
+                  {todoView && view === "all" ? (
                     <button className="todo-create-action" type="button" onClick={() => setCaptureMode("todo")}>
                       <span className="create-icon" aria-hidden="true" />{t("新建 Todo")}
                     </button>
-                  ) : workspaceView ? (
+                  ) : workspaceView && conversationView ? (
                     <button className="todo-create-action" type="button" onClick={() => openNewConversation(true)}>
                       <span className="create-icon" aria-hidden="true" />{t("新对话")}
                     </button>
