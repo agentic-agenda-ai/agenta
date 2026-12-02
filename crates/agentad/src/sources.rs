@@ -1,8 +1,9 @@
 use crate::state::{find_lark_cli, AppState};
-use agenta_core::{service, Store};
+use agenta_core::{input_commands, service, Store};
 use agenta_protocol::{
-    BotRoute, CreateSessionParams, CreateTodoParams, InboxItem, InboxStatus, Priority, Quadrant,
-    ServerEvent, SourceInfo, SourceKind, SourceRef, Todo, TodoStatus, UpdateTodoParams,
+    BotRoute, CreateSessionParams, CreateTodoParams, InboxItem, InboxStatus, InputCommandAction,
+    Priority, Quadrant, ServerEvent, SourceInfo, SourceKind, SourceRef, Todo, TodoStatus,
+    UpdateTodoParams,
 };
 use agenta_source::{lark, SourceEvent};
 use anyhow::{Context, Result};
@@ -93,14 +94,6 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         .bot_agent_id
         .as_deref()
         .and_then(|id| agents.iter().find(|agent| agent.id == id));
-    let explicit_task = event
-        .body
-        .trim_start()
-        .strip_prefix("帮我做")
-        .map(|body| {
-            body.trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '：' | ':'))
-        })
-        .filter(|body| !body.is_empty());
     let owner_bot = bot_agent.and_then(|agent| {
         let bot = agent.bot.as_ref()?;
         let owner = bot.owner_open_id.as_deref()?.trim();
@@ -109,17 +102,35 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
             && event.profile.as_deref() == Some(bot.lark_profile.trim()))
         .then_some((agent, bot))
     });
-    let start = event.source == SourceKind::Lark
-        && event.chat_type.as_deref() == Some("p2p")
-        && owner_bot.is_some()
-        && explicit_task.is_some();
+    let invocation = owner_bot
+        .filter(|_| event.source == SourceKind::Lark && event.chat_type.as_deref() == Some("p2p"))
+        .and_then(|(_, bot)| {
+            let (command, content) = input_commands::parse(&settings.input_commands, &event.body)?;
+            let disabled = bot
+                .disabled_command_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&command.id));
+            Some((command.action, content, disabled))
+        });
+    let command_inbox_reason = match invocation {
+        Some((_, _, true)) => Some("此 Bot 已关闭这条指令"),
+        Some((_, "", false)) => Some("指令缺少任务内容"),
+        Some((InputCommandAction::Inbox, _, false)) => Some("按指令放入收件箱"),
+        _ => None,
+    };
+    let task = invocation.filter(|_| command_inbox_reason.is_none());
+    let start = task.is_some_and(|(action, _, _)| action == InputCommandAction::Start);
+    let record = task.is_some_and(|(action, _, _)| action == InputCommandAction::Todo);
     let is_agenta_label = event
         .labels
         .iter()
         .any(|label| label.eq_ignore_ascii_case("agenta"));
     let source = source_ref(&event);
-    let text = format!("{} {}", event.title, event.body);
-    let requested_workspace = explicit_task.filter(|_| start).and_then(|body| {
+    let explicit_task = task.map(|(_, content, _)| content);
+    let text = explicit_task
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{} {}", event.title, event.body));
+    let requested_workspace = explicit_task.and_then(|body| {
         body.lines().skip(1).find_map(|line| {
             let line = line.trim();
             line.strip_prefix("工作区：")
@@ -157,33 +168,35 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         suggestion.reason = "按工作区的默认小组分配".to_string();
     }
     let assignment = match (event.source, owner_bot) {
-        (SourceKind::Lark, Some((agent, bot))) => match bot.route_to {
-            BotRoute::Self_ => Some((Some(agent.id.clone()), None)),
-            BotRoute::Group => eligible_group_id(
-                bot.group_id
-                    .as_deref()
-                    .or(settings.default_group_id.as_deref()),
-            )
-            .map(|group_id| (None, Some(group_id))),
-            BotRoute::Router if start => suggestion
-                .group_id
-                .clone()
-                .map(|id| (None, Some(id)))
-                .or_else(|| {
-                    if workspace.is_some() {
-                        return None;
-                    }
-                    [
-                        settings.router_agent_id.as_ref(),
-                        settings.default_agent_id.as_ref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .find(|id| agents.iter().any(|agent| agent.id == **id))
-                    .map(|id| (Some(id.clone()), None))
-                }),
-            BotRoute::Router => None,
-        },
+        (SourceKind::Lark, Some((agent, bot))) if command_inbox_reason.is_none() => {
+            match bot.route_to {
+                BotRoute::Self_ => Some((Some(agent.id.clone()), None)),
+                BotRoute::Group => eligible_group_id(
+                    bot.group_id
+                        .as_deref()
+                        .or(settings.default_group_id.as_deref()),
+                )
+                .map(|group_id| (None, Some(group_id))),
+                BotRoute::Router if start || record => suggestion
+                    .group_id
+                    .clone()
+                    .map(|id| (None, Some(id)))
+                    .or_else(|| {
+                        if workspace.is_some() {
+                            return None;
+                        }
+                        [
+                            settings.router_agent_id.as_ref(),
+                            settings.default_agent_id.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find(|id| agents.iter().any(|agent| agent.id == **id))
+                        .map(|id| (Some(id.clone()), None))
+                    }),
+                BotRoute::Router => None,
+            }
+        }
         (SourceKind::Github, _) if is_agenta_label => Some((
             settings
                 .router_agent_id
@@ -193,14 +206,20 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         )),
         _ => None,
     };
-    if let Some((assignee, group_id)) =
-        assignment.filter(|_| requested_workspace.is_none() || named_workspace.is_some())
+    if let Some((assignee, group_id)) = assignment
+        .or_else(|| record.then_some((None, None)))
+        .filter(|_| requested_workspace.is_none() || named_workspace.is_some())
     {
-        let content = explicit_task.filter(|_| start).unwrap_or(&event.body);
+        let content = explicit_task.unwrap_or(&event.body);
+        let status = if record && assignee.is_none() && group_id.is_none() {
+            TodoStatus::Unscheduled
+        } else {
+            TodoStatus::Ready
+        };
         let todo = service::create_todo(
             store,
             CreateTodoParams {
-                title: if start {
+                title: if start || record {
                     content
                         .lines()
                         .next()
@@ -212,13 +231,13 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
                     event.title
                 },
                 description: Some(content.to_string()),
-                status: Some(TodoStatus::Ready),
-                priority: Some(if start {
+                status: Some(status),
+                priority: Some(if start || record {
                     suggestion.priority
                 } else {
                     Priority::Medium
                 }),
-                quadrant: Some(if start {
+                quadrant: Some(if start || record {
                     suggestion.quadrant
                 } else {
                     Quadrant::NotUrgentImportant
@@ -234,16 +253,31 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         .await?;
         return Ok(IngestOutcome::Todo { todo, start });
     }
-    if requested_workspace.is_some() && named_workspace.is_none() {
+    if let Some(reason) = command_inbox_reason {
+        suggestion.reason = reason.to_string();
+    } else if requested_workspace.is_some() && named_workspace.is_none() {
         suggestion.reason = "找不到唯一的同名工作区，请确认后再开始".to_string();
     } else if start || owner_bot.is_some_and(|(_, bot)| bot.route_to == BotRoute::Group) {
         suggestion.reason = "没有可用的小组或 Agent，请确认分配后再开始".to_string();
     }
+    let (title, body) = match invocation {
+        Some((InputCommandAction::Inbox, content, false)) if !content.is_empty() => (
+            content
+                .lines()
+                .next()
+                .unwrap_or(content)
+                .chars()
+                .take(80)
+                .collect(),
+            content.to_string(),
+        ),
+        _ => (event.title, event.body),
+    };
     let item = InboxItem {
         id: service::new_id(),
         source,
-        title: event.title,
-        body: event.body,
+        title,
+        body,
         sender: event.sender,
         received_at: event.received_at,
         status: InboxStatus::Unread,
@@ -390,6 +424,7 @@ mod tests {
                 route_to: BotRoute::Self_,
                 group_id: None,
                 owner_open_id: Some("sender".to_string()),
+                disabled_command_ids: None,
             }),
             created_at: now,
             updated_at: now,
@@ -489,6 +524,93 @@ mod tests {
             assert!(matches!(
                 ingest_into(&store, &root, record).await.unwrap(),
                 IngestOutcome::Inbox(_)
+            ));
+        }
+        tokio::fs::remove_dir_all(root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn lark_commands_override_direct_routing_and_inherit_per_bot() {
+        let (store, root) = fixture().await;
+        let mut first = store.get_agent("agent-1").await.unwrap().unwrap();
+        let mut second = first.clone();
+        second.id = "agent-2".into();
+        second.bot.as_mut().unwrap().lark_profile = "cli_second".into();
+        first.bot.as_mut().unwrap().disabled_command_ids = Some(vec!["start".into()]);
+        store.save_agent(&first).await.unwrap();
+        store.save_agent(&second).await.unwrap();
+
+        let mut settings = store.settings("").await.unwrap();
+        let start = settings
+            .input_commands
+            .iter_mut()
+            .find(|cmd| cmd.id == "start")
+            .unwrap();
+        start.trigger = "/build".into();
+        start.aliases = vec!["开始修".into()];
+        store.save_settings(&settings).await.unwrap();
+
+        let command = |id: &str, body: &str, other_bot: bool| {
+            let mut request = event(SourceKind::Lark, id, vec![]);
+            request.body = body.into();
+            if other_bot {
+                request.bot_agent_id = Some("agent-2".into());
+                request.profile = Some("cli_second".into());
+            }
+            request
+        };
+
+        let inbox = ingest_into(
+            &store,
+            &root,
+            command("collect", "/inbox 修复反馈\n附件说明", false),
+        )
+        .await
+        .unwrap();
+        let IngestOutcome::Inbox(item) = inbox else {
+            panic!("explicit inbox must override self routing")
+        };
+        assert_eq!(item.title, "修复反馈");
+        assert_eq!(item.body, "修复反馈\n附件说明");
+        assert_eq!(item.todo_id, None);
+
+        let todo = ingest_into(&store, &root, command("record", "/todo 修复反馈", false))
+            .await
+            .unwrap();
+        let IngestOutcome::Todo { todo, start: false } = todo else {
+            panic!("record without launching")
+        };
+        assert_eq!(todo.title, "修复反馈");
+        assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
+
+        for (id, body) in [
+            ("disabled", "/build 修复反馈"),
+            ("disabled_alias", "开始修反馈"),
+        ] {
+            assert!(matches!(
+                ingest_into(&store, &root, command(id, body, false))
+                    .await
+                    .unwrap(),
+                IngestOutcome::Inbox(_)
+            ));
+        }
+        let launched = ingest_into(&store, &root, command("inherited", "/build 修复反馈", true))
+            .await
+            .unwrap();
+        let IngestOutcome::Todo { todo, start: true } = launched else {
+            panic!("the second bot inherits the renamed command")
+        };
+        assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-2"));
+        assert_eq!(todo.title, "修复反馈");
+        for (id, body) in [
+            ("old_name", "/do 修复反馈"),
+            ("prefix_collision", "/builder 修复反馈"),
+        ] {
+            assert!(matches!(
+                ingest_into(&store, &root, command(id, body, true))
+                    .await
+                    .unwrap(),
+                IngestOutcome::Todo { start: false, .. }
             ));
         }
         tokio::fs::remove_dir_all(root).await.ok();

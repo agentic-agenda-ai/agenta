@@ -182,6 +182,9 @@ pub struct BotBinding {
     /// Empty means "not configured yet"; the source drops every message.
     #[serde(default)]
     pub owner_open_id: Option<String>,
+    /// Overrides for this Bot. All other commands are inherited from settings.
+    #[ts(optional = nullable)]
+    pub disabled_command_ids: Option<Vec<Id>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -787,6 +790,41 @@ pub struct InboxItem {
 // Settings, machines, bootstrap
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum InputCommandAction {
+    Todo,
+    Inbox,
+    Start,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct InputCommand {
+    pub id: Id,
+    pub trigger: String,
+    pub aliases: Vec<String>,
+    pub action: InputCommandAction,
+}
+
+fn default_input_commands() -> Vec<InputCommand> {
+    [
+        ("todo", "/todo", &["记一下"][..], InputCommandAction::Todo),
+        ("inbox", "/inbox", &[][..], InputCommandAction::Inbox),
+        ("start", "/do", &["帮我做"][..], InputCommandAction::Start),
+    ]
+    .into_iter()
+    .map(|(id, trigger, aliases, action)| InputCommand {
+        id: id.into(),
+        trigger: trigger.into(),
+        aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
+        action,
+    })
+    .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -796,6 +834,8 @@ pub struct AppSettings {
     pub default_group_id: Option<Id>,
     pub router_agent_id: Option<Id>,
     pub default_workspace_id: Option<Id>,
+    #[serde(default = "default_input_commands")]
+    pub input_commands: Vec<InputCommand>,
     pub theme: String,
     pub capture_shortcut: String,
     pub agenta_home: String,
@@ -810,6 +850,7 @@ impl Default for AppSettings {
             default_group_id: None,
             router_agent_id: None,
             default_workspace_id: None,
+            input_commands: default_input_commands(),
             theme: "dark".to_string(),
             capture_shortcut: "Alt+Space".to_string(),
             agenta_home: String::new(),
@@ -1170,8 +1211,19 @@ pub struct UpdateSettingsParams {
     // When true, clear the default workspace even if an ID is supplied.
     #[ts(optional = nullable)]
     pub clear_default_workspace: Option<bool>,
+    #[ts(optional = nullable)]
+    pub input_commands: Option<Vec<InputCommand>>,
     pub theme: Option<String>,
     pub capture_shortcut: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CaptureInboxParams {
+    pub text: String,
+    pub workspace_id: Option<Id>,
+    pub kind: SourceKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

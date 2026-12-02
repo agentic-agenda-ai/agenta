@@ -6,4 +6,8 @@ export type BotBinding = { larkProfile: string, routeTo: BotRoute, groupId: stri
  * Only messages from this Feishu user may create Todos or inbox items.
  * Empty means "not configured yet"; the source drops every message.
  */
-ownerOpenId: string | null, };
+ownerOpenId: string | null,
+/**
+ * Overrides for this Bot. All other commands are inherited from settings.
+ */
+disabledCommandIds?: Array<string> | null, };

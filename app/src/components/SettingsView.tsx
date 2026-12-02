@@ -11,6 +11,7 @@ import { ChoiceSelect } from "./ChoiceControls";
 import { Modal } from "./ui";
 import { InterfaceLanguageSetting } from "./InterfaceSettings";
 import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage";
+import { TodoCommandsSettings } from "./TodoCommandsSettings";
 
 type SettingsSection = "general" | "routing" | "sources";
 
@@ -78,20 +79,26 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const { title, description } = sectionHeaders[section];
   const settings = bootstrap?.settings;
-  const [defaultAgentId, setDefaultAgentId] = useState(settings?.defaultAgentId ?? "");
-  const [defaultGroupId, setDefaultGroupId] = useState(settings?.defaultGroupId ?? "");
-  const [routerAgentId, setRouterAgentId] = useState(settings?.routerAgentId ?? "");
-  const [defaultWorkspaceId, setDefaultWorkspaceId] = useState(settings?.defaultWorkspaceId ?? "");
+  const {
+    defaultAgentId: savedDefaultAgentId,
+    defaultGroupId: savedDefaultGroupId,
+    routerAgentId: savedRouterAgentId,
+    defaultWorkspaceId: savedDefaultWorkspaceId,
+  } = settings ?? {};
+  const [defaultAgentId, setDefaultAgentId] = useState(savedDefaultAgentId ?? "");
+  const [defaultGroupId, setDefaultGroupId] = useState(savedDefaultGroupId ?? "");
+  const [routerAgentId, setRouterAgentId] = useState(savedRouterAgentId ?? "");
+  const [defaultWorkspaceId, setDefaultWorkspaceId] = useState(savedDefaultWorkspaceId ?? "");
   const [saving, setSaving] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
-    setDefaultAgentId(settings?.defaultAgentId ?? "");
-    setDefaultGroupId(settings?.defaultGroupId ?? "");
-    setRouterAgentId(settings?.routerAgentId ?? "");
-    setDefaultWorkspaceId(settings?.defaultWorkspaceId ?? "");
-  }, [settings]);
+    setDefaultAgentId(savedDefaultAgentId ?? "");
+    setDefaultGroupId(savedDefaultGroupId ?? "");
+    setRouterAgentId(savedRouterAgentId ?? "");
+    setDefaultWorkspaceId(savedDefaultWorkspaceId ?? "");
+  }, [savedDefaultAgentId, savedDefaultGroupId, savedRouterAgentId, savedDefaultWorkspaceId]);
 
   async function saveSettings() {
     setSaving(true);
@@ -249,6 +256,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
 
         {section === "routing" ? (
           <>
+            {settings?.inputCommands ? <TodoCommandsSettings commands={settings.inputCommands} /> : null}
             <section aria-labelledby="settings-router-title">
               <h2 className="settings-section-title" id="settings-router-title">{t("路由 Agent")}</h2>
               <div className="settings-panel">

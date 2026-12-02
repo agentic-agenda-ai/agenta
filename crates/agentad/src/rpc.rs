@@ -1,5 +1,8 @@
 use crate::state::AppState;
-use agenta_core::service::{self, new_id};
+use agenta_core::{
+    input_commands,
+    service::{self, new_id},
+};
 use agenta_protocol::*;
 use agenta_runtime::RuntimeContext;
 use chrono::Utc;
@@ -471,6 +474,51 @@ pub async fn dispatch(
             let inbox = state.store.list_inbox().await.map_err(internal)?;
             to_value(inbox)
         }
+        "inbox.capture" => {
+            let params: CaptureInboxParams = parse(params)?;
+            let text = params.text.trim();
+            if text.is_empty() || !matches!(params.kind, SourceKind::Manual | SourceKind::Capture) {
+                return Err(invalid_params("请填写要放入收件箱的内容"));
+            }
+            if let Some(id) = &params.workspace_id {
+                if state
+                    .store
+                    .get_workspace(id)
+                    .await
+                    .map_err(internal)?
+                    .is_none()
+                {
+                    return Err(not_found("工作区不存在"));
+                }
+            }
+            let item = InboxItem {
+                id: new_id(),
+                source: SourceRef {
+                    kind: params.kind,
+                    label: params.kind.label().into(),
+                    url: None,
+                    external_id: None,
+                    detail: None,
+                },
+                title: text
+                    .lines()
+                    .next()
+                    .unwrap_or(text)
+                    .chars()
+                    .take(80)
+                    .collect(),
+                body: text.into(),
+                sender: None,
+                received_at: Utc::now(),
+                status: InboxStatus::Unread,
+                suggestion: None,
+                todo_id: None,
+                workspace_id: params.workspace_id,
+            };
+            state.store.save_inbox(&item).await.map_err(internal)?;
+            state.broadcast(ServerEvent::InboxUpserted { item: item.clone() });
+            to_value(item)
+        }
         "inbox.act" => {
             let params: InboxActionParams = parse(params)?;
             if params.action == "reply" {
@@ -807,6 +855,13 @@ pub async fn dispatch(
                 bot.lark_profile = bot.lark_profile.trim().to_string();
                 if bot.lark_profile.is_empty() {
                     return Err(invalid_params("请选择飞书 Bot"));
+                }
+                if bot.disabled_command_ids.is_none() {
+                    bot.disabled_command_ids = agent
+                        .bot
+                        .as_ref()
+                        .filter(|previous| previous.lark_profile.trim() == bot.lark_profile)
+                        .and_then(|previous| previous.disabled_command_ids.clone());
                 }
                 let cli = crate::state::find_lark_cli();
                 if agent
@@ -1160,6 +1215,10 @@ pub async fn dispatch(
             }
             if let Some(value) = params.capture_shortcut {
                 settings.capture_shortcut = value;
+            }
+            if let Some(mut commands) = params.input_commands {
+                input_commands::normalize(&mut commands).map_err(invalid_params)?;
+                settings.input_commands = commands;
             }
             state
                 .store

@@ -2570,8 +2570,15 @@ label.field-label {
   line-height: 1.2;
 }
 
-.capture-input textarea {
+.capture-command-field {
+  position: relative;
   flex: 1;
+  min-width: 0;
+}
+
+.capture-input textarea {
+  display: block;
+  width: 100%;
   border: 0;
   background: transparent;
   color: var(--text);
@@ -2586,6 +2593,48 @@ label.field-label {
   color: var(--dim);
 }
 
+.capture-command-menu {
+  position: absolute;
+  z-index: 1;
+  top: 100%;
+  inset-inline: 0;
+  max-height: 120px;
+  overflow-y: auto;
+  margin-top: 6px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--panel-2);
+}
+
+.capture-command-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.capture-command-menu button[aria-selected="true"],
+.capture-command-menu button:hover {
+  background: var(--accent-soft);
+}
+
+.capture-command-menu button span:first-child {
+  overflow-wrap: anywhere;
+}
+
+.capture-command-menu button span:last-child {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 .capture-body {
   padding: 14px 18px;
   display: flex;
@@ -2598,6 +2647,10 @@ label.field-label {
   grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
   align-items: end;
   gap: 8px;
+}
+
+.capture-context-inbox {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .capture-body .field-label {

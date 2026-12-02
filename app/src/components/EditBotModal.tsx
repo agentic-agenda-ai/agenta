@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react
 import { t } from "../lib/i18n";
 import type { Agent, BotBinding, BotRoute, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
 import { useApp } from "../state";
-import { ChoiceSelect } from "./ChoiceControls";
+import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
+import { TodoCommandLabel } from "./TodoCommandsSettings";
 import { Modal } from "./ui";
 
 const authorizationHosts = new Set([
@@ -41,6 +42,7 @@ export function EditBotModal({
   const [recipient, setRecipient] = useState(agent.bot?.ownerOpenId ?? "");
   const [route, setRoute] = useState<BotRoute>(agent.bot?.routeTo ?? "router");
   const [groupId, setGroupId] = useState(agent.bot?.groupId ?? "");
+  const [disabledByProfile, setDisabledByProfile] = useState(() => new Map<string, string[]>());
   const [list, setList] = useState<LarkProfiles>();
   const [loading, setLoading] = useState(true);
   const [listFailed, setListFailed] = useState(false);
@@ -56,6 +58,9 @@ export function EditBotModal({
   const lastAutoUrl = useRef<string | null>(null);
 
   const profileName = profile.trim();
+  const commands = bootstrap?.settings.inputCommands ?? [];
+  const boundDisabledIds = agent.bot?.larkProfile === profileName ? agent.bot.disabledCommandIds ?? [] : [];
+  const disabledCommandIds = disabledByProfile.get(profileName) ?? boundDisabledIds;
   const selected = list?.profiles.find((item) => item.name === profileName);
   const boundElsewhere = (item: LarkProfile) =>
     item.boundAgentId !== null && item.boundAgentId !== agent.id;
@@ -215,6 +220,13 @@ export function EditBotModal({
     void window.agenta.openExternal(setupUrl).catch(() => setOpenedFailed(true));
   }
 
+  function toggleCommand(id: string, enabled: boolean) {
+    setDisabledByProfile((current) => {
+      const ids = current.get(profileName) ?? boundDisabledIds;
+      return new Map(current).set(profileName, enabled ? ids.filter((value) => value !== id) : [...ids, id]);
+    });
+  }
+
   async function updateBot(bot: BotBinding | null) {
     setSaving(true);
     try {
@@ -235,6 +247,7 @@ export function EditBotModal({
       groupId: route === "group" ? groupId || null : null,
       // For an authorized profile, updateBot resolves the logged-in user's Open ID.
       ownerOpenId: recipient.trim() || null,
+      disabledCommandIds,
     });
   }
 
@@ -371,7 +384,7 @@ export function EditBotModal({
           onChange={setRoute}
         />
         <p className="step-sub">
-          {t("私聊以「帮我做」开头会自动建 Todo 并开始，可另起一行指定「工作区：名称」。")}
+          {t("使用「创建并开始」指令时，可另起一行指定「工作区：名称」。")}
         </p>
         {route === "router" ? <p className="step-sub">{t("其他消息进入收件箱。")}</p> : null}
       </div>
@@ -391,6 +404,24 @@ export function EditBotModal({
             onChange={setGroupId}
           />
         </div>
+      ) : null}
+      {commands.length > 0 ? (
+        <section aria-labelledby="bot-todo-commands-title">
+          <h3 className="field-label" id="bot-todo-commands-title">{t("Todo 指令")}</h3>
+          <p className="step-sub">{t("继承全局设置，关闭指令只影响当前 Bot。")}</p>
+          <div className="settings-panel">
+            {commands.map((command) => (
+              <label className="settings-member" key={command.id}>
+                <span className="settings-member-copy"><TodoCommandLabel command={command} /></span>
+                <ToggleSwitch
+                  checked={!disabledCommandIds.includes(command.id)}
+                  onChange={(enabled) => toggleCommand(command.id, enabled)}
+                  disabled={!profileName || setupBusy || saving}
+                />
+              </label>
+            ))}
+          </div>
+        </section>
       ) : null}
       <details className="bot-advanced">
         <summary>{t("高级配置")}</summary>

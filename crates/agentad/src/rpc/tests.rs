@@ -63,6 +63,77 @@ async fn cleanup(state: AppState) {
 }
 
 #[tokio::test]
+async fn global_commands_migrate_validate_and_persist() {
+    let mut state = fixture().await;
+    let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+    old.as_object_mut().unwrap().remove("inputCommands");
+    let migrated: AppSettings = serde_json::from_value(old).unwrap();
+    assert_eq!(
+        migrated
+            .input_commands
+            .iter()
+            .map(|command| command.trigger.as_str())
+            .collect::<Vec<_>>(),
+        ["/todo", "/inbox", "/do"]
+    );
+    let mut commands = migrated.input_commands;
+    commands[2].trigger = " /build ".into();
+    commands[2].aliases = vec!["开工：".into()];
+    let update = |commands: &[InputCommand]| {
+        dispatch(
+            &state,
+            "settings.update",
+            Some(json!({"inputCommands": commands})),
+        )
+    };
+    let saved = update(&commands).await.unwrap();
+    assert_eq!(saved["inputCommands"][2]["trigger"], "/build");
+    assert_eq!(saved["inputCommands"][2]["aliases"], json!(["开工"]));
+    commands[0].aliases.push("/build".into());
+    assert_eq!(update(&commands).await.unwrap_err().code, -32602);
+    let settings = dispatch(&state, "settings.update", Some(json!({"theme": "light"})))
+        .await
+        .unwrap();
+    assert_eq!(settings["inputCommands"], saved["inputCommands"]);
+
+    state.store.pool().close().await;
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    assert_eq!(
+        state.bootstrap().await.unwrap().settings.input_commands[2].trigger,
+        "/build"
+    );
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn local_capture_saves_an_inbox_item_only() {
+    let state = fixture().await;
+    let repo = workspace(&state, "repo").await;
+    let mut events = state.broadcast_tx.subscribe();
+    let result = dispatch(
+        &state,
+        "inbox.capture",
+        Some(json!({
+            "text": "  反馈标题\n完整说明  ", "workspaceId": repo.id, "kind": "manual"
+        })),
+    )
+    .await
+    .unwrap();
+    let item: InboxItem = serde_json::from_value(result).unwrap();
+    assert_eq!(item.title, "反馈标题");
+    assert_eq!(item.body, "反馈标题\n完整说明");
+    assert_eq!(item.status, InboxStatus::Unread);
+    assert_eq!(item.workspace_id, Some(repo.id));
+    assert!(item.todo_id.is_none());
+    assert!(state.store.list_todos().await.unwrap().is_empty());
+    assert!(state.store.list_sessions().await.unwrap().is_empty());
+    assert!(
+        matches!(events.recv().await.unwrap(), ServerEvent::InboxUpserted { item: changed } if changed.id == item.id)
+    );
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn clearing_default_workspace_persists_across_reopen() {
     let mut state = fixture().await;
     let repo = workspace(&state, "repo").await;

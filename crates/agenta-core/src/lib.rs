@@ -1,3 +1,4 @@
+pub mod input_commands;
 pub mod service;
 pub mod store;
 

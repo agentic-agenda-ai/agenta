@@ -1,16 +1,15 @@
 import { t } from "../lib/i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { Session, Todo, TriageSuggestion, Workspace } from "../protocol";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { CaptureInboxParams, Session, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { dueLabel, quadrantLabel } from "../lib/format";
+import { matchInputCommand, suggestInputCommands } from "../lib/inputCommands";
 import { interfaceLanguage } from "../lib/preferences";
 import { summarizeTodoTitle } from "../lib/todos";
 import { ChoiceSelect } from "./ChoiceControls";
 
 function stripPrefix(text: string): string {
   return text
-    .replace(/^帮我做[：:\s]*/, "")
-    .replace(/^记一下[：:\s]*/, "")
     .replace(/^只开个会话[：:\s]*/, "")
     .replace(/^帮我[：:\s]*/, "")
     .trim();
@@ -78,6 +77,7 @@ export function QuickCapture({
   const { bootstrap, rpc, refresh, toast } = useApp();
   const groups = bootstrap?.groups ?? [];
   const workspaces = bootstrap?.workspaces ?? [];
+  const commands = bootstrap?.settings.inputCommands ?? [];
   const [text, setText] = useState("");
   const [doneWhen, setDoneWhen] = useState("");
   const [doneWhenEdited, setDoneWhenEdited] = useState(false);
@@ -85,16 +85,31 @@ export function QuickCapture({
   const [groupChoice, setGroupChoice] = useState(initialGroupId);
   const [triage, setTriage] = useState<{ text: string; workspaceId: string; suggestion: TriageSuggestion } | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [showCommands, setShowCommands] = useState(false);
+  const [activeCommand, setActiveCommand] = useState(0);
+  const commandMenuId = useId();
   const textarea = useRef<HTMLTextAreaElement | null>(null);
 
   const manualTodo = mode === "todo";
   const locale = interfaceLanguage();
-  const strippedText = stripPrefix(text.trim());
-  const todoContent = strippedText || text.trim();
+  const trimmedText = text.trim();
+  const command = matchInputCommand(text, commands);
+  const commandLabels = {
+    todo: t("只创建"),
+    inbox: t("放入收件箱"),
+    start: t("创建并开始"),
+  };
+  const commandOptions = showCommands && !submitting ? suggestInputCommands(text, commands) : [];
+  const activeCommandIndex = Math.min(activeCommand, commandOptions.length - 1);
+  const activeCommandId = activeCommandIndex >= 0 ? `${commandMenuId}-${activeCommandIndex}` : undefined;
+  const strippedText = stripPrefix(trimmedText);
+  const todoContent = command?.content ?? (strippedText || trimmedText);
+  const triageText = command?.content ?? text;
   const title = summarizeTodoTitle(todoContent);
-  const isNote = /^记一下/.test(text.trim());
+  const saveOnly = command?.action === "todo";
+  const sendToInbox = command?.action === "inbox";
   const workspaceId = workspaceChoice ??
-    (manualTodo ? "" : workspaces.find((entry) => entry.name.trim() && text.includes(entry.name))?.id ?? "");
+    (manualTodo ? "" : workspaces.find((entry) => entry.name.trim() && triageText.includes(entry.name))?.id ?? "");
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
   const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
   const allowsWorkspace = (group: (typeof groups)[number], id: string) =>
@@ -102,19 +117,25 @@ export function QuickCapture({
   const canUseWorkspace = (group: (typeof groups)[number]) =>
     !workspaceId || allowsWorkspace(group, workspaceId);
   const eligible = (id?: string | null) => groups.find((group) => group.id === id && canUseWorkspace(group))?.id;
-  const suggestion = triage?.text === text && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
-  const suggestedGroupId = isNote ? null : eligible(workspace?.defaultGroupId) ??
+  const suggestion = triage?.text === triageText && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
+  const suggestedGroupId = saveOnly ? null : eligible(workspace?.defaultGroupId) ??
     (manualTodo ? undefined : eligible(suggestion?.groupId)) ?? eligible(bootstrap?.settings.defaultGroupId);
-  const wantsChat = mode === "capture" && /^只开个会话/.test(text.trim());
-  const target = groupChoice ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
+  const wantsChat = !command && mode === "capture" && /^只开个会话/.test(trimmedText);
+  const chosenGroup = command && groupChoice === "chat" ? undefined : groupChoice;
+  const target = chosenGroup ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
   const chat = target === "chat";
   const groupId = chat || !target ? null : target;
   const targetGroup = groups.find((group) => group.id === groupId);
   const useDefaultDirectory = defaultDirectory && (!targetGroup || allowsWorkspace(targetGroup, defaultDirectory.id));
-  const invalidGroup = !!groupId && (!targetGroup || !canUseWorkspace(targetGroup));
-  const canCreate = !invalidGroup && (chat || !!title) && !submitting;
-  const canStart = !!groupId && !isNote;
-  const due = useMemo(() => parseDue(text), [text]);
+  const emptyWorkspaceLabel = sendToInbox ? t("未设置")
+    : useDefaultDirectory ? t("默认工作目录 · {0}", defaultDirectory.name) : t("临时目录");
+  const invalidGroup = !sendToInbox && !!groupId && (!targetGroup || !canUseWorkspace(targetGroup));
+  const choosingCommand = commandOptions.length > 0 || (commands.length > 0 && trimmedText === "/");
+  const canSubmit = !invalidGroup && !choosingCommand && (sendToInbox ? !!todoContent : chat || !!title) && !submitting;
+  const canStart = !!groupId && !saveOnly;
+  const due = useMemo(() => parseDue(triageText), [triageText]);
+  const primaryLabel = command ? commandLabels[command.action]
+    : manualTodo ? t("创建 Todo") : chat ? t("开始对话") : canStart ? t("创建并开始") : t("只创建");
 
   useEffect(() => {
     textarea.current?.focus();
@@ -126,16 +147,20 @@ export function QuickCapture({
   }, []);
 
   useEffect(() => {
+    if (activeCommandId) document.getElementById(activeCommandId)?.scrollIntoView({ block: "nearest" });
+  }, [activeCommandId, text]);
+
+  useEffect(() => {
     if (!doneWhenEdited) setDoneWhen(title ? draftDoneWhen(todoContent, title) : "");
   }, [todoContent, title, doneWhenEdited, locale]);
 
   useEffect(() => {
-    if (text.trim().length < 2 || chat) return;
+    if (triageText.trim().length < 2 || chat || sendToInbox) return;
     let cancelled = false;
     const handle = window.setTimeout(async () => {
       try {
-        const result = await rpc<TriageSuggestion>("router.suggest", { text, workspaceId: workspaceId || null });
-        if (!cancelled) setTriage({ text, workspaceId, suggestion: result });
+        const result = await rpc<TriageSuggestion>("router.suggest", { text: triageText, workspaceId: workspaceId || null });
+        if (!cancelled) setTriage({ text: triageText, workspaceId, suggestion: result });
       } catch {
         // RPC failures are shown by useApp.
       }
@@ -144,7 +169,7 @@ export function QuickCapture({
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [text, rpc, chat, workspaceId]);
+  }, [triageText, rpc, chat, sendToInbox, workspaceId]);
 
   function close() {
     if (standalone) window.agenta?.closeCapture();
@@ -153,6 +178,7 @@ export function QuickCapture({
 
   function resetDraft() {
     setText("");
+    setShowCommands(false);
     setDoneWhenEdited(false);
     setWorkspaceChoice(initialWorkspaceId || null);
     setGroupChoice(initialGroupId);
@@ -180,10 +206,19 @@ export function QuickCapture({
     }
   }
 
-  async function create(start: boolean) {
-    if (!canCreate) return;
+  async function submit(start: boolean) {
+    if (!canSubmit) return;
     setSubmitting(true);
     try {
+      const kind = manualTodo ? "manual" : "capture";
+      if (sendToInbox) {
+        const params: CaptureInboxParams = { text: todoContent, workspaceId: workspaceId || null, kind };
+        await rpc("inbox.capture", params);
+        toast(t("已放入收件箱"), "success");
+        resetDraft();
+        close();
+        return;
+      }
       if (chat) {
         const session = await rpc<Session>("session.create", {
           title: strippedText || t("新会话"),
@@ -196,7 +231,7 @@ export function QuickCapture({
       }
       const todo = await rpc<Todo>("todo.create", {
         title,
-        description: text.trim(),
+        description: command?.content ?? trimmedText,
         doneWhen: doneWhen.trim() || null,
         status: canStart ? "ready" : "unscheduled",
         priority: suggestion?.priority ?? "medium",
@@ -206,8 +241,8 @@ export function QuickCapture({
         assigneeAgentId: null,
         workspaceIds: workspaceId ? [workspaceId] : [],
         source: {
-          kind: mode === "todo" ? "manual" : "capture",
-          label: mode === "todo" ? "手动" : "快速录入",
+          kind,
+          label: manualTodo ? "手动" : "快速录入",
           url: null,
           externalId: null,
           detail: null,
@@ -215,7 +250,7 @@ export function QuickCapture({
         tags: null,
         parentId: null,
       });
-      if (start && canStart) {
+      if (command ? command.action === "start" : start && canStart) {
         try {
           await rpc("session.create", { todoId: todo.id });
           toast(t("已创建并开始"), "success");
@@ -236,16 +271,42 @@ export function QuickCapture({
     }
   }
 
+  function selectCommand(prefix: string) {
+    textarea.current?.focus();
+    setText(`${prefix} `);
+    setShowCommands(false);
+  }
+
   function onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.nativeEvent.isComposing) return;
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+      if (event.key === "Escape") event.stopPropagation();
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
-      close();
+      if (commandOptions.length) {
+        setShowCommands(false);
+      } else if (!event.repeat) {
+        close();
+      }
       return;
+    }
+    if (commandOptions.length && !event.shiftKey) {
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        if (!event.repeat) selectCommand(commandOptions[activeCommandIndex].prefix);
+        return;
+      }
+      if (!event.metaKey && !event.ctrlKey && !event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setActiveCommand((activeCommandIndex + step + commandOptions.length) % commandOptions.length);
+        return;
+      }
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      void create(event.metaKey || event.ctrlKey);
+      if (!event.repeat) void submit(event.metaKey || event.ctrlKey);
     }
   }
 
@@ -254,19 +315,49 @@ export function QuickCapture({
       {manualTodo ? <h2 id="todo-create-title">{t("新建 Todo")}</h2> : null}
       <div className="capture-input">
         {!manualTodo ? <span className="plus" aria-hidden="true">＋</span> : null}
-        <textarea
-          ref={textarea}
-          value={text}
-          disabled={submitting}
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={onKeyDown}
-          aria-label={chat ? t("第一条消息") : t("Todo 内容")}
-          placeholder={mode === "todo" ? t("想完成什么？") : t("帮我做 X / 记一下 X / 只开个会话…")}
-          rows={2}
-        />
+        <div className="capture-command-field">
+          <textarea
+            ref={textarea}
+            value={text}
+            disabled={submitting}
+            onChange={(event) => {
+              setText(event.target.value);
+              setActiveCommand(0);
+              setShowCommands(true);
+            }}
+            onFocus={() => setShowCommands(true)}
+            onBlur={() => setShowCommands(false)}
+            onKeyDown={onKeyDown}
+            aria-label={sendToInbox ? t("收件箱内容") : chat ? t("第一条消息") : t("Todo 内容")}
+            aria-autocomplete={commands.length ? "list" : undefined}
+            aria-controls={activeCommandId ? commandMenuId : undefined}
+            aria-activedescendant={activeCommandId}
+            placeholder={commands.length ? t("输入任务，或键入 / 选择指令") : t("想完成什么？")}
+            rows={2}
+          />
+          {activeCommandId ? (
+            <div className="capture-command-menu" id={commandMenuId} role="listbox" aria-label={t("输入指令")}>
+              {commandOptions.map(({ prefix, action }, index) => (
+                <button
+                  key={prefix}
+                  id={`${commandMenuId}-${index}`}
+                  type="button"
+                  role="option"
+                  aria-selected={index === activeCommandIndex}
+                  tabIndex={-1}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => selectCommand(prefix)}
+                >
+                  <span>{prefix}</span>
+                  <span>{commandLabels[action]}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
       </div>
       <div className="capture-body">
-        <div className="capture-context">
+        <div className={sendToInbox ? "capture-context capture-context-inbox" : "capture-context"}>
           <div>
             <label htmlFor="capture-workspace" className="field-label">{t("工作区")}</label>
             <ChoiceSelect
@@ -274,13 +365,13 @@ export function QuickCapture({
               value={workspaceId}
               disabled={submitting}
               options={[
-                { value: "", label: useDefaultDirectory ? t("默认工作目录 · {0}", defaultDirectory.name) : t("临时目录") },
+                { value: "", label: emptyWorkspaceLabel },
                 ...workspaces.map((entry) => ({ value: entry.id, label: entry.name })),
               ]}
               onChange={setWorkspaceChoice}
             />
           </div>
-          <div>
+          {!sendToInbox ? <div>
             <label htmlFor="capture-target" className="field-label">{t("交给谁")}</label>
             <ChoiceSelect
               id="capture-target"
@@ -293,11 +384,11 @@ export function QuickCapture({
                   label: group.name + (workspace?.defaultGroupId === group.id ? t(" · 工作区默认") : ""),
                   disabled: !canUseWorkspace(group),
                 })),
-                ...(mode === "capture" ? [{ value: "chat", label: t("只开个会话") }] : []),
+                ...(!command && mode === "capture" ? [{ value: "chat", label: t("只开个会话") }] : []),
               ]}
               onChange={setGroupChoice}
             />
-          </div>
+          </div> : null}
           {window.agenta?.pickDirectory ? (
             <button className="ghost-button" disabled={submitting} onClick={() => void addWorkspace()}>
               {t("＋ 添加工作区")}
@@ -307,7 +398,7 @@ export function QuickCapture({
             <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p>
           ) : null}
         </div>
-        {!chat ? (
+        {!chat && !sendToInbox ? (
           <>
             {!manualTodo ? <div className="capture-fields">
               <div className="capture-field ai">
@@ -349,13 +440,13 @@ export function QuickCapture({
           </button>
         )}
         <div className="capture-actions">
-          {!chat && canStart ? (
-            <button className="ghost-button" disabled={!canCreate} onClick={() => void create(manualTodo)}>
+          {!command && !chat && canStart ? (
+            <button className="ghost-button" disabled={!canSubmit} onClick={() => void submit(manualTodo)}>
               {manualTodo ? t("创建并开始") : t("只创建")}
             </button>
           ) : null}
-          <button className="primary-button" disabled={!canCreate} onClick={() => void create(!manualTodo)}>
-            {submitting ? t("创建中…") : manualTodo ? t("创建 Todo") : chat ? t("开始对话") : canStart ? t("创建并开始") : t("只创建")}
+          <button className="primary-button" disabled={!canSubmit} onClick={() => void submit(!manualTodo)}>
+            {submitting ? t("创建中…") : primaryLabel}
           </button>
         </div>
       </div>
