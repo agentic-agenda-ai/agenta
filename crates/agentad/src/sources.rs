@@ -45,6 +45,7 @@ async fn start_lark_todo(state: &AppState, todo: &Todo) {
         cwd: None,
         title: None,
         initial_prompt: None,
+        attachments: None,
     };
     if let Err(error) = crate::rpc::create_session(state, params).await {
         tracing::warn!(todo_id = %todo.id, reason = %error.message, "could not start a Feishu Todo");

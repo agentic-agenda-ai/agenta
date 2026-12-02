@@ -11,7 +11,7 @@ export type FileChange = {
 
 export type TimelineEntry =
   | { kind: "assistant"; text: string; at: string }
-  | { kind: "user"; text: string; at: string }
+  | { kind: "user"; text: string; attachments: string[]; at: string }
   | {
       kind: "tool";
       name: string;
@@ -110,9 +110,14 @@ export function buildTimeline(
     }
 
     switch (event.kind) {
-      case "user_message":
-        entries.push({ kind: "user", text: event.text ?? "", at });
+      case "user_message": {
+        const files = asRecord(event.data).attachments;
+        const attachments = Array.isArray(files)
+          ? files.map((file) => asRecord(file).name).filter((name): name is string => typeof name === "string")
+          : [];
+        entries.push({ kind: "user", text: event.text ?? "", attachments, at });
         break;
+      }
       case "tool_started": {
         const data = asRecord(event.data);
         const tool = {

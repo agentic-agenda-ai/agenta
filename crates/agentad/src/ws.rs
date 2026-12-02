@@ -1,8 +1,8 @@
-use crate::rpc;
 use crate::state::AppState;
+use crate::{attachments::MAX_REQUEST_BYTES, rpc};
 use agenta_protocol::{RpcError, RpcRequest, RpcResponse, ServerEvent};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,7 +15,10 @@ use tokio::sync::{broadcast, mpsc};
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/rpc", post(rpc_http))
+        .route(
+            "/rpc",
+            post(rpc_http).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
         .route("/ws", get(ws_handler))
         .with_state(state)
 }
@@ -59,14 +62,14 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
     bearer_token(headers).is_some_and(|value| value == token) && origin_allowed(headers)
 }
 
-async fn rpc_http(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<RpcRequest>,
-) -> Response {
-    if !authorized(&headers, &state.auth_token) {
+async fn rpc_http(State(state): State<AppState>, request: Request) -> Response {
+    if !authorized(request.headers(), &state.auth_token) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    let Json(request) = match Json::<RpcRequest>::from_request(request, &state).await {
+        Ok(message) => message,
+        Err(error) => return error.into_response(),
+    };
     Json(handle_request(&state, request).await).into_response()
 }
 
@@ -101,7 +104,9 @@ async fn ws_handler(
     if !(query_ok || header_ok) || !origin_allowed(&headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_REQUEST_BYTES)
+        .max_frame_size(MAX_REQUEST_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState) {

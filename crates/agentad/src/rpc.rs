@@ -1,4 +1,4 @@
-use crate::state::AppState;
+use crate::{attachments, state::AppState};
 use agenta_core::{
     input_commands,
     service::{self, new_id},
@@ -191,12 +191,27 @@ pub async fn dispatch(
             if session.status == SessionStatus::Archived {
                 return Err(conflict("会话已归档"));
             }
-            ensure_runtime_started(state, &session).await?;
-            state
-                .runtime_manager
-                .send(&params.session_id, params.text)
+            let uploads = attachments::decode(params.attachments.unwrap_or_default())
+                .map_err(invalid_params)?;
+            if params.text.trim().is_empty() && uploads.is_empty() {
+                return Err(invalid_params("请输入消息或添加附件"));
+            }
+            let staged = attachments::stage(&state.home, &session.id, uploads)
                 .await
                 .map_err(internal)?;
+            let sent = async {
+                ensure_runtime_started(state, &session).await?;
+                state
+                    .runtime_manager
+                    .send(&session.id, params.text, staged.clone())
+                    .await
+                    .map_err(internal)
+            }
+            .await;
+            if sent.is_err() {
+                attachments::remove_turn(&staged).await;
+            }
+            sent?;
             Ok(json!({"ok": true}))
         }
         "session.interrupt" => {
@@ -1329,6 +1344,8 @@ pub(crate) async fn create_session(
     state: &AppState,
     params: CreateSessionParams,
 ) -> Result<Session, RpcError> {
+    let uploads =
+        attachments::decode(params.attachments.unwrap_or_default()).map_err(invalid_params)?;
     let settings = state
         .store
         .settings(&state.home.to_string_lossy())
@@ -1492,8 +1509,14 @@ pub(crate) async fn create_session(
         updated_at: now,
         last_event_at: None,
     };
+    let staged = attachments::stage(&state.home, &session.id, uploads)
+        .await
+        .map_err(internal)?;
     let _session_update = state.session_updates.lock().await;
-    state.store.save_session(&session).await.map_err(internal)?;
+    if let Err(error) = state.store.save_session(&session).await {
+        attachments::remove_turn(&staged).await;
+        return Err(internal(error));
+    }
     state.broadcast(ServerEvent::SessionUpserted {
         session: session.clone(),
     });
@@ -1509,8 +1532,10 @@ pub(crate) async fn create_session(
         resume_session_id: None,
         send_initial_prompt: true,
         initial_prompt: params.initial_prompt,
+        initial_attachments: staged.clone(),
     };
     if let Err(error) = state.runtime_manager.start(context).await {
+        attachments::remove_turn(&staged).await;
         let mut failed = session.clone();
         failed.status = SessionStatus::Failed;
         failed.updated_at = Utc::now();
@@ -1695,8 +1720,11 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
     if state.runtime_manager.is_running(&session.id).await {
         return Ok(());
     }
-    let agent =
+    let mut agent =
         recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
+    agent.runtime = session.runtime;
+    agent.model.clone_from(&session.model);
+    agent.effort = session.effort;
     let todo = match session.todo_id.as_deref() {
         Some(todo_id) => state.store.get_todo(todo_id).await.map_err(internal)?,
         None => None,
@@ -1731,6 +1759,7 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
             resume_session_id: session.native_session_id.clone(),
             send_initial_prompt: false,
             initial_prompt: None,
+            initial_attachments: Vec::new(),
         })
         .await
         .map_err(internal)?;

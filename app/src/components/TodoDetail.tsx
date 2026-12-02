@@ -8,6 +8,7 @@ import type {
   Todo,
   TodoStatus,
   UpdateTodoParams,
+  UploadAttachment,
   Workspace,
 } from "../protocol";
 import { useApp } from "../state";
@@ -21,7 +22,7 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
-import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, TodoConversationControls } from "./TodoConversation";
+import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, TodoConversationControls } from "./TodoConversation";
 import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -114,6 +115,7 @@ export function TodoDetail({
   const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
   const assignee = bootstrap?.agents.find((entry) => entry.id === todo.assigneeAgentId);
   const lead = bootstrap?.agents.find((entry) => entry.id === group?.leadAgentId);
+  const draftAgent = assignee ?? lead ?? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId);
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
   const temporaryWorkspace = todo.workspaceIds.length === 0;
@@ -208,9 +210,9 @@ export function TodoDetail({
     }
   }
 
-  async function send() {
+  async function send(attachments: UploadAttachment[]) {
     const value = text.trim();
-    if (!value || sending || creating || historySession || connection !== "online") return;
+    if ((!value && !attachments.length) || sending || creating || historySession || connection !== "online") return false;
     setSending(true);
     try {
       const session = newConversation ? undefined : activeSession;
@@ -219,18 +221,21 @@ export function TodoDetail({
           todoId: todo.id,
           temporaryWorkspace,
           initialPrompt: value,
+          attachments,
         });
         if (mounted.current) {
           setSelectedSessionId((current) => current === selectedSessionId ? created.id : current);
           setNewConversation(false);
         }
       } else {
-        await rpc("session.send", { sessionId: session.id, text: value });
+        await rpc("session.send", { sessionId: session.id, text: value, attachments });
       }
       setDrafts((current) => current[draftKey] === text ? { ...current, [draftKey]: "" } : current);
-      await refresh();
+      await refresh().catch(() => {});
+      return true;
     } catch {
       // handled by rpc
+      return false;
     } finally {
       setSending(false);
     }
@@ -404,6 +409,7 @@ export function TodoDetail({
                   {t("返回当前对话")}
                 </button>
                 <span>{t("历史对话 · {0}", dateTime(historySession.createdAt))}</span>
+                <ConversationIdentity session={historySession} events={events} />
                 {historySession.status !== "archived" ? (
                   <button type="button" className="ghost-button" onClick={() => showCurrentConversation(historySession.id, true)}>
                     {t("继续这段对话")}
@@ -648,9 +654,9 @@ export function TodoDetail({
         ) : null}
         {tab === "sessions" && !historySession ? (
           <ConversationComposer
-            session={displayedSession} events={events} connected={connection === "online"}
+            session={displayedSession} draftAgent={draftAgent} events={events} connected={connection === "online"}
             submitting={sending || creating} stopping={displayedSession !== undefined && stopping === displayedSession.id}
-            text={text} onText={setText} onSend={() => void send()}
+            text={text} onText={setText} onSend={send}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
           />
         ) : null}

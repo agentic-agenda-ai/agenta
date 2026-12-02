@@ -6,16 +6,21 @@
 //! protocol code here (instead of one module per vendor) means a new runtime
 //! only needs a launch descriptor and a capability probe.
 
-use crate::manager::{native_session_event, status_event, RuntimeCommand, RuntimeContext};
+use crate::manager::{
+    attachment_prompt, composer_event, native_session_event, status_event, user_message_event,
+    RuntimeAttachment, RuntimeCommand, RuntimeContext,
+};
 use crate::{acp_skills, skill_catalog};
 use agenta_protocol::{
-    ApprovalKind, ApprovalOption, ApprovalRequest, Effort, ModelInfo, SessionEvent,
+    ApprovalKind, ApprovalOption, ApprovalRequest, Effort, ModelInfo, RuntimeKind, SessionEvent,
     SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -373,6 +378,7 @@ struct AcpCapabilities {
     load_session: bool,
     resume: bool,
     images: bool,
+    embedded_context: bool,
     mcp: bool,
     auth_logout: bool,
     auth_methods: Vec<String>,
@@ -400,6 +406,10 @@ fn capabilities_from_init(init: &Value) -> AcpCapabilities {
             .is_some(),
         images: init
             .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        embedded_context: init
+            .pointer("/agentCapabilities/promptCapabilities/embeddedContext")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         mcp: init
@@ -579,13 +589,19 @@ fn flatten_options(option: &Value) -> Vec<Value> {
     out
 }
 
+fn is_model_option(option: &Value) -> bool {
+    option["category"] == "model" || option["id"] == "model"
+}
+
+fn is_effort_option(option: &Value) -> bool {
+    option["category"] == "thought_level" || option["id"] == "reasoning_effort"
+}
+
 fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, Vec<String>) {
     let mut models = Vec::new();
     let mut efforts = Vec::new();
     for option in config_options {
-        let category = option.get("category").and_then(Value::as_str).unwrap_or("");
-        let id = option.get("id").and_then(Value::as_str).unwrap_or("");
-        if category == "model" || id == "model" {
+        if is_model_option(option) {
             let current = option
                 .get("currentValue")
                 .and_then(Value::as_str)
@@ -615,7 +631,7 @@ fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, Vec<String>)
                     efforts: Vec::new(),
                 });
             }
-        } else if category == "thought_level" || id == "reasoning_effort" {
+        } else if is_effort_option(option) {
             for entry in flatten_options(option) {
                 if let Some(value) = entry.get("value").and_then(Value::as_str) {
                     if !value.is_empty() {
@@ -632,6 +648,178 @@ fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, Vec<String>)
         model.efforts = efforts.clone();
     }
     (models, efforts)
+}
+
+fn explicit_model_provider(state: &Value) -> Option<&str> {
+    state["modelProvider"]
+        .as_str()
+        .or_else(|| state["provider"].as_str())
+        .or_else(|| {
+            state
+                .pointer("/_meta/modelProvider")
+                .and_then(Value::as_str)
+        })
+        .filter(|provider| !provider.is_empty())
+}
+
+fn session_composer_data(state: &Value, runtime: RuntimeKind) -> Map<String, Value> {
+    let options = state["configOptions"].as_array();
+    let model_option = options.and_then(|options| options.iter().find(|o| is_model_option(o)));
+    let models = &state["models"];
+    let model = model_option
+        .and_then(|option| option["currentValue"].as_str())
+        .filter(|model| !model.is_empty())
+        .or_else(|| models["currentModelId"].as_str())
+        .or_else(|| state["currentModelId"].as_str())
+        .or_else(|| state["modelId"].as_str())
+        .or_else(|| state["model"].as_str());
+    let mut data = Map::new();
+    if let Some(model) = model.filter(|model| !model.is_empty()) {
+        // DSH encodes the provider key and model ID together as its config value.
+        let dsh_selection = (runtime == RuntimeKind::Dsh)
+            .then(|| serde_json::from_str::<[String; 2]>(model).ok())
+            .flatten();
+        let selected = model_option
+            .map(flatten_options)
+            .and_then(|entries| entries.into_iter().find(|entry| entry["value"] == model));
+        let legacy = models["availableModels"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["modelId"] == model));
+        let (model, provider) = match &dsh_selection {
+            Some([provider, model]) if !model.is_empty() => {
+                (model.as_str(), Some(provider.as_str()))
+            }
+            _ => (model, None),
+        };
+        data.insert("model".into(), json!(model));
+        if let Some(provider) = provider
+            .filter(|provider| !provider.is_empty())
+            .or_else(|| selected.as_ref().and_then(explicit_model_provider))
+            .or_else(|| model_option.and_then(explicit_model_provider))
+            .or_else(|| legacy.and_then(explicit_model_provider))
+            .or_else(|| explicit_model_provider(state))
+        {
+            data.insert("modelProvider".into(), json!(provider));
+        }
+    } else if let Some(provider) = explicit_model_provider(state) {
+        data.insert("modelProvider".into(), json!(provider));
+    }
+    let effort = options
+        .and_then(|options| options.iter().find(|o| is_effort_option(o)))
+        .and_then(|option| option["currentValue"].as_str())
+        .or_else(|| state["effort"].as_str());
+    if let Some(effort) = effort {
+        data.insert("effort".into(), json!(effort));
+    }
+    data
+}
+
+fn available_commands(update: &Value) -> Option<Map<String, Value>> {
+    let commands: Vec<Value> = update["availableCommands"]
+        .as_array()?
+        .iter()
+        .filter_map(|command| {
+            let name = command["name"].as_str()?.trim_start_matches('/');
+            let description = command["description"].as_str()?;
+            if name.is_empty() || name.contains('/') || name.chars().any(char::is_whitespace) {
+                return None;
+            }
+            let mut item = json!({"name": name, "description": description});
+            if let Some(hint) = command.pointer("/input/hint").and_then(Value::as_str) {
+                item["inputHint"] = json!(hint);
+            }
+            Some(item)
+        })
+        .collect();
+    Some(Map::from_iter([("commands".into(), json!(commands))]))
+}
+
+fn composer_update(kind: &str, update: &Value, runtime: RuntimeKind) -> Option<Map<String, Value>> {
+    match kind {
+        "available_commands_update" => available_commands(update),
+        "config_option_update" | "session_info_update" | "current_model_update" => {
+            let data = session_composer_data(update, runtime);
+            (!data.is_empty()).then_some(data)
+        }
+        _ => None,
+    }
+}
+
+fn attachment_uri(path: &Path) -> Option<String> {
+    let path = std::path::absolute(path).ok()?;
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    Some(uri)
+}
+
+async fn attachment_block(
+    attachment: &RuntimeAttachment,
+    capabilities: &AcpCapabilities,
+) -> Option<Value> {
+    const MAX_EMBEDDED_TEXT_BYTES: usize = 64 * 1024;
+    let mime = attachment.mime_type.as_str();
+    let image = capabilities.images
+        && matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        );
+    if !image && !capabilities.embedded_context {
+        return None;
+    }
+    // The daemon has already checked the size and staged these files.
+    let bytes = tokio::fs::read(&attachment.path).await.ok()?;
+    if image {
+        return Some(json!({"type": "image", "mimeType": mime, "data": STANDARD.encode(&bytes)}));
+    }
+    let uri = attachment_uri(&attachment.path)?;
+    let mut resource = json!({"uri": uri, "mimeType": mime});
+    match std::str::from_utf8(&bytes) {
+        Ok(text)
+            if !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')) =>
+        {
+            if text.len() > MAX_EMBEDDED_TEXT_BYTES {
+                return None;
+            }
+            resource["text"] = json!(text);
+        }
+        _ => resource["blob"] = json!(STANDARD.encode(&bytes)),
+    }
+    Some(json!({"type": "resource", "resource": resource}))
+}
+
+async fn prompt_params(
+    session_id: &str,
+    text: &str,
+    attachments: &[RuntimeAttachment],
+    capabilities: &AcpCapabilities,
+) -> Value {
+    let mut prompt = Vec::new();
+    let mut fallback = Vec::new();
+    for attachment in attachments {
+        if let Some(block) = attachment_block(attachment, capabilities).await {
+            prompt.push(block);
+        } else {
+            fallback.push(attachment.clone());
+        }
+    }
+    if !fallback.is_empty() && text.starts_with('/') {
+        // Keep the native slash invocation verbatim in the first text block.
+        let context = attachment_prompt("", &fallback).await;
+        prompt.insert(0, json!({"type": "text", "text": context}));
+        prompt.insert(0, json!({"type": "text", "text": text}));
+    } else if !text.is_empty() || !fallback.is_empty() || prompt.is_empty() {
+        let text = attachment_prompt(text, &fallback).await;
+        prompt.insert(0, json!({"type": "text", "text": text}));
+    }
+    json!({"sessionId": session_id, "prompt": prompt})
 }
 
 async fn write_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
@@ -663,6 +851,9 @@ struct AcpClient {
     stdin: ChildStdin,
     next_id: u64,
     session_id: Option<String>,
+    capabilities: AcpCapabilities,
+    composer: Map<String, Value>,
+    setup_composer_updates: Vec<(String, Map<String, Value>)>,
     pending_prompt_id: Option<u64>,
     pending_permissions: HashMap<String, PendingPermission>,
     started_tools: HashSet<String>,
@@ -675,6 +866,25 @@ struct AcpClient {
 }
 
 impl AcpClient {
+    fn publish_composer(
+        &mut self,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        session_id: &str,
+        mut data: Map<String, Value>,
+    ) {
+        if let Some(model) = data.get("model") {
+            if self.composer.get("model") != Some(model) {
+                // A provider reported for a different model can be stale.
+                data.entry("modelProvider").or_insert(Value::Null);
+            }
+        }
+        data.retain(|key, value| self.composer.get(key) != Some(value));
+        if !data.is_empty() {
+            self.composer.extend(data.clone());
+            emit(tx, composer_event(session_id, Value::Object(data)));
+        }
+    }
+
     async fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
@@ -827,16 +1037,32 @@ impl AcpClient {
         ctx: &RuntimeContext,
     ) -> Result<()> {
         let session_id = &ctx.session_id;
-        if self.suppress_updates && method == "session/update" {
-            return Ok(());
-        }
         match method {
             "session/update" => {
-                let update = params.get("update").cloned().unwrap_or(Value::Null);
+                let native_id = params["sessionId"].as_str();
+                if self.session_id.is_some() && native_id != self.session_id.as_deref() {
+                    return Ok(());
+                }
+                let update = &params["update"];
                 let kind = update
                     .get("sessionUpdate")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if let (Some(native_id), Some(data)) =
+                    (native_id, composer_update(kind, update, ctx.agent.runtime))
+                {
+                    if self.session_id.is_some() {
+                        self.publish_composer(tx, session_id, data);
+                    } else {
+                        // Setup notifications can arrive before the session ID is known.
+                        self.setup_composer_updates
+                            .push((native_id.to_string(), data));
+                    }
+                    return Ok(());
+                }
+                if self.suppress_updates {
+                    return Ok(());
+                }
                 match kind {
                     "agent_message_chunk" => {
                         if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
@@ -871,9 +1097,9 @@ impl AcpClient {
                             .get("status")
                             .and_then(Value::as_str)
                             .unwrap_or("in_progress");
-                        self.start_tool(&id, &update, tx, session_id);
+                        self.start_tool(&id, update, tx, session_id);
                         if matches!(status, "completed" | "failed") {
-                            self.finish_tool(&id, &update, tx, session_id);
+                            self.finish_tool(&id, update, tx, session_id);
                         }
                     }
                     "tool_call_update" => {
@@ -887,11 +1113,11 @@ impl AcpClient {
                             .and_then(Value::as_str)
                             .unwrap_or("in_progress");
                         if !self.started_tools.contains(&id) {
-                            self.start_tool(&id, &update, tx, session_id);
+                            self.start_tool(&id, update, tx, session_id);
                         }
                         if matches!(status, "completed" | "failed") {
-                            self.finish_tool(&id, &update, tx, session_id);
-                        } else if let Some(text) = tool_text(&update) {
+                            self.finish_tool(&id, update, tx, session_id);
+                        } else if let Some(text) = tool_text(update) {
                             if !text.trim().is_empty() {
                                 let mut event = SessionEvent::new(
                                     session_id,
@@ -938,8 +1164,11 @@ impl AcpClient {
                         );
                     }
                     "usage_update" => {}
-                    "config_option_update" | "session_info_update" => {}
-                    "available_commands_update" | "current_mode_update" => {}
+                    "config_option_update"
+                    | "session_info_update"
+                    | "current_model_update"
+                    | "available_commands_update"
+                    | "current_mode_update" => {}
                     "user_message_chunk" => {}
                     other => tracing::debug!(other, "unhandled ACP session update"),
                 }
@@ -1261,6 +1490,7 @@ impl AcpClient {
     async fn prompt(
         &mut self,
         text: &str,
+        attachments: &[RuntimeAttachment],
         tx: &mpsc::UnboundedSender<SessionEvent>,
         ctx: &RuntimeContext,
     ) -> Result<()> {
@@ -1274,15 +1504,8 @@ impl AcpClient {
         turn.status = Some("inProgress".to_string());
         emit(tx, turn);
         emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
-        let id = self
-            .send_request(
-                "session/prompt",
-                json!({
-                    "sessionId": session_id,
-                    "prompt": [{"type": "text", "text": text}]
-                }),
-            )
-            .await?;
+        let params = prompt_params(&session_id, text, attachments, &self.capabilities).await;
+        let id = self.send_request("session/prompt", params).await?;
         self.pending_prompt_id = Some(id);
         Ok(())
     }
@@ -1462,6 +1685,7 @@ async fn open_new_acp_session(
     tx: &mpsc::UnboundedSender<SessionEvent>,
     ctx: &RuntimeContext,
 ) -> Result<Value> {
+    client.setup_composer_updates.clear();
     client
         .request_until(
             msg_rx,
@@ -1485,16 +1709,14 @@ async fn configure_session(
         .clone()
         .ok_or_else(|| anyhow!("ACP session 尚未创建"))?;
     for option in config_options {
-        let category = option.get("category").and_then(Value::as_str).unwrap_or("");
         let id = option.get("id").and_then(Value::as_str).unwrap_or("");
-        let wanted = if category == "model" || id == "model" {
-            Some(ctx.agent.model.as_str())
-        } else if category == "thought_level" || id == "reasoning_effort" {
-            Some(effort_name(ctx.agent.effort))
+        let wanted = if is_model_option(option) {
+            ctx.agent.model.as_str()
+        } else if is_effort_option(option) {
+            effort_name(ctx.agent.effort)
         } else {
-            None
+            continue;
         };
-        let Some(wanted) = wanted else { continue };
         let Some(value) = choose_option(option, wanted) else {
             tracing::debug!(id, wanted, "ACP config option has no matching value");
             continue;
@@ -1512,8 +1734,12 @@ async fn configure_session(
                 ctx,
             )
             .await;
-        if let Err(error) = result {
-            tracing::warn!(%error, id, "failed to set ACP config option");
+        match result {
+            Ok(state) => {
+                let data = session_composer_data(&state, ctx.agent.runtime);
+                client.publish_composer(tx, &ctx.session_id, data);
+            }
+            Err(error) => tracing::warn!(%error, id, "failed to set ACP config option"),
         }
     }
     Ok(())
@@ -1526,6 +1752,9 @@ fn initial_prompt(ctx: &RuntimeContext) -> Option<String> {
         .filter(|prompt| !prompt.trim().is_empty())
     {
         return Some(prompt.clone());
+    }
+    if !ctx.initial_attachments.is_empty() {
+        return Some(String::new());
     }
     let todo = ctx.todo.as_ref()?;
     let mut prompt = String::new();
@@ -1660,6 +1889,9 @@ pub async fn run(
         stdin,
         next_id: 1,
         session_id: None,
+        capabilities: AcpCapabilities::default(),
+        composer: Map::new(),
+        setup_composer_updates: Vec::new(),
         pending_prompt_id: None,
         pending_permissions: HashMap::new(),
         started_tools: HashSet::new(),
@@ -1706,6 +1938,7 @@ pub async fn run(
             // A provider can advertise resume but only be able to load some
             // stored conversations. Agenta already has the replayed events.
             if restored.is_err() && capabilities.load_session {
+                client.setup_composer_updates.clear();
                 client.suppress_updates = true;
                 restored = client
                     .request_until(&mut msg_rx, "session/load", params, &tx, &ctx)
@@ -1757,8 +1990,22 @@ pub async fn run(
     if acp_session_id.is_empty() {
         return Err(anyhow!("ACP 没有返回 session id"));
     }
-    client.session_id = Some(acp_session_id.clone());
     emit(&tx, native_session_event(&session_id, &acp_session_id));
+    let mut data = session_composer_data(&session_result, ctx.agent.runtime);
+    data.insert("images".into(), json!(capabilities.images));
+    data.insert(
+        "embeddedContext".into(),
+        json!(capabilities.embedded_context),
+    );
+    data.insert("commands".into(), json!([]));
+    client.publish_composer(&tx, &session_id, data);
+    for (native_id, data) in std::mem::take(&mut client.setup_composer_updates) {
+        if native_id == acp_session_id {
+            client.publish_composer(&tx, &session_id, data);
+        }
+    }
+    client.session_id = Some(acp_session_id);
+    client.capabilities = capabilities;
     let config_options = session_result
         .get("configOptions")
         .and_then(Value::as_array)
@@ -1770,7 +2017,10 @@ pub async fn run(
 
     if ctx.send_initial_prompt {
         if let Some(prompt) = initial_prompt(&ctx) {
-            if let Err(error) = client.prompt(&prompt, &tx, &ctx).await {
+            if let Err(error) = client
+                .prompt(&prompt, &ctx.initial_attachments, &tx, &ctx)
+                .await
+            {
                 simple_event(
                     &tx,
                     &session_id,
@@ -1807,11 +2057,9 @@ pub async fn run(
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    RuntimeCommand::Send(text) => {
-                        let mut user = SessionEvent::new(&session_id, 0, SessionEventKind::UserMessage);
-                        user.text = Some(text.clone());
-                        emit(&tx, user);
-                        if let Err(error) = client.prompt(&text, &tx, &ctx).await {
+                    RuntimeCommand::Send { text, attachments } => {
+                        emit(&tx, user_message_event(&session_id, &text, &attachments));
+                        if let Err(error) = client.prompt(&text, &attachments, &tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
                             emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                         }
@@ -1863,6 +2111,278 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn composer_context(cwd: PathBuf) -> RuntimeContext {
+        RuntimeContext {
+            session_id: "agenta-session".into(),
+            agent: agenta_protocol::Agent {
+                id: "agent".into(),
+                name: "Agent".into(),
+                title: String::new(),
+                description: String::new(),
+                avatar: String::new(),
+                color: String::new(),
+                runtime: RuntimeKind::Antigravity,
+                model: String::new(),
+                effort: Effort::Medium,
+                system_prompt: "Agent persona".into(),
+                skills: Vec::new(),
+                skill_isolation: true,
+                permissions: Default::default(),
+                bot: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+            todo: None,
+            workspace: None,
+            cwd: cwd.to_string_lossy().into_owned(),
+            agenta_home: cwd.clone(),
+            codex_source_home: cwd,
+            resume_session_id: None,
+            send_initial_prompt: true,
+            initial_prompt: None,
+            initial_attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn composer_uses_the_active_config_model_and_explicit_provider() {
+        let dsh = json!({
+            "configOptions": [
+                {"id":"model", "currentValue": "[\"provider-key\",\"org/model-v1\"]"},
+                {"id":"reasoning_effort", "currentValue": "max"}
+            ]
+        });
+        assert_eq!(
+            Value::Object(session_composer_data(&dsh, RuntimeKind::Dsh)),
+            json!({"model": "org/model-v1", "modelProvider": "provider-key", "effort": "max"})
+        );
+        let antigravity = json!({
+            "models": {"currentModelId": "gemini-high"},
+            "configOptions": [
+                {"category":"model", "currentValue": "gemini"},
+                {"category":"thought_level", "currentValue": "high"}
+            ]
+        });
+        assert_eq!(
+            Value::Object(session_composer_data(
+                &antigravity,
+                RuntimeKind::Antigravity
+            )),
+            json!({"model": "gemini", "effort": "high"})
+        );
+        let model_update = json!({
+            "sessionUpdate": "current_model_update",
+            "currentModelId": "other-model",
+            "modelProvider": "reported"
+        });
+        assert_eq!(
+            composer_update(
+                "current_model_update",
+                &model_update,
+                RuntimeKind::Antigravity
+            )
+            .map(Value::Object),
+            Some(json!({"model": "other-model", "modelProvider": "reported"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn composer_prompt_json_carries_slash_text_images_and_embedded_resources() -> Result<()> {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::create_dir(&root).await?;
+        let files = [
+            RuntimeAttachment {
+                path: root.join("test.gif"),
+                name: "test.gif".into(),
+                mime_type: "image/gif".into(),
+            },
+            RuntimeAttachment {
+                path: root.join("todo #1.md"),
+                name: "todo #1.md".into(),
+                mime_type: "text/markdown".into(),
+            },
+            RuntimeAttachment {
+                path: root.join("test.bin"),
+                name: "test.bin".into(),
+                mime_type: "application/octet-stream".into(),
+            },
+        ];
+        tokio::fs::write(&files[0].path, b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;").await?;
+        tokio::fs::write(&files[1].path, "# references\n").await?;
+        tokio::fs::write(&files[2].path, b"\xff\0").await?;
+        let caps = AcpCapabilities {
+            images: true,
+            embedded_context: true,
+            ..Default::default()
+        };
+        let native = prompt_params("native", "/review this", &files, &caps).await;
+        let attachment_only = prompt_params("native", "", &files[..1], &caps).await;
+        let fallback = prompt_params(
+            "native",
+            "/review this",
+            &files[1..2],
+            &AcpCapabilities::default(),
+        )
+        .await;
+        let root_uri = attachment_uri(&root).unwrap();
+        tokio::fs::remove_dir_all(&root).await?;
+        assert_eq!(
+            native,
+            json!({
+                "sessionId": "native",
+                "prompt": [
+                    {"type": "text", "text": "/review this"},
+                    {"type": "image", "mimeType":"image/gif", "data":"R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="},
+                    {"type": "resource", "resource": {
+                        "mimeType":"text/markdown", "text":"# references\n",
+                        "uri": format!("{root_uri}/todo%20%231.md")
+                    }},
+                    {"type": "resource", "resource": {
+                        "mimeType":"application/octet-stream", "blob":"/wA=",
+                        "uri": format!("{root_uri}/test.bin")
+                    }}
+                ]
+            })
+        );
+        assert_eq!(
+            attachment_only,
+            json!({"sessionId": "native", "prompt": [native["prompt"][1]]})
+        );
+        assert_eq!(
+            fallback["prompt"][0],
+            json!({"type": "text", "text": "/review this"})
+        );
+        let context = fallback["prompt"][1]["text"].as_str().unwrap();
+        assert!(context.contains(files[1].path.to_str().unwrap()));
+        assert!(context.contains("# references"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn composer_falls_back_for_utf8_resources_over_64_kib() -> Result<()> {
+        let file = RuntimeAttachment {
+            path: std::env::temp_dir().join(format!("agenta-{}.txt", uuid::Uuid::new_v4())),
+            name: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+        };
+        let caps = AcpCapabilities {
+            embedded_context: true,
+            ..Default::default()
+        };
+        let files = std::slice::from_ref(&file);
+        let text = "é".repeat(32 * 1024);
+        tokio::fs::write(&file.path, &text).await?;
+        let at_limit = prompt_params("native", "", files, &caps).await;
+        tokio::fs::write(&file.path, format!("{text}end of attachment")).await?;
+        let over_limit = prompt_params("native", "", files, &caps).await;
+        tokio::fs::remove_file(&file.path).await?;
+
+        assert_eq!(at_limit["prompt"][0]["resource"]["text"], text);
+        let blocks = over_limit["prompt"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        let preview = blocks[0]["text"].as_str().unwrap();
+        assert!(preview.contains(file.path.to_str().unwrap()));
+        assert!(preview.contains("Preview truncated"));
+        assert!(!preview.contains("end of attachment"));
+        assert_eq!(preview.matches('é').count(), 16 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn composer_first_message_can_contain_only_attachments() {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.initial_prompt = Some(String::new());
+        ctx.initial_attachments.push(RuntimeAttachment {
+            path: ctx.agenta_home.join("file.txt"),
+            name: "file.txt".into(),
+            mime_type: "text/plain".into(),
+        });
+        assert_eq!(initial_prompt(&ctx).as_deref(), Some(""));
+        ctx.todo = Some(agenta_protocol::Todo::new("Unrelated Todo"));
+        assert_eq!(initial_prompt(&ctx).as_deref(), Some(""));
+        ctx.initial_attachments.clear();
+        assert!(initial_prompt(&ctx).unwrap().contains("Unrelated Todo"));
+    }
+
+    #[tokio::test]
+    async fn composer_commands_survive_load_and_clear_with_session_updates() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "ACP fixture",
+            r#"
+while IFS= read -r request; do
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true}}}}'
+            ;;
+        *'"method":"session/load"'*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"wrong","description":"Wrong session"}]}}}' \
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"/review","description":"Review changes","input":{"hint":"change range"}},{"name":"compact","description":"Compact context"}]}}}' \
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old history"}}}}' \
+                '{"jsonrpc":"2.0","id":2,"result":{"models":{"currentModelId":"native-model","availableModels":[{"modelId":"native-model","provider":"reported-provider"}]}}}'
+            ;;
+        *'"method":"session/prompt"'*'"text":"/review HEAD"'*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"new-model"},{"category":"thought_level","currentValue":"medium"}]}}}' \
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}' \
+                '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.send_initial_prompt = false;
+        ctx.resume_session_id = Some("native".into());
+        ctx.initial_prompt = Some("Previous prompt".into());
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut composer = Vec::new();
+            while let Some(event) = event_rx.recv().await {
+                assert_ne!(event.kind, SessionEventKind::AssistantDelta);
+                assert_ne!(event.kind, SessionEventKind::TurnStarted);
+                if let Some(data) = event.data.and_then(|data| data.get("composer").cloned()) {
+                    composer.push(data);
+                }
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            assert_eq!(composer, vec![
+                json!({"model": "native-model", "modelProvider": "reported-provider", "commands": [], "images": true, "embeddedContext": true}),
+                json!({"commands": [
+                    {"name": "review", "description": "Review changes", "inputHint": "change range"},
+                    {"name": "compact", "description": "Compact context"}
+                ]})
+            ]);
+            cmd_tx.send(RuntimeCommand::Send { text: "/review HEAD".into(), attachments: Vec::new() }).await?;
+            let mut cleared = false;
+            let mut config_updated = false;
+            while let Some(event) = event_rx.recv().await {
+                if event.kind == SessionEventKind::TurnCompleted {
+                    assert!(cleared);
+                    assert!(config_updated);
+                    cmd_tx.send(RuntimeCommand::Stop).await?;
+                    task.await??;
+                    return Ok::<(), anyhow::Error>(());
+                }
+                if let Some(data) = event.data.as_ref().and_then(|data| data.get("composer")) {
+                    cleared |= data["commands"] == json!([]);
+                    config_updated |= data == &json!({"model": "new-model", "modelProvider": null, "effort": "medium"});
+                }
+            }
+            Err(anyhow!("ACP fixture exited before completing the prompt"))
+        }).await??;
+        Ok(())
+    }
 
     #[test]
     fn dsh_patches_only_skill_roots_for_each_session() -> Result<()> {

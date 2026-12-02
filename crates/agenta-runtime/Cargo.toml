@@ -10,6 +10,7 @@ agenta-node.workspace = true
 agenta-protocol.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+base64 = "0.22"
 chrono.workspace = true
 dirs.workspace = true
 serde.workspace = true

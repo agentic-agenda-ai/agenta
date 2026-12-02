@@ -1,11 +1,15 @@
-use crate::manager::{native_session_event, status_event, RuntimeCommand, RuntimeContext};
+use crate::manager::{
+    attachment_prompt, composer_event, native_session_event, status_event, user_message_event,
+    RuntimeAttachment, RuntimeCommand, RuntimeContext,
+};
 use agenta_protocol::{
-    ApprovalKind, ApprovalOption, ApprovalRequest, SessionEvent, SessionEventKind, SessionStatus,
+    ApprovalKind, ApprovalOption, ApprovalRequest, Effort, SessionEvent, SessionEventKind,
+    SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -32,16 +36,97 @@ struct PendingApproval {
     method: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlashCommand {
+    Compact,
+    Review,
+}
+
+impl SlashCommand {
+    const ALL: [Self; 2] = [Self::Compact, Self::Review];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Review => "review",
+        }
+    }
+
+    fn parse(text: &str, attachments: &[RuntimeAttachment]) -> Result<Option<Self>> {
+        let Some(slash) = text.trim_start().strip_prefix('/') else {
+            return Ok(None);
+        };
+        let mut words = slash.splitn(2, char::is_whitespace);
+        let name = words.next().unwrap_or_default();
+        let Some(command) = Self::ALL.into_iter().find(|command| command.name() == name) else {
+            return Ok(None);
+        };
+        if !attachments.is_empty() || words.next().is_some_and(|args| !args.trim().is_empty()) {
+            return Err(anyhow!("/{} 不接受参数或附件。", command.name()));
+        }
+        Ok(Some(command))
+    }
+
+    fn request(self, thread_id: &str) -> (&'static str, Value) {
+        match self {
+            Self::Compact => ("thread/compact/start", json!({"threadId": thread_id})),
+            Self::Review => (
+                "review/start",
+                json!({
+                    "threadId": thread_id,
+                    "delivery": "inline",
+                    "target": {"type": "uncommittedChanges"},
+                }),
+            ),
+        }
+    }
+
+    fn metadata(self) -> Value {
+        let description = match self {
+            Self::Compact => "压缩当前对话的上下文",
+            Self::Review => "审查工作目录中未提交的 Git 变更",
+        };
+        json!({"name": self.name(), "description": description})
+    }
+}
+
+struct NativeTurn {
+    command: SlashCommand,
+    request_id: u64,
+    // The inline review's completion can use a different id from the live
+    // turn id reported by turn/started and accepted by turn/interrupt.
+    review_turn_id: Option<String>,
+}
+
 struct CodexClient {
     stdin: tokio::process::ChildStdin,
     next_id: u64,
     thread_id: Option<String>,
     turn_id: Option<String>,
     initial_turn_request: Option<u64>,
+    pending_turn_starts: HashSet<u64>,
+    native_turn: Option<NativeTurn>,
+    composer: Map<String, Value>,
+    model_rerouted: bool,
     pending: HashMap<String, PendingApproval>,
 }
 
 impl CodexClient {
+    fn new(stdin: tokio::process::ChildStdin) -> Self {
+        Self {
+            stdin,
+            next_id: 1,
+            thread_id: None,
+            turn_id: None,
+            initial_turn_request: None,
+            pending_turn_starts: HashSet::new(),
+            native_turn: None,
+            composer: Map::new(),
+            model_rerouted: false,
+            pending: HashMap::new(),
+        }
+    }
+
     async fn send(&mut self, method: &str, params: Value) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
@@ -51,24 +136,43 @@ impl CodexClient {
             "method": method,
             "params": params,
         });
-        let mut line = serde_json::to_vec(&message)?;
-        line.push(b'\n');
-        self.stdin.write_all(&line).await?;
-        self.stdin.flush().await?;
+        self.write_message(message).await?;
         Ok(id)
     }
 
     async fn respond(&mut self, id: Value, result: Value) -> Result<()> {
-        let message = json!({
+        self.write_message(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": result,
-        });
+        }))
+        .await
+    }
+
+    async fn write_message(&mut self, message: Value) -> Result<()> {
         let mut line = serde_json::to_vec(&message)?;
         line.push(b'\n');
         self.stdin.write_all(&line).await?;
         self.stdin.flush().await?;
         Ok(())
+    }
+
+    fn publish_composer(
+        &mut self,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        session_id: &str,
+        mut data: Map<String, Value>,
+    ) {
+        data.retain(|key, value| {
+            if self.composer.get(key) == Some(value) {
+                return false;
+            }
+            self.composer.insert(key.clone(), value.clone());
+            true
+        });
+        if !data.is_empty() {
+            emit(tx, composer_event(session_id, Value::Object(data)));
+        }
     }
 
     async fn request(
@@ -115,24 +219,43 @@ impl CodexClient {
             } else {
                 self.handle_notification(&method, params, tx, ctx).await?;
             }
-        } else if message.get("id").is_some() {
-            let is_initial_turn = self.initial_turn_request.is_some()
-                && self.initial_turn_request == message.get("id").and_then(Value::as_u64);
+        } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
+            let is_initial_turn = self.initial_turn_request == Some(id);
             if is_initial_turn {
                 self.initial_turn_request = None;
             }
+            let is_prompt = self.pending_turn_starts.remove(&id);
+            let native_turn = self
+                .native_turn
+                .as_mut()
+                .filter(|turn| turn.request_id == id);
             if let Some(error) = message.get("error") {
                 let text = error
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("未知错误");
                 simple_event(tx, &ctx.session_id, SessionEventKind::Error, text);
+                let is_native = native_turn.is_some();
+                if is_native {
+                    self.native_turn = None;
+                    self.turn_id = None;
+                }
                 if is_initial_turn {
-                    emit(tx, status_event(&ctx.session_id, SessionStatus::Failed));
+                    let status = if is_native {
+                        SessionStatus::WaitingInput
+                    } else {
+                        SessionStatus::Failed
+                    };
+                    emit(tx, status_event(&ctx.session_id, status));
                 }
             } else if let Some(turn_id) = message.pointer("/result/turn/id").and_then(Value::as_str)
             {
-                self.turn_id = Some(turn_id.to_string());
+                if let Some(turn) = native_turn.filter(|turn| turn.command == SlashCommand::Review)
+                {
+                    turn.review_turn_id = Some(turn_id.to_owned());
+                } else if is_prompt {
+                    self.turn_id = Some(turn_id.to_owned());
+                }
             }
         }
         Ok(())
@@ -141,27 +264,79 @@ impl CodexClient {
     async fn handle_notification(
         &mut self,
         method: &str,
-        params: Value,
+        mut params: Value,
         tx: &mpsc::UnboundedSender<SessionEvent>,
         ctx: &RuntimeContext,
     ) -> Result<()> {
         let session_id = &ctx.session_id;
+        if let Some((thread, incoming)) = self
+            .thread_id
+            .as_deref()
+            .zip(params.get("threadId").and_then(Value::as_str))
+        {
+            if incoming != thread {
+                return Ok(());
+            }
+        }
         match method {
+            "thread/started" => {
+                if let Some(thread) = params.get("thread").filter(|thread| {
+                    self.thread_id.as_deref() == thread.get("id").and_then(Value::as_str)
+                }) {
+                    self.publish_composer(
+                        tx,
+                        session_id,
+                        thread_composer_fields(thread, &Value::Null),
+                    );
+                }
+            }
+            "thread/settings/updated" => {
+                if let Some(settings) = params.get("threadSettings") {
+                    self.publish_composer(
+                        tx,
+                        session_id,
+                        thread_composer_fields(settings, &Value::Null),
+                    );
+                }
+            }
+            "model/rerouted" => {
+                if let Some(model) = params.get("toModel").and_then(Value::as_str) {
+                    self.model_rerouted = true;
+                    emit(tx, composer_event(session_id, json!({"model": model})));
+                }
+            }
             "turn/started" => {
-                if let Some(turn_id) = params
-                    .get("turn")
-                    .and_then(|turn| turn.get("id"))
-                    .and_then(Value::as_str)
+                if let Some(turn_id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                    self.turn_id = Some(turn_id.to_owned());
+                }
+                if let Some(review_id) = self
+                    .native_turn
+                    .as_ref()
+                    .and_then(|turn| turn.review_turn_id.as_deref())
                 {
-                    self.turn_id = Some(turn_id.to_string());
+                    params["turn"]["id"] = json!(review_id);
                 }
                 let mut event = SessionEvent::new(session_id, 0, SessionEventKind::TurnStarted);
                 event.status = Some("inProgress".to_string());
-                event.data = Some(params);
+                event.data = Some(turn_event_data(params));
                 emit(tx, event);
                 emit(tx, status_event(session_id, SessionStatus::Running));
             }
             "turn/completed" => {
+                let completed_id = params.pointer("/turn/id").and_then(Value::as_str);
+                let review_id = self
+                    .native_turn
+                    .as_ref()
+                    .and_then(|turn| turn.review_turn_id.as_deref());
+                let is_active_turn = review_id
+                    .or(self.turn_id.as_deref())
+                    .zip(completed_id)
+                    .is_none_or(|(active, completed)| {
+                        active == completed || Some(completed) == self.turn_id.as_deref()
+                    });
+                if let Some(review_id) = review_id.filter(|_| is_active_turn) {
+                    params["turn"]["id"] = json!(review_id);
+                }
                 let status = params
                     .pointer("/turn/status")
                     .and_then(Value::as_str)
@@ -169,8 +344,28 @@ impl CodexClient {
                     .to_string();
                 let mut event = SessionEvent::new(session_id, 0, SessionEventKind::TurnCompleted);
                 event.status = Some(status.clone());
-                event.data = Some(params.clone());
+                event.data = Some(turn_event_data(params));
                 emit(tx, event);
+                if !is_active_turn {
+                    return Ok(());
+                }
+                self.turn_id = None;
+                let native_turn = self.native_turn.take();
+                if status == "completed"
+                    && native_turn.is_some_and(|turn| turn.command == SlashCommand::Compact)
+                {
+                    simple_event(
+                        tx,
+                        session_id,
+                        SessionEventKind::Notice,
+                        "已压缩对话上下文。",
+                    );
+                }
+                if std::mem::take(&mut self.model_rerouted) {
+                    if let Some(model) = self.composer.get("model") {
+                        emit(tx, composer_event(session_id, json!({"model": model})));
+                    }
+                }
                 let session_status = match status.as_str() {
                     "interrupted" => SessionStatus::Interrupted,
                     "failed" => SessionStatus::Failed,
@@ -178,6 +373,7 @@ impl CodexClient {
                 };
                 emit(tx, status_event(session_id, session_status));
             }
+            "item/agentMessage/delta" if self.is_reviewing() => {}
             "item/agentMessage/delta" => {
                 let text = params
                     .get("delta")
@@ -190,6 +386,17 @@ impl CodexClient {
             }
             "item/started" => {
                 if let Some(item) = params.get("item") {
+                    if item.get("type").and_then(Value::as_str) == Some("enteredReviewMode") {
+                        if let Some(turn) = self
+                            .native_turn
+                            .as_mut()
+                            .filter(|turn| turn.command == SlashCommand::Review)
+                        {
+                            if let Some(id) = params.get("turnId").and_then(Value::as_str) {
+                                turn.review_turn_id = Some(id.to_owned());
+                            }
+                        }
+                    }
                     self.handle_item(item, false, tx, ctx);
                 }
             }
@@ -255,6 +462,12 @@ impl CodexClient {
         Ok(())
     }
 
+    fn is_reviewing(&self) -> bool {
+        self.native_turn
+            .as_ref()
+            .is_some_and(|turn| turn.command == SlashCommand::Review)
+    }
+
     fn handle_item(
         &mut self,
         item: &Value,
@@ -266,6 +479,20 @@ impl CodexClient {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
         let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
         match item_type {
+            "agentMessage" if self.is_reviewing() => {}
+            "exitedReviewMode" if completed => {
+                if let Some(review) = item
+                    .get("review")
+                    .and_then(Value::as_str)
+                    .filter(|review| !review.is_empty())
+                {
+                    let mut event =
+                        SessionEvent::new(session_id, 0, SessionEventKind::AssistantMessage);
+                    event.text = Some(review.to_owned());
+                    event.data = Some(json!({"itemId": item_id}));
+                    emit(tx, event);
+                }
+            }
             "agentMessage" => {
                 if completed {
                     let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
@@ -429,7 +656,7 @@ impl CodexClient {
                     emit(tx, event);
                 }
             }
-            "userMessage" => {}
+            "userMessage" | "enteredReviewMode" | "exitedReviewMode" | "contextCompaction" => {}
             _ => {
                 tracing::debug!(item_type, "unhandled codex item");
             }
@@ -629,25 +856,53 @@ impl CodexClient {
         Ok(())
     }
 
-    async fn send_turn(&mut self, text: &str, ctx: &RuntimeContext) -> Result<u64> {
+    async fn send_composer(
+        &mut self,
+        text: &str,
+        attachments: &[RuntimeAttachment],
+        ctx: &RuntimeContext,
+    ) -> Result<u64> {
         let thread_id = self
             .thread_id
             .clone()
             .ok_or_else(|| anyhow!("Codex thread 尚未创建"))?;
-        let effort = match ctx.agent.effort {
-            agenta_protocol::Effort::Low => "low",
-            agenta_protocol::Effort::Medium => "medium",
-            agenta_protocol::Effort::High => "high",
-        };
-        self.send(
-            "turn/start",
-            json!({
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": text, "text_elements": []}],
-                "effort": effort,
-            }),
-        )
-        .await
+        if let Some(command) = SlashCommand::parse(text, attachments)? {
+            if self.turn_id.is_some()
+                || self.native_turn.is_some()
+                || !self.pending_turn_starts.is_empty()
+            {
+                return Err(anyhow!("请等当前回合结束后再执行 /{}。", command.name()));
+            }
+            if command == SlashCommand::Review {
+                let status = git_output(
+                    &ctx.cwd,
+                    &["--no-optional-locks", "status", "--porcelain=v1"],
+                )
+                .await
+                .context("/review 需要可用的 Git 工作目录")?;
+                if !status.status.success() {
+                    return Err(anyhow!("/review 需要可用的 Git 工作目录。"));
+                }
+                if status.stdout.is_empty() {
+                    return Err(anyhow!("当前 Git 工作目录没有未提交的变更。"));
+                }
+            }
+            let (method, params) = command.request(&thread_id);
+            let request_id = self.send(method, params).await?;
+            self.native_turn = Some(NativeTurn {
+                command,
+                request_id,
+                review_turn_id: None,
+            });
+            return Ok(request_id);
+        }
+        if let Some(turn) = &self.native_turn {
+            return Err(anyhow!("请等 /{} 结束后再发送消息。", turn.command.name()));
+        }
+        let params = turn_start_params(&thread_id, text, attachments).await;
+        let id = self.send("turn/start", params).await?;
+        self.pending_turn_starts.insert(id);
+        Ok(id)
     }
 
     async fn interrupt(
@@ -655,7 +910,11 @@ impl CodexClient {
         tx: &mpsc::UnboundedSender<SessionEvent>,
         ctx: &RuntimeContext,
     ) -> Result<()> {
-        match (self.thread_id.clone(), self.turn_id.clone()) {
+        let turn_id = self
+            .turn_id
+            .clone()
+            .or_else(|| self.native_turn.as_ref()?.review_turn_id.clone());
+        match (self.thread_id.clone(), turn_id) {
             (Some(thread_id), Some(turn_id)) => {
                 self.send(
                     "turn/interrupt",
@@ -674,6 +933,90 @@ impl CodexClient {
         }
         Ok(())
     }
+}
+
+async fn git_output(cwd: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .await
+}
+
+fn thread_composer_fields(settings: &Value, thread: &Value) -> Map<String, Value> {
+    [
+        ("model", "model"),
+        ("modelProvider", "modelProvider"),
+        ("reasoningEffort", "effort"),
+    ]
+    .into_iter()
+    .filter_map(|(key, field)| {
+        let value = settings
+            .get(key)
+            .or_else(|| settings.get(field))
+            .or_else(|| thread.get(key))?;
+        let supported = value.as_str().is_some_and(|text| !text.is_empty())
+            || (field == "effort" && value.is_null());
+        supported.then(|| (field.to_owned(), value.clone()))
+    })
+    .collect()
+}
+
+fn turn_event_data(mut params: Value) -> Value {
+    // The manager records user text and attachment metadata separately.
+    if let Some(items) = params
+        .pointer_mut("/turn/items")
+        .and_then(Value::as_array_mut)
+    {
+        items.retain(|item| item.get("type").and_then(Value::as_str) != Some("userMessage"));
+    }
+    params
+}
+
+async fn turn_start_params(
+    thread_id: &str,
+    text: &str,
+    attachments: &[RuntimeAttachment],
+) -> Value {
+    let mut input = Vec::new();
+    let mut files = Vec::new();
+    for attachment in attachments {
+        let supported_image = matches!(
+            attachment.mime_type.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        );
+        if let Some(path) = attachment
+            .path
+            .to_str()
+            .filter(|_| supported_image && attachment.path.is_absolute())
+        {
+            input.push(json!({"type": "localImage", "path": path}));
+        } else {
+            files.push(attachment.clone());
+        }
+    }
+    let text = attachment_prompt(text, &files).await;
+    if !text.is_empty() || input.is_empty() {
+        input.insert(
+            0,
+            json!({"type": "text", "text": text, "text_elements": []}),
+        );
+    }
+    json!({"threadId": thread_id, "input": input})
+}
+
+fn initial_message(ctx: &RuntimeContext) -> Option<String> {
+    if !ctx.send_initial_prompt {
+        return None;
+    }
+    let text = ctx.initial_prompt.as_deref().unwrap_or_default();
+    if !text.trim().is_empty() || !ctx.initial_attachments.is_empty() {
+        return Some(text.to_owned());
+    }
+    ctx.todo
+        .as_ref()
+        .map(|todo| crate::manager::todo_prompt(todo, &ctx.cwd))
 }
 
 fn approval_options() -> Vec<ApprovalOption> {
@@ -848,14 +1191,7 @@ pub async fn run(
         }
     });
 
-    let mut client = CodexClient {
-        stdin,
-        next_id: 1,
-        thread_id: None,
-        turn_id: None,
-        initial_turn_request: None,
-        pending: HashMap::new(),
-    };
+    let mut client = CodexClient::new(stdin);
 
     let init = client
         .request(
@@ -877,15 +1213,24 @@ pub async fn run(
         )
         .await?;
     tracing::info!(?init, "codex initialized");
+    client
+        .write_message(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+        .await?;
 
     let sandbox = if ctx.agent.permissions.can_write {
         "workspace-write"
     } else {
         "read-only"
     };
+    let effort = match ctx.agent.effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+    };
     let mut thread_params = json!({
         "cwd": ctx.cwd,
         "model": ctx.agent.model,
+        "config": {"model_reasoning_effort": effort},
         "approvalPolicy": "on-request",
         "approvalsReviewer": "user",
         "sandbox": sandbox,
@@ -975,6 +1320,19 @@ pub async fn run(
         .ok_or_else(|| anyhow!("thread/start 没有返回 thread id"))?;
     client.thread_id = Some(thread_id.clone());
     emit(&tx, native_session_event(&session_id, &thread_id));
+    let in_worktree = git_output(&ctx.cwd, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"true"));
+    let commands: Vec<_> = SlashCommand::ALL
+        .into_iter()
+        .filter(|command| *command != SlashCommand::Review || in_worktree)
+        .map(SlashCommand::metadata)
+        .collect();
+    let mut composer = thread_composer_fields(&thread, &thread["thread"]);
+    composer.insert("images".to_owned(), json!(true));
+    composer.insert("embeddedContext".to_owned(), json!(true));
+    composer.insert("commands".to_owned(), json!(commands));
+    client.publish_composer(&tx, &session_id, composer);
     if resumed {
         simple_event(
             &tx,
@@ -983,21 +1341,22 @@ pub async fn run(
             "已恢复 Codex 会话，发消息继续。",
         );
     }
-    let prompt = if ctx.send_initial_prompt {
-        ctx.initial_prompt
-            .as_ref()
-            .filter(|prompt| !prompt.trim().is_empty())
-            .cloned()
-            .or_else(|| {
-                ctx.todo
-                    .as_ref()
-                    .map(|todo| crate::manager::todo_prompt(todo, &ctx.cwd))
-            })
-    } else {
-        None
-    };
-    if let Some(prompt) = prompt {
-        client.initial_turn_request = Some(client.send_turn(&prompt, &ctx).await?);
+    if let Some(prompt) = initial_message(&ctx) {
+        match client
+            .send_composer(&prompt, &ctx.initial_attachments, &ctx)
+            .await
+        {
+            Ok(id) => client.initial_turn_request = Some(id),
+            Err(error) => {
+                simple_event(
+                    &tx,
+                    &session_id,
+                    SessionEventKind::Error,
+                    format!("发送失败：{error:#}"),
+                );
+                emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+            }
+        }
     } else {
         emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
     }
@@ -1007,12 +1366,10 @@ pub async fn run(
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    RuntimeCommand::Send(text) => {
-                        let mut user = SessionEvent::new(&session_id, 0, SessionEventKind::UserMessage);
-                        user.text = Some(text.clone());
-                        emit(&tx, user);
-                        if let Err(error) = client.send_turn(&text, &ctx).await {
-                            simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
+                    RuntimeCommand::Send { text, attachments } => {
+                        match client.send_composer(&text, &attachments, &ctx).await {
+                            Ok(_) => emit(&tx, user_message_event(&session_id, &text, &attachments)),
+                            Err(error) => simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}")),
                         }
                     }
                     RuntimeCommand::Interrupt => {
@@ -1056,6 +1413,255 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+    use agenta_protocol::{Agent, RuntimeKind, Todo};
+    use std::path::PathBuf;
+
+    fn context(cwd: &Path) -> RuntimeContext {
+        RuntimeContext {
+            session_id: "session".into(),
+            agent: Agent {
+                id: "agent".into(),
+                name: "Agent".into(),
+                title: String::new(),
+                description: String::new(),
+                avatar: String::new(),
+                color: String::new(),
+                runtime: RuntimeKind::Codex,
+                model: "configured-model".into(),
+                effort: Effort::Medium,
+                system_prompt: String::new(),
+                skills: Vec::new(),
+                skill_isolation: false,
+                permissions: Default::default(),
+                bot: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+            todo: None,
+            workspace: None,
+            cwd: cwd.to_string_lossy().into_owned(),
+            codex_source_home: cwd.to_owned(),
+            agenta_home: cwd.to_owned(),
+            resume_session_id: None,
+            send_initial_prompt: true,
+            initial_prompt: None,
+            initial_attachments: Vec::new(),
+        }
+    }
+
+    fn image(cwd: &Path) -> RuntimeAttachment {
+        RuntimeAttachment {
+            path: cwd.join("example.png"),
+            name: "Example.png".into(),
+            mime_type: "image/png".into(),
+        }
+    }
+
+    fn fixture_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("agenta-codex-composer-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn attachment_only_initial_message_uses_image_without_todo_prompt() {
+        let cwd = std::env::temp_dir();
+        let mut ctx = context(&cwd);
+        ctx.todo = Some(Todo::new("Todo prompt"));
+        ctx.initial_prompt = Some(String::new());
+        ctx.initial_attachments.push(image(&cwd));
+
+        let prompt = initial_message(&ctx).unwrap();
+        assert_eq!(prompt, "");
+        assert_eq!(
+            turn_start_params("thread", &prompt, &ctx.initial_attachments).await,
+            json!({
+                "threadId": "thread",
+                "input": [{"type": "localImage", "path": cwd.join("example.png")}],
+            })
+        );
+        ctx.send_initial_prompt = false;
+        assert_eq!(initial_message(&ctx), None);
+    }
+
+    #[tokio::test]
+    async fn sends_exact_text_with_fallback_file_and_native_image() {
+        let cwd = fixture_dir();
+        tokio::fs::create_dir(&cwd).await.unwrap();
+        let file = cwd.join("note.txt");
+        tokio::fs::write(&file, "附件内容").await.unwrap();
+        let attachments = [
+            image(&cwd),
+            RuntimeAttachment {
+                path: file.clone(),
+                name: "note.txt".into(),
+                mime_type: "text/plain".into(),
+            },
+        ];
+        let params = turn_start_params("thread", "/help  keep spacing", &attachments).await;
+        assert_eq!(
+            params,
+            json!({
+                "threadId": "thread",
+                "input": [
+                    {
+                        "type": "text",
+                        "text": format!("/help  keep spacing\n\nAttached file: note.txt (text/plain), local path {}\nFile content supplied as reference:\n附件内容", file.display()),
+                        "text_elements": [],
+                    },
+                    {"type": "localImage", "path": cwd.join("example.png")},
+                ],
+            })
+        );
+        tokio::fs::remove_dir_all(cwd).await.unwrap();
+    }
+
+    #[test]
+    fn slash_commands_use_native_request_shapes_and_validate_input() {
+        for (text, method, params) in [
+            (
+                " /compact\n",
+                "thread/compact/start",
+                json!({"threadId": "thread"}),
+            ),
+            (
+                "/review",
+                "review/start",
+                json!({"threadId": "thread", "delivery": "inline", "target": {"type": "uncommittedChanges"}}),
+            ),
+        ] {
+            let command = SlashCommand::parse(text, &[]).unwrap().unwrap();
+            assert_eq!(command.request("thread"), (method, params));
+            assert_eq!(command.metadata()["name"], command.name());
+            assert!(SlashCommand::parse(text, &[image(Path::new("/tmp"))]).is_err());
+        }
+        assert!(SlashCommand::parse("/compact\nextra", &[]).is_err());
+        assert!(SlashCommand::parse("/review branch", &[]).is_err());
+        for text in ["/help", "/reviewed", "/review/path", "please /compact"] {
+            assert_eq!(SlashCommand::parse(text, &[]).unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_review_uses_distinct_interrupt_and_completion_ids() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut client = CodexClient::new(child.stdin.take().unwrap());
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        client.thread_id = Some("thread".into());
+        let cwd = fixture_dir();
+        tokio::fs::create_dir(&cwd).await.unwrap();
+        let ctx = context(&cwd);
+        assert!(client.send_composer("/review", &[], &ctx).await.is_err());
+        let initialized = git_output(&ctx.cwd, &["init", "--quiet"]).await.unwrap();
+        assert!(initialized.status.success());
+        assert!(client.send_composer("/review", &[], &ctx).await.is_err());
+        tokio::fs::write(cwd.join("untracked.txt"), "dirty")
+            .await
+            .unwrap();
+        let request_id = client.send_composer("/review", &[], &ctx).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout.next_line().await.unwrap().unwrap()).unwrap(),
+            json!({
+                "jsonrpc": "2.0", "id": request_id, "method": "review/start",
+                "params": {"threadId": "thread", "delivery": "inline", "target": {"type": "uncommittedChanges"}},
+            })
+        );
+        assert!(client.send_composer("/compact", &[], &ctx).await.is_err());
+        assert!(client
+            .send_composer("ordinary text", &[], &ctx)
+            .await
+            .is_err());
+        let (tx, mut events) = mpsc::unbounded_channel();
+        client
+            .handle_message(
+                json!({
+                    "id": request_id,
+                    "result": {"reviewThreadId": "thread", "turn": {"id": "review"}},
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        client
+            .handle_notification(
+                "turn/started",
+                json!({
+                    "threadId": "thread",
+                    "turn": {"id": "live", "status": "inProgress"},
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["turn"]["id"],
+            "review"
+        );
+        client.interrupt(&tx, &ctx).await.unwrap();
+        let line = stdout.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({
+                "jsonrpc": "2.0", "id": request_id + 1, "method": "turn/interrupt",
+                "params": {"threadId": "thread", "turnId": "live"},
+            })
+        );
+        client.handle_notification("turn/completed", json!({
+            "threadId": "thread",
+            "turn": {"id": "review", "status": "interrupted", "items": [
+                {"type": "userMessage", "content": [{"type": "text", "text": "embedded attachment"}]},
+            ]},
+        }), &tx, &ctx).await.unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().status.as_deref(),
+            Some("running")
+        );
+        let done = events.try_recv().unwrap();
+        assert_eq!(done.status.as_deref(), Some("interrupted"));
+        assert_eq!(done.data.unwrap()["turn"]["items"], json!([]));
+        assert!(client.turn_id.is_none());
+        assert!(client.native_turn.is_none());
+        assert!(client
+            .send_composer("/compact extra", &[], &ctx)
+            .await
+            .is_err());
+        let request_id = client.send_composer("/compact", &[], &ctx).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout.next_line().await.unwrap().unwrap()).unwrap(),
+            json!({
+                "jsonrpc": "2.0", "id": request_id, "method": "thread/compact/start",
+                "params": {"threadId": "thread"},
+            })
+        );
+        tokio::fs::remove_dir_all(cwd).await.unwrap();
+    }
+
+    #[test]
+    fn composer_metadata_uses_server_values_and_nullable_effort() {
+        let thread =
+            json!({"model": "persisted", "modelProvider": "provider", "reasoningEffort": "low"});
+        let response = json!({"model": "loaded", "reasoningEffort": "high"});
+        assert_eq!(
+            Value::Object(thread_composer_fields(&response, &thread)),
+            json!({"model": "loaded", "modelProvider": "provider", "effort": "high"})
+        );
+        let notification =
+            json!({"model": "switched", "modelProvider": "provider", "effort": null});
+        assert_eq!(
+            Value::Object(thread_composer_fields(&notification, &Value::Null)),
+            notification
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

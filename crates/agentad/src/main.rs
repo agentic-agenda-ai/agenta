@@ -1,3 +1,4 @@
+mod attachments;
 mod events;
 mod feishu;
 mod rpc;

@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { summarizeTodoTitle } from "../lib/todos";
-import type { Session, Todo, Workspace } from "../protocol";
+import type { Session, Todo, UploadAttachment, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
@@ -59,28 +58,31 @@ export default function StandaloneChat({
     input.current?.focus();
   }, [currentId, online, loadEvents]);
 
-  async function send() {
+  async function send(attachments: UploadAttachment[]) {
     const value = text.trim();
-    if (!value || !online || sending || (!session && (!agentId || !workspaceAllowed))) return;
+    if ((!value && !attachments.length) || !online || sending || (!session && (!agentId || !workspaceAllowed))) return false;
     setSending(true);
     try {
       if (session) {
-        await rpc("session.send", { sessionId: session.id, text: value });
+        await rpc("session.send", { sessionId: session.id, text: value, attachments });
       } else {
         const created = await rpc<Session>("session.create", {
-          title: summarizeTodoTitle(value),
+          title: summarizeTodoTitle(value || attachments[0]?.name || t("新对话")),
           agentId,
           groupId: groupId ?? null,
           workspaceId: workspaceChoice || null,
           temporaryWorkspace: !workspaceChoice,
           initialPrompt: value,
+          attachments,
         });
         if (active.current) onStarted(created);
       }
       setText((current) => current === text ? "" : current);
       await refresh().catch(() => {});
+      return true;
     } catch {
       // The RPC shows the error.
+      return false;
     } finally {
       setSending(false);
     }
@@ -142,7 +144,7 @@ export default function StandaloneChat({
         </div>
         {session ? (
           <div className="detail-meta">
-            {[agent?.name, runtimeLabel[session.runtime], session.model, currentWorkspace?.name ?? t("临时工作区")]
+            {[agent?.name, currentWorkspace?.name ?? t("临时工作区")]
               .filter(Boolean).join(" · ")}
           </div>
         ) : (
@@ -168,8 +170,8 @@ export default function StandaloneChat({
         {session?.pendingApproval ? <ConversationApproval session={session} busy={approving} onApprove={approve} /> : null}
         {!session && !workspaceAllowed ? <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p> : null}
         <ConversationComposer
-          session={session} events={events} connected={online} submitting={sending} stopping={stopping}
-          text={text} onText={setText} onSend={() => void send()} onStop={(target) => void stop(target)} inputRef={input}
+          session={session} draftAgent={agent} events={events} connected={online} submitting={sending} stopping={stopping}
+          text={text} onText={setText} onSend={send} onStop={(target) => void stop(target)} inputRef={input}
           canSubmit={Boolean(session || (agentId && workspaceAllowed))}
         />
       </div>

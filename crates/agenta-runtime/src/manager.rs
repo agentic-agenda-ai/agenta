@@ -3,6 +3,7 @@ use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
 
@@ -26,11 +27,22 @@ pub struct RuntimeContext {
     /// Explicit first user message. Takes precedence over the generated Todo
     /// prompt when `send_initial_prompt` is true.
     pub initial_prompt: Option<String>,
+    pub initial_attachments: Vec<RuntimeAttachment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeAttachment {
+    pub path: PathBuf,
+    pub name: String,
+    pub mime_type: String,
 }
 
 #[derive(Debug)]
 pub enum RuntimeCommand {
-    Send(String),
+    Send {
+        text: String,
+        attachments: Vec<RuntimeAttachment>,
+    },
     Interrupt,
     Approve {
         approval_id: String,
@@ -77,15 +89,15 @@ impl RuntimeManager {
         let session_id = ctx.session_id.clone();
         let join = tokio::spawn(async move {
             // Every runtime uses the same transcript for the user's first message.
-            if let Some(prompt) = ctx
-                .initial_prompt
-                .as_deref()
-                .filter(|prompt| ctx.send_initial_prompt && !prompt.trim().is_empty())
+            let prompt = ctx.initial_prompt.as_deref().unwrap_or_default();
+            if ctx.send_initial_prompt
+                && (!prompt.trim().is_empty() || !ctx.initial_attachments.is_empty())
             {
-                let _ = event_tx.send(
-                    SessionEvent::new(&ctx.session_id, 0, SessionEventKind::UserMessage)
-                        .text(prompt),
-                );
+                let _ = event_tx.send(user_message_event(
+                    &ctx.session_id,
+                    prompt,
+                    &ctx.initial_attachments,
+                ));
             }
             let result = match ctx.agent.runtime {
                 agenta_protocol::RuntimeKind::Fake => {
@@ -115,8 +127,14 @@ impl RuntimeManager {
         Ok(())
     }
 
-    pub async fn send(&self, session_id: &str, text: String) -> Result<()> {
-        self.command(session_id, RuntimeCommand::Send(text)).await
+    pub async fn send(
+        &self,
+        session_id: &str,
+        text: String,
+        attachments: Vec<RuntimeAttachment>,
+    ) -> Result<()> {
+        self.command(session_id, RuntimeCommand::Send { text, attachments })
+            .await
     }
 
     pub async fn interrupt(&self, session_id: &str) -> Result<()> {
@@ -221,6 +239,72 @@ pub fn native_session_event(session_id: &str, native_id: &str) -> SessionEvent {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Status);
     event.data = Some(serde_json::json!({"nativeSessionId": native_id}));
     event
+}
+
+pub fn composer_event(session_id: &str, data: serde_json::Value) -> SessionEvent {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Status);
+    event.data = Some(serde_json::json!({ "composer": data }));
+    event
+}
+
+pub fn user_message_event(
+    session_id: &str,
+    text: &str,
+    attachments: &[RuntimeAttachment],
+) -> SessionEvent {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::UserMessage).text(text);
+    if !attachments.is_empty() {
+        let files: Vec<_> = attachments
+            .iter()
+            .map(|file| serde_json::json!({ "name": file.name, "mimeType": file.mime_type }))
+            .collect();
+        event.data = Some(serde_json::json!({ "attachments": files }));
+    }
+    event
+}
+
+pub async fn attachment_prompt(text: &str, attachments: &[RuntimeAttachment]) -> String {
+    const PREVIEW_BYTES: u64 = 32 * 1024;
+    let mut prompt = text.to_owned();
+    for file in attachments {
+        prompt.push_str(&format!(
+            "\n\nAttached file: {} ({}), local path {}\n",
+            file.name,
+            file.mime_type,
+            file.path.display()
+        ));
+        let Ok(reader) = tokio::fs::File::open(&file.path).await else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        let Ok(_) = reader.take(PREVIEW_BYTES + 1).read_to_end(&mut bytes).await else {
+            continue;
+        };
+        let truncated = bytes.len() > PREVIEW_BYTES as usize;
+        let slice = &bytes[..bytes.len().min(PREVIEW_BYTES as usize)];
+        let sample = match std::str::from_utf8(slice) {
+            Ok(sample) => sample,
+            Err(error) if truncated && error.error_len().is_none() => {
+                std::str::from_utf8(&slice[..error.valid_up_to()]).unwrap_or_default()
+            }
+            Err(_) => continue,
+        };
+        if sample.is_empty()
+            || sample
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+        {
+            continue;
+        }
+        prompt.push_str("File content supplied as reference:\n");
+        prompt.push_str(sample);
+        if truncated {
+            prompt.push_str(
+                "\n[Preview truncated. Read the attached file at the local path for the rest.]",
+            );
+        }
+    }
+    prompt
 }
 
 pub fn status_event(session_id: &str, status: SessionStatus) -> SessionEvent {

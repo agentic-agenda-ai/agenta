@@ -1,0 +1,169 @@
+.conversation-identity {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.85rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compose.todo-composer {
+  position: relative;
+}
+
+.todo-composer[data-dragging-files] {
+  border-color: var(--text-accent);
+  background: var(--accent-soft);
+}
+
+.todo-composer .todo-composer-toolbar {
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.todo-composer-toolbar > .conversation-identity {
+  flex: 1 1 12ch;
+  padding-inline: 4px;
+}
+
+.todo-composer-toolbar > .todo-conversation-status {
+  margin-inline-end: 0;
+  padding-inline: 4px;
+}
+
+.todo-composer-toolbar > .todo-conversation-status:empty {
+  display: none;
+}
+
+.composer-send-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+
+.composer-icon-button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--text-soft);
+  font-size: 1.2rem;
+  line-height: 1;
+}
+
+.composer-icon-button:is(:hover, [aria-expanded="true"]):not(:disabled) {
+  background: var(--panel-4);
+  color: var(--text);
+}
+
+.composer-icon-button:focus-visible {
+  outline: 2px solid var(--text-accent);
+  outline-offset: 1px;
+}
+
+.composer-icon-button:disabled {
+  color: var(--dim);
+  cursor: default;
+}
+
+.composer-command-picker {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 0;
+  bottom: calc(100% + 5px);
+  max-width: 440px;
+  max-height: min(212px, 32vh);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 6px 18px var(--overlay);
+}
+
+.composer-command-picker button {
+  display: grid;
+  grid-template-columns: minmax(7ch, max-content) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 2px 10px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 5px;
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.composer-command-picker button[aria-selected="true"] {
+  background: var(--accent-soft);
+}
+
+.composer-command-picker button:hover {
+  background: var(--panel-3);
+}
+
+.composer-command-picker p {
+  margin: 0;
+  padding: 5px 8px;
+  color: var(--muted);
+}
+
+.composer-command-name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.composer-command-hint {
+  grid-column: 2;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.composer-input-hint,
+.composer-attachment-error {
+  margin: 0 4px;
+  color: var(--muted);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.composer-attachment-error {
+  color: var(--text-danger);
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.composer-attachments > li {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  max-width: min(210px, 100%);
+  padding: 2px 2px 2px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--panel-3);
+  color: var(--text-soft);
+}
+
+.composer-attachments > li > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-attachments .composer-icon-button {
+  width: 20px;
+  height: 20px;
+}

@@ -6,6 +6,7 @@ import { interfaceLanguage } from "../lib/preferences";
 import { buildTimeline, type TimelineEntry } from "../lib/timeline";
 import { useApp } from "../state";
 import { Markdown } from "./Markdown";
+import "./session-transcript.css";
 
 type SessionConversationProps = {
   sessionId: string;
@@ -114,7 +115,12 @@ function TimelineRow({ entry, onOpenFile }: { entry: TimelineEntry; onOpenFile?:
       return (
         <div className="event user">
           <span className="event-time">{clockTime(entry.at)}</span>
-          <span className="user-message">{entry.text}</span>
+          {entry.text ? <span className="user-message">{entry.text}</span> : null}
+          {entry.attachments.length ? (
+            <div className="transcript-attachments" aria-label={t("附件")}>
+              {entry.attachments.map((name, index) => <span className="chip dim" key={index}>{name}</span>)}
+            </div>
+          ) : null}
         </div>
       );
     default:

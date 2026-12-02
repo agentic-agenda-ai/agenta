@@ -52,6 +52,7 @@ export type { RuntimeInfo } from "./RuntimeInfo";
 export type { RuntimeKind } from "./RuntimeKind";
 export type { RuntimeModelsParams } from "./RuntimeModelsParams";
 export type { SendMessageParams } from "./SendMessageParams";
+export type { UploadAttachment } from "./UploadAttachment";
 export type { ServerEvent } from "./ServerEvent";
 export type { Session } from "./Session";
 export type { SessionEvent } from "./SessionEvent";

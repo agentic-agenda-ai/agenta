@@ -1,4 +1,6 @@
-use crate::manager::{status_event, RuntimeCommand, RuntimeContext};
+use crate::manager::{
+    composer_event, status_event, user_message_event, RuntimeCommand, RuntimeContext,
+};
 use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, SessionEvent, SessionEventKind, SessionStatus,
 };
@@ -13,12 +15,6 @@ fn emit(tx: &mpsc::UnboundedSender<SessionEvent>, event: SessionEvent) {
 
 fn assistant(tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str, text: &str) {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::AssistantMessage);
-    event.text = Some(text.to_string());
-    emit(tx, event);
-}
-
-fn user_message(tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str, text: &str) {
-    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::UserMessage);
     event.text = Some(text.to_string());
     emit(tx, event);
 }
@@ -122,13 +118,32 @@ pub async fn run(
     emit(&tx, status_event(&session_id, SessionStatus::Starting));
     tokio::time::sleep(std::time::Duration::from_millis(220)).await;
     emit(&tx, status_event(&session_id, SessionStatus::Running));
+    emit(
+        &tx,
+        composer_event(
+            &session_id,
+            json!({
+                "model": ctx.agent.model,
+                "commands": [],
+                "images": false,
+            }),
+        ),
+    );
 
     let mut pending_approval: Option<String> = None;
-    let mut initial_prompt = ctx.initial_prompt.filter(|prompt| {
-        ctx.todo.is_none() && ctx.send_initial_prompt && !prompt.trim().is_empty()
+    let first_text = ctx.initial_prompt.unwrap_or_default();
+    let mut initial = (ctx.send_initial_prompt
+        && (!first_text.trim().is_empty() || !ctx.initial_attachments.is_empty()))
+    .then_some(RuntimeCommand::Send {
+        text: first_text,
+        attachments: ctx.initial_attachments,
     });
 
-    if let Some(todo) = &ctx.todo {
+    if let Some(todo) = ctx
+        .todo
+        .as_ref()
+        .filter(|_| ctx.send_initial_prompt && initial.is_none())
+    {
         assistant(
             &tx,
             &session_id,
@@ -204,7 +219,7 @@ pub async fn run(
             &tx,
             status_event(&session_id, SessionStatus::WaitingApproval),
         );
-    } else if initial_prompt.is_none() {
+    } else if initial.is_none() {
         assistant(
             &tx,
             &session_id,
@@ -214,22 +229,34 @@ pub async fn run(
     }
 
     loop {
-        let (command, record_user) = match initial_prompt.take() {
-            Some(prompt) => (Some(RuntimeCommand::Send(prompt)), false),
+        let (command, record_user) = match initial.take() {
+            Some(message) => (Some(message), false),
             None => (cmd_rx.recv().await, true),
         };
         let Some(command) = command else { break };
         match command {
-            RuntimeCommand::Send(text) => {
+            RuntimeCommand::Send { text, attachments } => {
                 if record_user {
-                    user_message(&tx, &session_id, &text);
+                    emit(&tx, user_message_event(&session_id, &text, &attachments));
                 }
                 emit(&tx, status_event(&session_id, SessionStatus::Running));
                 let mut turn = SessionEvent::new(&session_id, 0, SessionEventKind::TurnStarted);
                 turn.status = Some("inProgress".to_string());
                 emit(&tx, turn);
 
-                let reply = format!("我理解你的意思是：{}。", text.trim());
+                let mut reply = if text.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("我理解你的意思是：{}。", text.trim())
+                };
+                if !attachments.is_empty() {
+                    let names = attachments
+                        .iter()
+                        .map(|file| file.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    reply.push_str(&format!("已收到附件：{names}。"));
+                }
                 let mut buffer = String::new();
                 for chunk in reply.chars().collect::<Vec<_>>().chunks(6) {
                     let piece: String = chunk.iter().collect();

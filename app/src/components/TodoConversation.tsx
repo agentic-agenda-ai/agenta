@@ -1,9 +1,11 @@
-import { useId, useLayoutEffect, useMemo, useRef, type Ref } from "react";
+import { useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import { t } from "../lib/i18n";
-import type { Agent, Session, SessionEvent } from "../protocol";
-import { dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
+import type { Agent, Effort, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
+import { dateTime, effortLabel, runtimeLabel, sessionStatusLabel } from "../lib/format";
+import { useApp } from "../state";
 import { SessionConversation } from "./SessionConversation";
 import { ConversationFiles } from "./ConversationFiles";
+import "./ConversationComposer.css";
 
 export function canStopConversation(session: Session | undefined) {
   return session?.status === "starting" || session?.status === "running" || session?.status === "waiting_approval";
@@ -55,52 +57,424 @@ export function TodoConversationStatus({ session, events, connected, submitting,
   );
 }
 
-export function ConversationComposer({
-  session, events, connected, submitting, stopping, text, onText, onSend, onStop, inputRef, canSubmit = true,
-}: {
-  session: Session | undefined;
-  events: SessionEvent[] | undefined;
+type ComposerCommand = { name: string; description: string; inputHint?: string };
+
+type ComposerMetadata = {
+  model?: string | null;
+  modelProvider?: string | null;
+  effort?: string | null;
+  images?: boolean | null;
+  embeddedContext?: boolean | null;
+  commands?: ComposerCommand[];
+};
+
+type ConversationIdentityProps = {
+  session?: Session;
+  draftAgent?: Agent;
+  events?: SessionEvent[];
+};
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function readComposerMetadata(events: SessionEvent[] | undefined, sessionId: string | undefined): ComposerMetadata {
+  const metadata: ComposerMetadata = {};
+  if (!sessionId || !events) return metadata;
+
+  const updates = events
+    .filter((event) => event.sessionId === sessionId && event.kind === "status")
+    .sort((left, right) => left.seq - right.seq);
+  for (const event of updates) {
+    const update = asRecord(asRecord(event.data)?.composer);
+    if (!update) continue;
+    for (const key of ["model", "modelProvider", "effort"] as const) {
+      const value = update[key];
+      if (typeof value === "string" || value === null) metadata[key] = value;
+    }
+    for (const key of ["images", "embeddedContext"] as const) {
+      const value = update[key];
+      if (typeof value === "boolean" || value === null) metadata[key] = value;
+    }
+    if (Array.isArray(update.commands)) {
+      metadata.commands = update.commands.flatMap((value) => {
+        const command = asRecord(value);
+        if (typeof command?.name !== "string" || !/^[^/\s]+$/.test(command.name) ||
+            typeof command.description !== "string") return [];
+        return [{
+          name: command.name,
+          description: command.description,
+          inputHint: typeof command.inputHint === "string" ? command.inputHint : undefined,
+        }];
+      });
+    } else if (update.commands === null) {
+      metadata.commands = [];
+    }
+  }
+  return metadata;
+}
+
+function decodeModel(runtime: RuntimeKind | undefined, id: string): { model: string; provider?: string } {
+  if (runtime === "dsh" && id.startsWith("[")) {
+    try {
+      const pair: unknown = JSON.parse(id);
+      if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string") {
+        return { model: pair[1], provider: pair[0] || undefined };
+      }
+    } catch {
+      // Keep the reported identifier if it isn't a provider/model pair.
+    }
+  }
+  return { model: id };
+}
+
+function useConversationDetails({ session, draftAgent, events }: ConversationIdentityProps) {
+  const { bootstrap } = useApp();
+  const sessionId = session?.id;
+  const metadata = useMemo(() => readComposerMetadata(events, sessionId), [events, sessionId]);
+  const configured = session ?? draftAgent;
+  const runtime = configured?.runtime;
+  const info = bootstrap?.runtimes.find((entry) => entry.kind === runtime);
+  const modelId = metadata.model?.trim() || configured?.model.trim() || "";
+  const decoded = decodeModel(runtime, modelId);
+  const provider = metadata.modelProvider?.trim() || decoded.provider;
+  const catalogModel = info?.models.find((model) => model.id === modelId) ?? info?.models.find((model) => {
+    const candidate = decodeModel(runtime, model.id);
+    return candidate.model === decoded.model && (!candidate.provider || candidate.provider === provider);
+  });
+  const effort = metadata.effort === undefined && catalogModel?.efforts.length !== 0
+    ? configured?.effort : metadata.effort?.trim();
+  const identity = { runtime, model: catalogModel?.name || decoded.model, provider, effort };
+  return { identity, metadata, images: metadata.images ?? info?.capabilities.images };
+}
+
+function ConversationIdentityLabel({ runtime, model, provider, effort }: ReturnType<typeof useConversationDetails>["identity"]) {
+  if (!runtime) return null;
+  const effortName = effort && Object.hasOwn(effortLabel, effort) ? t(effortLabel[effort as Effort]) : effort;
+  const providerName = provider ?? t(runtime === "fake" ? "本地模拟" : "提供方未报告");
+  const details = [runtimeLabel[runtime], model, providerName, effortName].filter(Boolean).join(" · ");
+  const description = [
+    `${t("运行时")} ${runtimeLabel[runtime]}`,
+    model && `${t("模型")} ${model}`,
+    `${t("模型提供方")} ${providerName}`,
+    effortName && `${t("思考强度")} ${effortName}`,
+  ].filter(Boolean).join(" · ");
+  return <span className="conversation-identity" title={description}>{details}</span>;
+}
+
+export function ConversationIdentity(props: ConversationIdentityProps) {
+  const { identity } = useConversationDetails(props);
+  return <ConversationIdentityLabel {...identity} />;
+}
+
+const maxFiles = 4;
+const maxFileBytes = 4 * 1024 * 1024;
+const maxTotalBytes = 8 * 1024 * 1024;
+const emptyAttachments = { files: [] as File[], error: "" };
+const commandPrefix = /^\s*\/([^/\s]*)$/;
+
+function readAttachment(file: File): Promise<UploadAttachment> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    const fail = () => reject(new Error(t("无法读取附件「{0}」。", file.name)));
+    reader.onerror = fail;
+    reader.onabort = fail;
+    reader.onload = () => {
+      const url = reader.result;
+      const comma = typeof url === "string" ? url.indexOf(",") : -1;
+      if (typeof url !== "string" || comma < 0 || !url.slice(0, comma).endsWith(";base64")) {
+        fail();
+        return;
+      }
+      resolve({ name: file.name, mimeType: file.type || "application/octet-stream", data: url.slice(comma + 1) });
+    };
+    try {
+      reader.readAsDataURL(file);
+    } catch {
+      fail();
+    }
+  });
+}
+
+type ConversationComposerProps = ConversationIdentityProps & {
   connected: boolean;
   submitting: boolean;
   stopping: boolean;
   text: string;
   onText: (text: string) => void;
-  onSend: () => void;
+  onSend: (attachments: UploadAttachment[]) => Promise<boolean>;
   onStop: (session: Session) => void;
   inputRef?: Ref<HTMLTextAreaElement>;
   canSubmit?: boolean;
-}) {
-  const canSend = Boolean(canSubmit && text.trim() && connected && !submitting);
+};
+
+export function ConversationComposer(props: ConversationComposerProps) {
+  return <SessionComposer key={props.session?.id} {...props} />;
+}
+
+function SessionComposer(props: ConversationComposerProps) {
+  const { session, events, connected, submitting, stopping, text, onText, onSend, onStop, inputRef, canSubmit = true } = props;
+  const { identity, metadata, images } = useConversationDetails(props);
+  const [pending, setPending] = useState(emptyAttachments);
+  const [sending, setSending] = useState(false);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const [commandsOpen, setCommandsOpen] = useState(false);
+  const [activeCommand, setActiveCommand] = useState(0);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const activeOption = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(false);
+  const sendingNow = useRef(false);
+  const composing = useRef(false);
+  const commandsId = useId();
+  const inputHintId = useId();
+  const attachmentHelpId = useId();
+
+  useImperativeHandle(inputRef, () => textarea.current!, []);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  const query = commandPrefix.exec(text)?.[1].toLowerCase() ?? "";
+  const options = commandsOpen ? (metadata.commands ?? []).filter((command) =>
+    command.name.toLowerCase().includes(query) || t(command.description).toLowerCase().includes(query)) : [];
+  const optionIndex = Math.min(activeCommand, options.length - 1);
+  const optionId = optionIndex >= 0 ? `${commandsId}-option-${optionIndex}` : undefined;
+  const inputHint = !commandsOpen && metadata.commands?.find((command) =>
+    text.trimStart().startsWith(`/${command.name} `))?.inputHint;
+  const attachmentHelp = [
+    t("最多 4 个文件，每个 4 MiB，总计 8 MiB。"),
+    images && t("当前运行时支持图片输入。"),
+    metadata.embeddedContext ? t("文件内容可作为会话上下文提供。") : t("文件可作为引用提供。"),
+  ].filter(Boolean).join(" ");
+  const busy = submitting || sending;
+  const canSend = Boolean(canSubmit && (text.trim() || pending.files.length) && connected && !busy);
+
+  useLayoutEffect(() => {
+    activeOption.current?.scrollIntoView({ block: "nearest" });
+  }, [optionId, options[optionIndex]?.name]);
+
+  function addFiles(files: File[]) {
+    if (submitting || sendingNow.current || files.length === 0) return;
+    setPending((current) => {
+      const next = [...current.files];
+      let total = next.reduce((bytes, file) => bytes + file.size, 0);
+      const errors = new Set<string>();
+      for (const file of files) {
+        if (next.length >= maxFiles) {
+          errors.add(t("最多可添加 4 个附件。"));
+          break;
+        }
+        if (file.size > maxFileBytes) {
+          errors.add(t("附件「{0}」超过 4 MiB。", file.name));
+          continue;
+        }
+        if (total + file.size > maxTotalBytes) {
+          errors.add(t("附件总计不能超过 8 MiB。"));
+          continue;
+        }
+        total += file.size;
+        next.push(file);
+      }
+      return { files: next, error: [...errors].join(" ") };
+    });
+  }
+
+  async function send() {
+    if (!canSend || sendingNow.current) return;
+    sendingNow.current = true;
+    setSending(true);
+    setCommandsOpen(false);
+    setPending((current) => ({ ...current, error: "" }));
+    let reading = pending.files.length > 0;
+    try {
+      const attachments = reading ? await Promise.all(pending.files.map(readAttachment)) : [];
+      reading = false;
+      if (mounted.current && await onSend(attachments) && mounted.current) setPending(emptyAttachments);
+    } catch (error) {
+      if (mounted.current) {
+        const message = reading && error instanceof Error ? error.message : t("消息发送失败，请重试。");
+        setPending((current) => ({ ...current, error: message }));
+      }
+    } finally {
+      sendingNow.current = false;
+      if (mounted.current) setSending(false);
+    }
+  }
+
+  function chooseCommand(command: ComposerCommand) {
+    const args = text.trimStart().replace(/^\/[^/\s]*(?:\s+|$)/, "");
+    onText(`/${command.name} ${args}`);
+    textarea.current?.focus();
+    setCommandsOpen(false);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+      if (event.key === "Escape") event.stopPropagation();
+      return;
+    }
+    if (commandsOpen) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setCommandsOpen(false);
+        return;
+      }
+      if (event.key === "Tab") setCommandsOpen(false);
+      if (options.length && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+          (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setActiveCommand((optionIndex + step + options.length) % options.length);
+        return;
+      }
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        if (!event.repeat) {
+          if (options[optionIndex]) chooseCommand(options[optionIndex]);
+          else setCommandsOpen(false);
+        }
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      if (!event.repeat) void send();
+    }
+  }
+
   return (
-    <div className="compose todo-composer">
+    <div
+      className="compose todo-composer"
+      data-dragging-files={draggingFiles || undefined}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setCommandsOpen(false);
+      }}
+      onDragOver={(event) => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = busy ? "none" : "copy";
+        setDraggingFiles(!busy);
+      }}
+      onDragLeave={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+          setDraggingFiles(false);
+        }
+      }}
+      onDrop={(event) => {
+        if (!event.dataTransfer.files.length && !event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        setDraggingFiles(false);
+        addFiles(Array.from(event.dataTransfer.files));
+      }}
+    >
+      {commandsOpen ? (
+        <div className="composer-command-picker" id={commandsId}>
+          {options.length ? (
+            <div role="listbox" id={`${commandsId}-list`} aria-label={t("会话指令")}>
+              {options.map((command, index) => (
+                <button key={command.name} id={`${commandsId}-option-${index}`} type="button" role="option"
+                  ref={index === optionIndex ? activeOption : undefined} aria-selected={index === optionIndex}
+                  tabIndex={-1} onMouseDown={(event) => event.preventDefault()} onClick={() => chooseCommand(command)}>
+                  <span className="composer-command-name">/{command.name}</span>
+                  {command.description ? <span>{t(command.description)}</span> : null}
+                  {command.inputHint ? <span className="composer-command-hint">{command.inputHint}</span> : null}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p role="status">{!session ? t("对话开始后，这里会显示运行时提供的指令。")
+              : metadata.commands?.length ? t("没有匹配的会话指令。") : t("当前会话没有可用指令。")}</p>
+          )}
+        </div>
+      ) : null}
+      {pending.files.length ? (
+        <ul className="composer-attachments" aria-label={t("待发送附件")}>
+          {pending.files.map((file, index) => (
+            <li key={`${index}-${file.name}`}>
+              <span title={file.name}>{file.name}</span>
+              <button type="button" className="composer-icon-button" disabled={busy}
+                title={t("移除 {0}", file.name)} aria-label={t("移除 {0}", file.name)}
+                onClick={() => {
+                  textarea.current?.focus();
+                  setPending((current) => ({ files: current.files.filter((_, fileIndex) => index !== fileIndex), error: "" }));
+                }}>
+                <span aria-hidden="true">×</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
       <textarea
-        ref={inputRef}
+        ref={textarea}
         value={text}
-        onChange={(event) => onText(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-          if (event.key === "Enter" && !event.shiftKey) {
-            event.preventDefault();
-            if (!event.repeat && canSend) onSend();
-          }
+        onChange={(event) => {
+          const value = event.currentTarget.value;
+          onText(value);
+          setActiveCommand(0);
+          setCommandsOpen(commandPrefix.test(value));
+        }}
+        onCompositionStart={() => { composing.current = true; }}
+        onCompositionEnd={() => { composing.current = false; }}
+        onKeyDown={onKeyDown}
+        onPaste={(event) => {
+          const isImage = (file: File) => file.type.startsWith("image/");
+          const files = Array.from(event.clipboardData.files).filter(isImage);
+          const pasted = files.length ? files : Array.from(event.clipboardData.items)
+            .map((item) => item.getAsFile()).filter((file): file is File => Boolean(file && isImage(file)));
+          if (!pasted.length || busy) return;
+          if (!event.clipboardData.getData("text/plain")) event.preventDefault();
+          addFiles(pasted);
         }}
         placeholder={session ? t("发消息…") : t("告诉 Agent 你想怎么做…")}
         aria-label={t("发送消息")}
+        aria-autocomplete="list"
+        aria-controls={optionId ? `${commandsId}-list` : undefined}
+        aria-activedescendant={optionId}
+        aria-describedby={inputHint ? inputHintId : undefined}
         rows={2}
       />
+      {inputHint ? <p className="composer-input-hint" id={inputHintId}>{inputHint}</p> : null}
+      {pending.error ? <p className="composer-attachment-error" role="alert">{pending.error}</p> : null}
       <div className="todo-composer-toolbar">
-        <TodoConversationStatus {...{ session, events, connected, submitting, stopping }} />
-        <button type="button" className="send-button" title={t("发送消息")} aria-label={t("发送消息")}
-          disabled={!canSend} onClick={onSend}>
-          <span aria-hidden="true">↑</span>
+        <input ref={fileInput} type="file" multiple hidden onChange={(event) => {
+          addFiles(Array.from(event.currentTarget.files ?? []));
+          event.currentTarget.value = "";
+        }} />
+        <span id={attachmentHelpId} hidden>{attachmentHelp}</span>
+        <button type="button" className="composer-icon-button" title={attachmentHelp}
+          aria-label={t("添加附件")} aria-describedby={attachmentHelpId} disabled={busy}
+          onClick={() => fileInput.current?.click()}>
+          <span aria-hidden="true">+</span>
         </button>
-        {session && canStopConversation(session) ? (
-          <button type="button" className="ghost-button todo-stop" title={t("停止执行")} aria-label={t("停止执行")}
-            disabled={stopping || !connected} onClick={() => onStop(session)}>
-            <span aria-hidden="true" />
-            {t("停止")}
+        <button type="button" className="composer-icon-button" title={t("会话指令")} aria-label={t("会话指令")}
+          aria-expanded={commandsOpen} aria-controls={commandsOpen ? commandsId : undefined}
+          onClick={() => {
+            textarea.current?.focus();
+            setActiveCommand(0);
+            setCommandsOpen(!commandsOpen);
+          }}>
+          <span aria-hidden="true">/</span>
+        </button>
+        <ConversationIdentityLabel {...identity} />
+        <TodoConversationStatus {...{ session, events, connected, stopping }} submitting={busy} />
+        <div className="composer-send-actions">
+          <button type="button" className="send-button" title={t("发送消息")} aria-label={t("发送消息")}
+            disabled={!canSend} onClick={() => void send()}>
+            <span aria-hidden="true">↑</span>
           </button>
-        ) : null}
+          {session && canStopConversation(session) ? (
+            <button type="button" className="ghost-button todo-stop" title={t("停止执行")} aria-label={t("停止执行")}
+              disabled={stopping || !connected} onClick={() => onStop(session)}>
+              <span aria-hidden="true" />
+              {t("停止")}
+            </button>
+          ) : null}
+        </div>
       </div>
     </div>
   );

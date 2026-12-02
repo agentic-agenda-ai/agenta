@@ -1033,6 +1033,8 @@ pub struct CreateSessionParams {
     /// First user message. When present it replaces the generated Todo prompt,
     /// so creating a session from the composer starts exactly one turn.
     pub initial_prompt: Option<String>,
+    #[ts(optional = nullable)]
+    pub attachments: Option<Vec<UploadAttachment>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1041,6 +1043,17 @@ pub struct CreateSessionParams {
 pub struct SendMessageParams {
     pub session_id: Id,
     pub text: String,
+    #[ts(optional = nullable)]
+    pub attachments: Option<Vec<UploadAttachment>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UploadAttachment {
+    pub name: String,
+    pub mime_type: String,
+    pub data: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
