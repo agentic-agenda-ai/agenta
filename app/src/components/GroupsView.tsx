@@ -2,7 +2,9 @@ import { t } from "../lib/i18n";
 import { useState } from "react";
 import type { CreateGroupParams, Group, UpdateGroupParams } from "../protocol";
 import { useApp } from "../state";
-import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
+import { runtimeLabel } from "../lib/format";
+import { ChoiceSelect } from "./ChoiceControls";
+import { MultiChoicePicker } from "./MultiChoicePicker";
 import { SkillPicker } from "./SkillPicker";
 import { SettingsEntityPanel, SettingsPage } from "./SettingsPage";
 import { Avatar, EmptyState, Modal } from "./ui";
@@ -198,18 +200,17 @@ function GroupFormModal({
     group?.allowedWorkspaceIds ?? [],
   );
   const [saving, setSaving] = useState(false);
-
-  function toggleMember(id: string) {
-    setMemberIds((current) =>
-      current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id],
-    );
-  }
-
-  function toggleWorkspace(id: string) {
-    setWorkspaceIds((current) =>
-      current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id],
-    );
-  }
+  const agentOptions = agents.map((agent) => {
+    const namesakes = agents.filter((entry) => entry.id !== agent.id && entry.name === agent.name);
+    const detail = agent.title || runtimeLabel[agent.runtime];
+    const sameDetail = namesakes.some((entry) => (entry.title || runtimeLabel[entry.runtime]) === detail);
+    const label = namesakes.length ? [agent.name, detail, sameDetail ? agent.id.slice(-6) : null].filter(Boolean).join(" · ") : agent.name;
+    return {
+      value: agent.id,
+      label,
+      description: [namesakes.length ? null : agent.title, runtimeLabel[agent.runtime], agent.model].filter(Boolean).join(" · "),
+    };
+  });
 
   async function save() {
     if (!name.trim() || !leadId) return;
@@ -242,6 +243,7 @@ function GroupFormModal({
   return (
     <Modal
       title={group ? t("编辑小组") : t("新建小组")}
+      width={680}
       onClose={onClose}
       footer={
         <>
@@ -273,34 +275,39 @@ function GroupFormModal({
         <ChoiceSelect
           aria-labelledby="group-lead-label"
           value={leadId}
-          options={agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${agent.title}` }))}
+          options={agentOptions.map((agent) => ({ value: agent.value, label: `${agent.label} · ${agent.description}` }))}
           onChange={setLeadId}
         />
       </div>
       <div>
         <div className="field-label" id="group-members-label">{t("成员（可多选）")}</div>
-        <CheckboxChoices
+        <MultiChoicePicker
+          variant="tags"
           labelId="group-members-label"
-          values={memberIds}
-          options={agents
-            .filter((agent) => agent.id !== leadId)
-            .map((agent) => ({ value: agent.id, label: agent.name }))}
-          onToggle={toggleMember}
+          addLabel={t("添加成员")}
+          searchLabel={t("搜索 Agent")}
+          values={memberIds.filter((id) => id !== leadId)}
+          options={agentOptions.filter((agent) => agent.value !== leadId)}
+          onChange={(ids) => setMemberIds(memberIds.includes(leadId) ? [...ids, leadId] : ids)}
+          disabled={saving}
         />
       </div>
       <div>
         <div className="field-label" id="group-skills-label">{t("授予的技能")}</div>
-        <SkillPicker value={skills} onChange={setSkills} labelledBy="group-skills-label" />
+        <SkillPicker value={skills} onChange={setSkills} labelledBy="group-skills-label" disabled={saving} />
       </div>
-      {workspaces.length > 0 ? (
+      {workspaces.length > 0 || workspaceIds.length > 0 ? (
         <div>
           <div className="field-label" id="group-workspaces-label">{t("允许的工作区")}</div>
-          <CheckboxChoices
+          <MultiChoicePicker
+            variant="columns"
             labelId="group-workspaces-label"
+            searchLabel={t("搜索工作区")}
             values={workspaceIds}
-            options={workspaces.map((workspace) => ({ value: workspace.id, label: workspace.name }))}
-            onToggle={toggleWorkspace}
-            emptyLabel={t("不限制")}
+            options={workspaces.map((workspace) => ({ value: workspace.id, label: workspace.name, description: workspace.path }))}
+            onChange={setWorkspaceIds}
+            emptyLabel={t("留空时允许使用所有工作区")}
+            disabled={saving}
           />
         </div>
       ) : null}

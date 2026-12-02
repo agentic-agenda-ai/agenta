@@ -36,6 +36,7 @@ export function EditAgentSkillsModal({
   return (
     <Modal
       title={`${t("编辑技能")} · ${agent.name}`}
+      width={680}
       onClose={onClose}
       footer={
         <>
@@ -59,7 +60,7 @@ export function EditAgentSkillsModal({
           </span>
           <span className="skill-note">{t("工作区和内置技能由运行时管理。")}</span>
         </span>
-        <ToggleSwitch aria-labelledby={labelId} checked={skillIsolation} onChange={setSkillIsolation} />
+        <ToggleSwitch aria-labelledby={labelId} checked={skillIsolation} onChange={setSkillIsolation} disabled={saving} />
       </label>
       {skillIsolation ? (
         <SkillPicker
@@ -67,7 +68,12 @@ export function EditAgentSkillsModal({
           value={skills}
           onChange={setSkills}
           labelledBy={labelId}
+          disabled={saving}
         />
+      ) : skills.length ? (
+        <ul className="multi-choice-chips" aria-label={t("已保留的选择")}>
+          {skills.map((skill) => <li className="chip" key={skill}>{skill}</li>)}
+        </ul>
       ) : null}
     </Modal>
   );

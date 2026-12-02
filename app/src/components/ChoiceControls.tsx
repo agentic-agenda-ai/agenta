@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useId, type AriaAttributes } from "react";
+import type { AriaAttributes } from "react";
 
 type ControlProps = Pick<AriaAttributes, "aria-label" | "aria-labelledby" | "aria-describedby"> & {
   className?: string;
@@ -71,55 +71,5 @@ export function ToggleSwitch({
       checked={checked}
       onChange={(event) => onChange(event.currentTarget.checked)}
     />
-  );
-}
-
-export function CheckboxChoices({
-  values,
-  options,
-  onToggle,
-  labelId,
-  emptyLabel = t("未选择"),
-}: {
-  values: readonly string[];
-  options: readonly ChoiceOption<string>[];
-  onToggle: (value: string) => void;
-  labelId: string;
-  emptyLabel?: string;
-}) {
-  const menuId = useId();
-  const summaryId = useId();
-  const selected = new Set(values);
-  const included = options.filter((option) => selected.has(option.value));
-  const title = included.map((option) => option.label).join("、");
-
-  return (
-    <>
-      <button
-        className="choice-button"
-        type="button"
-        aria-labelledby={`${labelId} ${summaryId}`}
-        popoverTarget={menuId}
-        disabled={options.length === 0}
-        title={title || undefined}
-      >
-        <span id={summaryId} className="choice-summary">{included[0]?.label ?? emptyLabel}</span>
-        {included.length > 1 ? <span className="choice-count">+{included.length - 1}</span> : null}
-        <span className="choice-chevron" aria-hidden="true" />
-      </button>
-      <div id={menuId} className="choice-popover" popover="auto" role="group" aria-labelledby={labelId}>
-        {options.map((option) => (
-          <label className="choice-check" key={option.value}>
-            <input
-              type="checkbox"
-              checked={selected.has(option.value)}
-              disabled={option.disabled}
-              onChange={() => onToggle(option.value)}
-            />
-            <span>{option.label}</span>
-          </label>
-        ))}
-      </div>
-    </>
   );
 }

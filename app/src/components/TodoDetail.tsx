@@ -22,7 +22,8 @@ import {
 import { summarizeTodoTitle } from "../lib/todos";
 import { canStopConversation, TodoConversation, TodoConversationControls, TodoConversationStatus } from "./TodoConversation";
 import { Avatar, EmptyState, Modal } from "./ui";
-import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
+import { ChoiceSelect } from "./ChoiceControls";
+import { MultiChoicePicker } from "./MultiChoicePicker";
 import { DiffView } from "./DiffView";
 
 type Tab = "overview" | "plan" | "sessions" | "diff";
@@ -850,10 +851,12 @@ function EditTodoModal({
       .map((entry) => entry.id),
   );
   const agents = bootstrap?.agents ?? [];
-  const workspaceOptions = new Map(original.workspaceIds.map((id) => [id, id]));
-  for (const workspace of bootstrap?.workspaces ?? []) {
-    workspaceOptions.set(workspace.id, workspace.name);
-  }
+  const workspaceOptions = (bootstrap?.workspaces ?? []).map((workspace) => ({
+    value: workspace.id,
+    label: workspace.name,
+    description: workspace.path,
+    disabled: Boolean(group?.allowedWorkspaceIds.length && !group.allowedWorkspaceIds.includes(workspace.id)),
+  }));
 
   const groupChanged = groupId !== (original.groupId ?? "");
   const assigneeChanged = assigneeId !== (original.assigneeAgentId ?? "");
@@ -873,12 +876,6 @@ function EditTodoModal({
       (membership) => membership.groupId === nextGroup.id && membership.agentId === assigneeId,
     );
     if (!isMember) setAssigneeId("");
-  }
-
-  function toggleWorkspace(id: string) {
-    setWorkspaceIds((current) =>
-      current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id],
-    );
   }
 
   async function save() {
@@ -1014,17 +1011,16 @@ function EditTodoModal({
       </div>
       <div>
         <div className="field-label" id="edit-todo-workspaces">{t("工作区（可多选）")}</div>
-        <CheckboxChoices
+        <MultiChoicePicker
+          variant="tags"
           labelId="edit-todo-workspaces"
+          addLabel={t("选择工作区")}
+          searchLabel={t("搜索工作区")}
           emptyLabel={t("临时工作区")}
           values={workspaceIds}
-          options={Array.from(workspaceOptions, ([value, label]) => ({
-            value,
-            label,
-            disabled: Boolean(group?.allowedWorkspaceIds.length &&
-              !group.allowedWorkspaceIds.includes(value) && !workspaceIds.includes(value)),
-          }))}
-          onToggle={toggleWorkspace}
+          options={workspaceOptions}
+          onChange={setWorkspaceIds}
+          disabled={saving}
         />
         {workspaceConflict ? (
           <div className="step-sub">{t("当前小组的权限未覆盖全部已选工作区。")}</div>

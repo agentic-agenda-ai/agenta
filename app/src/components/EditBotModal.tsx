@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react
 import { t } from "../lib/i18n";
 import type { Agent, BotBinding, BotRoute, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
 import { useApp } from "../state";
-import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
-import { TodoCommandLabel } from "./TodoCommandsSettings";
+import { ChoiceSelect } from "./ChoiceControls";
+import { MultiChoicePicker } from "./MultiChoicePicker";
+import { todoCommandActionLabel } from "./TodoCommandsSettings";
 import { Modal } from "./ui";
 
 const authorizationHosts = new Set([
@@ -220,13 +221,6 @@ export function EditBotModal({
     void window.agenta.openExternal(setupUrl).catch(() => setOpenedFailed(true));
   }
 
-  function toggleCommand(id: string, enabled: boolean) {
-    setDisabledByProfile((current) => {
-      const ids = current.get(profileName) ?? boundDisabledIds;
-      return new Map(current).set(profileName, enabled ? ids.filter((value) => value !== id) : [...ids, id]);
-    });
-  }
-
   async function updateBot(bot: BotBinding | null) {
     setSaving(true);
     try {
@@ -405,22 +399,26 @@ export function EditBotModal({
           />
         </div>
       ) : null}
-      {commands.length > 0 ? (
+      {commands.length > 0 || disabledCommandIds.length > 0 ? (
         <section aria-labelledby="bot-todo-commands-title">
-          <h3 className="field-label" id="bot-todo-commands-title">{t("Todo 指令")}</h3>
+          <h3 className="field-label" id="bot-todo-commands-title">{t("已停用的 Todo 指令")}</h3>
           <p className="step-sub">{t("继承全局设置，关闭指令只影响当前 Bot。")}</p>
-          <div className="settings-panel">
-            {commands.map((command) => (
-              <label className="settings-member" key={command.id}>
-                <span className="settings-member-copy"><TodoCommandLabel command={command} /></span>
-                <ToggleSwitch
-                  checked={!disabledCommandIds.includes(command.id)}
-                  onChange={(enabled) => toggleCommand(command.id, enabled)}
-                  disabled={!profileName || setupBusy || saving}
-                />
-              </label>
-            ))}
-          </div>
+          <MultiChoicePicker
+            key={profileName}
+            variant="tags"
+            labelId="bot-todo-commands-title"
+            addLabel={t("停用指令")}
+            searchLabel={t("搜索指令")}
+            emptyLabel={t("全部沿用全局设置")}
+            values={disabledCommandIds}
+            options={commands.map((command) => ({
+              value: command.id,
+              label: command.trigger,
+              description: [todoCommandActionLabel(command.action), ...command.aliases].join(" · "),
+            }))}
+            onChange={(ids) => setDisabledByProfile((current) => new Map(current).set(profileName, ids))}
+            disabled={!profileName || setupBusy || saving}
+          />
         </section>
       ) : null}
       <details className="bot-advanced">

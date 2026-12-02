@@ -12,11 +12,15 @@ const commandPresets: Record<InputCommand["action"], { label: string; triggers: 
   start: { label: "创建并开始", triggers: ["/do", "/start", "/run"] },
 };
 
-export function TodoCommandLabel({ command }: { command: InputCommand }) {
+export function todoCommandActionLabel(action: InputCommand["action"]) {
+  return t(commandPresets[action].label);
+}
+
+function TodoCommandLabel({ command }: { command: InputCommand }) {
   return (
     <span className="settings-row-info">
       <strong><code>{command.trigger}</code></strong>
-      <span className="settings-row-meta">{t(commandPresets[command.action].label)}</span>
+      <span className="settings-row-meta">{todoCommandActionLabel(command.action)}</span>
       {command.aliases.length > 0 ? (
         <span className="settings-row-meta">{t("别名")} · {command.aliases.join(" · ")}</span>
       ) : null}

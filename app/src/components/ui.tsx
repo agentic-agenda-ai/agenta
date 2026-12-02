@@ -39,7 +39,7 @@ export function Modal({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (
-        event.key === "Escape" && !event.defaultPrevented &&
+        event.key === "Escape" && !event.defaultPrevented && !event.isComposing &&
         !document.querySelector(":is(.choice-select:open, .choice-popover:popover-open)")
       ) {
         onClose();
