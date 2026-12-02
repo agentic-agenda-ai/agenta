@@ -3033,12 +3033,14 @@ label.field-label {
 
 .settings-page-scroll {
   padding: 32px clamp(20px, 5vw, 72px) 44px;
+  scrollbar-gutter: stable both-edges;
 }
 
 .settings-page-content {
   display: grid;
   gap: 25px;
   width: min(100%, 800px);
+  margin-inline: auto;
 }
 
 .settings-heading {
