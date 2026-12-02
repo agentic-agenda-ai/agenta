@@ -25,6 +25,16 @@ const filters = [
 type InboxFilter = (typeof filters)[number]["id"];
 type InboxAction = "read" | "unread" | "archive" | "restore" | "snooze" | "todo" | "reply";
 
+const actionAppearance: Record<InboxAction, { label: string; glyph: string }> = {
+  read: { label: "标记已读", glyph: "✓" },
+  unread: { label: "标记未读", glyph: "" },
+  archive: { label: "归档", glyph: "↓" },
+  restore: { label: "移回收件箱", glyph: "↑" },
+  snooze: { label: "稍后", glyph: "" },
+  todo: { label: "转为 Todo", glyph: "+" },
+  reply: { label: "回复", glyph: "" },
+};
+
 const actionFeedback: Record<InboxAction, string> = {
   read: "已标记已读",
   unread: "已标记未读",
@@ -39,36 +49,41 @@ function InboxActions({
   item,
   onAction,
   onReply,
+  compact = false,
 }: {
   item: InboxItem;
   onAction: (item: InboxItem, action: InboxAction) => void;
   onReply: (item: InboxItem) => void;
+  compact?: boolean;
 }) {
   const section = inboxSection(item);
-  const unread = item.status === "unread";
+  const actions: InboxAction[] = [];
+  if (item.status !== "replied" && item.source.kind === "lark") actions.push("reply");
+  if (item.status === "unread") actions.push("read");
+  if (item.status === "read") actions.push("unread");
+  if (section === "pending" && item.status !== "snoozed") actions.push("snooze");
+  actions.push(section === "archive" ? "restore" : "archive");
+  if (!item.todoId && item.status !== "converted") actions.push("todo");
+
   return (
     <div className="inbox-actions" role="group" aria-label={item.title + t("的操作")}>
-      {item.status !== "replied" && item.source.kind === "lark" ? (
-        <button type="button" onClick={() => onReply(item)}>{t("回复")}</button>
-      ) : null}
-      {unread || item.status === "read" ? (
-        <button type="button" onClick={() => onAction(item, unread ? "read" : "unread")}>
-          {t(unread ? "标记已读" : "标记未读")}
-        </button>
-      ) : null}
-      {section === "pending" && item.status !== "snoozed" ? (
-        <button type="button" onClick={() => onAction(item, "snooze")}>{t("稍后")}</button>
-      ) : null}
-      {section === "archive" ? (
-        <button type="button" onClick={() => onAction(item, "restore")}>{t("移回收件箱")}</button>
-      ) : (
-        <button type="button" onClick={() => onAction(item, "archive")}>{t("归档")}</button>
-      )}
-      {!item.todoId && item.status !== "converted" ? (
-        <button type="button" className="primary" onClick={() => onAction(item, "todo")}>
-          {t("转为 Todo")}
-        </button>
-      ) : null}
+      {actions.map((action) => {
+        const { label, glyph } = actionAppearance[action];
+        return (
+          <button
+            key={action}
+            type="button"
+            className={action === "todo" ? "primary" : undefined}
+            aria-label={compact ? t(label) : undefined}
+            title={compact ? t(label) : undefined}
+            onClick={() => action === "reply" ? onReply(item) : onAction(item, action)}
+          >
+            {compact ? (
+              <span className="inbox-action-icon" data-action={action} aria-hidden="true">{glyph}</span>
+            ) : t(label)}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -256,11 +271,15 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
                       <span className="inbox-subject">{item.title}</span>
                       {preview ? <span className="inbox-preview"> — {preview}</span> : null}
                     </span>
-                    {outcome ? <span className="inbox-outcome">{t(outcome)}</span> : null}
-                    <time className="inbox-row-time" dateTime={item.receivedAt}>{relativeTime(item.receivedAt)}</time>
+                    <span className="inbox-row-meta">
+                      <span className="inbox-outcome">{outcome && t(outcome)}</span>
+                      <time className="inbox-row-time" dateTime={item.receivedAt} title={dateTime(item.receivedAt)}>
+                        {relativeTime(item.receivedAt)}
+                      </time>
+                    </span>
                   </button>
                   <div className="inbox-row-end">
-                    <InboxActions item={item} onAction={act} onReply={openReply} />
+                    <InboxActions item={item} onAction={act} onReply={openReply} compact />
                   </div>
                 </div>
               );

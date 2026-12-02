@@ -3121,8 +3121,7 @@ label.field-label {
   font-weight: 600;
 }
 
-.inbox-filter-count,
-.inbox-outcome {
+.inbox-filter-count {
   display: inline-block;
   flex: none;
   padding: 1px 6px;
@@ -3150,7 +3149,7 @@ label.field-label {
 .inbox-item {
   flex: none;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
   min-height: 40px;
   border-bottom: 1px solid var(--border);
@@ -3166,6 +3165,7 @@ label.field-label {
 }
 
 .inbox-message-trigger {
+  grid-area: 1 / 1;
   position: relative;
   align-self: stretch;
   display: flex;
@@ -3233,29 +3233,56 @@ label.field-label {
 }
 
 .inbox-preview,
-.inbox-row-time {
+.inbox-row-meta {
   color: var(--muted);
 }
 
+.inbox-row-meta {
+  flex: 0 0 13.25rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 5.2rem;
+  align-items: center;
+  gap: 12px;
+  font-size: 0.88rem;
+  text-align: end;
+}
+
+:root[lang="en"] .inbox-row-meta {
+  flex-basis: 15.5rem;
+  grid-template-columns: minmax(0, 1fr) 6.5rem;
+}
+
+.inbox-outcome,
 .inbox-row-time {
-  display: none;
-  flex: none;
-  font-size: 0.92rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.inbox-row-end {
-  padding-right: 16px;
+.inbox-outcome {
+  color: var(--text-subtle);
 }
 
-@media (hover: hover) {
-  .inbox-item:not(:hover):not(:focus-within) .inbox-row-end {
-    display: none;
-  }
+.inbox-row-time {
+  font-variant-numeric: tabular-nums;
+}
 
-  .inbox-item:not(:hover):not(:focus-within) .inbox-row-time {
-    display: block;
-  }
+.inbox-row-end {
+  grid-area: 1 / 1;
+  position: relative;
+  justify-self: end;
+  margin-inline-end: 24px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.inbox-item:is(:hover, :focus-within) .inbox-row-end {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.inbox-item:is(:hover, :focus-within) .inbox-row-meta {
+  visibility: hidden;
 }
 
 .inbox-actions {
@@ -3294,6 +3321,111 @@ label.field-label {
 .inbox-actions button.primary:hover,
 .inbox-actions button.primary:focus-visible {
   background: var(--accent-hover);
+}
+
+.inbox-row-end .inbox-actions button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+
+.inbox-row-end .inbox-actions button.primary {
+  background: none;
+  border-color: transparent;
+  color: var(--text-accent);
+}
+
+.inbox-row-end .inbox-actions button.primary:is(:hover, :focus-visible) {
+  background: var(--accent-soft);
+}
+
+.inbox-action-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.inbox-action-icon[data-action="reply"]::before,
+.inbox-action-icon[data-action="reply"]::after {
+  content: "";
+  position: absolute;
+}
+
+.inbox-action-icon[data-action="reply"]::before {
+  inset: 6px 1px 1px 2px;
+  border-top: 1px solid currentColor;
+  border-right: 1px solid currentColor;
+  border-top-right-radius: 6px;
+}
+
+.inbox-action-icon[data-action="reply"]::after {
+  top: 4px;
+  left: 2px;
+  width: 5px;
+  height: 5px;
+  border-left: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(45deg);
+}
+
+.inbox-action-icon[data-action="todo"] {
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  font-size: 13px;
+}
+
+.inbox-action-icon:is([data-action="archive"], [data-action="restore"]) {
+  height: 16px;
+  padding-bottom: 4px;
+  font-size: 13px;
+}
+
+.inbox-action-icon:is([data-action="archive"], [data-action="restore"])::after {
+  content: "";
+  position: absolute;
+  inset: auto 1px 0;
+  height: 4px;
+  border: 1px solid currentColor;
+  border-top: 0;
+  border-radius: 0 0 2px 2px;
+}
+
+.inbox-action-icon[data-action="snooze"] {
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+
+.inbox-action-icon[data-action="snooze"]::after {
+  content: "";
+  width: 4px;
+  height: 5px;
+  margin: -3px 0 0 3px;
+  border-left: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+}
+
+.inbox-action-icon[data-action="unread"] {
+  height: 11px;
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.inbox-action-icon[data-action="unread"]::after {
+  content: "";
+  position: absolute;
+  top: -5px;
+  width: 9px;
+  height: 9px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(45deg);
 }
 
 .inbox-detail-toolbar {
