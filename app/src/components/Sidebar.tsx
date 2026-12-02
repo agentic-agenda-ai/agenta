@@ -1,5 +1,6 @@
 import { t } from "../lib/i18n";
 import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { temporaryWorkspaceId } from "../lib/todos";
 import type { Bootstrap } from "../protocol";
 import type { TodoShortcut, View } from "../types";
 
@@ -194,6 +195,14 @@ export function Sidebar({
                 </button>
               </header>
               <div className="side-links">
+                {kind === "workspace" ? (
+                  <SideLink
+                    label={t("临时工作区")}
+                    icon={icon}
+                    active={view === "all" && scope?.kind === kind && scope.id === temporaryWorkspaceId}
+                    onClick={() => onShortcut({ kind, id: temporaryWorkspaceId })}
+                  />
+                ) : null}
                 {ordered.map((entry) => (
                   <SidebarEntry
                     key={entry.id}

@@ -36,7 +36,7 @@ impl WorktreeManager {
         session_id: &str,
     ) -> Result<WorktreeInfo> {
         let Some(workspace) = workspace else {
-            let path = self.root.join("scratch").join(short_id(session_id));
+            let path = self.root.join("scratch").join(session_id);
             tokio::fs::create_dir_all(&path).await?;
             return Ok(WorktreeInfo {
                 path: path.to_string_lossy().to_string(),

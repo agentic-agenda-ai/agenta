@@ -2,6 +2,8 @@ import type { Session, Todo, TodoStatus } from "../protocol";
 import type { TodoFilters } from "../types";
 import { isToday } from "./format";
 
+export const temporaryWorkspaceId = "__temporary_workspace__";
+
 export const todoStages: TodoStatus[] = [
   "unscheduled",
   "ready",
@@ -38,12 +40,17 @@ export function pendingApprovalsByTodo(sessions: Session[]): Map<string, Session
   return pending;
 }
 
+export function matchesWorkspace(todo: Todo, workspaceId: string): boolean {
+  if (workspaceId === temporaryWorkspaceId) return todo.workspaceIds.length === 0;
+  return !workspaceId || todo.workspaceIds.includes(workspaceId);
+}
+
 export function filterTodos(todos: Todo[], filters: TodoFilters, search: string): Todo[] {
   const query = search.trim().toLowerCase();
   return todos.filter((todo) =>
     (!filters.status || todo.status === filters.status) &&
     (!filters.today || isToday(todo.dueAt)) &&
-    (!filters.workspaceId || todo.workspaceIds.includes(filters.workspaceId)) &&
+    matchesWorkspace(todo, filters.workspaceId) &&
     (!filters.groupId || todo.groupId === filters.groupId) &&
     (!filters.tag || todo.tags.includes(filters.tag)) &&
     (!query || todo.title.toLowerCase().includes(query) ||

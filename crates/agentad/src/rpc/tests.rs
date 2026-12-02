@@ -341,6 +341,108 @@ async fn todo_launch_resolves_the_saved_group_assignee_and_workspace() {
 }
 
 #[tokio::test]
+async fn temporary_workspaces_keep_sessions_away_from_the_default_project() {
+    let state = fixture().await;
+    let default = workspace(&state, "default").await;
+    let (group, _) = team(&state, "lead", vec![default.id.clone()]).await;
+    dispatch(
+        &state,
+        "settings.update",
+        Some(json!({
+            "defaultGroupId": group.id,
+            "defaultAgentId": group.lead_agent_id,
+            "defaultWorkspaceId": default.id
+        })),
+    )
+    .await
+    .unwrap();
+
+    let create = |params| dispatch(&state, "todo.create", Some(params));
+    let todo = create(json!({"title": "临时任务", "temporaryWorkspace": true, "workspaceIds": []}))
+        .await
+        .unwrap();
+    let id = todo["id"].as_str().unwrap();
+    assert_eq!(todo["temporaryWorkspace"], true);
+    let unsaved = serde_json::from_value::<Todo>(todo.clone()).unwrap();
+    assert!(
+        state
+            .store
+            .get_todo(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .temporary_workspace
+    );
+
+    let first = launch(&state, json!({"todoId": id})).await.unwrap();
+    let second = launch(&state, json!({"todoId": id})).await.unwrap();
+    for session in [&first, &second] {
+        let scratch = state.worktrees.root().join("scratch").join(&session.id);
+        assert_eq!(session.workspace_id, None);
+        assert_eq!(session.branch, None);
+        assert_eq!(session.group_id.as_deref(), Some(group.id.as_str()));
+        assert_eq!(session.worktree_path.as_deref(), scratch.to_str());
+        assert!(scratch.is_dir());
+    }
+    assert_ne!(first.worktree_path, second.worktree_path);
+
+    let mut old_row = serde_json::to_value(&unsaved).unwrap();
+    old_row
+        .as_object_mut()
+        .unwrap()
+        .remove("temporaryWorkspace");
+    assert!(
+        !serde_json::from_value::<Todo>(old_row)
+            .unwrap()
+            .temporary_workspace
+    );
+    let legacy = create(json!({"title": "未显式选临时工作区的旧任务"}))
+        .await
+        .unwrap();
+    let inherited = launch(&state, json!({"todoId": legacy["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(inherited.workspace_id.as_deref(), Some(default.id.as_str()));
+
+    let standalone = launch(&state, json!({"temporaryWorkspace": true}))
+        .await
+        .unwrap();
+    assert_eq!(standalone.workspace_id, None);
+    let scratch = state.home.join("scratch").join(&standalone.id);
+    assert_eq!(standalone.worktree_path.as_deref(), scratch.to_str());
+    assert!(scratch.is_dir());
+    let promoted = service::promote_session(&state.store, &standalone.id)
+        .await
+        .unwrap();
+    assert!(promoted.temporary_workspace);
+    assert!(promoted.workspace_ids.is_empty());
+
+    let conflicting = launch(
+        &state,
+        json!({"temporaryWorkspace": true, "workspaceId": default.id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflicting.code, -32602);
+    let invalid_todo = create(json!({
+        "title": "有项目的临时任务", "temporaryWorkspace": true, "workspaceIds": [default.id]
+    }))
+    .await;
+    assert!(invalid_todo.is_err());
+    let moved = dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": id, "workspaceIds": [default.id]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(moved["temporaryWorkspace"], false);
+    let linked = launch(&state, json!({"todoId": id})).await.unwrap();
+    assert_eq!(linked.workspace_id.as_deref(), Some(default.id.as_str()));
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn restricted_groups_validate_explicit_saved_default_and_cwd_workspaces() {
     let state = fixture().await;
     let allowed = workspace(&state, "allowed").await;

@@ -5,4 +5,4 @@ import type { Quadrant } from "./Quadrant";
 import type { SourceRef } from "./SourceRef";
 import type { TodoStatus } from "./TodoStatus";
 
-export type Todo = { id: string, title: string, description: string, doneWhen: string, status: TodoStatus, priority: Priority, quadrant: Quadrant, dueAt: string | null, groupId: string | null, assigneeAgentId: string | null, workspaceIds: Array<string>, source: SourceRef | null, tags: Array<string>, parentId: string | null, needsMeReason: string | null, progress: number, plan: Array<PlanStep>, createdAt: string, updatedAt: string, completedAt: string | null, };
+export type Todo = { id: string, title: string, description: string, doneWhen: string, status: TodoStatus, priority: Priority, quadrant: Quadrant, dueAt: string | null, groupId: string | null, assigneeAgentId: string | null, workspaceIds: Array<string>, temporaryWorkspace: boolean, source: SourceRef | null, tags: Array<string>, parentId: string | null, needsMeReason: string | null, progress: number, plan: Array<PlanStep>, createdAt: string, updatedAt: string, completedAt: string | null, };

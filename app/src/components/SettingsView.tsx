@@ -203,14 +203,14 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                 <div className="setting-choice-row">
                   <div className="setting-copy">
                     <div className="field-label" id="settings-default-workspace-label">{t("默认工作区")}</div>
-                    <p id="settings-default-workspace-help">{t("新建 Todo 时预选。会话未指定执行目录时也会优先使用。")}</p>
+                    <p id="settings-default-workspace-help">{t("全局新建 Todo 时预选，也用于沿用默认工作区的会话。")}</p>
                   </div>
                   <ChoiceSelect
                     aria-labelledby="settings-default-workspace-label"
                     aria-describedby="settings-default-workspace-help"
                     value={defaultWorkspaceId}
                     options={[
-                      { value: "", label: t("未设置") },
+                      { value: "", label: t("临时工作区") },
                       ...(bootstrap?.workspaces ?? []).map((workspace) => ({
                         value: workspace.id,
                         label: workspace.name,

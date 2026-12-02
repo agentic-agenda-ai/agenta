@@ -2,7 +2,7 @@ import { t } from "../lib/i18n";
 import type { Bootstrap } from "../protocol";
 import type { TodoFilters as Filters, TodoShortcut } from "../types";
 import { todoStatusLabel } from "../lib/format";
-import { emptyTodoFilters, todoStages } from "../lib/todos";
+import { emptyTodoFilters, temporaryWorkspaceId, todoStages } from "../lib/todos";
 import { ChoiceSelect } from "./ChoiceControls";
 
 export function TodoFilters({
@@ -18,7 +18,10 @@ export function TodoFilters({
 }) {
   const tags = [...new Set(bootstrap.todos.flatMap((todo) => todo.tags).filter(Boolean))].sort();
   const scopes = [
-    { kind: "workspace", field: "workspaceId", label: t("工作区"), allLabel: t("所有工作区"), entries: bootstrap.workspaces },
+    {
+      kind: "workspace", field: "workspaceId", label: t("工作区"), allLabel: t("所有工作区"),
+      entries: [{ id: temporaryWorkspaceId, name: t("临时工作区") }, ...bootstrap.workspaces],
+    },
     { kind: "group", field: "groupId", label: t("小组"), allLabel: t("所有小组"), entries: bootstrap.groups },
   ] as const;
   const hasActiveFilters = Object.values(filters).some(Boolean);

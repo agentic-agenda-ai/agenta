@@ -110,6 +110,7 @@ export function TodoDetail({
   const lead = bootstrap?.agents.find((entry) => entry.id === group?.leadAgentId);
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
+  const temporaryWorkspace = todo.workspaceIds.length === 0;
   const pending = activeSession?.pendingApproval;
   const otherApproval = currentSessions.find((session) => session.id !== activeSessionId && session.pendingApproval);
 
@@ -190,7 +191,7 @@ export function TodoDetail({
     if (creating || sending || connection !== "online") return;
     setCreating(true);
     try {
-      const session = await rpc<Session>("session.create", { todoId: todo.id });
+      const session = await rpc<Session>("session.create", { todoId: todo.id, temporaryWorkspace });
       if (mounted.current) showCurrentConversation(session.id, true);
       toast(t("会话已创建"), "success");
       await refresh();
@@ -210,6 +211,7 @@ export function TodoDetail({
       if (!session) {
         const created = await rpc<Session>("session.create", {
           todoId: todo.id,
+          temporaryWorkspace,
           initialPrompt: value,
         });
         if (mounted.current) {
@@ -490,7 +492,7 @@ export function TodoDetail({
                 <span className="k">{t("执行 Agent")}</span>
                 <span>{assignee?.name ?? lead?.name ?? t("启动时使用默认 Agent")}</span>
                 <span className="k">{t("工作区")}</span>
-                <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("未关联工作区")}</span>
+                <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("临时工作区")}</span>
                 <span className="k">{t("来源")}</span>
                 <span>{sourceLabel(todo.source)}</span>
                 <span className="k">{t("创建时间")}</span>
@@ -903,6 +905,7 @@ function EditTodoModal({
               ...workspaceIds.filter((id) => !original.workspaceIds.includes(id)),
             ]
           : null,
+        temporaryWorkspace: workspaceIdsChanged ? workspaceIds.length === 0 : null,
         needsMeReason: null,
         clearNeedsMe: null,
         progress: null,
@@ -1013,6 +1016,7 @@ function EditTodoModal({
         <div className="field-label" id="edit-todo-workspaces">{t("工作区（可多选）")}</div>
         <CheckboxChoices
           labelId="edit-todo-workspaces"
+          emptyLabel={t("临时工作区")}
           values={workspaceIds}
           options={Array.from(workspaceOptions, ([value, label]) => ({
             value,
@@ -1024,8 +1028,6 @@ function EditTodoModal({
         />
         {workspaceConflict ? (
           <div className="step-sub">{t("当前小组的权限未覆盖全部已选工作区。")}</div>
-        ) : workspaceIds.length === 0 ? (
-          <div className="step-sub">{t("使用默认工作目录。")}</div>
         ) : null}
       </div>
     </Modal>

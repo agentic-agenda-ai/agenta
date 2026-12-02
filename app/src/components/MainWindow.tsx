@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoShortcut, View } from "../types";
-import { emptyTodoFilters, filterTodos, pendingApprovalsByTodo } from "../lib/todos";
+import { emptyTodoFilters, filterTodos, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
 import { Sidebar } from "./Sidebar";
 import { TodoFilters } from "./TodoFilters";
 import { TodoList } from "./TodoList";
@@ -73,13 +73,16 @@ export function MainWindow() {
   const workspaceScope = selectedScope?.kind === "workspace"
     ? bootstrap?.workspaces.find((workspace) => workspace.id === selectedScope.id)
     : undefined;
+  const workspaceScopeId = selectedScope?.kind === "workspace" && selectedScope.id === temporaryWorkspaceId
+    ? temporaryWorkspaceId
+    : workspaceScope?.id;
   const groupScope = selectedScope?.kind === "group"
     ? bootstrap?.groups.find((group) => group.id === selectedScope.id)
     : undefined;
-  const scope = workspaceScope || groupScope ? selectedScope : null;
+  const scope = workspaceScopeId || groupScope ? selectedScope : null;
   const scopedFilters = {
     ...filters,
-    workspaceId: workspaceScope?.id ?? filters.workspaceId,
+    workspaceId: workspaceScopeId ?? filters.workspaceId,
     groupId: groupScope?.id ?? filters.groupId,
   };
   const todoView = view === "all" || view === "needs_me";
@@ -159,7 +162,10 @@ export function MainWindow() {
   if (!bootstrap) return null;
 
   const defaultGroup = bootstrap.groups.find((group) => group.id === workspaceScope?.defaultGroupId);
-  const todoTitle = view === "needs_me" ? t("需要我") : workspaceScope?.name ?? groupScope?.name ?? t("全部 Todo");
+  const scopeTitle = workspaceScopeId === temporaryWorkspaceId
+    ? t("临时工作区")
+    : workspaceScope?.name ?? groupScope?.name;
+  const todoTitle = view === "needs_me" ? t("需要我") : scopeTitle ?? t("全部 Todo");
 
   function navigate(next: View) {
     setRetainedApprovalTodo(null);
@@ -174,7 +180,7 @@ export function MainWindow() {
     navigate("all");
     setSelectedScope(shortcut);
     const scopedTodos = allTodos.filter((todo) => shortcut.kind === "workspace"
-      ? todo.workspaceIds.includes(shortcut.id)
+      ? matchesWorkspace(todo, shortcut.id)
       : todo.groupId === shortcut.id);
     setSelectedTodoId((current) => {
       if (scopedTodos.some((todo) => todo.id === current)) return current;
@@ -225,7 +231,7 @@ export function MainWindow() {
     setLayout("list");
     setSearch("");
     if (!todoView ||
-        (workspaceScope && !todo.workspaceIds.includes(workspaceScope.id)) ||
+        (workspaceScopeId && !matchesWorkspace(todo, workspaceScopeId)) ||
         (groupScope && todo.groupId !== groupScope.id)) {
       setSelectedScope(null);
     }
@@ -431,7 +437,7 @@ export function MainWindow() {
             <QuickCapture
               mode={captureMode}
               workspaceId={captureMode === "todo" && todoView ? scopedFilters.workspaceId : undefined}
-              groupId={captureMode === "todo" && todoView && !workspaceScope ? scopedFilters.groupId || undefined : undefined}
+              groupId={captureMode === "todo" && todoView && !workspaceScopeId ? scopedFilters.groupId || undefined : undefined}
               onClose={() => setCaptureMode(null)}
               onCreated={openCreatedTodo}
               onOpenSessions={openStandaloneSessions}

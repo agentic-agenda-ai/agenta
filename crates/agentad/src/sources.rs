@@ -41,6 +41,7 @@ async fn start_lark_todo(state: &AppState, todo: &Todo) {
         agent_id: None,
         group_id: None,
         workspace_id: None,
+        temporary_workspace: None,
         cwd: None,
         title: None,
         initial_prompt: None,

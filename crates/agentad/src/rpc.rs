@@ -1329,25 +1329,37 @@ pub(crate) async fn create_session(
     let membership_id = membership.map(|membership| membership.id.clone());
     merge_skill_grants(&mut agent, group.as_ref(), membership);
 
-    let saved_workspace_id = params
-        .workspace_id
-        .as_deref()
-        .or_else(|| todo.as_ref()?.workspace_ids.first().map(String::as_str));
-    let default_workspace_id = settings.default_workspace_id.as_deref().filter(|id| {
-        // An unbound Todo can run in scratch when its group cannot use the default.
-        todo.is_none()
-            || group
-                .as_ref()
-                .is_none_or(|group| group.allows_workspace(id))
+    let temporary_workspace = params.temporary_workspace.unwrap_or_else(|| {
+        params.workspace_id.is_none()
+            && params.cwd.is_none()
+            && todo.as_ref().is_some_and(|todo| todo.temporary_workspace)
     });
-    let (workspace, cwd_override) = resolve_session_workspace(
-        state,
-        group.as_ref(),
-        saved_workspace_id,
-        default_workspace_id,
-        params.cwd,
-    )
-    .await?;
+    let (workspace, cwd_override) = if temporary_workspace {
+        if params.workspace_id.is_some() || params.cwd.is_some() {
+            return Err(invalid_params("临时工作区不能同时指定工作目录"));
+        }
+        (None, None)
+    } else {
+        let saved_workspace_id = params
+            .workspace_id
+            .as_deref()
+            .or_else(|| todo.as_ref()?.workspace_ids.first().map(String::as_str));
+        let default_workspace_id = settings.default_workspace_id.as_deref().filter(|id| {
+            // An unbound Todo can run in scratch when its group cannot use the default.
+            todo.is_none()
+                || group
+                    .as_ref()
+                    .is_none_or(|group| group.allows_workspace(id))
+        });
+        resolve_session_workspace(
+            state,
+            group.as_ref(),
+            saved_workspace_id,
+            default_workspace_id,
+            params.cwd,
+        )
+        .await?
+    };
     let session_id = new_id();
     let worktree = if cwd_override.is_none() && todo.is_some() {
         state

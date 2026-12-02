@@ -5,7 +5,7 @@ import { useApp } from "../state";
 import { dueLabel, quadrantLabel } from "../lib/format";
 import { matchInputCommand, suggestInputCommands } from "../lib/inputCommands";
 import { interfaceLanguage } from "../lib/preferences";
-import { summarizeTodoTitle } from "../lib/todos";
+import { summarizeTodoTitle, temporaryWorkspaceId } from "../lib/todos";
 import { ChoiceSelect } from "./ChoiceControls";
 
 function stripPrefix(text: string): string {
@@ -83,7 +83,7 @@ export function QuickCapture({
   const [doneWhenEdited, setDoneWhenEdited] = useState(false);
   const [workspaceChoice, setWorkspaceChoice] = useState<string | null>(initialWorkspaceId || null);
   const [groupChoice, setGroupChoice] = useState(initialGroupId);
-  const [triage, setTriage] = useState<{ text: string; workspaceId: string; suggestion: TriageSuggestion } | null>(null);
+  const [triage, setTriage] = useState<{ text: string; workspaceId: string | null; suggestion: TriageSuggestion } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [showCommands, setShowCommands] = useState(false);
   const [activeCommand, setActiveCommand] = useState(0);
@@ -118,7 +118,9 @@ export function QuickCapture({
   const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
   const inheritedWorkspace = !sendToInbox && defaultDirectory &&
     (!chosenGroupInfo || allowsWorkspace(chosenGroupInfo, defaultDirectory.id)) ? defaultDirectory : undefined;
-  const workspaceId = workspaceChoice ?? inferredWorkspace?.id ?? inheritedWorkspace?.id ?? "";
+  const selectedWorkspaceId = workspaceChoice ?? inferredWorkspace?.id ?? inheritedWorkspace?.id ?? temporaryWorkspaceId;
+  const temporaryWorkspace = selectedWorkspaceId === temporaryWorkspaceId;
+  const workspaceId = temporaryWorkspace ? null : selectedWorkspaceId;
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
   const canUseWorkspace = (group: (typeof groups)[number]) =>
     !workspaceId || allowsWorkspace(group, workspaceId);
@@ -161,7 +163,7 @@ export function QuickCapture({
     let cancelled = false;
     const handle = window.setTimeout(async () => {
       try {
-        const result = await rpc<TriageSuggestion>("router.suggest", { text: triageText, workspaceId: workspaceId || null });
+        const result = await rpc<TriageSuggestion>("router.suggest", { text: triageText, workspaceId });
         if (!cancelled) setTriage({ text: triageText, workspaceId, suggestion: result });
       } catch {
         // RPC failures are shown by useApp.
@@ -214,7 +216,7 @@ export function QuickCapture({
     try {
       const kind = manualTodo ? "manual" : "capture";
       if (sendToInbox) {
-        const params: CaptureInboxParams = { text: todoContent, workspaceId: workspaceId || null, kind };
+        const params: CaptureInboxParams = { text: todoContent, workspaceId, kind };
         await rpc("inbox.capture", params);
         toast(t("已放入收件箱"), "success");
         resetDraft();
@@ -224,7 +226,8 @@ export function QuickCapture({
       if (chat) {
         const session = await rpc<Session>("session.create", {
           title: strippedText || t("新会话"),
-          workspaceId: workspaceId || null,
+          workspaceId,
+          temporaryWorkspace,
           initialPrompt: strippedText || null,
         });
         resetDraft();
@@ -242,6 +245,7 @@ export function QuickCapture({
         groupId,
         assigneeAgentId: null,
         workspaceIds: workspaceId ? [workspaceId] : [],
+        temporaryWorkspace,
         source: {
           kind,
           label: manualTodo ? "手动" : "快速录入",
@@ -364,10 +368,10 @@ export function QuickCapture({
             <label htmlFor="capture-workspace" className="field-label">{t("工作区")}</label>
             <ChoiceSelect
               id="capture-workspace"
-              value={workspaceId}
+              value={selectedWorkspaceId}
               disabled={submitting}
               options={[
-                { value: "", label: t("不关联工作区") },
+                { value: temporaryWorkspaceId, label: t("临时工作区") },
                 ...workspaces.map((entry) => ({
                   value: entry.id,
                   label: entry.id === defaultDirectory?.id ? t("默认工作区 · {0}", entry.name) : entry.name,

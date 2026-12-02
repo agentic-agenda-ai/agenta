@@ -537,6 +537,9 @@ pub struct Todo {
     #[ts(skip)]
     pub assignee_is_explicit: bool,
     pub workspace_ids: Vec<Id>,
+    // An explicit choice to launch in scratch even when a default project exists.
+    #[serde(default)]
+    pub temporary_workspace: bool,
     pub source: Option<SourceRef>,
     pub tags: Vec<String>,
     pub parent_id: Option<Id>,
@@ -564,6 +567,7 @@ impl Todo {
             assignee_agent_id: None,
             assignee_is_explicit: false,
             workspace_ids: Vec::new(),
+            temporary_workspace: false,
             source: None,
             tags: Vec::new(),
             parent_id: None,
@@ -980,6 +984,8 @@ pub struct CreateTodoParams {
     pub group_id: Option<Id>,
     pub assignee_agent_id: Option<Id>,
     pub workspace_ids: Option<Vec<Id>>,
+    #[ts(optional = nullable)]
+    pub temporary_workspace: Option<bool>,
     pub source: Option<SourceRef>,
     pub tags: Option<Vec<String>>,
     pub parent_id: Option<Id>,
@@ -1003,6 +1009,8 @@ pub struct UpdateTodoParams {
     pub assignee_agent_id: Option<Id>,
     pub clear_assignee: Option<bool>,
     pub workspace_ids: Option<Vec<Id>>,
+    #[ts(optional = nullable)]
+    pub temporary_workspace: Option<bool>,
     pub needs_me_reason: Option<String>,
     pub clear_needs_me: Option<bool>,
     pub progress: Option<i32>,
@@ -1018,6 +1026,8 @@ pub struct CreateSessionParams {
     pub agent_id: Option<Id>,
     pub group_id: Option<Id>,
     pub workspace_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub temporary_workspace: Option<bool>,
     pub cwd: Option<String>,
     pub title: Option<String>,
     /// First user message. When present it replaces the generated Todo prompt,

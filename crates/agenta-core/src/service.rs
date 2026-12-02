@@ -236,6 +236,26 @@ async fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
     }
 }
 
+fn set_todo_workspace(
+    todo: &mut Todo,
+    workspace_ids: Option<Vec<String>>,
+    temporary_workspace: Option<bool>,
+) -> Result<()> {
+    if let Some(ids) = workspace_ids {
+        todo.workspace_ids = ids;
+        if !todo.workspace_ids.is_empty() {
+            todo.temporary_workspace = false;
+        }
+    }
+    if let Some(temporary) = temporary_workspace {
+        todo.temporary_workspace = temporary;
+    }
+    if todo.temporary_workspace && !todo.workspace_ids.is_empty() {
+        return Err(anyhow!("临时工作区不能同时关联项目目录"));
+    }
+    Ok(())
+}
+
 pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo> {
     let title = params.title.trim();
     if title.is_empty() {
@@ -264,7 +284,7 @@ pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo
             None
         }
     });
-    todo.workspace_ids = params.workspace_ids.unwrap_or_default();
+    set_todo_workspace(&mut todo, params.workspace_ids, params.temporary_workspace)?;
     todo.source = params.source;
     todo.tags = params.tags.unwrap_or_default();
     todo.parent_id = params.parent_id;
@@ -364,6 +384,7 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
             group_id: session.group_id.clone(),
             assignee_agent_id: Some(session.agent_id.clone()),
             workspace_ids: session.workspace_id.clone().map(|id| vec![id]),
+            temporary_workspace: Some(session.workspace_id.is_none()),
             source: None,
             tags: Some(vec!["会话升级".to_string()]),
             parent_id: None,
@@ -431,9 +452,7 @@ pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo
         }
         todo.assignee_agent_id = Some(agent_id);
     }
-    if let Some(workspace_ids) = params.workspace_ids {
-        todo.workspace_ids = workspace_ids;
-    }
+    set_todo_workspace(&mut todo, params.workspace_ids, params.temporary_workspace)?;
     if params.clear_needs_me.unwrap_or(false) {
         todo.needs_me_reason = None;
         if todo.status == TodoStatus::NeedsMe {
