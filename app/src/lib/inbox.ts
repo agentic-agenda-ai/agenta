@@ -5,3 +5,13 @@ export function inboxSection(item: InboxItem): "pending" | "processed" | "archiv
   if (item.todoId || item.status === "converted" || item.status === "replied") return "processed";
   return "pending";
 }
+
+export function inboxPreview(item: InboxItem): string {
+  const body = item.body.trim();
+  const title = item.title.trim();
+  if (body === title) return "";
+  if (body.startsWith(`${title}\n`) || body.startsWith(`${title}\r\n`)) {
+    return body.slice(title.length).trimStart();
+  }
+  return body;
+}

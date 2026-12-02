@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import type { InboxItem, InboxStatus, Todo } from "../protocol";
 import { useApp } from "../state";
 import { dateTime, relativeTime, sourceClass, sourceKindLabel, sourceLabel } from "../lib/format";
-import { inboxSection } from "../lib/inbox";
+import { inboxPreview, inboxSection } from "../lib/inbox";
 import { EmptyState, Modal } from "./ui";
 
 const statusLabel: Record<InboxStatus, string> = {
@@ -233,6 +233,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
               const unread = item.status === "unread";
               const platform = t(sourceKindLabel[item.source.kind]);
               const sender = item.sender?.trim();
+              const preview = inboxPreview(item);
               const outcome = item.status === "replied" || item.status === "snoozed"
                 ? statusLabel[item.status]
                 : item.todoId || item.status === "converted" ? statusLabel.converted : null;
@@ -253,7 +254,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
                     </span>
                     <span className="inbox-summary">
                       <span className="inbox-subject">{item.title}</span>
-                      {item.body.trim() ? <span className="inbox-preview"> — {item.body}</span> : null}
+                      {preview ? <span className="inbox-preview"> — {preview}</span> : null}
                     </span>
                     {outcome ? <span className="inbox-outcome">{t(outcome)}</span> : null}
                     <time className="inbox-row-time" dateTime={item.receivedAt}>{relativeTime(item.receivedAt)}</time>
