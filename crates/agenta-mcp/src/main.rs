@@ -142,6 +142,7 @@ impl Bridge {
             "steer_delegation" => self.steer_delegation(&args)?,
             "accept_delegation" => self.accept_delegation(&args)?,
             "link_pull_request" => self.link_pull_request(&args)?,
+            "create_todo" => self.create_todo(&args)?,
             other => {
                 return Err(RpcFailure::Protocol(
                     -32602,
@@ -327,6 +328,22 @@ impl Bridge {
             .unwrap_or("这个任务");
         Ok(format!(
             "已验收「{title}」，并把结论记在当前 Todo 的记忆里。"
+        ))
+    }
+
+    fn create_todo(&self, args: &Value) -> Result<String, RpcFailure> {
+        let title = string_arg(args, "title")?;
+        let mut params = json!({"sessionId": self.session_id, "title": title});
+        if let Some(detail) = args.get("detail").and_then(Value::as_str) {
+            params["detail"] = json!(detail);
+        }
+        if let Some(due) = args.get("due_at").and_then(Value::as_str) {
+            params["dueAt"] = json!(due);
+        }
+        let todo = self.rpc("todo.createFromSession", params)?;
+        let id = todo.get("id").and_then(Value::as_str).unwrap_or("");
+        Ok(format!(
+            "已创建 Todo「{title}」（{id}），和当前 Todo 同一个组。它不会自动开始，等用户安排。"
         ))
     }
 
@@ -667,6 +684,19 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "create_todo",
+            "description": "把工作过程中发现、但不属于当前 Todo 的事记成一个新 Todo，归到当前 Todo 的组里。它不会自动开始，由用户安排。不要用它拆解当前 Todo 的步骤，也不要一次创建很多。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "一句话说清要做什么"},
+                    "detail": {"type": "string", "description": "为什么需要它、从哪里发现的"},
+                    "due_at": {"type": "string", "description": "可选的截止时间，ISO 8601"}
+                },
+                "required": ["title"]
+            }
+        },
+        {
             "name": "accept_delegation",
             "description": "验收一个委派：把子 Todo 标记完成，并把验收结论写进当前 Todo 的记忆。验收前先 check_delegations 看结论。",
             "inputSchema": {
@@ -689,7 +719,7 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         for tool in tools {
             assert!(tool.get("name").and_then(Value::as_str).is_some());
             assert!(tool

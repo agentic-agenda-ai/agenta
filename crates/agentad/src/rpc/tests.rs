@@ -8,6 +8,7 @@ mod delegation;
 mod delivery;
 mod pr;
 mod router;
+mod todo;
 mod watchdog;
 mod weekly;
 

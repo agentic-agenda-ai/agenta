@@ -1527,6 +1527,19 @@ pub struct CreateTodoParams {
     pub parent_id: Option<Id>,
 }
 
+/// A Todo an Agent opened for itself while working on another one. The group
+/// and workspaces are inherited from the session's Todo, so a finding lands
+/// where the work happened instead of in an unassigned pile.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CreateTodoFromSessionParams {
+    pub session_id: Id,
+    pub title: String,
+    pub detail: Option<String>,
+    pub due_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]

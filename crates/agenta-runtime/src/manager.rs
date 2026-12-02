@@ -546,7 +546,8 @@ pub fn agent_tools_hint(is_lead: bool) -> String {
          - cancel_followup：不再需要跟进时取消。\n\
          - remember / recall：把已验证的结论写进长期记忆，或检索此前会话写下的结论。接手 Todo 前先 recall。\n\
          - request_approval：回复飞书、评论 GitHub PR、把 Todo 标记完成这类外部写入，必须先请求用户批准；批准后由 Agenta 执行，并把结果告诉你。\n\
-         - link_pull_request：用 gh 建好 PR 后，把 PR 记在当前 Todo 上；CI 失败、review 要求修改或合并时会回到这段对话。",
+         - link_pull_request：用 gh 建好 PR 后，把 PR 记在当前 Todo 上；CI 失败、review 要求修改或合并时会回到这段对话。\n\
+         - create_todo：发现不属于当前 Todo 的事，记成一个新 Todo 并归到同一个组；它不会自动开始，由用户安排。",
     );
     if is_lead {
         hint.push_str(

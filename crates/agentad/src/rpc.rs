@@ -312,6 +312,10 @@ pub async fn dispatch(
             state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
             to_value(todo)
         }
+        "todo.createFromSession" => {
+            let params: CreateTodoFromSessionParams = parse(params)?;
+            to_value(crate::agent_tools::create_todo(state, params).await?)
+        }
         "todo.update" => {
             let params: UpdateTodoParams = parse(params)?;
             let todo = service::update_todo(&state.store, params)

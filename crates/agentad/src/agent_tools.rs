@@ -10,12 +10,14 @@ use crate::{
 use agenta_core::{actions, automation, memory, routines, service};
 use agenta_protocol::{
     AcceptDelegationParams, Agent, ApprovalAction, CancelFollowupParams, CheckDelegationsParams,
-    DelegateParams, Delegation, DeleteMemoryParams, DeliveryDestination, Group,
+    CreateTodoFromSessionParams, CreateTodoParams, DelegateParams, Delegation, DeleteMemoryParams,
+    DeliveryDestination, Group,
     LinkPullRequestParams,
     ListMemoriesParams, Memory, MemoryScope, PendingAction, PendingActionStatus,
     PullRequestLink, PullRequestReview, PullRequestState, RecallParams, RememberParams,
     RequestApprovalParams, ResolveActionParams, Routine, RpcError, ScheduleFollowupParams,
-    ServerEvent, Session, SteerDelegationParams, Todo, TodoStatus, UpdateTodoParams,
+    ServerEvent, Session, SourceKind, SourceRef, SteerDelegationParams, Todo, TodoStatus,
+    UpdateTodoParams,
 };
 use chrono::{Duration, Utc};
 use serde_json::json;
@@ -233,6 +235,58 @@ fn validate_action(todo: &Todo, action: &ApprovalAction) -> Result<(), RpcError>
         }
     }
     Ok(())
+}
+
+const MAX_AGENT_TODOS: i64 = 5;
+
+/// Opens a Todo for something the Agent found while working. Group and
+/// workspaces follow the current Todo so the new work stays in context.
+pub(crate) async fn create_todo(
+    state: &AppState,
+    params: CreateTodoFromSessionParams,
+) -> Result<Todo, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    let parent = require_todo(&scope)?;
+    let title = params.title.trim();
+    if title.is_empty() {
+        return Err(invalid_params("Todo 标题不能为空"));
+    }
+    // A loop that keeps "finding" work is a real failure mode. The count lives
+    // in the store so a restarted bridge cannot reset it.
+    let created: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM entities WHERE kind='todo'
+         AND json_extract(data,'$.source.kind')='agent'
+         AND json_extract(data,'$.source.externalId')=?",
+    )
+    .bind(&parent.id)
+    .fetch_one(state.store.pool())
+    .await
+    .map_err(internal)?;
+    if created >= MAX_AGENT_TODOS {
+        return Err(conflict("这个 Todo 下已经由 Agent 创建了 5 个 Todo，先处理已有的"));
+    }
+    let todo = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: title.to_string(),
+            description: params.detail,
+            due_at: params.due_at,
+            group_id: parent.group_id.clone(),
+            workspace_ids: Some(parent.workspace_ids.clone()),
+            source: Some(SourceRef {
+                kind: SourceKind::Agent,
+                label: "Agent 创建".into(),
+                url: None,
+                external_id: Some(parent.id.clone()),
+                detail: Some(scope.session.id.clone()),
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(internal)?;
+    state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+    Ok(todo)
 }
 
 pub(crate) async fn request_approval(

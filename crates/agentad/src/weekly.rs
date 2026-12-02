@@ -11,7 +11,7 @@ use agenta_protocol::{
     TodoStatus,
 };
 use anyhow::Result;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde_json::json;
 
 /// The review fires on Monday at this local hour.
@@ -21,20 +21,24 @@ const MARKER: &str = "weekly.last";
 /// Runs at most once per ISO week. Returns the Todo it created, if any.
 pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<Option<Todo>> {
     let local = now.with_timezone(&Local);
-    if local.weekday() != chrono::Weekday::Mon || local.hour() < HOUR {
-        return Ok(None);
-    }
-    let settings = state.store.settings(&state.home.to_string_lossy()).await?;
-    if !settings.weekly_review {
-        return Ok(None);
-    }
-    let week = week_key(local.date_naive());
     let monday = local.date_naive() - Duration::days(local.weekday().num_days_from_monday() as i64);
-    let since = Local
+    let due = Local
         .from_local_datetime(&monday.and_hms_opt(HOUR, 0, 0).unwrap())
         .single()
         .map(|at| at.with_timezone(&Utc))
         .unwrap_or_else(|| now - Duration::days(7));
+    // A laptop asleep on Monday morning still gets its review when it wakes:
+    // the marker, not the weekday, decides whether this week has run.
+    if now < due {
+        return Ok(None);
+    }
+    let settings = state.store.settings(&state.home.to_string_lossy()).await?;
+    // A fresh install has no group or Agent to review with.
+    if !settings.onboarded || !settings.weekly_review {
+        return Ok(None);
+    }
+    let week = week_key(local.date_naive());
+    let since = due;
     let facts = facts(&state.store, since, now).await?;
     let title = format!(
         "周回顾 · {}月{}日–{}月{}日",
@@ -209,7 +213,7 @@ fn prompt(facts: &str) -> String {
         "这是一次自动的周回顾，不是用户发起的。过去一周的事实：\n{facts}\n\n\
          请：\n\
          1. 用 3–5 条写清这一周真正推进了什么、卡在哪里，不要罗列所有 Todo；\n\
-         2. 指出下周最该先做的一件事，并说明理由；\n\
+         2. 指出下周最该先做的一件事，并说明理由；如果它值得单独推进，用 create_todo 记下来；\n\
          3. 把结论写进这个 Todo 的进展，并用 remember 记下值得复用的经验；\n\
          4. 需要用户决定的地方，把 Todo 标成需要我，或调用 request_approval。\n\
          不要为了凑数编造事实；没有记录就说没有。"

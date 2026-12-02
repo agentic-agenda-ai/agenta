@@ -54,6 +54,7 @@ export type { ConversationCatalogParams } from "./ConversationCatalogParams";
 export type { ConversationQueue } from "./ConversationQueue";
 export type { QueuedConversationMessage } from "./QueuedConversationMessage";
 export type { ConversationSearchHit } from "./ConversationSearchHit";
+export type { CreateTodoFromSessionParams } from "./CreateTodoFromSessionParams";
 export type { CreateTodoParams } from "./CreateTodoParams";
 export type { DeleteAgentParams } from "./DeleteAgentParams";
 export type { DeleteGroupParams } from "./DeleteGroupParams";

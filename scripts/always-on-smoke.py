@@ -122,6 +122,8 @@ def scenario(daemon):
     assert duplicate.returncode != 0 and "已有守护进程" in duplicate.stderr, duplicate
     assert (daemon.home / "auth.token").read_text().strip() == daemon.token
     rpc("app.completeOnboarding", runtime="fake", model="fake-smart", effort="medium", agentName="Smoke")
+    # The weekly review would add a Todo of its own and shift every count below.
+    rpc("settings.update", weeklyReview=False)
     todo = rpc("todo.create", title="检查已有任务")
     session_id = rpc("session.create", todoId=todo["id"], initialPrompt="记下初始结果")["id"]
     eventually(lambda: daemon.transcript(session_id)["session"]["status"] == "waiting_input")
@@ -212,7 +214,7 @@ def agent_tools_scenario(daemon):
         assert names == {"schedule_followup", "cancel_followup", "remember", "recall",
                          "request_approval", "delegate", "check_delegations",
                          "steer_delegation", "accept_delegation",
-                         "link_pull_request"}, names
+                         "link_pull_request", "create_todo"}, names
 
         assert "已写入" in bridge.tool("remember", content="冒烟结论：KV cache 命中率 92%")
         assert "KV cache" in bridge.tool("recall", query="命中率")
@@ -238,6 +240,13 @@ def agent_tools_scenario(daemon):
         assert not [r for r in rpc("routine.list")
                     if r.get("originSessionId") == session_id and r.get("nextRunAt")]
 
+        # A finding becomes a Todo in the same group, attributed to the Agent.
+        assert "已创建 Todo" in bridge.tool("create_todo", title="补一个冒烟用例",
+                                            detail="冒烟时发现缺少回归")
+        created = [t for t in rpc("app.bootstrap")["todos"]
+                   if t["title"] == "补一个冒烟用例"]
+        assert len(created) == 1 and created[0]["source"]["kind"] == "agent", created
+        assert created[0]["groupId"] == todo["groupId"], created
         # A PR the Agent created is remembered on the Todo, so CI and review
         # changes can come back to this conversation later.
         assert "已把 PR #1" in bridge.tool(
