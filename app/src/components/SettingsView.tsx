@@ -24,6 +24,58 @@ const sectionHeaders = {
   sources: { title: "来源", description: "查看飞书和 GitHub 的连接状态。" },
 };
 
+function WeeklyReviewSetting() {
+  const { bootstrap, rpc, refresh, toast } = useApp();
+  const enabled = bootstrap?.settings.weeklyReview ?? true;
+  const [saving, setSaving] = useState(false);
+
+  async function save(next: boolean) {
+    setSaving(true);
+    try {
+      const params: UpdateSettingsParams = {
+        defaultAgentId: null,
+        defaultGroupId: null,
+        routerAgentId: null,
+        defaultWorkspaceId: null,
+        clearDefaultWorkspace: null,
+        theme: null,
+        captureShortcut: null,
+        weeklyReview: next,
+      };
+      await rpc("settings.update", params);
+      await refresh();
+      toast(t("设置已保存"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section aria-labelledby="general-weekly-title">
+      <h2 className="settings-section-title" id="general-weekly-title">{t("每周回顾")}</h2>
+      <div className="settings-panel">
+        <div className="setting-choice-row">
+          <div className="setting-copy">
+            <div className="field-label">{t("周一早上自动回顾")}</div>
+            <p>{t("每周一 9 点，Agenta 会把上一周完成、阻塞、合并的 PR 和外发情况整理成一个 Todo，自己开一段对话写下结论。")}</p>
+          </div>
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              checked={enabled}
+              disabled={saving}
+              onChange={(event) => void save(event.target.checked)}
+            />
+            <span>{enabled ? t("已开启") : t("已关闭")}</span>
+          </label>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function QuietHoursSetting() {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const saved = bootstrap?.settings.quietHours ?? null;
@@ -51,6 +103,7 @@ function QuietHoursSetting() {
         captureShortcut: null,
         quietHours: enabled ? { start, end } : null,
         clearQuietHours: !enabled,
+        weeklyReview: null,
       };
       await rpc("settings.update", params);
       await refresh();
@@ -212,6 +265,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
         clearDefaultWorkspace: section === "general" && defaultWorkspaceId === "",
         theme: null,
         captureShortcut: null,
+        weeklyReview: null,
       };
       await rpc("settings.update", params);
       await refresh();
@@ -346,6 +400,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               </div>
             </section>
 
+            <WeeklyReviewSetting />
             <QuietHoursSetting />
             <RuntimeSettings runtimes={bootstrap?.runtimes ?? []} detecting={detecting} onDetect={() => void detectRuntimes()} />
             <div className="settings-panel">

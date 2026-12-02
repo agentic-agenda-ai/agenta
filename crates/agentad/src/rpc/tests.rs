@@ -9,6 +9,7 @@ mod delivery;
 mod pr;
 mod router;
 mod watchdog;
+mod weekly;
 
 async fn fixture() -> AppState {
     fixture_with_events().await.0

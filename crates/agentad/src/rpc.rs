@@ -1831,6 +1831,9 @@ pub async fn dispatch(
                 agenta_core::outbox::validate_quiet_hours(&window).map_err(invalid_params)?;
                 settings.quiet_hours = Some(window);
             }
+            if let Some(value) = params.weekly_review {
+                settings.weekly_review = value;
+            }
             state
                 .store
                 .save_settings(&settings)

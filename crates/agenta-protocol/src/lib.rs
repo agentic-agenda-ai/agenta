@@ -1321,6 +1321,10 @@ pub struct InputCommand {
     pub action: InputCommandAction,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_input_commands() -> Vec<InputCommand> {
     [
         ("todo", "/todo", &["记一下"][..], InputCommandAction::Todo),
@@ -1350,6 +1354,10 @@ pub struct AppSettings {
     pub input_commands: Vec<InputCommand>,
     #[serde(default)]
     pub quiet_hours: Option<QuietHours>,
+    /// The Monday review is on by default: it is the one always-on run that
+    /// makes the rest of the week visible.
+    #[serde(default = "default_true")]
+    pub weekly_review: bool,
     pub theme: String,
     pub capture_shortcut: String,
     pub agenta_home: String,
@@ -1366,6 +1374,7 @@ impl Default for AppSettings {
             default_workspace_id: None,
             input_commands: default_input_commands(),
             quiet_hours: None,
+            weekly_review: true,
             theme: "dark".to_string(),
             capture_shortcut: "Alt+Space".to_string(),
             agenta_home: String::new(),
@@ -1907,6 +1916,7 @@ pub struct UpdateSettingsParams {
     pub quiet_hours: Option<QuietHours>,
     #[ts(optional = nullable)]
     pub clear_quiet_hours: Option<bool>,
+    pub weekly_review: Option<bool>,
     pub theme: Option<String>,
     pub capture_shortcut: Option<String>,
 }

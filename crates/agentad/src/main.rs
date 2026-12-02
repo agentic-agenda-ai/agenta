@@ -17,6 +17,7 @@ mod sources;
 mod scheduler;
 mod state;
 mod watchdog;
+mod weekly;
 mod ws;
 
 use anyhow::{Context, Result};

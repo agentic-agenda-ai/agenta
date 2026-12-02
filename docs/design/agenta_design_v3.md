@@ -371,7 +371,8 @@ agenta/
 | **M3 Agent 与小组** | Agent 库、小组（多对多）、模板、组长 MCP 工具（delegate / check / steer / accept / ask_user / report）、看门狗、skill 物化、路由规则 | 用模板一键建"推理优化组"，完整跑完一个"调研 + 改代码 + 等我批准"的 Todo |
 | **M4 飞书与 GitHub** | Agent 绑定 Bot、私聊 Bot 派活、我 @我自己、别人 @我进收件箱、卡片回写、在飞书卡片上批准；GitHub 指派的 Issue 和 review 请求 | 手机上在飞书里私聊 Bot 建 Todo，在卡片上批准，最后在原话题收到结论 |
 | **M5 远程与多机** | agentad 部署到 Mac mini；MacBook 通过 Tailscale 连接；控制中心和节点拆分；GPU devbox 作为节点接入；手机浏览器访问同一套界面 | 合上 MacBook，在手机上看到 Mac mini 上的 Todo 继续推进；压测员在 GPU devbox 上跑 |
-| **M6 体验与扩展** | 四象限 / 看板 / 周回顾、Claude 运行时、更多来源、iOS App | 按需 |
+| **M6 周回顾** | 每周一自动回顾上一周，见 [ADR 0006](adr/0006-always-on-workflows.md) | 已交付 |
+| **M7 体验与扩展** | 四象限 / 看板、Claude 运行时、更多来源、iOS App、多机 | 按需 |
 
 ### 推进方式（沿用 v2 的原则）
 

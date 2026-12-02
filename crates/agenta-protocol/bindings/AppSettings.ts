@@ -2,4 +2,9 @@
 import type { InputCommand } from "./InputCommand";
 import type { QuietHours } from "./QuietHours";
 
-export type AppSettings = { onboarded: boolean, defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, inputCommands: Array<InputCommand>, quietHours: QuietHours | null, theme: string, captureShortcut: string, agentaHome: string, createdAt: string, };
+export type AppSettings = { onboarded: boolean, defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, inputCommands: Array<InputCommand>, quietHours: QuietHours | null, 
+/**
+ * The Monday review is on by default: it is the one always-on run that
+ * makes the rest of the week visible.
+ */
+weeklyReview: boolean, theme: string, captureShortcut: string, agentaHome: string, createdAt: string, };

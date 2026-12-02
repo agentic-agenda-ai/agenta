@@ -142,6 +142,9 @@ async fn tick(state: &AppState) -> Result<()> {
     }
     let now = Utc::now();
     broadcast(state, routines::tick(&state.store, now).await?);
+    if let Some(todo) = crate::weekly::tick(state, now).await? {
+        state.broadcast(ServerEvent::TodoUpserted { todo });
+    }
     for item in agenta_core::reminders::tick(&state.store, now).await? {
         state.broadcast(ServerEvent::InboxUpserted { item });
     }
