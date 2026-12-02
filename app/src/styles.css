@@ -171,14 +171,11 @@ select {
   font-weight: 650;
 }
 
-.titlebar-spacer {
-  flex: 1;
-}
-
 .titlebar-capture {
   display: flex;
   align-items: center;
   gap: 9px;
+  margin-inline-start: auto;
   padding: 4px 8px;
   border-radius: 6px;
   color: var(--muted);
@@ -631,24 +628,46 @@ select {
   display: inline-flex;
   align-items: center;
   flex: none;
-  gap: 4px;
-  min-height: 27px;
-  padding: 3px 8px;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
   border-radius: 6px;
-  background: var(--accent-soft);
-  color: var(--text-accent-strong);
+  background: var(--panel);
+  color: var(--text);
   font-size: 0.92rem;
   font-weight: 600;
   white-space: nowrap;
 }
 
-.todo-create-action > span {
-  font-size: 1.12rem;
-  line-height: 1;
+.todo-create-action:hover {
+  border-color: var(--border-strong);
+  background: var(--panel-2);
 }
 
-.todo-create-action:hover {
-  background: var(--accent-hover);
+.create-icon {
+  position: relative;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+}
+
+.create-icon::before,
+.create-icon::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 10px;
+  height: 1px;
+  border-radius: 1px;
+  background: currentColor;
+  transform: translate(-50%, -50%);
+}
+
+.create-icon::after {
+  transform: translate(-50%, -50%) rotate(90deg);
 }
 
 .list-context {
@@ -957,6 +976,8 @@ select {
 .todo-layout-switch button:focus-visible,
 .todo-filters button:focus-visible,
 .todo-filters select:focus-visible,
+.side-new-conversation:focus-visible,
+.titlebar-capture:focus-visible,
 .todo-create-action:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -1px;

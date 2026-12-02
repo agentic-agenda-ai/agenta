@@ -1,8 +1,16 @@
 .sidebar .side-new-conversation {
-  min-height: 31px;
-  margin-bottom: 5px;
-  padding: 4px 9px;
-  text-align: left;
+  min-height: 33px;
+  margin-bottom: 6px;
+  padding-inline: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.sidebar .side-new-conversation:hover {
+  border-color: var(--border-strong);
+  background: var(--panel-2);
 }
 
 .side-icon[data-icon="conversation"]::before {

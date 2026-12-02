@@ -178,8 +178,8 @@ export function Sidebar({
     <aside className="sidebar">
       {settingsMenu ?? <nav className="side-nav" aria-label={t("主导航")}>
         <div className="side-links">
-          <button className="primary-button side-new-conversation" type="button" onClick={onNewConversation}>
-            <span aria-hidden="true">＋</span> {t("新对话")}
+          <button className="side-item side-new-conversation" type="button" onClick={onNewConversation}>
+            <span className="create-icon" aria-hidden="true" />{t("新对话")}
           </button>
           <SideLink label={t("对话")} icon="conversation" active={view === "sessions"}
             onClick={() => onView("sessions")} />

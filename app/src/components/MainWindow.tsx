@@ -429,16 +429,10 @@ export function MainWindow() {
     <div className="app">
       <div className="titlebar" inert={captureMode === "todo"}>
         <span className="brand">Agenta</span>
-        <div className="titlebar-spacer" />
         {view !== "settings" ? (
-          <>
-            <button className="titlebar-capture" onClick={openCapture}>
-              {t("快速录入") + " "} <kbd>⌥ Space</kbd>
-            </button>
-            {!todoScopeView ? (
-              <button className="primary-button" onClick={() => setCaptureMode("todo")}>{t("新建 Todo")}</button>
-            ) : null}
-          </>
+          <button className="titlebar-capture" type="button" onClick={openCapture}>
+            {t("快速录入")} <kbd>⌥ Space</kbd>
+          </button>
         ) : null}
       </div>
 
@@ -508,11 +502,11 @@ export function MainWindow() {
                   </div>
                   {todoView ? (
                     <button className="todo-create-action" type="button" onClick={() => setCaptureMode("todo")}>
-                      <span aria-hidden="true">+</span> {t("新建 Todo")}
+                      <span className="create-icon" aria-hidden="true" />{t("新建 Todo")}
                     </button>
                   ) : workspaceView ? (
                     <button className="todo-create-action" type="button" onClick={() => openNewConversation(true)}>
-                      <span aria-hidden="true">+</span> {t("新对话")}
+                      <span className="create-icon" aria-hidden="true" />{t("新对话")}
                     </button>
                   ) : null}
                 </div>
