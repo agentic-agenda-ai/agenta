@@ -3,6 +3,7 @@ import { effortLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import type { Agent, CodexTurnOptions, Effort, ModelInfo, Session } from "../protocol";
 import { useApp } from "../state";
+import { readChoicePreferences, writeChoicePreferences } from "./useAcpConversation";
 
 export function reasoningName(value: string) {
   if (Object.hasOwn(effortLabel, value)) return t(effortLabel[value as Effort]);
@@ -12,25 +13,44 @@ export function reasoningName(value: string) {
   return t(labels[value] ?? value);
 }
 
-export function useCodexComposer(session: Session | undefined, agent: Agent | undefined, models: ModelInfo[]) {
+export function useCodexComposer(session: Session | undefined, agent: Agent | undefined, models: ModelInfo[], workspaceId?: string) {
   const { rpc } = useApp();
-  const [draft, setDraft] = useState<{ agentId: string | undefined; options: CodexTurnOptions }>();
+  const scope = session?.workspaceId ?? workspaceId;
+  const agentId = session?.agentId ?? agent?.id;
+  const recentKey = `agenta.codex.recent:${agentId}`;
+  const projectKey = `agenta.codex.default:${agentId}:${scope}`;
+  const draftKey = `${agentId}:${scope}`;
+  const [draft, setDraft] = useState<{ key: string; options: CodexTurnOptions }>();
   const [saved, setSaved] = useState<Session>();
   const [saving, setSaving] = useState(false);
   const lock = useRef(false);
   const current = saved && session && saved.id === session.id && saved.updatedAt >= session.updatedAt ? saved : session;
-  const options = (current ? current.codexOptions : draft?.agentId === agent?.id ? draft?.options : null) ?? {};
+  const remembered = (scope && readChoicePreferences<CodexTurnOptions>(projectKey))
+    || readChoicePreferences<CodexTurnOptions>(recentKey);
+  const defaultModel = models.find((model) => model.id === remembered?.model);
+  const options = (current ? current.codexOptions : draft?.key === draftKey ? draft.options
+    : defaultModel ? {
+      model: defaultModel.id, fast: defaultModel.codexFast ? remembered?.fast : undefined,
+      reasoningEffort: defaultModel.efforts.includes(remembered?.reasoningEffort ?? "") ? remembered?.reasoningEffort : undefined,
+    } : undefined) ?? {};
+
+  function remember(next: CodexTurnOptions) {
+    const { model, reasoningEffort, fast } = next;
+    writeChoicePreferences(recentKey, { model, reasoningEffort, fast });
+  }
 
   async function update(next: CodexTurnOptions) {
     if (lock.current) return false;
     if (!session) {
-      setDraft({ agentId: agent?.id, options: next });
+      setDraft({ key: draftKey, options: next });
+      if (next.model) remember(next);
       return true;
     }
     lock.current = true;
     setSaving(true);
     try {
       setSaved(await rpc<Session>("session.configureCodex", { sessionId: session.id, options: next }));
+      if (next.model) remember(next);
       return true;
     } catch {
       return false;
@@ -55,5 +75,8 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     });
   }
 
-  return { options, saving, update, chooseModel };
+  return {
+    options, saving, update, chooseModel,
+    saveProjectDefault: (model: string) => writeChoicePreferences(projectKey, { ...options, model, planMode: undefined }),
+  };
 }

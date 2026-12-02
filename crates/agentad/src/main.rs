@@ -1,4 +1,11 @@
 mod attachments;
+mod conversation_changes;
+mod conversation_checkpoints;
+mod conversation_history;
+mod conversation_interaction;
+mod conversation_provider;
+mod conversation_queue;
+mod conversation_references;
 mod events;
 mod feishu;
 mod rpc;

@@ -8,7 +8,7 @@ async fn fixture() -> AppState {
     fixture_with_events().await.0
 }
 
-async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<SessionEvent>) {
+async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<agenta_runtime::RuntimeEvent>) {
     let home = std::env::temp_dir().join(format!("agenta-rpc-{}", new_id()));
     let store = Store::open(&home.join("agenta.db")).await.unwrap();
     let (events, runtime_events) = mpsc::unbounded_channel();
@@ -1319,8 +1319,12 @@ async fn session_events_preserve_manual_attention_and_reconcile_overlapping_appr
     state.store.save_todo(&todo).await.unwrap();
     let first = launch(&state, json!({"todoId": todo.id})).await.unwrap();
     let second = launch(&state, json!({"todoId": todo.id})).await.unwrap();
+    // This test drives persisted events directly. Live fake approvals would
+    // otherwise race the synthetic approvals (especially during checkpoint I/O).
+    state.runtime_manager.stop(&first.id).await.unwrap();
+    state.runtime_manager.stop(&second.id).await.unwrap();
 
-    for (event, status, reason) in [
+    for (mut event, status, reason) in [
         (
             agenta_runtime::status_event(&first.id, SessionStatus::Running),
             TodoStatus::NeedsMe,
@@ -1347,10 +1351,8 @@ async fn session_events_preserve_manual_attention_and_reconcile_overlapping_appr
             None,
         ),
     ] {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(event).unwrap();
-        drop(tx);
-        crate::events::consume(state.clone(), rx).await;
+        let _update = state.session_updates.lock().await;
+        crate::events::record_locked(&state, &mut event, true).await.unwrap();
 
         let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
         assert_eq!(saved.status, status);

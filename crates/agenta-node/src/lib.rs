@@ -1,3 +1,5 @@
+pub mod checkpoints;
+
 use agenta_protocol::{Session, SessionDiff, SessionFinishResult, Todo, Workspace, WorkspaceKind};
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashSet;
@@ -982,6 +984,7 @@ mod tests {
             model: "fake".to_string(),
             effort: Effort::Low,
             codex_options: None,
+            acp_options: None,
             status: SessionStatus::WaitingInput,
             title: "test".to_string(),
             native_session_id: None,
@@ -1102,6 +1105,7 @@ mod tests {
             model: "fake".to_string(),
             effort: Effort::Low,
             codex_options: None,
+            acp_options: None,
             status: SessionStatus::WaitingInput,
             title: "test".to_string(),
             native_session_id: None,

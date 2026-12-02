@@ -1,4 +1,9 @@
-use crate::{attachments, state::AppState};
+use crate::{
+    attachments,
+    conversation_provider::{merge_skill_grants, resolve_session_scope, SessionScope},
+    conversation_queue,
+    state::AppState,
+};
 use agenta_core::{
     input_commands,
     service::{self, new_id},
@@ -44,6 +49,13 @@ pub async fn dispatch(
         | "todo.delete"
         | "session.promote"
         | "session.archive"
+        | "session.send"
+        | "session.interrupt"
+        | "session.queueAdd"
+        | "session.queueEdit"
+        | "session.queueRemove"
+        | "session.queueSendNow"
+        | "session.queueResume"
         | "workspace.remove"
         | "agent.delete"
         | "group.create"
@@ -226,43 +238,133 @@ pub async fn dispatch(
                 .map_err(internal)??;
             to_value(session)
         }
+        "runtime.conversationCatalog" => {
+            crate::conversation_provider::conversation_catalog(state, parse(params)?).await
+        }
+        "runtime.conversationSkills" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SkillScope {
+                session_id: Option<String>,
+                #[serde(flatten)]
+                catalog: ConversationCatalogParams,
+            }
+            let params: SkillScope = parse(params)?;
+            let (agent, cwd) = if let Some(id) = params.session_id.as_deref() {
+                let session = state.store.get_session(id).await.map_err(internal)?
+                    .filter(|session| session.status != SessionStatus::Archived)
+                    .ok_or_else(|| not_found("会话不存在"))?;
+                let mut agent = recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
+                agent.runtime = session.runtime;
+                (agent, session.worktree_path)
+            } else {
+                let catalog = &params.catalog;
+                let scope = resolve_session_scope(state, crate::conversation_provider::SessionScopeParams {
+                    agent_id: Some(&catalog.agent_id), todo_id: catalog.todo_id.as_deref(),
+                    workspace_id: catalog.workspace_id.as_deref(), group_id: catalog.group_id.as_deref(),
+                    temporary_workspace: catalog.temporary_workspace, cwd: None,
+                }).await?;
+                (scope.agent, scope.workspace.map(|workspace| workspace.path))
+            };
+            let source = state.codex_source_home.clone();
+            to_value(tokio::task::spawn_blocking(move || {
+                agenta_runtime::skill_catalog::for_conversation(&agent, &source, cwd.as_deref().map(Path::new))
+            }).await.map_err(internal)?.map_err(internal)?)
+        }
+        "session.configureAcpOption" => {
+            to_value(crate::conversation_provider::configure_acp_option(state, parse(params)?).await?)
+        }
+        "session.answerQuestion" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct QuestionParams {
+                session_id: String, request_id: String,
+                answers: std::collections::BTreeMap<String, Vec<String>>,
+            }
+            let params: QuestionParams = parse(params)?;
+            crate::conversation_interaction::answer_question(state, &params.session_id, params.request_id, params.answers).await?;
+            Ok(json!({"ok": true}))
+        }
+        "session.configurePermissions" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct PermissionParams { session_id: String, mode: String }
+            let params: PermissionParams = parse(params)?;
+            crate::conversation_interaction::configure_permissions(state, &params.session_id, params.mode).await?;
+            Ok(json!({"ok": true}))
+        }
         "session.runtimeActive" => {
             let params: SessionIdParams = parse(params)?;
             Ok(json!(state.runtime_manager.is_running(&params.session_id).await))
         }
+        "session.search" => {
+            #[derive(Deserialize)]
+            struct SearchParams { query: String }
+            let params: SearchParams = parse(params)?;
+            let query = params.query.trim();
+            let query = query.strip_prefix('"').and_then(|value| value.strip_suffix('"')).unwrap_or(query);
+            if query.is_empty() {
+                return Ok(json!([]));
+            }
+            if query.chars().count() > 300 {
+                return Err(invalid_params("搜索词不能超过 300 字"));
+            }
+            to_value(state.store.search_conversations(query).await.map_err(internal)?)
+        }
+        "session.contextExcerpt" => {
+            let params: SessionIdParams = parse(params)?;
+            crate::conversation_references::excerpt(state, &params.session_id).await
+        }
+        "workspace.conversationPullRequests" => {
+            crate::conversation_references::pull_requests(state, parse(params)?).await
+        }
+        "session.fork" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ForkParams { session_id: String, seq: i64 }
+            let params: ForkParams = parse(params)?;
+            to_value(crate::conversation_history::fork(state, &params.session_id, params.seq).await?)
+        }
+        "session.rewind" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct RewindParams { session_id: String, seq: i64, restore_files: bool }
+            let params: RewindParams = parse(params)?;
+            let result = if params.restore_files {
+                crate::conversation_history::rewind_with_restore(state, &params.session_id, params.seq, true, |request| async move {
+                    crate::conversation_changes::prepare_rewind_workspace(state, &request).await
+                }).await?
+            } else {
+                crate::conversation_history::rewind(state, &params.session_id, params.seq, false).await?
+            };
+            crate::conversation_checkpoints::discard(&params.session_id);
+            to_value(result)
+        }
+        "session.changeSources" => {
+            let params: SessionIdParams = parse(params)?;
+            to_value(crate::conversation_changes::change_sources(state, &params.session_id).await.map_err(internal)?)
+        }
+        "session.changes" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ChangesParams { session_id: String, source: crate::conversation_changes::ChangeSource }
+            let params: ChangesParams = parse(params)?;
+            to_value(crate::conversation_changes::review_changes(state, &params.session_id, params.source).await.map_err(internal)?)
+        }
+        "session.queue" => {
+            let params: SessionIdParams = parse(params)?;
+            to_value(conversation_queue::list(state, &params.session_id).await?)
+        }
+        "session.queueAdd" => to_value(conversation_queue::enqueue(state, parse(params)?).await?),
+        "session.queueEdit" | "session.queueRemove" | "session.queueSendNow" => {
+            to_value(conversation_queue::update_item(state, parse(params)?, method).await?)
+        }
+        "session.queueResume" => {
+            let params: SessionIdParams = parse(params)?;
+            to_value(conversation_queue::resume(state, &params.session_id).await?)
+        }
         "session.send" => {
-            let params: SendMessageParams = parse(params)?;
-            let session = state
-                .store
-                .get_session(&params.session_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| not_found("会话不存在"))?;
-            if session.status == SessionStatus::Archived {
-                return Err(conflict("会话已归档"));
-            }
-            let uploads = message_uploads(&params.text, params.attachments)?;
-            let staged = attachments::stage(&state.home, &session.id, uploads)
-                .await
-                .map_err(internal)?;
-            let sent = async {
-                ensure_runtime_started(state, &session).await?;
-                state
-                    .runtime_manager
-                    .send(
-                        &session.id,
-                        params.text,
-                        staged.clone(),
-                        session.codex_options.clone(),
-                    )
-                    .await
-                    .map_err(internal)
-            }
-            .await;
-            if sent.is_err() {
-                attachments::remove_turn(&staged).await;
-            }
-            sent?;
+            send_session_locked(state, parse(params)?).await?;
             Ok(json!({"ok": true}))
         }
         "session.steer" => {
@@ -299,7 +401,7 @@ pub async fn dispatch(
                     .await
                     .map_err(internal)?;
                 let result = runtime
-                    .steer(&session.id, expected_turn_id, params.text, staged.clone())
+                    .steer(&session.id, expected_turn_id, params.text, staged.clone(), None)
                     .await
                     .map_err(conflict);
                 if result.is_err() {
@@ -312,6 +414,7 @@ pub async fn dispatch(
         }
         "session.interrupt" => {
             let params: SessionIdParams = parse(params)?;
+            conversation_queue::pause(state, &params.session_id).await?;
             state
                 .runtime_manager
                 .interrupt(&params.session_id)
@@ -342,6 +445,17 @@ pub async fn dispatch(
                 .await
                 .map_err(internal)?;
             to_value(SessionEventsResult { events, session })
+        }
+        "session.attachment" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct AttachmentParams { session_id: String, seq: i64, index: usize }
+            let params: AttachmentParams = parse(params)?;
+            let event = state.store.get_session_event(&params.session_id, params.seq)
+                .await.map_err(internal)?
+                .ok_or_else(|| not_found("消息不存在"))?;
+            let file = attachments::read_message_file(&state.home, &event, params.index).await.map_err(not_found)?;
+            Ok(json!({ "name": file.name, "mimeType": file.mime_type, "dataBase64": file.data }))
         }
         "session.diff" => {
             let params: SessionIdParams = parse(params)?;
@@ -1479,6 +1593,67 @@ pub async fn dispatch(
     }
 }
 
+pub(crate) async fn send_session_locked(
+    state: &AppState,
+    params: SendMessageParams,
+) -> Result<(), RpcError> {
+    let session = state
+        .store
+        .get_session(&params.session_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("会话不存在"))?;
+    if session.status == SessionStatus::Archived {
+        return Err(conflict("会话已归档"));
+    }
+    if matches!(
+        session.status,
+        SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
+    ) || session.pending_approval.is_some()
+    {
+        return Err(conflict("当前回合还未结束，可以将消息加入队列"));
+    }
+    conversation_queue::ensure_no_delivery(state, &session.id).await?;
+    let uploads = message_uploads(&params.text, params.attachments)?;
+    let staged = attachments::stage(&state.home, &session.id, uploads)
+        .await
+        .map_err(internal)?;
+    let sent = async {
+        ensure_runtime_started(state, &session).await?;
+        let mut starting = session.clone();
+        starting.status = SessionStatus::Starting;
+        starting.updated_at = Utc::now();
+        state
+            .store
+            .save_session(&starting)
+            .await
+            .map_err(internal)?;
+        crate::conversation_checkpoints::begin(state, &session).await;
+        if let Err(error) = state
+            .runtime_manager
+            .send(
+                &session.id,
+                params.text,
+                staged.clone(),
+                session.codex_options.clone(),
+                None,
+            )
+            .await
+        {
+            crate::conversation_checkpoints::discard(&session.id);
+            state.store.save_session(&session).await.map_err(internal)?;
+            return Err(internal(error));
+        }
+        state.broadcast(ServerEvent::SessionUpserted { session: starting });
+        Ok(())
+    }
+    .await;
+    if sent.is_err() {
+        attachments::remove_turn(&staged).await;
+    }
+    sent
+}
+
 async fn validate_codex_options(
     state: &AppState,
     runtime: RuntimeKind,
@@ -1572,100 +1747,39 @@ pub(crate) async fn create_session(
     state: &AppState,
     params: CreateSessionParams,
 ) -> Result<Session, RpcError> {
+    let _update = state.session_updates.lock().await;
+    create_session_locked(state, params, new_id()).await
+}
+
+pub(crate) async fn create_session_locked(
+    state: &AppState,
+    params: CreateSessionParams,
+    session_id: Id,
+) -> Result<Session, RpcError> {
+    let SessionScope { mut agent, todo, group_id, membership_id, workspace, cwd_override } =
+        resolve_session_scope(state, (&params).into()).await?;
     let uploads =
         attachments::decode(params.attachments.unwrap_or_default()).map_err(invalid_params)?;
-    let settings = state
-        .store
-        .settings(&state.home.to_string_lossy())
-        .await
-        .map_err(internal)?;
-    let todo = match params.todo_id.as_deref() {
-        Some(todo_id) => Some(
-            state
-                .store
-                .get_todo(todo_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| not_found("Todo 不存在"))?,
-        ),
-        None => None,
-    };
-    let group_id = params.group_id.or_else(|| match &todo {
-        Some(todo) => todo.group_id.clone(),
-        None => settings.default_group_id,
-    });
-    let group = match group_id.as_deref() {
-        Some(id) => Some(
-            state
-                .store
-                .get_group(id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| not_found("小组不存在"))?,
-        ),
-        None => None,
-    };
-    let memberships = if group.is_some() {
-        state.store.list_memberships().await.map_err(internal)?
-    } else {
-        Vec::new()
-    };
-    let membership = |agent_id: &str| {
-        memberships.iter().find(|membership| {
-            membership.agent_id == agent_id && Some(&membership.group_id) == group_id.as_ref()
-        })
-    };
-    let agent_id = if let Some(id) = params.agent_id.as_deref() {
-        Some(id)
-    } else if let Some(todo) = &todo {
-        // A launch override to another group selects that group's lead unless
-        // the request also names an Agent.
-        let saved_id = todo
-            .assignee_agent_id
-            .as_deref()
-            .filter(|_| todo.group_id == group_id);
-        let lead_id = group.as_ref().map(|group| group.lead_agent_id.as_str());
-        match (saved_id, lead_id) {
-            (Some(saved_id), Some(lead_id)) => {
-                let honor_saved = todo.assignee_is_explicit
-                    || saved_id == lead_id
-                    || membership(saved_id).is_some()
-                    || crate::sources::has_legacy_direct_assignee(&state.store, todo, saved_id)
-                        .await
-                        .map_err(internal)?;
-                Some(if honor_saved { saved_id } else { lead_id })
-            }
-            _ => saved_id.or(lead_id),
-        }
-    } else {
-        None
+    let is_acp = matches!(agent.runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
+    let require_acp_model = is_acp && params.model_override.is_some();
+    if params.acp_options.as_ref().is_some_and(|options| !options.is_empty()) && !is_acp {
+        return Err(invalid_params("这些会话设置需要 ACP 运行时"));
     }
-    .or(settings.default_agent_id.as_deref())
-    .ok_or_else(|| invalid_params("还没有默认 Agent，请先完成引导"))?;
-    let mut agent = state
-        .store
-        .get_agent(agent_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| not_found("Agent 不存在"))?;
-    let require_acp_model = params.model_override.is_some()
-        && matches!(agent.runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
     if let Some(model) = params.model_override.filter(|model| model != &agent.model) {
-        let runtimes = state.runtimes.read().await;
-        let model = runtimes
-            .iter()
-            .find(|runtime| runtime.kind == agent.runtime)
-            .and_then(|runtime| runtime.models.iter().find(|entry| entry.id == model))
-            .ok_or_else(|| invalid_params("当前运行时没有这个模型"))?;
-        agent.model.clone_from(&model.id);
-        if !model.efforts.is_empty()
-            && !model.efforts.iter().any(|effort| effort == agent.effort.as_str())
-        {
-            if let Some(effort) = [Effort::Medium, Effort::Low, Effort::High]
-                .into_iter()
-                .find(|effort| model.efforts.iter().any(|value| value == effort.as_str()))
-            {
-                agent.effort = effort;
+        if is_acp {
+            agent.model = model;
+        } else {
+            let runtimes = state.runtimes.read().await;
+            let model = runtimes.iter().find(|runtime| runtime.kind == agent.runtime)
+                .and_then(|runtime| runtime.models.iter().find(|entry| entry.id == model))
+                .ok_or_else(|| invalid_params("当前运行时没有这个模型"))?;
+            agent.model.clone_from(&model.id);
+            if !model.efforts.is_empty() && !model.efforts.iter().any(|effort| effort == agent.effort.as_str()) {
+                if let Some(effort) = [Effort::Medium, Effort::Low, Effort::High]
+                    .into_iter().find(|effort| model.efforts.iter().any(|value| value == effort.as_str()))
+                {
+                    agent.effort = effort;
+                }
             }
         }
     }
@@ -1675,42 +1789,6 @@ pub(crate) async fn create_session(
             agent.model.clone_from(model);
         }
     }
-    let membership = membership(agent_id);
-    let membership_id = membership.map(|membership| membership.id.clone());
-    merge_skill_grants(&mut agent, group.as_ref(), membership);
-
-    let temporary_workspace = params.temporary_workspace.unwrap_or_else(|| {
-        params.workspace_id.is_none()
-            && params.cwd.is_none()
-            && todo.as_ref().is_some_and(|todo| todo.temporary_workspace)
-    });
-    let (workspace, cwd_override) = if temporary_workspace {
-        if params.workspace_id.is_some() || params.cwd.is_some() {
-            return Err(invalid_params("临时工作区不能同时指定工作目录"));
-        }
-        (None, None)
-    } else {
-        let saved_workspace_id = params
-            .workspace_id
-            .as_deref()
-            .or_else(|| todo.as_ref()?.workspace_ids.first().map(String::as_str));
-        let default_workspace_id = settings.default_workspace_id.as_deref().filter(|id| {
-            // An unbound Todo can run in scratch when its group cannot use the default.
-            todo.is_none()
-                || group
-                    .as_ref()
-                    .is_none_or(|group| group.allows_workspace(id))
-        });
-        resolve_session_workspace(
-            state,
-            group.as_ref(),
-            saved_workspace_id,
-            default_workspace_id,
-            params.cwd,
-        )
-        .await?
-    };
-    let session_id = new_id();
     let worktree = if cwd_override.is_none() && todo.is_some() {
         state
             .worktrees
@@ -1754,6 +1832,7 @@ pub(crate) async fn create_session(
         model: agent.model.clone(),
         effort: agent.effort,
         codex_options: params.codex_options.clone(),
+        acp_options: params.acp_options.clone(),
         status: SessionStatus::Starting,
         title,
         native_session_id: None,
@@ -1768,7 +1847,6 @@ pub(crate) async fn create_session(
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
         .map_err(internal)?;
-    let _session_update = state.session_updates.lock().await;
     if let Err(error) = state.store.save_session(&session).await {
         attachments::remove_turn(&staged).await;
         return Err(internal(error));
@@ -1790,9 +1868,14 @@ pub(crate) async fn create_session(
         initial_prompt: params.initial_prompt,
         initial_attachments: staged.clone(),
         require_acp_model,
+        acp_options: params.acp_options.unwrap_or_default(),
+        history_context: None,
+        permission_mode: None,
         codex_options: params.codex_options,
     };
+    crate::conversation_checkpoints::begin(state, &session).await;
     if let Err(error) = state.runtime_manager.start(context).await {
+        crate::conversation_checkpoints::discard(&session.id);
         attachments::remove_turn(&staged).await;
         let mut failed = session.clone();
         failed.status = SessionStatus::Failed;
@@ -1852,64 +1935,6 @@ async fn managed_scratch_path(state: &AppState, session: &Session) -> Result<Str
         .map_err(|_| invalid())
 }
 
-async fn resolve_session_workspace(
-    state: &AppState,
-    group: Option<&Group>,
-    workspace_id: Option<&str>,
-    default_workspace_id: Option<&str>,
-    cwd: Option<String>,
-) -> Result<(Option<Workspace>, Option<String>), RpcError> {
-    let restricted = group.filter(|group| !group.allowed_workspace_ids.is_empty());
-    let mut workspace = match workspace_id {
-        Some(id) => Some(
-            state
-                .store
-                .get_workspace(id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| not_found("工作区不存在"))?,
-        ),
-        None if cwd.is_some() && restricted.is_some() => None,
-        None => match default_workspace_id {
-            Some(id) => state.store.get_workspace(id).await.map_err(internal)?,
-            None => None,
-        },
-    };
-    let Some(group) = restricted else {
-        return Ok((workspace, cwd));
-    };
-    if let Some(workspace) = &workspace {
-        if !group.allows_workspace(&workspace.id) {
-            return Err(invalid_params("小组无权访问此工作区"));
-        }
-    }
-    let Some(cwd) = cwd else {
-        return Ok((workspace, None));
-    };
-
-    // A caller-supplied cwd must satisfy the same workspace policy. Resolve
-    // symlinks before comparing paths so a cwd cannot escape via a symlink.
-    let path = tokio::fs::canonicalize(&cwd)
-        .await
-        .map_err(|_| invalid_params("工作目录不存在或无法解析"))?;
-    if workspace.is_none() {
-        workspace = state
-            .store
-            .list_workspaces()
-            .await
-            .map_err(internal)?
-            .into_iter()
-            .filter(|workspace| path.starts_with(&workspace.path))
-            .max_by_key(|workspace| Path::new(&workspace.path).components().count());
-    }
-    if !workspace.as_ref().is_some_and(|workspace| {
-        group.allows_workspace(&workspace.id) && path.starts_with(&workspace.path)
-    }) {
-        return Err(invalid_params("工作目录不在小组可访问的工作区内"));
-    }
-    Ok((workspace, Some(path.to_string_lossy().into_owned())))
-}
-
 fn session_worktree_branch(session: &Session) -> Option<&str> {
     session
         .branch
@@ -1941,17 +1966,6 @@ async fn cleanup_session_worktree(state: &AppState, session: &Session) -> Result
     Ok(true)
 }
 
-fn merge_skill_grants(agent: &mut Agent, group: Option<&Group>, membership: Option<&Membership>) {
-    if let Some(group) = group {
-        agent.skills.extend(group.granted_skills.iter().cloned());
-    }
-    if let Some(membership) = membership {
-        agent.skills.extend(membership.extra_skills.iter().cloned());
-    }
-    agent.skills.sort();
-    agent.skills.dedup();
-}
-
 async fn recovery_agent(
     store: &agenta_core::Store,
     agent_id: &str,
@@ -1974,7 +1988,10 @@ async fn recovery_agent(
     Ok(agent)
 }
 
-async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(), RpcError> {
+pub(crate) async fn ensure_runtime_started(
+    state: &AppState,
+    session: &Session,
+) -> Result<(), RpcError> {
     if state.runtime_manager.is_running(&session.id).await {
         return Ok(());
     }
@@ -1995,6 +2012,35 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
             .map_err(internal)?,
         None => None,
     };
+    let history_context = if session.native_session_id.is_none() {
+        if session.runtime == RuntimeKind::Codex {
+            crate::conversation_history::prepend_history(&state.store, session, &mut agent).await?;
+            None
+        } else {
+            crate::conversation_history::history_context(&state.store, session).await?
+        }
+    } else {
+        None
+    };
+    let permission_mode = if session.runtime == RuntimeKind::Codex {
+        state
+            .store
+            .list_events(&session.id, None)
+            .await
+            .map_err(internal)?
+            .iter()
+            .rev()
+            .find_map(|event| {
+                event
+                    .data
+                    .as_ref()?
+                    .pointer("/composer/permissionMode")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
     let cwd = session.worktree_path.clone().unwrap_or_else(|| {
         state
             .home
@@ -2006,21 +2052,32 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
     tokio::fs::create_dir_all(&cwd).await.map_err(internal)?;
     state
         .runtime_manager
-        .start(RuntimeContext {
-            session_id: session.id.clone(),
-            agent,
-            todo,
-            workspace,
-            cwd,
-            codex_source_home: state.codex_source_home.clone(),
-            agenta_home: state.home.clone(),
-            resume_session_id: session.native_session_id.clone(),
-            send_initial_prompt: false,
-            initial_prompt: None,
-            initial_attachments: Vec::new(),
-            require_acp_model: false,
-            codex_options: session.codex_options.clone(),
-        })
+        .start_with_resume(
+            RuntimeContext {
+                session_id: session.id.clone(),
+                agent,
+                todo,
+                workspace,
+                cwd,
+                codex_source_home: state.codex_source_home.clone(),
+                agenta_home: state.home.clone(),
+                resume_session_id: session.native_session_id.clone(),
+                send_initial_prompt: false,
+                initial_prompt: None,
+                initial_attachments: Vec::new(),
+                require_acp_model: false,
+                acp_options: session.acp_options.clone().unwrap_or_default(),
+                history_context,
+                permission_mode,
+                codex_options: session.codex_options.clone(),
+            },
+            session.status == SessionStatus::WaitingInput
+                && session.runtime != RuntimeKind::Fake
+                && session
+                    .native_session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty()),
+        )
         .await
         .map_err(internal)?;
     Ok(())
@@ -2078,7 +2135,7 @@ async fn acp_recovery_merges_only_the_sessions_group_and_membership_grants() {
     tokio::fs::remove_dir_all(home).await.unwrap();
 }
 
-fn message_uploads(
+pub(crate) fn message_uploads(
     text: &str,
     attachments: Option<Vec<UploadAttachment>>,
 ) -> Result<Vec<attachments::DecodedAttachment>, RpcError> {
@@ -2103,7 +2160,7 @@ fn parse_or_default<T: DeserializeOwned + Default>(params: Option<Value>) -> Res
     }
 }
 
-fn to_value<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
+pub(crate) fn to_value<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(internal)
 }
 
@@ -2144,7 +2201,7 @@ async fn validate_group_refs(
     Ok(())
 }
 
-fn invalid_params(message: impl ToString) -> RpcError {
+pub(crate) fn invalid_params(message: impl ToString) -> RpcError {
     RpcError {
         code: -32602,
         message: message.to_string(),
@@ -2152,7 +2209,7 @@ fn invalid_params(message: impl ToString) -> RpcError {
     }
 }
 
-fn not_found(message: impl ToString) -> RpcError {
+pub(crate) fn not_found(message: impl ToString) -> RpcError {
     RpcError {
         code: -32004,
         message: message.to_string(),
@@ -2160,7 +2217,7 @@ fn not_found(message: impl ToString) -> RpcError {
     }
 }
 
-fn conflict(message: impl ToString) -> RpcError {
+pub(crate) fn conflict(message: impl ToString) -> RpcError {
     RpcError {
         code: -32009,
         message: message.to_string(),
@@ -2168,7 +2225,7 @@ fn conflict(message: impl ToString) -> RpcError {
     }
 }
 
-fn internal(error: impl std::fmt::Display) -> RpcError {
+pub(crate) fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError {
         code: -32000,
         message: error.to_string(),

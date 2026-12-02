@@ -26,7 +26,10 @@ import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } fro
 import { Avatar, EmptyState, Modal } from "./ui";
 import { ChoiceSelect } from "./ChoiceControls";
 import { MultiChoicePicker } from "./MultiChoicePicker";
-import { DiffView } from "./DiffView";
+import { conversationDraftKey, useConversationDraft } from "../lib/conversation-drafts";
+import { useConversationActions } from "./useConversationActions";
+import type { MessageTarget } from "./ConversationSearch";
+import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
 
 type Tab = "overview" | "plan" | "sessions" | "diff";
 
@@ -56,6 +59,8 @@ export function TodoDetail({
   conversationRequest,
   onApprove,
   onSessionProject,
+  messageTarget,
+  onForkedConversation,
 }: {
   todo: Todo;
   selectedSessionId: string | null;
@@ -63,10 +68,11 @@ export function TodoDetail({
   conversationRequest: number;
   onApprove: (session: Session, approvalId: string, decision: string) => void;
   onSessionProject?: (workspace: Workspace, sessionId: string) => void;
+  messageTarget?: MessageTarget & { request: number };
+  onForkedConversation?: (session: Session) => void;
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>("sessions");
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [newConversation, setNewConversation] = useState(false);
   const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -108,9 +114,12 @@ export function TodoDetail({
     : undefined;
   const displayedSession = historySession ?? (newConversation ? undefined : activeSession);
   const displayedSessionId = displayedSession?.id;
-  const events = displayedSessionId ? eventsBySession[displayedSessionId] : undefined;
-  const draftKey = newConversation ? "" : activeSessionId ?? "";
-  const text = drafts[draftKey] ?? "";
+  const composerKey = displayedSession ? conversationDraftKey("session", displayedSession.id) : conversationDraftKey("todo", todo.id);
+  const { setDraft: updateDraft } = useConversationDraft(composerKey);
+  const actionSession = displayedSession ?? (tab === "diff" ? activeSession : undefined);
+  const actions = useConversationActions(actionSession, actionSession ? eventsBySession[actionSession.id] : undefined,
+    !historySession, onForkedConversation);
+  const events = actions.visible;
   const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
   const assignee = bootstrap?.agents.find((entry) => entry.id === todo.assigneeAgentId);
   const lead = bootstrap?.agents.find((entry) => entry.id === group?.leadAgentId);
@@ -176,10 +185,6 @@ export function TodoDetail({
     setConfirmMerge(false);
   }, [activeSession?.id]);
 
-  function setText(value: string) {
-    setDrafts((current) => ({ ...current, [draftKey]: value }));
-  }
-
   function showCurrentConversation(sessionId?: string, focus = false) {
     if (sessionId) setSelectedSessionId(sessionId);
     setNewConversation(false);
@@ -223,18 +228,17 @@ export function TodoDetail({
           initialPrompt: value,
           attachments,
           codexOptions: input.codexOptions,
+          modelOverride: input.modelOverride,
+          acpOptions: input.acpOptions,
         });
         if (mounted.current) {
           setSelectedSessionId((current) => current === selectedSessionId ? created.id : current);
           setNewConversation(false);
         }
       } else {
-        await rpc(input.expectedTurnId ? "session.steer" : "session.send", {
+        await rpc(input.queue ? "session.queueAdd" : input.expectedTurnId ? "session.steer" : "session.send", {
           sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
         });
-      }
-      if (!input.keepDraft) {
-        setDrafts((current) => current[draftKey] === text ? { ...current, [draftKey]: "" } : current);
       }
       await refresh().catch(() => {});
       return true;
@@ -435,6 +439,9 @@ export function TodoDetail({
               events={events}
               pendingApprovalId={historySession ? undefined : pending?.id}
               emptyTitle={newConversation ? t("新对话") : t("开始对话")}
+              targetSeq={messageTarget?.sessionId === displayedSessionId ? messageTarget?.seq : undefined}
+              targetRequest={messageTarget?.sessionId === displayedSessionId ? messageTarget?.request : undefined}
+              {...actions.timeline}
             />
           </>
         ) : null}
@@ -450,6 +457,7 @@ export function TodoDetail({
             </button>
           </div>
         ) : null}
+
 
         {tab === "overview" ? (
           <>
@@ -523,7 +531,8 @@ export function TodoDetail({
                   <button
                     className="primary-button"
                     onClick={() => {
-                      setText(t("先帮我拆一下计划，按步骤列出，不要直接改代码。"));
+                      const prompt = t("先帮我拆一下计划，按步骤列出，不要直接改代码。");
+                      updateDraft((current) => ({ text: [current.text.trimEnd(), prompt].filter(Boolean).join("\n\n") }));
                       setTab("sessions");
                       requestAnimationFrame(() => composeRef.current?.focus());
                     }}
@@ -567,6 +576,12 @@ export function TodoDetail({
 
         {tab === "diff" ? (
           <>
+            {activeSession?.worktreePath ? (
+              <SessionChangesPanel session={activeSession} events={events} onFeedback={(feedback) => {
+                actions.addReference(reviewReference(activeSession.id, feedback));
+                showCurrentConversation(activeSession.id, true);
+              }} />
+            ) : null}
             {!activeSession ? (
               <EmptyState icon="🌿" title={t("还没有会话")}>
                 {t("先开一个会话，Agent 的改动会出现在这里。")}
@@ -606,16 +621,6 @@ export function TodoDetail({
                     {diff.path}
                   </div>
                 </div>
-                <div className="card">
-                  <h3>{t("变更统计")}</h3>
-                  <pre className="diff-stat">{diff.stat.trim() || t("没有变更")}</pre>
-                </div>
-                {diff.diff.trim() ? (
-                  <div className="card">
-                    <h3>Diff</h3>
-                    <DiffView diff={diff.diff} />
-                  </div>
-                ) : null}
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button
                     className="primary-button"
@@ -661,15 +666,19 @@ export function TodoDetail({
           <ConversationComposer
             session={displayedSession} draftAgent={draftAgent} events={events} connected={connection === "online"}
             submitting={sending || creating} stopping={displayedSession !== undefined && stopping === displayedSession.id}
-            text={text} onText={setText} onSend={send}
+            draftKey={composerKey}
+            draftPatch={actions.draftPatch} onDraftPatchApplied={actions.consumePatch}
+            focusOnMount={messageTarget?.sessionId !== displayedSessionId || messageTarget?.seq === undefined}
+            onSend={send} todoId={todo.id} groupId={todo.groupId ?? undefined}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
             workspaceIsGit={displayedSession
               ? bootstrap?.workspaces.some((workspace) => workspace.id === displayedSession.workspaceId && workspace.kind === "repo")
               : workspaces[0]?.kind === "repo"}
-            reviewWorkspaceId={workspaces[0]?.id}
+            reviewWorkspaceId={displayedSession ? displayedSession.workspaceId ?? undefined : workspaces[0]?.id}
           />
         ) : null}
       </div>
+      {actions.dialog}
 
       {projectSession && onSessionProject ? (
         <PromoteConversationDialog session={projectSession} onClose={() => setProjectSession(undefined)}

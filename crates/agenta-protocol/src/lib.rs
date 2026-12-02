@@ -665,6 +665,9 @@ pub struct Session {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub codex_options: Option<CodexTurnOptions>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub acp_options: Option<Vec<AcpOptionSelection>>,
     pub status: SessionStatus,
     pub title: String,
     /// Provider-native conversation id. Codex stores a thread id; ACP stores
@@ -698,6 +701,8 @@ pub enum SessionEventKind {
     Plan,
     ApprovalRequested,
     ApprovalResolved,
+    QuestionRequested,
+    QuestionResolved,
     TurnStarted,
     TurnCompleted,
     Error,
@@ -954,6 +959,11 @@ pub enum ServerEvent {
     TodoRemoved { id: Id },
     SessionUpserted { session: Session },
     SessionEvent { event: SessionEvent },
+    ConversationQueueChanged {
+        #[serde(rename = "sessionId")]
+        #[ts(rename = "sessionId")]
+        session_id: Id,
+    },
     InboxUpserted { item: InboxItem },
     AgentUpserted { agent: Agent },
     GroupUpserted { group: Group },
@@ -1049,6 +1059,37 @@ pub struct CreateSessionParams {
     pub model_override: Option<String>,
     #[ts(optional = nullable)]
     pub codex_options: Option<CodexTurnOptions>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub acp_options: Option<Vec<AcpOptionSelection>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AcpOptionSelection {
+    pub config_id: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ConversationCatalogParams {
+    pub agent_id: Id,
+    pub todo_id: Option<Id>,
+    pub workspace_id: Option<Id>,
+    pub group_id: Option<Id>,
+    pub temporary_workspace: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ConfigureAcpOptionParams {
+    pub session_id: Id,
+    pub config_id: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -1081,6 +1122,36 @@ pub struct SendMessageParams {
     pub text: String,
     #[ts(optional = nullable)]
     pub attachments: Option<Vec<UploadAttachment>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct QueuedConversationMessage {
+    pub id: Id,
+    pub text: String,
+    pub attachment_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ConversationQueue {
+    pub messages: Vec<QueuedConversationMessage>,
+    pub paused: bool,
+    pub sending_id: Option<Id>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ConversationSearchHit {
+    pub session_id: Id,
+    #[ts(type = "number | null")]
+    pub seq: Option<i64>,
+    pub title: String,
+    pub excerpt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

@@ -6,6 +6,11 @@ import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
 import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, type ComposerSendInput } from "./TodoConversation";
+import { conversationDraftKey } from "../lib/conversation-drafts";
+import { useConversationActions } from "./useConversationActions";
+import type { MessageTarget } from "./ConversationSearch";
+import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
+import { ResizableDialog } from "./ui";
 
 export default function StandaloneChat({
   session,
@@ -14,6 +19,8 @@ export default function StandaloneChat({
   onStarted,
   onOpenTodo,
   onProject,
+  messageTarget,
+  onForkedConversation,
 }: {
   session?: Session;
   workspaceId?: string;
@@ -21,20 +28,24 @@ export default function StandaloneChat({
   onStarted: (session: Session) => void;
   onOpenTodo: (todo: Todo, sessionId: string) => void;
   onProject: (workspace: Workspace, sessionId: string) => void;
+  messageTarget?: MessageTarget & { request: number };
+  onForkedConversation?: (session: Session) => void;
 }) {
   const { bootstrap, connection, eventsBySession, loadEvents, rpc, refresh, toast } = useApp();
   const currentId = session?.id;
+  const targetSeq = messageTarget?.sessionId === currentId ? messageTarget?.seq : undefined;
   const [workspaceChoice, setWorkspaceChoice] = useState(workspaceId ?? "");
   const [agentChoice, setAgentChoice] = useState("");
-  const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [approving, setApproving] = useState(false);
   const [savingTodo, setSavingTodo] = useState(false);
   const [projectDialog, setProjectDialog] = useState(false);
+  const [changesOpen, setChangesOpen] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const active = useRef(true);
-  const events = currentId ? eventsBySession[currentId] : undefined;
+  const actions = useConversationActions(session, currentId ? eventsBySession[currentId] : undefined, true, onForkedConversation);
+  const events = actions.visible;
   const online = connection === "online";
   const group = bootstrap?.groups.find((entry) => entry.id === (groupId ?? bootstrap.settings.defaultGroupId));
   const currentWorkspace = bootstrap?.workspaces.find((entry) => entry.id === (session ? session.workspaceId : workspaceChoice));
@@ -55,8 +66,8 @@ export default function StandaloneChat({
 
   useEffect(() => {
     if (currentId && online) void loadEvents(currentId).catch(() => {});
-    input.current?.focus();
-  }, [currentId, online, loadEvents]);
+    if (targetSeq === undefined) input.current?.focus();
+  }, [currentId, online, loadEvents, targetSeq]);
 
   async function send(input: ComposerSendInput) {
     const { attachments } = input;
@@ -65,7 +76,7 @@ export default function StandaloneChat({
     setSending(true);
     try {
       if (session) {
-        await rpc(input.expectedTurnId ? "session.steer" : "session.send", {
+        await rpc(input.queue ? "session.queueAdd" : input.expectedTurnId ? "session.steer" : "session.send", {
           sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
         });
       } else {
@@ -78,10 +89,11 @@ export default function StandaloneChat({
           initialPrompt: value,
           attachments,
           codexOptions: input.codexOptions,
+          modelOverride: input.modelOverride,
+          acpOptions: input.acpOptions,
         });
         if (active.current) onStarted(created);
       }
-      if (!input.keepDraft) setText((current) => current === text ? "" : current);
       await refresh().catch(() => {});
       return true;
     } catch {
@@ -138,6 +150,8 @@ export default function StandaloneChat({
           {session ? (
             <div className="todo-conversation-controls">
               <ConversationFiles session={session} />
+              {session.worktreePath ? <button type="button" className="ghost-button"
+                onClick={() => setChangesOpen(true)}>{t("变更")}</button> : null}
               <StandaloneActions
                 session={session} canPromote={canPromoteDirectory(session, bootstrap?.home)}
                 busy={!online || savingTodo || sending}
@@ -170,18 +184,42 @@ export default function StandaloneChat({
       </header>
       <div className="detail-body todo-session-body">
         <TodoConversation session={session} events={events} pendingApprovalId={session?.pendingApproval?.id}
-          emptyTitle={t("开始对话")} />
+          emptyTitle={t("开始对话")}
+          targetSeq={targetSeq}
+          targetRequest={messageTarget?.sessionId === currentId ? messageTarget?.request : undefined}
+          {...actions.timeline} />
         {session?.pendingApproval ? <ConversationApproval session={session} busy={approving} onApprove={approve} /> : null}
         {!session && !workspaceAllowed ? <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p> : null}
         <ConversationComposer
           session={session} draftAgent={agent} events={events} connected={online} submitting={sending} stopping={stopping}
-          text={text} onText={setText} onSend={send} onStop={(target) => void stop(target)} inputRef={input}
+          draftKey={session ? conversationDraftKey("session", session.id) : conversationDraftKey("standalone", workspaceId ?? groupId)}
+          draftPatch={actions.draftPatch}
+          onDraftPatchApplied={actions.consumePatch}
+          focusOnMount={targetSeq === undefined}
+          onSend={send} onStop={(target) => void stop(target)} inputRef={input}
           canSubmit={Boolean(session || (agentId && workspaceAllowed))}
           workspaceIsGit={currentWorkspace?.kind === "repo"}
           reviewWorkspaceId={currentWorkspace?.id}
+          groupId={groupId}
           onUseTemporary={!session ? () => setWorkspaceChoice("") : undefined}
         />
       </div>
+      {actions.dialog}
+      {session && changesOpen ? (
+        <div className="modal-backdrop" onMouseDown={() => setChangesOpen(false)}>
+          <ResizableDialog className="conversation-changes-dialog" role="dialog" aria-modal aria-labelledby="chat-changes-label"
+            onKeyDown={(event) => { if (event.key === "Escape" && !event.nativeEvent.isComposing) setChangesOpen(false); }}>
+            <header>
+              <h3 id="chat-changes-label">{t("变更")}</h3>
+              <button type="button" className="ghost-button" onClick={() => setChangesOpen(false)}>{t("关闭")}</button>
+            </header>
+            <SessionChangesPanel session={session} events={events} onFeedback={(feedback) => {
+              actions.addReference(reviewReference(session.id, feedback));
+              setChangesOpen(false);
+            }} />
+          </ResizableDialog>
+        </div>
+      ) : null}
       {session && projectDialog ? (
         <PromoteConversationDialog session={session} onClose={() => setProjectDialog(false)} onProject={onProject} />
       ) : null}

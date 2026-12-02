@@ -1,0 +1,219 @@
+import { useSyncExternalStore } from "react";
+import type { ConversationContextRef } from "./conversation-context";
+
+export type ConversationDraft = {
+  readonly text: string;
+  readonly context: readonly ConversationContextRef[];
+  readonly files: readonly File[];
+};
+
+type DraftUpdate = Partial<ConversationDraft> | ((draft: ConversationDraft) => Partial<ConversationDraft>);
+type DraftSnapshot = { draft: ConversationDraft; ready: boolean; error: Error | null };
+type DraftContent = Pick<ConversationDraft, "text" | "context">;
+type StoredFile = { bytes?: ArrayBuffer; blob?: Blob; name: string; type: string; lastModified: number };
+type DraftSection = "content" | "files";
+
+const emptyDraft: ConversationDraft = { text: "", context: [], files: [] };
+const initialSnapshot: DraftSnapshot = { draft: emptyDraft, ready: false, error: null };
+const storeName = "drafts";
+let databasePromise: Promise<IDBDatabase> | undefined;
+
+export function conversationDraftKey(scope: "session" | "todo" | "standalone", id?: string): string {
+  return JSON.stringify([scope, id]);
+}
+
+function database(): Promise<IDBDatabase> {
+  return databasePromise ??= new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("agenta-conversation-drafts", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(storeName);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => { databasePromise = undefined; };
+      db.onversionchange = () => {
+        db.close();
+        databasePromise = undefined;
+      };
+      resolve(db);
+    };
+  }).catch((error) => {
+    databasePromise = undefined;
+    throw error;
+  });
+}
+
+function readDraft(db: IDBDatabase, key: string): Promise<ConversationDraft> {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(storeName);
+    const store = transaction.objectStore(storeName);
+    const content = store.get([key, "content"]);
+    const files = store.get([key, "files"]);
+    transaction.onabort = () => reject(transaction.error);
+    transaction.oncomplete = () => {
+      try {
+        const savedContent = content.result as DraftContent | undefined;
+        const savedFiles = files.result as StoredFile[] | undefined;
+        resolve({
+          text: savedContent?.text ?? emptyDraft.text,
+          context: savedContent?.context ?? emptyDraft.context,
+          files: savedFiles?.flatMap(({ bytes, blob, name, type, lastModified }) => {
+            const source = bytes ?? blob;
+            return source ? [new File([source], name, { type, lastModified })] : [];
+          })
+            ?? emptyDraft.files,
+        });
+      } catch (error) {
+        reject(error);
+      }
+    };
+  });
+}
+
+async function writeDraft(db: IDBDatabase, key: string, draft: ConversationDraft, sections: DraftSection[]): Promise<void> {
+  // Electron's file renderer can release Blob-backed clipboard files on
+  // navigation. Store the bytes inline so the next renderer owns the copy.
+  const files = sections.includes("files") ? await Promise.all(draft.files.map(async (file): Promise<StoredFile> => ({
+    bytes: await file.arrayBuffer(), name: file.name, type: file.type, lastModified: file.lastModified,
+  }))) : undefined;
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(storeName, "readwrite", { durability: "strict" });
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error);
+    const store = transaction.objectStore(storeName);
+    try {
+      // Keep file bytes out of text-only writes, while committing changes to both sections together.
+      if (sections.includes("content")) {
+        const { text, context } = draft;
+        if (text || context.length) store.put({ text, context }, [key, "content"]);
+        else store.delete([key, "content"]);
+      }
+      if (files) {
+        if (files.length) store.put(files, [key, "files"]);
+        else store.delete([key, "files"]);
+      }
+    } catch (error) {
+      transaction.abort();
+      reject(error);
+    }
+  });
+}
+
+function applyUpdate(draft: ConversationDraft, update: DraftUpdate): ConversationDraft {
+  const change = typeof update === "function" ? update(draft) : update;
+  const text = change.text ?? draft.text;
+  const context = change.context ?? draft.context;
+  const files = change.files ?? draft.files;
+  return text === draft.text && context === draft.context && files === draft.files ? draft : { text, context, files };
+}
+
+function storageError(error: unknown): Error {
+  return error instanceof Error ? error : new Error("Conversation draft storage is unavailable");
+}
+
+function removeSent<T>(current: readonly T[], sent: readonly T[]): readonly T[] {
+  const remaining = current.filter((item) => !sent.includes(item));
+  return remaining.length === current.length ? current : remaining;
+}
+
+class DraftEntry {
+  private snapshot = initialSnapshot;
+  private listeners = new Set<() => void>();
+  private updates: DraftUpdate[] = [];
+  private failures = new Map<DraftSection, Error>();
+  private loading = false;
+  private hydrated = false;
+  private writes: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly key: string) {}
+
+  getSnapshot = () => this.snapshot;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    this.hydrate();
+    return () => { this.listeners.delete(listener); };
+  };
+
+  // Updaters must be pure because they can be replayed against data loaded from disk.
+  setDraft = (update: DraftUpdate) => {
+    const previous = this.snapshot.draft;
+    const draft = applyUpdate(previous, update);
+    if (this.hydrated) this.save(previous, draft);
+    else {
+      this.updates.push(update);
+      this.hydrate();
+    }
+    if (draft !== previous) this.publish({ ...this.snapshot, draft });
+  };
+
+  // A send can finish after navigation or after the user has started their next message.
+  clearDraft = (sent?: ConversationDraft) => {
+    if (!sent) {
+      this.setDraft(emptyDraft);
+      return;
+    }
+    this.setDraft((current) => ({
+      text: current.text === sent.text ? "" : current.text,
+      context: removeSent(current.context, sent.context),
+      files: removeSent(current.files, sent.files),
+    }));
+  };
+
+  private publish(snapshot: DraftSnapshot) {
+    this.snapshot = snapshot;
+    this.listeners.forEach((listener) => listener());
+  }
+
+  private hydrate() {
+    if (this.loading || this.hydrated) return;
+    this.loading = true;
+    void database().then((db) => readDraft(db, this.key)).then((stored) => {
+      const draft = this.updates.reduce(applyUpdate, stored);
+      this.updates = [];
+      this.loading = false;
+      this.hydrated = true;
+      this.save(stored, draft);
+      this.publish({ draft, ready: true, error: null });
+    }).catch((error) => {
+      this.loading = false;
+      this.publish({ ...this.snapshot, ready: true, error: storageError(error) });
+    });
+  }
+
+  private save(previous: ConversationDraft, draft: ConversationDraft) {
+    const sections: DraftSection[] = [];
+    if (draft.text !== previous.text || draft.context !== previous.context || this.failures.has("content")) {
+      sections.push("content");
+    }
+    if (draft.files !== previous.files || this.failures.has("files")) sections.push("files");
+    if (!sections.length) return;
+
+    // A slow read of an earlier attachment must not overwrite the next edit.
+    this.writes = this.writes.then(database).then((db) => writeDraft(db, this.key, draft, sections)).then(
+      () => this.finishWrite(sections, null),
+      (error) => this.finishWrite(sections, storageError(error)),
+    );
+  }
+
+  private finishWrite(sections: DraftSection[], error: Error | null) {
+    for (const section of sections) {
+      if (error) this.failures.set(section, error);
+      else this.failures.delete(section);
+    }
+    const remainingError = this.failures.values().next().value ?? null;
+    if (remainingError !== this.snapshot.error) this.publish({ ...this.snapshot, error: remainingError });
+  }
+}
+
+// A layout change can mount a second composer for the same conversation before the first unmounts.
+const entries = new Map<string, DraftEntry>();
+
+export function useConversationDraft(key: string) {
+  let entry = entries.get(key);
+  if (!entry) {
+    entry = new DraftEntry(key);
+    entries.set(key, entry);
+  }
+  const snapshot = useSyncExternalStore(entry.subscribe, entry.getSnapshot, () => initialSnapshot);
+  return { ...snapshot, setDraft: entry.setDraft, clearDraft: entry.clearDraft };
+}

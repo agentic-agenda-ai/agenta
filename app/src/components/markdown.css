@@ -1,0 +1,68 @@
+.md {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.md a {
+  color: var(--text-accent);
+  text-underline-offset: 2px;
+}
+
+.md blockquote {
+  margin: 6px 0;
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--border-strong);
+  color: var(--text-soft);
+}
+
+.md .md-table {
+  max-width: 100%;
+  margin-block: 6px;
+  overflow-x: auto;
+}
+
+.md-table table { border-collapse: collapse; }
+
+.md-table :is(th, td) {
+  min-width: 6ch;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  text-align: start;
+  vertical-align: top;
+}
+
+.md-table th { background: var(--panel-3); }
+
+.md .md-code pre code {
+  display: block;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  overflow-wrap: normal;
+  white-space: pre;
+}
+
+.md-code .hljs-keyword,
+.md-code .hljs-literal,
+.md-code .hljs-selector-tag { color: var(--text-purple); }
+
+.md-code .hljs-string,
+.md-code .hljs-regexp,
+.md-code .hljs-addition { color: var(--text-success); }
+
+.md-code .hljs-attr,
+.md-code .hljs-number,
+.md-code .hljs-variable,
+.md-code .hljs-symbol { color: var(--text-warning); }
+
+.md-code .hljs-built_in,
+.md-code .hljs-title,
+.md-code .hljs-attribute,
+.md-code .hljs-meta,
+.md-code .hljs-type { color: var(--text-accent); }
+
+.md-code .hljs-comment,
+.md-code .hljs-quote { color: var(--muted); }
+
+.md-code .hljs-deletion { color: var(--text-danger); }

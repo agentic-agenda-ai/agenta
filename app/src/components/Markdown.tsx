@@ -1,141 +1,98 @@
+import { astToJSX, parser, RuleType } from "markdown-to-jsx/react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { conversationFileTarget, externalConversationUrl } from "../lib/conversation-links";
 import { t } from "../lib/i18n";
-import { useState, type ReactNode } from "react";
+import "./markdown.css";
 
-function inline(text: string, onOpenFile?: (path: string) => void): ReactNode[] {
-  return text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]\n]+\]\([^\)\n]+\))/g).map((part, index) => {
-    const link = /^\[([^\]]+)\]\((.*)\)$/.exec(part);
-    if (link && onOpenFile) {
-      const href = link[2].trim().replace(/^<(.*)>$/, "$1");
-      if (href.startsWith("file:///") || (!/^[\w+.-]+:|^\/\//.test(href) && /[/.]/.test(href))) {
-        let target = href.replace(/#L\d+(?:-L\d+)?$/, "");
-        if (!target.startsWith("file:")) {
-          try { target = decodeURIComponent(target); } catch { /* Keep literal filenames. */ }
-        }
-        return <button key={index} type="button" className="conversation-file-link"
-          title={target} onClick={() => onOpenFile(target)}>{link[1]}</button>;
-      }
-    }
-    if (part.startsWith("`") && part.endsWith("`")) {
-      const code = part.slice(1, -1);
-      if (onOpenFile && /^(?:file:\/\/\/|\.{0,2}\/(?!\/)|[^\s/]+\/[^\s/].*\.)|^[^\s/]+\.(?:md|txt|csv|xlsx|docx|pdf|png|jpe?g|json|html|js|ts|rs)$/i.test(code)) {
-        return <button key={index} type="button" className="conversation-file-link"
-          title={code} onClick={() => onOpenFile(code)}><code>{code}</code></button>;
-      }
-      return <code key={index}>{code}</code>;
-    }
-    if (part.startsWith("**") && part.endsWith("**")) {
-      return <strong key={index}>{part.slice(2, -2)}</strong>;
-    }
-    return part;
-  });
-}
+const HighlightedCode = lazy(() => import("./MarkdownCodeTokens"));
 
-function CodeBlock({ code, language }: { code: string; language: string }) {
+function CodeBlock({ code, language }: { code: string; language?: string }) {
   const [copied, setCopied] = useState(false);
+  const reset = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(reset.current), []);
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(code);
+      window.clearTimeout(reset.current);
+      setCopied(true);
+      reset.current = window.setTimeout(() => setCopied(false), 1200);
+    } catch {
+      setCopied(false);
+    }
+  }
+
   return (
     <div className="md-code">
       <div className="md-code-head">
         <span>{language || "code"}</span>
-        <button
-          onClick={() => {
-            void navigator.clipboard.writeText(code).then(() => {
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1200);
-            });
-          }}
-        >
-          {copied ? t("已复制") : t("复制")}
-        </button>
+        <button type="button" onClick={() => void copy()}>{copied ? t("已复制") : t("复制")}</button>
       </div>
-      <pre>
-        <code>{code}</code>
-      </pre>
+      <pre><code>{language && code.length <= 50_000 ? (
+        <Suspense fallback={code}><HighlightedCode code={code} language={language} /></Suspense>
+      ) : code}</code></pre>
     </div>
   );
 }
 
-/** Small, dependency-free Markdown renderer for assistant messages. */
-export function Markdown({ text, onOpenFile }: { text: string; onOpenFile?: (path: string) => void }) {
-  const lines = text.split("\n");
-  const blocks: ReactNode[] = [];
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index];
-    if (line.trim() === "") {
-      index += 1;
-      continue;
-    }
-    if (line.trimStart().startsWith("```")) {
-      const language = line.trim().slice(3).trim();
-      const code: string[] = [];
-      index += 1;
-      while (index < lines.length && !lines[index].trimStart().startsWith("```")) {
-        code.push(lines[index]);
-        index += 1;
-      }
-      if (index < lines.length) index += 1;
-      blocks.push(<CodeBlock key={blocks.length} code={code.join("\n")} language={language} />);
-      continue;
-    }
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
-    if (heading) {
-      const level = heading[1].length;
-      const content = inline(heading[2], onOpenFile);
-      blocks.push(
-        level === 1 ? (
-          <h1 key={blocks.length}>{content}</h1>
-        ) : level === 2 ? (
-          <h2 key={blocks.length}>{content}</h2>
-        ) : (
-          <h3 key={blocks.length}>{content}</h3>
-        ),
-      );
-      index += 1;
-      continue;
-    }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: string[] = [];
-      while (index < lines.length && /^\s*[-*]\s+/.test(lines[index])) {
-        items.push(lines[index].replace(/^\s*[-*]\s+/, ""));
-        index += 1;
-      }
-      blocks.push(
-        <ul key={blocks.length}>
-          {items.map((item, itemIndex) => (
-            <li key={itemIndex}>{inline(item, onOpenFile)}</li>
-          ))}
-        </ul>,
-      );
-      continue;
-    }
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      while (index < lines.length && /^\s*\d+\.\s+/.test(lines[index])) {
-        items.push(lines[index].replace(/^\s*\d+\.\s+/, ""));
-        index += 1;
-      }
-      blocks.push(
-        <ol key={blocks.length}>
-          {items.map((item, itemIndex) => (
-            <li key={itemIndex}>{inline(item, onOpenFile)}</li>
-          ))}
-        </ol>,
-      );
-      continue;
-    }
-    const paragraph: string[] = [];
-    while (
-      index < lines.length &&
-      lines[index].trim() !== "" &&
-      !lines[index].trimStart().startsWith("```") &&
-      !/^(#{1,6})\s+/.test(lines[index]) &&
-      !/^\s*[-*]\s+/.test(lines[index]) &&
-      !/^\s*\d+\.\s+/.test(lines[index])
-    ) {
-      paragraph.push(lines[index]);
-      index += 1;
-    }
-    blocks.push(<p key={blocks.length}>{inline(paragraph.join("\n"), onOpenFile)}</p>);
-  }
-  return <div className="md">{blocks}</div>;
+function looksLikeInlinePath(text: string): boolean {
+  return /^(?:file:\/\/\/|\.{0,2}\/(?!\/)|[^\s/]+\/[^\s/].*\.)/i.test(text) ||
+    /^[^\s/]+\.(?:md|txt|csv|xlsx|docx|pdf|png|jpe?g|json|html|css|[cm]?[jt]sx?|py|rs|go|sh|ya?ml|toml)(?=[:#]|$)/i.test(text);
+}
+
+export function Markdown({ text, onOpenFile, streaming }: {
+  text: string;
+  onOpenFile?: (path: string) => void;
+  streaming?: boolean;
+}) {
+  const ast = useMemo(() => parser(text, {
+    disableParsingRawHTML: true,
+    disableFrontmatter: true,
+    forceBlock: true,
+    optimizeForStreaming: streaming,
+  }), [text, streaming]);
+
+  return (
+    <div className="md">
+      {astToJSX(ast, {
+        wrapper: null,
+        renderRule(next, node, renderChildren, state) {
+          switch (node.type) {
+            case RuleType.codeBlock:
+              return <CodeBlock key={state.key} code={node.text} language={node.lang} />;
+            case RuleType.codeInline: {
+              const file = onOpenFile && !state.inAnchor && looksLikeInlinePath(node.text)
+                ? conversationFileTarget(node.text) : undefined;
+              return file && onOpenFile ? (
+                <button key={state.key} type="button" className="conversation-file-link" title={file}
+                  onClick={() => onOpenFile(file)}><code>{node.text}</code></button>
+              ) : next();
+            }
+            case RuleType.link: {
+              const children = renderChildren(node.children, { ...state, inAnchor: true });
+              const href = node.target && externalConversationUrl(node.target);
+              if (href) return <a key={state.key} href={href} target="_blank" rel="noreferrer noopener" title={node.title}>{children}</a>;
+              const file = onOpenFile && node.target && conversationFileTarget(node.target, true);
+              if (file && onOpenFile) return (
+                <button key={state.key} type="button" className="conversation-file-link" title={file}
+                  onClick={() => onOpenFile(file)}>{children}</button>
+              );
+              return <span key={state.key}>{children}</span>;
+            }
+            case RuleType.table:
+              return <div key={state.key} className="md-table">{next()}</div>;
+            // Keep reply rendering passive when the content includes HTML or remote images.
+            case RuleType.image:
+              return <span key={state.key}>{node.alt}</span>;
+            case RuleType.htmlBlock:
+            case RuleType.htmlSelfClosing:
+            case RuleType.htmlComment:
+              return null;
+            default:
+              return next();
+          }
+        },
+      })}
+    </div>
+  );
 }

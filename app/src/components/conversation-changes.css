@@ -1,0 +1,124 @@
+.conversation-changes {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.conversation-changes-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.conversation-changes-controls select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+}
+
+.conversation-changes-controls select:focus-visible {
+  outline: 1px solid var(--accent);
+}
+
+.conversation-changes-message {
+  color: var(--muted);
+  font-size: 0.86em;
+  margin: 0;
+}
+
+.conversation-changes-stat > summary {
+  color: var(--text-soft);
+  cursor: pointer;
+  font-size: 0.88em;
+}
+
+.diff-view .diff-review-line {
+  display: grid;
+  grid-template-columns: 5ch 5ch minmax(0, 1fr);
+  padding: 0;
+}
+
+.diff-view .diff-review-line.is-selected {
+  background: var(--accent-soft);
+}
+
+.diff-review-line > code {
+  padding: 0 10px;
+}
+
+.diff-review-line-number,
+.diff-review-gutter {
+  box-sizing: border-box;
+  text-align: right;
+  padding: 0 5px 0 2px;
+  color: var(--muted);
+  font: inherit;
+  user-select: none;
+}
+
+.diff-review-line-number {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.diff-review-line-number:hover,
+.diff-review-line-number[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--accent-soft);
+}
+
+.diff-review-line-number:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.diff-review-feedback {
+  max-width: 34rem;
+  margin: 5px 8px;
+  padding: 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  display: grid;
+  gap: 6px;
+  white-space: normal;
+}
+
+.diff-review-feedback label {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+
+.diff-review-feedback label code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-review-feedback textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 3em;
+  resize: vertical;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.diff-review-feedback-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}

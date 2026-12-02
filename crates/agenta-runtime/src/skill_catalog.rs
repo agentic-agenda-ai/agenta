@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
 pub struct InstalledSkill {
-    name: String,
+    pub name: String,
     description: Option<String>,
 }
 
@@ -67,6 +67,20 @@ pub(crate) fn roots(runtime: Option<RuntimeKind>, source_codex: &Path) -> Vec<Pa
 
 pub fn list(runtime: Option<RuntimeKind>, source_codex: &Path) -> io::Result<Vec<InstalledSkill>> {
     scan(&roots(runtime, source_codex))
+}
+
+pub fn for_conversation(
+    agent: &agenta_protocol::Agent,
+    source_codex: &Path,
+    workspace: Option<&Path>,
+) -> io::Result<Vec<InstalledSkill>> {
+    let mut roots = workspace.map_or_else(Vec::new, |root| vec![root.join(".agents/skills")]);
+    roots.extend(self::roots(Some(agent.runtime), source_codex));
+    let mut results = scan(&roots)?;
+    if agent.skill_isolation {
+        results.retain(|skill| agent.skills.contains(&skill.name));
+    }
+    Ok(results)
 }
 
 fn scan(roots: &[PathBuf]) -> io::Result<Vec<InstalledSkill>> {

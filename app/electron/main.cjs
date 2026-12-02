@@ -50,6 +50,17 @@ const TRAY_ICON =
   "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAJklEQVR42mNgGKzgPw5MtkaiDaLIgP8k4lEDaGHAwKcDqiRl+gMAPZB7hbRsUn0AAAAASUVORK5CYII=";
 
 app.setName("Agenta");
+if (app.isPackaged) app.setAsDefaultProtocolClient("agenta");
+
+app.on("open-url", (event, url) => {
+  const target = /^agenta:\/\/(?:session|conversation|message|chat)\/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})(?:(?:\?seq=|\/)(\d+))?\/?$/i.exec(url);
+  if (!target) return;
+  const seq = target[2] ? Number(target[2]) : undefined;
+  if (seq !== undefined && (!Number.isSafeInteger(seq) || seq <= 0)) return;
+  event.preventDefault();
+  pendingOpenTarget = { view: "sessions", sessionId: target[1].toLowerCase(), seq };
+  if (mainWindow) openTarget(pendingOpenTarget);
+});
 
 function agentadPath() {
   const candidates = [
@@ -240,6 +251,7 @@ function openTarget(target) {
     pendingOpenTarget = target;
     return;
   }
+  pendingOpenTarget = null;
   mainWindow.webContents.send("agenta:open-view", target);
 }
 

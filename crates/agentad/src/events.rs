@@ -10,21 +10,65 @@ const WAITING_APPROVAL_REASON: &str = "等待审批";
 pub(crate) const FAILED_REASON: &str = "会话失败，需要处理";
 const RESTART_REASON: &str = "agentad 重启，会话已中断，需要继续";
 
-pub async fn consume(state: AppState, mut rx: mpsc::UnboundedReceiver<SessionEvent>) {
-    while let Some(mut event) = rx.recv().await {
-        if let Err(error) = handle(&state, &mut event).await {
-            tracing::warn!(%error, session_id = event.session_id, "failed to persist runtime event");
+pub async fn consume(
+    state: AppState,
+    mut rx: mpsc::UnboundedReceiver<agenta_runtime::RuntimeEvent>,
+) {
+    while let Some(mut delivery) = rx.recv().await {
+        if let Err(error) = apply_delivery(&state, &mut delivery).await {
+            tracing::warn!(%error, session_id = delivery.event.session_id, "failed to persist runtime event");
         }
     }
 }
 
-async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()> {
-    let _session_update = state.session_updates.lock().await;
-    state.store.append_event(event).await?;
+pub(crate) async fn apply_delivery(
+    state: &AppState,
+    delivery: &mut agenta_runtime::RuntimeEvent,
+) -> anyhow::Result<()> {
+    let _update = state.session_updates.lock().await;
+    if !delivery.is_retired() {
+        let current = delivery.projects_current_turn();
+        record_locked(state, &mut delivery.event, current).await?;
+        delivery.applied();
+    }
+    Ok(())
+}
 
+pub(crate) async fn record_locked(
+    state: &AppState,
+    event: &mut SessionEvent,
+    current: bool,
+) -> anyhow::Result<()> {
     let session = state.store.get_session(&event.session_id).await?;
+    if let Some(session) = session.as_ref().filter(|_| current) {
+        let turn = event
+            .data
+            .as_ref()
+            .and_then(|data| data.pointer("/turn/id"))
+            .and_then(serde_json::Value::as_str);
+        if session
+            .turn_id
+            .as_deref()
+            .zip(turn)
+            .is_none_or(|(active, observed)| active == observed)
+        {
+            crate::conversation_checkpoints::on_event(state, session, event).await;
+        }
+    }
+    state.store.append_event(event).await?;
     if let Some(mut session) = session {
         let previous_status = session.status;
+        let completed_turn_id = event
+            .data
+            .as_ref()
+            .and_then(|data| data.pointer("/turn/id"))
+            .and_then(serde_json::Value::as_str);
+        let current_turn = current
+            && session
+                .turn_id
+                .as_deref()
+                .zip(completed_turn_id)
+                .is_none_or(|(current, complete)| current == complete);
         let previous_approval_title = session
             .pending_approval
             .as_ref()
@@ -39,48 +83,58 @@ async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()
                 {
                     session.native_session_id = Some(native_id.to_string());
                 }
-                if let Some(turn_id) = event.data.as_ref().and_then(|data| data.get("turnId")) {
-                    session.turn_id = turn_id.as_str().map(str::to_owned);
-                }
-                if let Some(status) = event.status.as_deref().and_then(parse_status) {
-                    session.status = status;
-                    if !matches!(status, SessionStatus::WaitingApproval) {
-                        session.pending_approval = None;
+                if current {
+                    if let Some(turn_id) = event.data.as_ref().and_then(|data| data.get("turnId")) {
+                        session.turn_id = turn_id.as_str().map(str::to_owned);
                     }
-                    if !matches!(
-                        status,
-                        SessionStatus::Running | SessionStatus::WaitingApproval
-                    ) {
-                        session.turn_id = None;
+                    if let Some(status) = event.status.as_deref().and_then(parse_status) {
+                        session.status = status;
+                        if !matches!(status, SessionStatus::WaitingApproval) {
+                            session.pending_approval = None;
+                        }
+                        if !matches!(
+                            status,
+                            SessionStatus::Running | SessionStatus::WaitingApproval
+                        ) {
+                            session.turn_id = None;
+                        }
                     }
                 }
             }
-            SessionEventKind::ApprovalRequested => {
+            SessionEventKind::ApprovalRequested if current => {
                 if let Some(data) = event.data.clone() {
                     if let Ok(request) = serde_json::from_value::<ApprovalRequest>(data) {
                         session.pending_approval = Some(request);
                     }
                 }
             }
-            SessionEventKind::ApprovalResolved => {
+            SessionEventKind::ApprovalResolved if current => {
                 session.pending_approval = None;
                 if session.status == SessionStatus::WaitingApproval {
                     session.status = SessionStatus::Running;
                 }
             }
-            SessionEventKind::TurnCompleted => {
+            SessionEventKind::TurnCompleted if current_turn => {
                 match event.status.as_deref() {
                     Some("failed") => session.status = SessionStatus::Failed,
-                    Some("interrupted") => session.status = SessionStatus::Interrupted,
-                    Some("completed") => session.status = SessionStatus::WaitingInput,
+                    Some("interrupted" | "cancelled") => {
+                        session.status = SessionStatus::Interrupted
+                    }
+                    Some("completed" | "end_turn") => session.status = SessionStatus::WaitingInput,
                     _ => {}
                 }
                 session.pending_approval = None;
                 session.turn_id = None;
             }
-            SessionEventKind::Error => {
+            SessionEventKind::Error if current => {
                 // Errors can be recoverable; the runtime will emit a status
                 // event if the session actually failed.
+                if previous_status == SessionStatus::Starting
+                    && session.turn_id.is_none()
+                    && session.pending_approval.is_none()
+                {
+                    session.status = SessionStatus::WaitingInput;
+                }
             }
             _ => {}
         }
@@ -88,21 +142,32 @@ async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()
         session.last_event_at = Some(event.created_at);
         session.updated_at = Utc::now();
         state.store.save_session(&session).await?;
-        if let Err(error) = sync_todo(
-            state,
-            &session,
-            event,
-            previous_status,
-            previous_approval_title.as_deref(),
-        )
-        .await
-        {
-            tracing::warn!(%error, session_id = session.id, "failed to sync parent todo");
+        if current {
+            if let Err(error) = sync_todo(
+                state,
+                &session,
+                event,
+                previous_status,
+                previous_approval_title.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!(%error, session_id = session.id, "failed to sync parent todo");
+            }
         }
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
         });
-        state.broadcast(ServerEvent::SessionUpserted { session });
+        state.broadcast(ServerEvent::SessionUpserted {
+            session: session.clone(),
+        });
+        if current {
+            if let Err(error) =
+                crate::conversation_queue::after_event(state, &session, event, current_turn).await
+            {
+                tracing::warn!(error = %error.message, session_id = session.id, "failed to advance conversation queue");
+            }
+        }
     } else {
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
@@ -243,17 +308,19 @@ async fn other_pending_reason(
     todo_id: &str,
     current_session_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    for session in state.store.list_sessions().await? {
-        if session.todo_id.as_deref() != Some(todo_id)
-            || session.id == current_session_id
-            || session.status == SessionStatus::Archived
-        {
+    for session in state.store.sessions_for_todo(todo_id).await? {
+        if session.id == current_session_id || session.status == SessionStatus::Archived {
             continue;
         }
         if let Some(approval) = session.pending_approval {
             return Ok(Some(approval.title));
         }
-        if session.status == SessionStatus::WaitingApproval {
+        if session.status == SessionStatus::WaitingApproval
+            || state
+                .runtime_manager
+                .has_pending_approval(&session.id)
+                .await
+        {
             return Ok(Some(WAITING_APPROVAL_REASON.to_string()));
         }
     }

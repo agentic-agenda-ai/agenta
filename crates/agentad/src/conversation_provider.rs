@@ -1,0 +1,614 @@
+use crate::{
+    rpc::{conflict, internal, invalid_params, not_found},
+    state::AppState,
+};
+use agenta_protocol::{
+    Agent, ConfigureAcpOptionParams, ConversationCatalogParams, CreateSessionParams, Group,
+    Membership, RpcError, RuntimeKind, ServerEvent, Session, SessionStatus, Todo, Workspace,
+    WorkspaceKind,
+};
+use agenta_runtime::{acp, RuntimeContext};
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+const CATALOG_TTL: Duration = Duration::from_secs(45);
+const UNAVAILABLE_TTL: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(18);
+
+#[derive(Default)]
+pub(crate) struct SessionScopeParams<'a> {
+    pub(crate) agent_id: Option<&'a str>,
+    pub(crate) todo_id: Option<&'a str>,
+    pub(crate) workspace_id: Option<&'a str>,
+    pub(crate) group_id: Option<&'a str>,
+    pub(crate) temporary_workspace: Option<bool>,
+    pub(crate) cwd: Option<&'a str>,
+}
+
+impl<'a> From<&'a CreateSessionParams> for SessionScopeParams<'a> {
+    fn from(params: &'a CreateSessionParams) -> Self {
+        Self {
+            agent_id: params.agent_id.as_deref(),
+            todo_id: params.todo_id.as_deref(),
+            workspace_id: params.workspace_id.as_deref(),
+            group_id: params.group_id.as_deref(),
+            temporary_workspace: params.temporary_workspace,
+            cwd: params.cwd.as_deref(),
+        }
+    }
+}
+
+pub(crate) struct SessionScope {
+    pub(crate) agent: Agent,
+    pub(crate) todo: Option<Todo>,
+    pub(crate) group_id: Option<String>,
+    pub(crate) membership_id: Option<String>,
+    pub(crate) workspace: Option<Workspace>,
+    pub(crate) cwd_override: Option<String>,
+}
+
+/// Both draft discovery and session creation must resolve the same grants and workspace.
+pub(crate) async fn resolve_session_scope(
+    state: &AppState,
+    params: SessionScopeParams<'_>,
+) -> Result<SessionScope, RpcError> {
+    let settings = state
+        .store
+        .settings(&state.home.to_string_lossy())
+        .await
+        .map_err(internal)?;
+    let todo = match params.todo_id {
+        Some(id) => Some(
+            state
+                .store
+                .get_todo(id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("Todo 不存在"))?,
+        ),
+        None => None,
+    };
+    let group_id = params.group_id.map(str::to_owned).or_else(|| match &todo {
+        Some(todo) => todo.group_id.clone(),
+        None => settings.default_group_id,
+    });
+    let group = match group_id.as_deref() {
+        Some(id) => Some(
+            state
+                .store
+                .get_group(id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("小组不存在"))?,
+        ),
+        None => None,
+    };
+    let memberships = if group.is_some() {
+        state.store.list_memberships().await.map_err(internal)?
+    } else {
+        Vec::new()
+    };
+    let membership = |agent_id: &str| {
+        memberships.iter().find(|member| {
+            member.agent_id == agent_id && Some(&member.group_id) == group_id.as_ref()
+        })
+    };
+    let agent_id = if let Some(id) = params.agent_id {
+        Some(id)
+    } else if let Some(todo) = &todo {
+        let saved_id = todo
+            .assignee_agent_id
+            .as_deref()
+            .filter(|_| todo.group_id == group_id);
+        let lead_id = group.as_ref().map(|group| group.lead_agent_id.as_str());
+        match (saved_id, lead_id) {
+            (Some(saved_id), Some(lead_id)) => {
+                let honor_saved = todo.assignee_is_explicit
+                    || saved_id == lead_id
+                    || membership(saved_id).is_some()
+                    || crate::sources::has_legacy_direct_assignee(&state.store, todo, saved_id)
+                        .await
+                        .map_err(internal)?;
+                Some(if honor_saved { saved_id } else { lead_id })
+            }
+            _ => saved_id.or(lead_id),
+        }
+    } else {
+        None
+    }
+    .or(settings.default_agent_id.as_deref())
+    .ok_or_else(|| invalid_params("还没有默认 Agent，请先完成引导"))?;
+    let mut agent = state
+        .store
+        .get_agent(agent_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Agent 不存在"))?;
+    let membership = membership(agent_id);
+    let membership_id = membership.map(|membership| membership.id.clone());
+    merge_skill_grants(&mut agent, group.as_ref(), membership);
+
+    let temporary_workspace = params.temporary_workspace.unwrap_or_else(|| {
+        params.workspace_id.is_none()
+            && params.cwd.is_none()
+            && todo.as_ref().is_some_and(|todo| todo.temporary_workspace)
+    });
+    if temporary_workspace && (params.workspace_id.is_some() || params.cwd.is_some()) {
+        return Err(invalid_params("临时工作区不能同时指定工作目录"));
+    }
+    let (workspace, cwd_override) = if temporary_workspace {
+        (None, None)
+    } else {
+        let saved_workspace_id = params
+            .workspace_id
+            .or_else(|| todo.as_ref()?.workspace_ids.first().map(String::as_str));
+        let default_workspace_id = settings.default_workspace_id.as_deref().filter(|id| {
+            todo.is_none()
+                || group
+                    .as_ref()
+                    .is_none_or(|group| group.allows_workspace(id))
+        });
+        resolve_workspace(
+            state,
+            group.as_ref(),
+            saved_workspace_id,
+            default_workspace_id,
+            params.cwd,
+        )
+        .await?
+    };
+    Ok(SessionScope {
+        agent,
+        todo,
+        group_id,
+        membership_id,
+        workspace,
+        cwd_override,
+    })
+}
+
+async fn resolve_workspace(
+    state: &AppState,
+    group: Option<&Group>,
+    workspace_id: Option<&str>,
+    default_workspace_id: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<(Option<Workspace>, Option<String>), RpcError> {
+    let restricted = group.filter(|group| !group.allowed_workspace_ids.is_empty());
+    let mut workspace = match workspace_id {
+        Some(id) => Some(
+            state
+                .store
+                .get_workspace(id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("工作区不存在"))?,
+        ),
+        None if cwd.is_some() && restricted.is_some() => None,
+        None => match default_workspace_id {
+            Some(id) => state.store.get_workspace(id).await.map_err(internal)?,
+            None => None,
+        },
+    };
+    let Some(group) = restricted else {
+        return Ok((workspace, cwd.map(str::to_owned)));
+    };
+    if workspace
+        .as_ref()
+        .is_some_and(|workspace| !group.allows_workspace(&workspace.id))
+    {
+        return Err(invalid_params("小组无权访问此工作区"));
+    }
+    let Some(cwd) = cwd else {
+        return Ok((workspace, None));
+    };
+
+    // Explicit paths must stay inside a permitted workspace after resolving symlinks.
+    let path = tokio::fs::canonicalize(cwd)
+        .await
+        .map_err(|_| invalid_params("工作目录不存在或无法解析"))?;
+    if workspace.is_none() {
+        workspace = state
+            .store
+            .list_workspaces()
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .filter(|workspace| path.starts_with(&workspace.path))
+            .max_by_key(|workspace| Path::new(&workspace.path).components().count());
+    }
+    if !workspace.as_ref().is_some_and(|workspace| {
+        group.allows_workspace(&workspace.id) && path.starts_with(&workspace.path)
+    }) {
+        return Err(invalid_params("工作目录不在小组可访问的工作区内"));
+    }
+    Ok((workspace, Some(path.to_string_lossy().into_owned())))
+}
+
+pub(crate) fn merge_skill_grants(
+    agent: &mut Agent,
+    group: Option<&Group>,
+    membership: Option<&Membership>,
+) {
+    agent.skills.extend(
+        group
+            .into_iter()
+            .flat_map(|group| group.granted_skills.iter().cloned()),
+    );
+    agent.skills.extend(
+        membership
+            .into_iter()
+            .flat_map(|member| member.extra_skills.iter().cloned()),
+    );
+    agent.skills.sort();
+    agent.skills.dedup();
+}
+
+struct CachedCatalog {
+    value: Value,
+    expires: Instant,
+}
+
+type CatalogSlot = Arc<Mutex<Option<CachedCatalog>>>;
+static CATALOGS: OnceLock<Mutex<HashMap<String, CatalogSlot>>> = OnceLock::new();
+
+pub(crate) async fn conversation_catalog(
+    state: &AppState,
+    params: ConversationCatalogParams,
+) -> Result<Value, RpcError> {
+    let scope = resolve_session_scope(
+        state,
+        SessionScopeParams {
+            agent_id: Some(&params.agent_id),
+            todo_id: params.todo_id.as_deref(),
+            workspace_id: params.workspace_id.as_deref(),
+            group_id: params.group_id.as_deref(),
+            temporary_workspace: params.temporary_workspace,
+            cwd: None,
+        },
+    )
+    .await?;
+    let runtime = scope.agent.runtime;
+    if !is_acp(runtime) {
+        return Ok(empty_catalog(
+            runtime,
+            "unsupported",
+            "此运行时不使用 ACP。",
+        ));
+    }
+    let key = serde_json::to_string(&(
+        &state.home,
+        &state.codex_source_home,
+        (
+            &scope.agent.id,
+            runtime,
+            &scope.agent.model,
+            scope.agent.effort,
+            scope.agent.skill_isolation,
+            &scope.agent.skills,
+            scope.agent.updated_at,
+        ),
+        (&scope.group_id, &scope.membership_id),
+        scope.todo.as_ref().map(|todo| &todo.id),
+        &scope.workspace,
+        &scope.cwd_override,
+    ))
+    .map_err(internal)?;
+    let slot = {
+        let mut entries = CATALOGS.get_or_init(Default::default).lock().await;
+        entries.retain(|_, slot| {
+            slot.try_lock().ok().is_none_or(|entry| {
+                Arc::strong_count(slot) > 1
+                    || entry
+                        .as_ref()
+                        .is_some_and(|item| item.expires > Instant::now())
+            })
+        });
+        entries.entry(key).or_default().clone()
+    };
+    let state = state.clone();
+    // Finish closing the provider and removing the probe directory if the UI disconnects.
+    tokio::spawn(async move {
+        let mut entry = slot.lock().await;
+        if let Some(cached) = entry
+            .as_ref()
+            .filter(|cached| cached.expires > Instant::now())
+        {
+            return cached.value.clone();
+        }
+        let (value, ttl) = match probe_catalog(&state, scope).await {
+            Ok(data) => (data, CATALOG_TTL),
+            Err(error) => (
+                empty_catalog(runtime, "unavailable", &format!("{error:#}")),
+                UNAVAILABLE_TTL,
+            ),
+        };
+        *entry = Some(CachedCatalog {
+            value: value.clone(),
+            expires: Instant::now() + ttl,
+        });
+        value
+    })
+    .await
+    .map_err(internal)
+}
+
+fn empty_catalog(runtime: RuntimeKind, status: &str, detail: &str) -> Value {
+    json!({
+        "runtime": runtime, "status": status, "detail": detail,
+        "modelChoices": [], "modelChoiceId": null, "options": [], "commands": null,
+    })
+}
+
+async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let parent = state.home.join("runtimes/conversation-probes");
+    tokio::fs::create_dir_all(&parent).await?;
+    let dir = parent.join(&session_id);
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(&dir).await?;
+    let runtime = scope.agent.runtime;
+    let result = async {
+        let dir = tokio::fs::canonicalize(&dir).await?;
+        let cwd = probe_cwd(&scope, &dir).await?;
+        let ctx = RuntimeContext {
+            session_id,
+            agent: scope.agent,
+            todo: scope.todo,
+            workspace: scope.workspace,
+            cwd: cwd.to_string_lossy().into_owned(),
+            codex_source_home: state.codex_source_home.clone(),
+            agenta_home: state.home.clone(),
+            resume_session_id: None,
+            history_context: None,
+            send_initial_prompt: false,
+            initial_prompt: None,
+            initial_attachments: Vec::new(),
+            require_acp_model: false,
+            acp_options: Vec::new(),
+            codex_options: None,
+            permission_mode: None,
+        };
+        let mut data = acp::conversation_catalog(&ctx, &dir, PROBE_TIMEOUT).await?;
+        data.insert("runtime".into(), json!(runtime));
+        data.insert("status".into(), json!("ready"));
+        Ok(Value::Object(data))
+    }
+    .await;
+    if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
+        tracing::warn!(%error, probe = %dir.display(), "could not remove ACP probe directory");
+    }
+    result
+}
+
+async fn probe_cwd(scope: &SessionScope, dir: &Path) -> Result<PathBuf> {
+    if let Some(cwd) = &scope.cwd_override {
+        return Ok(tokio::fs::canonicalize(cwd).await?);
+    }
+    let scratch = dir.join("workspace");
+    let Some(workspace) = &scope.workspace else {
+        tokio::fs::create_dir(&scratch).await?;
+        return Ok(scratch);
+    };
+    let root = tokio::fs::canonicalize(&workspace.path)
+        .await
+        .context("无法读取工作区目录")?;
+    if workspace.kind != WorkspaceKind::Repo || scope.todo.is_none() {
+        return Ok(root);
+    }
+    // A Todo runs from its base commit. A private checkout reads that same tree
+    // without creating a branch or worktree registration in the source repository.
+    let base = format!(
+        "{}^{{commit}}",
+        workspace.default_branch.as_deref().unwrap_or("HEAD")
+    );
+    let commit = git(&root, ["rev-parse", "--verify", "--end-of-options", &base]).await?;
+    git(
+        dir,
+        [
+            OsString::from("clone"),
+            "--quiet".into(),
+            "--local".into(),
+            "--shared".into(),
+            "--no-checkout".into(),
+            "--".into(),
+            root.into_os_string(),
+            scratch.clone().into_os_string(),
+        ],
+    )
+    .await?;
+    git(
+        &scratch,
+        ["checkout", "--quiet", "--detach", commit.trim(), "--"],
+    )
+    .await?;
+    Ok(scratch)
+}
+
+async fn git(cwd: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<String> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let result = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .context("准备 ACP 预览目录超时")??;
+    if !result.status.success() {
+        return Err(anyhow!(
+            "准备 ACP 预览目录失败：{}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8(result.stdout)?)
+}
+
+fn is_acp(runtime: RuntimeKind) -> bool {
+    matches!(runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity)
+}
+
+pub(crate) async fn configure_acp_option(
+    state: &AppState,
+    params: ConfigureAcpOptionParams,
+) -> Result<Session, RpcError> {
+    let state = state.clone();
+    // A disconnected caller should not leave the provider and stored selection out of sync.
+    tokio::spawn(async move {
+        let _option_update = state.acp_model_updates.lock().await;
+        let previous = state
+            .store
+            .get_session(&params.session_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| not_found("会话不存在"))?;
+        if !is_acp(previous.runtime) {
+            return Err(conflict("只有 ACP 会话支持此配置"));
+        }
+        if previous.native_session_id.is_none()
+            || !state.runtime_manager.is_running(&previous.id).await
+        {
+            return Err(conflict("ACP 会话当前未运行"));
+        }
+        if !matches!(
+            previous.status,
+            SessionStatus::WaitingInput | SessionStatus::Interrupted
+        ) {
+            return Err(conflict("ACP 会话正忙，无法修改配置"));
+        }
+        let confirmed = state
+            .runtime_manager
+            .configure_acp_option(&previous.id, params.config_id.clone(), params.value)
+            .await
+            .map_err(conflict)?;
+
+        let _update = state.session_updates.lock().await;
+        let mut session = state
+            .store
+            .get_session(&previous.id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| not_found("会话不存在"))?;
+        if session.status == SessionStatus::Archived
+            || session.runtime != previous.runtime
+            || session.native_session_id != previous.native_session_id
+        {
+            return Err(conflict("ACP 会话已变更"));
+        }
+        if let Some(model_id) = confirmed.model_id {
+            session.model = model_id;
+        }
+        let previous_options = session.acp_options.as_deref().unwrap_or_default();
+        let selections: Vec<_> = confirmed
+            .selections
+            .into_iter()
+            .filter(|selection| {
+                selection.config_id == params.config_id
+                    || previous_options
+                        .iter()
+                        .any(|previous| previous.config_id == selection.config_id)
+            })
+            .collect();
+        session.acp_options = (!selections.is_empty()).then_some(selections);
+        session.updated_at = Utc::now();
+        state.store.save_session(&session).await.map_err(internal)?;
+        state.broadcast(ServerEvent::SessionUpserted {
+            session: session.clone(),
+        });
+        Ok(session)
+    })
+    .await
+    .map_err(internal)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenta_core::service;
+    use agenta_protocol::Effort;
+
+    #[tokio::test]
+    async fn todo_probe_checks_out_the_selected_base_without_mutating_source() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("agenta-provider-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("source repo");
+        let probe = root.join("probe");
+        tokio::fs::create_dir_all(&repo).await?;
+        tokio::fs::create_dir(&probe).await?;
+        let result = async {
+            git(&repo, ["init", "--quiet", "-b", "base"]).await?;
+            let file = repo.join("AGENTS.md");
+            tokio::fs::write(&file, "tracked provider config").await?;
+            git(&repo, ["add", "--", "AGENTS.md"]).await?;
+            git(
+                &repo,
+                [
+                    "-c",
+                    "user.name=Agenta Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "Fixture",
+                ],
+            )
+            .await?;
+            git(&repo, ["checkout", "--quiet", "-b", "working"]).await?;
+            tokio::fs::write(&file, "uncommitted changes").await?;
+            let worktrees = git(&repo, ["worktree", "list", "--porcelain"]).await?;
+
+            let scope = SessionScope {
+                agent: service::default_agent(RuntimeKind::Dsh, "base", Effort::Medium, "Fixture"),
+                todo: Some(Todo::new("Todo fixture")),
+                group_id: None,
+                membership_id: None,
+                workspace: Some(Workspace {
+                    id: "repo".into(),
+                    name: "Repo".into(),
+                    path: repo.to_string_lossy().into_owned(),
+                    kind: WorkspaceKind::Repo,
+                    git_remote: None,
+                    default_branch: Some("base".into()),
+                    default_group_id: None,
+                    created_at: Utc::now(),
+                }),
+                cwd_override: None,
+            };
+            let cwd = probe_cwd(&scope, &probe).await?;
+            assert!(cwd.starts_with(&probe));
+            assert_eq!(
+                tokio::fs::read_to_string(cwd.join("AGENTS.md")).await?,
+                "tracked provider config"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&file).await?,
+                "uncommitted changes"
+            );
+            assert_eq!(
+                git(&repo, ["worktree", "list", "--porcelain"]).await?,
+                worktrees
+            );
+            Ok(())
+        }
+        .await;
+        tokio::fs::remove_dir_all(root).await?;
+        result
+    }
+}

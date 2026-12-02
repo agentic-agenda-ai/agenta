@@ -95,6 +95,7 @@ impl AppState {
             started_at: Instant::now(),
         };
         state.recover_sessions().await?;
+        crate::conversation_queue::recover(&state).await?;
         tokio::spawn(crate::events::consume(state.clone(), event_rx));
         tokio::spawn(crate::sources::consume_events(
             state.clone(),

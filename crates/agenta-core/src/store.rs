@@ -1,5 +1,5 @@
 use agenta_protocol::{
-    Agent, AppSettings, Group, Id, InboxItem, Membership, RouterRole, Session, SessionEvent,
+    Agent, AppSettings, ConversationSearchHit, Group, Id, InboxItem, Membership, RouterRole, Session, SessionEvent,
     SessionStatus, Todo, Workspace,
 };
 use anyhow::{ensure, Context, Result};
@@ -420,8 +420,28 @@ impl Store {
         self.get("session", id).await
     }
 
+    pub async fn sessions_for_todo(&self, id: &str) -> Result<Vec<Session>> {
+        let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM entities WHERE kind='session'
+            AND json_extract(data,'$.todoId')=? ORDER BY updated_at DESC, id")
+            .bind(id).fetch_all(&self.pool).await?;
+        rows.iter().map(|data| Ok(serde_json::from_str(data)?)).collect()
+    }
+
     pub async fn save_session(&self, session: &Session) -> Result<()> {
         self.put("session", &session.id, session).await
+    }
+
+    pub async fn conversation_queue<T: DeserializeOwned>(&self, id: &str) -> Result<Option<T>> {
+        self.get("conversation_queue", id).await
+    }
+
+    pub async fn save_conversation_queue<T: Serialize>(&self, id: &str, queue: &T) -> Result<()> {
+        self.put("conversation_queue", id, queue).await
+    }
+
+    pub async fn remove_conversation_queue(&self, id: &str) -> Result<()> {
+        self.delete("conversation_queue", id).await?;
+        Ok(())
     }
 
     pub async fn attach_scratch_workspace(
@@ -495,6 +515,7 @@ impl Store {
 
     pub async fn delete_session(&self, id: &str) -> Result<()> {
         self.delete("session", id).await?;
+        self.remove_conversation_queue(id).await?;
         sqlx::query("DELETE FROM session_events WHERE session_id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -547,6 +568,66 @@ impl Store {
             out.push(serde_json::from_str(&data)?);
         }
         Ok(out)
+    }
+
+    pub async fn get_session_event(&self, session_id: &str, seq: i64) -> Result<Option<SessionEvent>> {
+        let data = sqlx::query_scalar::<_, String>(
+            "SELECT data FROM session_events WHERE session_id = ? AND seq = ?",
+        )
+        .bind(session_id)
+        .bind(seq)
+        .fetch_optional(&self.pool)
+        .await?;
+        data.map(|data| serde_json::from_str(&data))
+            .transpose()
+            .context("decode session event")
+    }
+
+    pub async fn search_conversations(&self, query: &str) -> Result<Vec<ConversationSearchHit>> {
+        let titles = sqlx::query(
+            "SELECT id, json_extract(data, '$.title') AS title
+             FROM entities
+             WHERE kind = 'session' AND json_extract(data, '$.status') != 'archived'
+                AND instr(lower(json_extract(data, '$.title')), lower(?)) > 0
+             ORDER BY updated_at DESC LIMIT 12"
+        ).bind(query).fetch_all(&self.pool).await?;
+        let mut hits = titles.into_iter().map(|row| ConversationSearchHit {
+            session_id: row.get("id"),
+            seq: None,
+            title: row.get("title"),
+            excerpt: String::new(),
+        }).collect::<Vec<_>>();
+        let messages = sqlx::query(
+            "SELECT event.session_id, event.seq, json_extract(session.data, '$.title') AS title,
+                json_extract(event.data, '$.text') AS text
+             FROM session_events AS event
+             JOIN entities AS session ON session.kind = 'session' AND session.id = event.session_id
+             WHERE json_extract(session.data, '$.status') != 'archived'
+                AND json_extract(event.data, '$.kind') IN ('user_message', 'assistant_message')
+                AND instr(lower(json_extract(event.data, '$.text')), lower(?)) > 0
+                AND NOT EXISTS (
+                    SELECT 1 FROM session_events AS marker
+                    WHERE marker.session_id = event.session_id AND marker.seq > event.seq
+                        AND json_extract(marker.data, '$.data.historyRewind.afterSeq') < event.seq
+                        AND json_extract(marker.data, '$.data.historyRewind.beforeSeq') >= event.seq
+                )
+             ORDER BY event.created_at DESC LIMIT 40"
+        ).bind(query).fetch_all(&self.pool).await?;
+        hits.extend(messages.into_iter().map(|row| {
+            let text: String = row.get("text");
+            let exact = text.find(query);
+            let folded = (text.is_ascii() && query.is_ascii()).then(|| text.to_ascii_lowercase());
+            let index = exact.or_else(|| folded.as_ref()?.find(&query.to_ascii_lowercase())).unwrap_or(0);
+            let start = text[..index].char_indices().rev().nth(35).map_or(0, |(index, _)| index);
+            let excerpt = text[start..].chars().take(200).collect::<String>().replace('\n', " ");
+            ConversationSearchHit {
+                session_id: row.get("session_id"),
+                seq: Some(row.get("seq")),
+                title: row.get("title"),
+                excerpt: if start == 0 { excerpt } else { format!("…{excerpt}") },
+            }
+        }));
+        Ok(hits)
     }
 
     pub async fn event_count(&self, session_id: &str) -> Result<i64> {

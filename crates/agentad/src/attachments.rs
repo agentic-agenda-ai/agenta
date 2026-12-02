@@ -1,9 +1,9 @@
-use agenta_protocol::UploadAttachment;
+use agenta_protocol::{SessionEvent, SessionEventKind, UploadAttachment};
 use agenta_runtime::manager::RuntimeAttachment;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use std::path::Path;
-use tokio::{fs, io::AsyncWriteExt};
+use std::path::{Path, PathBuf};
+use tokio::{fs, io::{AsyncReadExt, AsyncWriteExt}};
 use uuid::Uuid;
 
 const MAX_FILES: usize = 4;
@@ -17,6 +17,14 @@ pub struct DecodedAttachment {
     data: Vec<u8>,
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 240
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
 pub fn decode(uploads: Vec<UploadAttachment>) -> Result<Vec<DecodedAttachment>> {
     ensure!(uploads.len() <= MAX_FILES, "一次最多添加 4 个附件");
     let mut total = 0;
@@ -24,14 +32,7 @@ pub fn decode(uploads: Vec<UploadAttachment>) -> Result<Vec<DecodedAttachment>> 
         .into_iter()
         .map(|upload| {
             let name = upload.name.trim();
-            ensure!(
-                !name.is_empty()
-                    && name.len() <= 240
-                    && !matches!(name, "." | "..")
-                    && !name.contains(['/', '\\'])
-                    && !name.chars().any(char::is_control),
-                "附件文件名无效"
-            );
+            ensure!(valid_name(name), "附件文件名无效");
             ensure!(
                 upload.data.len() <= MAX_FILE_BYTES.div_ceil(3) * 4,
                 "单个附件最大 4 MB"
@@ -137,6 +138,70 @@ pub async fn remove_turn(staged: &[RuntimeAttachment]) {
     if let Some(path) = staged.first().and_then(|file| file.path.parent()) {
         let _ = fs::remove_dir_all(path).await;
     }
+}
+
+// Only read attachments referenced by a persisted user message. Legacy records
+// didn't include the upload directory ID, so recover them only when unique.
+pub async fn read_message_file(home: &Path, event: &SessionEvent, index: usize) -> Result<UploadAttachment> {
+    ensure!(event.kind == SessionEventKind::UserMessage, "这条消息没有附件");
+    let data = event.data.as_ref().context("这条消息没有附件")?;
+    let owner = data.get("attachmentOwner").and_then(serde_json::Value::as_str).unwrap_or(&event.session_id);
+    ensure!(Uuid::parse_str(owner).is_ok(), "附件不存在");
+    let files = data.get("attachments").and_then(serde_json::Value::as_array).context("这条消息没有附件")?;
+    let file = files.get(index).context("附件不存在")?;
+    let name = file.get("name").and_then(serde_json::Value::as_str).filter(|name| valid_name(name)).context("附件文件名无效")?;
+    let mime = file.get("mimeType").and_then(serde_json::Value::as_str).unwrap_or("application/octet-stream");
+    let root = home.join("attachments").join(owner);
+    let filename = format!("{}-{name}", index + 1);
+    let directory = if let Some(key) = file.get("storageKey").and_then(serde_json::Value::as_str) {
+        ensure!(Uuid::parse_str(key).is_ok(), "附件不存在");
+        root.join(key)
+    } else {
+        legacy_message_dir(&root, files, event.created_at.into()).await?
+    };
+    let path = directory.join(filename);
+    let canonical_home = fs::canonicalize(home).await?;
+    let allowed = canonical_home.join("attachments").join(owner);
+    ensure!(fs::canonicalize(&root).await? == allowed, "附件目录不可用");
+    ensure!(fs::symlink_metadata(&directory).await?.is_dir(), "附件目录不可用");
+    ensure!(fs::symlink_metadata(&path).await?.is_file(), "附件不可用");
+    let mut bytes = Vec::new();
+    fs::File::open(&path).await?.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).await?;
+    ensure!(bytes.len() <= MAX_FILE_BYTES, "附件超过大小限制");
+    Ok(UploadAttachment { name: name.to_owned(), mime_type: mime.to_owned(), data: STANDARD.encode(bytes) })
+}
+
+async fn legacy_message_dir(root: &Path, files: &[serde_json::Value], sent_at: std::time::SystemTime) -> Result<PathBuf> {
+    let mut expected = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
+        let name = file.get("name").and_then(serde_json::Value::as_str).filter(|name| valid_name(name)).context("附件文件名无效")?;
+        expected.push(format!("{}-{name}", index + 1));
+    }
+    let mut dirs = fs::read_dir(root).await?;
+    let mut matched = None;
+    while let Some(entry) = dirs.next_entry().await? {
+        if !entry.file_type().await?.is_dir()
+            || Uuid::parse_str(&entry.file_name().to_string_lossy()).is_err() {
+            continue;
+        }
+        let modified = entry.metadata().await?.modified()?;
+        if !sent_at.duration_since(modified).is_ok_and(|age| age.as_secs() <= 180) {
+            continue;
+        }
+        let mut contents = fs::read_dir(entry.path()).await?;
+        let mut names = Vec::new();
+        while let Some(item) = contents.next_entry().await? {
+            if !item.file_type().await?.is_file() {
+                break;
+            }
+            names.push(item.file_name().to_string_lossy().into_owned());
+        }
+        if names.len() == expected.len() && expected.iter().all(|name| names.contains(name)) {
+            ensure!(matched.is_none(), "无法确定旧消息对应的附件版本");
+            matched = Some(entry.path());
+        }
+    }
+    matched.context("找不到这条旧消息的附件")
 }
 
 #[cfg(test)]

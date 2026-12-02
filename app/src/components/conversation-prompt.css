@@ -1,0 +1,49 @@
+.conversation-prompt {
+  display: grid;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.conversation-prompt > textarea {
+  display: block;
+  width: 100%;
+}
+
+.conversation-prompt-shortcuts {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.conversation-prompt-preview-toggle {
+  justify-self: end;
+  min-height: 20px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.conversation-prompt-preview-toggle:is(:hover, [aria-expanded="true"]) {
+  background: var(--panel-4);
+  color: var(--text);
+}
+
+.conversation-prompt-preview-toggle:focus-visible {
+  outline: 2px solid var(--text-accent);
+  outline-offset: 1px;
+}
+
+.conversation-prompt-preview {
+  min-width: 0;
+  max-height: 180px;
+  margin-block-start: 4px;
+  padding: 4px 8px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+}

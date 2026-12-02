@@ -1,0 +1,65 @@
+.conversation-context-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.conversation-context-strip > li {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: min(100%, 260px);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--panel-3);
+}
+
+.conversation-context-source {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: 5px;
+  color: var(--text-soft);
+  font-size: 0.85rem;
+  text-decoration: none;
+}
+
+.conversation-context-kind {
+  flex: none;
+  color: var(--muted);
+}
+
+.conversation-context-source > :last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-context-remove {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-inline-end: 2px;
+  padding: 0;
+  border-radius: 5px;
+  color: var(--muted);
+  font-size: 1.1rem;
+  line-height: 1;
+}
+
+.conversation-context-strip :is(button, a):hover:not(:disabled) {
+  background: var(--panel-4);
+  color: var(--text-accent);
+}
+
+.conversation-context-strip :is(button, a):focus-visible {
+  outline: 2px solid var(--text-accent);
+  outline-offset: -1px;
+}

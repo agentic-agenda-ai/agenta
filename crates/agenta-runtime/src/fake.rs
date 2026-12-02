@@ -1,5 +1,6 @@
+use crate::RuntimeEvents;
 use crate::manager::{
-    composer_event, status_event, user_message_event, RuntimeCommand, RuntimeContext,
+    composer_event, status_event, RuntimeCommand, RuntimeContext,
 };
 use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, SessionEvent, SessionEventKind, SessionStatus,
@@ -9,24 +10,24 @@ use chrono::Utc;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-fn emit(tx: &mpsc::UnboundedSender<SessionEvent>, event: SessionEvent) {
-    let _ = tx.send(event);
+fn emit(tx: &RuntimeEvents, event: SessionEvent) {
+    tx.send(event);
 }
 
-fn assistant(tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str, text: &str) {
+fn assistant(tx: &RuntimeEvents, session_id: &str, text: &str) {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::AssistantMessage);
     event.text = Some(text.to_string());
     emit(tx, event);
 }
 
-fn notice(tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str, text: &str) {
+fn notice(tx: &RuntimeEvents, session_id: &str, text: &str) {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Notice);
     event.text = Some(text.to_string());
     emit(tx, event);
 }
 
 fn tool_started(
-    tx: &mpsc::UnboundedSender<SessionEvent>,
+    tx: &RuntimeEvents,
     session_id: &str,
     tool: &str,
     title: &str,
@@ -41,7 +42,7 @@ fn tool_started(
 }
 
 fn tool_completed(
-    tx: &mpsc::UnboundedSender<SessionEvent>,
+    tx: &RuntimeEvents,
     session_id: &str,
     tool: &str,
     title: &str,
@@ -57,7 +58,7 @@ fn tool_completed(
     emit(tx, event);
 }
 
-fn plan(tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str, steps: &[(&str, &str)]) {
+fn plan(tx: &RuntimeEvents, session_id: &str, steps: &[(&str, &str)]) {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Plan);
     event.title = Some("执行计划".to_string());
     event.data = Some(json!({
@@ -67,7 +68,7 @@ fn plan(tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str, steps: &[(&s
 }
 
 fn approval(
-    tx: &mpsc::UnboundedSender<SessionEvent>,
+    tx: &RuntimeEvents,
     session_id: &str,
     approval_id: &str,
     title: &str,
@@ -112,7 +113,7 @@ fn approval(
 pub async fn run(
     ctx: RuntimeContext,
     mut cmd_rx: mpsc::Receiver<RuntimeCommand>,
-    tx: mpsc::UnboundedSender<SessionEvent>,
+    tx: RuntimeEvents,
 ) -> Result<()> {
     let session_id = ctx.session_id.clone();
     emit(&tx, status_event(&session_id, SessionStatus::Starting));
@@ -138,6 +139,7 @@ pub async fn run(
         text: first_text,
         attachments: ctx.initial_attachments,
         codex_options: None,
+        queue_id: None,
     });
 
     if let Some(todo) = ctx
@@ -221,11 +223,13 @@ pub async fn run(
             status_event(&session_id, SessionStatus::WaitingApproval),
         );
     } else if initial.is_none() {
-        assistant(
-            &tx,
-            &session_id,
-            "你好，我是助手。你可以直接跟我对话，需要跟踪进度时再从对话创建 Todo。",
-        );
+        if ctx.send_initial_prompt {
+            assistant(
+                &tx,
+                &session_id,
+                "你好，我是助手。你可以直接跟我对话，需要跟踪进度时再从对话创建 Todo。",
+            );
+        }
         emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
     }
 
@@ -236,9 +240,10 @@ pub async fn run(
         };
         let Some(command) = command else { break };
         match command {
-            RuntimeCommand::Send { text, attachments, .. } => {
+            RuntimeCommand::Send { text, attachments, queue_id, .. } => {
                 if record_user {
-                    emit(&tx, user_message_event(&session_id, &text, &attachments));
+                    tx.begin_send();
+                    emit(&tx, crate::manager::queued_user_message_event(&session_id, &text, &attachments, queue_id.as_deref()));
                 }
                 emit(&tx, status_event(&session_id, SessionStatus::Running));
                 let mut turn = SessionEvent::new(&session_id, 0, SessionEventKind::TurnStarted);
@@ -280,6 +285,13 @@ pub async fn run(
             }
             RuntimeCommand::ConfigureAcpModel { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("只有 ACP 会话支持此模型配置")));
+            }
+            RuntimeCommand::ConfigureAcpOption { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!("只有 ACP 会话支持此选项配置")));
+            }
+            RuntimeCommand::AnswerQuestion { reply, .. }
+            | RuntimeCommand::ConfigurePermissions { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!("此运行时不提供这个对话操作")));
             }
             RuntimeCommand::Approve {
                 approval_id,
@@ -339,6 +351,11 @@ pub async fn run(
                 emit(&tx, turn);
                 notice(&tx, &session_id, "已打断当前回合。");
                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+            }
+            RuntimeCommand::Hibernate { reply, .. } => {
+                if pending_approval.is_none() && tx.hibernate(reply) {
+                    break;
+                }
             }
             RuntimeCommand::Stop => {
                 emit(&tx, status_event(&session_id, SessionStatus::Interrupted));

@@ -1,14 +1,237 @@
+.session-conversation {
+  position: relative;
+}
+
+.transcript-rows {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.transcript-message {
+  min-width: 0;
+}
+
+.transcript-message[data-target] {
+  border-radius: 6px;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.transcript-message-head,
+.transcript-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.transcript-message-body {
+  min-width: 0;
+}
+
+.transcript-action,
+.transcript-attachment-preview {
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.transcript-action {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.transcript-action:is(:hover, :focus-visible):not(:disabled),
+.transcript-attachment-preview:is(:hover, :focus-visible):not(:disabled) {
+  color: var(--text);
+  background: var(--panel-3);
+}
+
+.transcript-action:disabled,
+.transcript-attachment-preview:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .transcript-message:not(:hover, :focus-within) .transcript-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.transcript-jump {
+  position: absolute;
+  inset-inline-start: 50%;
+  inset-block-end: 10px;
+  transform: translateX(-50%);
+  padding: 5px 11px;
+  color: var(--text-accent-strong);
+  background: var(--panel);
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  box-shadow: 0 2px 8px var(--overlay);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.transcript-jump:hover {
+  background: var(--accent-hover);
+}
+
+.transcript-milestone {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.transcript-milestone summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 24px;
+  padding: 0 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.transcript-milestone summary:is(:hover, :focus-visible) {
+  background: var(--panel-2);
+}
+
+.transcript-milestone summary::before {
+  content: "▸";
+  flex: none;
+}
+
+.transcript-milestone[open] summary::before {
+  content: "▾";
+}
+
+.transcript-milestone-label {
+  overflow: hidden;
+  color: var(--text-soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transcript-milestone-state {
+  flex: none;
+  white-space: nowrap;
+}
+
+.transcript-milestone-state[data-state="running"] {
+  color: var(--text-accent);
+}
+
+.transcript-milestone-state[data-state="failed"] {
+  color: var(--text-danger);
+}
+
+.transcript-milestone-state[data-state="interrupted"] {
+  color: var(--text-warning);
+}
+
+.transcript-tool-output {
+  max-height: 14rem;
+  margin: 5px 0 0;
+  overflow: auto;
+  color: var(--text-soft);
+  font: inherit;
+  white-space: pre-wrap;
+}
+
 .transcript-attachments {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 6px;
+  max-width: 100%;
+  margin-top: 3px;
+  white-space: normal;
 }
 
-.transcript-attachments .chip {
+.transcript-attachment,
+.transcript-attachment-preview {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.transcript-attachment {
   max-width: 100%;
+  padding: 2px 3px 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.transcript-attachment-preview {
+  padding: 2px 3px;
+  font: inherit;
+}
+
+.transcript-attachment-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transcript-attachment-thumb {
+  flex: none;
+  width: 42px;
+  height: 34px;
+  border-radius: 3px;
+  background: var(--bg-deep);
+  object-fit: contain;
+}
+
+.transcript-attachment-dialog {
+  max-width: min(92vw, 820px);
+  max-height: 90vh;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  color: var(--text);
+  background: var(--panel);
+  white-space: normal;
+}
+
+.transcript-attachment-dialog::backdrop {
+  background: var(--overlay);
+}
+
+.transcript-attachment-caption {
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.transcript-attachment-dialog img {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  margin: auto;
+  object-fit: contain;
+}
+
+.transcript-attachment-dialog form {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
 }
 
 .conversation-proposed-plan {

@@ -1,0 +1,243 @@
+use agenta_protocol::{SessionEvent, SessionEventKind};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot, watch};
+
+#[derive(Default)]
+struct Activity {
+    retired: bool,
+    emitted: u64,
+    applied: u64,
+    // Events through this sequence belong to the turn preceding an admitted send.
+    before_send: u64,
+    queued_send: bool,
+    recovering: bool,
+    accepts_input: bool,
+    approval: bool,
+    questions: usize,
+    completed_turn: bool,
+    // Stable across approval/resume and steer, reset only between turns.
+    turn_anchor: Option<String>,
+}
+
+/// Local delivery envelope. Neither process identity nor admission sequence is
+/// part of the persisted or public SessionEvent.
+pub struct RuntimeEvent {
+    pub event: SessionEvent,
+    activity: Arc<Mutex<Activity>>,
+    sequence: u64,
+}
+
+impl RuntimeEvent {
+    pub fn is_retired(&self) -> bool {
+        self.activity.lock().unwrap().retired
+    }
+
+    pub fn projects_current_turn(&self) -> bool {
+        let activity = self.activity.lock().unwrap();
+        (!activity.queued_send && self.sequence > activity.before_send)
+            || (activity.approval
+                && (self.event.kind == SessionEventKind::ApprovalRequested
+                    || self.event.status.as_deref() == Some("waiting_approval")))
+    }
+
+    pub fn applied(&self) {
+        let mut a = self.activity.lock().unwrap();
+        if self.sequence == a.applied + 1 {
+            a.applied = self.sequence;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RuntimeEvents {
+    tx: mpsc::UnboundedSender<RuntimeEvent>,
+    activity: Arc<Mutex<Activity>>,
+    resume: Option<watch::Sender<Option<Result<(), String>>>>,
+}
+
+impl RuntimeEvents {
+    pub fn new(
+        tx: mpsc::UnboundedSender<RuntimeEvent>,
+        recovering: bool,
+        require_resume: bool,
+    ) -> Self {
+        Self {
+            tx,
+            activity: Arc::new(Mutex::new(Activity {
+                recovering,
+                ..Activity::default()
+            })),
+            resume: require_resume.then(|| watch::channel(None).0),
+        }
+    }
+
+    pub(crate) fn requires_resume(&self) -> bool {
+        self.resume.is_some()
+    }
+
+    pub(crate) fn confirm_resume(&self, result: Result<(), String>) -> bool {
+        self.resume.as_ref().is_some_and(|tx| {
+            tx.send_if_modified(|state| {
+                if state.is_some() {
+                    return false;
+                }
+                *state = Some(result);
+                true
+            })
+        })
+    }
+
+    pub(crate) async fn wait_for_resume(&self) -> anyhow::Result<()> {
+        if let Some(tx) = &self.resume {
+            let mut rx = tx.subscribe();
+            let result = rx.wait_for(Option::is_some).await?.clone().unwrap();
+            result.map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send(&self, event: SessionEvent) {
+        let mut a = self.activity.lock().unwrap();
+        if a.retired {
+            return;
+        }
+        match event.kind {
+            SessionEventKind::Status => match event.status.as_deref() {
+                Some("waiting_input" | "interrupted" | "failed" | "completed") => {
+                    a.accepts_input = true;
+                    a.approval = false;
+                    a.turn_anchor = None;
+                }
+                Some("waiting_approval") => {
+                    a.approval = true;
+                    a.accepts_input = false;
+                }
+                Some("running") => {
+                    a.accepts_input = false;
+                    a.turn_anchor.get_or_insert_with(|| event.id.clone());
+                }
+                Some("starting") => a.accepts_input = false,
+                _ => {}
+            },
+            SessionEventKind::ApprovalRequested => a.approval = true,
+            SessionEventKind::ApprovalResolved => a.approval = false,
+            SessionEventKind::QuestionRequested => a.questions += 1,
+            SessionEventKind::QuestionResolved => a.questions = a.questions.saturating_sub(1),
+            SessionEventKind::TurnStarted => {
+                a.accepts_input = false;
+                a.turn_anchor.get_or_insert_with(|| event.id.clone());
+            }
+            SessionEventKind::TurnCompleted => {
+                a.completed_turn = true;
+                a.accepts_input = true;
+            }
+            _ => {}
+        }
+        a.emitted += 1;
+        let _ = self.tx.send(RuntimeEvent {
+            event,
+            activity: self.activity.clone(),
+            sequence: a.emitted,
+        });
+    }
+
+    pub(crate) fn reserve_send(&self) -> bool {
+        let mut a = self.activity.lock().unwrap();
+        if a.retired || a.approval || a.queued_send || !(a.recovering || a.accepts_input) {
+            return false;
+        }
+        a.queued_send = true;
+        a.recovering = false;
+        true
+    }
+
+    /// Called in the provider loop, after setup and before emitting events for
+    /// this command. Late idle notifications from setup/the prior turn retain
+    /// their place in history but cannot reopen admission to the new turn.
+    pub(crate) fn begin_send(&self) {
+        let mut a = self.activity.lock().unwrap();
+        a.queued_send = false;
+        a.before_send = a.emitted;
+        a.accepts_input = false;
+        a.turn_anchor = None;
+    }
+
+    pub(crate) fn reject_send(&self) {
+        self.activity.lock().unwrap().queued_send = false;
+    }
+
+    pub(crate) fn settled(&self) -> bool {
+        let a = self.activity.lock().unwrap();
+        !a.retired && !a.queued_send && a.applied == a.emitted
+    }
+
+    pub(crate) fn completed_turn(&self) -> bool {
+        self.activity.lock().unwrap().completed_turn
+    }
+
+    pub(crate) fn quiet_turn(&self) -> Option<String> {
+        let a = self.activity.lock().unwrap();
+        if a.retired
+            || a.queued_send
+            || a.accepts_input
+            || a.approval
+            || a.questions != 0
+            || a.applied != a.emitted
+        {
+            return None;
+        }
+        a.turn_anchor.clone()
+    }
+
+    pub(crate) fn pending_approval(&self) -> bool {
+        let a = self.activity.lock().unwrap();
+        !a.retired && a.approval
+    }
+
+    /// The actor owns provider state and makes the final decision. If the
+    /// watchdog has stopped waiting, leave the process available.
+    pub(crate) fn hibernate(&self, reply: oneshot::Sender<()>) -> bool {
+        let mut a = self.activity.lock().unwrap();
+        if a.retired || a.queued_send || a.approval || !a.accepts_input || a.applied != a.emitted {
+            return false;
+        }
+        if reply.send(()).is_err() {
+            return false;
+        }
+        a.retired = true;
+        true
+    }
+
+    pub(crate) fn retire(&self) {
+        self.activity.lock().unwrap().retired = true;
+        self.confirm_resume(Err("运行时已关闭，消息尚未发送".into()));
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        self.activity.lock().unwrap().retired
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_channel() -> (RuntimeEvents, TestEvents) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (RuntimeEvents::new(tx, false, false), TestEvents(rx))
+}
+
+#[cfg(test)]
+pub(crate) struct TestEvents(mpsc::UnboundedReceiver<RuntimeEvent>);
+
+#[cfg(test)]
+impl TestEvents {
+    pub async fn recv(&mut self) -> Option<SessionEvent> {
+        let delivery = self.0.recv().await?;
+        delivery.applied();
+        Some(delivery.event)
+    }
+
+    pub fn try_recv(&mut self) -> Result<SessionEvent, mpsc::error::TryRecvError> {
+        let delivery = self.0.try_recv()?;
+        delivery.applied();
+        Ok(delivery.event)
+    }
+}

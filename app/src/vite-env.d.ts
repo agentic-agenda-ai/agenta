@@ -10,6 +10,7 @@ interface AgentaBadges {
 type AgentaOpenTarget = {
   view: "needs_me" | "inbox" | "sessions";
   sessionId?: string;
+  seq?: number;
   sessionMode?: "standalone" | "running";
 };
 

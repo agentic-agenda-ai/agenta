@@ -1,15 +1,16 @@
 use agenta_protocol::{
-    Agent, CodexTurnOptions, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
+    AcpOptionSelection, Agent, CodexTurnOptions, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
 };
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
 
-use crate::{acp, codex, fake};
+use crate::{acp, codex, fake, RuntimeEvent, RuntimeEvents};
 
 /// Everything a runtime needs to start one session.
 #[derive(Debug, Clone)]
@@ -32,10 +33,13 @@ pub struct RuntimeContext {
     pub initial_attachments: Vec<RuntimeAttachment>,
     /// An explicit ACP model override must be accepted before the first prompt.
     pub require_acp_model: bool,
+    pub acp_options: Vec<AcpOptionSelection>,
+    pub history_context: Option<String>,
+    pub permission_mode: Option<String>,
     pub codex_options: Option<CodexTurnOptions>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeAttachment {
     pub path: PathBuf,
     pub name: String,
@@ -48,15 +52,31 @@ pub enum RuntimeCommand {
         text: String,
         attachments: Vec<RuntimeAttachment>,
         codex_options: Option<CodexTurnOptions>,
+        queue_id: Option<String>,
     },
     Steer {
         expected_turn_id: String,
         text: String,
         attachments: Vec<RuntimeAttachment>,
+        queue_id: Option<String>,
         reply: oneshot::Sender<Result<serde_json::Value>>,
     },
     ConfigureAcpModel {
         model_id: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ConfigureAcpOption {
+        config_id: String,
+        value: String,
+        reply: oneshot::Sender<Result<acp::AcpOptionConfirmation>>,
+    },
+    AnswerQuestion {
+        request_id: String,
+        answers: BTreeMap<String, Vec<String>>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ConfigurePermissions {
+        mode: String,
         reply: oneshot::Sender<Result<()>>,
     },
     Interrupt,
@@ -64,24 +84,29 @@ pub enum RuntimeCommand {
         approval_id: String,
         decision: String,
     },
+    Hibernate {
+        native_id: Option<String>,
+        reply: oneshot::Sender<()>,
+    },
     Stop,
 }
 
 struct SessionHandle {
     tx: mpsc::Sender<RuntimeCommand>,
     join: JoinHandle<()>,
+    events: RuntimeEvents,
 }
 
 /// Owns live runtime processes. Sessions are keyed by Agenta session id.
 #[derive(Clone)]
 pub struct RuntimeManager {
     sessions: Arc<RwLock<HashMap<String, SessionHandle>>>,
-    event_tx: mpsc::UnboundedSender<SessionEvent>,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     codex_home_root: PathBuf,
 }
 
 impl RuntimeManager {
-    pub fn new(event_tx: mpsc::UnboundedSender<SessionEvent>, codex_home_root: PathBuf) -> Self {
+    pub fn new(event_tx: mpsc::UnboundedSender<RuntimeEvent>, codex_home_root: PathBuf) -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
@@ -94,14 +119,35 @@ impl RuntimeManager {
     }
 
     pub async fn start(&self, ctx: RuntimeContext) -> Result<()> {
+        self.start_with_resume(ctx, false).await
+    }
+
+    pub async fn start_with_resume(&self, ctx: RuntimeContext, require_resume: bool) -> Result<()> {
+        anyhow::ensure!(
+            !require_resume || (!ctx.send_initial_prompt && ctx.resume_session_id.as_deref().is_some_and(|id| !id.trim().is_empty())),
+            "严格恢复需要原生会话 ID，且只能发送后续消息"
+        );
         let mut sessions = self.sessions.write().await;
-        sessions.retain(|_, handle| !handle.join.is_finished());
-        if sessions.contains_key(&ctx.session_id) {
+        if sessions
+            .get(&ctx.session_id)
+            .is_some_and(|h| !h.events.retired() && !h.join.is_finished())
+        {
             return Err(anyhow!("会话已在运行：{}", ctx.session_id));
         }
+        if let Some(previous) = sessions.remove(&ctx.session_id) {
+            previous.events.retire();
+            let _ = previous.join.await;
+        }
+        sessions
+            .retain(|_, h| !h.join.is_finished() || !(h.events.retired() || h.events.settled()));
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let event_tx = self.event_tx.clone();
+        let events = RuntimeEvents::new(
+            self.event_tx.clone(),
+            !ctx.send_initial_prompt,
+            require_resume,
+        );
+        let event_tx = events.clone();
         let session_id = ctx.session_id.clone();
         let join = tokio::spawn(async move {
             // Every runtime uses the same transcript for the user's first message.
@@ -109,37 +155,71 @@ impl RuntimeManager {
             if ctx.send_initial_prompt
                 && (!prompt.trim().is_empty() || !ctx.initial_attachments.is_empty())
             {
-                let _ = event_tx.send(user_message_event(
+                event_tx.send(user_message_event(
                     &ctx.session_id,
                     prompt,
                     &ctx.initial_attachments,
                 ));
             }
-            let result = match ctx.agent.runtime {
-                agenta_protocol::RuntimeKind::Fake => {
-                    fake::run(ctx.clone(), cmd_rx, event_tx.clone()).await
-                }
-                agenta_protocol::RuntimeKind::Codex => {
-                    codex::run(ctx.clone(), cmd_rx, event_tx.clone()).await
-                }
-                agenta_protocol::RuntimeKind::Dsh => {
-                    acp::run_dsh(ctx.clone(), cmd_rx, event_tx.clone()).await
-                }
-                agenta_protocol::RuntimeKind::Antigravity => {
-                    acp::run_antigravity(ctx.clone(), cmd_rx, event_tx.clone()).await
+            let run = async {
+                match ctx.agent.runtime {
+                    agenta_protocol::RuntimeKind::Fake => {
+                        fake::run(ctx.clone(), cmd_rx, event_tx.clone()).await
+                    }
+                    agenta_protocol::RuntimeKind::Codex => {
+                        codex::run(ctx.clone(), cmd_rx, event_tx.clone()).await
+                    }
+                    agenta_protocol::RuntimeKind::Dsh => {
+                        acp::run_dsh(ctx.clone(), cmd_rx, event_tx.clone()).await
+                    }
+                    agenta_protocol::RuntimeKind::Antigravity => {
+                        acp::run_antigravity(ctx.clone(), cmd_rx, event_tx.clone()).await
+                    }
                 }
             };
+            tokio::pin!(run);
+            let result = if require_resume {
+                // Bound native setup even if the initiating RPC disconnects.
+                tokio::select! {
+                    result = &mut run => result,
+                    ready = tokio::time::timeout(std::time::Duration::from_secs(15), event_tx.wait_for_resume()) => {
+                        match ready {
+                            Ok(Ok(())) => run.await,
+                            Ok(Err(error)) => Err(error),
+                            Err(_) => Err(anyhow!("恢复原会话超时，消息尚未发送")),
+                        }
+                    }
+                }
+            } else {
+                run.await
+            };
             if let Err(error) = result {
+                event_tx.reject_send();
+                let failed_resume = event_tx.confirm_resume(Err(format!("{error:#}")));
                 let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
                 event.text = Some(format!("运行时出错：{error:#}"));
-                let _ = event_tx.send(event);
+                event_tx.send(event);
                 let mut status = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
-                status.status = Some("failed".to_string());
-                let _ = event_tx.send(status);
+                status.status = Some(
+                    if failed_resume {
+                        "waiting_input"
+                    } else {
+                        "failed"
+                    }
+                    .to_string(),
+                );
+                event_tx.send(status);
             }
         });
 
-        sessions.insert(session_id, SessionHandle { tx: cmd_tx, join });
+        sessions.insert(
+            session_id,
+            SessionHandle {
+                tx: cmd_tx,
+                join,
+                events,
+            },
+        );
         Ok(())
     }
 
@@ -149,6 +229,7 @@ impl RuntimeManager {
         text: String,
         attachments: Vec<RuntimeAttachment>,
         codex_options: Option<CodexTurnOptions>,
+        queue_id: Option<String>,
     ) -> Result<()> {
         self.command(
             session_id,
@@ -156,6 +237,7 @@ impl RuntimeManager {
                 text,
                 attachments,
                 codex_options,
+                queue_id,
             },
         )
         .await
@@ -171,6 +253,7 @@ impl RuntimeManager {
         expected_turn_id: String,
         text: String,
         attachments: Vec<RuntimeAttachment>,
+        queue_id: Option<String>,
     ) -> Result<serde_json::Value> {
         let (reply, acknowledgement) = oneshot::channel();
         self.command(
@@ -179,6 +262,7 @@ impl RuntimeManager {
                 expected_turn_id,
                 text,
                 attachments,
+                queue_id,
                 reply,
             },
         )
@@ -216,21 +300,63 @@ impl RuntimeManager {
             .map_err(|_| anyhow!("会话已结束，未收到 ACP 模型变更的确认"))?
     }
 
+    pub async fn configure_acp_option(
+        &self, session_id: &str, config_id: String, value: String,
+    ) -> Result<acp::AcpOptionConfirmation> {
+        let (reply, acknowledgement) = oneshot::channel();
+        self.command(session_id, RuntimeCommand::ConfigureAcpOption { config_id, value, reply }).await?;
+        acknowledgement.await.map_err(|_| anyhow!("会话已结束，未收到 ACP 选项变更的确认"))?
+    }
+
     pub async fn stop(&self, session_id: &str) -> Result<()> {
         let handle = self.sessions.write().await.remove(session_id);
         if let Some(handle) = handle {
+            handle.events.retire();
             let _ = handle.tx.send(RuntimeCommand::Stop).await;
             handle.join.abort();
         }
         Ok(())
     }
 
+    pub async fn stop_for_history(&self, session_id: &str) -> Result<()> {
+        let handle = self.sessions.write().await.remove(session_id);
+        if let Some(handle) = handle {
+            handle.events.retire();
+            handle.join.abort();
+            let _ = handle.join.await;
+        }
+        Ok(())
+    }
+
+    pub async fn answer_question(&self, session_id: &str, request_id: String, answers: BTreeMap<String, Vec<String>>) -> Result<()> {
+        let (reply, acknowledgement) = oneshot::channel();
+        self.command(session_id, RuntimeCommand::AnswerQuestion { request_id, answers, reply }).await?;
+        acknowledgement.await.map_err(|_| anyhow!("会话已结束，未收到回答确认"))?
+    }
+
+    pub async fn configure_permissions(&self, session_id: &str, mode: String) -> Result<()> {
+        let (reply, acknowledgement) = oneshot::channel();
+        self.command(session_id, RuntimeCommand::ConfigurePermissions { mode, reply }).await?;
+        acknowledgement.await.map_err(|_| anyhow!("会话已结束，未收到权限设置确认"))?
+    }
+
     pub async fn is_running(&self, session_id: &str) -> bool {
         let sessions = self.sessions.read().await;
         sessions
             .get(session_id)
-            .map(|handle| !handle.join.is_finished())
+            .map(|handle| !handle.events.retired() && !handle.join.is_finished())
             .unwrap_or(false)
+    }
+
+    pub async fn live_session_ids(&self) -> Vec<String> {
+        let sessions = self.sessions.read().await;
+        let mut ids: Vec<_> = sessions
+            .iter()
+            .filter(|(_, handle)| !handle.join.is_finished() && !handle.events.retired())
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub async fn stop_all(&self) {
@@ -242,23 +368,94 @@ impl RuntimeManager {
             .map(|(_, h)| h)
             .collect();
         for handle in handles {
+            handle.events.retire();
             let _ = handle.tx.send(RuntimeCommand::Stop).await;
             handle.join.abort();
         }
     }
 
     async fn command(&self, session_id: &str, command: RuntimeCommand) -> Result<()> {
-        let sender = {
+        let (sender, events) = {
             let sessions = self.sessions.read().await;
-            sessions
+            let handle = sessions
                 .get(session_id)
-                .map(|handle| handle.tx.clone())
-                .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?
+                .filter(|h| !h.events.retired())
+                .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?;
+            (handle.tx.clone(), handle.events.clone())
         };
-        sender
-            .send(command)
+        if matches!(command, RuntimeCommand::Send { .. }) {
+            events.wait_for_resume().await?;
+        }
+        let permit = sender
+            .reserve()
             .await
-            .map_err(|_| anyhow!("会话已结束：{session_id}"))
+            .map_err(|_| anyhow!("会话已结束：{session_id}"))?;
+        let sessions = self.sessions.read().await;
+        if !sessions
+            .get(session_id)
+            .is_some_and(|handle| handle.tx.same_channel(&sender) && !events.retired())
+        {
+            return Err(anyhow!("会话进程已变更：{session_id}"));
+        }
+        if matches!(command, RuntimeCommand::Send { .. }) && !events.reserve_send() {
+            return Err(anyhow!("当前回合还未结束，无法开始新回合"));
+        }
+        permit.send(command);
+        Ok(())
+    }
+
+    pub async fn events_settled(&self, session_id: &str) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|h| !h.join.is_finished() && h.events.settled())
+    }
+
+    pub async fn has_pending_approval(&self, session_id: &str) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|h| !h.join.is_finished() && h.events.pending_approval())
+    }
+
+    pub async fn quiet_turn(&self, session_id: &str) -> Option<String> {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .filter(|h| !h.join.is_finished())
+            .and_then(|h| h.events.quiet_turn())
+    }
+
+    pub async fn hibernate_if_idle(&self, session_id: &str, native_id: Option<String>) -> bool {
+        let (reply, ack) = oneshot::channel();
+        let Ok(mut sessions) = self.sessions.try_write() else {
+            return false;
+        };
+        let Some(handle) = sessions.get(session_id) else {
+            return false;
+        };
+        if !handle.events.settled()
+            || handle
+                .tx
+                .try_send(RuntimeCommand::Hibernate { native_id, reply })
+                .is_err()
+        {
+            return false;
+        }
+        // A busy or unresponsive provider must not hold the daemon's update lock.
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), ack).await,
+            Ok(Ok(()))
+        ) {
+            return false;
+        }
+        let retired = sessions.remove(session_id).unwrap();
+        // Reap the child before a new process can open the same native files.
+        let _ = retired.join.await;
+        true
     }
 }
 
@@ -311,13 +508,33 @@ pub fn user_message_event(
     text: &str,
     attachments: &[RuntimeAttachment],
 ) -> SessionEvent {
+    queued_user_message_event(session_id, text, attachments, None)
+}
+
+pub fn queued_user_message_event(
+    session_id: &str,
+    text: &str,
+    attachments: &[RuntimeAttachment],
+    queue_id: Option<&str>,
+) -> SessionEvent {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::UserMessage).text(text);
+    let mut data = serde_json::Map::new();
     if !attachments.is_empty() {
         let files: Vec<_> = attachments
             .iter()
-            .map(|file| serde_json::json!({ "name": file.name, "mimeType": file.mime_type }))
+            .map(|file| serde_json::json!({
+                "name": file.name,
+                "mimeType": file.mime_type,
+                "storageKey": file.path.parent().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str),
+            }))
             .collect();
-        event.data = Some(serde_json::json!({ "attachments": files }));
+        data.insert("attachments".into(), files.into());
+    }
+    if let Some(id) = queue_id {
+        data.insert("queueId".into(), id.into());
+    }
+    if !data.is_empty() {
+        event.data = Some(data.into());
     }
     event
 }

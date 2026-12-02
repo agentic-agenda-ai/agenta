@@ -21,6 +21,7 @@ import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
 import { WorkspacesView } from "./WorkspacesView";
 import { ComposeIcon, EmptyState, ResizableDialog } from "./ui";
+import { ConversationSearch, type MessageTarget } from "./ConversationSearch";
 
 const settingsTabs = [
   { id: "general", label: "通用", icon: "settings" },
@@ -108,7 +109,7 @@ function ConversationList({
 }
 
 export function MainWindow() {
-  const { bootstrap, connection, rpc, refresh } = useApp();
+  const { bootstrap, connection, rpc, refresh, toast } = useApp();
   const [view, setView] = useState<View>("needs_me");
   const viewBeforeSettings = useRef<View>("needs_me");
   const [layout, setLayout] = useState<Layout>("list");
@@ -128,6 +129,8 @@ export function MainWindow() {
   const [sessionMode, setSessionMode] = useState<"standalone" | "running">("standalone");
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
   const [captureMode, setCaptureMode] = useState<"todo" | "capture" | null>(null);
+  const [conversationSearch, setConversationSearch] = useState(false);
+  const [messageTarget, setMessageTarget] = useState<MessageTarget & { request: number }>();
 
   const { allTodos, needsMeTodos, pendingByTodo, activeSessions, standaloneApprovals, inboxCount } = useMemo(() => {
     const activeSessions = (bootstrap?.sessions ?? [])
@@ -199,6 +202,10 @@ export function MainWindow() {
   });
   const handleOpenView = useEffectEvent((target: AgentaOpenTarget) => {
     if (target.sessionId) {
+      if (target.seq) {
+        showMessage({ sessionId: target.sessionId, seq: target.seq });
+        return;
+      }
       const session = activeSessions.find((entry) => entry.id === target.sessionId);
       if (session?.todoId) {
         navigate("all");
@@ -215,6 +222,7 @@ export function MainWindow() {
       navigate(target.view);
     }
   });
+  const handleMessage = useEffectEvent((target: MessageTarget) => showMessage(target));
   useEffect(() => {
     const off = window.agenta?.onTodoCreated?.((todoId) => handleTodoCreated(todoId));
     return () => off?.();
@@ -222,6 +230,21 @@ export function MainWindow() {
   useEffect(() => {
     const off = window.agenta?.onOpenView?.((target) => handleOpenView(target));
     return () => off?.();
+  }, []);
+  useEffect(() => {
+    const onMessage = (event: Event) => handleMessage((event as CustomEvent<MessageTarget>).detail);
+    const onSearch = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && !event.isComposing) {
+        event.preventDefault();
+        setConversationSearch(true);
+      }
+    };
+    window.addEventListener("agenta:open-message", onMessage);
+    window.addEventListener("keydown", onSearch);
+    return () => {
+      window.removeEventListener("agenta:open-message", onMessage);
+      window.removeEventListener("keydown", onSearch);
+    };
   }, []);
 
   if (!bootstrap) return null;
@@ -270,6 +293,7 @@ export function MainWindow() {
     setWorkspaceTab("todo");
     setFilters(emptyTodoFilters);
     setSearch("");
+    setMessageTarget(undefined);
     setSelectedSessionId(null);
     setConversationSelection((current) => current && "draft" in current ? null : current);
     if (next === "sessions") setSessionMode("standalone");
@@ -354,6 +378,26 @@ export function MainWindow() {
     setConversationRequest((current) => current + 1);
   }
 
+  function showMessage(target: MessageTarget) {
+    const session = activeSessions.find((entry) => entry.id === target.sessionId);
+    if (!session) {
+      toast(t("找不到这段对话，可能已归档"), "warning");
+      return;
+    }
+    if (session.todoId && allTodos.some((todo) => todo.id === session.todoId)) {
+      navigate("all");
+      focusTodo(session.todoId, session.id);
+    } else {
+      openStandaloneSessions(session.id);
+    }
+    setMessageTarget((current) => ({ ...target, request: (current?.request ?? 0) + 1 }));
+  }
+
+  function openForkedConversation(session: Session) {
+    openStandaloneSessions(session.id);
+    setConversationSelection({ sessionId: session.id, standalone: true, started: session });
+  }
+
   function openNewConversation(inWorkspace: boolean) {
     if (inWorkspace) setWorkspaceTab("sessions");
     else navigate("sessions");
@@ -362,6 +406,7 @@ export function MainWindow() {
   }
 
   function selectConversation(session: Session) {
+    setMessageTarget(undefined);
     setConversationSelection({ sessionId: session.id, scopeId: workspaceScopeId, standalone: !session.todoId });
     setSelectedLinkedSessionId(session.id);
     setConversationRequest((current) => current + 1);
@@ -491,6 +536,12 @@ export function MainWindow() {
                       <h2 title={listTitle}>{listTitle}</h2>
                       <span className="list-count">{t("{0} 项", conversationView ? conversationRows.length
                         : todos.length + pendingStandalone.length)}</span>
+                      {conversationView ? (
+                        <button type="button" className="conversation-list-search ghost-button"
+                          title={t("搜索对话")} aria-label={t("搜索对话")} onClick={() => setConversationSearch(true)}>
+                          <span className="todo-search-icon" aria-hidden="true" />
+                        </button>
+                      ) : null}
                     </div>
                     {workspaceScope ? (
                       <div className="list-context">
@@ -587,6 +638,8 @@ export function MainWindow() {
                 conversationRequest={conversationRequest}
                 onApprove={approve}
                 onSessionProject={openSessionProject}
+                messageTarget={messageTarget}
+                onForkedConversation={openForkedConversation}
               />
             ) : detailKey ? (
               <StandaloneChat
@@ -597,6 +650,8 @@ export function MainWindow() {
                 onStarted={onConversationStarted}
                 onOpenTodo={openTodoFromConversation}
                 onProject={openSessionProject}
+                messageTarget={messageTarget}
+                onForkedConversation={openForkedConversation}
               />
             ) : (
               <div className="detail-pane">
@@ -610,6 +665,9 @@ export function MainWindow() {
         ) : null}
       </div>
 
+      {conversationSearch ? (
+        <ConversationSearch sessions={activeSessions} close={() => setConversationSearch(false)} open={showMessage} />
+      ) : null}
       {captureMode ? (
         <div className="modal-backdrop" onMouseDown={() => setCaptureMode(null)}>
           <ResizableDialog

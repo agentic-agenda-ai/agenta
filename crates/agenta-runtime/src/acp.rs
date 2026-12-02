@@ -7,13 +7,14 @@
 //! only needs a launch descriptor and a capability probe.
 
 use crate::manager::{
-    attachment_prompt, composer_event, native_session_event, status_event, user_message_event,
-    RuntimeAttachment, RuntimeCommand, RuntimeContext,
+    attachment_prompt, composer_event, native_session_event, queued_user_message_event,
+    status_event, RuntimeAttachment, RuntimeCommand, RuntimeContext,
 };
+use crate::RuntimeEvents;
 use crate::{acp_skills, skill_catalog};
 use agenta_protocol::{
-    ApprovalKind, ApprovalOption, ApprovalRequest, Effort, ModelInfo, RuntimeKind, SessionEvent,
-    SessionEventKind, SessionStatus,
+    AcpOptionSelection, ApprovalKind, ApprovalOption, ApprovalRequest, ModelInfo, RuntimeKind,
+    SessionEvent, SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -29,13 +30,30 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 
 const PROTOCOL_VERSION: u64 = 1;
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+const STARTUP_UPDATE_WAIT: Duration = Duration::from_millis(1_500);
 
-fn emit(tx: &mpsc::UnboundedSender<SessionEvent>, event: SessionEvent) {
-    let _ = tx.send(event);
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "clientCapabilities": {
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false
+        },
+        "clientInfo": {
+            "name": "agenta",
+            "title": "Agenta",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    })
+}
+
+fn emit(tx: &RuntimeEvents, event: SessionEvent) {
+    tx.send(event);
 }
 
 fn simple_event(
-    tx: &mpsc::UnboundedSender<SessionEvent>,
+    tx: &RuntimeEvents,
     session_id: &str,
     kind: SessionEventKind,
     text: impl Into<String>,
@@ -153,16 +171,23 @@ pub fn antigravity_binary() -> Option<PathBuf> {
 pub async fn dsh_descriptor(agenta_home: &Path, agent_id: Option<&str>) -> Result<AcpLaunch> {
     let binary = dsh_binary().ok_or_else(|| anyhow!("没有找到 dsh CLI"))?;
     let home = prepare_dsh_home(agenta_home, agent_id).await?;
-    Ok(AcpLaunch {
+    Ok(dsh_command(&binary, &home))
+}
+
+fn dsh_command(binary: &Path, home: &Path) -> AcpLaunch {
+    AcpLaunch {
         program: binary.to_string_lossy().to_string(),
         args: vec!["--profile".to_string(), "acp".to_string()],
         env: vec![("DSH_HOME".to_string(), home.to_string_lossy().to_string())],
         label: "DeepSeek Harness ACP".to_string(),
-    })
+    }
 }
 
-async fn dsh_launch(ctx: &RuntimeContext, target: PathBuf) -> Result<AcpLaunch> {
-    let mut launch = dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id)).await?;
+async fn add_dsh_skill_patch(
+    ctx: &RuntimeContext,
+    launch: &mut AcpLaunch,
+    target: PathBuf,
+) -> Result<()> {
     let sources = skill_catalog::roots(
         Some(agenta_protocol::RuntimeKind::Dsh),
         &ctx.codex_source_home,
@@ -173,7 +198,7 @@ async fn dsh_launch(ctx: &RuntimeContext, target: PathBuf) -> Result<AcpLaunch> 
     launch
         .args
         .extend(["--patch".into(), patch.to_string_lossy().into_owned()]);
-    Ok(launch)
+    Ok(())
 }
 
 fn prepare_dsh_skills(target: &Path, grants: &[String], sources: &[PathBuf]) -> Result<PathBuf> {
@@ -235,7 +260,7 @@ pub(crate) async fn antigravity_descriptor(agenta_home: &Path) -> Result<Option<
         prepare_antigravity_launch(
             &mut launch,
             agenta_home,
-            "probe",
+            agenta_home.join("runtimes/antigravity-sessions/probe"),
             None,
             false,
             Some(&[]),
@@ -249,15 +274,12 @@ pub(crate) async fn antigravity_descriptor(agenta_home: &Path) -> Result<Option<
 async fn prepare_antigravity_launch(
     launch: &mut AcpLaunch,
     agenta_home: &Path,
-    session_id: &str,
+    target: PathBuf,
     agent_id: Option<&str>,
     restore_legacy: bool,
     grants: Option<&[String]>,
     sources: Vec<PathBuf>,
 ) -> Result<()> {
-    let target = agenta_home
-        .join("runtimes/antigravity-sessions")
-        .join(session_id);
     let legacy = agenta_home
         .join("runtimes/antigravity")
         .join(agent_id.unwrap_or("probe"));
@@ -326,11 +348,7 @@ pub async fn prepare_dsh_home(agenta_home: &Path, agent_id: Option<&str>) -> Res
         tokio::fs::create_dir_all(&home).await?;
         return Ok(home);
     }
-    let source = std::env::var("DSH_HOME")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))
-        .unwrap_or_else(|| agenta_home.join("dsh-source"));
+    let source = dsh_source_home(agenta_home);
     let target = agenta_home
         .join("runtimes/dsh")
         .join(agent_id.unwrap_or("probe"));
@@ -338,25 +356,56 @@ pub async fn prepare_dsh_home(agenta_home: &Path, agent_id: Option<&str>) -> Res
         tokio::fs::create_dir_all(&target).await?;
         return Ok(target);
     }
+    populate_dsh_home(&source, &target, None).await?;
+    Ok(target)
+}
+
+fn dsh_source_home(agenta_home: &Path) -> PathBuf {
+    std::env::var("DSH_HOME")
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))
+        .unwrap_or_else(|| agenta_home.join("dsh-source"))
+}
+
+async fn populate_dsh_home(
+    source: &Path,
+    target: &Path,
+    probe_agent_home: Option<&Path>,
+) -> Result<()> {
+    let first_existing = |primary: &Path, fallback: &Path, name: &str| {
+        let path = primary.join(name);
+        if path.exists() {
+            path
+        } else {
+            fallback.join(name)
+        }
+    };
+    let agent_home = probe_agent_home.unwrap_or(source);
     let profile = target.join("profiles/acp");
     tokio::fs::create_dir_all(&profile).await?;
     for name in ["package.json", "cordis.patch.yml", "pnpm-workspace.yaml"] {
-        copy_if_exists(&source.join("profiles/acp").join(name), &profile.join(name)).await?;
+        let source = first_existing(source, agent_home, &format!("profiles/acp/{name}"));
+        copy_if_exists(&source, &profile.join(name)).await?;
     }
     for name in [".credentials.yaml", ".anonymous-user-id", "settings.yaml"] {
-        link_or_copy(&source.join(name), &target.join(name)).await?;
+        let source = first_existing(agent_home, source, name);
+        if probe_agent_home.is_some() {
+            copy_if_exists(&source, &target.join(name)).await?;
+        } else {
+            link_or_copy(&source, &target.join(name)).await?;
+        }
     }
     #[cfg(unix)]
-    if source.join("skills").is_dir() {
-        link_or_copy(
-            &source.join("skills").canonicalize()?,
-            &target.join("skills"),
-        )
-        .await?;
+    {
+        let source_skills = first_existing(agent_home, source, "skills");
+        if source_skills.is_dir() {
+            link_or_copy(&source_skills.canonicalize()?, &target.join("skills")).await?;
+        }
     }
     tokio::fs::create_dir_all(target.join("sessions")).await?;
     tokio::fs::create_dir_all(target.join("storages")).await?;
-    Ok(target)
+    Ok(())
 }
 
 /// A lightweight ACP capability probe used by runtime detection.
@@ -403,7 +452,7 @@ fn capabilities_from_init(init: &Value) -> AcpCapabilities {
             .unwrap_or(false),
         resume: init
             .pointer("/agentCapabilities/sessionCapabilities/resume")
-            .is_some(),
+            .is_some_and(|v| v.is_object() || v.as_bool() == Some(true)),
         images: init
             .pointer("/agentCapabilities/promptCapabilities/image")
             .and_then(Value::as_bool)
@@ -422,84 +471,14 @@ fn capabilities_from_init(init: &Value) -> AcpCapabilities {
 }
 
 pub async fn probe(launch: &AcpLaunch, cwd: &Path, timeout: Duration) -> Result<AcpProbe> {
-    tokio::time::timeout(timeout, probe_inner(launch, cwd))
-        .await
-        .map_err(|_| anyhow!("ACP 探测超时"))?
-}
-
-async fn probe_inner(launch: &AcpLaunch, cwd: &Path) -> Result<AcpProbe> {
-    let mut child = launch
-        .command()
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("启动 {} 失败", launch.label))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("ACP stdin 不可用"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("ACP stdout 不可用"))?;
-    let mut lines = BufReader::new(stdout).lines();
-
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": PROTOCOL_VERSION,
-            "clientCapabilities": {
-                "fs": {"readTextFile": false, "writeTextFile": false},
-                "terminal": false
-            },
-            "clientInfo": {
-                "name": "agenta",
-                "title": "Agenta",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }
-    });
-    write_line(&mut stdin, &init).await?;
-
-    let init_result = loop {
-        let Some(line) = lines.next_line().await? else {
-            return Err(anyhow!("ACP 在 initialize 前退出"));
-        };
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if message.get("id").and_then(Value::as_u64) == Some(1) {
-            if let Some(error) = message.get("error") {
-                return Err(anyhow!("initialize 失败：{error}"));
-            }
-            break message.get("result").cloned().unwrap_or(Value::Null);
-        }
-        if message.get("method").is_some() && message.get("id").is_some() {
-            respond_error_line(
-                &mut stdin,
-                message.get("id").cloned().unwrap_or(Value::Null),
-            )
-            .await?;
-        }
+    let runtime = if launch.label.starts_with("Antigravity") {
+        RuntimeKind::Antigravity
+    } else {
+        RuntimeKind::Dsh
     };
-
-    let agent_name = init_result
-        .pointer("/agentInfo/name")
-        .and_then(Value::as_str)
-        .unwrap_or(&launch.label)
-        .to_string();
-    let agent_version = init_result
-        .pointer("/agentInfo/version")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let capabilities = capabilities_from_init(&init_result);
-    if launch.label.contains("Antigravity")
+    let (init, composer) = probe_inner(launch, cwd, runtime, false, timeout).await?;
+    let capabilities = capabilities_from_init(&init);
+    if launch.label == "Antigravity ACP"
         && (!capabilities.load_session
             || !capabilities.resume
             || !capabilities.auth_logout
@@ -509,62 +488,22 @@ async fn probe_inner(launch: &AcpLaunch, cwd: &Path) -> Result<AcpProbe> {
             "Antigravity ACP 缺少 T3 Code 要求的 loadSession/resume/auth.logout/authMethods 能力"
         ));
     }
-
-    let new_session = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "session/new",
-        "params": {"cwd": cwd.to_string_lossy(), "mcpServers": []}
-    });
-    write_line(&mut stdin, &new_session).await?;
-    let session_result = loop {
-        let Some(line) = lines.next_line().await? else {
-            return Err(anyhow!("ACP 在 session/new 前退出"));
-        };
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if message.get("id").and_then(Value::as_u64) == Some(2) {
-            if let Some(error) = message.get("error") {
-                return Err(anyhow!("session/new 失败：{error}"));
-            }
-            break message.get("result").cloned().unwrap_or(Value::Null);
-        }
-        if message.get("method").is_some() && message.get("id").is_some() {
-            respond_error_line(
-                &mut stdin,
-                message.get("id").cloned().unwrap_or(Value::Null),
-            )
-            .await?;
-        }
-    };
-
-    let session_id = session_result
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let config_options = session_result
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let (models, efforts) = models_from_config(&config_options);
-
-    if !session_id.is_empty() {
-        let close = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/close",
-            "params": {"sessionId": session_id}
-        });
-        let _ = write_line(&mut stdin, &close).await;
-    }
-    let _ = child.kill().await;
-
+    let options: Vec<_> = composer
+        .selectors()
+        .map(|(option, _)| option.clone())
+        .collect();
+    let (models, efforts) = models_from_config(&options);
     Ok(AcpProbe {
-        agent_name,
-        agent_version,
+        agent_name: init
+            .pointer("/agentInfo/name")
+            .and_then(Value::as_str)
+            .unwrap_or(&launch.label)
+            .to_string(),
+        agent_version: init
+            .pointer("/agentInfo/version")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         models,
         efforts,
         resume: capabilities.resume,
@@ -572,6 +511,145 @@ async fn probe_inner(launch: &AcpLaunch, cwd: &Path) -> Result<AcpProbe> {
         images: capabilities.images,
         mcp: capabilities.mcp,
     })
+}
+
+async fn probe_inner(
+    launch: &AcpLaunch,
+    cwd: &Path,
+    runtime: RuntimeKind,
+    wait_for_updates: bool,
+    timeout: Duration,
+) -> Result<(Value, AcpComposerState)> {
+    let mut child = launch
+        .command()
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("启动 {} 失败", launch.label))?;
+    let stdin = child.stdin.take().context("ACP stdin 不可用")?;
+    let stdout = child.stdout.take().context("ACP stdout 不可用")?;
+    let mut probe = ProbeConnection {
+        stdin,
+        lines: BufReader::new(stdout).lines(),
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (init, session, early_updates) = tokio::time::timeout_at(deadline, async {
+        let (init, _) = probe.request(1, "initialize", initialize_params()).await?;
+        let (session, updates) = probe
+            .request(2, "session/new", json!({"cwd": cwd, "mcpServers": []}))
+            .await?;
+        Ok::<_, anyhow::Error>((init, session, updates))
+    })
+    .await
+    .context("ACP 会话启动探测超时")??;
+    let session_id = session["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .context("session/new 没有返回 sessionId")?;
+    let mut composer = AcpComposerState::default();
+    for message in early_updates {
+        if let Some(update) = probe_update(&message, session_id, runtime) {
+            composer.apply(update, runtime);
+        }
+    }
+    // A setup response follows any updates buffered while waiting for it.
+    composer.apply(AcpComposerUpdate::from_state(&session, runtime), runtime);
+    if wait_for_updates {
+        // Commands and config may be advertised asynchronously after session/new.
+        let update_deadline = deadline.min(tokio::time::Instant::now() + STARTUP_UPDATE_WAIT);
+        let updates = tokio::time::timeout_at(update_deadline, async {
+            while let Some(message) = probe.next_message().await? {
+                if let Some(update) = probe_update(&message, session_id, runtime) {
+                    composer.apply(update, runtime);
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+        if let Ok(result) = updates {
+            result?;
+        }
+    }
+    // session/close is optional. Closing stdio also lets standard agents exit.
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        write_line(&mut probe.stdin, &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "session/close", "params": {"sessionId": session_id}
+        })).await?;
+        drop(probe);
+        child.wait().await?;
+        Ok::<(), anyhow::Error>(())
+    }).await;
+    let _ = child.kill().await;
+    Ok((init, composer))
+}
+
+fn probe_update(
+    message: &Value,
+    session_id: &str,
+    runtime: RuntimeKind,
+) -> Option<AcpComposerUpdate> {
+    let params = &message["params"];
+    if message["method"] != "session/update" || params["sessionId"] != session_id {
+        return None;
+    }
+    let update = &params["update"];
+    composer_update(update["sessionUpdate"].as_str()?, update, runtime)
+}
+
+struct ProbeConnection {
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+}
+
+impl ProbeConnection {
+    async fn next_message(&mut self) -> Result<Option<Value>> {
+        while let Some(line) = self.lines.next_line().await? {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let (Some(method), Some(id)) = (message["method"].as_str(), message.get("id")) {
+                if method == "session/request_permission" {
+                    write_line(&mut self.stdin, &json!({
+                        "jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}
+                    })).await?;
+                } else {
+                    respond_error_line(&mut self.stdin, id.clone()).await?;
+                }
+            } else {
+                return Ok(Some(message));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Vec<Value>)> {
+        write_line(
+            &mut self.stdin,
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )
+        .await?;
+        let mut updates = Vec::new();
+        while let Some(message) = self.next_message().await? {
+            if message["id"].as_u64() == Some(id) && message.get("method").is_none() {
+                if let Some(error) = message.get("error") {
+                    return Err(anyhow!("{method} 失败：{error}"));
+                }
+                return Ok((message["result"].clone(), updates));
+            }
+            if message["method"] == "session/update" {
+                updates.push(message);
+            }
+        }
+        Err(anyhow!("ACP 在 {method} 前退出"))
+    }
 }
 
 fn flatten_options(option: &Value) -> Vec<Value> {
@@ -597,11 +675,9 @@ fn is_model_option(option: &Value) -> bool {
 }
 
 fn model_select(options: &[Value]) -> Option<&Value> {
-    options.iter().find(|option| {
-        is_model_option(option)
-            && option["id"].as_str().is_some_and(|id| !id.is_empty())
-            && option.get("type").is_none_or(|kind| kind == "select")
-    })
+    options
+        .iter()
+        .find(|option| is_model_option(option) && is_select(option))
 }
 
 fn has_config_choice(option: &Value, value: &str) -> bool {
@@ -611,7 +687,29 @@ fn has_config_choice(option: &Value, value: &str) -> bool {
 }
 
 fn is_effort_option(option: &Value) -> bool {
-    option["category"] == "thought_level" || option["id"] == "reasoning_effort"
+    option["category"] == "thought_level"
+        || matches!(option["id"].as_str(), Some("reasoning_effort" | "effort"))
+}
+
+fn option_category(option: &Value) -> &str {
+    if is_model_option(option) {
+        "model"
+    } else if is_effort_option(option) {
+        "thought_level"
+    } else {
+        option["category"].as_str().unwrap_or_else(|| {
+            if option["id"] == "mode" {
+                "mode"
+            } else {
+                "other"
+            }
+        })
+    }
+}
+
+fn is_select(option: &Value) -> bool {
+    option["id"].as_str().is_some_and(|id| !id.is_empty())
+        && option.get("type").is_none_or(|kind| kind == "select")
 }
 
 fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, Vec<String>) {
@@ -660,11 +758,13 @@ fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, Vec<String>)
             }
         }
     }
-    if efforts.is_empty() {
-        efforts = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
-    }
+    let default_effort = config_options
+        .iter()
+        .find(|option| is_effort_option(option))
+        .and_then(|option| option["currentValue"].as_str());
     for model in &mut models {
         model.efforts = efforts.clone();
+        model.default_effort = default_effort.map(str::to_owned);
     }
     (models, efforts)
 }
@@ -681,6 +781,12 @@ fn explicit_model_provider(state: &Value) -> Option<&str> {
         .filter(|provider| !provider.is_empty())
 }
 
+fn dsh_model_identity(runtime: RuntimeKind, value: &str) -> Option<[String; 2]> {
+    (runtime == RuntimeKind::Dsh)
+        .then(|| serde_json::from_str::<[String; 2]>(value).ok())
+        .flatten()
+}
+
 fn session_composer_data(state: &Value, runtime: RuntimeKind) -> Map<String, Value> {
     let options = state["configOptions"].as_array();
     let model_option = options.and_then(|options| options.iter().find(|o| is_model_option(o)));
@@ -695,9 +801,7 @@ fn session_composer_data(state: &Value, runtime: RuntimeKind) -> Map<String, Val
     let mut data = Map::new();
     if let Some(model) = model.filter(|model| !model.is_empty()) {
         // DSH encodes the provider key and model ID together as its config value.
-        let dsh_selection = (runtime == RuntimeKind::Dsh)
-            .then(|| serde_json::from_str::<[String; 2]>(model).ok())
-            .flatten();
+        let dsh_selection = dsh_model_identity(runtime, model);
         let selected = model_option
             .map(flatten_options)
             .and_then(|entries| entries.into_iter().find(|entry| entry["value"] == model));
@@ -753,37 +857,275 @@ fn available_commands(update: &Value) -> Option<Map<String, Value>> {
     Some(Map::from_iter([("commands".into(), json!(commands))]))
 }
 
+#[derive(Default)]
 struct AcpComposerUpdate {
     data: Map<String, Value>,
     config_options: Option<Vec<Value>>,
+    legacy_model: Option<Value>,
+    legacy_mode: Option<Value>,
+    current_model: Option<String>,
+    current_mode: Option<String>,
 }
 
 impl AcpComposerUpdate {
     fn from_state(state: &Value, runtime: RuntimeKind) -> Self {
+        let mut data = session_composer_data(state, runtime);
+        if let Some(commands) = available_commands(state) {
+            data.extend(commands);
+        }
         Self {
-            data: session_composer_data(state, runtime),
+            data,
             config_options: state["configOptions"].as_array().cloned(),
+            legacy_model: legacy_option(
+                state,
+                "model",
+                "models",
+                "availableModels",
+                "modelId",
+                "currentModelId",
+            ),
+            legacy_mode: legacy_option(
+                state,
+                "mode",
+                "modes",
+                "availableModes",
+                "id",
+                "currentModeId",
+            ),
+            current_model: state["currentModelId"].as_str().map(str::to_owned),
+            current_mode: state["currentModeId"].as_str().map(str::to_owned),
         }
     }
 }
 
 fn composer_update(kind: &str, update: &Value, runtime: RuntimeKind) -> Option<AcpComposerUpdate> {
-    if kind == "config_option_update" {
-        let update = AcpComposerUpdate::from_state(update, runtime);
-        return (update.config_options.is_some() || !update.data.is_empty()).then_some(update);
+    matches!(
+        kind,
+        "available_commands_update"
+            | "config_option_update"
+            | "session_info_update"
+            | "current_model_update"
+            | "current_mode_update"
+    )
+    .then(|| AcpComposerUpdate::from_state(update, runtime))
+}
+
+fn legacy_option(
+    state: &Value,
+    id: &str,
+    field: &str,
+    choices_field: &str,
+    value_field: &str,
+    current_field: &str,
+) -> Option<Value> {
+    let state = state.get(field)?.as_object()?;
+    let choices = state
+        .get(choices_field)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let value = entry[value_field].as_str()?;
+            let mut choice = entry.clone();
+            choice["value"] = json!(value);
+            Some(choice)
+        })
+        .collect::<Vec<_>>();
+    Some(json!({
+        "id": id, "category": id, "type": "select",
+        "name": if id == "model" { "Model" } else { "Mode" },
+        "currentValue": state.get(current_field), "options": choices,
+    }))
+}
+
+#[derive(Clone, Copy)]
+enum AcpOptionTransport {
+    Config,
+    LegacyModel,
+    LegacyMode,
+}
+
+#[derive(Default)]
+struct AcpComposerState {
+    data: Map<String, Value>,
+    config_options: Vec<Value>,
+    legacy_model: Option<Value>,
+    legacy_mode: Option<Value>,
+}
+
+impl AcpComposerState {
+    fn selectors(&self) -> impl Iterator<Item = (&Value, AcpOptionTransport)> {
+        self.config_options
+            .iter()
+            .filter(|option| is_select(option))
+            .map(|option| (option, AcpOptionTransport::Config))
+            .chain(
+                self.legacy_model
+                    .as_ref()
+                    .map(|option| (option, AcpOptionTransport::LegacyModel)),
+            )
+            .chain(
+                self.legacy_mode
+                    .as_ref()
+                    .map(|option| (option, AcpOptionTransport::LegacyMode)),
+            )
     }
-    let data = match kind {
-        "available_commands_update" => available_commands(update),
-        "session_info_update" | "current_model_update" => {
-            let data = session_composer_data(update, runtime);
-            (!data.is_empty()).then_some(data)
+
+    fn selector(&self, id: &str) -> Option<(&Value, AcpOptionTransport)> {
+        self.selectors().find(|(option, _)| option["id"] == id)
+    }
+
+    fn model(&self) -> Option<&Value> {
+        model_select(&self.config_options).or(self.legacy_model.as_ref())
+    }
+
+    fn apply(&mut self, update: AcpComposerUpdate, runtime: RuntimeKind) -> Map<String, Value> {
+        let AcpComposerUpdate {
+            mut data,
+            config_options,
+            legacy_model,
+            legacy_mode,
+            current_model,
+            current_mode,
+        } = update;
+        let rebuild = config_options.is_some()
+            || legacy_model.is_some()
+            || legacy_mode.is_some()
+            || current_model.is_some()
+            || current_mode.is_some();
+        if let Some(options) = config_options {
+            self.config_options = options;
         }
-        _ => None,
-    }?;
-    Some(AcpComposerUpdate {
-        data,
-        config_options: None,
-    })
+        if let Some(model) = legacy_model {
+            self.legacy_model = Some(model);
+        }
+        if let Some(mode) = legacy_mode {
+            self.legacy_mode = Some(mode);
+        }
+        // Once a modern option replaces a legacy selector, removing it must
+        // not bring back the legacy values from session setup.
+        if model_select(&self.config_options).is_some() {
+            self.legacy_model = None;
+        }
+        if self
+            .config_options
+            .iter()
+            .any(|option| is_select(option) && option_category(option) == "mode")
+        {
+            self.legacy_mode = None;
+        }
+        if let (Some(model), Some(current)) = (&mut self.legacy_model, current_model.as_ref()) {
+            model["currentValue"] = json!(current);
+        }
+        if let (Some(mode), Some(current)) = (&mut self.legacy_mode, current_mode.as_ref()) {
+            mode["currentValue"] = json!(current);
+        }
+        for option in &mut self.config_options {
+            let current = match option_category(option) {
+                "model" => current_model.as_ref(),
+                "mode" => current_mode.as_ref(),
+                _ => None,
+            };
+            if let Some(current) = current {
+                option["currentValue"] = json!(current);
+            }
+        }
+        if rebuild {
+            let model = self.model();
+            let choices = model
+                .into_iter()
+                .flat_map(flatten_options)
+                .filter_map(|entry| {
+                    let mut choice = format_choice(&entry, "id")?;
+                    let id = choice["id"].as_str()?;
+                    let dsh_identity = dsh_model_identity(runtime, id);
+                    if let Some(provider) = explicit_model_provider(&entry)
+                        .or_else(|| {
+                            dsh_identity
+                                .as_ref()
+                                .map(|[provider, _]| provider.as_str())
+                                .filter(|p| !p.is_empty())
+                        })
+                        .or_else(|| model.and_then(explicit_model_provider))
+                    {
+                        choice["provider"] = json!(provider);
+                    }
+                    Some(choice)
+                })
+                .collect::<Vec<_>>();
+            data.insert("modelChoices".into(), json!(choices));
+            data.insert(
+                "modelChoiceId".into(),
+                json!(model.and_then(|option| option["currentValue"].as_str())),
+            );
+
+            let options: Vec<_> = self.selectors().map(|(option, _)| option).collect();
+            let derived = session_composer_data(&json!({"configOptions": options}), runtime);
+            for (key, value) in derived {
+                data.entry(key).or_insert(value);
+            }
+            data.insert(
+                "options".into(),
+                json!(options
+                    .into_iter()
+                    .filter_map(|option| {
+                        let id = option["id"].as_str()?;
+                        let choices = flatten_options(option)
+                            .iter()
+                            .filter_map(|entry| format_choice(entry, "value"))
+                            .collect::<Vec<_>>();
+                        if choices.is_empty() {
+                            return None;
+                        }
+                        let mut result = json!({
+                            "id": id, "category": option_category(option),
+                            "name": option["name"].as_str().unwrap_or(id),
+                            "currentValue": option["currentValue"].as_str(), "choices": choices,
+                        });
+                        if let Some(description) = option["description"].as_str() {
+                            result["description"] = json!(description);
+                        }
+                        Some(result)
+                    })
+                    .collect::<Vec<_>>()),
+            );
+        }
+
+        if data
+            .get("model")
+            .is_some_and(|model| self.data.get("model") != Some(model))
+        {
+            data.entry("modelProvider").or_insert(Value::Null);
+        }
+        data.retain(|key, value| self.data.get(key) != Some(value));
+        self.data.extend(data.clone());
+        data
+    }
+}
+
+fn format_choice(entry: &Value, key: &str) -> Option<Value> {
+    let value = entry["value"].as_str().filter(|value| !value.is_empty())?;
+    let mut choice = json!({key: value, "name": entry["name"].as_str().unwrap_or(value)});
+    if let Some(description) = entry["description"].as_str() {
+        choice["description"] = json!(description);
+    }
+    Some(choice)
+}
+
+fn context_usage(update: &Value) -> Option<Value> {
+    const MAX_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
+    let mut data = Map::new();
+    for (field, key) in [("used", "usedTokens"), ("size", "contextWindowTokens")] {
+        if let Some(value) = update[field]
+            .as_u64()
+            .filter(|value| *value <= MAX_SAFE_INTEGER)
+        {
+            if field == "used" || value > 0 {
+                data.insert(key.into(), json!(value));
+            }
+        }
+    }
+    (!data.is_empty()).then_some(Value::Object(data))
 }
 
 fn attachment_uri(path: &Path) -> Option<String> {
@@ -888,15 +1230,22 @@ struct PendingPermission {
     options: Vec<Value>,
 }
 
+#[derive(Debug)]
+pub struct AcpOptionConfirmation {
+    pub model_id: Option<String>,
+    pub selections: Vec<AcpOptionSelection>,
+}
+
 struct AcpClient {
     stdin: ChildStdin,
     next_id: u64,
     session_id: Option<String>,
     capabilities: AcpCapabilities,
-    composer: Map<String, Value>,
-    config_options: Vec<Value>,
+    composer: AcpComposerState,
     setup_composer_updates: Vec<(String, AcpComposerUpdate)>,
     pending_prompt_id: Option<u64>,
+    pending_queued_message: Option<SessionEvent>,
+    history_context: Option<String>,
     pending_permissions: HashMap<String, PendingPermission>,
     started_tools: HashSet<String>,
     tool_meta: HashMap<String, Value>,
@@ -910,45 +1259,13 @@ struct AcpClient {
 impl AcpClient {
     fn publish_composer(
         &mut self,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         session_id: &str,
         update: AcpComposerUpdate,
+        runtime: RuntimeKind,
     ) {
-        let AcpComposerUpdate {
-            mut data,
-            config_options,
-        } = update;
-        if let Some(options) = config_options {
-            let model = model_select(&options);
-            let choices: Vec<_> = model
-                .into_iter()
-                .flat_map(flatten_options)
-                .filter_map(|entry| {
-                    let id = entry["value"].as_str()?;
-                    let name = entry["name"].as_str().unwrap_or(id);
-                    let mut choice = json!({"id": id, "name": name});
-                    if let Some(description) = entry["description"].as_str() {
-                        choice["description"] = json!(description);
-                    }
-                    Some(choice)
-                })
-                .collect();
-            data.insert("modelChoices".into(), json!(choices));
-            data.insert(
-                "modelChoiceId".into(),
-                json!(model.and_then(|option| option["currentValue"].as_str())),
-            );
-            self.config_options = options;
-        }
-        if let Some(model) = data.get("model") {
-            if self.composer.get("model") != Some(model) {
-                // A provider reported for a different model can be stale.
-                data.entry("modelProvider").or_insert(Value::Null);
-            }
-        }
-        data.retain(|key, value| self.composer.get(key) != Some(value));
+        let data = self.composer.apply(update, runtime);
         if !data.is_empty() {
-            self.composer.extend(data.clone());
             emit(tx, composer_event(session_id, Value::Object(data)));
         }
     }
@@ -1006,7 +1323,7 @@ impl AcpClient {
         msg_rx: &mut mpsc::UnboundedReceiver<Value>,
         method: &str,
         params: Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<Value> {
         let id = self.send_request(method, params).await?;
@@ -1026,72 +1343,161 @@ impl AcpClient {
         }
     }
 
-    async fn set_config_option(
+    async fn set_option(
         &mut self,
         msg_rx: &mut mpsc::UnboundedReceiver<Value>,
         config_id: &str,
         value: &str,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
-    ) -> Result<AcpComposerUpdate> {
+    ) -> Result<AcpOptionConfirmation> {
+        let (_, transport) = self
+            .composer
+            .selector(config_id)
+            .filter(|(option, _)| has_config_choice(option, value))
+            .ok_or_else(|| anyhow!("ACP 会话没有提供所选配置值"))?;
         let session_id = self
             .session_id
             .as_deref()
             .ok_or_else(|| anyhow!("ACP session 尚未创建"))?;
-        let state = self
-            .request_until(
-                msg_rx,
+        let (method, params) = match transport {
+            AcpOptionTransport::Config => (
                 "session/set_config_option",
                 json!({"sessionId": session_id, "configId": config_id, "value": value}),
-                tx,
-                ctx,
-            )
-            .await?;
-        Ok(AcpComposerUpdate::from_state(&state, ctx.agent.runtime))
+            ),
+            AcpOptionTransport::LegacyModel => (
+                "session/set_model",
+                json!({"sessionId": session_id, "modelId": value}),
+            ),
+            AcpOptionTransport::LegacyMode => (
+                "session/set_mode",
+                json!({"sessionId": session_id, "modeId": value}),
+            ),
+        };
+        let state = tokio::time::timeout(
+            CONFIG_TIMEOUT,
+            self.request_until(msg_rx, method, params, tx, ctx),
+        )
+        .await
+        .context("等待 ACP 配置确认超时")??;
+        let mut update = AcpComposerUpdate::from_state(&state, ctx.agent.runtime);
+        let accepted = match transport {
+            AcpOptionTransport::Config => update.config_options.as_ref().is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option["id"] == config_id && option["currentValue"] == value)
+            }),
+            // These legacy methods acknowledge success with an empty result.
+            AcpOptionTransport::LegacyModel => {
+                if update.legacy_model.is_none() {
+                    update
+                        .current_model
+                        .get_or_insert_with(|| value.to_string());
+                }
+                true
+            }
+            AcpOptionTransport::LegacyMode => {
+                if update.legacy_mode.is_none() {
+                    update.current_mode.get_or_insert_with(|| value.to_string());
+                }
+                true
+            }
+        };
+        self.publish_composer(tx, &ctx.session_id, update, ctx.agent.runtime);
+        anyhow::ensure!(
+            accepted && self.option_selected(config_id, value),
+            "ACP 未确认所选配置"
+        );
+        Ok(self.confirmation())
     }
 
-    async fn configure_model(
+    fn option_selected(&self, config_id: &str, value: &str) -> bool {
+        self.composer
+            .selector(config_id)
+            .is_some_and(|(option, _)| option["currentValue"] == value)
+    }
+
+    fn confirmation(&self) -> AcpOptionConfirmation {
+        AcpOptionConfirmation {
+            model_id: self
+                .composer
+                .model()
+                .and_then(|option| option["currentValue"].as_str())
+                .map(str::to_owned),
+            selections: self
+                .composer
+                .selectors()
+                .filter(|(option, _)| !is_model_option(option))
+                .filter_map(|(option, _)| {
+                    Some(AcpOptionSelection {
+                        config_id: option["id"].as_str()?.to_owned(),
+                        value: option["currentValue"].as_str()?.to_owned(),
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    async fn drain_updates(
         &mut self,
         msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-        model_id: &str,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
-        // Apply notifications already queued ahead of this request.
         for _ in 0..msg_rx.len() {
             let Ok(message) = msg_rx.try_recv() else {
                 break;
             };
             self.handle_message(message, tx, ctx).await?;
         }
+        Ok(())
+    }
+
+    fn ensure_configurable(&self) -> Result<()> {
         anyhow::ensure!(
             self.pending_prompt_id.is_none() && self.pending_permissions.is_empty(),
-            "ACP 会话正忙，无法切换模型"
+            "ACP 会话正忙，无法修改配置"
         );
-        let option = model_select(&self.config_options)
+        Ok(())
+    }
+
+    async fn configure_model(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        model_id: &str,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        self.drain_updates(msg_rx, tx, ctx).await?;
+        self.ensure_configurable()?;
+        let option = self
+            .composer
+            .model()
             .filter(|option| has_config_choice(option, model_id))
             .ok_or_else(|| anyhow!("ACP 会话没有提供所选模型"))?;
         let config_id = option["id"].as_str().unwrap_or_default().to_owned();
-        let update = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.set_config_option(msg_rx, &config_id, model_id, tx, ctx),
-        )
-        .await
-        .context("等待 ACP 模型变更确认超时")??;
-        let accepted = update
-            .config_options
-            .as_deref()
-            .and_then(model_select)
-            .is_some_and(|option| option["id"] == config_id && option["currentValue"] == model_id);
-        self.publish_composer(tx, &ctx.session_id, update);
-        anyhow::ensure!(accepted, "ACP 未确认所选模型");
+        self.set_option(msg_rx, &config_id, model_id, tx, ctx)
+            .await?;
         Ok(())
+    }
+
+    async fn configure_option(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        config_id: &str,
+        value: &str,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+    ) -> Result<AcpOptionConfirmation> {
+        self.drain_updates(msg_rx, tx, ctx).await?;
+        self.ensure_configurable()?;
+        self.set_option(msg_rx, config_id, value, tx, ctx).await
     }
 
     async fn handle_message(
         &mut self,
         message: Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
         if let Some(method) = message.get("method").and_then(Value::as_str) {
@@ -1108,6 +1514,7 @@ impl AcpClient {
             if id_num.is_some() && id_num == self.pending_prompt_id {
                 self.pending_prompt_id = None;
                 if let Some(error) = message.get("error") {
+                    self.pending_queued_message = None;
                     let text = error
                         .get("message")
                         .and_then(Value::as_str)
@@ -1118,6 +1525,7 @@ impl AcpClient {
                         status_event(&ctx.session_id, SessionStatus::WaitingInput),
                     );
                 } else {
+                    self.accept_queued_prompt(tx, &ctx.session_id);
                     let stop = message
                         .pointer("/result/stopReason")
                         .and_then(Value::as_str)
@@ -1146,7 +1554,7 @@ impl AcpClient {
         Ok(())
     }
 
-    fn flush_assistant(&mut self, tx: &mpsc::UnboundedSender<SessionEvent>, session_id: &str) {
+    fn flush_assistant(&mut self, tx: &RuntimeEvents, session_id: &str) {
         if !self.assistant_text.trim().is_empty() {
             let mut event = SessionEvent::new(session_id, 0, SessionEventKind::AssistantMessage);
             event.text = Some(std::mem::take(&mut self.assistant_text));
@@ -1163,7 +1571,7 @@ impl AcpClient {
         &mut self,
         method: &str,
         params: Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
         let session_id = &ctx.session_id;
@@ -1182,7 +1590,7 @@ impl AcpClient {
                     (native_id, composer_update(kind, update, ctx.agent.runtime))
                 {
                     if self.session_id.is_some() {
-                        self.publish_composer(tx, session_id, data);
+                        self.publish_composer(tx, session_id, data, ctx.agent.runtime);
                     } else {
                         // Setup notifications can arrive before the session ID is known.
                         self.setup_composer_updates
@@ -1192,6 +1600,18 @@ impl AcpClient {
                 }
                 if self.suppress_updates {
                     return Ok(());
+                }
+                if matches!(
+                    kind,
+                    "user_message_chunk"
+                        | "agent_message_chunk"
+                        | "agent_thought_chunk"
+                        | "tool_call"
+                        | "tool_call_update"
+                        | "plan"
+                        | "compaction_update"
+                ) {
+                    self.accept_queued_prompt(tx, session_id);
                 }
                 match kind {
                     "agent_message_chunk" => {
@@ -1293,7 +1713,19 @@ impl AcpClient {
                             format!("上下文压缩：{status}"),
                         );
                     }
-                    "usage_update" => {}
+                    "usage_update" if self.session_id.is_some() => {
+                        if let Some(usage) = context_usage(update) {
+                            self.publish_composer(
+                                tx,
+                                session_id,
+                                AcpComposerUpdate {
+                                    data: Map::from_iter([("contextUsage".into(), usage)]),
+                                    ..Default::default()
+                                },
+                                ctx.agent.runtime,
+                            );
+                        }
+                    }
                     "config_option_update"
                     | "session_info_update"
                     | "current_model_update"
@@ -1316,13 +1748,7 @@ impl AcpClient {
         Ok(())
     }
 
-    fn start_tool(
-        &mut self,
-        id: &str,
-        update: &Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
-        session_id: &str,
-    ) {
+    fn start_tool(&mut self, id: &str, update: &Value, tx: &RuntimeEvents, session_id: &str) {
         if id.is_empty() {
             return;
         }
@@ -1352,13 +1778,7 @@ impl AcpClient {
         emit(tx, event);
     }
 
-    fn finish_tool(
-        &mut self,
-        id: &str,
-        update: &Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
-        session_id: &str,
-    ) {
+    fn finish_tool(&mut self, id: &str, update: &Value, tx: &RuntimeEvents, session_id: &str) {
         if id.is_empty() {
             return;
         }
@@ -1407,12 +1827,15 @@ impl AcpClient {
         method: &str,
         id: Value,
         params: Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
         let session_id = &ctx.session_id;
         match method {
             "session/request_permission" => {
+                if params["sessionId"].as_str() == self.session_id.as_deref() {
+                    self.accept_queued_prompt(tx, session_id);
+                }
                 let approval_id = id
                     .as_str()
                     .map(ToString::to_string)
@@ -1553,7 +1976,7 @@ impl AcpClient {
         &mut self,
         approval_id: &str,
         decision: &str,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
         let Some(pending) = self.pending_permissions.remove(approval_id) else {
@@ -1621,30 +2044,70 @@ impl AcpClient {
         &mut self,
         text: &str,
         attachments: &[RuntimeAttachment],
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        message: Option<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
+        anyhow::ensure!(
+            self.pending_prompt_id.is_none(),
+            "ACP 会话已有正在运行的回合"
+        );
         let session_id = self
             .session_id
             .clone()
             .ok_or_else(|| anyhow!("ACP session 尚未创建"))?;
+        let with_history = self
+            .history_context
+            .as_ref()
+            .map(|context| format!("{context}\n\n{text}"));
+        let params = prompt_params(
+            &session_id,
+            with_history.as_deref().unwrap_or(text),
+            attachments,
+            &self.capabilities,
+        )
+        .await;
+        let id = self.send_request("session/prompt", params).await?;
+        self.history_context.take();
+        self.pending_prompt_id = Some(id);
         self.assistant_text.clear();
         self.thought_text.clear();
-        let mut turn = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::TurnStarted);
-        turn.status = Some("inProgress".to_string());
-        emit(tx, turn);
-        emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
-        let params = prompt_params(&session_id, text, attachments, &self.capabilities).await;
-        let id = self.send_request("session/prompt", params).await?;
-        self.pending_prompt_id = Some(id);
+        match message {
+            Some(message)
+                if message
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.get("queueId").is_some()) =>
+            {
+                // ACP v1 acknowledges the prompt on its first activity or final result.
+                self.pending_queued_message = Some(message);
+                emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
+            }
+            message => {
+                if let Some(message) = message {
+                    emit(tx, message);
+                }
+                Self::emit_prompt_started(tx, &ctx.session_id);
+            }
+        }
         Ok(())
     }
 
-    async fn interrupt(
-        &mut self,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
-        ctx: &RuntimeContext,
-    ) -> Result<()> {
+    fn accept_queued_prompt(&mut self, tx: &RuntimeEvents, session_id: &str) {
+        if let Some(message) = self.pending_queued_message.take() {
+            emit(tx, message);
+            Self::emit_prompt_started(tx, session_id);
+        }
+    }
+
+    fn emit_prompt_started(tx: &RuntimeEvents, session_id: &str) {
+        let mut turn = SessionEvent::new(session_id, 0, SessionEventKind::TurnStarted);
+        turn.status = Some("inProgress".to_string());
+        emit(tx, turn);
+        emit(tx, status_event(session_id, SessionStatus::Running));
+    }
+
+    async fn interrupt(&mut self, tx: &RuntimeEvents, ctx: &RuntimeContext) -> Result<()> {
         if self.pending_prompt_id.is_none() {
             simple_event(
                 tx,
@@ -1764,7 +2227,13 @@ fn normalize(value: &str) -> String {
 }
 
 fn choose_option(option: &Value, wanted: &str) -> Option<String> {
+    if wanted.trim().is_empty() {
+        return None;
+    }
     let entries = flatten_options(option);
+    if has_config_choice(option, wanted) {
+        return Some(wanted.to_string());
+    }
     let wanted_norm = normalize(wanted);
     let aliases: Vec<String> = match wanted.to_ascii_lowercase().as_str() {
         "high" => vec!["high", "xhigh", "max"],
@@ -1801,18 +2270,10 @@ fn choose_option(option: &Value, wanted: &str) -> Option<String> {
     None
 }
 
-fn effort_name(effort: Effort) -> &'static str {
-    match effort {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-    }
-}
-
 async fn open_new_acp_session(
     client: &mut AcpClient,
     msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-    tx: &mpsc::UnboundedSender<SessionEvent>,
+    tx: &RuntimeEvents,
     ctx: &RuntimeContext,
 ) -> Result<Value> {
     client.setup_composer_updates.clear();
@@ -1830,45 +2291,111 @@ async fn open_new_acp_session(
 async fn configure_session(
     client: &mut AcpClient,
     msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-    tx: &mpsc::UnboundedSender<SessionEvent>,
+    tx: &RuntimeEvents,
     ctx: &RuntimeContext,
 ) -> Result<()> {
-    for option in client.config_options.clone() {
-        let id = option.get("id").and_then(Value::as_str).unwrap_or("");
-        let is_model = is_model_option(&option);
-        let wanted = if is_model {
-            if ctx.require_acp_model {
-                continue;
-            }
-            ctx.agent.model.as_str()
-        } else if is_effort_option(&option) {
-            effort_name(ctx.agent.effort)
-        } else {
-            continue;
-        };
-        // Reapply persisted native model IDs exactly, even if an earlier
-        // choice would match a legacy alias.
-        let value = if is_model && has_config_choice(&option, wanted) {
-            Some(wanted.to_owned())
-        } else {
-            choose_option(&option, wanted)
-        };
-        let Some(value) = value else {
-            tracing::debug!(id, wanted, "ACP config option has no matching value");
-            continue;
-        };
-        match client.set_config_option(msg_rx, id, &value, tx, ctx).await {
-            Ok(update) => client.publish_composer(tx, &ctx.session_id, update),
-            Err(error) => tracing::warn!(%error, id, "failed to set ACP config option"),
+    client.drain_updates(msg_rx, tx, ctx).await?;
+    let startup_updates = tokio::time::timeout(STARTUP_UPDATE_WAIT, async {
+        while (ctx.require_acp_model && client.composer.model().is_none())
+            || ctx
+                .acp_options
+                .iter()
+                .any(|selection| client.composer.selector(&selection.config_id).is_none())
+        {
+            let Some(message) = msg_rx.recv().await else {
+                break;
+            };
+            client.handle_message(message, tx, ctx).await?;
         }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    if let Ok(result) = startup_updates {
+        result?;
     }
+
+    // The model can change which effort and other values the provider offers.
     if ctx.require_acp_model {
         client
             .configure_model(msg_rx, &ctx.agent.model, tx, ctx)
             .await
             .context("ACP 会话无法使用指定模型，未发送初始消息")?;
+    } else if let Some(model) = client.composer.model() {
+        let model = model.clone();
+        if !ctx
+            .acp_options
+            .iter()
+            .any(|selection| model["id"] == selection.config_id)
+        {
+            set_default_option(client, msg_rx, &model, &ctx.agent.model, tx, ctx).await;
+        }
+    }
+
+    let effort = client
+        .composer
+        .selectors()
+        .find(|(option, _)| is_effort_option(option))
+        .map(|(option, _)| option.clone());
+    if let Some(effort) = effort {
+        if !ctx
+            .acp_options
+            .iter()
+            .any(|selection| effort["id"] == selection.config_id)
+        {
+            set_default_option(client, msg_rx, &effort, ctx.agent.effort.as_str(), tx, ctx).await;
+        }
+    }
+    for selection in &ctx.acp_options {
+        let result = client
+            .configure_option(msg_rx, &selection.config_id, &selection.value, tx, ctx)
+            .await;
+        if ctx.send_initial_prompt {
+            result.with_context(|| {
+                format!(
+                    "ACP 会话无法使用指定配置 {}，未发送初始消息",
+                    selection.config_id
+                )
+            })?;
+        } else if let Err(error) = result {
+            tracing::warn!(%error, id = selection.config_id, "could not restore ACP configuration");
+        }
+    }
+    if ctx.send_initial_prompt {
+        client.drain_updates(msg_rx, tx, ctx).await?;
+        anyhow::ensure!(
+            !ctx.require_acp_model
+                || client
+                    .composer
+                    .model()
+                    .is_some_and(|model| model["currentValue"] == ctx.agent.model),
+            "ACP 会话没有保留指定模型，未发送初始消息"
+        );
+        for selection in &ctx.acp_options {
+            anyhow::ensure!(
+                client.option_selected(&selection.config_id, &selection.value),
+                "ACP 会话没有保留指定配置 {}，未发送初始消息",
+                selection.config_id
+            );
+        }
     }
     Ok(())
+}
+
+async fn set_default_option(
+    client: &mut AcpClient,
+    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+    option: &Value,
+    wanted: &str,
+    tx: &RuntimeEvents,
+    ctx: &RuntimeContext,
+) {
+    if let (Some(id), Some(value)) = (option["id"].as_str(), choose_option(option, wanted)) {
+        if option["currentValue"] != value {
+            if let Err(error) = client.set_option(msg_rx, id, &value, tx, ctx).await {
+                tracing::warn!(%error, id, "could not set default ACP configuration");
+            }
+        }
+    }
 }
 
 fn initial_prompt(ctx: &RuntimeContext) -> Option<String> {
@@ -1895,10 +2422,10 @@ fn initial_prompt(ctx: &RuntimeContext) -> Option<String> {
 pub async fn run_dsh(
     ctx: RuntimeContext,
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
-    tx: mpsc::UnboundedSender<SessionEvent>,
+    tx: RuntimeEvents,
 ) -> Result<()> {
+    let mut launch = dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id)).await?;
     if !ctx.agent.skill_isolation {
-        let launch = dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id)).await?;
         return run(ctx, cmd_rx, tx, launch).await;
     }
     let skills = ctx.agenta_home.join("runtimes/dsh-sessions").join(format!(
@@ -1907,7 +2434,7 @@ pub async fn run_dsh(
         uuid::Uuid::new_v4()
     ));
     let result = async {
-        let launch = dsh_launch(&ctx, skills.clone()).await?;
+        add_dsh_skill_patch(&ctx, &mut launch, skills.clone()).await?;
         run(ctx, cmd_rx, tx, launch).await
     }
     .await;
@@ -1922,8 +2449,25 @@ pub async fn run_dsh(
 pub async fn run_antigravity(
     ctx: RuntimeContext,
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
-    tx: mpsc::UnboundedSender<SessionEvent>,
+    tx: RuntimeEvents,
 ) -> Result<()> {
+    let target = ctx
+        .agenta_home
+        .join("runtimes/antigravity-sessions")
+        .join(&ctx.session_id);
+    let (launch, native) = antigravity_launch(&ctx, target).await?;
+    if !native && ctx.agent.skill_isolation {
+        simple_event(
+            &tx,
+            &ctx.session_id,
+            SessionEventKind::Notice,
+            "当前使用自定义 Antigravity ACP bridge。技能发现和白名单由该 bridge 管理。",
+        );
+    }
+    run(ctx, cmd_rx, tx, launch).await
+}
+
+async fn antigravity_launch(ctx: &RuntimeContext, target: PathBuf) -> Result<(AcpLaunch, bool)> {
     let (mut launch, native) = antigravity_entry().ok_or_else(|| {
         anyhow!(
             "Antigravity 没有找到 ACP 入口。请设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge，或安装 T3 Code 的 antigravity-acp。"
@@ -1933,7 +2477,7 @@ pub async fn run_antigravity(
         prepare_antigravity_launch(
             &mut launch,
             &ctx.agenta_home,
-            &ctx.session_id,
+            target,
             Some(&ctx.agent.id),
             ctx.resume_session_id.is_some(),
             ctx.agent
@@ -1945,21 +2489,74 @@ pub async fn run_antigravity(
             ),
         )
         .await?;
-    } else if ctx.agent.skill_isolation {
-        simple_event(
-            &tx,
-            &ctx.session_id,
-            SessionEventKind::Notice,
-            "当前使用自定义 Antigravity ACP bridge。技能发现和白名单由该 bridge 管理。",
-        );
     }
-    run(ctx, cmd_rx, tx, launch).await
+    Ok((launch, native))
+}
+
+/// Inspect an ACP session's startup state using its scoped configuration and a
+/// disposable runtime home. The caller owns the probe directory and cwd.
+pub async fn conversation_catalog(
+    ctx: &RuntimeContext,
+    probe_dir: &Path,
+    timeout: Duration,
+) -> Result<Map<String, Value>> {
+    let runtime = ctx.agent.runtime;
+    let (launch, bridge_manages_skills) = match runtime {
+        RuntimeKind::Dsh => {
+            let binary = dsh_binary().context("没有找到 dsh CLI")?;
+            let (source, agent_home) = match std::env::var_os("AGENTA_DSH_HOME") {
+                Some(path) => (PathBuf::from(&path), PathBuf::from(path)),
+                None => (
+                    dsh_source_home(&ctx.agenta_home),
+                    ctx.agenta_home.join("runtimes/dsh").join(&ctx.agent.id),
+                ),
+            };
+            let target = probe_dir.join("dsh");
+            populate_dsh_home(&source, &target, Some(&agent_home)).await?;
+            let mut launch = dsh_command(&binary, &target);
+            if ctx.agent.skill_isolation {
+                add_dsh_skill_patch(ctx, &mut launch, probe_dir.join("dsh-skills")).await?;
+            }
+            (launch, false)
+        }
+        RuntimeKind::Antigravity => {
+            let (launch, native) = antigravity_launch(ctx, probe_dir.join("gemini")).await?;
+            (launch, !native)
+        }
+        _ => return Err(anyhow!("此运行时不使用 ACP")),
+    };
+    let (init, composer) =
+        probe_inner(&launch, Path::new(&ctx.cwd), runtime, true, timeout).await?;
+    let capabilities = capabilities_from_init(&init);
+    let configured_model = composer
+        .model()
+        .and_then(|option| choose_option(option, &ctx.agent.model));
+    let mut data = composer.data;
+    data.entry("modelChoices").or_insert_with(|| json!([]));
+    data.entry("modelChoiceId").or_insert(Value::Null);
+    data.entry("options").or_insert_with(|| json!([]));
+    data.entry("commands").or_insert(Value::Null);
+    data.insert("configuredModelChoiceId".into(), json!(configured_model));
+    data.insert("images".into(), json!(capabilities.images));
+    data.insert(
+        "embeddedContext".into(),
+        json!(capabilities.embedded_context),
+    );
+    if bridge_manages_skills && ctx.agent.skill_isolation {
+        data.insert(
+            "detail".into(),
+            json!("技能和指令的可见范围由 Antigravity ACP bridge 管理。"),
+        );
+    } else if data["commands"].is_null() {
+        data.insert("detail".into(), json!("运行时在会话启动期间未报告指令。"));
+    }
+    Ok(data)
 }
 
 pub async fn run(
-    ctx: RuntimeContext,
+    mut ctx: RuntimeContext,
     mut cmd_rx: mpsc::Receiver<RuntimeCommand>,
-    tx: mpsc::UnboundedSender<SessionEvent>,
+    tx: RuntimeEvents,
     launch: AcpLaunch,
 ) -> Result<()> {
     let session_id = ctx.session_id.clone();
@@ -2016,10 +2613,15 @@ pub async fn run(
         next_id: 1,
         session_id: None,
         capabilities: AcpCapabilities::default(),
-        composer: Map::new(),
-        config_options: Vec::new(),
+        composer: AcpComposerState::default(),
         setup_composer_updates: Vec::new(),
         pending_prompt_id: None,
+        pending_queued_message: None,
+        history_context: if ctx.resume_session_id.is_none() {
+            ctx.history_context.take()
+        } else {
+            None
+        },
         pending_permissions: HashMap::new(),
         started_tools: HashSet::new(),
         tool_meta: HashMap::new(),
@@ -2029,24 +2631,7 @@ pub async fn run(
     };
 
     let init = client
-        .request_until(
-            &mut msg_rx,
-            "initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {
-                    "fs": {"readTextFile": false, "writeTextFile": false},
-                    "terminal": false
-                },
-                "clientInfo": {
-                    "name": "agenta",
-                    "title": "Agenta",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-            &tx,
-            &ctx,
-        )
+        .request_until(&mut msg_rx, "initialize", initialize_params(), &tx, &ctx)
         .await?;
     tracing::info!(?init, "ACP initialized");
 
@@ -2074,6 +2659,9 @@ pub async fn run(
             }
             match restored {
                 Ok(result) => (result, true),
+                Err(error) if tx.requires_resume() => {
+                    return Err(error.context("无法恢复原 ACP 会话，消息尚未发送"))
+                }
                 Err(error) => {
                     simple_event(
                         &tx,
@@ -2088,6 +2676,7 @@ pub async fn run(
                 }
             }
         }
+        Some(_) if tx.requires_resume() => return Err(anyhow!("ACP 未声明恢复能力，消息尚未发送")),
         Some(_) => {
             simple_event(
                 &tx,
@@ -2100,12 +2689,21 @@ pub async fn run(
                 false,
             )
         }
+        None if tx.requires_resume() => return Err(anyhow!("缺少原 ACP 会话 ID，消息尚未发送")),
         None => (
             open_new_acp_session(&mut client, &mut msg_rx, &tx, &ctx).await?,
             false,
         ),
     };
     let acp_session_id = if resumed {
+        anyhow::ensure!(
+            !tx.requires_resume()
+                || session_result
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .is_none_or(|returned| Some(returned) == resume_id.as_deref()),
+            "ACP 返回了不同的会话，消息尚未发送"
+        );
         resume_id.clone().unwrap_or_default()
     } else {
         session_result
@@ -2129,12 +2727,15 @@ pub async fn run(
         "embeddedContext".into(),
         json!(capabilities.embedded_context),
     );
-    update.data.insert("commands".into(), json!([]));
-    client.publish_composer(&tx, &session_id, update);
+    update.data.entry("commands").or_insert_with(|| json!([]));
+    if ctx.resume_session_id.is_some() && !resumed {
+        update.data.insert("contextUsage".into(), Value::Null);
+    }
+    client.publish_composer(&tx, &session_id, update, ctx.agent.runtime);
     for (native_id, update) in std::mem::take(&mut client.setup_composer_updates) {
         // The setup response is newer than notifications buffered before it.
         if native_id == acp_session_id && !(has_setup_config && update.config_options.is_some()) {
-            client.publish_composer(&tx, &session_id, update);
+            client.publish_composer(&tx, &session_id, update, ctx.agent.runtime);
         }
     }
     client.session_id = Some(acp_session_id);
@@ -2146,7 +2747,7 @@ pub async fn run(
     if ctx.send_initial_prompt {
         if let Some(prompt) = initial_prompt(&ctx) {
             if let Err(error) = client
-                .prompt(&prompt, &ctx.initial_attachments, &tx, &ctx)
+                .prompt(&prompt, &ctx.initial_attachments, None, &tx, &ctx)
                 .await
             {
                 simple_event(
@@ -2180,16 +2781,26 @@ pub async fn run(
         emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
     }
 
+    tx.confirm_resume(Ok(()));
     loop {
         tokio::select! {
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    RuntimeCommand::Send { text, attachments, .. } => {
-                        emit(&tx, user_message_event(&session_id, &text, &attachments));
-                        if let Err(error) = client.prompt(&text, &attachments, &tx, &ctx).await {
+                    RuntimeCommand::Send { text, attachments, queue_id, .. } => {
+                        client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
+                        if client.pending_prompt_id.is_some() || !client.pending_permissions.is_empty() {
+                            tx.reject_send();
+                            simple_event(&tx, &session_id, SessionEventKind::Error, "当前 ACP 回合仍在运行或等待审批，消息尚未发送");
+                            continue;
+                        }
+                        tx.begin_send();
+                        let message = queued_user_message_event(&session_id, &text, &attachments, queue_id.as_deref());
+                        if let Err(error) = client.prompt(&text, &attachments, Some(message), &tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
-                            emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+                            if client.pending_prompt_id.is_none() {
+                                emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+                            }
                         }
                     }
                     RuntimeCommand::Steer { reply, .. } => {
@@ -2199,6 +2810,16 @@ pub async fn run(
                         let result = client.configure_model(&mut msg_rx, &model_id, &tx, &ctx).await;
                         let _ = reply.send(result);
                     }
+                    RuntimeCommand::ConfigureAcpOption { config_id, value, reply } => {
+                        let result = client.configure_option(&mut msg_rx, &config_id, &value, &tx, &ctx).await;
+                        let _ = reply.send(result);
+                    }
+                    RuntimeCommand::AnswerQuestion { reply, .. } => {
+                        let _ = reply.send(Err(anyhow!("此 ACP 会话没有结构化提问")));
+                    }
+                    RuntimeCommand::ConfigurePermissions { reply, .. } => {
+                        let _ = reply.send(Err(anyhow!("此 ACP 会话的原生模式由 ACP 配置项管理")));
+                    }
                     RuntimeCommand::Interrupt => {
                         if let Err(error) = client.interrupt(&tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));
@@ -2207,6 +2828,16 @@ pub async fn run(
                     RuntimeCommand::Approve { approval_id, decision } => {
                         if let Err(error) = client.approve(&approval_id, &decision, &tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("审批失败：{error:#}"));
+                        }
+                    }
+                    RuntimeCommand::Hibernate { native_id, reply } => {
+                        // Closing the native conversation is different from releasing its process.
+                        if (client.capabilities.resume || client.capabilities.load_session)
+                            && native_id.is_some() && native_id == client.session_id
+                            && client.pending_prompt_id.is_none() && client.pending_permissions.is_empty()
+                            && msg_rx.is_empty() && tx.hibernate(reply) {
+                            let _ = child.kill().await;
+                            break;
                         }
                     }
                     RuntimeCommand::Stop => {
@@ -2246,6 +2877,8 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod idle;
+    use agenta_protocol::Effort;
 
     fn composer_context(cwd: PathBuf) -> RuntimeContext {
         RuntimeContext {
@@ -2278,7 +2911,10 @@ mod tests {
             initial_prompt: None,
             initial_attachments: Vec::new(),
             require_acp_model: false,
+            acp_options: Vec::new(),
+            history_context: None,
             codex_options: None,
+            permission_mode: None,
         }
     }
 
@@ -2478,7 +3114,7 @@ done
         ctx.resume_session_id = Some("native".into());
         ctx.initial_prompt = Some("Previous prompt".into());
         let (cmd_tx, cmd_rx) = mpsc::channel(1);
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = crate::lifecycle::test_channel();
         let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
 
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2493,14 +3129,23 @@ done
                     break;
                 }
             }
-            assert_eq!(composer, vec![
-                json!({"model": "native-model", "modelProvider": "reported-provider", "commands": [], "images": true, "embeddedContext": true, "modelChoices": [], "modelChoiceId": null}),
-                json!({"commands": [
+            assert_eq!(composer.len(), 2);
+            assert_eq!(composer[0]["model"], "native-model");
+            assert_eq!(composer[0]["modelProvider"], "reported-provider");
+            assert_eq!(composer[0]["modelChoiceId"], "native-model");
+            assert_eq!(composer[0]["modelChoices"], json!([
+                {"id":"native-model", "name":"native-model", "provider":"reported-provider"}
+            ]));
+            assert_eq!(composer[0]["commands"], json!([]));
+            assert_eq!(composer[0]["images"], true);
+            assert_eq!(composer[0]["embeddedContext"], true);
+            assert_eq!(composer[1], json!({"commands": [
                     {"name": "review", "description": "Review changes", "inputHint": "change range"},
                     {"name": "compact", "description": "Compact context"}
-                ]})
-            ]);
-            cmd_tx.send(RuntimeCommand::Send { text: "/review HEAD".into(), attachments: Vec::new(), codex_options: None }).await?;
+            ]}));
+            cmd_tx.send(RuntimeCommand::Send {
+                text: "/review HEAD".into(), attachments: Vec::new(), codex_options: None, queue_id: None,
+            }).await?;
             let mut cleared = false;
             let mut config_updated = false;
             while let Some(event) = event_rx.recv().await {
@@ -2513,7 +3158,8 @@ done
                 }
                 if let Some(data) = event.data.as_ref().and_then(|data| data.get("composer")) {
                     cleared |= data["commands"] == json!([]);
-                    config_updated |= data == &json!({"model": "new-model", "modelProvider": null, "effort": "medium", "modelChoiceId": "new-model"});
+                    config_updated |= data["model"] == "new-model" && data["modelProvider"].is_null()
+                        && data["effort"] == "medium" && data["modelChoiceId"] == "new-model";
                 }
             }
             Err(anyhow!("ACP fixture exited before completing the prompt"))
@@ -2594,7 +3240,7 @@ done
         ctx.send_initial_prompt = false;
         ctx.resume_session_id = Some("native".into());
         let (cmd_tx, cmd_rx) = mpsc::channel(1);
-        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
         let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
 
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2615,7 +3261,7 @@ done
             assert_eq!(choices, json!([
                 {"id": "default-fast", "name": "Fast"},
                 {"id": "default", "name": "Default"},
-                {"id": model_id, "name": "Second", "description": "Provider-qualified"},
+                {"id": model_id, "name": "Second", "description": "Provider-qualified", "provider": "provider-key"},
                 {"id": "rejected", "name": "Rejected"}
             ]));
             let configure = |model_id: &str| {
@@ -2635,15 +3281,16 @@ done
             assert!(events.try_recv().is_err());
             configure(model_id).await?;
             let selected = events.recv().await.unwrap().data.unwrap();
-            assert_eq!(selected["composer"], json!({
-                "model": "org/second", "modelProvider": "provider-key", "modelChoiceId": model_id
-            }));
+            assert_eq!(selected["composer"]["model"], "org/second");
+            assert_eq!(selected["composer"]["modelProvider"], "provider-key");
+            assert_eq!(selected["composer"]["modelChoiceId"], model_id);
+            assert!(selected["composer"]["options"].as_array().unwrap().iter().all(|entry| entry["category"] != "mode"));
             cmd_tx.send(RuntimeCommand::Send {
-                text: "Prompt".into(), attachments: Vec::new(), codex_options: None,
+                text: "Prompt".into(), attachments: Vec::new(), codex_options: None, queue_id: None,
             }).await?;
             while let Some(event) = events.recv().await {
                 if let Some(composer) = event.data.as_ref().and_then(|data| data.get("composer")) {
-                    assert_eq!(composer, &json!({"modelChoices": [], "modelChoiceId": null}));
+                    assert_eq!(composer, &json!({"modelChoices": [], "modelChoiceId": null, "options": []}));
                     break;
                 }
             }
@@ -2691,7 +3338,7 @@ done
             ctx.initial_prompt = Some("Run this with the selected model".into());
             ctx.require_acp_model = true;
             let (_cmd_tx, cmd_rx) = mpsc::channel(1);
-            let (event_tx, mut events) = mpsc::unbounded_channel();
+            let (event_tx, mut events) = crate::lifecycle::test_channel();
 
             let result =
                 tokio::time::timeout(Duration::from_secs(5), run(ctx, cmd_rx, event_tx, launch))
@@ -2705,6 +3352,226 @@ done
                 assert_ne!(event.kind, SessionEventKind::TurnStarted);
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_reads_delayed_startup_commands_in_the_selected_directory() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("agenta discovery {}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&root).await?;
+        let cwd = root.canonicalize()?;
+        let launch = AcpLaunch::shell(
+            "ACP discovery fixture",
+            r#"
+while IFS= read -r request; do
+    printf '%s\n' "$request" >> requests.jsonl
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+            ;;
+        *'"method":"session/new"'*'"cwd":'"\"$PWD\""*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"preview","configOptions":[{"id":"mode","category":"mode","currentValue":"ask","options":[{"value":"ask","name":"Ask"}]}]}}' \
+                '{"jsonrpc":"2.0","id":700,"method":"session/request_permission","params":{"sessionId":"preview"}}'
+            ;;
+        *'"id":700'*'"outcome":"cancelled"'*)
+            sleep 0.05
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"preview","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"local-skill","description":"A skill in this workspace","input":{"hint":"Files"}}]}}}' \
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"elsewhere","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}'
+            ;;
+        *'"method":"session/close"'*'"sessionId":"preview"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let result = probe_inner(
+            &launch,
+            &cwd,
+            RuntimeKind::Dsh,
+            true,
+            Duration::from_secs(4),
+        )
+        .await;
+        let requests = tokio::fs::read_to_string(cwd.join("requests.jsonl")).await?;
+        tokio::fs::remove_dir_all(root).await?;
+        let (_, catalog) = result?;
+        assert_eq!(
+            catalog.data.get("commands"),
+            Some(&json!([
+                {"name":"local-skill", "description":"A skill in this workspace", "inputHint":"Files"}
+            ])),
+            "startup requests: {requests}"
+        );
+        assert_eq!(catalog.data["options"][0]["currentValue"], "ask");
+        let methods: Vec<_> = requests
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter_map(|request| request["method"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(methods, ["initialize", "session/new", "session/close"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_times_out_when_the_provider_does_not_initialize() {
+        let launch = AcpLaunch::shell(
+            "Stalled ACP fixture",
+            "while IFS= read -r request; do :; done",
+        );
+        let result = probe_inner(
+            &launch,
+            &std::env::temp_dir(),
+            RuntimeKind::Dsh,
+            true,
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(result.err().unwrap().to_string().contains("探测超时"));
+    }
+
+    #[tokio::test]
+    async fn native_options_and_history_apply_before_the_first_prompt() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "ACP configuration fixture",
+            r#"
+model=fast
+effort=lite
+mode=ask
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+            ;;
+        *'"method":"session/new"'*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"native","modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Ask"},{"id":"plan","name":"Plan"},{"id":"review","name":"Review"}]},"configOptions":[{"id":"model","currentValue":"fast","options":[{"value":"fast","name":"Fast"},{"value":"quality","name":"Quality"}]},{"id":"thinking","category":"thought_level","currentValue":"lite","options":[{"value":"lite","name":"Lite"}]}]}}'
+            ;;
+        *'"method":"session/set_config_option"'*'"configId":"model"'*'"value":"quality"'*)
+            model=quality
+            ;;
+        *'"method":"session/set_config_option"'*'"configId":"thinking"'*'"value":"deep"'*)
+            [ "$model" = quality ] || exit 1
+            effort=deep
+            ;;
+        *'"method":"session/set_mode"'*'"modeId":"plan"'*)
+            mode=plan
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+            ;;
+        *'"method":"session/set_mode"'*'"modeId":"review"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*'"text":"Saved history\n\nFirst user message"'*)
+            [ "$model/$effort/$mode" = quality/deep/plan ] || exit 1
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"usage_update","used":13,"size":128000}}}'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*'"text":"Queued rejection"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"rejected prompt"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*'"text":"Queued success"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+    case "$request" in
+        *'"method":"session/set_config_option"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","currentValue":"%s","options":[{"value":"fast","name":"Fast"},{"value":"quality","name":"Quality"}]},{"id":"thinking","category":"thought_level","currentValue":"%s","options":[{"value":"lite","name":"Lite"},{"value":"deep","name":"Deep"}]}]}}\n' "$id" "$model" "$effort"
+            ;;
+    esac
+done
+"#,
+        );
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.agent.model = "quality".into();
+        ctx.require_acp_model = true;
+        ctx.acp_options = vec![
+            AcpOptionSelection {
+                config_id: "thinking".into(),
+                value: "deep".into(),
+            },
+            AcpOptionSelection {
+                config_id: "mode".into(),
+                value: "plan".into(),
+            },
+        ];
+        ctx.history_context = Some("Saved history".into());
+        ctx.initial_prompt = Some("First user message".into());
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut usage = None;
+            while let Some(event) = events.recv().await {
+                if let Some(data) = event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.pointer("/composer/contextUsage"))
+                {
+                    usage = Some(data.clone());
+                }
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            assert_eq!(
+                usage,
+                Some(json!({"usedTokens":13,"contextWindowTokens":128000}))
+            );
+            let (reply, ack) = tokio::sync::oneshot::channel();
+            cmd_tx
+                .send(RuntimeCommand::ConfigureAcpOption {
+                    config_id: "mode".into(),
+                    value: "review".into(),
+                    reply,
+                })
+                .await?;
+            let result = ack.await??;
+            assert_eq!(result.model_id.as_deref(), Some("quality"));
+            assert!(result.selections.contains(&AcpOptionSelection {
+                config_id: "mode".into(),
+                value: "review".into()
+            }));
+            for (text, queue_id) in [("Queued rejection", "reject"), ("Queued success", "accept")] {
+                cmd_tx
+                    .send(RuntimeCommand::Send {
+                        text: text.into(),
+                        attachments: vec![],
+                        codex_options: None,
+                        queue_id: Some(queue_id.into()),
+                    })
+                    .await?;
+                let mut accepted = false;
+                while let Some(event) = events.recv().await {
+                    if event.kind == SessionEventKind::UserMessage {
+                        assert_eq!(event.text.as_deref(), Some(text));
+                        assert_eq!(event.data.unwrap()["queueId"], queue_id);
+                        accepted = true;
+                    }
+                    if event.kind == SessionEventKind::TurnStarted {
+                        assert!(accepted);
+                    }
+                    if event.status.as_deref() == Some("waiting_input") {
+                        break;
+                    }
+                }
+                assert_eq!(accepted, queue_id == "accept");
+            }
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        assert!(context_usage(&json!({"used":-4, "size":u64::MAX})).is_none());
         Ok(())
     }
 
@@ -2784,7 +3651,7 @@ done
         assert_eq!(models[0].id, "a");
         assert!(models[1].is_default);
         assert_eq!(models[1].description, "best");
-        assert_eq!(efforts, vec!["low", "medium", "high"]);
+        assert!(efforts.is_empty());
     }
 
     #[test]

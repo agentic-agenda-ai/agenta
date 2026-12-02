@@ -1,7 +1,8 @@
 use crate::manager::{
-    attachment_prompt, composer_event, native_session_event, status_event, user_message_event,
-    RuntimeAttachment, RuntimeCommand, RuntimeContext,
+    attachment_prompt, composer_event, native_session_event, queued_user_message_event,
+    status_event, RuntimeAttachment, RuntimeCommand, RuntimeContext,
 };
+use crate::RuntimeEvents;
 use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, CodexTurnOptions, SessionEvent,
     SessionEventKind, SessionStatus,
@@ -18,12 +19,18 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-fn emit(tx: &mpsc::UnboundedSender<SessionEvent>, event: SessionEvent) {
-    let _ = tx.send(event);
+mod interaction;
+use interaction::{
+    context_usage, permission_modes, rate_limit_bucket, runtime_limit, UserInputRequest,
+    DEFAULT_PERMISSION_MODE, PERMISSION_MODES,
+};
+
+fn emit(tx: &RuntimeEvents, event: SessionEvent) {
+    tx.send(event);
 }
 
 fn simple_event(
-    tx: &mpsc::UnboundedSender<SessionEvent>,
+    tx: &RuntimeEvents,
     session_id: &str,
     kind: SessionEventKind,
     text: impl Into<String>,
@@ -36,6 +43,11 @@ fn simple_event(
 struct PendingApproval {
     request_id: Value,
     method: String,
+}
+
+struct PendingQuestion {
+    native_id: Value,
+    request: UserInputRequest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,14 +147,31 @@ struct CodexClient {
     turn_id: Option<String>,
     initial_turn_request: Option<u64>,
     pending_turn_starts: HashMap<u64, Map<String, Value>>,
+    queued_message: Option<(u64, SessionEvent)>,
     pending_steers: HashMap<u64, PendingSteer>,
     native_turn: Option<NativeTurn>,
     composer: Map<String, Value>,
     model_rerouted: bool,
     pending: HashMap<String, PendingApproval>,
+    pending_questions: HashMap<String, PendingQuestion>,
+    interrupting_turn: Option<(u64, String)>,
+    permission_requirements_read: Option<u64>,
+    rate_limit_read: Option<u64>,
+    rate_limits: BTreeMap<Option<String>, Value>,
+    skills: Option<BTreeMap<String, String>>,
 }
 
 impl CodexClient {
+    fn idle(&self) -> bool {
+        self.turn_id.is_none()
+            && self.native_turn.is_none()
+            && self.initial_turn_request.is_none()
+            && self.pending_turn_starts.is_empty()
+            && self.pending.is_empty()
+            && self.pending_steers.is_empty()
+            && self.pending_questions.is_empty()
+    }
+
     fn new(stdin: tokio::process::ChildStdin) -> Self {
         Self {
             stdin,
@@ -151,11 +180,18 @@ impl CodexClient {
             turn_id: None,
             initial_turn_request: None,
             pending_turn_starts: HashMap::new(),
+            queued_message: None,
             pending_steers: HashMap::new(),
             native_turn: None,
             composer: Map::new(),
             model_rerouted: false,
             pending: HashMap::new(),
+            pending_questions: HashMap::new(),
+            interrupting_turn: None,
+            permission_requirements_read: None,
+            rate_limit_read: None,
+            rate_limits: BTreeMap::new(),
+            skills: None,
         }
     }
 
@@ -191,7 +227,7 @@ impl CodexClient {
 
     fn publish_composer(
         &mut self,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         session_id: &str,
         mut data: Map<String, Value>,
     ) {
@@ -209,7 +245,7 @@ impl CodexClient {
 
     fn publish_reported_settings(
         &mut self,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         session_id: &str,
         data: Map<String, Value>,
     ) {
@@ -220,12 +256,96 @@ impl CodexClient {
         self.publish_composer(tx, session_id, data);
     }
 
+    fn publish_interaction_field(
+        &mut self,
+        tx: &RuntimeEvents,
+        session_id: &str,
+        key: &str,
+        value: Value,
+    ) {
+        self.publish_composer(tx, session_id, Map::from_iter([(key.to_owned(), value)]));
+    }
+
+    fn update_rate_limits(
+        &mut self,
+        tx: &RuntimeEvents,
+        session_id: &str,
+        data: &Value,
+        initial_read: bool,
+    ) {
+        let mut buckets: Vec<_> = data
+            .get("rateLimitsByLimitId")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, value)| rate_limit_bucket(value, Some(id)))
+            .collect();
+        if buckets.is_empty() {
+            buckets.extend(
+                data.get("rateLimits")
+                    .and_then(|value| rate_limit_bucket(value, None)),
+            );
+        }
+        if !buckets.is_empty() {
+            for bucket in buckets {
+                let id = bucket
+                    .get("limitId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if initial_read {
+                    // A streaming update can arrive while the initial read is in flight.
+                    self.rate_limits.entry(id).or_insert(bucket);
+                } else {
+                    self.rate_limits.insert(id, bucket);
+                }
+            }
+            let snapshots: Vec<_> = self.rate_limits.values().collect();
+            self.publish_interaction_field(tx, session_id, "rateLimits", json!(snapshots));
+        }
+        if let Some(allowed) = data.get("ordinaryUsageAllowed").and_then(Value::as_bool) {
+            self.publish_interaction_field(tx, session_id, "ordinaryUsageAllowed", json!(allowed));
+        }
+    }
+
+    async fn configure_permissions(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        mode: &str,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        ensure!(
+            self.composer
+                .get("permissionModes")
+                .and_then(Value::as_array)
+                .is_some_and(|modes| modes.iter().any(|value| value == mode)),
+            "当前 Codex 会话不支持此权限模式"
+        );
+        ensure!(self.idle(), "请等当前回合结束后再切换权限模式");
+        let thread_id = self
+            .thread_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("Codex thread 尚未创建"))?;
+        // Keep sandbox construction, workspace, network, and approval reviewer
+        // at the established thread policy. These modes only set when to ask.
+        self.request(
+            msg_rx,
+            "thread/settings/update",
+            json!({"threadId": thread_id, "approvalPolicy": mode}),
+            tx,
+            ctx,
+        )
+        .await?;
+        self.publish_interaction_field(tx, &ctx.session_id, "permissionMode", json!(mode));
+        Ok(())
+    }
+
     async fn request(
         &mut self,
         msg_rx: &mut mpsc::UnboundedReceiver<Value>,
         method: &str,
         params: Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<Value> {
         let id = self.send(method, params).await?;
@@ -249,10 +369,60 @@ impl CodexClient {
         }
     }
 
+    async fn discover_mentioned_skills(
+        &mut self,
+        text: &str,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+    ) {
+        if self.skills.is_some() || skill_mentions(text).next().is_none() {
+            return;
+        }
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.request(msg_rx, "skills/list", json!({"cwds": [&ctx.cwd]}), tx, ctx),
+        ).await;
+        if let Ok(Ok(result)) = result {
+            let skills = result.get("data").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|entry| entry.get("skills")?.as_array())
+                .flatten()
+                .filter_map(|skill| {
+                    let name = skill.get("name")?.as_str()?;
+                    let path = skill.get("path")?.as_str()?;
+                    (skill.get("enabled")?.as_bool()?
+                        && std::path::Path::new(path).is_absolute()
+                        && (!ctx.agent.skill_isolation || ctx.agent.skills.iter().any(|allowed| allowed == name)))
+                        .then(|| (name.to_owned(), path.to_owned()))
+                })
+                .collect();
+            self.skills = Some(skills);
+        }
+    }
+
+    fn add_skill_inputs(&self, text: &str, params: &mut Value) {
+        let Some(skills) = self.skills.as_ref() else { return; };
+        let Some(inputs) = params.get_mut("input").and_then(Value::as_array_mut) else { return; };
+        let mut used = std::collections::BTreeSet::new();
+        for name in skill_mentions(text) {
+            if let Some(path) = skills.get(name).filter(|_| used.insert(name)) {
+                inputs.push(json!({"type": "skill", "name": name, "path": path}));
+            }
+        }
+    }
+
+    fn confirm_queued(&mut self, id: Option<u64>, accepted: bool, tx: &RuntimeEvents) {
+        if self.queued_message.as_ref().is_some_and(|(request, _)| id.is_none_or(|id| id == *request)) {
+            if let Some((_, event)) = self.queued_message.take().filter(|_| accepted) {
+                emit(tx, event);
+            }
+        }
+    }
+
     async fn handle_message(
         &mut self,
         message: Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
         if let Some(method) = message.get("method").and_then(Value::as_str) {
@@ -265,6 +435,35 @@ impl CodexClient {
                 self.handle_notification(&method, params, tx, ctx).await?;
             }
         } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
+            if self
+                .interrupting_turn
+                .as_ref()
+                .is_some_and(|(request_id, _)| *request_id == id)
+            {
+                if message.get("error").is_none() {
+                    return Ok(());
+                }
+                self.interrupting_turn = None;
+            }
+            if self.permission_requirements_read == Some(id) {
+                self.permission_requirements_read = None;
+                if let Some(result) = message.get("result").filter(|result| result.is_object()) {
+                    self.publish_interaction_field(
+                        tx,
+                        &ctx.session_id,
+                        "permissionModes",
+                        permission_modes(result),
+                    );
+                }
+                return Ok(());
+            }
+            if self.rate_limit_read == Some(id) {
+                self.rate_limit_read = None;
+                if let Some(result) = message.get("result") {
+                    self.update_rate_limits(tx, &ctx.session_id, result, true);
+                }
+                return Ok(());
+            }
             if let Some(steer) = self.pending_steers.remove(&id) {
                 let result = if let Some(error) = message.get("error") {
                     let text = error
@@ -284,6 +483,7 @@ impl CodexClient {
                 return Ok(());
             }
             let is_initial_turn = self.initial_turn_request == Some(id);
+            self.confirm_queued(Some(id), message.get("error").is_none(), tx);
             if is_initial_turn {
                 self.initial_turn_request = None;
             }
@@ -311,6 +511,12 @@ impl CodexClient {
                     };
                     emit(tx, status_event(&ctx.session_id, status));
                 }
+                if is_initial_turn || is_native || pending_prompt.is_some() {
+                    self.cancel_questions(tx, &ctx.session_id, |_| true);
+                    if !is_initial_turn && self.idle() {
+                        emit(tx, status_event(&ctx.session_id, SessionStatus::WaitingInput));
+                    }
+                }
             } else if let Some(turn_id) = message.pointer("/result/turn/id").and_then(Value::as_str)
             {
                 if let Some(turn) = native_turn.filter(|turn| turn.command == SlashCommand::Review)
@@ -334,7 +540,7 @@ impl CodexClient {
         &mut self,
         method: &str,
         mut params: Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
         let session_id = &ctx.session_id;
@@ -375,7 +581,25 @@ impl CodexClient {
                 }
             }
             "turn/started" => {
+                self.confirm_queued(None, true, tx);
                 let turn_id = params.pointer("/turn/id").and_then(Value::as_str);
+                if let Some(turn_id) = turn_id {
+                    if self
+                        .interrupting_turn
+                        .as_ref()
+                        .is_some_and(|(_, pending)| pending != turn_id)
+                    {
+                        self.interrupting_turn = None;
+                    }
+                    self.cancel_questions(tx, session_id, |question| question.turn_id != turn_id);
+                }
+                if self
+                    .composer
+                    .get("runtimeLimit")
+                    .is_some_and(|limit| !limit.is_null())
+                {
+                    self.publish_interaction_field(tx, session_id, "runtimeLimit", Value::Null);
+                }
                 let mut running = status_event(session_id, SessionStatus::Running);
                 running.data =
                     Some(json!({"turnId": turn_id.filter(|_| self.native_turn.is_none())}));
@@ -396,14 +620,17 @@ impl CodexClient {
                 emit(tx, running);
             }
             "turn/completed" => {
-                let completed_id = params.pointer("/turn/id").and_then(Value::as_str);
+                let completed_id = params
+                    .pointer("/turn/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let review_id = self
                     .native_turn
                     .as_ref()
                     .and_then(|turn| turn.review_turn_id.as_deref());
                 let is_active_turn = review_id
                     .or(self.turn_id.as_deref())
-                    .zip(completed_id)
+                    .zip(completed_id.as_deref())
                     .is_none_or(|(active, completed)| {
                         active == completed || Some(completed) == self.turn_id.as_deref()
                     });
@@ -415,6 +642,21 @@ impl CodexClient {
                     .and_then(Value::as_str)
                     .unwrap_or("completed")
                     .to_string();
+                self.cancel_questions(tx, session_id, |question| {
+                    is_active_turn || completed_id.as_deref() == Some(question.turn_id.as_str())
+                });
+                if is_active_turn {
+                    if let Some(limit) = params.pointer("/turn/error").and_then(|error| {
+                        runtime_limit(error, completed_id.as_deref(), Some(false))
+                    }) {
+                        self.publish_interaction_field(tx, session_id, "runtimeLimit", limit);
+                    } else if self.composer.get("runtimeLimit").is_some_and(|limit| {
+                        status == "completed"
+                            || limit.get("willRetry").and_then(Value::as_bool) == Some(true)
+                    }) {
+                        self.publish_interaction_field(tx, session_id, "runtimeLimit", Value::Null);
+                    }
+                }
                 let mut event = SessionEvent::new(session_id, 0, SessionEventKind::TurnCompleted);
                 event.status = Some(status.clone());
                 event.data = Some(turn_event_data(params));
@@ -423,6 +665,7 @@ impl CodexClient {
                     return Ok(());
                 }
                 self.turn_id = None;
+                self.interrupting_turn = None;
                 self.pending.clear();
                 let native_turn = self.native_turn.take();
                 if status == "completed"
@@ -510,6 +753,23 @@ impl CodexClient {
                     .and_then(Value::as_str)
                     .unwrap_or("Codex 返回错误");
                 simple_event(tx, session_id, SessionEventKind::Error, text);
+                let turn_id = params.get("turnId").and_then(Value::as_str);
+                if self
+                    .turn_id
+                    .as_deref()
+                    .zip(turn_id)
+                    .is_none_or(|(active, incoming)| active == incoming)
+                {
+                    if let Some(limit) = params.get("error").and_then(|error| {
+                        runtime_limit(
+                            error,
+                            turn_id,
+                            params.get("willRetry").and_then(Value::as_bool),
+                        )
+                    }) {
+                        self.publish_interaction_field(tx, session_id, "runtimeLimit", limit);
+                    }
+                }
             }
             "warning" => {
                 let text = params
@@ -531,9 +791,30 @@ impl CodexClient {
                 if let Some(request_id) = params.get("requestId") {
                     self.pending
                         .retain(|_, approval| approval.request_id != *request_id);
+                    let question_id = self.pending_questions.iter().find_map(|(id, question)| {
+                        (question.native_id == *request_id).then(|| id.clone())
+                    });
+                    if let Some(id) = question_id {
+                        self.pending_questions.remove(&id);
+                        emit_question_resolution(tx, session_id, &id, "cancelled");
+                    }
                 }
             }
-            "thread/tokenUsage/updated" | "account/rateLimits/updated" => {}
+            "thread/tokenUsage/updated" => {
+                let thread_id = self
+                    .thread_id
+                    .as_deref()
+                    .or(ctx.resume_session_id.as_deref());
+                if thread_id.is_none()
+                    || thread_id != params.get("threadId").and_then(Value::as_str)
+                {
+                    return Ok(());
+                }
+                if let Some(usage) = context_usage(&params) {
+                    self.publish_interaction_field(tx, session_id, "contextUsage", usage);
+                }
+            }
+            "account/rateLimits/updated" => self.update_rate_limits(tx, session_id, &params, false),
             _ => {
                 tracing::debug!(method, "unhandled codex notification");
             }
@@ -551,7 +832,7 @@ impl CodexClient {
         &mut self,
         item: &Value,
         completed: bool,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) {
         let session_id = &ctx.session_id;
@@ -747,7 +1028,7 @@ impl CodexClient {
         method: &str,
         id: Value,
         params: Value,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
         let session_id = &ctx.session_id;
@@ -828,15 +1109,7 @@ impl CodexClient {
                 emit(tx, status_event(session_id, SessionStatus::WaitingApproval));
             }
             "item/tool/requestUserInput" => {
-                // M1 has no form renderer yet. Answer with an empty map so the
-                // turn can continue instead of hanging forever.
-                self.respond(id, json!({"answers": {}})).await?;
-                simple_event(
-                    tx,
-                    session_id,
-                    SessionEventKind::Notice,
-                    "Codex 请求表单输入；M1 暂不支持表单，已自动跳过。",
-                );
+                self.request_user_input(id, params, tx, session_id).await?;
             }
             "mcpServer/elicitation/request" => {
                 self.respond(id, json!({"action": "decline"})).await?;
@@ -882,11 +1155,103 @@ impl CodexClient {
         Ok(())
     }
 
+    async fn request_user_input(
+        &mut self,
+        id: Value,
+        params: Value,
+        tx: &RuntimeEvents,
+        session_id: &str,
+    ) -> Result<()> {
+        if self
+            .pending_questions
+            .values()
+            .any(|question| question.native_id == id)
+        {
+            return Ok(());
+        }
+        let request = serde_json::from_value::<UserInputRequest>(params)
+            .ok()
+            .filter(|request| {
+                request.valid()
+                    && self.thread_id.as_deref() == Some(request.thread_id.as_str())
+                    && self.turn_id.as_deref().map_or_else(
+                        || !self.pending_turn_starts.is_empty() || self.native_turn.is_some(),
+                        |active| active == request.turn_id,
+                    )
+            });
+        let Some(request) = request.filter(|_| id.is_string() || id.is_i64() || id.is_u64()) else {
+            return self
+                .write_message(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32602, "message": "Invalid Codex question request"},
+                }))
+                .await;
+        };
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let mut event = SessionEvent::new(session_id, 0, SessionEventKind::QuestionRequested);
+        event.data = Some(request.event_data(&request_id));
+        self.pending_questions.insert(
+            request_id,
+            PendingQuestion {
+                native_id: id,
+                request,
+            },
+        );
+        emit(tx, event);
+        Ok(())
+    }
+
+    async fn answer_question(
+        &mut self,
+        request_id: &str,
+        answers: BTreeMap<String, Vec<String>>,
+        tx: &RuntimeEvents,
+        session_id: &str,
+    ) -> Result<()> {
+        let pending = self
+            .pending_questions
+            .get(request_id)
+            .ok_or_else(|| anyhow!("问题已结束或不存在"))?;
+        ensure!(
+            self.interrupting_turn
+                .as_ref()
+                .is_none_or(|(_, turn_id)| *turn_id != pending.request.turn_id),
+            "当前回合正在停止"
+        );
+        let response = pending.request.response(answers)?;
+        self.respond(pending.native_id.clone(), response).await?;
+        self.pending_questions.remove(request_id);
+        emit_question_resolution(tx, session_id, request_id, "answered");
+        Ok(())
+    }
+
+    fn cancel_questions(
+        &mut self,
+        tx: &RuntimeEvents,
+        session_id: &str,
+        cancel: impl Fn(&UserInputRequest) -> bool,
+    ) {
+        self.pending_questions.retain(|id, pending| {
+            if cancel(&pending.request) {
+                emit_question_resolution(tx, session_id, id, "cancelled");
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn has_blocking_question(&self) -> bool {
+        self.pending_questions
+            .values()
+            .any(|question| question.request.blocking())
+    }
+
     async fn approve(
         &mut self,
         approval_id: &str,
         decision: &str,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
+        tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
         let Some(pending) = self.pending.remove(approval_id) else {
@@ -942,6 +1307,7 @@ impl CodexClient {
         options: Option<&CodexTurnOptions>,
         ctx: &RuntimeContext,
     ) -> Result<u64> {
+        ensure!(!self.has_blocking_question(), "请先回答当前回合的问题");
         let thread_id = self
             .thread_id
             .clone()
@@ -1001,6 +1367,7 @@ impl CodexClient {
             return Err(anyhow!("请等 /{} 结束后再发送消息。", turn.command.name()));
         }
         let mut params = turn_input_params(&thread_id, text, attachments).await;
+        self.add_skill_inputs(text, &mut params);
         if let Some(options) = options {
             apply_turn_options(&mut params, options, &self.composer, ctx);
         }
@@ -1021,6 +1388,7 @@ impl CodexClient {
             "当前没有可追加消息的 Codex 对话回合"
         );
         ensure!(self.pending.is_empty(), "请先处理当前回合的审批");
+        ensure!(!self.has_blocking_question(), "请先回答当前回合的问题");
         ensure!(
             SlashCommand::parse(text, attachments)?.is_none(),
             "请等当前回合结束后再执行 Codex 指令"
@@ -1030,6 +1398,7 @@ impl CodexClient {
             .as_deref()
             .ok_or_else(|| anyhow!("Codex thread 尚未创建"))?;
         let mut params = turn_input_params(thread_id, text, attachments).await;
+        self.add_skill_inputs(text, &mut params);
         params["expectedTurnId"] = json!(expected_turn_id);
         self.send("turn/steer", params).await
     }
@@ -1040,6 +1409,7 @@ impl CodexClient {
         expected_turn_id: String,
         text: &str,
         attachments: &[RuntimeAttachment],
+        queue_id: Option<&str>,
         reply: oneshot::Sender<Result<Value>>,
     ) {
         match self.send_steer(&expected_turn_id, text, attachments).await {
@@ -1048,7 +1418,7 @@ impl CodexClient {
                     id,
                     PendingSteer {
                         expected_turn_id,
-                        event: user_message_event(session_id, text, attachments),
+                        event: queued_user_message_event(session_id, text, attachments, queue_id),
                         reply,
                     },
                 );
@@ -1059,22 +1429,33 @@ impl CodexClient {
         }
     }
 
-    async fn interrupt(
-        &mut self,
-        tx: &mpsc::UnboundedSender<SessionEvent>,
-        ctx: &RuntimeContext,
-    ) -> Result<()> {
+    async fn interrupt(&mut self, tx: &RuntimeEvents, ctx: &RuntimeContext) -> Result<()> {
         let turn_id = self
             .turn_id
             .clone()
-            .or_else(|| self.native_turn.as_ref()?.review_turn_id.clone());
+            .or_else(|| self.native_turn.as_ref()?.review_turn_id.clone())
+            .or_else(|| {
+                self.pending_questions
+                    .values()
+                    .next()
+                    .map(|question| question.request.turn_id.clone())
+            });
         match (self.thread_id.clone(), turn_id) {
             (Some(thread_id), Some(turn_id)) => {
-                self.send(
-                    "turn/interrupt",
-                    json!({"threadId": thread_id, "turnId": turn_id}),
-                )
-                .await?;
+                if self
+                    .interrupting_turn
+                    .as_ref()
+                    .is_some_and(|(_, pending)| *pending == turn_id)
+                {
+                    return Ok(());
+                }
+                let request_id = self
+                    .send(
+                        "turn/interrupt",
+                        json!({"threadId": thread_id, "turnId": turn_id}),
+                    )
+                    .await?;
+                self.interrupting_turn = Some((request_id, turn_id));
             }
             _ => {
                 simple_event(
@@ -1279,7 +1660,7 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
         "cwd": ctx.cwd,
         "model": model,
         "config": {"model_reasoning_effort": effort},
-        "approvalPolicy": "on-request",
+        "approvalPolicy": ctx.permission_mode.as_deref().unwrap_or(DEFAULT_PERMISSION_MODE),
         "approvalsReviewer": "user",
         "sandbox": sandbox,
         "ephemeral": false,
@@ -1302,6 +1683,15 @@ fn turn_event_data(mut params: Value) -> Value {
         items.retain(|item| item.get("type").and_then(Value::as_str) != Some("userMessage"));
     }
     params
+}
+
+fn skill_mentions(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace().filter_map(|word| {
+        let name = word.strip_prefix('$')?;
+        let end = name.find(|character: char| !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-')))
+            .unwrap_or(name.len());
+        (end > 0).then(|| &name[..end])
+    })
 }
 
 async fn turn_input_params(
@@ -1369,16 +1759,18 @@ fn approval_options() -> Vec<ApprovalOption> {
     ]
 }
 
-fn emit_approval(
-    tx: &mpsc::UnboundedSender<SessionEvent>,
-    session_id: &str,
-    request: ApprovalRequest,
-) {
+fn emit_approval(tx: &RuntimeEvents, session_id: &str, request: ApprovalRequest) {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalRequested);
     event.title = Some(request.title.clone());
     event.text = Some(request.detail.clone());
     event.status = Some("pending".to_string());
     event.data = Some(serde_json::to_value(&request).unwrap_or_default());
+    emit(tx, event);
+}
+
+fn emit_question_resolution(tx: &RuntimeEvents, session_id: &str, request_id: &str, outcome: &str) {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::QuestionResolved);
+    event.data = Some(json!({"requestId": request_id, "outcome": outcome}));
     emit(tx, event);
 }
 
@@ -1439,10 +1831,16 @@ fn personal_skill_config(root: &Path, allowed: &[String]) -> Result<Option<Strin
 pub async fn run(
     ctx: RuntimeContext,
     mut cmd_rx: mpsc::Receiver<RuntimeCommand>,
-    tx: mpsc::UnboundedSender<SessionEvent>,
+    tx: RuntimeEvents,
 ) -> Result<()> {
     let session_id = ctx.session_id.clone();
     emit(&tx, status_event(&session_id, SessionStatus::Starting));
+    ensure!(
+        ctx.permission_mode
+            .as_deref()
+            .is_none_or(|mode| PERMISSION_MODES.contains(&mode)),
+        "当前 Codex 会话不支持已保存的权限模式"
+    );
 
     let codex_bin = std::env::var("AGENTA_CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
     let codex_home = ctx
@@ -1586,6 +1984,9 @@ pub async fn run(
         };
         match resume {
             Ok(thread) => (thread, true),
+            Err(error) if tx.requires_resume() => {
+                return Err(error.context("无法恢复原 Codex 会话，消息尚未发送"))
+            }
             Err(error) => {
                 simple_event(
                     &tx,
@@ -1627,13 +2028,47 @@ pub async fn run(
         .map(str::to_string)
         .or_else(|| ctx.resume_session_id.clone())
         .ok_or_else(|| anyhow!("thread/start 没有返回 thread id"))?;
+    ensure!(
+        !tx.requires_resume()
+            || thread.pointer("/thread/id").and_then(Value::as_str) == ctx.resume_session_id.as_deref(),
+        "Codex 返回了不同的线程，消息尚未发送"
+    );
     client.thread_id = Some(thread_id.clone());
     emit(&tx, native_session_event(&session_id, &thread_id));
     let mut composer = thread_composer_fields(&thread, &thread["thread"]);
+    composer.insert(
+        "permissionMode".to_owned(),
+        thread
+            .get("approvalPolicy")
+            .cloned()
+            .unwrap_or_else(|| thread_params["approvalPolicy"].clone()),
+    );
+    if ctx.resume_session_id.is_some() {
+        // Older events can still hold measurements from the previous process.
+        for key in [
+            "rateLimits",
+            "ordinaryUsageAllowed",
+            "runtimeLimit",
+            "permissionModes",
+        ] {
+            composer.insert(key.to_owned(), Value::Null);
+        }
+        if !resumed {
+            composer.insert("contextUsage".to_owned(), Value::Null);
+        }
+    }
     composer.insert("images".to_owned(), json!(true));
     composer.insert("embeddedContext".to_owned(), json!(true));
     composer.extend(composer_command_fields(&ctx.cwd).await);
     client.publish_composer(&tx, &session_id, composer);
+    client.permission_requirements_read = client
+        .send("configRequirements/read", Value::Null)
+        .await
+        .ok();
+    client.rate_limit_read = client
+        .send("account/rateLimits/read", Value::Null)
+        .await
+        .ok();
     if resumed {
         simple_event(
             &tx,
@@ -1643,6 +2078,7 @@ pub async fn run(
         );
     }
     if let Some(prompt) = initial_message(&ctx) {
+        client.discover_mentioned_skills(&prompt, &mut msg_rx, &tx, &ctx).await;
         match client
             .send_composer(
                 &prompt,
@@ -1667,29 +2103,61 @@ pub async fn run(
         emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
     }
 
+    tx.confirm_resume(Ok(()));
     loop {
         tokio::select! {
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
-                match command {
-                    RuntimeCommand::Send { text, attachments, codex_options } => {
-                        match client.send_composer(&text, &attachments, codex_options.as_ref(), &ctx).await {
-                            Ok(_) => emit(&tx, user_message_event(&session_id, &text, &attachments)),
-                            Err(error) => simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}")),
+                if !matches!(command, RuntimeCommand::Stop) {
+                    // Process turn and request changes already received before acting on UI input.
+                    for _ in 0..msg_rx.len() {
+                        let Ok(message) = msg_rx.try_recv() else { break };
+                        if let Err(error) = client.handle_message(message, &tx, &ctx).await {
+                            simple_event(&tx, &session_id, SessionEventKind::Error, format!("处理事件失败：{error:#}"));
                         }
                     }
-                    RuntimeCommand::Steer { expected_turn_id, text, attachments, reply } => {
-                        // Apply provider state already queued ahead of this steering request.
-                        for _ in 0..msg_rx.len() {
-                            let Ok(message) = msg_rx.try_recv() else { break };
-                            if let Err(error) = client.handle_message(message, &tx, &ctx).await {
-                                simple_event(&tx, &session_id, SessionEventKind::Error, format!("处理事件失败：{error:#}"));
+                }
+                match command {
+                    RuntimeCommand::Send { text, attachments, codex_options, queue_id } => {
+                        if !client.idle() {
+                            tx.reject_send();
+                            simple_event(&tx, &session_id, SessionEventKind::Error, "当前 Codex 回合仍在运行或等待审批，消息尚未发送");
+                            continue;
+                        }
+                        tx.begin_send();
+                        client.discover_mentioned_skills(&text, &mut msg_rx, &tx, &ctx).await;
+                        match client.send_composer(&text, &attachments, codex_options.as_ref(), &ctx).await {
+                            Ok(request) => {
+                                let message = queued_user_message_event(&session_id, &text, &attachments, queue_id.as_deref());
+                                if queue_id.is_some() {
+                                    client.queued_message = Some((request, message));
+                                } else {
+                                    emit(&tx, message);
+                                }
+                            }
+                            Err(error) => {
+                                simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
+                                emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                             }
                         }
-                        client.steer(&session_id, expected_turn_id, &text, &attachments, reply).await;
+                    }
+                    RuntimeCommand::Steer { expected_turn_id, text, attachments, queue_id, reply } => {
+                        client.discover_mentioned_skills(&text, &mut msg_rx, &tx, &ctx).await;
+                        client.steer(&session_id, expected_turn_id, &text, &attachments, queue_id.as_deref(), reply).await;
                     }
                     RuntimeCommand::ConfigureAcpModel { reply, .. } => {
                         let _ = reply.send(Err(anyhow!("只有 ACP 会话支持此模型配置")));
+                    }
+                    RuntimeCommand::ConfigureAcpOption { reply, .. } => {
+                        let _ = reply.send(Err(anyhow!("只有 ACP 会话支持此设置")));
+                    }
+                    RuntimeCommand::AnswerQuestion { request_id, answers, reply } => {
+                        let result = client.answer_question(&request_id, answers, &tx, &session_id).await;
+                        let _ = reply.send(result);
+                    }
+                    RuntimeCommand::ConfigurePermissions { mode, reply } => {
+                        let result = client.configure_permissions(&mut msg_rx, &mode, &tx, &ctx).await;
+                        let _ = reply.send(result);
                     }
                     RuntimeCommand::Interrupt => {
                         if let Err(error) = client.interrupt(&tx, &ctx).await {
@@ -1701,7 +2169,16 @@ pub async fn run(
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("审批失败：{error:#}"));
                         }
                     }
+                    RuntimeCommand::Hibernate { native_id, reply } => {
+                        // An empty new thread may not have a resumable rollout on disk yet.
+                        if (resumed || tx.completed_turn()) && client.idle() && msg_rx.is_empty()
+                            && native_id.as_ref() == Some(&thread_id) && tx.hibernate(reply) {
+                            let _ = child.kill().await;
+                            break;
+                        }
+                    }
                     RuntimeCommand::Stop => {
+                        client.cancel_questions(&tx, &session_id, |_| true);
                         let _ = child.kill().await;
                         emit(&tx, status_event(&session_id, SessionStatus::Interrupted));
                         break;
@@ -1715,7 +2192,10 @@ pub async fn run(
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("处理事件失败：{error:#}"));
                         }
                     }
-                    None => break,
+                    None => {
+                        client.cancel_questions(&tx, &session_id, |_| true);
+                        return Err(anyhow!("Codex app-server 已关闭输出"));
+                    }
                 }
             }
             status = child.wait() => {
@@ -1731,6 +2211,7 @@ pub async fn run(
             }
         }
     }
+    client.cancel_questions(&tx, &session_id, |_| true);
     Ok(())
 }
 
@@ -1772,6 +2253,9 @@ mod composer_tests {
             initial_attachments: Vec::new(),
             require_acp_model: false,
             codex_options: None,
+            permission_mode: None,
+            acp_options: Vec::new(),
+            history_context: None,
         }
     }
 
@@ -1819,12 +2303,418 @@ mod composer_tests {
         serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap()
     }
 
+    fn question_request(id: Value, thread: &str, turn: &str, blocking: bool) -> Value {
+        json!({
+            "id": id, "method": "item/tool/requestUserInput",
+            "params": {"threadId": thread, "turnId": turn, "itemId": "input", "isBlocking": blocking,
+                "questions": [
+                    {"id": "color", "header": "Color", "question": "Which color?", "options": [
+                        {"label": "Blue", "description": "Use the blue theme"}
+                    ]},
+                    {"id": "note", "header": "Note", "question": "What should it say?", "isOther": true,
+                        "isSecret": true, "options": [{"label": "Hello", "description": "Use the greeting"}]}
+                ]
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn question_requires_an_explicit_valid_answer_and_keeps_approvals_separate() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+        client
+            .handle_message(
+                question_request(json!(7), "thread", "active", true),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        assert_eq!(requested.kind, SessionEventKind::QuestionRequested);
+        let data = requested.data.unwrap();
+        let request_id = data["requestId"].as_str().unwrap();
+        assert_eq!(data["blocking"], true);
+        assert_eq!(data["turnId"], "active");
+        assert_eq!(
+            data["questions"][0]["options"][0]["description"],
+            "Use the blue theme"
+        );
+        assert_eq!(data["questions"][0]["allowCustom"], false);
+        assert_eq!(data["questions"][1]["allowCustom"], true);
+        assert_eq!(data["questions"][1]["secret"], true);
+
+        assert!(client
+            .send_steer("active", "Ignore the question", &[])
+            .await
+            .is_err());
+        assert!(client
+            .send_composer("Keep going", &[], None, &ctx)
+            .await
+            .is_err());
+        let answers = |color: &str| {
+            BTreeMap::from([
+                ("color".into(), vec![color.to_owned()]),
+                ("note".into(), vec!["  private text  ".into()]),
+            ])
+        };
+        assert!(client
+            .answer_question(request_id, answers("Red"), &tx, &ctx.session_id)
+            .await
+            .is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), wire.next_line())
+                .await
+                .is_err()
+        );
+
+        client.handle_message(json!({
+            "id": "approval", "method": "item/commandExecution/requestApproval", "params": {"command": "ls"}
+        }), &tx, &ctx).await.unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().kind,
+            SessionEventKind::ApprovalRequested
+        );
+        assert_eq!(
+            events.try_recv().unwrap().status.as_deref(),
+            Some("waiting_approval")
+        );
+        assert!(client
+            .answer_question("approval", answers("Blue"), &tx, &ctx.session_id)
+            .await
+            .is_err());
+
+        client
+            .answer_question(request_id, answers("Blue"), &tx, &ctx.session_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({
+                "jsonrpc": "2.0", "id": 7, "result": {"answers": {
+                    "color": {"answers": ["Blue"]}, "note": {"answers": ["  private text  "]}
+                }}
+            })
+        );
+        let resolved = events.try_recv().unwrap();
+        assert_eq!(resolved.kind, SessionEventKind::QuestionResolved);
+        assert_eq!(
+            resolved.data.unwrap(),
+            json!({"requestId": request_id, "outcome": "answered"})
+        );
+        assert!(events.try_recv().is_err());
+        assert!(!client.has_blocking_question());
+        assert!(client.pending.contains_key("approval"));
+        assert!(client
+            .answer_question(request_id, answers("Blue"), &tx, &ctx.session_id)
+            .await
+            .is_err());
+        client
+            .approve("approval", "accept", &tx, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({
+                "jsonrpc": "2.0", "id": "approval", "result": {"decision": "accept"}
+            })
+        );
+        assert_eq!(
+            events.try_recv().unwrap().kind,
+            SessionEventKind::ApprovalResolved
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_questions_are_cancelled_without_answering_and_keep_native_id_types() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+        client
+            .handle_message(
+                question_request(json!(7), "other-thread", "active", true),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_wire(&mut wire).await["error"]["code"], -32602);
+        assert!(events.try_recv().is_err());
+
+        let mut ids = Vec::new();
+        for native_id in [json!(7), json!("7")] {
+            client
+                .handle_message(
+                    question_request(native_id, "thread", "active", false),
+                    &tx,
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            ids.push(events.try_recv().unwrap().data.unwrap()["requestId"].clone());
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert!(!client.has_blocking_question());
+        client.interrupt(&tx, &ctx).await.unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "turn/interrupt", "params": {"threadId": "thread", "turnId": "active"}
+            })
+        );
+        assert!(client
+            .answer_question(
+                ids[0].as_str().unwrap(),
+                BTreeMap::from([
+                    ("color".into(), vec!["Blue".into()]),
+                    ("note".into(), vec!["Hello".into()]),
+                ]),
+                &tx,
+                &ctx.session_id
+            )
+            .await
+            .is_err());
+        client
+            .handle_notification(
+                "serverRequest/resolved",
+                json!({"threadId": "thread", "requestId": 7}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let first = events.try_recv().unwrap();
+        assert_eq!(first.kind, SessionEventKind::QuestionResolved);
+        assert_eq!(
+            first.data.unwrap(),
+            json!({"requestId": ids[0], "outcome": "cancelled"})
+        );
+
+        client
+            .handle_notification(
+                "turn/completed",
+                json!({
+                    "threadId": "thread", "turn": {"id": "active", "status": "interrupted"}
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let second = events.try_recv().unwrap();
+        assert_eq!(second.kind, SessionEventKind::QuestionResolved);
+        assert_eq!(
+            second.data.unwrap(),
+            json!({"requestId": ids[1], "outcome": "cancelled"})
+        );
+        assert_eq!(
+            events.try_recv().unwrap().kind,
+            SessionEventKind::TurnCompleted
+        );
+        assert_eq!(
+            events.try_recv().unwrap().status.as_deref(),
+            Some("interrupted")
+        );
+        assert!(client.pending_questions.is_empty());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), wire.next_line())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_modes_apply_with_provider_ack_and_reuse_thread_boundary() {
+        let mut ctx = context(&std::env::temp_dir());
+        ctx.agent.permissions.can_write = false;
+        let mut default = thread_start_params(&ctx);
+        assert_eq!(default["approvalPolicy"], "on-request");
+        assert_eq!(default["sandbox"], "read-only");
+        ctx.permission_mode = Some("never".into());
+        default["approvalPolicy"] = json!("never");
+        assert_eq!(thread_start_params(&ctx), default);
+
+        let (mut client, mut wire, _child) = wire_client();
+        let (msgs, mut msg_rx) = mpsc::unbounded_channel();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client
+            .composer
+            .insert("permissionMode".into(), json!("on-request"));
+        client.permission_requirements_read = Some(99);
+        client
+            .handle_message(
+                json!({"id": 99, "result": {"requirements": {
+                    "allowedApprovalPolicies": ["on-request", "untrusted"]
+                }}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"permissionModes": ["on-request"]})
+        );
+        for mode in ["danger-full-access", "untrusted", "never"] {
+            assert!(client
+                .configure_permissions(&mut msg_rx, mode, &tx, &ctx)
+                .await
+                .is_err());
+        }
+        client.composer.insert(
+            "permissionModes".into(),
+            permission_modes(&json!({"requirements": null})),
+        );
+        client.turn_id = Some("active".into());
+        assert!(client
+            .configure_permissions(&mut msg_rx, "never", &tx, &ctx)
+            .await
+            .is_err());
+        client.turn_id = None;
+        assert_eq!(client.next_id, 1);
+
+        msgs.send(json!({"id": 1, "error": {"message": "Managed policy rejected the update"}}))
+            .unwrap();
+        assert!(client
+            .configure_permissions(&mut msg_rx, "never", &tx, &ctx)
+            .await
+            .is_err());
+        assert_eq!(client.composer["permissionMode"], "on-request");
+        assert!(events.try_recv().is_err());
+        msgs.send(json!({"id": 2, "result": {}})).unwrap();
+        client
+            .configure_permissions(&mut msg_rx, "never", &tx, &ctx)
+            .await
+            .unwrap();
+        for id in [1, 2] {
+            assert_eq!(
+                read_wire(&mut wire).await,
+                json!({
+                    "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
+                    "params": {"threadId": "thread", "approvalPolicy": "never"}
+                })
+            );
+        }
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"permissionMode": "never"})
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_reports_real_context_and_limits_with_provider_retry_state() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, _, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        let update = |thread: &str| {
+            json!({"threadId": thread, "turnId": "active", "tokenUsage": {
+                "total": {"totalTokens": 6700}, "last": {"totalTokens": 2500}, "modelContextWindow": 128_000
+            }})
+        };
+        client
+            .handle_notification(
+                "thread/tokenUsage/updated",
+                update("other-thread"),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        client
+            .handle_notification(
+                "account/rateLimits/updated",
+                json!({"rateLimits": {"primary": null}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
+        client
+            .handle_notification("thread/tokenUsage/updated", update("thread"), &tx, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"contextUsage": {
+                "usedTokens": 2500, "cumulativeTokens": 6700, "contextWindowTokens": 128_000, "turnId": "active"
+            }})
+        );
+
+        client.rate_limit_read = Some(33);
+        client.handle_notification("account/rateLimits/updated", json!({"rateLimits": {
+            "limitId": "codex", "primary": {"usedPercent": 91, "resetsAt": 2_000_000_000}, "secondary": null
+        }}), &tx, &ctx).await.unwrap();
+        let codex =
+            json!({"limitId": "codex", "primary": {"usedPercent": 91, "resetsAt": 2_000_000_000}});
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"rateLimits": [codex]})
+        );
+        client
+            .handle_message(
+                json!({"id": 33, "result": {"ordinaryUsageAllowed": false, "rateLimitsByLimitId": {
+                    "codex": {"primary": {"usedPercent": 70}},
+                    "fast": {"secondary": {"usedPercent": 23, "windowDurationMins": 1440}}
+                }}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let fast = json!({"limitId": "fast", "secondary": {"usedPercent": 23, "windowDurationMins": 1440}});
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"rateLimits": [codex, fast]})
+        );
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"ordinaryUsageAllowed": false})
+        );
+
+        client.turn_id = Some("active".into());
+        let error = json!({"message": "Rate limited", "codexErrorInfo": "rateLimitExceeded"});
+        client
+            .handle_notification(
+                "error",
+                json!({
+                    "threadId": "thread", "turnId": "active", "willRetry": true, "error": error
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::Error);
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"runtimeLimit": {
+                "kind": "rate", "code": "rateLimitExceeded", "turnId": "active", "willRetry": true
+            }})
+        );
+        client.handle_notification("turn/completed", json!({
+            "threadId": "thread", "turn": {"id": "active", "status": "failed", "error": error}
+        }), &tx, &ctx).await.unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"]["runtimeLimit"]["willRetry"],
+            false
+        );
+        assert_eq!(
+            events.try_recv().unwrap().kind,
+            SessionEventKind::TurnCompleted
+        );
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("failed"));
+    }
+
     #[tokio::test]
     async fn steer_sends_native_input_and_records_once_after_acknowledgement() {
-        let cwd = std::env::temp_dir();
+        let cwd = std::env::temp_dir().join("queued-attachment");
         let ctx = context(&cwd);
         let (mut client, mut wire, _child) = wire_client();
-        let (tx, mut events) = mpsc::unbounded_channel();
+        let (tx, mut events) = crate::lifecycle::test_channel();
         let (reply, mut acknowledgement) = oneshot::channel();
         client
             .handle_notification(
@@ -1848,6 +2738,7 @@ mod composer_tests {
                 "active".into(),
                 "Keep  spacing",
                 &[image(&cwd)],
+                Some("queued-message"),
                 reply,
             )
             .await;
@@ -1895,7 +2786,7 @@ mod composer_tests {
         assert_eq!(event.text.as_deref(), Some("Keep  spacing"));
         assert_eq!(
             event.data.unwrap(),
-            json!({"attachments": [{"name": "Example.png", "mimeType": "image/png"}]})
+            json!({"attachments": [{"name": "Example.png", "mimeType": "image/png", "storageKey": "queued-attachment"}], "queueId": "queued-message"})
         );
         assert!(events.try_recv().is_err());
     }
@@ -1904,11 +2795,18 @@ mod composer_tests {
     async fn steer_returns_expired_turn_rejection_without_starting_another_turn() {
         let ctx = context(&std::env::temp_dir());
         let (mut client, mut wire, _child) = wire_client();
-        let (tx, mut events) = mpsc::unbounded_channel();
+        let (tx, mut events) = crate::lifecycle::test_channel();
         let (reply, acknowledgement) = oneshot::channel();
         client.turn_id = Some("old".into());
         client
-            .steer(&ctx.session_id, "old".into(), "Keep my draft", &[], reply)
+            .steer(
+                &ctx.session_id,
+                "old".into(),
+                "Keep my draft",
+                &[],
+                None,
+                reply,
+            )
             .await;
         assert_eq!(read_wire(&mut wire).await["method"], "turn/steer");
         client
@@ -1996,7 +2894,7 @@ mod composer_tests {
             })
         );
         let (mut client, mut stdout, _child) = wire_client();
-        let (tx, mut events) = mpsc::unbounded_channel();
+        let (tx, mut events) = crate::lifecycle::test_channel();
         let request_id = client
             .send_composer("Plan it", &[], ctx.codex_options.as_ref(), &ctx)
             .await
@@ -2089,7 +2987,7 @@ mod composer_tests {
     async fn reported_settings_and_reroute_take_precedence_over_acknowledged_options() {
         let (mut client, mut stdout, _child) = wire_client();
         let ctx = context(&std::env::temp_dir());
-        let (tx, mut events) = mpsc::unbounded_channel();
+        let (tx, mut events) = crate::lifecycle::test_channel();
         let options = CodexTurnOptions {
             model: Some("requested-model".into()),
             fast: Some(true),
@@ -2429,7 +3327,7 @@ mod composer_tests {
             .send_composer("ordinary text", &[], None, &ctx)
             .await
             .is_err());
-        let (tx, mut events) = mpsc::unbounded_channel();
+        let (tx, mut events) = crate::lifecycle::test_channel();
         client
             .handle_message(
                 json!({
