@@ -52,6 +52,7 @@ pub async fn dispatch(
         | "session.followupCancel"
         | "delegation.create"
         | "delegation.accept"
+        | "pullRequest.link"
         | "memory.remember"
         | "memory.add"
         | "memory.delete"
@@ -197,6 +198,10 @@ pub async fn dispatch(
             let delegation =
                 crate::agent_tools::accept_delegation(state, parse(params)?).await?;
             to_value(delegation)
+        }
+        "pullRequest.link" => {
+            let link = crate::agent_tools::link_pull_request(state, parse(params)?).await?;
+            to_value(link)
         }
         "memory.remember" => {
             let memory = crate::agent_tools::remember(state, parse(params)?).await?;
@@ -670,6 +675,32 @@ pub async fn dispatch(
                 .finish(&session, &workspace, todo.as_ref())
                 .await
                 .map_err(internal)?;
+            if result.mode == "pr" {
+                // The PR is how this Todo's work reaches review from now on;
+                // remember it so CI and review changes can come back here.
+                if let (Some(todo), Some(number)) = (todo.as_ref(), result.pr_number) {
+                    let repo = result
+                        .remote
+                        .as_deref()
+                        .and_then(agenta_source::github::repo_slug);
+                    if let Some(repo) = repo {
+                        let mut updated = todo.clone();
+                        let link = agenta_protocol::PullRequestLink {
+                            repo,
+                            number,
+                            url: result.pr_url.clone().unwrap_or_default(),
+                            branch: result.branch.clone(),
+                            state: agenta_protocol::PullRequestState::Open,
+                            review: agenta_protocol::PullRequestReview::None,
+                            failing_checks: Vec::new(),
+                            updated_at: Utc::now(),
+                        };
+                        if let Err(error) = crate::pr_watch::link(state, &mut updated, link).await {
+                            tracing::warn!(%error, "could not record pull request");
+                        }
+                    }
+                }
+            }
             if result.mode == "merge"
                 && cleanup_session_worktree(state, &session)
                     .await

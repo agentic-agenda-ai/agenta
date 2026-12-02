@@ -10,8 +10,9 @@ use crate::{
 use agenta_core::{actions, automation, memory, routines, service};
 use agenta_protocol::{
     AcceptDelegationParams, Agent, ApprovalAction, CancelFollowupParams, CheckDelegationsParams,
-    DelegateParams, Delegation, DeleteMemoryParams, Group, ListMemoriesParams, Memory,
-    MemoryScope, PendingAction, PendingActionStatus, RecallParams, RememberParams,
+    DelegateParams, Delegation, DeleteMemoryParams, Group, LinkPullRequestParams,
+    ListMemoriesParams, Memory, MemoryScope, PendingAction, PendingActionStatus,
+    PullRequestLink, PullRequestReview, PullRequestState, RecallParams, RememberParams,
     RequestApprovalParams, ResolveActionParams, Routine, RpcError, ScheduleFollowupParams,
     ServerEvent, Session, SteerDelegationParams, Todo, TodoStatus, UpdateTodoParams,
 };
@@ -680,6 +681,48 @@ pub(crate) async fn accept_delegation(
     state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
     state.broadcast(ServerEvent::MemoryUpserted { memory });
     delegation_summary(state, &parent.id, &todo.id).await
+}
+
+/// Attach a PR the Agent created itself (for example with `gh pr create`).
+pub(crate) async fn link_pull_request(
+    state: &AppState,
+    params: LinkPullRequestParams,
+) -> Result<PullRequestLink, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    let mut todo = require_todo(&scope)?.clone();
+    let (repo, number) = match params.url.as_deref().map(str::trim) {
+        Some(url) if !url.is_empty() => crate::pr_watch::parse_pull_request_url(url)
+            .ok_or_else(|| invalid_params("这不是一个 GitHub PR 链接"))?,
+        _ => {
+            let repo = params
+                .repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|repo| !repo.is_empty())
+                .ok_or_else(|| invalid_params("请给出 PR 链接，或者仓库和编号"))?;
+            let number = params
+                .number
+                .ok_or_else(|| invalid_params("请给出 PR 链接，或者仓库和编号"))?;
+            (repo.to_string(), number)
+        }
+    };
+    if !repo.contains('/') {
+        return Err(invalid_params("仓库要写成 owner/repo"));
+    }
+    let link = PullRequestLink {
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        repo,
+        number,
+        branch: None,
+        state: PullRequestState::Open,
+        review: PullRequestReview::None,
+        failing_checks: Vec::new(),
+        updated_at: Utc::now(),
+    };
+    crate::pr_watch::link(state, &mut todo, link.clone())
+        .await
+        .map_err(internal)?;
+    Ok(link)
 }
 
 /// A deleted or archived Todo must not leave an actionable card behind.

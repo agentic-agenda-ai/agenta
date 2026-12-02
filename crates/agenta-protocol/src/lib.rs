@@ -524,6 +524,44 @@ pub struct PlanStep {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
+/// A pull request carrying this Todo's work. The daemon polls GitHub for the
+/// PR's own view of CI and review, so a change can wake the Todo's session.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct PullRequestLink {
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+    pub branch: Option<String>,
+    pub state: PullRequestState,
+    pub review: PullRequestReview,
+    #[serde(default)]
+    pub failing_checks: Vec<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub enum PullRequestState {
+    #[default]
+    Open,
+    Merged,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub enum PullRequestReview {
+    #[default]
+    None,
+    Required,
+    Approved,
+    ChangesRequested,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -548,6 +586,8 @@ pub struct Todo {
     pub source: Option<SourceRef>,
     pub tags: Vec<String>,
     pub parent_id: Option<Id>,
+    #[serde(default)]
+    pub pull_requests: Vec<PullRequestLink>,
     pub needs_me_reason: Option<String>,
     pub progress: i32,
     pub plan: Vec<PlanStep>,
@@ -576,6 +616,7 @@ impl Todo {
             source: None,
             tags: Vec::new(),
             parent_id: None,
+            pull_requests: Vec::new(),
             needs_me_reason: None,
             progress: 0,
             plan: Vec::new(),
@@ -1120,6 +1161,23 @@ pub struct Delegation {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub pending_approval: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LinkPullRequestParams {
+    pub session_id: Id,
+    /// A GitHub PR URL. Takes precedence over `repo` and `number`.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub number: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

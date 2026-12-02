@@ -141,6 +141,7 @@ impl Bridge {
             "check_delegations" => self.check_delegations(&args)?,
             "steer_delegation" => self.steer_delegation(&args)?,
             "accept_delegation" => self.accept_delegation(&args)?,
+            "link_pull_request" => self.link_pull_request(&args)?,
             other => {
                 return Err(RpcFailure::Protocol(
                     -32602,
@@ -326,6 +327,24 @@ impl Bridge {
             .unwrap_or("这个任务");
         Ok(format!(
             "已验收「{title}」，并把结论记在当前 Todo 的记忆里。"
+        ))
+    }
+
+    fn link_pull_request(&self, args: &Value) -> Result<String, RpcFailure> {
+        let mut params = json!({"sessionId": self.session_id});
+        if let Some(url) = args.get("url").and_then(Value::as_str) {
+            params["url"] = json!(url);
+        }
+        if let Some(repo) = args.get("repo").and_then(Value::as_str) {
+            params["repo"] = json!(repo);
+        }
+        if let Some(number) = args.get("number").and_then(Value::as_u64) {
+            params["number"] = json!(number);
+        }
+        let link = self.rpc("pullRequest.link", params)?;
+        let number = link.get("number").and_then(Value::as_u64).unwrap_or(0);
+        Ok(format!(
+            "已把 PR #{number} 记在这个 Todo 上。CI 失败、review 要求修改或合并时，我会回到这段对话。"
         ))
     }
 
@@ -634,6 +653,18 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "link_pull_request",
+            "description": "把刚创建或已经存在的 GitHub PR 记在当前 Todo 上。之后 CI 失败、review 要求修改或 PR 合并时，Agenta 会回到这段对话提醒你。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "PR 链接，例如 https://github.com/acme/agenta/pull/42"},
+                    "repo": {"type": "string", "description": "owner/repo；没有链接时和 number 一起给"},
+                    "number": {"type": "integer", "description": "PR 编号"}
+                }
+            }
+        },
+        {
             "name": "accept_delegation",
             "description": "验收一个委派：把子 Todo 标记完成，并把验收结论写进当前 Todo 的记忆。验收前先 check_delegations 看结论。",
             "inputSchema": {
@@ -656,7 +687,7 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         for tool in tools {
             assert!(tool.get("name").and_then(Value::as_str).is_some());
             assert!(tool

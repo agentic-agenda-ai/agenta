@@ -4578,3 +4578,72 @@ label.field-label {
   color: var(--muted);
   font-size: 12px;
 }
+
+/* Pull requests linked to a Todo. */
+.todo-pull-requests {
+  display: grid;
+  gap: 8px;
+}
+.pr-list {
+  display: grid;
+  gap: 2px;
+}
+.pr-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.pr-row:hover {
+  background: var(--panel-3);
+}
+.pr-row.attention .pr-meta {
+  color: var(--text-warning);
+}
+.pr-state {
+  flex: none;
+  min-width: 48px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+.pr-state.open {
+  color: var(--accent);
+}
+.pr-state.merged {
+  color: var(--text-success);
+}
+.pr-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pr-repo {
+  color: var(--muted);
+}
+.pr-number {
+  margin-left: 6px;
+  font-family: var(--mono);
+}
+.pr-meta {
+  flex: none;
+  max-width: 46%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

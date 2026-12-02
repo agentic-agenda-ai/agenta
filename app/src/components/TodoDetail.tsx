@@ -34,6 +34,7 @@ import { RoutinesView } from "./RoutinesView";
 import { TodoMemory } from "./TodoMemory";
 import { TodoApprovals } from "./TodoApprovals";
 import { TodoDelegations } from "./TodoDelegations";
+import { TodoPullRequests } from "./TodoPullRequests";
 
 type Tab = "overview" | "plan" | "sessions" | "diff" | "followups" | "memory";
 
@@ -531,6 +532,7 @@ export function TodoDetail({
                 <span>{dateTime(todo.createdAt)}</span>
               </div>
             </div>
+            <TodoPullRequests todo={todo} onOpenLink={openLink} />
             <TodoDelegations todo={todo} onOpenTodo={onOpenTodo} />
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               {!activeSession ? (

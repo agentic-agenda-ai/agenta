@@ -103,6 +103,11 @@ pub(crate) async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
                 if let Err(error) = tick(&state).await {
                     tracing::warn!(%error, "background timer tick failed");
                 }
+                // Polling `gh` is a network call, so it runs outside the
+                // session lock the timer tick holds.
+                if let Err(error) = crate::pr_watch::tick(&state, Utc::now()).await {
+                    tracing::warn!(%error, "pull request poll failed");
+                }
                 for _ in 0..32 {
                     if *stop.borrow() { return; }
                     match next_event(&state, &limits).await {

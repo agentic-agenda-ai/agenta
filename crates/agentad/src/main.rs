@@ -10,6 +10,7 @@ mod conversation_references;
 mod conversation_target;
 mod events;
 mod feishu;
+mod pr_watch;
 mod rpc;
 mod sources;
 mod scheduler;

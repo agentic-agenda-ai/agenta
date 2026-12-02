@@ -211,7 +211,8 @@ def agent_tools_scenario(daemon):
         names = {tool["name"] for tool in bridge.call("tools/list")["tools"]}
         assert names == {"schedule_followup", "cancel_followup", "remember", "recall",
                          "request_approval", "delegate", "check_delegations",
-                         "steer_delegation", "accept_delegation"}, names
+                         "steer_delegation", "accept_delegation",
+                         "link_pull_request"}, names
 
         assert "已写入" in bridge.tool("remember", content="冒烟结论：KV cache 命中率 92%")
         assert "KV cache" in bridge.tool("recall", query="命中率")
@@ -236,6 +237,14 @@ def agent_tools_scenario(daemon):
         assert "已取消 1 个跟进" in bridge.tool("cancel_followup")
         assert not [r for r in rpc("routine.list")
                     if r.get("originSessionId") == session_id and r.get("nextRunAt")]
+
+        # A PR the Agent created is remembered on the Todo, so CI and review
+        # changes can come back to this conversation later.
+        assert "已把 PR #1" in bridge.tool(
+            "link_pull_request", url="https://github.com/agenta-smoke/nonexistent/pull/1")
+        linked = next(t for t in rpc("app.bootstrap")["todos"] if t["id"] == todo["id"])
+        assert linked["pullRequests"][0]["repo"] == "agenta-smoke/nonexistent", linked
+        assert linked["pullRequests"][0]["state"] == "open", linked
 
         # A lead hands work to a group member and judges the result.
         snapshot = rpc("app.bootstrap")

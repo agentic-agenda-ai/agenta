@@ -246,7 +246,7 @@ impl Store {
         self.kv_set("router", &serde_json::to_string(router)?).await
     }
 
-    async fn kv_get(&self, key: &str) -> Result<Option<String>> {
+    pub async fn kv_get(&self, key: &str) -> Result<Option<String>> {
         let row = sqlx::query("SELECT value FROM kv WHERE key = ?")
             .bind(key)
             .fetch_optional(&self.pool)
@@ -254,7 +254,7 @@ impl Store {
         Ok(row.map(|row| row.get::<String, _>("value")))
     }
 
-    async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
+    pub async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
