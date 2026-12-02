@@ -88,6 +88,17 @@
 
 .composer-settings + .composer-send-actions { margin-inline-start: 0; }
 
+.todo-composer .composer-stop {
+  justify-content: center;
+  width: 30px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.todo-composer .composer-stop + .send-button {
+  margin-inline-start: 2px;
+}
+
 .composer-setting {
   display: inline-flex;
   align-items: center;

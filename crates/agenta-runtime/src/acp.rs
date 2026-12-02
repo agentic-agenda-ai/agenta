@@ -2066,6 +2066,9 @@ pub async fn run(
                             emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                         }
                     }
+                    RuntimeCommand::Steer { reply, .. } => {
+                        let _ = reply.send(Err(anyhow!("只有 Codex 会话支持追加消息")));
+                    }
                     RuntimeCommand::Interrupt => {
                         if let Err(error) = client.interrupt(&tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));

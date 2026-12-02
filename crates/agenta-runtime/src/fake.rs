@@ -275,6 +275,9 @@ pub async fn run(
                 emit(&tx, done);
                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
             }
+            RuntimeCommand::Steer { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!("只有 Codex 会话支持追加消息")));
+            }
             RuntimeCommand::Approve {
                 approval_id,
                 decision,

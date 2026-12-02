@@ -334,6 +334,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             continue;
         }
         session.status = SessionStatus::Interrupted;
+        session.turn_id = None;
         session.pending_approval = None;
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
         event.text = Some(
@@ -998,10 +999,9 @@ mod tests {
         todo.id = "todo-1".to_string();
         todo.status = TodoStatus::InProgress;
         store.save_todo(&todo).await.unwrap();
-        store
-            .save_session(&base("active", SessionStatus::Running, "native-1"))
-            .await
-            .unwrap();
+        let mut active = base("active", SessionStatus::Running, "native-1");
+        active.turn_id = Some("active-turn".to_string());
+        store.save_session(&active).await.unwrap();
         store
             .save_session(&base("idle", SessionStatus::WaitingInput, "native-2"))
             .await
@@ -1012,6 +1012,7 @@ mod tests {
         let active = store.get_session("active").await.unwrap().unwrap();
         assert_eq!(active.status, SessionStatus::Interrupted);
         assert_eq!(active.native_session_id.as_deref(), Some("native-1"));
+        assert!(active.turn_id.is_none());
         assert_eq!(active.event_count, 3);
         let events = store.list_events("active", None).await.unwrap();
         assert_eq!(events.len(), 1);

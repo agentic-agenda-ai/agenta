@@ -239,6 +239,62 @@ async fn wait_for_input(
 }
 
 #[tokio::test]
+async fn steer_requires_current_running_codex_turn_and_cleans_rejected_upload() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let mut session = launch(
+        &state,
+        json!({
+            "agentId": group.lead_agent_id, "groupId": group.id,
+            "temporaryWorkspace": true
+        }),
+    )
+    .await
+    .unwrap();
+    let steer = |params| dispatch(&state, "session.steer", Some(params));
+    let mut params = json!({
+        "sessionId": session.id, "text": "Keep this draft",
+        "attachments": [{"name": "note.txt", "mimeType": "text/plain", "data": "ZmlsZQ=="}],
+    });
+    assert_eq!(steer(params.clone()).await.unwrap_err().code, -32602);
+    params["expectedTurnId"] = json!("old");
+    let mut missing = params.clone();
+    missing["sessionId"] = json!("missing");
+    assert_eq!(steer(missing).await.unwrap_err().code, -32004);
+    assert_eq!(steer(params.clone()).await.unwrap_err().code, -32009);
+
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.runtime = RuntimeKind::Codex;
+    session.status = SessionStatus::Running;
+    session.turn_id = Some("live".into());
+    state.store.save_session(&session).await.unwrap();
+    assert_eq!(steer(params.clone()).await.unwrap_err().code, -32009);
+
+    params["expectedTurnId"] = json!("live");
+    session.status = SessionStatus::WaitingApproval;
+    state.store.save_session(&session).await.unwrap();
+    assert_eq!(steer(params.clone()).await.unwrap_err().code, -32009);
+    let attachments = state.home.join("attachments");
+    assert!(!attachments.exists());
+
+    session.status = SessionStatus::Running;
+    state.store.save_session(&session).await.unwrap();
+    assert_eq!(steer(params).await.unwrap_err().code, -32009);
+    let mut staged = tokio::fs::read_dir(attachments.join(&session.id))
+        .await
+        .unwrap();
+    assert!(staged.next_entry().await.unwrap().is_none());
+    assert!(state
+        .store
+        .list_events(&session.id, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!state.runtime_manager.is_running(&session.id).await);
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn standalone_scratch_promotion_preserves_the_live_conversation_and_files() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));

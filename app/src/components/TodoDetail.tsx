@@ -229,7 +229,9 @@ export function TodoDetail({
           setNewConversation(false);
         }
       } else {
-        await rpc("session.send", { sessionId: session.id, text: value, attachments });
+        await rpc(input.expectedTurnId ? "session.steer" : "session.send", {
+          sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
+        });
       }
       if (!input.keepDraft) {
         setDrafts((current) => current[draftKey] === text ? { ...current, [draftKey]: "" } : current);

@@ -6,13 +6,21 @@ use agenta_core::{
 use agenta_protocol::*;
 use agenta_runtime::RuntimeContext;
 use chrono::Utc;
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::Path;
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SteerMessageParams {
+    #[serde(flatten)]
+    message: SendMessageParams,
+    expected_turn_id: String,
+}
 
 pub async fn dispatch(
     state: &AppState,
@@ -149,6 +157,7 @@ pub async fn dispatch(
                     }
                     session.todo_id = None;
                     session.status = SessionStatus::Interrupted;
+                    session.turn_id = None;
                     session.pending_approval = None;
                     session.updated_at = Utc::now();
                     if state.store.save_session(&session).await.is_ok() {
@@ -212,11 +221,7 @@ pub async fn dispatch(
             if session.status == SessionStatus::Archived {
                 return Err(conflict("会话已归档"));
             }
-            let uploads = attachments::decode(params.attachments.unwrap_or_default())
-                .map_err(invalid_params)?;
-            if params.text.trim().is_empty() && uploads.is_empty() {
-                return Err(invalid_params("请输入消息或添加附件"));
-            }
+            let uploads = message_uploads(&params.text, params.attachments)?;
             let staged = attachments::stage(&state.home, &session.id, uploads)
                 .await
                 .map_err(internal)?;
@@ -239,6 +244,51 @@ pub async fn dispatch(
             }
             sent?;
             Ok(json!({"ok": true}))
+        }
+        "session.steer" => {
+            let SteerMessageParams {
+                message: params,
+                expected_turn_id,
+            } = parse(params)?;
+            let session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            if session.runtime != RuntimeKind::Codex {
+                return Err(conflict("只有 Codex 会话支持追加消息"));
+            }
+            if session.pending_approval.is_some()
+                || session.status == SessionStatus::WaitingApproval
+            {
+                return Err(conflict("请先处理当前回合的审批"));
+            }
+            if session.status != SessionStatus::Running
+                || expected_turn_id.is_empty()
+                || session.turn_id.as_deref() != Some(expected_turn_id.as_str())
+            {
+                return Err(conflict("目标 Codex 回合已结束或不可追加消息"));
+            }
+            let uploads = message_uploads(&params.text, params.attachments)?;
+            let home = state.home.clone();
+            let runtime = state.runtime_manager.clone();
+            // Finalize the files even if the caller disconnects while Codex replies.
+            tokio::spawn(async move {
+                let staged = attachments::stage(&home, &session.id, uploads)
+                    .await
+                    .map_err(internal)?;
+                let result = runtime
+                    .steer(&session.id, expected_turn_id, params.text, staged.clone())
+                    .await
+                    .map_err(conflict);
+                if result.is_err() {
+                    attachments::remove_turn(&staged).await;
+                }
+                result
+            })
+            .await
+            .map_err(internal)?
         }
         "session.interrupt" => {
             let params: SessionIdParams = parse(params)?;
@@ -435,6 +485,7 @@ pub async fn dispatch(
                 .ok_or_else(|| not_found("会话不存在"))?;
             let _ = state.runtime_manager.stop(&params.session_id).await;
             session.status = SessionStatus::Archived;
+            session.turn_id = None;
             session.updated_at = Utc::now();
             state.store.save_session(&session).await.map_err(internal)?;
             state.broadcast(ServerEvent::SessionUpserted {
@@ -1946,6 +1997,17 @@ async fn acp_recovery_merges_only_the_sessions_group_and_membership_grants() {
 
     store.pool().close().await;
     tokio::fs::remove_dir_all(home).await.unwrap();
+}
+
+fn message_uploads(
+    text: &str,
+    attachments: Option<Vec<UploadAttachment>>,
+) -> Result<Vec<attachments::DecodedAttachment>, RpcError> {
+    let uploads = attachments::decode(attachments.unwrap_or_default()).map_err(invalid_params)?;
+    if text.trim().is_empty() && uploads.is_empty() {
+        return Err(invalid_params("请输入消息或添加附件"));
+    }
+    Ok(uploads)
 }
 
 fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {

@@ -6,7 +6,7 @@ use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, CodexTurnOptions, SessionEvent,
     SessionEventKind, SessionStatus,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -16,7 +16,7 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 fn emit(tx: &mpsc::UnboundedSender<SessionEvent>, event: SessionEvent) {
     let _ = tx.send(event);
@@ -122,6 +122,12 @@ struct NativeTurn {
     review_turn_id: Option<String>,
 }
 
+struct PendingSteer {
+    expected_turn_id: String,
+    event: SessionEvent,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
 struct CodexClient {
     stdin: tokio::process::ChildStdin,
     next_id: u64,
@@ -129,6 +135,7 @@ struct CodexClient {
     turn_id: Option<String>,
     initial_turn_request: Option<u64>,
     pending_turn_starts: HashMap<u64, Map<String, Value>>,
+    pending_steers: HashMap<u64, PendingSteer>,
     native_turn: Option<NativeTurn>,
     composer: Map<String, Value>,
     model_rerouted: bool,
@@ -144,6 +151,7 @@ impl CodexClient {
             turn_id: None,
             initial_turn_request: None,
             pending_turn_starts: HashMap::new(),
+            pending_steers: HashMap::new(),
             native_turn: None,
             composer: Map::new(),
             model_rerouted: false,
@@ -257,6 +265,24 @@ impl CodexClient {
                 self.handle_notification(&method, params, tx, ctx).await?;
             }
         } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
+            if let Some(steer) = self.pending_steers.remove(&id) {
+                let result = if let Some(error) = message.get("error") {
+                    let text = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("未知错误");
+                    Err(anyhow!("Codex 追加消息失败：{text}"))
+                } else if message.pointer("/result/turnId").and_then(Value::as_str)
+                    == Some(steer.expected_turn_id.as_str())
+                {
+                    emit(tx, steer.event);
+                    Ok(message["result"].clone())
+                } else {
+                    Err(anyhow!("Codex 未确认追加消息的目标回合"))
+                };
+                let _ = steer.reply.send(result);
+                return Ok(());
+            }
             let is_initial_turn = self.initial_turn_request == Some(id);
             if is_initial_turn {
                 self.initial_turn_request = None;
@@ -349,7 +375,11 @@ impl CodexClient {
                 }
             }
             "turn/started" => {
-                if let Some(turn_id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                let turn_id = params.pointer("/turn/id").and_then(Value::as_str);
+                let mut running = status_event(session_id, SessionStatus::Running);
+                running.data =
+                    Some(json!({"turnId": turn_id.filter(|_| self.native_turn.is_none())}));
+                if let Some(turn_id) = turn_id {
                     self.turn_id = Some(turn_id.to_owned());
                 }
                 if let Some(review_id) = self
@@ -363,7 +393,7 @@ impl CodexClient {
                 event.status = Some("inProgress".to_string());
                 event.data = Some(turn_event_data(params));
                 emit(tx, event);
-                emit(tx, status_event(session_id, SessionStatus::Running));
+                emit(tx, running);
             }
             "turn/completed" => {
                 let completed_id = params.pointer("/turn/id").and_then(Value::as_str);
@@ -393,6 +423,7 @@ impl CodexClient {
                     return Ok(());
                 }
                 self.turn_id = None;
+                self.pending.clear();
                 let native_turn = self.native_turn.take();
                 if status == "completed"
                     && native_turn.is_some_and(|turn| turn.command == SlashCommand::Compact)
@@ -496,7 +527,12 @@ impl CodexClient {
                     emit(tx, status_event(session_id, SessionStatus::Running));
                 }
             }
-            "serverRequest/resolved" => {}
+            "serverRequest/resolved" => {
+                if let Some(request_id) = params.get("requestId") {
+                    self.pending
+                        .retain(|_, approval| approval.request_id != *request_id);
+                }
+            }
             "thread/tokenUsage/updated" | "account/rateLimits/updated" => {}
             _ => {
                 tracing::debug!(method, "unhandled codex notification");
@@ -964,7 +1000,7 @@ impl CodexClient {
         if let Some(turn) = &self.native_turn {
             return Err(anyhow!("请等 /{} 结束后再发送消息。", turn.command.name()));
         }
-        let mut params = turn_start_params(&thread_id, text, attachments).await;
+        let mut params = turn_input_params(&thread_id, text, attachments).await;
         if let Some(options) = options {
             apply_turn_options(&mut params, options, &self.composer, ctx);
         }
@@ -972,6 +1008,55 @@ impl CodexClient {
         let id = self.send("turn/start", params).await?;
         self.pending_turn_starts.insert(id, fields);
         Ok(id)
+    }
+
+    async fn send_steer(
+        &mut self,
+        expected_turn_id: &str,
+        text: &str,
+        attachments: &[RuntimeAttachment],
+    ) -> Result<u64> {
+        ensure!(
+            self.turn_id.as_deref() == Some(expected_turn_id) && self.native_turn.is_none(),
+            "当前没有可追加消息的 Codex 对话回合"
+        );
+        ensure!(self.pending.is_empty(), "请先处理当前回合的审批");
+        ensure!(
+            SlashCommand::parse(text, attachments)?.is_none(),
+            "请等当前回合结束后再执行 Codex 指令"
+        );
+        let thread_id = self
+            .thread_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("Codex thread 尚未创建"))?;
+        let mut params = turn_input_params(thread_id, text, attachments).await;
+        params["expectedTurnId"] = json!(expected_turn_id);
+        self.send("turn/steer", params).await
+    }
+
+    async fn steer(
+        &mut self,
+        session_id: &str,
+        expected_turn_id: String,
+        text: &str,
+        attachments: &[RuntimeAttachment],
+        reply: oneshot::Sender<Result<Value>>,
+    ) {
+        match self.send_steer(&expected_turn_id, text, attachments).await {
+            Ok(id) => {
+                self.pending_steers.insert(
+                    id,
+                    PendingSteer {
+                        expected_turn_id,
+                        event: user_message_event(session_id, text, attachments),
+                        reply,
+                    },
+                );
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
     }
 
     async fn interrupt(
@@ -1219,7 +1304,7 @@ fn turn_event_data(mut params: Value) -> Value {
     params
 }
 
-async fn turn_start_params(
+async fn turn_input_params(
     thread_id: &str,
     text: &str,
     attachments: &[RuntimeAttachment],
@@ -1593,6 +1678,16 @@ pub async fn run(
                             Err(error) => simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}")),
                         }
                     }
+                    RuntimeCommand::Steer { expected_turn_id, text, attachments, reply } => {
+                        // Apply provider state already queued ahead of this steering request.
+                        for _ in 0..msg_rx.len() {
+                            let Ok(message) = msg_rx.try_recv() else { break };
+                            if let Err(error) = client.handle_message(message, &tx, &ctx).await {
+                                simple_event(&tx, &session_id, SessionEventKind::Error, format!("处理事件失败：{error:#}"));
+                            }
+                        }
+                        client.steer(&session_id, expected_turn_id, &text, &attachments, reply).await;
+                    }
                     RuntimeCommand::Interrupt => {
                         if let Err(error) = client.interrupt(&tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));
@@ -1718,6 +1813,156 @@ mod composer_tests {
         stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     ) -> Value {
         serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn steer_sends_native_input_and_records_once_after_acknowledgement() {
+        let cwd = std::env::temp_dir();
+        let ctx = context(&cwd);
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let (reply, mut acknowledgement) = oneshot::channel();
+        client
+            .handle_notification(
+                "turn/started",
+                json!({"threadId": "thread", "turn": {"id": "active", "status": "inProgress"}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().kind,
+            SessionEventKind::TurnStarted
+        );
+        let running = events.try_recv().unwrap();
+        assert_eq!(running.status.as_deref(), Some("running"));
+        assert_eq!(running.data.unwrap()["turnId"], "active");
+        client
+            .steer(
+                &ctx.session_id,
+                "active".into(),
+                "Keep  spacing",
+                &[image(&cwd)],
+                reply,
+            )
+            .await;
+        assert!(matches!(
+            acknowledgement.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "turn/steer",
+                "params": {
+                    "threadId": "thread", "expectedTurnId": "active",
+                    "input": [
+                        {"type": "text", "text": "Keep  spacing", "text_elements": []},
+                        {"type": "localImage", "path": cwd.join("example.png")},
+                    ],
+                },
+            })
+        );
+        client
+            .handle_message(
+                json!({
+                    "method": "item/completed",
+                    "params": {"item": {"type": "userMessage", "id": "native-user-message"}},
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
+
+        let result = json!({"turnId": "active"});
+        let response = json!({"id": 1, "result": result});
+        for _ in 0..2 {
+            client
+                .handle_message(response.clone(), &tx, &ctx)
+                .await
+                .unwrap();
+        }
+        assert_eq!(acknowledgement.await.unwrap().unwrap(), result);
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.kind, SessionEventKind::UserMessage);
+        assert_eq!(event.text.as_deref(), Some("Keep  spacing"));
+        assert_eq!(
+            event.data.unwrap(),
+            json!({"attachments": [{"name": "Example.png", "mimeType": "image/png"}]})
+        );
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn steer_returns_expired_turn_rejection_without_starting_another_turn() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let (reply, acknowledgement) = oneshot::channel();
+        client.turn_id = Some("old".into());
+        client
+            .steer(&ctx.session_id, "old".into(), "Keep my draft", &[], reply)
+            .await;
+        assert_eq!(read_wire(&mut wire).await["method"], "turn/steer");
+        client
+            .handle_message(
+                json!({
+                    "method": "turn/completed",
+                    "params": {"turn": {"id": "old", "status": "completed"}},
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        client
+            .handle_message(
+                json!({"id": 1, "error": {"code": -32600, "message": "no active turn"}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let error = acknowledgement.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("no active turn"));
+        assert_eq!(
+            events.try_recv().unwrap().kind,
+            SessionEventKind::TurnCompleted
+        );
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::Status);
+        assert!(events.try_recv().is_err());
+
+        assert!(client.send_steer("old", "Expired", &[]).await.is_err());
+        client.turn_id = Some("next".into());
+        assert!(client.send_steer("old", "Stale", &[]).await.is_err());
+        for action in ["/compact", " /review main"] {
+            assert!(client.send_steer("next", action, &[]).await.is_err());
+        }
+        client.native_turn = Some(NativeTurn {
+            command: SlashCommand::Review,
+            request_id: 0,
+            review_turn_id: None,
+        });
+        assert!(client
+            .send_steer("next", "Native review", &[])
+            .await
+            .is_err());
+        client.native_turn = None;
+        client.pending.insert(
+            "approval".into(),
+            PendingApproval {
+                request_id: json!("approval"),
+                method: "item/commandExecution/requestApproval".into(),
+            },
+        );
+        assert!(client
+            .send_steer("next", "Needs approval", &[])
+            .await
+            .is_err());
+        assert_eq!(client.next_id, 2);
     }
 
     #[tokio::test]
@@ -1915,7 +2160,7 @@ mod composer_tests {
         let prompt = initial_message(&ctx).unwrap();
         assert_eq!(prompt, "");
         assert_eq!(
-            turn_start_params("thread", &prompt, &ctx.initial_attachments).await,
+            turn_input_params("thread", &prompt, &ctx.initial_attachments).await,
             json!({
                 "threadId": "thread",
                 "input": [{"type": "localImage", "path": cwd.join("example.png")}],
@@ -1939,7 +2184,7 @@ mod composer_tests {
                 mime_type: "text/plain".into(),
             },
         ];
-        let params = turn_start_params("thread", "/help  keep spacing", &attachments).await;
+        let params = turn_input_params("thread", "/help  keep spacing", &attachments).await;
         assert_eq!(
             params,
             json!({
@@ -2222,10 +2467,9 @@ mod composer_tests {
                 {"type": "userMessage", "content": [{"type": "text", "text": "embedded attachment"}]},
             ]},
         }), &tx, &ctx).await.unwrap();
-        assert_eq!(
-            events.try_recv().unwrap().status.as_deref(),
-            Some("running")
-        );
+        let running = events.try_recv().unwrap();
+        assert_eq!(running.status.as_deref(), Some("running"));
+        assert_eq!(running.data.unwrap()["turnId"], Value::Null);
         let done = events.try_recv().unwrap();
         assert_eq!(done.status.as_deref(), Some("interrupted"));
         assert_eq!(done.data.unwrap()["turn"]["items"], json!([]));

@@ -39,10 +39,19 @@ async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()
                 {
                     session.native_session_id = Some(native_id.to_string());
                 }
+                if let Some(turn_id) = event.data.as_ref().and_then(|data| data.get("turnId")) {
+                    session.turn_id = turn_id.as_str().map(str::to_owned);
+                }
                 if let Some(status) = event.status.as_deref().and_then(parse_status) {
                     session.status = status;
                     if !matches!(status, SessionStatus::WaitingApproval) {
                         session.pending_approval = None;
+                    }
+                    if !matches!(
+                        status,
+                        SessionStatus::Running | SessionStatus::WaitingApproval
+                    ) {
+                        session.turn_id = None;
                     }
                 }
             }
@@ -67,6 +76,7 @@ async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()
                     _ => {}
                 }
                 session.pending_approval = None;
+                session.turn_id = None;
             }
             SessionEventKind::Error => {
                 // Errors can be recoverable; the runtime will emit a status

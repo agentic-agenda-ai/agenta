@@ -207,6 +207,7 @@ export type ComposerSendInput = {
   attachments: UploadAttachment[];
   codexOptions?: CodexTurnOptions;
   keepDraft?: boolean;
+  expectedTurnId?: string;
 };
 
 type ConversationComposerProps = ConversationIdentityProps & {
@@ -290,6 +291,9 @@ function SessionComposer(props: ConversationComposerProps) {
   const nativeCommands = metadata.commands ?? (codex ? codexCatalog ?? [] : []);
   const runtimeBusy = canStopConversation(session) || Boolean(session?.pendingApproval);
   const busy = submitting || sending || codexSetup.saving;
+  const steerTurnId = codex && session?.status === "running" && !session.pendingApproval && !stopping
+    ? session.turnId ?? undefined
+    : undefined;
   const reviewAllowed = metadata.reviewRootVerified ?? workspaceIsGit;
   const nativeItems: ComposerPaletteItem[] = nativeCommands
     .filter((command) => !codex || command.name !== "review" || reviewAllowed)
@@ -304,7 +308,7 @@ function SessionComposer(props: ConversationComposerProps) {
       };
       return {
         id: command.name, title: `/${command.name}`, description: t(command.description),
-        detail: command.inputHint, icon: "command", disabled: busy,
+        detail: command.inputHint, icon: "command", disabled: runtimeBusy || busy,
       };
     });
   const rootItems: ComposerPaletteItem[] = codex ? [
@@ -338,7 +342,8 @@ function SessionComposer(props: ConversationComposerProps) {
   const panels: Record<PalettePanel, { title: string; items: ComposerPaletteItem[] }> = {
     commands: { title: t("会话指令"), items: rootItems },
     models: { title: t("模型"), items: models.map((model) => ({
-      id: model.id, title: model.name || model.id, detail: model.codexFast ? t("支持快速模式") : undefined,
+      id: model.id, title: model.name || model.id, description: model.description || undefined,
+      detail: model.codexFast ? t("支持快速模式") : undefined,
       icon: "model", checked: model.id === selectedModel?.id, disabled: busy,
     })) },
     reasoning: { title: t("思考强度"), items: (selectedModel?.efforts ?? []).map((effort) => ({
@@ -374,10 +379,15 @@ function SessionComposer(props: ConversationComposerProps) {
     metadata.embeddedContext ? t("文件内容可作为会话上下文提供。") : t("文件可作为引用提供。"),
   ].filter(Boolean).join(" ");
   const typed = text.trim();
+  const hasDraft = Boolean(typed || pending.files.length);
+  const codexAction = /^(?:\/compact|\/review)(?:\s|$)/.test(typed);
   const draftCompact = !session && codex && /^\/compact(?:\s|$)/.test(typed);
-  const canSend = Boolean(canSubmit && typed !== "/" && !draftCompact &&
-    (typed || pending.files.length) && connected && !busy);
-
+  const canSend = canSubmit && hasDraft && typed !== "/" && !draftCompact && connected && !busy && !stopping &&
+    (!runtimeBusy || (Boolean(steerTurnId) && !codexAction));
+  const sendLabel = t(steerTurnId ? "追加到当前回合" : "发送消息");
+  const messagePlaceholder = steerTurnId ? "补充当前回合…"
+    : runtimeBusy ? "可以先写草稿…"
+    : session ? "发消息…" : "告诉 Agent 你想怎么做…";
 
   function addFiles(files: File[]) {
     if (submitting || sendingNow.current || files.length === 0) return;
@@ -406,7 +416,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }
 
   async function transmit(value: string, direct = false) {
-    if (busy || sendingNow.current || !connected || !canSubmit) return;
+    if (busy || sendingNow.current || !connected || !canSubmit || (direct ? runtimeBusy : !canSend)) return;
     if (direct && !session && (pending.files.length || (typed && !commandPrefix.test(text)))) {
       setPending((current) => ({ ...current, error: t("请先发送或清空当前草稿，再运行指令。") }));
       setPanel(null);
@@ -421,7 +431,10 @@ function SessionComposer(props: ConversationComposerProps) {
       const attachments = reading ? await Promise.all(pending.files.map(readAttachment)) : [];
       reading = false;
       const codexOptions = !session && codex && Object.keys(settings).length ? settings : undefined;
-      if (mounted.current && await onSend({ text: value, attachments, codexOptions, keepDraft: direct }) && mounted.current) {
+      if (mounted.current && await onSend({
+        text: value, attachments, codexOptions, keepDraft: direct,
+        expectedTurnId: direct ? undefined : steerTurnId,
+      }) && mounted.current) {
         if (!direct) setPending(emptyAttachments);
         else if (commandPrefix.test(text) || typed === value) onText("");
       }
@@ -438,7 +451,10 @@ function SessionComposer(props: ConversationComposerProps) {
 
   function openPanel(next: PalettePanel) {
     setPanel(next);
-    setActiveCommand(0);
+    const current = next === "models" || next === "reasoning"
+      ? panels[next].items.findIndex((item) => item.checked)
+      : 0;
+    setActiveCommand(Math.max(0, current));
     setFilter("");
     textarea.current?.focus();
   }
@@ -535,6 +551,16 @@ function SessionComposer(props: ConversationComposerProps) {
         return;
       }
     }
+    if (!panel && event.currentTarget === textarea.current && event.key === "ArrowUp" &&
+        !text && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      const previous = events?.reduce<string | undefined>((last, entry) =>
+        entry.kind === "user_message" && entry.text?.trim() ? entry.text : last, undefined);
+      if (previous) {
+        event.preventDefault();
+        onText(previous);
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       if (!event.repeat) send();
@@ -623,7 +649,7 @@ function SessionComposer(props: ConversationComposerProps) {
           if (!event.clipboardData.getData("text/plain")) event.preventDefault();
           addFiles(pasted);
         }}
-        placeholder={session ? t("发消息…") : t("告诉 Agent 你想怎么做…")}
+        placeholder={t(messagePlaceholder)}
         aria-label={t("发送消息")}
         aria-autocomplete="list"
         aria-controls={menu && !searchablePanel ? commandsId : undefined}
@@ -691,15 +717,17 @@ function SessionComposer(props: ConversationComposerProps) {
           </>
         )}
         <div className="composer-send-actions">
-          <button type="button" className="send-button" title={t("发送消息")} aria-label={t("发送消息")}
-            disabled={!canSend} onClick={send}>
-            <span aria-hidden="true">↑</span>
-          </button>
-          {session && canStopConversation(session) ? (
-            <button type="button" className="ghost-button todo-stop" title={t("停止执行")} aria-label={t("停止执行")}
+          {session && runtimeBusy ? (
+            <button type="button" className={hasDraft ? "ghost-button todo-stop composer-stop" : "send-button todo-stop composer-stop"}
+              title={t("停止执行")} aria-label={t("停止执行")}
               disabled={stopping || !connected} onClick={() => onStop(session)}>
               <span aria-hidden="true" />
-              {t("停止")}
+            </button>
+          ) : null}
+          {!runtimeBusy || hasDraft ? (
+            <button type="button" className="send-button" title={sendLabel} aria-label={sendLabel}
+              disabled={!canSend} onClick={send}>
+              <span aria-hidden="true">↑</span>
             </button>
           ) : null}
         </div>

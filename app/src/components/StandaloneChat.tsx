@@ -65,7 +65,9 @@ export default function StandaloneChat({
     setSending(true);
     try {
       if (session) {
-        await rpc("session.send", { sessionId: session.id, text: value, attachments });
+        await rpc(input.expectedTurnId ? "session.steer" : "session.send", {
+          sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
+        });
       } else {
         const created = await rpc<Session>("session.create", {
           title: summarizeTodoTitle(value || attachments[0]?.name || t("新对话")),

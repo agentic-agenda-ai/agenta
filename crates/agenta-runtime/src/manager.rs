@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::{acp, codex, fake};
@@ -46,6 +46,12 @@ pub enum RuntimeCommand {
         text: String,
         attachments: Vec<RuntimeAttachment>,
         codex_options: Option<CodexTurnOptions>,
+    },
+    Steer {
+        expected_turn_id: String,
+        text: String,
+        attachments: Vec<RuntimeAttachment>,
+        reply: oneshot::Sender<Result<serde_json::Value>>,
     },
     Interrupt,
     Approve {
@@ -151,6 +157,29 @@ impl RuntimeManager {
 
     pub async fn interrupt(&self, session_id: &str) -> Result<()> {
         self.command(session_id, RuntimeCommand::Interrupt).await
+    }
+
+    pub async fn steer(
+        &self,
+        session_id: &str,
+        expected_turn_id: String,
+        text: String,
+        attachments: Vec<RuntimeAttachment>,
+    ) -> Result<serde_json::Value> {
+        let (reply, acknowledgement) = oneshot::channel();
+        self.command(
+            session_id,
+            RuntimeCommand::Steer {
+                expected_turn_id,
+                text,
+                attachments,
+                reply,
+            },
+        )
+        .await?;
+        acknowledgement
+            .await
+            .map_err(|_| anyhow!("会话已结束，未收到 Codex 追加消息的确认"))?
     }
 
     pub async fn approve(
