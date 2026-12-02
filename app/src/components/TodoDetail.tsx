@@ -20,7 +20,7 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
-import { SessionInspector } from "./SessionInspector";
+import { canStopConversation, TodoConversation, TodoConversationControls } from "./TodoConversation";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { CheckboxChoices, ChoiceSelect } from "./ChoiceControls";
 import { DiffView } from "./DiffView";
@@ -50,18 +50,22 @@ export function TodoDetail({
   todo,
   selectedSessionId,
   setSelectedSessionId,
+  conversationRequest,
   onApprove,
 }: {
   todo: Todo;
   selectedSessionId: string | null;
   setSelectedSessionId: Dispatch<SetStateAction<string | null>>;
+  conversationRequest: number;
   onApprove: (session: Session, approvalId: string, decision: string) => void;
 }) {
-  const { bootstrap, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
+  const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>("sessions");
-  const [text, setText] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [diff, setDiff] = useState<SessionDiff | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
@@ -72,7 +76,8 @@ export function TodoDetail({
   const [cleaning, setCleaning] = useState(false);
   const [finishResult, setFinishResult] = useState<SessionFinishResult | null>(null);
   const composeRef = useRef<HTMLTextAreaElement>(null);
-  const focusComposer = useRef(false);
+  const returnFromHistory = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(false);
   const title = summarizeTodoTitle(todo.title);
   const fullTitle = todo.title.trim();
   const showFullTitle = title !== fullTitle && !todo.description.includes(fullTitle);
@@ -80,40 +85,60 @@ export function TodoDetail({
   const sessions = useMemo(
     () =>
       bootstrap?.sessions
-        .filter((session) => session.todoId === todo.id && session.status !== "archived")
+        .filter((session) => session.todoId === todo.id)
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) ?? [],
     [bootstrap?.sessions, todo.id],
   );
-  const activeSession =
-    sessions.find((session) => session.id === selectedSessionId) ?? sessions[0];
+  const currentSessions = sessions.filter((session) => session.status !== "archived");
+  const selectedSessionIsArchived = sessions.some((session) =>
+    session.id === selectedSessionId && session.status === "archived");
+  const activeSession = currentSessions.find((session) => session.id === selectedSessionId) ??
+    currentSessions.find((session) => session.pendingApproval) ??
+    currentSessions.find(canStopConversation) ?? currentSessions[0];
   const activeSessionId = activeSession?.id;
-  const events = activeSessionId ? eventsBySession[activeSessionId] : undefined;
+  const historySession = tab === "sessions"
+    ? sessions.find((session) => session.id === historySessionId && session.id !== activeSessionId)
+    : undefined;
+  const displayedSession = historySession ?? activeSession;
+  const displayedSessionId = displayedSession?.id;
+  const events = displayedSessionId ? eventsBySession[displayedSessionId] : undefined;
+  const draftKey = activeSessionId ?? "";
+  const text = drafts[draftKey] ?? "";
   const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
   const assignee = bootstrap?.agents.find((entry) => entry.id === todo.assigneeAgentId);
   const lead = bootstrap?.agents.find((entry) => entry.id === group?.leadAgentId);
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
-  const pendingSession = activeSession?.pendingApproval
-    ? activeSession
-    : sessions.find((session) => session.pendingApproval);
-  const pending = pendingSession?.pendingApproval;
+  const pending = activeSession?.pendingApproval;
+  const otherApproval = currentSessions.find((session) => session.id !== activeSessionId && session.pendingApproval);
 
   useEffect(() => {
-    if (activeSessionId && !selectedSessionId) setSelectedSessionId(activeSessionId);
-  }, [activeSessionId, selectedSessionId, setSelectedSessionId]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   useEffect(() => {
-    if (activeSessionId && tab === "sessions" && !events) {
-      void loadEvents(activeSessionId).catch(() => {});
+    if (selectedSessionIsArchived) {
+      setSelectedSessionId(activeSessionId ?? null);
+    } else if (activeSessionId && !selectedSessionId) {
+      setSelectedSessionId(activeSessionId);
     }
-  }, [activeSessionId, events, loadEvents, tab]);
+  }, [activeSessionId, selectedSessionId, selectedSessionIsArchived, setSelectedSessionId]);
 
   useEffect(() => {
-    if (tab === "sessions" && focusComposer.current) {
-      focusComposer.current = false;
-      composeRef.current?.focus();
+    if (displayedSessionId && tab === "sessions" && connection === "online") {
+      void loadEvents(displayedSessionId).catch(() => {});
     }
-  }, [tab]);
+  }, [connection, displayedSessionId, loadEvents, tab]);
+
+  useEffect(() => {
+    setHistorySessionId(null);
+    setTab("sessions");
+  }, [conversationRequest]);
+
+  useEffect(() => {
+    if (historySession && tab === "sessions") returnFromHistory.current?.focus();
+  }, [historySession?.id, tab]);
 
   useEffect(() => {
     if (tab !== "diff" || !activeSession) return;
@@ -141,13 +166,23 @@ export function TodoDetail({
     setConfirmMerge(false);
   }, [activeSession?.id]);
 
+  function setText(value: string) {
+    setDrafts((current) => ({ ...current, [draftKey]: value }));
+  }
+
+  function showCurrentConversation(sessionId?: string, focus = false) {
+    if (sessionId) setSelectedSessionId(sessionId);
+    setHistorySessionId(null);
+    setTab("sessions");
+    if (focus) requestAnimationFrame(() => composeRef.current?.focus());
+  }
+
   async function startSession() {
     if (creating || sending) return;
     setCreating(true);
     try {
       const session = await rpc<Session>("session.create", { todoId: todo.id });
-      setSelectedSessionId(session.id);
-      setTab("sessions");
+      if (mounted.current) showCurrentConversation(session.id, true);
       toast(t("会话已创建"), "success");
       await refresh();
     } catch {
@@ -159,7 +194,7 @@ export function TodoDetail({
 
   async function send() {
     const value = text.trim();
-    if (!value || sending || creating) return;
+    if (!value || sending || creating || historySession) return;
     setSending(true);
     try {
       const session = activeSession;
@@ -168,11 +203,11 @@ export function TodoDetail({
           todoId: todo.id,
           initialPrompt: value,
         });
-        setSelectedSessionId(created.id);
+        if (mounted.current) setSelectedSessionId(created.id);
       } else {
         await rpc("session.send", { sessionId: session.id, text: value });
       }
-      setText((current) => current === text ? "" : current);
+      setDrafts((current) => current[draftKey] === text ? { ...current, [draftKey]: "" } : current);
       await refresh();
     } catch {
       // handled by rpc
@@ -182,20 +217,23 @@ export function TodoDetail({
   }
 
   async function interrupt(session: Session) {
+    if (stopping === session.id) return;
+    setStopping(session.id);
     try {
       await rpc("session.interrupt", { sessionId: session.id });
       await refresh();
     } catch {
       // handled by rpc
+    } finally {
+      setStopping((current) => current === session.id ? null : current);
     }
   }
 
   async function archiveSession(session: Session) {
-    if (!window.confirm(t("归档这个会话？归档后从列表隐藏，但事件和 worktree 会保留。"))) return;
+    if (!window.confirm(t("归档这段对话？之后仍可在历史中查看。"))) return;
     try {
       await rpc("session.archive", { sessionId: session.id });
       await refresh();
-      setSelectedSessionId((current) => current === session.id ? null : current);
     } catch {
       // handled by rpc
     }
@@ -315,8 +353,8 @@ export function TodoDetail({
       </div>
 
       <div className="tabs">
-        <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"} onClick={() => setTab("sessions")}>
-          {t("会话") + " "} {sessions.length > 0 ? `· ${sessions.length}` : ""}
+        <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"} onClick={() => showCurrentConversation()}>
+          {t("对话")}
         </button>
         <button className={`tab${tab === "overview" ? " active" : ""}`} aria-pressed={tab === "overview"} onClick={() => setTab("overview")}>
           {t("概览")}
@@ -327,24 +365,46 @@ export function TodoDetail({
         <button className={`tab${tab === "diff" ? " active" : ""}`} aria-pressed={tab === "diff"} onClick={() => setTab("diff")}>
           {t("变更") + " "} {diff?.hasChanges ? "·" : ""}
         </button>
+        {tab === "sessions" && !historySession ? (
+          <TodoConversationControls
+            agents={bootstrap?.agents ?? []}
+            sessions={sessions}
+            current={activeSession}
+            busy={creating || sending}
+            onViewHistory={setHistorySessionId}
+            onNewSession={() => void startSession()}
+            onArchive={archiveSession}
+          />
+        ) : null}
       </div>
 
       <div className={tab === "sessions" ? "detail-body todo-session-body" : "detail-body"}>
         {tab === "sessions" ? (
-          <SessionInspector
-            agents={bootstrap?.agents ?? []}
-            sessions={sessions}
-            session={activeSession}
-            events={events}
-            busy={creating || sending}
-            onSelectSession={setSelectedSessionId}
-            onNewSession={() => void startSession()}
-            onInterrupt={interrupt}
-            onArchive={archiveSession}
-          />
+          <>
+            {historySession ? (
+              <div className="todo-history-banner">
+                <button ref={returnFromHistory} type="button" className="ghost-button" onClick={() => showCurrentConversation(undefined, true)}>
+                  {t("返回当前对话")}
+                </button>
+                <span>{t("历史对话 · {0}", dateTime(historySession.createdAt))}</span>
+                {historySession.status !== "archived" ? (
+                  <button type="button" className="ghost-button" onClick={() => showCurrentConversation(historySession.id, true)}>
+                    {t("继续这段对话")}
+                  </button>
+                ) : <span>{t("已归档")}</span>}
+              </div>
+            ) : null}
+            <TodoConversation
+              session={displayedSession}
+              events={events}
+              pendingApprovalId={historySession ? undefined : pending?.id}
+              busy={creating || sending}
+              onStart={() => void startSession()}
+            />
+          </>
         ) : null}
 
-        {pending ? (
+        {!historySession && pending && activeSession ? (
           <div className="approval-card">
             <h3>⚠ {pending.title}</h3>
             <p>{pending.detail}</p>
@@ -354,14 +414,20 @@ export function TodoDetail({
                 <button
                   key={option.id}
                   className={option.tone === "primary" ? "primary" : option.tone === "danger" ? "danger" : ""}
-                  onClick={() => {
-                    if (pendingSession) onApprove(pendingSession, pending.id, option.id);
-                  }}
+                  onClick={() => onApprove(activeSession, pending.id, option.id)}
                 >
                   {option.label}
                 </button>
               ))}
             </div>
+          </div>
+        ) : null}
+        {!historySession && !pending && otherApproval ? (
+          <div className="todo-other-approval">
+            <span>{t("另一段对话等待审批")}</span>
+            <button type="button" className="ghost-button" onClick={() => showCurrentConversation(otherApproval.id)}>
+              {t("查看审批")}
+            </button>
           </div>
         ) : null}
 
@@ -409,9 +475,11 @@ export function TodoDetail({
               </div>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="primary-button" disabled={creating || sending} onClick={() => void startSession()}>
-                {sessions.length > 0 ? t("新开一个会话") : t("开始处理")}
-              </button>
+              {!activeSession ? (
+                <button className="primary-button" disabled={creating || sending} onClick={() => void startSession()}>
+                  {t("开始处理")}
+                </button>
+              ) : null}
               <button className="ghost-button" onClick={() => void setDone(todo.status !== "done")}>
                 {todo.status === "done" ? t("重新打开") : t("标记完成")}
               </button>
@@ -436,8 +504,7 @@ export function TodoDetail({
                     className="primary-button"
                     onClick={() => {
                       setText(t("先帮我拆一下计划，按步骤列出，不要直接改代码。"));
-                      focusComposer.current = true;
-                      setTab("sessions");
+                      showCurrentConversation(undefined, true);
                     }}
                   >
                     {t("让 Agent 拆计划")}
@@ -569,17 +636,23 @@ export function TodoDetail({
             ) : null}
           </>
         ) : null}
-        {tab === "sessions" ? (
+        {tab === "sessions" && !historySession ? (
           <div className="compose">
             <textarea
               ref={composeRef}
               value={text}
               onChange={(event) => setText(event.target.value)}
               onKeyDown={onComposeKey}
-              placeholder={activeSession ? t("插话或补充要求…（Enter 发送，Shift+Enter 换行）") : t("说点什么，会自动开一个会话…")}
+              placeholder={activeSession ? t("发消息…") : t("告诉 Agent 你想怎么做…")}
               aria-label={t("发送消息")}
               rows={2}
             />
+            {activeSession && canStopConversation(activeSession) ? (
+              <button type="button" className="ghost-button todo-stop" title={t("停止执行")} aria-label={t("停止执行")}
+                disabled={stopping === activeSession.id} onClick={() => void interrupt(activeSession)}>
+                <span aria-hidden="true" />
+              </button>
+            ) : null}
             <button className="send-button" disabled={!text.trim() || sending || creating} onClick={() => void send()}>
               {sending ? t("发送中") : t("发送")}
             </button>

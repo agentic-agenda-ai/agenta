@@ -53,6 +53,7 @@ export function MainWindow() {
   const [search, setSearch] = useState("");
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [conversationRequest, setConversationRequest] = useState(0);
   const [retainedApprovalTodo, setRetainedApprovalTodo] = useState<{ id: string } | null>(null);
   const [sessionMode, setSessionMode] = useState<"standalone" | "running">("standalone");
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
@@ -143,6 +144,7 @@ export function MainWindow() {
         setLayout("list");
         setSelectedTodoId(session.todoId);
         setSelectedSessionId(session.id);
+        setConversationRequest((current) => current + 1);
       } else if (target.view === "sessions" || session) {
         setSessionMode(target.sessionMode ?? "standalone");
         setSelectedSessionId(target.sessionId ?? null);
@@ -199,8 +201,12 @@ export function MainWindow() {
 
   function selectTodo(todo: Todo) {
     setRetainedApprovalTodo(null);
-    setSelectedTodoId(todo.id);
-    setSelectedSessionId(null);
+    if (selectedTodoId === todo.id) {
+      setConversationRequest((current) => current + 1);
+    } else {
+      setSelectedTodoId(todo.id);
+      setSelectedSessionId(null);
+    }
   }
 
   function openTodo(todoId: string, sessionId: string) {
@@ -211,6 +217,7 @@ export function MainWindow() {
     setLayout("list");
     setSelectedTodoId(todoId);
     setSelectedSessionId(sessionId);
+    setConversationRequest((current) => current + 1);
   }
 
   function openCreatedTodo(todo: Todo) {
@@ -392,6 +399,7 @@ export function MainWindow() {
                 todo={selectedTodo}
                 selectedSessionId={selectedSessionId}
                 setSelectedSessionId={setSelectedSessionId}
+                conversationRequest={conversationRequest}
                 onApprove={approve}
               />
             ) : (

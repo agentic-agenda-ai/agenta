@@ -1477,29 +1477,98 @@ select {
   overflow: hidden;
 }
 
-.todo-session-header {
-  flex: none;
-  display: grid;
-  gap: 5px;
-  min-width: 0;
-}
-
-.todo-session-picker {
+.todo-conversation-controls {
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+  flex: none;
 }
 
-.todo-session-picker select {
-  flex: 1;
-  min-width: 0;
-}
-
-.todo-session-meta {
-  color: var(--dim);
-  font-size: 0.88rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.todo-conversation-controls > button {
+  min-height: 28px;
+  padding-inline: 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
   white-space: nowrap;
+}
+
+.todo-conversation-controls > button:is(:hover, :has(+ :popover-open)) {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.todo-conversation-controls > .todo-conversation-more {
+  font-size: 1.2rem;
+  line-height: 1;
+}
+
+.todo-conversation-popover.choice-popover {
+  position-area: block-end span-inline-start;
+  justify-self: end;
+  inline-size: max-content;
+  min-inline-size: 148px;
+  max-block-size: min(320px, 50vh);
+}
+
+.todo-conversation-popover button {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 9px;
+  border-radius: 5px;
+  text-align: start;
+}
+
+.todo-conversation-popover button:is(:hover, :focus-visible):not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.todo-conversation-history button {
+  padding-block: 7px;
+}
+
+.history-row-meta,
+.todo-history-banner > span,
+.todo-other-approval > span {
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+.todo-history-banner,
+.todo-other-approval {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+}
+
+.todo-history-banner {
+  padding-block-end: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.todo-history-banner > :last-child {
+  margin-inline-start: auto;
+}
+
+.todo-session-body .todo-stop {
+  display: grid;
+  place-items: center;
+  min-width: 30px;
+  min-height: 27px;
+  padding: 0;
+  flex: none;
+}
+
+.todo-stop > span {
+  width: 8px;
+  height: 8px;
+  border-radius: 1.5px;
+  background: currentColor;
 }
 
 .todo-session-body > .approval-card {
@@ -1512,7 +1581,6 @@ select {
   min-width: 0;
 }
 
-.todo-session-picker button,
 .todo-session-body .send-button {
   white-space: nowrap;
 }
@@ -1685,33 +1753,6 @@ select {
 
 .tool-event .err {
   color: var(--text-danger);
-}
-
-.inspector-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.inspector-actions button {
-  flex: 1;
-  min-height: 28px;
-  text-align: center;
-  padding: 4px 6px;
-  border-radius: 6px;
-  background: var(--panel-3);
-  color: var(--text-soft);
-  font-size: 0.92rem;
-  white-space: nowrap;
-}
-
-.inspector-actions button:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.inspector-actions button:not(:disabled):hover {
-  background: var(--panel-4);
 }
 
 .empty-state {
