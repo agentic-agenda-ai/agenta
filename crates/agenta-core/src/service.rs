@@ -171,6 +171,9 @@ pub async fn snapshot(
         todos: store.list_todos().await?,
         sessions: store.list_sessions().await?,
         inbox: store.list_inbox().await?,
+        routines: crate::routines::list(store).await?,
+        memories: crate::memory::all(store).await?,
+        pending_actions: crate::actions::list(store).await?,
         runtimes: runtimes.to_vec(),
         machines: machines.to_vec(),
         sources: Vec::new(),
@@ -282,11 +285,25 @@ fn set_todo_workspace(
 }
 
 pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo> {
+    let settings = store.settings("").await?;
+    let todo = build_todo(
+        params,
+        settings.default_group_id.as_deref(),
+        settings.default_agent_id.as_deref(),
+    )?;
+    store.save_todo(&todo).await?;
+    Ok(todo)
+}
+
+pub fn build_todo(
+    params: CreateTodoParams,
+    default_group_id: Option<&str>,
+    default_agent_id: Option<&str>,
+) -> Result<Todo> {
     let title = params.title.trim();
     if title.is_empty() {
         return Err(anyhow!("Todo 标题不能为空"));
     }
-    let settings = store.settings("").await?;
     let mut todo = Todo::new(title);
     todo.description = params.description.unwrap_or_default();
     todo.done_when = params.done_when.unwrap_or_default();
@@ -298,13 +315,13 @@ pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo
         if todo.status == TodoStatus::Unscheduled || params.assignee_agent_id.is_some() {
             None
         } else {
-            settings.default_group_id.clone()
+            default_group_id.map(str::to_owned)
         }
     });
     todo.assignee_is_explicit = params.assignee_agent_id.is_some();
     todo.assignee_agent_id = params.assignee_agent_id.or_else(|| {
         if todo.group_id.is_none() && todo.status != TodoStatus::Unscheduled {
-            settings.default_agent_id.clone()
+            default_agent_id.map(str::to_owned)
         } else {
             None
         }
@@ -316,7 +333,6 @@ pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo
     if todo.status == TodoStatus::NeedsMe && todo.needs_me_reason.is_none() {
         todo.needs_me_reason = Some("等你处理".to_string());
     }
-    store.save_todo(&todo).await?;
     Ok(todo)
 }
 
@@ -579,14 +595,20 @@ pub fn triage(
 }
 
 pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Result<InboxItem> {
-    let mut item = store
-        .get_inbox(&params.id)
+    // Read after acquiring the writer lock so a tick or a second conversion
+    // cannot act on the same stale copy of the inbox item.
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut item: InboxItem = Store::get_on(&mut *tx, "inbox", &params.id)
         .await?
         .ok_or_else(|| anyhow!("收件箱条目不存在：{}", params.id))?;
     item.archived |= item.status == InboxStatus::Archived;
+    let awaiting_triage = matches!(
+        item.status,
+        InboxStatus::Unread | InboxStatus::Read | InboxStatus::Snoozed
+    );
     match params.action.as_str() {
         "read" | "unread" => {
-            if !matches!(item.status, InboxStatus::Unread | InboxStatus::Read) {
+            if !awaiting_triage {
                 return Ok(item);
             }
             item.status = if params.action == "read" {
@@ -595,10 +617,23 @@ pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Res
                 InboxStatus::Unread
             };
         }
+        "unsnooze" => {
+            if item.status != InboxStatus::Snoozed || item.archived {
+                return Ok(item);
+            }
+            item.status = InboxStatus::Unread;
+        }
         "archive" => {
             item.archived = true;
+            if item.status == InboxStatus::Snoozed {
+                item.status = InboxStatus::Read;
+            }
         }
         "restore" => {
+            // Older clients could archive a snoozed item with its timer unset.
+            if item.archived && item.status == InboxStatus::Snoozed {
+                item.status = InboxStatus::Read;
+            }
             item.archived = false;
             if item.status == InboxStatus::Archived {
                 item.status = if item.todo_id.is_some() {
@@ -607,6 +642,9 @@ pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Res
                     InboxStatus::Read
                 };
             }
+        }
+        "todo" if item.status == InboxStatus::Snoozed && item.todo_id.is_some() => {
+            item.status = InboxStatus::Converted;
         }
         "todo" => {
             if item.todo_id.is_some() || item.status == InboxStatus::Converted {
@@ -617,14 +655,14 @@ pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Res
             todo.source = Some(item.source.clone());
             todo.priority = params.priority.unwrap_or(Priority::Medium);
             todo.quadrant = params.quadrant.unwrap_or(Quadrant::NotUrgentImportant);
-            todo.group_id = params.group_id.clone().or_else(|| {
+            todo.group_id = params.group_id.or_else(|| {
                 item.suggestion
                     .as_ref()
                     .and_then(|suggestion| suggestion.group_id.clone())
             });
             todo.workspace_ids = item.workspace_id.clone().into_iter().collect();
             todo.status = TodoStatus::Ready;
-            store.save_todo(&todo).await?;
+            Store::save_todo_on(&mut tx, &todo).await?;
             item.status = InboxStatus::Converted;
             item.todo_id = Some(todo.id);
         }
@@ -632,11 +670,24 @@ pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Res
             item.status = InboxStatus::Replied;
         }
         "snooze" => {
+            if item.archived || !awaiting_triage {
+                return Ok(item);
+            }
+            item.snooze_until = Some(
+                params
+                    .snooze_until
+                    .or(item.snooze_until)
+                    .unwrap_or_else(|| Utc::now() + Duration::hours(1)),
+            );
             item.status = InboxStatus::Snoozed;
         }
         other => return Err(anyhow!("未知的收件箱动作：{other}")),
     }
-    store.save_inbox(&item).await?;
+    if item.status != InboxStatus::Snoozed {
+        item.snooze_until = None;
+    }
+    Store::save_inbox_on(&mut tx, &item).await?;
+    tx.commit().await?;
     Ok(item)
 }
 
@@ -758,6 +809,7 @@ pub async fn seed_demo(store: &Store) -> Result<()> {
         sender: Some("王五".to_string()),
         received_at: now - Duration::minutes(24),
         status: InboxStatus::Unread,
+        snooze_until: None,
         archived: false,
         suggestion: Some(TriageSuggestion {
             action: TriageAction::Reply,
@@ -787,6 +839,7 @@ pub async fn seed_demo(store: &Store) -> Result<()> {
         sender: Some("张三".to_string()),
         received_at: now - Duration::hours(2),
         status: InboxStatus::Unread,
+        snooze_until: None,
         archived: false,
         suggestion: Some(TriageSuggestion {
             action: TriageAction::Todo,
@@ -864,6 +917,7 @@ mod tests {
             runtime: RuntimeKind::Fake,
             model: "fake-smart".to_string(),
             effort: Effort::Medium,
+            reasoning_effort: None,
             codex_options: None,
             acp_options: None,
             status: SessionStatus::WaitingInput,
@@ -914,6 +968,7 @@ mod tests {
             sender: None,
             received_at: Utc::now(),
             status: InboxStatus::Unread,
+            snooze_until: None,
             archived: false,
             suggestion: None,
             todo_id: None,
@@ -929,6 +984,7 @@ mod tests {
                 priority: None,
                 quadrant: None,
                 reply: None,
+                snooze_until: None,
             },
         )
         .await
@@ -984,6 +1040,7 @@ mod tests {
             runtime: RuntimeKind::Codex,
             model: "gpt-test".to_string(),
             effort: Effort::Medium,
+            reasoning_effort: None,
             codex_options: None,
             acp_options: None,
             status,

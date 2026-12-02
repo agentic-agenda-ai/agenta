@@ -5,11 +5,14 @@ import type { Group } from "./Group";
 import type { InboxItem } from "./InboxItem";
 import type { Machine } from "./Machine";
 import type { Membership } from "./Membership";
+import type { Memory } from "./Memory";
+import type { PendingAction } from "./PendingAction";
 import type { RouterRole } from "./RouterRole";
+import type { Routine } from "./Routine";
 import type { RuntimeInfo } from "./RuntimeInfo";
 import type { Session } from "./Session";
 import type { SourceInfo } from "./SourceInfo";
 import type { Todo } from "./Todo";
 import type { Workspace } from "./Workspace";
 
-export type Bootstrap = { settings: AppSettings, agents: Array<Agent>, groups: Array<Group>, memberships: Array<Membership>, router: RouterRole | null, workspaces: Array<Workspace>, todos: Array<Todo>, sessions: Array<Session>, inbox: Array<InboxItem>, runtimes: Array<RuntimeInfo>, machines: Array<Machine>, sources: Array<SourceInfo>, appVersion: string, home: string, };
+export type Bootstrap = { settings: AppSettings, agents: Array<Agent>, groups: Array<Group>, memberships: Array<Membership>, router: RouterRole | null, workspaces: Array<Workspace>, todos: Array<Todo>, sessions: Array<Session>, inbox: Array<InboxItem>, routines: Array<Routine>, memories: Array<Memory>, pendingActions: Array<PendingAction>, runtimes: Array<RuntimeInfo>, machines: Array<Machine>, sources: Array<SourceInfo>, appVersion: string, home: string, };

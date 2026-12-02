@@ -587,6 +587,21 @@ ipcMain.handle("agenta:open-session-file", async (_event, sessionId, requestedPa
   }
   if (await shell.openPath(target)) throw new Error(text("文件不可用"));
 });
+ipcMain.handle("agenta:inspect-local-path", async (_event, target) => {
+  if (typeof target !== "string" || !target.trim()) return null;
+  try {
+    const stat = await fs.promises.stat(target);
+    return {
+      exists: true,
+      isDirectory: stat.isDirectory(),
+      isFile: stat.isFile(),
+      name: path.basename(target),
+      path: target,
+    };
+  } catch {
+    return null;
+  }
+});
 ipcMain.handle("agenta:pick-directory", async () => {
   const result = await dialog.showOpenDialog(mainWindow || captureWindow, {
     properties: ["openDirectory", "createDirectory"],

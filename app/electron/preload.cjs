@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("agenta", {
   getPort: () => ipcRenderer.invoke("agenta:port"),
@@ -27,6 +27,8 @@ contextBridge.exposeInMainWorld("agenta", {
   openPath: (target) => ipcRenderer.invoke("agenta:open-path", target),
   listSessionFiles: (sessionId, directory) => ipcRenderer.invoke("agenta:list-session-files", sessionId, directory),
   openSessionFile: (sessionId, target) => ipcRenderer.invoke("agenta:open-session-file", sessionId, target),
+  getPathForFile: (file) => (typeof webUtils?.getPathForFile === "function" ? webUtils.getPathForFile(file) : ""),
+  inspectLocalPath: (target) => ipcRenderer.invoke("agenta:inspect-local-path", target),
   pickDirectory: () => ipcRenderer.invoke("agenta:pick-directory"),
   onCaptureFocus: (callback) => {
     const listener = () => callback();

@@ -22,6 +22,9 @@ pub struct RuntimeContext {
     pub cwd: String,
     pub codex_source_home: PathBuf,
     pub agenta_home: PathBuf,
+    /// The Agent tools bridge. Absent when the binary is not installed, in
+    /// which case the runtime starts without the Agenta MCP server.
+    pub mcp: Option<McpBridge>,
     /// Provider-native conversation id to resume, when one was persisted.
     pub resume_session_id: Option<String>,
     /// Only a brand-new Agenta session gets the Todo prompt. Restarts and
@@ -34,9 +37,33 @@ pub struct RuntimeContext {
     /// An explicit ACP model override must be accepted before the first prompt.
     pub require_acp_model: bool,
     pub acp_options: Vec<AcpOptionSelection>,
+    pub effort_override: Option<String>,
     pub history_context: Option<String>,
+    /// Background prepended to the first user message: durable memory plus a
+    /// short note about the Agent tools. Never replayed on resume.
+    pub context_notes: Option<String>,
     pub permission_mode: Option<String>,
     pub codex_options: Option<CodexTurnOptions>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpBridge {
+    pub command: PathBuf,
+    pub port: u16,
+}
+
+impl McpBridge {
+    /// The daemon injects the session identity; the Agent never supplies it.
+    pub fn env(&self, ctx: &RuntimeContext) -> Vec<(String, String)> {
+        vec![
+            (
+                "AGENTA_HOME".to_string(),
+                ctx.agenta_home.to_string_lossy().into_owned(),
+            ),
+            ("AGENTA_SESSION_ID".to_string(), ctx.session_id.clone()),
+            ("AGENTA_PORT".to_string(), self.port.to_string()),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +95,10 @@ pub enum RuntimeCommand {
     ConfigureAcpOption {
         config_id: String,
         value: String,
+        reply: oneshot::Sender<Result<acp::AcpOptionConfirmation>>,
+    },
+    ConfigureAcpEffort {
+        effort: String,
         reply: oneshot::Sender<Result<acp::AcpOptionConfirmation>>,
     },
     AnswerQuestion {
@@ -308,6 +339,22 @@ impl RuntimeManager {
         acknowledgement.await.map_err(|_| anyhow!("会话已结束，未收到 ACP 选项变更的确认"))?
     }
 
+    pub async fn configure_acp_effort(
+        &self,
+        session_id: &str,
+        effort: String,
+    ) -> Result<acp::AcpOptionConfirmation> {
+        let (reply, acknowledgement) = oneshot::channel();
+        self.command(
+            session_id,
+            RuntimeCommand::ConfigureAcpEffort { effort, reply },
+        )
+        .await?;
+        acknowledgement
+            .await
+            .map_err(|_| anyhow!("会话已结束，未收到 ACP 思考强度变更的确认"))?
+    }
+
     pub async fn stop(&self, session_id: &str) -> Result<()> {
         let handle = self.sessions.write().await.remove(session_id);
         if let Some(handle) = handle {
@@ -487,6 +534,18 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
     }
     prompt.push_str("\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。");
     prompt
+}
+
+/// Tells the model which Agenta tools exist and when to reach for them. The
+/// MCP server also publishes schemas, but a model that never looks at its tool
+/// list still needs to know that time and memory are available.
+pub fn agent_tools_hint() -> &'static str {
+    "Agenta 工具（MCP，服务名 agenta）：\n\
+     - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前 Todo 安排一次自动跟进；到点会唤醒这段对话。同一 Todo 只保留一个跟进，再次调用会替换。\n\
+     - cancel_followup：不再需要跟进时取消。\n\
+     - remember / recall：把已验证的结论写进长期记忆，或检索此前会话写下的结论。接手 Todo 前先 recall。\n\
+     - request_approval：回复飞书、把 Todo 标记完成这类外部写入，必须先请求用户批准；批准后由 Agenta 执行，并把结果告诉你。\n\
+     不要用 sleep 或轮询等待；用 schedule_followup。"
 }
 
 /// A status event carrying the provider-native conversation id. It has no

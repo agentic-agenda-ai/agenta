@@ -4,6 +4,9 @@ import type { AppSettings } from "./AppSettings";
 import type { Bootstrap } from "./Bootstrap";
 import type { Group } from "./Group";
 import type { InboxItem } from "./InboxItem";
+import type { Memory } from "./Memory";
+import type { PendingAction } from "./PendingAction";
+import type { Routine } from "./Routine";
 import type { RuntimeInfo } from "./RuntimeInfo";
 import type { Session } from "./Session";
 import type { SessionEvent } from "./SessionEvent";
@@ -11,4 +14,4 @@ import type { SourceInfo } from "./SourceInfo";
 import type { Todo } from "./Todo";
 import type { Workspace } from "./Workspace";
 
-export type ServerEvent = { "type": "bootstrap", bootstrap: Bootstrap, } | { "type": "todoUpserted", todo: Todo, } | { "type": "todoRemoved", id: string, } | { "type": "sessionUpserted", session: Session, } | { "type": "sessionEvent", event: SessionEvent, } | { "type": "conversationQueueChanged", sessionId: string, } | { "type": "inboxUpserted", item: InboxItem, } | { "type": "agentUpserted", agent: Agent, } | { "type": "groupUpserted", group: Group, } | { "type": "workspaceUpserted", workspace: Workspace, } | { "type": "runtimes", runtimes: Array<RuntimeInfo>, } | { "type": "sources", sources: Array<SourceInfo>, } | { "type": "larkSetupChanged", id: string, } | { "type": "settingsUpdated", settings: AppSettings, } | { "type": "toast", level: string, message: string, };
+export type ServerEvent = { "type": "bootstrap", bootstrap: Bootstrap, } | { "type": "todoUpserted", todo: Todo, } | { "type": "todoRemoved", id: string, } | { "type": "sessionUpserted", session: Session, } | { "type": "sessionEvent", event: SessionEvent, } | { "type": "conversationQueueChanged", sessionId: string, } | { "type": "inboxUpserted", item: InboxItem, } | { "type": "routineUpserted", routine: Routine, } | { "type": "routineRemoved", id: string, } | { "type": "memoryUpserted", memory: Memory, } | { "type": "memoryRemoved", id: string, } | { "type": "pendingActionUpserted", action: PendingAction, } | { "type": "agentUpserted", agent: Agent, } | { "type": "groupUpserted", group: Group, } | { "type": "workspaceUpserted", workspace: Workspace, } | { "type": "runtimes", runtimes: Array<RuntimeInfo>, } | { "type": "sources", sources: Array<SourceInfo>, } | { "type": "larkSetupChanged", id: string, } | { "type": "settingsUpdated", settings: AppSettings, } | { "type": "toast", level: string, message: string, };

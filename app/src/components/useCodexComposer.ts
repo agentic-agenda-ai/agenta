@@ -28,29 +28,36 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const remembered = (scope && readChoicePreferences<CodexTurnOptions>(projectKey))
     || readChoicePreferences<CodexTurnOptions>(recentKey);
   const defaultModel = models.find((model) => model.id === remembered?.model);
+  const rememberedPermission = remembered?.permissionMode === "on-request" || remembered?.permissionMode === "never"
+    ? remembered.permissionMode : undefined;
   const options = (current ? current.codexOptions : draft?.key === draftKey ? draft.options
     : defaultModel ? {
       model: defaultModel.id, fast: defaultModel.codexFast ? remembered?.fast : undefined,
       reasoningEffort: defaultModel.efforts.includes(remembered?.reasoningEffort ?? "") ? remembered?.reasoningEffort : undefined,
-    } : undefined) ?? {};
+      permissionMode: rememberedPermission,
+    } : rememberedPermission ? { permissionMode: rememberedPermission } : undefined) ?? {};
 
   function remember(next: CodexTurnOptions) {
-    const { model, reasoningEffort, fast } = next;
-    writeChoicePreferences(recentKey, { model, reasoningEffort, fast });
+    const prev = readChoicePreferences<CodexTurnOptions>(recentKey);
+    const model = next.model ?? prev?.model;
+    const reasoningEffort = next.reasoningEffort ?? prev?.reasoningEffort;
+    const fast = next.fast ?? prev?.fast;
+    const permissionMode = next.permissionMode ?? prev?.permissionMode;
+    writeChoicePreferences(recentKey, { model, reasoningEffort, fast, permissionMode });
   }
 
   async function update(next: CodexTurnOptions) {
     if (lock.current) return false;
     if (!session) {
       setDraft({ key: draftKey, options: next });
-      if (next.model) remember(next);
+      if (next.model || next.reasoningEffort || next.fast !== undefined || next.permissionMode) remember(next);
       return true;
     }
     lock.current = true;
     setSaving(true);
     try {
       setSaved(await rpc<Session>("session.configureCodex", { sessionId: session.id, options: next }));
-      if (next.model) remember(next);
+      if (next.model || next.reasoningEffort || next.fast !== undefined || next.permissionMode) remember(next);
       return true;
     } catch {
       return false;

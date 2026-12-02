@@ -2039,6 +2039,21 @@ select {
   background: linear-gradient(90deg, currentColor 50%, transparent 50%);
 }
 
+.side-icon[data-icon="schedule"]::before {
+  inset: 1px;
+  border: 1.4px solid currentColor;
+  border-radius: 50%;
+}
+
+.side-icon[data-icon="schedule"]::after {
+  top: 4px;
+  left: 7px;
+  width: 3px;
+  height: 4px;
+  border: solid currentColor;
+  border-width: 0 0 1.4px 1.4px;
+}
+
 .side-icon[data-icon="agent"]::before {
   inset: 4px 2px 2px;
   border: 1.4px solid currentColor;
@@ -3324,6 +3339,11 @@ label.field-label {
   grid-template-columns: minmax(0, 1fr) 6.5rem;
 }
 
+.inbox-item .inbox-row-meta.snooze-time {
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px;
+}
+
 .inbox-outcome,
 .inbox-row-time {
   overflow: hidden;
@@ -3482,14 +3502,14 @@ label.field-label {
   border-bottom: 1px solid currentColor;
 }
 
-.inbox-action-icon[data-action="unread"] {
+.inbox-action-icon:is([data-action="unread"], [data-action="unsnooze"]) {
   height: 11px;
   border: 1px solid currentColor;
   border-radius: 2px;
   overflow: hidden;
 }
 
-.inbox-action-icon[data-action="unread"]::after {
+.inbox-action-icon:is([data-action="unread"], [data-action="unsnooze"])::after {
   content: "";
   position: absolute;
   top: -5px;
@@ -4004,6 +4024,31 @@ label.field-label {
   overflow-wrap: anywhere;
 }
 
+.routine-row-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding-block: 2px;
+  overflow-wrap: anywhere;
+}
+
+.routine-form {
+  display: grid;
+  gap: 12px;
+}
+
+.routine-form > p {
+  margin: 0;
+}
+
+.routine-prompt {
+  white-space: pre-wrap;
+}
+
+.routine-error {
+  color: var(--text-danger);
+}
+
 .settings-row-meta,
 .settings-detail-text,
 .settings-empty {
@@ -4336,4 +4381,137 @@ label.field-label {
 
 .bot-advanced > div {
   margin-top: 10px;
+}
+
+/* Durable approvals and cross-session memory. */
+.todo-approvals {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  margin-block-end: 10px;
+}
+
+.approval-card {
+  padding: 12px 14px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+}
+
+.approval-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.approval-kind {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.approval-detail {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+  white-space: pre-wrap;
+}
+
+.approval-payload {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  background: var(--panel-2);
+  border-inline-start: 3px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.9rem;
+  white-space: pre-wrap;
+}
+
+.approval-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-block-start: 10px;
+}
+
+.approval-actions .settings-row-meta {
+  margin-inline-end: auto;
+}
+
+.approval-history {
+  padding: 8px 14px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.approval-history > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.approval-resolved {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding-block: 6px;
+  border-block-start: 1px solid var(--border);
+  font-size: 0.88rem;
+}
+
+.memory-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-block-end: 8px;
+}
+
+.memory-composer textarea {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font: inherit;
+  font-size: 0.92rem;
+  resize: vertical;
+}
+
+.memory-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 9px;
+  border-block-start: 1px solid var(--border);
+}
+
+.memory-row:first-child {
+  border-block-start: none;
+}
+
+.memory-copy {
+  flex: 1;
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-size: 0.92rem;
+  white-space: pre-wrap;
+}
+
+.memory-group {
+  margin-block-start: 10px;
+}
+
+.memory-group > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.86rem;
+  margin-block-end: 6px;
 }

@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  decodeModelIdentity,
+  loadFavoriteModels,
+  normalizeEffort,
+  pickEffortForModel,
+  resolveRuntimeModels,
+  saveFavoriteModels,
+  toggleFavoriteModel,
+} from "../src/lib/model-favorites.ts";
+
+const sampleRuntimes = [
+  {
+    kind: "codex",
+    name: "Codex",
+    available: true,
+    loggedIn: true,
+    adapterReady: true,
+    path: "/opt/homebrew/bin/codex",
+    version: "1.0",
+    detail: "",
+    capabilities: { streaming: true, approvals: true, interrupt: true, resume: true, plan: true, mcp: true, images: true },
+    models: [
+      { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", description: "", isDefault: true, efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "low", codexFast: true },
+      { id: "gpt-6.2-astra", name: "GPT-6.2-Astra", description: "", isDefault: false, efforts: ["low", "medium", "high"], defaultEffort: "medium", codexFast: true },
+    ],
+  },
+  {
+    kind: "antigravity",
+    name: "Antigravity",
+    available: true,
+    loggedIn: true,
+    adapterReady: true,
+    path: "/usr/local/bin/antigravity",
+    version: "1.0",
+    detail: "",
+    capabilities: { streaming: true, approvals: true, interrupt: true, resume: true, plan: false, mcp: true, images: true },
+    models: [
+      { id: "gemini-4-neon", name: "Gemini 4 Neon", description: "", isDefault: true, efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high", codexFast: false },
+      { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", description: "", isDefault: false, efforts: [], defaultEffort: null, codexFast: false },
+    ],
+  },
+  {
+    kind: "dsh",
+    name: "DeepSeek Harness",
+    available: true,
+    loggedIn: true,
+    adapterReady: true,
+    path: "/usr/local/bin/dsh",
+    version: "1.0",
+    detail: "",
+    capabilities: { streaming: true, approvals: true, interrupt: true, resume: true, plan: false, mcp: false, images: false },
+    models: [
+      { id: '["aicolate","deepseek-ai/deepseek-v41-flash-1017-online"]', name: "maas-4.1-flash", description: "", isDefault: true, efforts: ["max"], defaultEffort: "", codexFast: false },
+    ],
+  },
+  {
+    kind: "fake",
+    name: "Fake Agent",
+    available: false,
+    loggedIn: true,
+    adapterReady: false,
+    path: null,
+    version: "0.1",
+    detail: "",
+    capabilities: { streaming: true, approvals: true, interrupt: true, resume: false, plan: true, mcp: true, images: false },
+    models: [
+      { id: "fake-smart", name: "Fake Smart", description: "", isDefault: true, efforts: ["low", "medium", "high"], defaultEffort: null, codexFast: false },
+    ],
+  },
+];
+
+test("resolveRuntimeModels merges runtimes, formats Aicolate DSH labels, and includes Fake", () => {
+  const models = resolveRuntimeModels(sampleRuntimes, "antigravity", [
+    { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
+  ]);
+  assert.equal(models.length, 7);
+  const dsh = models.find((m) => m.runtime === "dsh");
+  assert.equal(dsh?.name, "DeepSeek-V4.1-Flash");
+  assert.equal(dsh?.provider, "aicolate");
+  assert.equal(dsh?.defaultEffort, undefined);
+  assert.ok(models.some((m) => m.runtime === "fake" && m.id === "fake-smart"));
+  assert.ok(models.some((m) => m.runtime === "antigravity" && m.id === "claude-opus-5-5"));
+  assert.deepEqual(decodeModelIdentity("dsh", '["deepseek-account","deepseek-v4-pro"]'), {
+    provider: "deepseek-account",
+    model: "deepseek-v4-pro",
+  });
+});
+
+test("pickEffortForModel respects preferred, falls back to defaultEffort, then first effort", () => {
+  assert.equal(normalizeEffort("  "), undefined);
+  const codex = { efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium" };
+  assert.equal(pickEffortForModel(codex, "xhigh"), "xhigh");
+  assert.equal(pickEffortForModel(codex, "ultra"), "medium");
+  assert.equal(pickEffortForModel({ efforts: ["max"], defaultEffort: "" }, "low"), "max");
+  assert.equal(pickEffortForModel({ efforts: [], defaultEffort: undefined }, "high"), undefined);
+});
+
+test("favorite models seed, toggle, filter unavailable entries, and persist in storage", () => {
+  const models = resolveRuntimeModels(sampleRuntimes);
+  const store = new Map();
+  const storage = {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, value),
+  };
+  const seeded = loadFavoriteModels(models, storage);
+  assert.ok(seeded.some((entry) => entry.runtime === "codex" && entry.modelId === "gpt-6.2-sol"));
+  assert.ok(seeded.some((entry) => entry.runtime === "antigravity"));
+  assert.ok(seeded.some((entry) => entry.runtime === "dsh"));
+
+  const toggledOff = toggleFavoriteModel(seeded, { runtime: "codex", modelId: "gpt-6.2-sol" });
+  assert.equal(toggledOff.some((entry) => entry.modelId === "gpt-6.2-sol"), false);
+
+  const toggledOn = toggleFavoriteModel(toggledOff, { runtime: "fake", modelId: "fake-smart" });
+  saveFavoriteModels(toggledOn, storage);
+  const reloaded = loadFavoriteModels(models, storage);
+  assert.deepEqual(reloaded, toggledOn);
+});

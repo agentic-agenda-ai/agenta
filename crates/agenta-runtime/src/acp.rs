@@ -433,8 +433,25 @@ struct AcpCapabilities {
     auth_methods: Vec<String>,
 }
 
-fn capabilities_from_init(init: &Value) -> AcpCapabilities {
-    let auth_methods = init
+/// ACP requires stdio MCP servers, which is exactly what the bridge is.
+fn mcp_servers(ctx: &RuntimeContext) -> Value {
+    let Some(mcp) = &ctx.mcp else {
+        return json!([]);
+    };
+    let env = mcp
+        .env(ctx)
+        .into_iter()
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect::<Vec<_>>();
+    json!([{
+        "name": "agenta",
+        "command": mcp.command.to_string_lossy(),
+        "args": [],
+        "env": env,
+    }])
+}
+
+fn capabilities_from_init(init: &Value) -> AcpCapabilities {    let auth_methods = init
         .get("authMethods")
         .and_then(Value::as_array)
         .map(|methods| {
@@ -761,7 +778,9 @@ fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, Vec<String>)
     let default_effort = config_options
         .iter()
         .find(|option| is_effort_option(option))
-        .and_then(|option| option["currentValue"].as_str());
+        .and_then(|option| option["currentValue"].as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     for model in &mut models {
         model.efforts = efforts.clone();
         model.default_effort = default_effort.map(str::to_owned);
@@ -1492,6 +1511,27 @@ impl AcpClient {
         self.drain_updates(msg_rx, tx, ctx).await?;
         self.ensure_configurable()?;
         self.set_option(msg_rx, config_id, value, tx, ctx).await
+    }
+
+    async fn configure_effort(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        wanted: &str,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+    ) -> Result<AcpOptionConfirmation> {
+        self.drain_updates(msg_rx, tx, ctx).await?;
+        self.ensure_configurable()?;
+        let option = self
+            .composer
+            .selectors()
+            .find(|(option, _)| is_effort_option(option))
+            .map(|(option, _)| option.clone())
+            .ok_or_else(|| anyhow!("当前 ACP 会话未提供思考强度选项"))?;
+        let config_id = option["id"].as_str().unwrap_or_default().to_owned();
+        let value = choose_option(&option, wanted)
+            .ok_or_else(|| anyhow!("当前 ACP 会话不支持所选思考强度"))?;
+        self.set_option(msg_rx, &config_id, &value, tx, ctx).await
     }
 
     async fn handle_message(
@@ -2281,7 +2321,7 @@ async fn open_new_acp_session(
         .request_until(
             msg_rx,
             "session/new",
-            json!({"cwd": ctx.cwd, "mcpServers": []}),
+            json!({"cwd": ctx.cwd, "mcpServers": mcp_servers(ctx)}),
             tx,
             ctx,
         )
@@ -2342,7 +2382,17 @@ async fn configure_session(
             .iter()
             .any(|selection| effort["id"] == selection.config_id)
         {
-            set_default_option(client, msg_rx, &effort, ctx.agent.effort.as_str(), tx, ctx).await;
+            set_default_option(
+                client,
+                msg_rx,
+                &effort,
+                ctx.effort_override
+                    .as_deref()
+                    .unwrap_or(ctx.agent.effort.as_str()),
+                tx,
+                ctx,
+            )
+            .await;
         }
     }
     for selection in &ctx.acp_options {
@@ -2618,7 +2668,13 @@ pub async fn run(
         pending_prompt_id: None,
         pending_queued_message: None,
         history_context: if ctx.resume_session_id.is_none() {
-            ctx.history_context.take()
+            // Memory belongs to the first message of a new session; a resumed
+            // provider session already has its own transcript.
+            match (ctx.context_notes.take(), ctx.history_context.take()) {
+                (Some(notes), Some(history)) => Some(format!("{notes}\n\n{history}")),
+                (Some(notes), None) => Some(notes),
+                (None, history) => history,
+            }
         } else {
             None
         },
@@ -2639,7 +2695,8 @@ pub async fn run(
     let resume_id = ctx.resume_session_id.clone();
     let (session_result, resumed) = match resume_id.as_deref() {
         Some(native_id) if capabilities.resume || capabilities.load_session => {
-            let params = json!({"sessionId": native_id, "cwd": ctx.cwd, "mcpServers": []});
+            let params =
+                json!({"sessionId": native_id, "cwd": ctx.cwd, "mcpServers": mcp_servers(&ctx)});
             let mut restored = if capabilities.resume {
                 client
                     .request_until(&mut msg_rx, "session/resume", params.clone(), &tx, &ctx)
@@ -2814,6 +2871,10 @@ pub async fn run(
                         let result = client.configure_option(&mut msg_rx, &config_id, &value, &tx, &ctx).await;
                         let _ = reply.send(result);
                     }
+                    RuntimeCommand::ConfigureAcpEffort { effort, reply } => {
+                        let result = client.configure_effort(&mut msg_rx, &effort, &tx, &ctx).await;
+                        let _ = reply.send(result);
+                    }
                     RuntimeCommand::AnswerQuestion { reply, .. } => {
                         let _ = reply.send(Err(anyhow!("此 ACP 会话没有结构化提问")));
                     }
@@ -2882,6 +2943,7 @@ mod tests {
 
     fn composer_context(cwd: PathBuf) -> RuntimeContext {
         RuntimeContext {
+            mcp: None,
             session_id: "agenta-session".into(),
             agent: agenta_protocol::Agent {
                 id: "agent".into(),
@@ -2912,7 +2974,9 @@ mod tests {
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
+            effort_override: None,
             history_context: None,
+            context_notes: None,
             codex_options: None,
             permission_mode: None,
         }

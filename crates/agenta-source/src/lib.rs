@@ -11,12 +11,14 @@ pub mod lark;
 
 use agenta_protocol::{SourceInfo, SourceKind};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SourceEvent {
     pub source: SourceKind,
     pub external_id: String,
@@ -30,10 +32,29 @@ pub struct SourceEvent {
     pub labels: Vec<String>,
     /// Workspace this source item belongs to (GitHub repo binding).
     pub workspace_id: Option<String>,
+    pub github_repo: Option<String>,
     pub bot_agent_id: Option<String>,
     pub profile: Option<String>,
     pub received_at: DateTime<Utc>,
     pub raw: Value,
+}
+
+/// An adapter may acknowledge the input only after the daemon has committed it.
+pub struct PendingSourceEvent {
+    pub event: SourceEvent,
+    pub persisted: oneshot::Sender<()>,
+}
+
+impl SourceEvent {
+    async fn persist(self, sink: &mpsc::UnboundedSender<PendingSourceEvent>) -> bool {
+        let (persisted, ack) = oneshot::channel();
+        sink.send(PendingSourceEvent {
+            event: self,
+            persisted,
+        })
+        .is_ok()
+            && ack.await.is_ok()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +90,7 @@ pub struct SourceManager {
 impl SourceManager {
     pub fn start(
         config: SourceConfig,
-        events: mpsc::UnboundedSender<SourceEvent>,
+        events: mpsc::UnboundedSender<PendingSourceEvent>,
         status: mpsc::UnboundedSender<SourceInfo>,
     ) -> Self {
         let (stop, _) = watch::channel(false);
@@ -147,9 +168,15 @@ impl SourceManager {
     /// shutdown (lark-cli exits on stdin EOF). Falls back to abort on timeout.
     pub async fn shutdown(mut self) {
         self.stop();
-        for handle in self.handles.drain(..) {
-            // On timeout the JoinHandle is dropped, which aborts the task.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await;
+        for mut handle in self.handles.drain(..) {
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                // The persistence worker still owns any event awaiting its ack.
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 }

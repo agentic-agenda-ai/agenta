@@ -216,7 +216,15 @@ async fn deliver(
             ensure_runtime_started(state, session).await?;
             crate::conversation_checkpoints::begin(state, session).await;
             let result = state.runtime_manager.send(
-                &session.id, entry.text, entry.attachments, entry.codex_options, Some(entry.id),
+                &session.id,
+                entry.text,
+                entry.attachments,
+                entry.codex_options.or_else(|| {
+                    (session.runtime == RuntimeKind::Codex)
+                        .then(|| session.codex_options.clone())
+                        .flatten()
+                }),
+                Some(entry.id),
             ).await.map_err(internal);
             if result.is_err() { crate::conversation_checkpoints::discard(&session.id); }
             result

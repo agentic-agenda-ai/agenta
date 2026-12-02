@@ -3,7 +3,7 @@ use agenta_core::Store;
 use agenta_node::WorktreeManager;
 use agenta_protocol::{Bootstrap, Machine, RuntimeInfo, ServerEvent, SourceInfo};
 use agenta_runtime::{detect_runtimes, RuntimeManager};
-use agenta_source::{github, LarkBotConfig, SourceConfig, SourceEvent, SourceManager};
+use agenta_source::{github, LarkBotConfig, PendingSourceEvent, SourceConfig, SourceManager};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,10 @@ pub struct AppState {
     pub store: Store,
     pub home: PathBuf,
     pub auth_token: String,
+    /// The port the daemon actually bound. Agent tools call back through it.
+    pub port: u16,
+    /// The `agenta-mcp` bridge handed to each runtime, when it is installed.
+    pub mcp_bin: Option<PathBuf>,
     pub codex_source_home: PathBuf,
     pub runtimes: Arc<RwLock<Vec<RuntimeInfo>>>,
     pub machines: Vec<Machine>,
@@ -28,13 +32,13 @@ pub struct AppState {
     pub lark_setup: Arc<crate::feishu::SetupManager>,
     pub lark_bindings: Arc<Mutex<()>>,
     pub source_manager: Arc<Mutex<Option<SourceManager>>>,
-    pub source_event_tx: mpsc::UnboundedSender<SourceEvent>,
+    pub source_event_tx: mpsc::UnboundedSender<PendingSourceEvent>,
     pub source_status_tx: mpsc::UnboundedSender<SourceInfo>,
     pub started_at: Instant,
 }
 
 impl AppState {
-    pub async fn new() -> Result<Self> {
+    pub async fn new(port: u16) -> Result<Self> {
         let home = agenta_home();
         tokio::fs::create_dir_all(&home)
             .await
@@ -78,6 +82,8 @@ impl AppState {
             store,
             home,
             auth_token,
+            port,
+            mcp_bin: resolve_mcp_bin(),
             codex_source_home,
             runtimes: Arc::new(RwLock::new(runtimes)),
             machines: vec![machine],
@@ -97,8 +103,8 @@ impl AppState {
         state.recover_sessions().await?;
         crate::conversation_queue::recover(&state).await?;
         tokio::spawn(crate::events::consume(state.clone(), event_rx));
-        tokio::spawn(crate::sources::consume_events(
-            state.clone(),
+        tokio::spawn(crate::sources::persist_events(
+            state.store.clone(),
             source_event_rx,
         ));
         tokio::spawn(crate::sources::consume_status(
@@ -236,6 +242,13 @@ impl AppState {
         let _ = self.broadcast_tx.send(event);
     }
 
+    pub fn mcp_bridge(&self) -> Option<agenta_runtime::McpBridge> {
+        self.mcp_bin.as_ref().map(|command| agenta_runtime::McpBridge {
+            command: command.clone(),
+            port: self.port,
+        })
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -260,6 +273,27 @@ pub fn find_cli(env: &str, name: &str) -> Option<PathBuf> {
 
 pub fn find_lark_cli() -> Option<PathBuf> {
     find_cli("AGENTA_LARK_CLI", "lark-cli")
+}
+
+/// The MCP bridge ships next to the daemon. Tests and packaged apps can point
+/// at it explicitly; a missing bridge only disables the Agent tools.
+fn resolve_mcp_bin() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("AGENTA_MCP_BIN") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+        tracing::warn!(path = %path.display(), "AGENTA_MCP_BIN does not exist");
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut dirs = vec![exe.parent()?.to_path_buf()];
+    // `cargo test` runs from target/debug/deps, one level below the binaries.
+    if let Some(parent) = exe.parent().and_then(Path::parent) {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join("agenta-mcp"))
+        .find(|candidate| candidate.is_file())
 }
 
 /// A per-daemon bearer token. It is written with mode 0600 so the Electron

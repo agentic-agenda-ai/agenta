@@ -1629,7 +1629,12 @@ fn apply_turn_options(
             .get("effort")
             .or_else(|| composer.get("effort"))
             .cloned()
-            .unwrap_or_else(|| json!(ctx.agent.effort.as_str()));
+            .unwrap_or_else(|| {
+                json!(ctx
+                    .effort_override
+                    .as_deref()
+                    .unwrap_or_else(|| ctx.agent.effort.as_str()))
+            });
         params["collaborationMode"] = json!({
             "mode": if plan_mode { "plan" } else { "default" },
             "settings": {
@@ -1650,6 +1655,7 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
         .unwrap_or(&ctx.agent.model);
     let effort = options
         .and_then(|options| options.reasoning_effort.as_deref())
+        .or(ctx.effort_override.as_deref())
         .unwrap_or_else(|| ctx.agent.effort.as_str());
     let sandbox = if ctx.agent.permissions.can_write {
         "workspace-write"
@@ -1731,12 +1737,17 @@ fn initial_message(ctx: &RuntimeContext) -> Option<String> {
         return None;
     }
     let text = ctx.initial_prompt.as_deref().unwrap_or_default();
-    if !text.trim().is_empty() || !ctx.initial_attachments.is_empty() {
-        return Some(text.to_owned());
-    }
-    ctx.todo
-        .as_ref()
-        .map(|todo| crate::manager::todo_prompt(todo, &ctx.cwd))
+    let prompt = if !text.trim().is_empty() || !ctx.initial_attachments.is_empty() {
+        text.to_owned()
+    } else {
+        ctx.todo
+            .as_ref()
+            .map(|todo| crate::manager::todo_prompt(todo, &ctx.cwd))?
+    };
+    Some(match &ctx.context_notes {
+        Some(notes) => format!("{notes}\n\n{prompt}"),
+        None => prompt,
+    })
 }
 
 fn approval_options() -> Vec<ApprovalOption> {
@@ -1828,6 +1839,24 @@ fn personal_skill_config(root: &Path, allowed: &[String]) -> Result<Option<Strin
     Ok((!denials.is_empty()).then(|| format!("skills.config=[{}]", denials.join(", "))))
 }
 
+/// Codex reads MCP servers from its own config. `-c` keeps the injected entry
+/// out of the user's `config.toml`, so a stale session cannot keep calling a
+/// daemon that has restarted on another port.
+fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
+    let env = mcp
+        .env(ctx)
+        .into_iter()
+        .map(|(name, value)| {
+            let value = serde_json::to_string(&value).unwrap_or_else(|_| "\"\"".to_string());
+            format!("{name} = {value}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let command = serde_json::to_string(&mcp.command.to_string_lossy())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    format!("mcp_servers.agenta={{ command = {command}, args = [], env = {{ {env} }} }}")
+}
+
 pub async fn run(
     ctx: RuntimeContext,
     mut cmd_rx: mpsc::Receiver<RuntimeCommand>,
@@ -1863,6 +1892,9 @@ pub async fn run(
     .await?;
     let mut command = Command::new(&codex_bin);
     command.arg("app-server");
+    if let Some(mcp) = &ctx.mcp {
+        command.args(["-c", &mcp_config(mcp, &ctx)]);
+    }
     if ctx.agent.skill_isolation {
         if let Some(home) = dirs::home_dir() {
             if let Some(config) =
@@ -2151,6 +2183,9 @@ pub async fn run(
                     RuntimeCommand::ConfigureAcpOption { reply, .. } => {
                         let _ = reply.send(Err(anyhow!("只有 ACP 会话支持此设置")));
                     }
+                    RuntimeCommand::ConfigureAcpEffort { reply, .. } => {
+                        let _ = reply.send(Err(anyhow!("只有 ACP 会话支持此思考强度配置")));
+                    }
                     RuntimeCommand::AnswerQuestion { request_id, answers, reply } => {
                         let result = client.answer_question(&request_id, answers, &tx, &session_id).await;
                         let _ = reply.send(result);
@@ -2223,6 +2258,7 @@ mod composer_tests {
 
     fn context(cwd: &Path) -> RuntimeContext {
         RuntimeContext {
+            mcp: None,
             session_id: "session".into(),
             agent: Agent {
                 id: "agent".into(),
@@ -2255,7 +2291,9 @@ mod composer_tests {
             codex_options: None,
             permission_mode: None,
             acp_options: Vec::new(),
+            effort_override: None,
             history_context: None,
+            context_notes: None,
         }
     }
 
@@ -2877,6 +2915,7 @@ mod composer_tests {
             reasoning_effort: Some("max".into()),
             plan_mode: Some(true),
             fast: Some(true),
+            permission_mode: None,
         };
         ctx.codex_options = Some(options.clone());
         assert_eq!(

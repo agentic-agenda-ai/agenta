@@ -7,3 +7,4 @@ dist/
 .DS_Store
 app/dist/
 app/dist-electron/
+__pycache__/

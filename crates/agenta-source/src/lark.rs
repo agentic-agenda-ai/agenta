@@ -1,4 +1,4 @@
-use crate::{sleep_or_stop, status, LarkBotConfig, SourceEvent};
+use crate::{sleep_or_stop, status, LarkBotConfig, PendingSourceEvent, SourceEvent};
 use agenta_protocol::{SourceInfo, SourceKind};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 pub async fn run_bot(
     bot: LarkBotConfig,
     cli: PathBuf,
-    events: mpsc::UnboundedSender<SourceEvent>,
+    events: mpsc::UnboundedSender<PendingSourceEvent>,
     status_tx: mpsc::UnboundedSender<SourceInfo>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -184,9 +184,14 @@ pub async fn run_bot(
                     match line {
                         Ok(Some(line)) => {
                             if let Some(event) = parse_event(&line, &bot) {
+                                let received_at = event.received_at;
+                                if !event.persist(&events).await {
+                                    shutdown(&mut child).await;
+                                    stderr_task.abort();
+                                    return;
+                                }
                                 event_count += 1;
-                                last_event_at = Some(event.received_at);
-                                let _ = events.send(event);
+                                last_event_at = Some(received_at);
                                 status(
                                     &status_tx,
                                     &id,
@@ -387,6 +392,7 @@ fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
         mentions,
         labels: Vec::new(),
         workspace_id: None,
+        github_repo: None,
         bot_agent_id: Some(bot.agent_id.clone()),
         profile: Some(bot.profile.clone()),
         received_at,
@@ -518,6 +524,25 @@ mod tests {
         let event = parse_event(line, &bot()).unwrap();
         assert_eq!(event.external_id, "om_2");
         assert_eq!(event.body, "hello");
+    }
+
+    #[tokio::test]
+    async fn adapter_only_accepts_a_durable_acknowledgement() {
+        let (sink, mut requests) = mpsc::unbounded_channel();
+        for committed in [false, true] {
+            let event =
+                parse_event(r#"{"message_id":"om_ack","sender_id":"ou_1"}"#, &bot()).unwrap();
+            let sink = sink.clone();
+            let pending = tokio::spawn(async move { event.persist(&sink).await });
+            let request = requests.recv().await.unwrap();
+            assert!(!pending.is_finished());
+            if committed {
+                request.persisted.send(()).unwrap();
+            } else {
+                drop(request);
+            }
+            assert_eq!(pending.await.unwrap(), committed);
+        }
     }
 
     #[test]

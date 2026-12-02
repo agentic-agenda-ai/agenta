@@ -31,6 +31,8 @@ async fn fixture() -> (AppState, Session) {
 
     let (runtime_tx, _) = mpsc::unbounded_channel();
     let state = AppState {
+        port: 0,
+        mcp_bin: None,
         store,
         auth_token: "test-token".into(),
         codex_source_home: home.join("codex-source"),
@@ -63,6 +65,7 @@ async fn fixture() -> (AppState, Session) {
         runtime: agent.runtime,
         model: agent.model,
         effort: agent.effort,
+        reasoning_effort: None,
         codex_options: None,
         acp_options: None,
         status: SessionStatus::WaitingInput,

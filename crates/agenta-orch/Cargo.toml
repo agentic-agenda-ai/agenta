@@ -10,6 +10,7 @@ agenta-core.workspace = true
 agenta-protocol.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

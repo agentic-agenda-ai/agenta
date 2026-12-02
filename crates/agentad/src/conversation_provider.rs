@@ -369,14 +369,18 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             cwd: cwd.to_string_lossy().into_owned(),
             codex_source_home: state.codex_source_home.clone(),
             agenta_home: state.home.clone(),
+            // A catalog probe must not spawn the Agent tools server.
+            mcp: None,
             resume_session_id: None,
             history_context: None,
+            context_notes: None,
             send_initial_prompt: false,
             initial_prompt: None,
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
             codex_options: None,
+            effort_override: None,
             permission_mode: None,
         };
         let mut data = acp::conversation_catalog(&ctx, &dir, PROBE_TIMEOUT).await?;
@@ -512,6 +516,19 @@ pub(crate) async fn configure_acp_option(
         }
         if let Some(model_id) = confirmed.model_id {
             session.model = model_id;
+        }
+        if crate::conversation_target::is_effort_config_id(&params.config_id) {
+            if let Some(selection) = confirmed
+                .selections
+                .iter()
+                .find(|selection| selection.config_id == params.config_id)
+            {
+                session.reasoning_effort = Some(selection.value.clone());
+                session.effort = crate::conversation_target::effort_bucket(
+                    &selection.value,
+                    session.effort,
+                );
+            }
         }
         let previous_options = session.acp_options.as_deref().unwrap_or_default();
         let selections: Vec<_> = confirmed

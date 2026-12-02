@@ -1,0 +1,672 @@
+use crate::{
+    conversation_queue,
+    rpc::{conflict, internal, invalid_params, not_found, validate_codex_options},
+    state::AppState,
+};
+use agenta_protocol::{
+    CodexTurnOptions, ConfigureSessionTargetParams, Effort, ModelInfo, RpcError, RuntimeInfo,
+    RuntimeKind, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
+};
+use chrono::Utc;
+use serde_json::{json, Value};
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) fn effort_bucket(effort: &str, fallback: Effort) -> Effort {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "low" => Effort::Low,
+        "medium" => Effort::Medium,
+        "high" | "xhigh" | "max" | "ultra" => Effort::High,
+        _ => fallback,
+    }
+}
+
+pub(crate) fn is_effort_config_id(id: &str) -> bool {
+    matches!(id, "reasoning_effort" | "effort" | "thought_level")
+}
+
+pub(crate) fn runtime_usable(info: &RuntimeInfo) -> bool {
+    info.kind == RuntimeKind::Fake || (info.available && info.adapter_ready)
+}
+
+pub(crate) fn normalize_effort(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn default_effort_for_model(
+    model: &ModelInfo,
+    preferred: Option<&str>,
+) -> Option<String> {
+    if model.efforts.is_empty() {
+        return None;
+    }
+    if let Some(preferred) = normalize_effort(preferred) {
+        if model.efforts.iter().any(|entry| entry == &preferred) {
+            return Some(preferred);
+        }
+    }
+    if let Some(default_effort) = normalize_effort(model.default_effort.as_deref()) {
+        if model.efforts.iter().any(|entry| entry == &default_effort) {
+            return Some(default_effort);
+        }
+    }
+    model.efforts.first().cloned()
+}
+
+pub(crate) fn fallback_default_model(runtime: RuntimeKind) -> &'static str {
+    match runtime {
+        RuntimeKind::Codex => "gpt-6.2-sol",
+        RuntimeKind::Dsh => "deepseek-v4.1-flash",
+        RuntimeKind::Antigravity => "gemini-pro",
+        RuntimeKind::Fake => "fake-smart",
+    }
+}
+
+pub(crate) fn model_display_name(
+    runtime: RuntimeKind,
+    model_id: &str,
+    catalog: Option<&ModelInfo>,
+) -> String {
+    if let Some(model) = catalog {
+        if !model.name.trim().is_empty() {
+            return model.name.clone();
+        }
+    }
+    if runtime == RuntimeKind::Dsh {
+        if let Ok([_, model]) = serde_json::from_str::<[String; 2]>(model_id) {
+            if !model.is_empty() {
+                return model;
+            }
+        }
+    }
+    model_id.to_owned()
+}
+
+pub(crate) fn effort_display_name(effort: &str) -> &str {
+    match effort {
+        "none" => "关闭",
+        "minimal" => "最低",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "很高",
+        "max" => "最高",
+        "ultra" => "超高",
+        other => other,
+    }
+}
+
+fn session_busy(session: &Session) -> bool {
+    session.pending_approval.is_some()
+        || session.turn_id.is_some()
+        || matches!(
+            session.status,
+            SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
+        )
+}
+
+fn validate_effort_for_model(
+    catalog_model: Option<&ModelInfo>,
+    requested: &str,
+) -> Result<(), RpcError> {
+    if let Some(model) = catalog_model {
+        if !model.efforts.is_empty() && !model.efforts.iter().any(|entry| entry == requested) {
+            return Err(invalid_params("这个模型不支持所选思考强度"));
+        }
+    }
+    Ok(())
+}
+
+fn strip_effort_acp_options(
+    options: Option<Vec<agenta_protocol::AcpOptionSelection>>,
+) -> Option<Vec<agenta_protocol::AcpOptionSelection>> {
+    let filtered: Vec<_> = options
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|selection| !is_effort_config_id(&selection.config_id))
+        .collect();
+    (!filtered.is_empty()).then_some(filtered)
+}
+
+pub(crate) async fn configure_target(
+    state: &AppState,
+    params: ConfigureSessionTargetParams,
+) -> Result<Session, RpcError> {
+    let initial = state
+        .store
+        .get_session(&params.session_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("会话不存在"))?;
+    if initial.status == SessionStatus::Archived {
+        return Err(conflict("会话已归档"));
+    }
+
+    let requested_agent_id = params
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let target_agent_id = requested_agent_id.unwrap_or(initial.agent_id.as_str());
+    let target_agent = state
+        .store
+        .get_agent(target_agent_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Agent 不存在"))?;
+
+    let mut target_membership_id = if target_agent.id == initial.agent_id {
+        initial.membership_id.clone()
+    } else {
+        None
+    };
+    if let Some(group_id) = initial.group_id.as_deref() {
+        let group = state
+            .store
+            .get_group(group_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| not_found("会话所属小组不存在"))?;
+        if let Some(workspace_id) = initial.workspace_id.as_deref() {
+            if !group.allows_workspace(workspace_id) {
+                return Err(conflict("小组无权访问此工作区"));
+            }
+        }
+        if target_agent.id != initial.agent_id {
+            let memberships = state.store.list_memberships().await.map_err(internal)?;
+            target_membership_id = memberships
+                .into_iter()
+                .find(|member| member.group_id == group_id && member.agent_id == target_agent.id)
+                .map(|member| member.id);
+        }
+    }
+
+    let target_runtime = params.runtime.unwrap_or(initial.runtime);
+    let requested_model = params
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+
+    let catalog_model = {
+        let runtimes = state.runtimes.read().await;
+        let runtime_info = runtimes.iter().find(|rt| rt.kind == target_runtime);
+        if let Some(rt) = runtime_info {
+            if !runtime_usable(rt) {
+                return Err(invalid_params("目标运行时当前不可用"));
+            }
+        }
+        let target_model_preview = if let Some(model) = requested_model.as_ref() {
+            if !matches!(target_runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity)
+                && (model != &initial.model || target_runtime != initial.runtime)
+            {
+                if let Some(rt) = runtime_info {
+                    if !rt.models.iter().any(|entry| entry.id == *model) {
+                        return Err(invalid_params("当前运行时没有这个模型"));
+                    }
+                }
+            }
+            model.clone()
+        } else if target_runtime != initial.runtime {
+            if target_agent.runtime == target_runtime && !target_agent.model.trim().is_empty() {
+                target_agent.model.clone()
+            } else {
+                runtime_info
+                    .and_then(|rt| {
+                        rt.models
+                            .iter()
+                            .find(|entry| entry.is_default)
+                            .or_else(|| rt.models.first())
+                            .map(|entry| entry.id.clone())
+                    })
+                    .unwrap_or_else(|| fallback_default_model(target_runtime).to_owned())
+            }
+        } else {
+            initial.model.clone()
+        };
+        let found = runtime_info.and_then(|rt| {
+            rt.models
+                .iter()
+                .find(|entry| entry.id == target_model_preview)
+                .cloned()
+        });
+        (target_model_preview, found)
+    };
+    let (target_model, catalog_model) = catalog_model;
+
+    let explicit_effort = normalize_effort(params.reasoning_effort.as_deref());
+    let target_reasoning_effort = if params.clear_reasoning_effort == Some(true) {
+        None
+    } else if let Some(ref requested) = explicit_effort {
+        validate_effort_for_model(catalog_model.as_ref(), requested)?;
+        Some(requested.clone())
+    } else if target_runtime != initial.runtime
+        || target_model != initial.model
+        || target_agent.id != initial.agent_id
+    {
+        if let Some(model) = catalog_model.as_ref() {
+            let preferred = if target_agent.id != initial.agent_id {
+                Some(target_agent.effort.as_str())
+            } else {
+                initial
+                    .reasoning_effort
+                    .as_deref()
+                    .or(Some(target_agent.effort.as_str()))
+            };
+            default_effort_for_model(model, preferred)
+        } else {
+            initial.reasoning_effort.clone()
+        }
+    } else {
+        initial.reasoning_effort.clone()
+    };
+
+    if params.fast == Some(true) {
+        if target_runtime != RuntimeKind::Codex {
+            return Err(invalid_params("只有 Codex 运行时支持快速模式"));
+        }
+        if let Some(model) = catalog_model.as_ref() {
+            if !model.codex_fast {
+                return Err(invalid_params("这个模型没有提供快速模式"));
+            }
+        }
+    }
+
+    let needs_handoff =
+        target_agent.id != initial.agent_id || target_runtime != initial.runtime;
+    let is_acp = matches!(target_runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
+
+    if !needs_handoff
+        && is_acp
+        && initial.native_session_id.is_some()
+        && state.runtime_manager.is_running(&initial.id).await
+    {
+        let state = state.clone();
+        let target_agent_id = target_agent.id.clone();
+        let target_model = target_model.clone();
+        let target_reasoning_effort = target_reasoning_effort.clone();
+        let explicit_effort_given = explicit_effort.is_some();
+        let clear_effort = params.clear_reasoning_effort == Some(true);
+        return tokio::spawn(async move {
+            let _model_update = state.acp_model_updates.lock().await;
+            let previous = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            if previous.status == SessionStatus::Archived {
+                return Err(conflict("会话已归档"));
+            }
+            if previous.agent_id != target_agent_id || previous.runtime != target_runtime {
+                return Err(conflict("会话配置已变更，请重试"));
+            }
+            if previous.native_session_id.is_none()
+                || !state.runtime_manager.is_running(&previous.id).await
+            {
+                return update_stopped_or_fake_locked(
+                    &state,
+                    &params.session_id,
+                    target_runtime,
+                    target_model,
+                    target_reasoning_effort,
+                    explicit_effort_given || clear_effort,
+                    target_agent.effort,
+                )
+                .await;
+            }
+            if !matches!(
+                previous.status,
+                SessionStatus::WaitingInput | SessionStatus::Interrupted
+            ) || previous.pending_approval.is_some()
+                || previous.turn_id.is_some()
+            {
+                return Err(conflict("请先结束当前回合并处理待审批请求"));
+            }
+            conversation_queue::ensure_no_delivery(&state, &previous.id).await?;
+            if target_model != previous.model {
+                state
+                    .runtime_manager
+                    .configure_acp_model(&previous.id, target_model.clone())
+                    .await
+                    .map_err(conflict)?;
+            }
+            if target_reasoning_effort != previous.reasoning_effort {
+                if let Some(eff) = target_reasoning_effort.as_deref() {
+                    let result = state
+                        .runtime_manager
+                        .configure_acp_effort(&previous.id, eff.to_owned())
+                        .await;
+                    if let Err(error) = result {
+                        if explicit_effort_given {
+                            return Err(conflict(error));
+                        }
+                        tracing::warn!(%error, session_id = %previous.id, "ACP session did not accept auto-adjusted effort");
+                    }
+                }
+            }
+
+            let _update = state.session_updates.lock().await;
+            let mut session = state
+                .store
+                .get_session(&previous.id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            if session.status == SessionStatus::Archived
+                || session.runtime != previous.runtime
+                || session.native_session_id != previous.native_session_id
+                || session.agent_id != previous.agent_id
+            {
+                return Err(conflict("ACP 会话已变更"));
+            }
+            session.model = target_model;
+            session.reasoning_effort = target_reasoning_effort;
+            if let Some(eff) = session.reasoning_effort.as_deref() {
+                session.effort = effort_bucket(eff, session.effort);
+            }
+            if explicit_effort_given || clear_effort {
+                session.acp_options = strip_effort_acp_options(session.acp_options);
+            }
+            session.updated_at = Utc::now();
+            state.store.save_session(&session).await.map_err(internal)?;
+            state.broadcast(ServerEvent::SessionUpserted {
+                session: session.clone(),
+            });
+            Ok(session)
+        })
+        .await
+        .map_err(internal)?;
+    }
+
+    if needs_handoff {
+        let _update = state.session_updates.lock().await;
+        let mut session = state
+            .store
+            .get_session(&params.session_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| not_found("会话不存在"))?;
+        if session.status == SessionStatus::Archived {
+            return Err(conflict("会话已归档"));
+        }
+        if session_busy(&session) {
+            return Err(conflict("请先结束当前回合并处理待审批请求"));
+        }
+        conversation_queue::ensure_no_delivery(state, &session.id).await?;
+        conversation_queue::pause(state, &session.id).await?;
+        state
+            .runtime_manager
+            .stop_for_history(&session.id)
+            .await
+            .map_err(internal)?;
+
+        let previous_agent_id = session.agent_id.clone();
+        let previous_runtime = session.runtime;
+        session.agent_id = target_agent.id.clone();
+        session.membership_id = target_membership_id;
+        session.runtime = target_runtime;
+        session.model = target_model.clone();
+        session.reasoning_effort = target_reasoning_effort.clone();
+        session.effort = session
+            .reasoning_effort
+            .as_deref()
+            .map(|effort| effort_bucket(effort, target_agent.effort))
+            .unwrap_or(target_agent.effort);
+        session.native_session_id = None;
+        session.turn_id = None;
+        session.pending_approval = None;
+        if matches!(
+            session.status,
+            SessionStatus::Failed | SessionStatus::Interrupted | SessionStatus::Completed
+        ) {
+            session.status = SessionStatus::WaitingInput;
+        }
+
+        if target_runtime == RuntimeKind::Codex {
+            let previous_codex = (previous_runtime == RuntimeKind::Codex)
+                .then(|| session.codex_options.as_ref())
+                .flatten();
+            let plan_mode = previous_codex.and_then(|options| options.plan_mode);
+            let permission_mode = previous_codex.and_then(|options| options.permission_mode.clone());
+            let supports_fast = catalog_model.as_ref().is_some_and(|model| model.codex_fast);
+            let fast = match params.fast {
+                Some(fast) => Some(fast),
+                None if supports_fast => previous_codex.and_then(|options| options.fast),
+                None => Some(false),
+            };
+            session.codex_options = Some(CodexTurnOptions {
+                model: Some(session.model.clone()),
+                reasoning_effort: session.reasoning_effort.clone(),
+                plan_mode,
+                fast,
+                permission_mode,
+            });
+            session.acp_options = None;
+        } else {
+            session.codex_options = None;
+            session.acp_options = None;
+        }
+
+        let permission_mode_value = if target_runtime == RuntimeKind::Codex {
+            json!(session
+                .codex_options
+                .as_ref()
+                .and_then(|options| options.permission_mode.as_deref())
+                .unwrap_or("on-request"))
+        } else {
+            Value::Null
+        };
+        let permission_modes_value = if target_runtime == RuntimeKind::Codex {
+            json!(["on-request", "never"])
+        } else {
+            json!([])
+        };
+        let service_tier_value = if target_runtime == RuntimeKind::Codex
+            && session.codex_options.as_ref().and_then(|options| options.fast) == Some(true)
+        {
+            json!("priority")
+        } else {
+            Value::Null
+        };
+        let mut status_event = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+        status_event.data = Some(json!({
+            "composer": {
+                "model": session.model,
+                "modelProvider": Value::Null,
+                "effort": session.reasoning_effort,
+                "serviceTier": service_tier_value,
+                "modelChoices": [],
+                "modelChoiceId": Value::Null,
+                "options": [],
+                "commands": Value::Null,
+                "contextUsage": Value::Null,
+                "permissionMode": permission_mode_value,
+                "permissionModes": permission_modes_value,
+            }
+        }));
+        state
+            .store
+            .append_event(&mut status_event)
+            .await
+            .map_err(internal)?;
+
+        let model_label = model_display_name(target_runtime, &session.model, catalog_model.as_ref());
+        let effort_suffix = session
+            .reasoning_effort
+            .as_deref()
+            .map(|effort| format!(" · 思考强度：{}", effort_display_name(effort)))
+            .unwrap_or_default();
+        let notice_text = if target_agent.id != previous_agent_id {
+            format!(
+                "已切换 Agent 为「{}」（{} · {model_label}{effort_suffix}），下一轮将携完整对话上下文继续。",
+                target_agent.name,
+                target_runtime.display_name(),
+            )
+        } else {
+            format!(
+                "已切换为 {} · {model_label}{effort_suffix}，下一轮将携完整对话上下文继续。",
+                target_runtime.display_name(),
+            )
+        };
+        let mut notice_event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+        notice_event.text = Some(notice_text);
+        state
+            .store
+            .append_event(&mut notice_event)
+            .await
+            .map_err(internal)?;
+
+        session.event_count += 2;
+        session.last_event_at = Some(notice_event.created_at);
+        session.updated_at = Utc::now();
+        state.store.save_session(&session).await.map_err(internal)?;
+        state.broadcast(ServerEvent::SessionEvent {
+            event: status_event,
+        });
+        state.broadcast(ServerEvent::SessionEvent {
+            event: notice_event,
+        });
+        state.broadcast(ServerEvent::SessionUpserted {
+            session: session.clone(),
+        });
+        return Ok(session);
+    }
+
+    if target_runtime == RuntimeKind::Codex {
+        let _update = state.session_updates.lock().await;
+        let mut session = state
+            .store
+            .get_session(&params.session_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| not_found("会话不存在"))?;
+        if session.status == SessionStatus::Archived {
+            return Err(conflict("会话已归档"));
+        }
+        if session.runtime != RuntimeKind::Codex {
+            return Err(conflict("会话运行时已变更"));
+        }
+        let previous = session.codex_options.clone().unwrap_or_default();
+        let next_fast = match params.fast {
+            Some(fast) => Some(fast),
+            None
+                if target_model != session.model
+                    && !catalog_model.as_ref().is_some_and(|model| model.codex_fast) =>
+            {
+                Some(false)
+            }
+            None => previous.fast,
+        };
+        let next_options = CodexTurnOptions {
+            model: Some(target_model.clone()),
+            reasoning_effort: target_reasoning_effort.clone(),
+            plan_mode: previous.plan_mode,
+            fast: next_fast,
+            permission_mode: previous.permission_mode,
+        };
+        validate_codex_options(state, RuntimeKind::Codex, &session.model, &next_options).await?;
+        session.model = target_model;
+        session.reasoning_effort = target_reasoning_effort;
+        if let Some(eff) = session.reasoning_effort.as_deref() {
+            session.effort = effort_bucket(eff, session.effort);
+        }
+        session.codex_options = Some(next_options);
+        session.updated_at = Utc::now();
+        state.store.save_session(&session).await.map_err(internal)?;
+        state.broadcast(ServerEvent::SessionUpserted {
+            session: session.clone(),
+        });
+        return Ok(session);
+    }
+
+    update_stopped_or_fake_locked(
+        state,
+        &params.session_id,
+        target_runtime,
+        target_model,
+        target_reasoning_effort,
+        explicit_effort.is_some() || params.clear_reasoning_effort == Some(true),
+        target_agent.effort,
+    )
+    .await
+}
+
+async fn update_stopped_or_fake_locked(
+    state: &AppState,
+    session_id: &str,
+    target_runtime: RuntimeKind,
+    target_model: String,
+    target_reasoning_effort: Option<String>,
+    update_acp_effort_options: bool,
+    fallback_effort: Effort,
+) -> Result<Session, RpcError> {
+    let _update = state.session_updates.lock().await;
+    let mut session = state
+        .store
+        .get_session(session_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("会话不存在"))?;
+    if session.status == SessionStatus::Archived {
+        return Err(conflict("会话已归档"));
+    }
+    if session.runtime != target_runtime {
+        return Err(conflict("会话运行时已变更"));
+    }
+    if session_busy(&session) {
+        return Err(conflict("请先结束当前回合并处理待审批请求"));
+    }
+    conversation_queue::ensure_no_delivery(state, &session.id).await?;
+    if target_runtime == RuntimeKind::Fake && state.runtime_manager.is_running(&session.id).await {
+        state
+            .runtime_manager
+            .stop_for_history(&session.id)
+            .await
+            .map_err(internal)?;
+    }
+
+    session.model = target_model;
+    session.reasoning_effort = target_reasoning_effort;
+    if let Some(eff) = session.reasoning_effort.as_deref() {
+        session.effort = effort_bucket(eff, fallback_effort);
+    }
+    if matches!(
+        target_runtime,
+        RuntimeKind::Dsh | RuntimeKind::Antigravity
+    ) && update_acp_effort_options
+    {
+        session.acp_options = strip_effort_acp_options(session.acp_options);
+    }
+
+    let mut status_event = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+    status_event.data = Some(json!({
+        "composer": {
+            "model": session.model,
+            "modelProvider": Value::Null,
+            "effort": session.reasoning_effort,
+        }
+    }));
+    state
+        .store
+        .append_event(&mut status_event)
+        .await
+        .map_err(internal)?;
+
+    session.event_count += 1;
+    session.last_event_at = Some(status_event.created_at);
+    session.updated_at = Utc::now();
+    state.store.save_session(&session).await.map_err(internal)?;
+    state.broadcast(ServerEvent::SessionEvent {
+        event: status_event,
+    });
+    state.broadcast(ServerEvent::SessionUpserted {
+        session: session.clone(),
+    });
+    Ok(session)
+}

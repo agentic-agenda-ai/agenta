@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use tokio::{fs, io::{AsyncReadExt, AsyncWriteExt}};
 use uuid::Uuid;
 
-const MAX_FILES: usize = 4;
-const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_REQUEST_BYTES: usize = 12 * 1024 * 1024;
+const MAX_FILES: usize = 12;
+const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 28 * 1024 * 1024;
 
 pub struct DecodedAttachment {
     name: String,
@@ -26,7 +26,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 pub fn decode(uploads: Vec<UploadAttachment>) -> Result<Vec<DecodedAttachment>> {
-    ensure!(uploads.len() <= MAX_FILES, "一次最多添加 4 个附件");
+    ensure!(uploads.len() <= MAX_FILES, "一次最多添加 12 个附件");
     let mut total = 0;
     uploads
         .into_iter()
@@ -35,12 +35,12 @@ pub fn decode(uploads: Vec<UploadAttachment>) -> Result<Vec<DecodedAttachment>> 
             ensure!(valid_name(name), "附件文件名无效");
             ensure!(
                 upload.data.len() <= MAX_FILE_BYTES.div_ceil(3) * 4,
-                "单个附件最大 4 MB"
+                "单个附件最大 8 MB"
             );
             let data = STANDARD.decode(upload.data).context("附件上传内容无效")?;
-            ensure!(data.len() <= MAX_FILE_BYTES, "单个附件最大 4 MB");
+            ensure!(data.len() <= MAX_FILE_BYTES, "单个附件最大 8 MB");
             total += data.len();
-            ensure!(total <= MAX_TOTAL_BYTES, "附件总大小最大 8 MB");
+            ensure!(total <= MAX_TOTAL_BYTES, "附件总大小最大 20 MB");
 
             let mime_type = upload.mime_type.to_ascii_lowercase();
             let mime_type = if mime_type.len() <= 100

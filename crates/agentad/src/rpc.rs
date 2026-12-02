@@ -45,6 +45,18 @@ pub async fn dispatch(
         "app.reset"
         | "app.completeOnboarding"
         | "todo.update"
+        | "routine.save"
+        | "routine.setEnabled"
+        | "routine.delete"
+        | "session.followup"
+        | "session.followupCancel"
+        | "memory.remember"
+        | "memory.add"
+        | "memory.delete"
+        | "approval.request"
+        | "approval.resolve"
+        | "router.saveRule"
+        | "router.deleteRule"
         | "todo.complete"
         | "todo.delete"
         | "session.promote"
@@ -117,6 +129,96 @@ pub async fn dispatch(
             });
             to_value(bootstrap)
         }
+        "routine.list" => {
+            let routines = agenta_core::routines::list(&state.store)
+                .await
+                .map_err(internal)?;
+            to_value(routines)
+        }
+        "routine.save" => {
+            let routine = agenta_core::routines::save(&state.store, parse(params)?, Utc::now())
+                .await
+                .map_err(invalid_params)?;
+            state.broadcast(ServerEvent::RoutineUpserted {
+                routine: routine.clone(),
+            });
+            to_value(routine)
+        }
+        "routine.setEnabled" => {
+            let params: SetRoutineEnabledParams = parse(params)?;
+            let routine = agenta_core::routines::set_enabled(
+                &state.store,
+                &params.id,
+                params.enabled,
+                Utc::now(),
+            )
+            .await
+            .map_err(invalid_params)?;
+            state.broadcast(ServerEvent::RoutineUpserted {
+                routine: routine.clone(),
+            });
+            to_value(routine)
+        }
+        "routine.delete" => {
+            let params: DeleteRoutineParams = parse(params)?;
+            agenta_core::routines::delete(&state.store, &params.id)
+                .await
+                .map_err(internal)?;
+            state.broadcast(ServerEvent::RoutineRemoved { id: params.id });
+            Ok(json!({"ok":true}))
+        }
+        "session.followup" => {
+            let routine =
+                crate::agent_tools::schedule_followup(state, parse(params)?).await?;
+            to_value(routine)
+        }
+        "session.followupCancel" => {
+            let params: CancelFollowupParams = parse(params)?;
+            let cancelled = crate::agent_tools::cancel_followup(state, params).await?;
+            to_value(json!({"cancelled": cancelled}))
+        }
+        "memory.remember" => {
+            let memory = crate::agent_tools::remember(state, parse(params)?).await?;
+            to_value(memory)
+        }
+        "memory.recall" => {
+            let memories = crate::agent_tools::recall(state, parse(params)?).await?;
+            to_value(memories)
+        }
+        "memory.add" => {
+            let params: AddMemoryParams = parse(params)?;
+            let memory = agenta_core::memory::remember(
+                &state.store,
+                params.scope,
+                &params.scope_id,
+                &params.content,
+                None,
+                Utc::now(),
+            )
+            .await
+            .map_err(invalid_params)?;
+            state.broadcast(ServerEvent::MemoryUpserted {
+                memory: memory.clone(),
+            });
+            to_value(memory)
+        }
+        "memory.list" => {
+            let memories = crate::agent_tools::list_memories(state, parse(params)?).await?;
+            to_value(memories)
+        }
+        "memory.delete" => {
+            let params: DeleteMemoryParams = parse(params)?;
+            let deleted = crate::agent_tools::delete_memory(state, params).await?;
+            to_value(json!({"deleted": deleted}))
+        }
+        "approval.request" => {
+            let action = crate::agent_tools::request_approval(state, parse(params)?).await?;
+            to_value(action)
+        }
+        "approval.resolve" => {
+            let action = crate::agent_tools::resolve_action(state, parse(params)?).await?;
+            to_value(action)
+        }
         "todo.list" => {
             let todos = state.store.list_todos().await.map_err(internal)?;
             to_value(todos)
@@ -134,6 +236,14 @@ pub async fn dispatch(
             let todo = service::update_todo(&state.store, params)
                 .await
                 .map_err(internal)?;
+            if !todo.status.is_open() {
+                crate::agent_tools::expire_for_todo(
+                    state,
+                    &todo.id,
+                    "Todo 已结束，这个批准不再需要",
+                )
+                .await;
+            }
             state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
             to_value(todo)
         }
@@ -155,10 +265,24 @@ pub async fn dispatch(
             .await
             .map_err(internal)?;
             state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+            if params.done {
+                crate::agent_tools::expire_for_todo(
+                    state,
+                    &todo.id,
+                    "Todo 已完成，待批准动作已失效",
+                )
+                .await;
+            }
             to_value(todo)
         }
         "todo.delete" => {
             let params: DeleteTodoParams = parse(params)?;
+            crate::agent_tools::expire_for_todo(
+                state,
+                &params.id,
+                "Todo 已删除，待批准动作已失效",
+            )
+            .await;
             let sessions = state
                 .store
                 .session_ids_for_todo(&params.id)
@@ -221,6 +345,22 @@ pub async fn dispatch(
                 return Err(conflict("会话已归档"));
             }
             validate_codex_options(state, session.runtime, &session.model, &params.options).await?;
+            if let Some(model) = params
+                .options
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                session.model = model.to_owned();
+            }
+            if let Some(effort) = crate::conversation_target::normalize_effort(
+                params.options.reasoning_effort.as_deref(),
+            ) {
+                session.reasoning_effort = Some(effort.clone());
+                session.effort =
+                    crate::conversation_target::effort_bucket(&effort, session.effort);
+            }
             session.codex_options = Some(params.options);
             session.updated_at = Utc::now();
             state.store.save_session(&session).await.map_err(internal)?;
@@ -237,6 +377,9 @@ pub async fn dispatch(
                 .await
                 .map_err(internal)??;
             to_value(session)
+        }
+        "session.configureTarget" => {
+            to_value(crate::conversation_target::configure_target(state, parse(params)?).await?)
         }
         "runtime.conversationCatalog" => {
             crate::conversation_provider::conversation_catalog(state, parse(params)?).await
@@ -317,6 +460,9 @@ pub async fn dispatch(
         }
         "workspace.conversationPullRequests" => {
             crate::conversation_references::pull_requests(state, parse(params)?).await
+        }
+        "conversation.searchFiles" => {
+            crate::conversation_references::search_files(state, parse(params)?).await
         }
         "session.fork" => {
             #[derive(Deserialize)]
@@ -625,6 +771,12 @@ pub async fn dispatch(
             state.broadcast(ServerEvent::SessionUpserted {
                 session: session.clone(),
             });
+            crate::agent_tools::expire_for_session(
+                state,
+                &params.session_id,
+                "会话已归档，待批准动作已失效",
+            )
+            .await;
             to_value(session)
         }
         "workspace.list" => {
@@ -790,6 +942,7 @@ pub async fn dispatch(
                 sender: None,
                 received_at: Utc::now(),
                 status: InboxStatus::Unread,
+                snooze_until: None,
                 archived: false,
                 suggestion: None,
                 todo_id: None,
@@ -801,6 +954,7 @@ pub async fn dispatch(
         }
         "inbox.act" => {
             let params: InboxActionParams = parse(params)?;
+            let _update = state.session_updates.lock().await;
             if params.action == "reply" {
                 let item = state
                     .store
@@ -818,47 +972,85 @@ pub async fn dispatch(
                     .await
                     .map_err(internal)?;
             }
-            let _update = state.session_updates.lock().await;
             let item = service::apply_inbox_action(&state.store, params)
                 .await
                 .map_err(internal)?;
             state.broadcast(ServerEvent::InboxUpserted { item: item.clone() });
             to_value(item)
         }
-        "router.suggest" => {
+        "router.saveRule" | "router.deleteRule" => {
+            let mut role = match state.store.router().await.map_err(internal)? {
+                Some(role) => role,
+                None => {
+                    // Installations predating stored rules can still have a configured router.
+                    let settings = state
+                        .store
+                        .settings(&state.home.to_string_lossy())
+                        .await
+                        .map_err(internal)?;
+                    let agent_id = settings
+                        .router_agent_id
+                        .or(settings.default_agent_id)
+                        .ok_or_else(|| invalid_params("请先设置路由 Agent 或默认 Agent"))?;
+                    RouterRole {
+                        agent_id,
+                        rules: Vec::new(),
+                    }
+                }
+            };
+            if method == "router.saveRule" {
+                let mut rule: RouterRule = parse(params)?;
+                let groups = state.store.list_groups().await.map_err(internal)?;
+                let agents = state.store.list_agents().await.map_err(internal)?;
+                let workspaces = state.store.list_workspaces().await.map_err(internal)?;
+                agenta_orch::validate_rule(&mut rule, &groups, &agents, &workspaces)
+                    .map_err(|error| invalid_params(format!("{error:#}")))?;
+                if let Some(existing) = role
+                    .rules
+                    .iter_mut()
+                    .find(|existing| existing.id == rule.id)
+                {
+                    *existing = rule;
+                } else {
+                    role.rules.push(rule);
+                }
+            } else {
+                #[derive(Deserialize)]
+                struct RuleId {
+                    id: String,
+                }
+                let input: RuleId = parse(params)?;
+                let id = input.id.trim();
+                if id.is_empty() {
+                    return Err(invalid_params("规则 ID 不能为空"));
+                }
+                role.rules.retain(|rule| rule.id != id);
+            }
+            state.store.save_router(&role).await.map_err(internal)?;
+            let bootstrap = state.bootstrap().await.map_err(internal)?;
+            state.broadcast(ServerEvent::Bootstrap { bootstrap });
+            to_value(role)
+        }
+        "router.suggest" | "triage.suggest" => {
             let params: TriageParams = parse(params)?;
-            let mut groups = state.store.list_groups().await.map_err(internal)?;
+            let groups = state.store.list_groups().await.map_err(internal)?;
+            let agents = state.store.list_agents().await.map_err(internal)?;
             let workspaces = state.store.list_workspaces().await.map_err(internal)?;
+            let role = state.store.router().await.map_err(internal)?;
             let settings = state
                 .store
                 .settings(&state.home.to_string_lossy())
                 .await
                 .map_err(internal)?;
-            let workspace = params
-                .workspace_id
-                .as_deref()
-                .and_then(|id| workspaces.iter().find(|workspace| workspace.id == id));
-            if let Some(workspace) = workspace {
-                groups.retain(|group| group.allows_workspace(&workspace.id));
-            }
-            let eligible_group = |id: Option<&str>| {
-                id.filter(|id| groups.iter().any(|group| group.id == *id))
-                    .map(str::to_owned)
-            };
-            let default_group = eligible_group(settings.default_group_id.as_deref());
-            let mut suggestion = agenta_orch::Router::suggest(
-                &params.text,
-                &groups,
+            let router = agenta_orch::Router::new(
+                groups,
+                &agents,
                 &workspaces,
-                default_group.as_deref(),
+                params.workspace_id.as_deref(),
+                role.as_ref(),
+                settings.default_group_id.as_deref(),
             );
-            if let Some(preferred) =
-                workspace.and_then(|workspace| eligible_group(workspace.default_group_id.as_deref()))
-            {
-                suggestion.group_id = Some(preferred);
-                suggestion.reason = "按工作区的默认小组分配".to_string();
-            }
-            to_value(suggestion)
+            to_value(router.suggest(&params.text, SourceKind::Capture))
         }
         "skills.list" => {
             let runtime = params
@@ -1593,6 +1785,7 @@ pub async fn dispatch(
     }
 }
 
+/// Caller holds `session_updates` from admission through the handoff to the runtime.
 pub(crate) async fn send_session_locked(
     state: &AppState,
     params: SendMessageParams,
@@ -1654,7 +1847,7 @@ pub(crate) async fn send_session_locked(
     sent
 }
 
-async fn validate_codex_options(
+pub(crate) async fn validate_codex_options(
     state: &AppState,
     runtime: RuntimeKind,
     current_model: &str,
@@ -1684,6 +1877,11 @@ async fn validate_codex_options(
     }
     if options.fast == Some(true) && !catalog_entry.is_some_and(|model| model.codex_fast) {
         return Err(invalid_params("这个模型没有提供快速模式"));
+    }
+    if let Some(mode) = options.permission_mode.as_deref() {
+        if !matches!(mode, "on-request" | "never") {
+            return Err(invalid_params("不支持的审批方式"));
+        }
     }
     Ok(())
 }
@@ -1760,33 +1958,117 @@ pub(crate) async fn create_session_locked(
         resolve_session_scope(state, (&params).into()).await?;
     let uploads =
         attachments::decode(params.attachments.unwrap_or_default()).map_err(invalid_params)?;
+    let runtime_changed = params
+        .runtime_override
+        .is_some_and(|runtime| runtime != agent.runtime);
+    if let Some(target_runtime) = params.runtime_override {
+        let runtimes = state.runtimes.read().await;
+        if let Some(info) = runtimes.iter().find(|entry| entry.kind == target_runtime) {
+            if !crate::conversation_target::runtime_usable(info) {
+                return Err(invalid_params("目标运行时当前不可用"));
+            }
+        }
+        agent.runtime = target_runtime;
+    }
     let is_acp = matches!(agent.runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
-    let require_acp_model = is_acp && params.model_override.is_some();
+    let requested_model = params
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned);
+    let require_acp_model = is_acp && (requested_model.is_some() || runtime_changed);
     if params.acp_options.as_ref().is_some_and(|options| !options.is_empty()) && !is_acp {
         return Err(invalid_params("这些会话设置需要 ACP 运行时"));
     }
-    if let Some(model) = params.model_override.filter(|model| model != &agent.model) {
-        if is_acp {
-            agent.model = model;
-        } else {
-            let runtimes = state.runtimes.read().await;
-            let model = runtimes.iter().find(|runtime| runtime.kind == agent.runtime)
-                .and_then(|runtime| runtime.models.iter().find(|entry| entry.id == model))
-                .ok_or_else(|| invalid_params("当前运行时没有这个模型"))?;
-            agent.model.clone_from(&model.id);
-            if !model.efforts.is_empty() && !model.efforts.iter().any(|effort| effort == agent.effort.as_str()) {
-                if let Some(effort) = [Effort::Medium, Effort::Low, Effort::High]
-                    .into_iter().find(|effort| model.efforts.iter().any(|value| value == effort.as_str()))
+    if let Some(model) = requested_model {
+        if model != agent.model || runtime_changed {
+            if is_acp {
+                agent.model = model;
+            } else {
+                let runtimes = state.runtimes.read().await;
+                let model = runtimes
+                    .iter()
+                    .find(|runtime| runtime.kind == agent.runtime)
+                    .and_then(|runtime| runtime.models.iter().find(|entry| entry.id == model))
+                    .ok_or_else(|| invalid_params("当前运行时没有这个模型"))?;
+                agent.model.clone_from(&model.id);
+                if !model.efforts.is_empty()
+                    && !model.efforts.iter().any(|effort| effort == agent.effort.as_str())
                 {
-                    agent.effort = effort;
+                    if let Some(effort) = [Effort::Medium, Effort::Low, Effort::High]
+                        .into_iter()
+                        .find(|effort| model.efforts.iter().any(|value| value == effort.as_str()))
+                    {
+                        agent.effort = effort;
+                    }
                 }
             }
         }
+    } else if runtime_changed {
+        let runtimes = state.runtimes.read().await;
+        agent.model = runtimes
+            .iter()
+            .find(|runtime| runtime.kind == agent.runtime)
+            .and_then(|runtime| {
+                runtime
+                    .models
+                    .iter()
+                    .find(|entry| entry.is_default)
+                    .or_else(|| runtime.models.first())
+                    .map(|entry| entry.id.clone())
+            })
+            .unwrap_or_else(|| {
+                crate::conversation_target::fallback_default_model(agent.runtime).to_owned()
+            });
     }
-    if let Some(options) = params.codex_options.as_ref() {
+    let mut session_codex_options = params.codex_options.clone();
+    if let Some(options) = session_codex_options.as_ref() {
         validate_codex_options(state, agent.runtime, &agent.model, options).await?;
         if let Some(model) = options.model.as_ref() {
             agent.model.clone_from(model);
+        }
+    }
+    let catalog_model = {
+        let runtimes = state.runtimes.read().await;
+        runtimes
+            .iter()
+            .find(|runtime| runtime.kind == agent.runtime)
+            .and_then(|runtime| runtime.models.iter().find(|entry| entry.id == agent.model))
+            .cloned()
+    };
+    let explicit_effort = crate::conversation_target::normalize_effort(
+        params.effort_override.as_deref(),
+    )
+    .or_else(|| {
+        crate::conversation_target::normalize_effort(
+            session_codex_options
+                .as_ref()
+                .and_then(|options| options.reasoning_effort.as_deref()),
+        )
+    });
+    let resolved_reasoning_effort = if let Some(ref requested) = explicit_effort {
+        if let Some(ref model) = catalog_model {
+            if !model.efforts.is_empty() && !model.efforts.iter().any(|entry| entry == requested) {
+                return Err(invalid_params("这个模型不支持所选思考强度"));
+            }
+        }
+        Some(requested.clone())
+    } else if let Some(ref model) = catalog_model {
+        crate::conversation_target::default_effort_for_model(model, Some(agent.effort.as_str()))
+    } else {
+        None
+    };
+    if let Some(ref effort) = resolved_reasoning_effort {
+        agent.effort = crate::conversation_target::effort_bucket(effort, agent.effort);
+        if agent.runtime == RuntimeKind::Codex && params.effort_override.is_some() {
+            let options = session_codex_options.get_or_insert_with(Default::default);
+            if options.model.is_none() {
+                options.model = Some(agent.model.clone());
+            }
+            if options.reasoning_effort.is_none() {
+                options.reasoning_effort = Some(effort.clone());
+            }
         }
     }
     let worktree = if cwd_override.is_none() && todo.is_some() {
@@ -1831,7 +2113,8 @@ pub(crate) async fn create_session_locked(
         runtime: agent.runtime,
         model: agent.model.clone(),
         effort: agent.effort,
-        codex_options: params.codex_options.clone(),
+        reasoning_effort: resolved_reasoning_effort.clone(),
+        codex_options: session_codex_options.clone(),
         acp_options: params.acp_options.clone(),
         status: SessionStatus::Starting,
         title,
@@ -1855,6 +2138,22 @@ pub(crate) async fn create_session_locked(
         session: session.clone(),
     });
 
+    let mut notes = Vec::new();
+    if state.mcp_bin.is_some() {
+        notes.push(agenta_runtime::agent_tools_hint().to_string());
+    }
+    if let Some(memory) = agenta_core::memory::context(
+        &state.store,
+        todo.as_ref().map(|todo| todo.id.as_str()),
+        todo.as_ref().and_then(|todo| todo.group_id.as_deref()),
+        Some(agent.id.as_str()),
+    )
+    .await
+    .map_err(internal)?
+    {
+        notes.push(memory);
+    }
+    let context_notes = (!notes.is_empty()).then(|| notes.join("\n\n"));
     let context = RuntimeContext {
         session_id: session.id.clone(),
         agent,
@@ -1863,15 +2162,20 @@ pub(crate) async fn create_session_locked(
         cwd,
         codex_source_home: state.codex_source_home.clone(),
         agenta_home: state.home.clone(),
+        mcp: state.mcp_bridge(),
         resume_session_id: None,
         send_initial_prompt: true,
         initial_prompt: params.initial_prompt,
         initial_attachments: staged.clone(),
         require_acp_model,
         acp_options: params.acp_options.unwrap_or_default(),
+        effort_override: resolved_reasoning_effort,
         history_context: None,
-        permission_mode: None,
-        codex_options: params.codex_options,
+        context_notes,
+        permission_mode: session_codex_options
+            .as_ref()
+            .and_then(|options| options.permission_mode.clone()),
+        codex_options: session_codex_options,
     };
     crate::conversation_checkpoints::begin(state, &session).await;
     if let Err(error) = state.runtime_manager.start(context).await {
@@ -2023,21 +2327,29 @@ pub(crate) async fn ensure_runtime_started(
         None
     };
     let permission_mode = if session.runtime == RuntimeKind::Codex {
-        state
-            .store
-            .list_events(&session.id, None)
-            .await
-            .map_err(internal)?
-            .iter()
-            .rev()
-            .find_map(|event| {
-                event
-                    .data
-                    .as_ref()?
-                    .pointer("/composer/permissionMode")?
-                    .as_str()
-                    .map(str::to_owned)
-            })
+        if let Some(mode) = session
+            .codex_options
+            .as_ref()
+            .and_then(|options| options.permission_mode.clone())
+        {
+            Some(mode)
+        } else {
+            state
+                .store
+                .list_events(&session.id, None)
+                .await
+                .map_err(internal)?
+                .iter()
+                .rev()
+                .find_map(|event| {
+                    event
+                        .data
+                        .as_ref()?
+                        .pointer("/composer/permissionMode")?
+                        .as_str()
+                        .map(str::to_owned)
+                })
+        }
     } else {
         None
     };
@@ -2061,13 +2373,16 @@ pub(crate) async fn ensure_runtime_started(
                 cwd,
                 codex_source_home: state.codex_source_home.clone(),
                 agenta_home: state.home.clone(),
+                mcp: state.mcp_bridge(),
                 resume_session_id: session.native_session_id.clone(),
                 send_initial_prompt: false,
                 initial_prompt: None,
                 initial_attachments: Vec::new(),
                 require_acp_model: false,
                 acp_options: session.acp_options.clone().unwrap_or_default(),
+                effort_override: session.reasoning_effort.clone(),
                 history_context,
+                context_notes: None,
                 permission_mode,
                 codex_options: session.codex_options.clone(),
             },

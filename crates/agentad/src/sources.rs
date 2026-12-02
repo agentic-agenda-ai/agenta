@@ -1,69 +1,65 @@
 use crate::state::{find_lark_cli, AppState};
-use agenta_core::{input_commands, service, Store};
+use agenta_core::{automation, input_commands, service, Store};
+use agenta_orch::Router;
 use agenta_protocol::{
-    BotRoute, CreateSessionParams, CreateTodoParams, InboxItem, InboxStatus, InputCommandAction,
-    Priority, Quadrant, ServerEvent, SourceInfo, SourceKind, SourceRef, Todo, TodoStatus,
-    UpdateTodoParams,
+    BotRoute, CreateTodoParams, InboxItem, InboxStatus, InputCommandAction, Priority, Quadrant,
+    ServerEvent, SourceInfo, SourceKind, SourceRef, Todo, TodoStatus,
 };
-use agenta_source::{lark, SourceEvent};
+use agenta_source::{lark, PendingSourceEvent, SourceEvent};
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
+use sqlx::SqliteConnection;
 use std::path::Path;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
-pub async fn consume_events(state: AppState, mut rx: mpsc::UnboundedReceiver<SourceEvent>) {
-    while let Some(event) = rx.recv().await {
-        match ingest_into(&state.store, &state.home, event).await {
-            Ok(IngestOutcome::Todo { todo, start }) => {
-                state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
-                if start {
-                    start_lark_todo(&state, &todo).await;
-                }
-            }
-            Ok(IngestOutcome::Inbox(item)) => {
-                state.broadcast(ServerEvent::InboxUpserted { item });
-            }
-            Ok(IngestOutcome::Duplicate) => {}
-            Err(error) => tracing::warn!("source event ingest failed: {error:#}"),
+fn source_address(event: &SourceEvent) -> (String, String) {
+    let binding = match event.source {
+        SourceKind::Lark => json!([event.source, event.bot_agent_id, event.profile]),
+        SourceKind::Github => json!([event.source, event.workspace_id, event.github_repo]),
+        kind => json!([kind]),
+    };
+    let target = format!("source:{binding}");
+    let key = format!("{target}:{}", event.external_id);
+    (key, target)
+}
+
+async fn enqueue_event(store: &Store, event: &SourceEvent) -> Result<()> {
+    let (key, target) = source_address(event);
+    automation::enqueue(
+        store,
+        &key,
+        &target,
+        "source",
+        &serde_json::to_value(event)?,
+    )
+    .await
+}
+
+pub async fn persist_events(store: Store, mut rx: mpsc::UnboundedReceiver<PendingSourceEvent>) {
+    while let Some(pending) = rx.recv().await {
+        while let Err(error) = enqueue_event(&store, &pending.event).await {
+            tracing::warn!(external_id = %pending.event.external_id, "retrying source persistence: {error:#}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        let _ = pending.persisted.send(());
     }
+}
+
+pub async fn deliver(state: &AppState, event: SourceEvent) -> Result<()> {
+    match ingest_into(&state.store, &state.home, event).await? {
+        IngestOutcome::Todo(todo) => state.broadcast(ServerEvent::TodoUpserted { todo }),
+        IngestOutcome::Inbox(item) => state.broadcast(ServerEvent::InboxUpserted { item }),
+        IngestOutcome::Duplicate => {}
+    }
+    Ok(())
 }
 
 enum IngestOutcome {
-    Todo { todo: Todo, start: bool },
+    Todo(Todo),
     Inbox(InboxItem),
     Duplicate,
-}
-
-async fn start_lark_todo(state: &AppState, todo: &Todo) {
-    let params = CreateSessionParams {
-        todo_id: Some(todo.id.clone()),
-        agent_id: None,
-        group_id: None,
-        workspace_id: None,
-        temporary_workspace: None,
-        cwd: None,
-        title: None,
-        initial_prompt: None,
-        attachments: None,
-        model_override: None,
-        codex_options: None,
-        acp_options: None,
-    };
-    if let Err(error) = crate::rpc::create_session(state, params).await {
-        tracing::warn!(todo_id = %todo.id, reason = %error.message, "could not start a Feishu Todo");
-        let _session_update = state.session_updates.lock().await;
-        let update = UpdateTodoParams {
-            id: todo.id.clone(),
-            status: Some(TodoStatus::NeedsMe),
-            needs_me_reason: Some(crate::events::FAILED_REASON.to_string()),
-            ..Default::default()
-        };
-        match service::update_todo(&state.store, update).await {
-            Ok(todo) => state.broadcast(ServerEvent::TodoUpserted { todo }),
-            Err(error) => tracing::warn!("failed to mark a source Todo for review: {error:#}"),
-        }
-    }
 }
 
 pub async fn consume_status(state: AppState, mut rx: mpsc::UnboundedReceiver<SourceInfo>) {
@@ -82,19 +78,20 @@ pub async fn consume_status(state: AppState, mut rx: mpsc::UnboundedReceiver<Sou
 }
 
 async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<IngestOutcome> {
-    if seen(store, &event).await? {
-        tracing::debug!(
-            source = event.source.label(),
-            external_id = %event.external_id,
-            "skipping duplicate source event"
-        );
-        return Ok(IngestOutcome::Duplicate);
-    }
-
     let agents = store.list_agents().await?;
     let groups = store.list_groups().await?;
     let workspaces = store.list_workspaces().await?;
     let settings = store.settings(&home.to_string_lossy()).await?;
+    let role = store.router().await?;
+
+    let (key, target) = source_address(&event);
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    // The receipt survives edits or deletion of the Todo between commit and
+    // queue acknowledgement. All effects below roll back with this receipt.
+    if !insert_receipt(&mut tx, &key).await? || already_ingested(&mut tx, &event, &target).await? {
+        tx.commit().await?;
+        return Ok(IngestOutcome::Duplicate);
+    }
 
     let bot_agent = event
         .bot_agent_id
@@ -131,7 +128,7 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         .labels
         .iter()
         .any(|label| label.eq_ignore_ascii_case("agenta"));
-    let source = source_ref(&event);
+    let source = source_ref(&event, &target);
     let explicit_task = task.map(|(_, content, _)| content);
     let text = explicit_task
         .map(str::to_owned)
@@ -151,65 +148,60 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
     let workspace_id = named_workspace
         .map(|workspace| workspace.id.clone())
         .or(event.workspace_id.clone());
-    let workspace = workspace_id
-        .as_deref()
-        .and_then(|id| workspaces.iter().find(|workspace| workspace.id == id));
-    let eligible: Vec<_> = groups
+    let router = Router::new(
+        groups,
+        &agents,
+        &workspaces,
+        workspace_id.as_deref(),
+        role.as_ref(),
+        settings.default_group_id.as_deref(),
+    );
+    let mut suggestion = router.suggest(&text, event.source);
+    let router_agent = || {
+        [
+            settings.router_agent_id.as_ref(),
+            settings.default_agent_id.as_ref(),
+        ]
         .into_iter()
-        .filter(|group| {
-            workspace.is_none_or(|workspace| group.allows_workspace(&workspace.id))
-                && agents.iter().any(|agent| agent.id == group.lead_agent_id)
-        })
-        .collect();
-    let eligible_group_id = |id: Option<&str>| {
-        id.filter(|id| eligible.iter().any(|group| group.id == *id))
-            .map(str::to_owned)
+        .flatten()
+        .find(|id| agents.iter().any(|agent| agent.id == **id))
+        .cloned()
     };
-    let default_group = eligible_group_id(settings.default_group_id.as_deref());
-    let mut suggestion = service::triage(&text, &eligible, &workspaces, default_group.as_deref());
-    if let Some(preferred) =
-        workspace.and_then(|workspace| eligible_group_id(workspace.default_group_id.as_deref()))
-    {
-        suggestion.group_id = Some(preferred);
-        suggestion.reason = "按工作区的默认小组分配".to_string();
-    }
     let assignment = match (event.source, owner_bot) {
         (SourceKind::Lark, Some((agent, bot))) if command_inbox_reason.is_none() => {
             match bot.route_to {
                 BotRoute::Self_ => Some((Some(agent.id.clone()), None)),
-                BotRoute::Group => eligible_group_id(
-                    bot.group_id
-                        .as_deref()
-                        .or(settings.default_group_id.as_deref()),
-                )
-                .map(|group_id| (None, Some(group_id))),
+                BotRoute::Group => router
+                    .eligible_group_id(
+                        bot.group_id
+                            .as_deref()
+                            .or(settings.default_group_id.as_deref()),
+                    )
+                    .map(|group_id| (None, Some(group_id))),
                 BotRoute::Router if start || record => suggestion
                     .group_id
                     .clone()
                     .map(|id| (None, Some(id)))
                     .or_else(|| {
-                        if workspace.is_some() {
+                        if workspace_id.is_some() {
                             return None;
                         }
-                        [
-                            settings.router_agent_id.as_ref(),
-                            settings.default_agent_id.as_ref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .find(|id| agents.iter().any(|agent| agent.id == **id))
-                        .map(|id| (Some(id.clone()), None))
+                        router_agent().map(|id| (Some(id), None))
                     }),
                 BotRoute::Router => None,
             }
         }
-        (SourceKind::Github, _) if is_agenta_label => Some((
-            settings
-                .router_agent_id
-                .clone()
-                .or_else(|| settings.default_agent_id.clone()),
-            settings.default_group_id.clone(),
-        )),
+        (SourceKind::Github, _) if is_agenta_label => {
+            let group = suggestion.group_id.clone();
+            // Keep the direct router Agent on the original default route. A
+            // different destination group will run the Todo with its own lead.
+            let assignee = if group.is_none() || group == settings.default_group_id {
+                router_agent()
+            } else {
+                None
+            };
+            Some((assignee, group))
+        }
         _ => None,
     };
     if let Some((assignee, group_id)) = assignment
@@ -222,8 +214,7 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         } else {
             TodoStatus::Ready
         };
-        let todo = service::create_todo(
-            store,
+        let todo = service::build_todo(
             CreateTodoParams {
                 title: if start || record {
                     content
@@ -255,9 +246,23 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
                 workspace_ids: workspace_id.map(|id| vec![id]),
                 ..Default::default()
             },
-        )
-        .await?;
-        return Ok(IngestOutcome::Todo { todo, start });
+            None,
+            None,
+        )?;
+        Store::save_todo_on(&mut tx, &todo).await?;
+        if start {
+            let target = format!("todo:{}", todo.id);
+            automation::enqueue_on(
+                &mut tx,
+                &format!("start:{key}"),
+                &target,
+                "start",
+                &json!({"todoId": todo.id}),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        return Ok(IngestOutcome::Todo(todo));
     }
     if let Some(reason) = command_inbox_reason {
         suggestion.reason = reason.to_string();
@@ -287,30 +292,89 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
         sender: event.sender,
         received_at: event.received_at,
         status: InboxStatus::Unread,
+        snooze_until: None,
         archived: false,
         suggestion: Some(suggestion),
         todo_id: None,
         workspace_id,
     };
-    store.save_inbox(&item).await?;
+    Store::save_inbox_on(&mut tx, &item).await?;
+    tx.commit().await?;
     Ok(IngestOutcome::Inbox(item))
 }
 
-async fn seen(store: &Store, event: &SourceEvent) -> Result<bool> {
-    let inbox = store.list_inbox().await?;
-    if inbox.iter().any(|item| {
-        item.source.kind == event.source
-            && item.source.external_id.as_deref() == Some(event.external_id.as_str())
-    }) {
-        return Ok(true);
+async fn insert_receipt(conn: &mut SqliteConnection, key: &str) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO kv(key, value, updated_at) VALUES (?, '1', CURRENT_TIMESTAMP)
+         ON CONFLICT(key) DO NOTHING",
+    )
+    .bind(key)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyItem {
+    id: String,
+    source: SourceRef,
+    workspace_id: Option<String>,
+    #[serde(default)]
+    workspace_ids: Vec<String>,
+}
+
+async fn already_ingested(
+    conn: &mut SqliteConnection,
+    event: &SourceEvent,
+    target: &str,
+) -> Result<bool> {
+    let candidates: Vec<(String, String)> = sqlx::query_as(
+        "SELECT kind, data FROM entities WHERE kind IN ('inbox', 'todo')
+         AND json_extract(data, '$.source.externalId') = ?",
+    )
+    .bind(&event.external_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut seen = false;
+    for (kind, data) in candidates {
+        let item: LegacyItem = serde_json::from_str(&data)?;
+        let detail: Value = serde_json::from_str(item.source.detail.as_deref().unwrap_or(""))
+            .unwrap_or(Value::Null);
+        if item.source.kind != event.source {
+            continue;
+        }
+        if let Some(binding) = detail["binding"].as_str() {
+            seen |= binding == target;
+            continue;
+        }
+        let compatible = match event.source {
+            SourceKind::Lark => detail["profile"]
+                .as_str()
+                .is_none_or(|profile| event.profile.as_deref() == Some(profile)),
+            SourceKind::Github => {
+                let mut ids = item
+                    .workspace_id
+                    .iter()
+                    .chain(&item.workspace_ids)
+                    .peekable();
+                (ids.peek().is_none() || ids.any(|id| Some(id) == event.workspace_id.as_ref()))
+                    && item
+                        .source
+                        .url
+                        .as_deref()
+                        .zip(event.url.as_deref())
+                        .is_none_or(|(old, new)| old.eq_ignore_ascii_case(new))
+            }
+            _ => true,
+        };
+        // Older rows lack a binding id. Attribute each matching historical
+        // row once, even if another workspace polls the same remote later.
+        if compatible {
+            seen |= insert_receipt(conn, &format!("legacy-source:{kind}:{}", item.id)).await?;
+        }
     }
-    let todos = store.list_todos().await?;
-    Ok(todos.iter().any(|todo| {
-        todo.source.as_ref().is_some_and(|source| {
-            source.kind == event.source
-                && source.external_id.as_deref() == Some(event.external_id.as_str())
-        })
-    }))
+    Ok(seen)
 }
 
 /// Before Todo rows tracked explicit assignees, direct source routes still
@@ -349,7 +413,7 @@ pub async fn has_legacy_direct_assignee(
     }
 }
 
-fn source_ref(event: &SourceEvent) -> SourceRef {
+fn source_ref(event: &SourceEvent, target: &str) -> SourceRef {
     let label = match event.source {
         SourceKind::Lark => {
             let kind = match event.chat_type.as_deref() {
@@ -369,6 +433,7 @@ fn source_ref(event: &SourceEvent) -> SourceRef {
         other => other.label().to_string(),
     };
     let detail = json!({
+        "binding": target,
         "chatId": event.chat_id,
         "messageId": event.external_id,
         "profile": event.profile,
@@ -459,10 +524,28 @@ mod tests {
             mentions: Vec::new(),
             labels,
             workspace_id: None,
+            github_repo: None,
             bot_agent_id: (source == SourceKind::Lark).then(|| "agent-1".to_string()),
             profile: (source == SourceKind::Lark).then(|| "cli_test".to_string()),
             received_at: Utc::now(),
             raw: json!({}),
+        }
+    }
+
+    async fn assert_start(store: &Store, todo: &Todo, expected: bool) {
+        let payloads: Vec<String> = sqlx::query_scalar(
+            "SELECT payload FROM event_queue WHERE kind = 'start' AND target = ?",
+        )
+        .bind(format!("todo:{}", todo.id))
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(payloads.len(), usize::from(expected));
+        if expected {
+            assert_eq!(
+                serde_json::from_str::<Value>(&payloads[0]).unwrap(),
+                json!({"todoId": todo.id})
+            );
         }
     }
 
@@ -472,9 +555,10 @@ mod tests {
         let first = ingest_into(&store, &root, event(SourceKind::Lark, "om_1", vec![]))
             .await
             .unwrap();
-        let IngestOutcome::Todo { todo, start: false } = first else {
+        let IngestOutcome::Todo(todo) = first else {
             panic!("expected todo");
         };
+        assert_start(&store, &todo, false).await;
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
         assert_eq!(todo.source.as_ref().unwrap().kind, SourceKind::Lark);
         assert!(todo.assignee_is_explicit);
@@ -503,9 +587,10 @@ mod tests {
         };
         let request = command("om_direct");
         let first = ingest_into(&store, &root, request).await.unwrap();
-        let IngestOutcome::Todo { todo, start: true } = first else {
+        let IngestOutcome::Todo(todo) = first else {
             panic!("expected automatic Todo")
         };
+        assert_start(&store, &todo, true).await;
         assert_eq!(todo.title, "私聊测试");
         assert_eq!(todo.description, "私聊测试\n这是完整描述");
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
@@ -584,9 +669,10 @@ mod tests {
         let todo = ingest_into(&store, &root, command("record", "/todo 修复反馈", false))
             .await
             .unwrap();
-        let IngestOutcome::Todo { todo, start: false } = todo else {
+        let IngestOutcome::Todo(todo) = todo else {
             panic!("record without launching")
         };
+        assert_start(&store, &todo, false).await;
         assert_eq!(todo.title, "修复反馈");
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
 
@@ -604,21 +690,23 @@ mod tests {
         let launched = ingest_into(&store, &root, command("inherited", "/build 修复反馈", true))
             .await
             .unwrap();
-        let IngestOutcome::Todo { todo, start: true } = launched else {
+        let IngestOutcome::Todo(todo) = launched else {
             panic!("the second bot inherits the renamed command")
         };
+        assert_start(&store, &todo, true).await;
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-2"));
         assert_eq!(todo.title, "修复反馈");
         for (id, body) in [
             ("old_name", "/do 修复反馈"),
             ("prefix_collision", "/builder 修复反馈"),
         ] {
-            assert!(matches!(
-                ingest_into(&store, &root, command(id, body, true))
-                    .await
-                    .unwrap(),
-                IngestOutcome::Todo { start: false, .. }
-            ));
+            let IngestOutcome::Todo(todo) = ingest_into(&store, &root, command(id, body, true))
+                .await
+                .unwrap()
+            else {
+                panic!("expected a direct Todo");
+            };
+            assert_start(&store, &todo, false).await;
         }
         tokio::fs::remove_dir_all(root).await.ok();
     }
@@ -658,9 +746,10 @@ mod tests {
         let result = ingest_into(&store, &root, command("om_workspace"))
             .await
             .unwrap();
-        let IngestOutcome::Todo { todo, start: true } = result else {
+        let IngestOutcome::Todo(todo) = result else {
             panic!("expected assigned Todo")
         };
+        assert_start(&store, &todo, true).await;
         assert_eq!(todo.group_id.as_deref(), Some(group.id.as_str()));
         assert_eq!(todo.workspace_ids, [workspace.id]);
         assert_eq!(todo.assignee_agent_id, None);
@@ -677,14 +766,295 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_after_failed_or_unacknowledged_delivery_preserves_one_start() {
+        let (store, root) = fixture().await;
+        let mut request = event(SourceKind::Lark, "om-replay", vec![]);
+        request.body = "/do 修复回放".into();
+        sqlx::query(
+            "CREATE TRIGGER reject_source BEFORE INSERT ON event_queue WHEN NEW.kind='source'
+                     BEGIN SELECT RAISE(ABORT, 'simulated queue failure'); END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(persist_events(store.clone(), rx));
+        let (persisted, mut ack) = tokio::sync::oneshot::channel();
+        tx.send(PendingSourceEvent {
+            event: request.clone(),
+            persisted,
+        })
+        .unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut ack)
+            .await
+            .is_err());
+        sqlx::query("DROP TRIGGER reject_source")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), ack)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(tx);
+        writer.await.unwrap();
+        // A second poll/stream delivery must retain the first acknowledged payload.
+        let mut changed = request.clone();
+        changed.body = "/todo 保存".into();
+        enqueue_event(&store, &changed).await.unwrap();
+        let queued = automation::claim(&store, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.kind, "source");
+        assert_eq!(queued.payload, serde_json::to_value(&request).unwrap());
+
+        sqlx::query(
+            "CREATE TRIGGER reject_start BEFORE INSERT ON event_queue WHEN NEW.kind='start'
+                     BEGIN SELECT RAISE(ABORT, 'simulated start insert failure'); END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(ingest_into(&store, &root, request.clone()).await.is_err());
+        assert_eq!(store.count("todo").await.unwrap(), 0);
+        sqlx::query("DROP TRIGGER reject_start")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store.pool().close().await;
+
+        let store = Store::open(&root.join("agenta.db")).await.unwrap();
+        automation::recover(&store).await.unwrap();
+        let queued = automation::claim(&store, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let IngestOutcome::Todo(todo) = ingest_into(
+            &store,
+            &root,
+            serde_json::from_value(queued.payload).unwrap(),
+        )
+        .await
+        .unwrap() else {
+            panic!("rolled-back delivery must retry");
+        };
+        assert_start(&store, &todo, true).await;
+        store.pool().close().await;
+
+        // Crash after commit, before acknowledging the source claim.
+        let store = Store::open(&root.join("agenta.db")).await.unwrap();
+        automation::recover(&store).await.unwrap();
+        let queued = automation::claim(&store, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.kind, "source");
+        assert!(matches!(
+            ingest_into(
+                &store,
+                &root,
+                serde_json::from_value(queued.payload).unwrap()
+            )
+            .await
+            .unwrap(),
+            IngestOutcome::Duplicate
+        ));
+        assert_eq!(store.count("todo").await.unwrap(), 1);
+        assert!(
+            store
+                .get_todo(&todo.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .assignee_is_explicit
+        );
+        assert_start(&store, &todo, true).await;
+        store.delete_todo(&todo.id).await.unwrap();
+        assert!(matches!(
+            ingest_into(&store, &root, request).await.unwrap(),
+            IngestOutcome::Duplicate
+        ));
+        assert_eq!(store.count("todo").await.unwrap(), 0);
+        tokio::fs::remove_dir_all(root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn identical_external_ids_are_independent_across_source_bindings() {
+        let (store, root) = fixture().await;
+        let mut repo = event(SourceKind::Github, "issue-1", vec![]);
+        repo.workspace_id = Some("w1".into());
+        repo.github_repo = Some("acme/first".into());
+        let mut other_workspace = repo.clone();
+        other_workspace.workspace_id = Some("w2".into());
+        let mut other_repo = repo.clone();
+        other_repo.github_repo = Some("acme/second".into());
+        let bot = event(SourceKind::Lark, "om-1", vec![]);
+        let mut other_bot = bot.clone();
+        other_bot.bot_agent_id = Some("agent-2".into());
+        let mut other_profile = bot.clone();
+        other_profile.profile = Some("cli_second".into());
+        for input in [
+            repo,
+            other_workspace,
+            other_repo,
+            bot,
+            other_bot,
+            other_profile,
+        ] {
+            enqueue_event(&store, &input).await.unwrap();
+            enqueue_event(&store, &input).await.unwrap();
+            assert!(!matches!(
+                ingest_into(&store, &root, input.clone()).await.unwrap(),
+                IngestOutcome::Duplicate
+            ));
+            assert!(matches!(
+                ingest_into(&store, &root, input).await.unwrap(),
+                IngestOutcome::Duplicate
+            ));
+        }
+        let (events, targets): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(DISTINCT target) FROM event_queue WHERE kind='source'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!((events, targets), (6, 6));
+        assert_eq!(store.count("todo").await.unwrap(), 1);
+        assert_eq!(store.count("inbox").await.unwrap(), 5);
+        tokio::fs::remove_dir_all(root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn legacy_rows_dedupe_only_their_original_binding() {
+        let (store, root) = fixture().await;
+        let mut request = event(SourceKind::Lark, "om-legacy", vec![]);
+        request.body = "/do 修复".into();
+        let mut original = Todo::new("旧任务");
+        original.source = Some(SourceRef {
+            kind: SourceKind::Lark,
+            label: "飞书".into(),
+            external_id: Some(request.external_id.clone()),
+            detail: Some(json!({"profile": "cli_test"}).to_string()),
+            url: None,
+        });
+        store.save_todo(&original).await.unwrap();
+        assert!(matches!(
+            ingest_into(&store, &root, request.clone()).await.unwrap(),
+            IngestOutcome::Duplicate
+        ));
+        assert_start(&store, &original, false).await;
+        request.bot_agent_id = Some("rebound-agent".into());
+        assert!(matches!(
+            ingest_into(&store, &root, request).await.unwrap(),
+            IngestOutcome::Inbox(_)
+        ));
+
+        let mut issue = event(SourceKind::Github, "issue-42", vec![]);
+        issue.url = Some("https://github.com/acme/agenta/issues/42".into());
+        issue.workspace_id = Some("original".into());
+        let inbox = InboxItem {
+            id: service::new_id(),
+            title: issue.title.clone(),
+            body: issue.body.clone(),
+            sender: None,
+            source: SourceRef {
+                kind: SourceKind::Github,
+                label: "GitHub".into(),
+                url: issue.url.clone(),
+                external_id: Some(issue.external_id.clone()),
+                detail: None,
+            },
+            workspace_id: issue.workspace_id.clone(),
+            received_at: Utc::now(),
+            status: InboxStatus::Archived,
+            snooze_until: None,
+            archived: true,
+            todo_id: None,
+            suggestion: None,
+        };
+        store.save_inbox(&inbox).await.unwrap();
+        let mut fork = issue.clone();
+        fork.workspace_id = Some("second-checkout".into());
+        assert!(matches!(
+            ingest_into(&store, &root, fork).await.unwrap(),
+            IngestOutcome::Inbox(_)
+        ));
+        assert!(matches!(
+            ingest_into(&store, &root, issue).await.unwrap(),
+            IngestOutcome::Duplicate
+        ));
+        assert_eq!(store.count("inbox").await.unwrap(), 3);
+        tokio::fs::remove_dir_all(root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn matching_a_rule_routes_work_without_granting_start_permission() {
+        use agenta_protocol::{MatchKind, RouterRole, RouterRule};
+
+        let (store, root) = fixture().await;
+        let mut bot = store.get_agent("agent-1").await.unwrap().unwrap();
+        bot.bot.as_mut().unwrap().route_to = BotRoute::Router;
+        store.save_agent(&bot).await.unwrap();
+        let group = service::default_group(&bot.id);
+        store.save_group(&group).await.unwrap();
+        store
+            .save_router(&RouterRole {
+                agent_id: bot.id,
+                rules: vec![RouterRule {
+                    id: "alerts".into(),
+                    name: "告警分派".into(),
+                    enabled: true,
+                    priority: 1,
+                    match_kind: MatchKind::Keyword,
+                    match_value: "alert".into(),
+                    group_id: group.id.clone(),
+                }],
+            })
+            .await
+            .unwrap();
+        for (id, sender, chat_type, starts) in [
+            ("owner-private", "sender", "p2p", true),
+            ("owner-group", "sender", "group", false),
+            ("stranger", "other", "p2p", false),
+        ] {
+            let mut message = event(SourceKind::Lark, id, vec![]);
+            message.body = "/do ALERT".into();
+            message.sender = Some(sender.into());
+            message.chat_type = Some(chat_type.into());
+            match ingest_into(&store, &root, message).await.unwrap() {
+                IngestOutcome::Todo(todo) if starts => {
+                    assert_eq!(todo.group_id.as_ref(), Some(&group.id));
+                    assert_start(&store, &todo, true).await;
+                }
+                IngestOutcome::Inbox(item) if !starts => {
+                    assert_eq!(item.suggestion.unwrap().group_id.as_ref(), Some(&group.id));
+                    assert!(item.snooze_until.is_none());
+                }
+                _ => panic!("unexpected result for {id}"),
+            }
+        }
+        let mut issue = event(SourceKind::Github, "issue-10", vec!["agenta".into()]);
+        issue.body = "/do ALERT".into();
+        let IngestOutcome::Todo(todo) = ingest_into(&store, &root, issue).await.unwrap() else {
+            panic!("labeled issue should create a Todo");
+        };
+        assert_eq!(todo.group_id.as_ref(), Some(&group.id));
+        assert!(todo.assignee_agent_id.is_none());
+        assert_start(&store, &todo, false).await;
+        tokio::fs::remove_dir_all(root).await.ok();
+    }
+
+    #[tokio::test]
     async fn github_label_routes_to_router_and_other_goes_to_inbox() {
         let (store, root) = fixture().await;
         let mut labeled_event = event(SourceKind::Github, "issue-42", vec!["agenta".to_string()]);
         labeled_event.workspace_id = Some("workspace-1".to_string());
         let labeled = ingest_into(&store, &root, labeled_event).await.unwrap();
-        let IngestOutcome::Todo { todo, start: false } = labeled else {
+        let IngestOutcome::Todo(todo) = labeled else {
             panic!("expected todo");
         };
+        assert_start(&store, &todo, false).await;
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
         assert!(todo.assignee_is_explicit);
         assert!(has_legacy_direct_assignee(&store, &todo, "agent-1")

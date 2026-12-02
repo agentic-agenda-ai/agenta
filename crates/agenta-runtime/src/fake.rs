@@ -125,6 +125,7 @@ pub async fn run(
             &session_id,
             json!({
                 "model": ctx.agent.model,
+                "effort": ctx.effort_override.as_deref().unwrap_or_else(|| ctx.agent.effort.as_str()),
                 "commands": [],
                 "images": false,
             }),
@@ -286,7 +287,8 @@ pub async fn run(
             RuntimeCommand::ConfigureAcpModel { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("只有 ACP 会话支持此模型配置")));
             }
-            RuntimeCommand::ConfigureAcpOption { reply, .. } => {
+            RuntimeCommand::ConfigureAcpOption { reply, .. }
+            | RuntimeCommand::ConfigureAcpEffort { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("只有 ACP 会话支持此选项配置")));
             }
             RuntimeCommand::AnswerQuestion { reply, .. }

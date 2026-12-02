@@ -7,6 +7,8 @@
 .conversation-prompt > textarea {
   display: block;
   width: 100%;
+  min-height: 44px;
+  max-height: min(260px, 36vh);
 }
 
 .conversation-prompt-shortcuts {
@@ -39,11 +41,11 @@
 
 .conversation-prompt-preview {
   min-width: 0;
-  max-height: 180px;
-  margin-block-start: 4px;
-  padding: 4px 8px;
+  max-height: 190px;
+  margin-block-start: 6px;
+  padding: 8px 10px;
   overflow: auto;
   border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--panel);
+  border-radius: 8px;
+  background: var(--panel-2);
 }

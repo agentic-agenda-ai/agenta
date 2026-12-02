@@ -79,6 +79,12 @@ impl Store {
                 PRIMARY KEY (kind, id)
             )",
             "CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities(kind, updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_entities_source_external ON entities(json_extract(data,'$.source.externalId'))
+                WHERE kind IN ('inbox','todo') AND json_extract(data,'$.source.externalId') IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS idx_session_todo ON entities(json_extract(data,'$.todoId'),updated_at DESC)
+                WHERE kind='session'",
+            crate::reminders::TODO_DUE_INDEX,
+            crate::reminders::INBOX_SNOOZE_INDEX,
             "CREATE TABLE IF NOT EXISTS session_events (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -97,6 +103,35 @@ impl Store {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             )",
+            "CREATE TABLE IF NOT EXISTS routines (
+                id TEXT PRIMARY KEY, next_at INTEGER, data TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_routines_next ON routines(next_at) WHERE next_at IS NOT NULL",
+            "CREATE TABLE IF NOT EXISTS event_queue (
+                key TEXT PRIMARY KEY, target TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'ready', available_at INTEGER NOT NULL DEFAULT 0,
+                lease TEXT, lease_until INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+                dispatched_at INTEGER, session_id TEXT, outcome TEXT, error TEXT
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_queue_ready ON event_queue(state, available_at)",
+            "CREATE INDEX IF NOT EXISTS idx_queue_target ON event_queue(target, state)",
+            "CREATE INDEX IF NOT EXISTS idx_queue_session ON event_queue(session_id) WHERE session_id IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS idx_queue_active ON event_queue(session_id) WHERE outcome='running'",
+            "CREATE INDEX IF NOT EXISTS idx_queue_runs ON event_queue(dispatched_at) WHERE dispatched_at IS NOT NULL",
+            "CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_id TEXT NOT NULL,
+                content TEXT NOT NULL, source_session_id TEXT,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, scope_id, updated_at DESC)",
+            "CREATE TABLE IF NOT EXISTS pending_actions (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, todo_id TEXT,
+                title TEXT NOT NULL, detail TEXT NOT NULL, action TEXT NOT NULL,
+                status TEXT NOT NULL, result TEXT,
+                created_at INTEGER NOT NULL, resolved_at INTEGER
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_actions_pending ON pending_actions(status, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_actions_todo ON pending_actions(todo_id, status)",
         ];
         for statement in statements {
             sqlx::query(statement)
@@ -113,7 +148,7 @@ impl Store {
         Self::put_on(&self.pool, kind, id, value).await
     }
 
-    async fn put_on<'e, T: Serialize>(
+    pub(crate) async fn put_on<'e, T: Serialize>(
         executor: impl Executor<'e, Database = Sqlite>,
         kind: &str,
         id: &str,
@@ -151,7 +186,7 @@ impl Store {
         Self::get_on(&self.pool, kind, id).await
     }
 
-    async fn get_on<'e, T: DeserializeOwned>(
+    pub(crate) async fn get_on<'e, T: DeserializeOwned>(
         executor: impl Executor<'e, Database = Sqlite>,
         kind: &str,
         id: &str,
@@ -385,6 +420,11 @@ impl Store {
         self.put("todo", &todo.id, &stored).await
     }
 
+    pub async fn save_todo_on(conn: &mut SqliteConnection, todo: &Todo) -> Result<()> {
+        let stored = StoredTodo { todo, assignee_is_explicit: todo.assignee_is_explicit };
+        Self::put_on(conn, "todo", &todo.id, &stored).await
+    }
+
     pub async fn mark_todo_started(&self, id: &str) -> Result<Option<Todo>> {
         let now = Utc::now().to_rfc3339();
         let data: Option<String> = sqlx::query_scalar(
@@ -416,15 +456,15 @@ impl Store {
         self.list("session").await
     }
 
-    pub async fn get_session(&self, id: &str) -> Result<Option<Session>> {
-        self.get("session", id).await
-    }
-
     pub async fn sessions_for_todo(&self, id: &str) -> Result<Vec<Session>> {
         let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM entities WHERE kind='session'
             AND json_extract(data,'$.todoId')=? ORDER BY updated_at DESC, id")
             .bind(id).fetch_all(&self.pool).await?;
         rows.iter().map(|data| Ok(serde_json::from_str(data)?)).collect()
+    }
+
+    pub async fn get_session(&self, id: &str) -> Result<Option<Session>> {
+        self.get("session", id).await
     }
 
     pub async fn save_session(&self, session: &Session) -> Result<()> {
@@ -652,6 +692,10 @@ impl Store {
         self.put("inbox", &item.id, item).await
     }
 
+    pub async fn save_inbox_on(conn: &mut SqliteConnection, item: &InboxItem) -> Result<()> {
+        Self::put_on(conn, "inbox", &item.id, item).await
+    }
+
     // -- meta ------------------------------------------------------------------
 
     pub async fn count(&self, kind: &str) -> Result<i64> {
@@ -663,13 +707,19 @@ impl Store {
     }
 
     pub async fn clear_all(&self) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for statement in [
+            "DELETE FROM event_queue",
+            "DELETE FROM routines",
+            "DELETE FROM memories",
+            "DELETE FROM pending_actions",
             "DELETE FROM session_events",
             "DELETE FROM entities",
             "DELETE FROM kv",
         ] {
-            sqlx::query(statement).execute(&self.pool).await?;
+            sqlx::query(statement).execute(&mut *tx).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 

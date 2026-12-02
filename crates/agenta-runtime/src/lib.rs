@@ -9,6 +9,9 @@ pub mod manager;
 
 pub use detect::detect_runtimes;
 pub use lifecycle::{RuntimeEvent, RuntimeEvents};
-pub use manager::{status_event, status_name, RuntimeCommand, RuntimeContext, RuntimeManager};
+pub use manager::{
+    agent_tools_hint, status_event, status_name, McpBridge, RuntimeCommand, RuntimeContext,
+    RuntimeManager,
+};
 
 pub mod skill_catalog;

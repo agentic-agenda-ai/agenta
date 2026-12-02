@@ -126,8 +126,8 @@ export function QuickCapture({
     !workspaceId || allowsWorkspace(group, workspaceId);
   const eligible = (id?: string | null) => groups.find((group) => group.id === id && canUseWorkspace(group))?.id;
   const suggestion = triage?.text === triageText && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
-  const suggestedGroupId = eligible(workspace?.defaultGroupId) ??
-    (manualTodo || saveOnly ? undefined : eligible(suggestion?.groupId)) ?? eligible(bootstrap?.settings.defaultGroupId);
+  const suggestedGroupId = (manualTodo || saveOnly ? undefined : eligible(suggestion?.groupId)) ??
+    eligible(workspace?.defaultGroupId) ?? eligible(bootstrap?.settings.defaultGroupId);
   const wantsChat = !command && mode === "capture" && /^只开个会话/.test(trimmedText);
   const target = chosenGroup ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
   const chat = target === "chat";

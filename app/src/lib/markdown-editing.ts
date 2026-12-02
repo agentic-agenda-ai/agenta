@@ -107,3 +107,73 @@ export function indentMarkdownSelection(selection: Selection, deindent: boolean)
   if (replacement === text.slice(first, last)) return;
   return { from: first, to: last, insert: replacement, start: nextStart, end: nextEnd };
 }
+
+export function wrapMarkdownSelection(
+  selection: Selection,
+  prefix: string,
+  suffix = prefix,
+  placeholder = "",
+): PromptEdit {
+  const { text, start, end } = selection;
+  if (
+    start >= prefix.length &&
+    text.slice(start - prefix.length, start) === prefix &&
+    text.slice(end, end + suffix.length) === suffix
+  ) {
+    return {
+      from: start - prefix.length,
+      to: end + suffix.length,
+      insert: text.slice(start, end),
+      start: start - prefix.length,
+      end: end - prefix.length,
+    };
+  }
+  if (
+    end - start >= prefix.length + suffix.length &&
+    text.slice(start, start + prefix.length) === prefix &&
+    text.slice(end - suffix.length, end) === suffix
+  ) {
+    return {
+      from: start,
+      to: end,
+      insert: text.slice(start + prefix.length, end - suffix.length),
+      start,
+      end: end - prefix.length - suffix.length,
+    };
+  }
+  if (start === end) {
+    const insert = `${prefix}${placeholder}${suffix}`;
+    return {
+      from: start,
+      to: end,
+      insert,
+      start: start + prefix.length,
+      end: start + prefix.length + placeholder.length,
+    };
+  }
+  const selected = text.slice(start, end);
+  return {
+    from: start,
+    to: end,
+    insert: `${prefix}${selected}${suffix}`,
+    start: start + prefix.length,
+    end: start + prefix.length + selected.length,
+  };
+}
+
+export function wrapMarkdownCodeBlock(selection: Selection): PromptEdit {
+  const { text, start, end } = selection;
+  const selected = text.slice(start, end);
+  const lead = start > 0 && text[start - 1] !== "\n" ? "\n" : "";
+  const trail = end < text.length && text[end] !== "\n" ? "\n" : "";
+  const open = `${lead}\`\`\`\n`;
+  const close = `\n\`\`\`${trail}`;
+  const caretStart = start + open.length;
+  return {
+    from: start,
+    to: end,
+    insert: `${open}${selected}${close}`,
+    start: caretStart,
+    end: caretStart + selected.length,
+  };
+}

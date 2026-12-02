@@ -2,4 +2,4 @@
 import type { Priority } from "./Priority";
 import type { Quadrant } from "./Quadrant";
 
-export type InboxActionParams = { id: string, action: string, groupId: string | null, priority: Priority | null, quadrant: Quadrant | null, reply: string | null, };
+export type InboxActionParams = { id: string, action: string, groupId: string | null, priority: Priority | null, quadrant: Quadrant | null, reply: string | null, snoozeUntil?: string | null, };

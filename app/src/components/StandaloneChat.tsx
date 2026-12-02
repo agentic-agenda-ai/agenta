@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n";
+import { runtimeLabel } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
 import type { Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
@@ -82,14 +83,16 @@ export default function StandaloneChat({
       } else {
         const created = await rpc<Session>("session.create", {
           title: summarizeTodoTitle(value || attachments[0]?.name || t("新对话")),
-          agentId,
+          agentId: input.agentId ?? agentId,
           groupId: groupId ?? null,
           workspaceId: workspaceChoice || null,
           temporaryWorkspace: !workspaceChoice,
           initialPrompt: value,
           attachments,
+          runtimeOverride: input.runtimeOverride,
           codexOptions: input.codexOptions,
           modelOverride: input.modelOverride,
+          effortOverride: input.effortOverride,
           acpOptions: input.acpOptions,
         });
         if (active.current) onStarted(created);
@@ -162,7 +165,7 @@ export default function StandaloneChat({
         </div>
         {session ? (
           <div className="detail-meta">
-            {[agent?.name, currentWorkspace?.name ?? t("临时工作区")]
+            {[agent?.name, runtimeLabel[session.runtime], currentWorkspace?.name ?? t("临时工作区")]
               .filter(Boolean).join(" · ")}
           </div>
         ) : (
@@ -191,7 +194,8 @@ export default function StandaloneChat({
         {session?.pendingApproval ? <ConversationApproval session={session} busy={approving} onApprove={approve} /> : null}
         {!session && !workspaceAllowed ? <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p> : null}
         <ConversationComposer
-          session={session} draftAgent={agent} events={events} connected={online} submitting={sending} stopping={stopping}
+          session={session} draftAgent={agent} availableAgents={agents} onSelectDraftAgent={setAgentChoice}
+          events={events} connected={online} submitting={sending} stopping={stopping}
           draftKey={session ? conversationDraftKey("session", session.id) : conversationDraftKey("standalone", workspaceId ?? groupId)}
           draftPatch={actions.draftPatch}
           onDraftPatchApplied={actions.consumePatch}
@@ -199,9 +203,11 @@ export default function StandaloneChat({
           onSend={send} onStop={(target) => void stop(target)} inputRef={input}
           canSubmit={Boolean(session || (agentId && workspaceAllowed))}
           workspaceIsGit={currentWorkspace?.kind === "repo"}
+          workspaceName={currentWorkspace?.name}
           reviewWorkspaceId={currentWorkspace?.id}
           groupId={groupId}
           onUseTemporary={!session ? () => setWorkspaceChoice("") : undefined}
+          onOpenChanges={session?.worktreePath ? () => setChangesOpen(true) : undefined}
         />
       </div>
       {actions.dialog}

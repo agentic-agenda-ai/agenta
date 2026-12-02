@@ -664,6 +664,9 @@ pub struct Session {
     pub effort: Effort,
     #[serde(default)]
     #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
     pub codex_options: Option<CodexTurnOptions>,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -797,6 +800,9 @@ pub struct InboxItem {
     pub received_at: DateTime<Utc>,
     pub status: InboxStatus,
     #[serde(default)]
+    #[ts(optional = nullable)]
+    pub snooze_until: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub archived: bool,
     pub suggestion: Option<TriageSuggestion>,
     pub todo_id: Option<Id>,
@@ -808,6 +814,285 @@ pub struct InboxItem {
 // ---------------------------------------------------------------------------
 // Settings, machines, bootstrap
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
+pub enum Cadence {
+    Once,
+    Daily,
+    Weekly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Routine {
+    pub id: Id,
+    pub title: String,
+    pub prompt: String,
+    pub first_run_at: DateTime<Utc>,
+    pub timezone: String,
+    pub cadence: Cadence,
+    pub todo_id: Option<Id>,
+    pub group_id: Option<Id>,
+    pub workspace_id: Option<Id>,
+    pub enabled: bool,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub last_todo_id: Option<Id>,
+    pub last_error: Option<String>,
+    /// Set when an Agent scheduled this follow-up from its own session. The
+    /// session can then replace or cancel only its own pending follow-up.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub origin_session_id: Option<Id>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SaveRoutineParams {
+    #[ts(optional = nullable)]
+    pub id: Option<Id>,
+    pub title: String,
+    pub prompt: String,
+    pub first_run_at: DateTime<Utc>,
+    pub timezone: String,
+    pub cadence: Cadence,
+    #[ts(optional = nullable)]
+    pub todo_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub group_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub workspace_id: Option<Id>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SetRoutineEnabledParams {
+    pub id: Id,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct DeleteRoutineParams {
+    pub id: Id,
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+// ---------------------------------------------------------------------------
+
+/// Where a remembered conclusion is visible. A Todo keeps its own progress
+/// across sessions, a group shares reusable lessons, an Agent keeps personal
+/// preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum MemoryScope {
+    Todo,
+    Group,
+    Agent,
+}
+
+impl MemoryScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::Group => "group",
+            Self::Agent => "agent",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "todo" => Self::Todo,
+            "group" => Self::Group,
+            "agent" => Self::Agent,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Memory {
+    pub id: Id,
+    pub scope: MemoryScope,
+    pub scope_id: Id,
+    pub content: String,
+    /// The session that wrote this entry, for the audit trail.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub source_session_id: Option<Id>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RememberParams {
+    pub session_id: Id,
+    pub content: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope: Option<MemoryScope>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RecallParams {
+    pub session_id: Id,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub query: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope: Option<MemoryScope>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub limit: Option<u32>,
+}
+
+/// A person writing memory from the UI. Agent writes go through
+/// `RememberParams`, which is bound to a session.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AddMemoryParams {
+    pub scope: MemoryScope,
+    pub scope_id: Id,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ListMemoriesParams {
+    pub scope: MemoryScope,
+    pub scope_id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct DeleteMemoryParams {
+    pub id: Id,
+}
+
+// ---------------------------------------------------------------------------
+// Agent-scheduled follow-ups and durable approvals
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ScheduleFollowupParams {
+    pub session_id: Id,
+    /// Relative delay. The daemon owns the clock so an Agent cannot race it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub delay_seconds: Option<i64>,
+    /// Absolute time, used when the caller already resolved one.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub at: Option<DateTime<Utc>>,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CancelFollowupParams {
+    pub session_id: Id,
+}
+
+/// An external or irreversible write an Agent may not perform alone. The
+/// daemon keeps the pending action in SQLite, so approval survives restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub enum ApprovalAction {
+    TodoComplete,
+    LarkReply { text: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum PendingActionStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Failed,
+}
+
+impl PendingActionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "pending" => Self::Pending,
+            "approved" => Self::Approved,
+            "rejected" => Self::Rejected,
+            "failed" => Self::Failed,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct PendingAction {
+    pub id: Id,
+    pub session_id: Id,
+    pub todo_id: Option<Id>,
+    pub title: String,
+    pub detail: String,
+    pub action: ApprovalAction,
+    pub status: PendingActionStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub result: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RequestApprovalParams {
+    pub session_id: Id,
+    pub title: String,
+    pub detail: String,
+    pub action: ApprovalAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ResolveActionParams {
+    pub id: Id,
+    /// `approve` or `reject`.
+    pub decision: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -903,6 +1188,12 @@ pub struct Bootstrap {
     pub todos: Vec<Todo>,
     pub sessions: Vec<Session>,
     pub inbox: Vec<InboxItem>,
+    #[serde(default)]
+    pub routines: Vec<Routine>,
+    #[serde(default)]
+    pub memories: Vec<Memory>,
+    #[serde(default)]
+    pub pending_actions: Vec<PendingAction>,
     pub runtimes: Vec<RuntimeInfo>,
     pub machines: Vec<Machine>,
     #[serde(default)]
@@ -965,6 +1256,11 @@ pub enum ServerEvent {
         session_id: Id,
     },
     InboxUpserted { item: InboxItem },
+    RoutineUpserted { routine: Routine },
+    RoutineRemoved { id: Id },
+    MemoryUpserted { memory: Memory },
+    MemoryRemoved { id: Id },
+    PendingActionUpserted { action: PendingAction },
     AgentUpserted { agent: Agent },
     GroupUpserted { group: Group },
     WorkspaceUpserted { workspace: Workspace },
@@ -1038,7 +1334,7 @@ pub struct UpdateTodoParams {
     pub tags: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct CreateSessionParams {
@@ -1055,8 +1351,14 @@ pub struct CreateSessionParams {
     pub initial_prompt: Option<String>,
     #[ts(optional = nullable)]
     pub attachments: Option<Vec<UploadAttachment>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub runtime_override: Option<RuntimeKind>,
     #[ts(optional = nullable)]
     pub model_override: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub effort_override: Option<String>,
     #[ts(optional = nullable)]
     pub codex_options: Option<CodexTurnOptions>,
     #[serde(default)]
@@ -1104,6 +1406,9 @@ pub struct CodexTurnOptions {
     pub plan_mode: Option<bool>,
     #[ts(optional = nullable)]
     pub fast: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1112,6 +1417,31 @@ pub struct CodexTurnOptions {
 pub struct ConfigureCodexParams {
     pub session_id: Id,
     pub options: CodexTurnOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ConfigureSessionTargetParams {
+    pub session_id: Id,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub agent_id: Option<Id>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub runtime: Option<RuntimeKind>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub model: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub clear_reasoning_effort: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub fast: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1289,6 +1619,9 @@ pub struct InboxActionParams {
     pub priority: Option<Priority>,
     pub quadrant: Option<Quadrant>,
     pub reply: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub snooze_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

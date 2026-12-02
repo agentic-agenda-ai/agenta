@@ -15,6 +15,7 @@ import { InboxView } from "./InboxView";
 import { AgentsView } from "./AgentsView";
 import { GroupsView } from "./GroupsView";
 import { SettingsView } from "./SettingsView";
+import { RoutinesView } from "./RoutinesView";
 import { AppearanceSettings } from "./InterfaceSettings";
 import StandaloneChat from "./StandaloneChat";
 import { QuickCapture } from "./QuickCapture";
@@ -29,6 +30,7 @@ const settingsTabs = [
   { id: "agents", label: "Agent 库", icon: "agent" },
   { id: "groups", label: "小组", icon: "team" },
   { id: "workspaces", label: "工作区", icon: "folder" },
+  { id: "routines", label: "定时任务", icon: "schedule" },
   { id: "routing", label: "路由规则", icon: "routing" },
   { id: "sources", label: "来源", icon: "inbox" },
 ] as const;
@@ -233,6 +235,7 @@ export function MainWindow() {
   }, []);
   useEffect(() => {
     const onMessage = (event: Event) => handleMessage((event as CustomEvent<MessageTarget>).detail);
+    const onOpenSearch = () => setConversationSearch(true);
     const onSearch = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && !event.isComposing) {
         event.preventDefault();
@@ -240,9 +243,11 @@ export function MainWindow() {
       }
     };
     window.addEventListener("agenta:open-message", onMessage);
+    window.addEventListener("agenta:open-search", onOpenSearch);
     window.addEventListener("keydown", onSearch);
     return () => {
       window.removeEventListener("agenta:open-message", onMessage);
+      window.removeEventListener("agenta:open-search", onOpenSearch);
       window.removeEventListener("keydown", onSearch);
     };
   }, []);
@@ -523,6 +528,7 @@ export function MainWindow() {
           settingsTab === "agents" ? <AgentsView />
             : settingsTab === "groups" ? <GroupsView />
             : settingsTab === "workspaces" ? <WorkspacesView initialWorkspaceId={workspaceScope?.id} />
+            : settingsTab === "routines" ? <RoutinesView onOpenTodo={openCreatedTodo} />
             : settingsTab === "appearance" ? <AppearanceSettings />
             : <SettingsView key={settingsTab} section={settingsTab} />
         ) : null}

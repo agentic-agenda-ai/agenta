@@ -1,0 +1,795 @@
+use crate::{automation, new_id, Store};
+use agenta_protocol::{
+    AppSettings, Cadence, CreateTodoParams, Group, InboxItem, InboxStatus, Routine,
+    SaveRoutineParams, SourceKind, SourceRef, Todo, Workspace,
+};
+use anyhow::{ensure, Context, Result};
+use chrono::{DateTime, Days, TimeZone, Utc};
+use chrono_tz::Tz;
+use serde_json::json;
+use sqlx::SqliteConnection;
+
+/// Calculate directly from the original wall clock. Repeated local times fire
+/// once. If the clock skips the scheduled time, skip that occurrence.
+fn next_after(routine: &Routine, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+    if routine.first_run_at > now {
+        return Ok(Some(routine.first_run_at));
+    }
+    let step = match routine.cadence {
+        Cadence::Once => return Ok(None),
+        Cadence::Daily => 1,
+        Cadence::Weekly => 7,
+    };
+    let tz: Tz = routine.timezone.parse().context("未知时区")?;
+    let first = routine.first_run_at.with_timezone(&tz);
+    let today = now.with_timezone(&tz).date_naive();
+    let elapsed = (today - first.date_naive()).num_days().max(0) as u64;
+    let mut days = elapsed / step * step;
+    loop {
+        let date = first
+            .date_naive()
+            .checked_add_days(Days::new(days))
+            .context("日期超出范围")?;
+        if let Some(at) = tz
+            .from_local_datetime(&date.and_time(first.time()))
+            .earliest()
+        {
+            if at > now {
+                return Ok(Some(at.to_utc()));
+            }
+        }
+        days += step;
+    }
+}
+
+async fn get(conn: &mut SqliteConnection, id: &str) -> Result<Option<Routine>> {
+    let data: Option<String> = sqlx::query_scalar("SELECT data FROM routines WHERE id=?")
+        .bind(id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(data.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+async fn put(conn: &mut SqliteConnection, routine: &Routine) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO routines(id,next_at,data) VALUES(?,?,?)
+        ON CONFLICT(id) DO UPDATE SET next_at=excluded.next_at, data=excluded.data",
+    )
+    .bind(&routine.id)
+    .bind(routine.next_run_at.map(|d| d.timestamp_millis()))
+    .bind(serde_json::to_string(routine)?)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn list(store: &Store) -> Result<Vec<Routine>> {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT data FROM routines ORDER BY next_at IS NULL,next_at,id")
+            .fetch_all(store.pool())
+            .await?;
+    rows.iter().map(|s| Ok(serde_json::from_str(s)?)).collect()
+}
+
+async fn cancel_pending(conn: &mut SqliteConnection, routine_id: &str) -> Result<()> {
+    sqlx::query("UPDATE event_queue SET state='cancelled',lease=NULL,lease_until=NULL
+        WHERE kind='start' AND state IN ('ready','leased') AND json_extract(payload,'$.routineId')=?")
+        .bind(routine_id).execute(conn).await?;
+    Ok(())
+}
+
+async fn validate_target(conn: &mut SqliteConnection, routine: &Routine) -> Result<()> {
+    if let Some(id) = &routine.todo_id {
+        ensure!(
+            routine.cadence == Cadence::Once
+                && routine.group_id.is_none()
+                && routine.workspace_id.is_none(),
+            "已有 Todo 的定时跟进只支持一次，执行时继承 Todo 的分配"
+        );
+        let todo: Todo = Store::get_on(&mut *conn, "todo", id)
+            .await?
+            .context("目标 Todo 已删除")?;
+        ensure!(todo.status.is_open(), "目标 Todo 已完成或归档");
+    }
+    if let Some(id) = &routine.workspace_id {
+        Store::get_on::<Workspace>(&mut *conn, "workspace", id)
+            .await?
+            .context("定时任务的工作区已移除")?;
+    }
+    if let Some(id) = &routine.group_id {
+        let group: Group = Store::get_on(&mut *conn, "group", id)
+            .await?
+            .context("定时任务的小组已移除")?;
+        ensure!(
+            routine
+                .workspace_id
+                .as_deref()
+                .is_none_or(|id| group.allows_workspace(id)),
+            "小组没有此工作区的执行权限"
+        );
+    }
+    Ok(())
+}
+
+pub async fn save(store: &Store, params: SaveRoutineParams, now: DateTime<Utc>) -> Result<Routine> {
+    ensure!(
+        !params.title.trim().is_empty() && !params.prompt.trim().is_empty(),
+        "请填写标题和执行内容"
+    );
+    let _: Tz = params.timezone.parse().context("未知时区")?;
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let old = match &params.id {
+        Some(id) => Some(get(&mut tx, id).await?.context("定时任务不存在")?),
+        None => None,
+    };
+    let rescheduled = old.as_ref().is_none_or(|routine| {
+        routine.first_run_at != params.first_run_at
+            || routine.cadence != params.cadence
+            || routine.timezone != params.timezone
+    });
+    if rescheduled {
+        ensure!(params.first_run_at > now, "首次执行时间须晚于现在");
+    }
+    let mut routine = Routine {
+        id: params.id.unwrap_or_else(new_id),
+        title: params.title.trim().into(),
+        prompt: params.prompt.trim().into(),
+        first_run_at: params.first_run_at,
+        timezone: params.timezone,
+        cadence: params.cadence,
+        todo_id: params.todo_id,
+        group_id: params.group_id,
+        workspace_id: params.workspace_id,
+        enabled: true,
+        next_run_at: Some(params.first_run_at),
+        last_run_at: None,
+        last_todo_id: None,
+        last_error: None,
+        origin_session_id: None,
+    };
+    validate_target(&mut tx, &routine).await?;
+    if let Some(old) = old {
+        // A completed one-shot can be scheduled again by choosing a new date.
+        routine.enabled = old.enabled
+            || (rescheduled && old.cadence == Cadence::Once && old.last_run_at.is_some());
+        routine.last_run_at = old.last_run_at;
+        routine.last_todo_id = old.last_todo_id.clone();
+        routine.last_error = old.last_error;
+        if rescheduled {
+            cancel_pending(&mut tx, &routine.id).await?;
+        } else {
+            routine.next_run_at = old.next_run_at;
+        }
+    }
+    if !routine.enabled {
+        routine.next_run_at = None;
+    }
+    put(&mut tx, &routine).await?;
+    tx.commit().await?;
+    Ok(routine)
+}
+
+pub async fn set_enabled(
+    store: &Store,
+    id: &str,
+    enabled: bool,
+    now: DateTime<Utc>,
+) -> Result<Routine> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut routine = get(&mut tx, id).await?.context("定时任务不存在")?;
+    if enabled && !routine.enabled {
+        validate_target(&mut tx, &routine).await?;
+        routine.next_run_at =
+            Some(next_after(&routine, now)?.context("请先为单次任务选择新的执行时间")?);
+        routine.last_error = None;
+        sqlx::query("UPDATE routines SET failures=0 WHERE id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    } else if !enabled {
+        routine.next_run_at = None;
+        cancel_pending(&mut tx, id).await?;
+    }
+    routine.enabled = enabled;
+    put(&mut tx, &routine).await?;
+    tx.commit().await?;
+    Ok(routine)
+}
+
+pub async fn delete(store: &Store, id: &str) -> Result<()> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    cancel_pending(&mut tx, id).await?;
+    sqlx::query("DELETE FROM routines WHERE id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// An Agent may only schedule a follow-up for its own Todo, and only one at a
+/// time: calling again replaces the pending one instead of stacking timers.
+pub async fn save_followup(
+    store: &Store,
+    session_id: &str,
+    todo_id: &str,
+    first_run_at: DateTime<Utc>,
+    prompt: &str,
+    now: DateTime<Utc>,
+) -> Result<Routine> {
+    let prompt = prompt.trim();
+    ensure!(!prompt.is_empty(), "请填写跟进时要继续做的事");
+    // A tiny delay would let an Agent spin on its own wake-ups; the per-Todo
+    // daily run limit still bounds the damage if it tries.
+    ensure!(
+        first_run_at > now + chrono::Duration::seconds(10),
+        "跟进时间至少要在 10 秒之后"
+    );
+    ensure!(
+        first_run_at < now + chrono::Duration::days(30),
+        "跟进时间不能超过 30 天"
+    );
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM routines WHERE next_at IS NOT NULL")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut existing: Vec<Routine> = Vec::new();
+    for row in rows {
+        let routine: Routine = serde_json::from_str(&row)?;
+        if routine.todo_id.as_deref() == Some(todo_id)
+            && routine.origin_session_id.as_deref() == Some(session_id)
+            && routine.next_run_at.is_some()
+        {
+            existing.push(routine);
+        }
+    }
+    let mut routine = Routine {
+        id: existing
+            .first()
+            .map(|routine| routine.id.clone())
+            .unwrap_or_else(new_id),
+        title: format!("跟进：{}", first_line(prompt, 40)),
+        prompt: prompt.to_string(),
+        first_run_at,
+        timezone: "UTC".to_string(),
+        cadence: Cadence::Once,
+        todo_id: Some(todo_id.to_string()),
+        group_id: None,
+        workspace_id: None,
+        enabled: true,
+        next_run_at: Some(first_run_at),
+        last_run_at: None,
+        last_todo_id: None,
+        last_error: None,
+        origin_session_id: Some(session_id.to_string()),
+    };
+    validate_target(&mut tx, &routine).await?;
+    cancel_pending(&mut tx, &routine.id).await?;
+    for stale in existing.iter().skip(1) {
+        cancel_pending(&mut tx, &stale.id).await?;
+        sqlx::query("DELETE FROM routines WHERE id=?")
+            .bind(&stale.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(old) = existing.first() {
+        routine.last_run_at = old.last_run_at;
+        routine.last_todo_id = old.last_todo_id.clone();
+    }
+    put(&mut tx, &routine).await?;
+    tx.commit().await?;
+    Ok(routine)
+}
+
+/// Cancel only the follow-ups this session scheduled for this Todo.
+pub async fn cancel_followup(
+    store: &Store,
+    session_id: &str,
+    todo_id: &str,
+) -> Result<Vec<String>> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM routines WHERE next_at IS NOT NULL")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut cancelled = Vec::new();
+    for row in rows {
+        let routine: Routine = serde_json::from_str(&row)?;
+        if routine.todo_id.as_deref() == Some(todo_id)
+            && routine.origin_session_id.as_deref() == Some(session_id)
+        {
+            cancel_pending(&mut tx, &routine.id).await?;
+            sqlx::query("DELETE FROM routines WHERE id=?")
+                .bind(&routine.id)
+                .execute(&mut *tx)
+                .await?;
+            cancelled.push(routine.id);
+        }
+    }
+    tx.commit().await?;
+    Ok(cancelled)
+}
+
+fn first_line(value: &str, limit: usize) -> String {
+    let line = value.lines().next().unwrap_or_default().trim();
+    match line.char_indices().nth(limit) {
+        Some((index, _)) => format!("{}…", line[..index].trim_end()),
+        None => line.to_string(),
+    }
+}
+
+#[derive(Default)]
+pub struct Changes {
+    pub routines: Vec<Routine>,
+    pub todos: Vec<Todo>,
+    pub inbox: Vec<InboxItem>,
+}
+
+/// Providers may emit both a terminal turn event and a terminal status. Only
+/// the first one for the dispatched run counts towards the failure limit.
+pub async fn settle_run(
+    store: &Store,
+    session_id: &str,
+    at: DateTime<Utc>,
+    status: agenta_protocol::SessionStatus,
+    failure_limit: u32,
+) -> Result<Option<Routine>> {
+    use agenta_protocol::SessionStatus;
+    let outcome = match status {
+        SessionStatus::Failed => "failed",
+        SessionStatus::WaitingInput | SessionStatus::Completed => "completed",
+        SessionStatus::Interrupted | SessionStatus::Archived => "interrupted",
+        _ => return Ok(None),
+    };
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let run: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "UPDATE event_queue SET outcome=?
+        WHERE key=(SELECT key FROM event_queue WHERE session_id=? AND outcome='running'
+          AND dispatched_at<=? ORDER BY dispatched_at DESC,rowid DESC LIMIT 1)
+        RETURNING json_extract(payload,'$.routineId'),json_extract(payload,'$.todoId')",
+    )
+    .bind(outcome)
+    .bind(session_id)
+    .bind(at.timestamp_millis())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let mut changed = None;
+    if let Some((Some(id), todo_id)) = run {
+        if let Some(mut routine) = get(&mut tx, &id).await? {
+            let failures: u32 = sqlx::query_scalar(
+                "UPDATE routines SET failures=
+                CASE WHEN ?='failed' THEN failures+1 ELSE 0 END WHERE id=? RETURNING failures",
+            )
+            .bind(outcome)
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if failures >= failure_limit {
+                routine.enabled = false;
+                routine.next_run_at = None;
+                routine.last_error =
+                    Some(format!("连续 {failures} 次后台运行失败，定时任务已暂停"));
+                cancel_pending(&mut tx, &id).await?;
+            } else if routine.last_todo_id == todo_id {
+                routine.last_error = match outcome {
+                    "failed" => Some("后台运行失败，请查看关联 Todo 的会话".into()),
+                    "interrupted" => Some("后台运行已中断".into()),
+                    _ => None,
+                };
+            }
+            put(&mut tx, &routine).await?;
+            changed = Some(routine);
+        }
+    }
+    tx.commit().await?;
+    Ok(changed)
+}
+
+async fn enqueue_occurrence(
+    conn: &mut SqliteConnection,
+    routine: &mut Routine,
+    due: DateTime<Utc>,
+    now: DateTime<Utc>,
+    settings: &AppSettings,
+) -> Result<Option<Todo>> {
+    let key = format!("routine:{}:{}", routine.id, due.timestamp_millis());
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM event_queue WHERE key=?)
+         OR EXISTS(SELECT 1 FROM event_queue WHERE kind='start'
+             AND state IN ('ready','leased','dispatching') AND json_extract(payload,'$.routineId')=?)",
+    )
+    .bind(&key)
+    .bind(&routine.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if pending {
+        return Ok(None);
+    }
+
+    let (todo_id, created) = match &routine.todo_id {
+        Some(id) => (id.clone(), None),
+        None => {
+            let workspace_group = match &routine.workspace_id {
+                Some(id) => Store::get_on::<Workspace>(&mut *conn, "workspace", id)
+                    .await?
+                    .and_then(|workspace| workspace.default_group_id),
+                None => None,
+            };
+            let todo = crate::service::build_todo(
+                CreateTodoParams {
+                    title: routine.title.clone(),
+                    description: Some(routine.prompt.clone()),
+                    group_id: routine.group_id.clone(),
+                    workspace_ids: Some(routine.workspace_id.clone().into_iter().collect()),
+                    source: Some(SourceRef {
+                        kind: SourceKind::Schedule,
+                        label: routine.title.clone(),
+                        url: None,
+                        external_id: Some(key.clone()),
+                        detail: Some(due.to_rfc3339()),
+                    }),
+                    ..Default::default()
+                },
+                workspace_group
+                    .as_deref()
+                    .or(settings.default_group_id.as_deref()),
+                settings.default_agent_id.as_deref(),
+            )?;
+            Store::save_todo_on(conn, &todo).await?;
+            (todo.id.clone(), Some(todo))
+        }
+    };
+    let payload = json!({
+        "routineId": routine.id,
+        "todoId": todo_id,
+        "followup": routine.todo_id.is_some(),
+        "prompt": routine.prompt,
+    });
+    automation::enqueue_on(conn, &key, &format!("todo:{todo_id}"), "start", &payload).await?;
+    routine.last_todo_id = Some(todo_id);
+    routine.last_run_at = Some(now);
+    routine.last_error = None;
+    Ok(created)
+}
+
+/// One occurrence, its Todo and its launch intent share a commit. A sleeping
+/// machine catches up once per routine, regardless of the number of missed days.
+pub async fn tick(store: &Store, now: DateTime<Utc>) -> Result<Changes> {
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM routines WHERE next_at<=? ORDER BY next_at LIMIT 32")
+            .bind(now.timestamp_millis())
+            .fetch_all(store.pool())
+            .await?;
+    let mut changes = Changes::default();
+    if ids.is_empty() {
+        return Ok(changes);
+    }
+    let settings = store.settings("").await?;
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    for id in ids {
+        let Some(mut routine) = get(&mut tx, &id).await? else {
+            continue;
+        };
+        let Some(due) = routine.next_run_at.filter(|d| *d <= now) else {
+            continue;
+        };
+        if let Err(error) = validate_target(&mut tx, &routine).await {
+            // Database failures must roll back the tick, rather than silently pausing work.
+            if error.is::<sqlx::Error>() || error.is::<serde_json::Error>() {
+                return Err(error);
+            }
+            routine.last_error = Some(error.to_string());
+            routine.next_run_at = None;
+        } else {
+            routine.next_run_at = next_after(&routine, now)?;
+            if let Some(todo) =
+                enqueue_occurrence(&mut tx, &mut routine, due, now, &settings).await?
+            {
+                changes.todos.push(todo);
+            }
+        }
+        routine.enabled = routine.next_run_at.is_some();
+        put(&mut tx, &routine).await?;
+        changes.routines.push(routine);
+    }
+    tx.commit().await?;
+    Ok(changes)
+}
+
+/// Make a dead letter visible in the same transaction that stops retrying it.
+pub async fn finish(
+    store: &Store,
+    event: &automation::Event,
+    problem: Option<&str>,
+    pause: bool,
+) -> Result<Changes> {
+    let mut changes = Changes::default();
+    let Some(reason) = problem else {
+        let mut conn = store.pool().acquire().await?;
+        automation::finish_on(&mut conn, event, None).await?;
+        return Ok(changes);
+    };
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    if !automation::finish_on(&mut tx, event, Some(reason)).await? {
+        return Ok(changes);
+    }
+    if let Some(id) = event.payload.get("routineId").and_then(|v| v.as_str()) {
+        if let Some(mut routine) = get(&mut tx, id).await? {
+            routine.last_error = Some(reason.to_owned());
+            if pause {
+                routine.enabled = false;
+                routine.next_run_at = None;
+                cancel_pending(&mut tx, id).await?;
+            }
+            put(&mut tx, &routine).await?;
+            changes.routines.push(routine);
+        }
+    }
+    if let Some(id) = event.target.strip_prefix("todo:") {
+        // JSON patch preserves the stored explicit-assignee bit and any existing approval reason.
+        let timestamp = Utc::now().to_rfc3339();
+        let data: Option<String> = sqlx::query_scalar(
+            "UPDATE entities SET data=json_set(data,'$.status','needs_me',
+             '$.needsMeReason',?,'$.updatedAt',?), updated_at=?
+             WHERE kind='todo' AND id=?
+             AND json_extract(data,'$.status') NOT IN ('done','archived','needs_me','blocked')
+             RETURNING data",
+        )
+        .bind(reason)
+        .bind(&timestamp)
+        .bind(&timestamp)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(data) = data {
+            changes.todos.push(serde_json::from_str(&data)?);
+        }
+    } else {
+        let item = InboxItem {
+            id: new_id(),
+            source: SourceRef {
+                kind: SourceKind::Agent,
+                label: "后台事件".into(),
+                external_id: Some(event.key.clone()),
+                url: None,
+                detail: None,
+            },
+            title: "来源事件处理失败".into(),
+            body: reason.into(),
+            sender: None,
+            received_at: Utc::now(),
+            status: InboxStatus::Unread,
+            archived: false,
+            suggestion: None,
+            todo_id: None,
+            workspace_id: None,
+            snooze_until: None,
+        };
+        Store::save_inbox_on(&mut tx, &item).await?;
+        changes.inbox.push(item);
+    }
+    tx.commit().await?;
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn at(value: &str) -> DateTime<Utc> {
+        value.parse().unwrap()
+    }
+
+    fn schedule(first: &str, cadence: Cadence) -> SaveRoutineParams {
+        SaveRoutineParams {
+            id: None,
+            title: "周报".into(),
+            prompt: "总结本周进展".into(),
+            first_run_at: at(first),
+            timezone: "America/New_York".into(),
+            cadence,
+            todo_id: None,
+            group_id: None,
+            workspace_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_machine_coalesces_and_keeps_new_york_wall_clock() {
+        let root = std::env::temp_dir().join(new_id());
+        let path = root.join("agenta.db");
+        let store = Store::open(&path).await.unwrap();
+        let routine = save(
+            &store,
+            schedule("2025-02-28T22:00:00Z", Cadence::Weekly),
+            at("2025-02-01T00:00:00Z"),
+        )
+        .await
+        .unwrap();
+        let now = at("2025-03-22T10:00:00Z");
+        let reopened = Store::open(&path).await.unwrap();
+        let (a, b) = tokio::join!(tick(&store, now), tick(&reopened, now));
+        assert_eq!(a.unwrap().todos.len() + b.unwrap().todos.len(), 1);
+        let first = list(&store).await.unwrap().pop().unwrap();
+        assert_eq!(first.next_run_at, Some(at("2025-03-28T21:00:00Z")));
+        let event = automation::claim(&reopened, now).await.unwrap().unwrap();
+        assert_eq!(
+            event.payload["todoId"].as_str(),
+            first.last_todo_id.as_deref()
+        );
+        assert_eq!(event.payload["routineId"], routine.id);
+        // A still-queued launch coalesces even across another period.
+        let later = tick(&store, at("2025-03-30T10:00:00Z")).await.unwrap();
+        assert!(later.todos.is_empty());
+        set_enabled(&store, &routine.id, false, now).await.unwrap();
+        assert!(
+            automation::reserve_dispatch(&store, &event, "never-launch", now)
+                .await
+                .is_err()
+        );
+        assert!(automation::claim(&store, now).await.unwrap().is_none());
+        let resumed = set_enabled(&store, &routine.id, true, now).await.unwrap();
+        assert_eq!(resumed.next_run_at, first.next_run_at);
+        delete(&store, &routine.id).await.unwrap();
+        assert!(list(&store).await.unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_shot_follows_existing_todo_and_requires_new_date_to_rearm() {
+        let root = std::env::temp_dir().join(new_id());
+        let store = Store::open(&root.join("agenta.db")).await.unwrap();
+        let todo = Todo::new("等待 CI");
+        store.save_todo(&todo).await.unwrap();
+        let now = at("2025-03-08T09:00:00Z");
+        let mut p = schedule("2025-03-08T17:00:00Z", Cadence::Weekly);
+        p.todo_id = Some(todo.id.clone());
+        assert!(save(&store, p.clone(), now).await.is_err());
+        p.cadence = Cadence::Once;
+        let routine = save(&store, p.clone(), now).await.unwrap();
+        let due = p.first_run_at;
+        let c = tick(&store, due).await.unwrap();
+        assert!(c.todos.is_empty());
+        assert_eq!(c.routines[0].next_run_at, None);
+        assert_eq!(c.routines[0].last_todo_id, Some(todo.id.clone()));
+        assert!(!c.routines[0].enabled);
+        assert!(set_enabled(&store, &routine.id, true, due).await.is_err());
+        p.id = Some(routine.id);
+        p.first_run_at = due + Duration::days(1);
+        let routine = save(&store, p, due).await.unwrap();
+        assert!(routine.enabled);
+        assert!(automation::claim(&store, due).await.unwrap().is_none());
+        let mut closed = todo;
+        closed.status = agenta_protocol::TodoStatus::Done;
+        store.save_todo(&closed).await.unwrap();
+        let changed = tick(&store, due + Duration::days(2)).await.unwrap();
+        assert!(changed.routines[0]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("完成"));
+        assert!(automation::claim(&store, due + Duration::days(2))
+            .await
+            .unwrap()
+            .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_followup_replaces_its_own_timer_and_stays_on_its_todo() {
+        let root = std::env::temp_dir().join(new_id());
+        let store = Store::open(&root.join("agenta.db")).await.unwrap();
+        let todo = Todo::new("等待 CI");
+        store.save_todo(&todo).await.unwrap();
+        let now = at("2025-03-08T09:00:00Z");
+        let first = save_followup(&store, "s1", &todo.id, now + Duration::minutes(30), "看 CI 结果", now)
+            .await
+            .unwrap();
+        assert_eq!(first.origin_session_id.as_deref(), Some("s1"));
+        assert_eq!(first.cadence, Cadence::Once);
+        assert!(first.title.starts_with("跟进："));
+        assert!(automation::claim(&store, now).await.unwrap().is_none());
+        let replaced = save_followup(&store, "s1", &todo.id, now + Duration::hours(2), "再看一次", now)
+            .await
+            .unwrap();
+        assert_eq!(replaced.id, first.id);
+        assert_eq!(replaced.prompt, "再看一次");
+        assert_eq!(list(&store).await.unwrap().len(), 1);
+        // Another session's follow-up is a different timer.
+        save_followup(&store, "s2", &todo.id, now + Duration::hours(1), "接手检查", now)
+            .await
+            .unwrap();
+        assert_eq!(list(&store).await.unwrap().len(), 2);
+        assert_eq!(cancel_followup(&store, "s1", &todo.id).await.unwrap().len(), 1);
+        assert_eq!(list(&store).await.unwrap().len(), 1);
+        // The daemon owns the clock: too soon and too far are both rejected.
+        assert!(save_followup(&store, "s1", &todo.id, now + Duration::seconds(1), "太快", now)
+            .await
+            .is_err());
+        assert!(save_followup(&store, "s1", &todo.id, now + Duration::days(31), "太远", now)
+            .await
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dst_gap_is_skipped_and_fall_fold_runs_once() {
+        let root = std::env::temp_dir().join(new_id());
+        let store = Store::open(&root.join("agenta.db")).await.unwrap();
+        let now = at("2025-01-01T00:00:00Z");
+        let routine = save(
+            &store,
+            schedule("2025-03-08T07:30:00Z", Cadence::Daily),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_after(&routine, routine.first_run_at).unwrap(),
+            Some(at("2025-03-10T06:30:00Z"))
+        );
+        let routine = save(
+            &store,
+            schedule("2025-11-01T05:30:00Z", Cadence::Daily),
+            now,
+        )
+        .await
+        .unwrap();
+        let first_fold = at("2025-11-02T05:30:00Z");
+        assert_eq!(
+            next_after(&routine, routine.first_run_at).unwrap(),
+            Some(first_fold)
+        );
+        assert_eq!(
+            next_after(&routine, first_fold).unwrap(),
+            Some(at("2025-11-03T06:30:00Z"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_background_turns_pause_the_routine_once_each() {
+        let root = std::env::temp_dir().join(new_id());
+        let store = Store::open(&root.join("db")).await.unwrap();
+        let first = at("2025-02-01T14:00:00Z");
+        let routine = save(
+            &store,
+            schedule("2025-02-01T14:00:00Z", Cadence::Daily),
+            first - Duration::days(1),
+        )
+        .await
+        .unwrap();
+        for day in 0..3 {
+            let now = first + Duration::days(day);
+            let changes = tick(&store, now).await.unwrap();
+            assert_eq!(changes.todos.len(), 1);
+            let run = automation::claim(&store, now).await.unwrap().unwrap();
+            let session = new_id();
+            automation::reserve_dispatch(&store, &run, &session, now)
+                .await
+                .unwrap();
+            finish(&store, &run, None, false).await.unwrap();
+            let failed = agenta_protocol::SessionStatus::Failed;
+            let updated = settle_run(&store, &session, now, failed, 3)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated.enabled, day < 2);
+            assert!(settle_run(&store, &session, now, failed, 3)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert!(tick(&store, first + Duration::days(3))
+            .await
+            .unwrap()
+            .todos
+            .is_empty());
+        let routine = set_enabled(&store, &routine.id, true, first + Duration::days(3))
+            .await
+            .unwrap();
+        assert_eq!(routine.last_error, None);
+        assert!(routine.enabled);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

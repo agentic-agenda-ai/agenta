@@ -30,8 +30,11 @@ import { conversationDraftKey, useConversationDraft } from "../lib/conversation-
 import { useConversationActions } from "./useConversationActions";
 import type { MessageTarget } from "./ConversationSearch";
 import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
+import { RoutinesView } from "./RoutinesView";
+import { TodoMemory } from "./TodoMemory";
+import { TodoApprovals } from "./TodoApprovals";
 
-type Tab = "overview" | "plan" | "sessions" | "diff";
+type Tab = "overview" | "plan" | "sessions" | "diff" | "followups" | "memory";
 
 const statusOptions: TodoStatus[] = [
   "unscheduled",
@@ -74,6 +77,7 @@ export function TodoDetail({
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>("sessions");
   const [newConversation, setNewConversation] = useState(false);
+  const [draftAgentChoice, setDraftAgentChoice] = useState("");
   const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [sending, setSending] = useState(false);
@@ -123,10 +127,18 @@ export function TodoDetail({
   const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
   const assignee = bootstrap?.agents.find((entry) => entry.id === todo.assigneeAgentId);
   const lead = bootstrap?.agents.find((entry) => entry.id === group?.leadAgentId);
-  const draftAgent = assignee ?? lead ?? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId);
+  const draftAgent = (draftAgentChoice ? bootstrap?.agents.find((entry) => entry.id === draftAgentChoice) : undefined)
+    ?? assignee
+    ?? lead
+    ?? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId);
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
+  const activeWorkspaceId = displayedSession ? displayedSession.workspaceId ?? undefined : workspaces[0]?.id;
+  const activeWorkspace = bootstrap?.workspaces.find((workspace) => workspace.id === activeWorkspaceId);
   const temporaryWorkspace = todo.workspaceIds.length === 0;
+  const memoryCount = (bootstrap?.memories ?? []).filter(
+    (memory) => memory.scope === "todo" && memory.scopeId === todo.id,
+  ).length;
   const pending = activeSession?.pendingApproval;
   const otherApproval = currentSessions.find((session) => session.id !== activeSessionId && session.pendingApproval);
 
@@ -151,9 +163,10 @@ export function TodoDetail({
 
   useEffect(() => {
     setNewConversation(false);
+    setDraftAgentChoice("");
     setHistorySessionId(null);
     setTab("sessions");
-  }, [conversationRequest]);
+  }, [conversationRequest, todo.id]);
 
   useEffect(() => {
     if (historySession && tab === "sessions") returnFromHistory.current?.focus();
@@ -224,16 +237,20 @@ export function TodoDetail({
       if (!session) {
         const created = await rpc<Session>("session.create", {
           todoId: todo.id,
+          agentId: input.agentId ?? (draftAgentChoice || undefined),
           temporaryWorkspace,
           initialPrompt: value,
           attachments,
+          runtimeOverride: input.runtimeOverride,
           codexOptions: input.codexOptions,
           modelOverride: input.modelOverride,
+          effortOverride: input.effortOverride,
           acpOptions: input.acpOptions,
         });
         if (mounted.current) {
           setSelectedSessionId((current) => current === selectedSessionId ? created.id : current);
           setNewConversation(false);
+          setDraftAgentChoice("");
         }
       } else {
         await rpc(input.queue ? "session.queueAdd" : input.expectedTurnId ? "session.steer" : "session.send", {
@@ -394,6 +411,12 @@ export function TodoDetail({
         <button className={`tab${tab === "diff" ? " active" : ""}`} aria-pressed={tab === "diff"} onClick={() => setTab("diff")}>
           {t("变更") + " "} {diff?.hasChanges ? "·" : ""}
         </button>
+        <button className={`tab${tab === "followups" ? " active" : ""}`} aria-pressed={tab === "followups"} onClick={() => setTab("followups")}>
+          {t("定时跟进")}
+        </button>
+        <button className={`tab${tab === "memory" ? " active" : ""}`} aria-pressed={tab === "memory"} onClick={() => setTab("memory")}>
+          {t("记忆") + " "} {memoryCount > 0 ? `· ${memoryCount}` : ""}
+        </button>
         {tab === "sessions" && !historySession && !newConversation ? (
           <TodoConversationControls
             agents={bootstrap?.agents ?? []}
@@ -410,6 +433,7 @@ export function TodoDetail({
       </div>
 
       <div className={tab === "sessions" ? "detail-body todo-session-body" : "detail-body"}>
+        <TodoApprovals todo={todo} />
         {tab === "sessions" ? (
           <>
             {historySession ? (
@@ -458,6 +482,8 @@ export function TodoDetail({
           </div>
         ) : null}
 
+        {tab === "followups" ? <RoutinesView todo={todo} /> : null}
+        {tab === "memory" ? <TodoMemory todo={todo} /> : null}
 
         {tab === "overview" ? (
           <>
@@ -664,17 +690,18 @@ export function TodoDetail({
         ) : null}
         {tab === "sessions" && !historySession ? (
           <ConversationComposer
-            session={displayedSession} draftAgent={draftAgent} events={events} connected={connection === "online"}
+            session={displayedSession} draftAgent={draftAgent} availableAgents={bootstrap?.agents ?? []}
+            onSelectDraftAgent={setDraftAgentChoice} events={events} connected={connection === "online"}
             submitting={sending || creating} stopping={displayedSession !== undefined && stopping === displayedSession.id}
             draftKey={composerKey}
             draftPatch={actions.draftPatch} onDraftPatchApplied={actions.consumePatch}
             focusOnMount={messageTarget?.sessionId !== displayedSessionId || messageTarget?.seq === undefined}
             onSend={send} todoId={todo.id} groupId={todo.groupId ?? undefined}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
-            workspaceIsGit={displayedSession
-              ? bootstrap?.workspaces.some((workspace) => workspace.id === displayedSession.workspaceId && workspace.kind === "repo")
-              : workspaces[0]?.kind === "repo"}
-            reviewWorkspaceId={displayedSession ? displayedSession.workspaceId ?? undefined : workspaces[0]?.id}
+            workspaceIsGit={activeWorkspace?.kind === "repo"}
+            workspaceName={activeWorkspace?.name}
+            reviewWorkspaceId={activeWorkspaceId}
+            onOpenChanges={displayedSession?.worktreePath ? () => setTab("diff") : undefined}
           />
         ) : null}
       </div>

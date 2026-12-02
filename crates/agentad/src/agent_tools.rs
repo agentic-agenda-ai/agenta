@@ -1,0 +1,438 @@
+//! Session-scoped tools an Agent calls through its MCP server.
+//!
+//! Everything here is addressed by the session id the daemon injected into the
+//! MCP process, so an Agent cannot act on another Agent's Todo. The daemon
+//! owns the clock, the Todo state and the credentials.
+use crate::{
+    rpc::{conflict, internal, invalid_params, not_found},
+    state::{find_lark_cli, AppState},
+};
+use agenta_core::{actions, automation, memory, routines, service};
+use agenta_protocol::{
+    ApprovalAction, CancelFollowupParams, DeleteMemoryParams, ListMemoriesParams, Memory,
+    MemoryScope, PendingAction, PendingActionStatus, RecallParams, RememberParams,
+    RequestApprovalParams, ResolveActionParams, Routine, RpcError, ScheduleFollowupParams,
+    ServerEvent, Session, Todo, TodoStatus, UpdateTodoParams,
+};
+use chrono::{Duration, Utc};
+use serde_json::json;
+
+const APPROVAL_REASON: &str = "等待批准：";
+
+pub(crate) struct SessionScope {
+    pub(crate) session: Session,
+    pub(crate) todo: Option<Todo>,
+}
+
+async fn load_scope(state: &AppState, session_id: &str) -> Result<SessionScope, RpcError> {
+    let session = state
+        .store
+        .get_session(session_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("会话不存在"))?;
+    let todo = match session.todo_id.as_deref() {
+        Some(id) => state.store.get_todo(id).await.map_err(internal)?,
+        None => None,
+    };
+    Ok(SessionScope { session, todo })
+}
+
+fn require_todo(scope: &SessionScope) -> Result<&Todo, RpcError> {
+    scope
+        .todo
+        .as_ref()
+        .ok_or_else(|| conflict("这段对话还没有关联 Todo，先把它升级成 Todo"))
+}
+
+pub(crate) async fn schedule_followup(
+    state: &AppState,
+    params: ScheduleFollowupParams,
+) -> Result<Routine, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    let todo = require_todo(&scope)?;
+    if !todo.status.is_open() {
+        return Err(conflict("Todo 已完成或归档，不再安排跟进"));
+    }
+    let now = Utc::now();
+    let first_run_at = match (params.delay_seconds, params.at) {
+        (Some(_), Some(_)) => {
+            return Err(invalid_params("请只提供 delaySeconds 或 at 其中一个"));
+        }
+        (Some(seconds), None) => now + Duration::seconds(seconds),
+        (None, Some(at)) => at,
+        (None, None) => return Err(invalid_params("请提供 delaySeconds 或 at")),
+    };
+    let routine = routines::save_followup(
+        &state.store,
+        &scope.session.id,
+        &todo.id,
+        first_run_at,
+        &params.prompt,
+        now,
+    )
+    .await
+    .map_err(invalid_params)?;
+    state.broadcast(ServerEvent::RoutineUpserted {
+        routine: routine.clone(),
+    });
+    Ok(routine)
+}
+
+pub(crate) async fn cancel_followup(
+    state: &AppState,
+    params: CancelFollowupParams,
+) -> Result<usize, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    let Some(todo) = scope.todo else {
+        return Ok(0);
+    };
+    let cancelled = routines::cancel_followup(&state.store, &scope.session.id, &todo.id)
+        .await
+        .map_err(internal)?;
+    for id in &cancelled {
+        state.broadcast(ServerEvent::RoutineRemoved { id: id.clone() });
+    }
+    Ok(cancelled.len())
+}
+
+fn resolve_scope_id(
+    scope: &SessionScope,
+    requested: MemoryScope,
+) -> Result<(MemoryScope, String), RpcError> {
+    match requested {
+        MemoryScope::Todo => Ok((
+            MemoryScope::Todo,
+            require_todo(scope)?.id.clone(),
+        )),
+        MemoryScope::Group => Ok((
+            MemoryScope::Group,
+            scope
+                .session
+                .group_id
+                .clone()
+                .ok_or_else(|| conflict("这段对话不属于任何小组"))?,
+        )),
+        MemoryScope::Agent => Ok((MemoryScope::Agent, scope.session.agent_id.clone())),
+    }
+}
+
+pub(crate) async fn remember(
+    state: &AppState,
+    params: RememberParams,
+) -> Result<Memory, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    // A Todo-scoped memory is the default because that is what the next
+    // follow-up needs; personal notes must be asked for explicitly.
+    let requested = params.scope.unwrap_or(MemoryScope::Todo);
+    let (scope, scope_id) = resolve_scope_id(&scope, requested)?;
+    let memory = memory::remember(
+        &state.store,
+        scope,
+        &scope_id,
+        &params.content,
+        Some(&params.session_id),
+        Utc::now(),
+    )
+    .await
+    .map_err(invalid_params)?;
+    state.broadcast(ServerEvent::MemoryUpserted {
+        memory: memory.clone(),
+    });
+    Ok(memory)
+}
+
+pub(crate) async fn recall(state: &AppState, params: RecallParams) -> Result<Vec<Memory>, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    let mut scopes = Vec::new();
+    let wanted = params.scope;
+    for candidate in [MemoryScope::Todo, MemoryScope::Group, MemoryScope::Agent] {
+        if wanted.is_some_and(|wanted| wanted != candidate) {
+            continue;
+        }
+        if let Ok((scope, id)) = resolve_scope_id(&scope, candidate) {
+            scopes.push((scope, id));
+        }
+    }
+    memory::search(
+        &state.store,
+        &scopes,
+        params.query.as_deref(),
+        params.limit.unwrap_or(10),
+    )
+    .await
+    .map_err(internal)
+}
+
+pub(crate) async fn list_memories(
+    state: &AppState,
+    params: ListMemoriesParams,
+) -> Result<Vec<Memory>, RpcError> {
+    memory::list(&state.store, params.scope, &params.scope_id)
+        .await
+        .map_err(internal)
+}
+
+pub(crate) async fn delete_memory(
+    state: &AppState,
+    params: DeleteMemoryParams,
+) -> Result<bool, RpcError> {
+    let deleted = memory::delete(&state.store, &params.id)
+        .await
+        .map_err(internal)?;
+    if deleted {
+        state.broadcast(ServerEvent::MemoryRemoved { id: params.id });
+    }
+    Ok(deleted)
+}
+
+fn validate_action(todo: &Todo, action: &ApprovalAction) -> Result<(), RpcError> {
+    match action {
+        ApprovalAction::TodoComplete => {
+            if !todo.status.is_open() {
+                return Err(conflict("Todo 已经完成或归档"));
+            }
+        }
+        ApprovalAction::LarkReply { text } => {
+            if text.trim().is_empty() {
+                return Err(invalid_params("回复内容不能为空"));
+            }
+            if text.chars().count() > 4000 {
+                return Err(invalid_params("回复内容过长"));
+            }
+            let detail = todo
+                .source
+                .as_ref()
+                .filter(|source| source.kind == agenta_protocol::SourceKind::Lark)
+                .and_then(|source| source.detail.as_deref())
+                .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
+                .ok_or_else(|| conflict("这个 Todo 没有飞书来源，无法回复"))?;
+            for key in ["messageId", "profile"] {
+                if detail
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    return Err(conflict("这个 Todo 的飞书来源缺少回复所需的信息"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn request_approval(
+    state: &AppState,
+    params: RequestApprovalParams,
+) -> Result<PendingAction, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    let todo = require_todo(&scope)?;
+    validate_action(todo, &params.action)?;
+    let action = actions::request(
+        &state.store,
+        &scope.session.id,
+        Some(&todo.id),
+        &params.title,
+        &params.detail,
+        &params.action,
+        Utc::now(),
+    )
+    .await
+    .map_err(invalid_params)?;
+    let reason = format!("{APPROVAL_REASON}{}", action.title);
+    // Keep an unrelated "needs me" reason: the person still owes that answer,
+    // and the outcome message waits until the Todo can run again.
+    let already_other = todo.status == TodoStatus::NeedsMe
+        && todo
+            .needs_me_reason
+            .as_deref()
+            .is_some_and(|current| !current.starts_with(APPROVAL_REASON));
+    if !already_other {
+        let updated = service::update_todo(
+            &state.store,
+            UpdateTodoParams {
+                id: todo.id.clone(),
+                status: Some(TodoStatus::NeedsMe),
+                needs_me_reason: Some(reason),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(internal)?;
+        state.broadcast(ServerEvent::TodoUpserted { todo: updated });
+    }
+    state.broadcast(ServerEvent::PendingActionUpserted {
+        action: action.clone(),
+    });
+    Ok(action)
+}
+
+/// Execute an approved action. The Agent never holds these credentials; it
+/// only sees the outcome in the follow-up message.
+async fn execute(state: &AppState, action: &PendingAction) -> Result<String, String> {
+    match &action.action {
+        ApprovalAction::TodoComplete => {
+            let Some(todo_id) = action.todo_id.as_deref() else {
+                return Err("待批准动作缺少 Todo".to_string());
+            };
+            let updated = service::update_todo(
+                &state.store,
+                UpdateTodoParams {
+                    id: todo_id.to_string(),
+                    status: Some(TodoStatus::Done),
+                    progress: Some(100),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            state.broadcast(ServerEvent::TodoUpserted { todo: updated });
+            Ok("Todo 已标记为完成".to_string())
+        }
+        ApprovalAction::LarkReply { text } => {
+            let Some(todo_id) = action.todo_id.as_deref() else {
+                return Err("待批准动作缺少 Todo".to_string());
+            };
+            let todo = state
+                .store
+                .get_todo(todo_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Todo 已删除".to_string())?;
+            let detail = todo
+                .source
+                .as_ref()
+                .and_then(|source| source.detail.as_deref())
+                .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
+                .ok_or_else(|| "Todo 的飞书来源已不可用".to_string())?;
+            let message_id = detail
+                .get("messageId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "缺少飞书 message id".to_string())?;
+            let profile = detail
+                .get("profile")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "缺少飞书 Bot profile".to_string())?;
+            let cli = find_lark_cli().ok_or_else(|| "没有找到 lark-cli".to_string())?;
+            agenta_source::lark::reply(&cli, profile, message_id, text)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok("已回复飞书消息".to_string())
+        }
+    }
+}
+
+pub(crate) async fn resolve_action(
+    state: &AppState,
+    params: ResolveActionParams,
+) -> Result<PendingAction, RpcError> {
+    let claimed = actions::resolve(&state.store, &params.id, &params.decision, Utc::now())
+        .await
+        .map_err(conflict)?;
+    let (result, failed) = if claimed.status == PendingActionStatus::Rejected {
+        ("用户拒绝了此操作".to_string(), false)
+    } else {
+        match execute(state, &claimed).await {
+            Ok(result) => (result, false),
+            Err(error) => (format!("执行失败：{error}"), true),
+        }
+    };
+    let action = actions::finish(&state.store, &claimed.id, &result, failed)
+        .await
+        .map_err(internal)?;
+    state.broadcast(ServerEvent::PendingActionUpserted {
+        action: action.clone(),
+    });
+
+    if let Some(todo_id) = action.todo_id.clone() {
+        clear_approval_reason(state, &todo_id, &action.title).await;
+        // The Agent learns the outcome on its next turn. Reusing the durable
+        // queue means this survives a restart between approval and delivery.
+        let closed = state
+            .store
+            .get_todo(&todo_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|todo| !todo.status.is_open());
+        let prompt = match action.status {
+            PendingActionStatus::Rejected => format!(
+                "你请求批准的动作「{}」被用户拒绝了。不要重复执行；如果仍有其他做法，说明取舍后再继续。",
+                action.title
+            ),
+            PendingActionStatus::Failed => format!(
+                "你请求批准的动作「{}」已获批准，但执行失败：{}。请判断是否需要换一种做法，或请用户处理。",
+                action.title, result
+            ),
+            _ if closed => format!(
+                "你请求批准的动作「{}」已获批准并执行：{}。这个 Todo 已结束，不需要再推进。",
+                action.title, result
+            ),
+            _ => format!(
+                "你请求批准的动作「{}」已获批准并执行：{}。请据此继续，并在需要时更新进度。",
+                action.title, result
+            ),
+        };
+        automation::enqueue(
+            &state.store,
+            &format!("approval:{}", action.id),
+            &format!("todo:{todo_id}"),
+            "start",
+            &json!({
+                "todoId": todo_id,
+                "followup": true,
+                "sessionId": action.session_id,
+                "prompt": prompt,
+            }),
+        )
+        .await
+        .map_err(internal)?;
+    }
+    Ok(action)
+}
+
+async fn clear_approval_reason(state: &AppState, todo_id: &str, title: &str) {
+    let Ok(Some(todo)) = state.store.get_todo(todo_id).await else {
+        return;
+    };
+    let expected = format!("{APPROVAL_REASON}{title}");
+    if todo.needs_me_reason.as_deref() != Some(expected.as_str()) {
+        return;
+    }
+    let Ok(updated) = service::update_todo(
+        &state.store,
+        UpdateTodoParams {
+            id: todo_id.to_string(),
+            clear_needs_me: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    state.broadcast(ServerEvent::TodoUpserted { todo: updated });
+}
+
+/// A deleted or archived Todo must not leave an actionable card behind.
+pub(crate) async fn expire_for_todo(state: &AppState, todo_id: &str, reason: &str) {
+    match actions::expire_for_todo(&state.store, todo_id, reason).await {
+        Ok(expired) => {
+            for action in expired {
+                state.broadcast(ServerEvent::PendingActionUpserted { action });
+            }
+        }
+        Err(error) => tracing::warn!(%error, todo_id, "could not expire pending actions"),
+    }
+}
+
+pub(crate) async fn expire_for_session(state: &AppState, session_id: &str, reason: &str) {
+    match actions::expire_for_session(&state.store, session_id, reason).await {
+        Ok(expired) => {
+            for action in expired {
+                state.broadcast(ServerEvent::PendingActionUpserted { action });
+            }
+        }
+        Err(error) => tracing::warn!(%error, session_id, "could not expire pending actions"),
+    }
+}

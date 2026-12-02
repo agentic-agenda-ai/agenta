@@ -218,6 +218,7 @@ async fn file_rewind_prepares_a_new_worktree_from_the_exact_start() -> Result<()
         runtime: RuntimeKind::Fake,
         model: "fake".into(),
         effort: Effort::Low,
+        reasoning_effort: None,
         codex_options: None,
         acp_options: None,
         native_session_id: None,

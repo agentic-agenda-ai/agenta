@@ -142,6 +142,30 @@ pub(crate) async fn record_locked(
         session.last_event_at = Some(event.created_at);
         session.updated_at = Utc::now();
         state.store.save_session(&session).await?;
+        let terminal_status = event.kind == SessionEventKind::Status
+            && matches!(
+                session.status,
+                SessionStatus::Failed | SessionStatus::Interrupted | SessionStatus::Completed
+            );
+        let approval_finished = previous_status == SessionStatus::WaitingApproval
+            && session.status == SessionStatus::WaitingInput;
+        if current_turn
+            && (event.kind == SessionEventKind::TurnCompleted || terminal_status || approval_finished)
+        {
+            match agenta_core::routines::settle_run(
+                &state.store,
+                &session.id,
+                event.created_at,
+                session.status,
+                agenta_orch::Watchdog::default().max_consecutive_failures,
+            )
+            .await
+            {
+                Ok(Some(routine)) => state.broadcast(ServerEvent::RoutineUpserted { routine }),
+                Err(error) => tracing::warn!(%error, session_id = %session.id, "could not record background run outcome"),
+                Ok(None) => {}
+            }
+        }
         if current {
             if let Err(error) = sync_todo(
                 state,

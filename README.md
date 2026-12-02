@@ -12,7 +12,9 @@ Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Age
 | **M1 端到端骨架** | 可演示 | 首次启动配置 → 和默认 Agent 对话 → 建 Todo → Codex 在 worktree 里改文件 → 界面实时看到事件 → 标记完成。 |
 | **M2 Todo 可日用** | 完成（可转用） | 收件箱 / 需要我 / 今天、四象限 / 看板、⌥Space 快速录入、workspace / worktree、diff 审阅 + 本地合并 / GitHub PR、菜单栏计数 + 通知、飞书 Bot / GitHub 来源、未归档会话升级成 Todo、SQLite 持久化、daemon 重启后的原生会话恢复。 |
 | **★ 切换到 Agenta 开发 Agenta** | 达到入口 | 设计 §5 的 ①②③ 已实测；④「连续一周日常使用」只能靠真实使用积累，见下方出口检查。 |
-| **M3–M6** | 未开始 | Agent 与小组的完整编排、飞书 / GitHub、多机、周回顾等。 |
+| **后台工作流（M3 前置）** | 已实现本地调度 | 设置中的定时任务按日或周创建 Todo，已有 Todo 支持定时跟进。守护进程处理来源去重、截止提醒、稍后回流和空闲会话回收。见 [ADR 0006](docs/adr/0006-always-on-workflows.md)。 |
+| **M3 小组协作** | 已实现本地部分 | Agent 通过本机 MCP 工具自己安排跟进、把结论写进 Todo / 小组 / Agent 记忆，需要外部写入时发起持久化批准，由守护进程执行并把结果送回原会话。组长委派、检查、验收成员会话留给下一版。见 [ADR 0006](docs/adr/0006-always-on-workflows.md)。 |
+| **M4–M6** | 后续里程碑 | 飞书 / GitHub 状态回流、持久化发件箱、免打扰与摘要、多机、周回顾等。 |
 
 当前版本是 **0.1.0 walking skeleton**，优先验证「控制面 / 执行节点分离 + 协议先行 + 假运行时开发」这条路线。
 
@@ -105,11 +107,13 @@ scripts/
 - 可选：Codex CLI 已登录（`codex login`），用于真实 Agent；不装也能用 `fake` runtime 跑完整 UI
 - `jq`（只用于 `scripts/smoke.sh`）
 
-### 1. 构建 daemon
+### 1. 构建 daemon 和 Agent 工具桥
 
 ```bash
-cargo build -p agentad
+cargo build -p agentad -p agenta-mcp
 ```
+
+`agenta-mcp` 是 Agent 调用的本地 MCP 服务，`agentad` 会从自己旁边找这个二进制。没有它时其他功能照常，只是 Agent 不能自己安排跟进、写记忆或发起批准。
 
 ### 2. 安装前端依赖
 
@@ -217,6 +221,7 @@ npm run build
 | `AGENTA_PORT` | agentad 端口，默认 `4719` |
 | `AGENTA_HOST` | agentad 监听地址，默认 `127.0.0.1` |
 | `AGENTA_AGENTAD_BIN` | Electron 启动 daemon 的二进制路径 |
+| `AGENTA_MCP_BIN` | Agent 工具桥的路径，默认找 `agentad` 旁边的 `agenta-mcp` |
 | `AGENTA_DEV_URL` | Electron 开发时加载的 Vite URL |
 | `VITE_AGENTAD_PORT` | 浏览器 UI 连接 daemon 的端口 |
 | `AGENTA_CODEX_BIN` | Codex CLI 路径，默认 `codex` |

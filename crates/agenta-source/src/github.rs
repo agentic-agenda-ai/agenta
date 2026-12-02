@@ -1,4 +1,4 @@
-use crate::{sleep_or_stop, status, GithubRepoConfig, SourceEvent};
+use crate::{sleep_or_stop, status, GithubRepoConfig, PendingSourceEvent, SourceEvent};
 use agenta_protocol::{SourceInfo, SourceKind};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -12,7 +12,7 @@ const POLL_SECONDS: u64 = 120;
 
 pub async fn run_poll(
     repos: Vec<GithubRepoConfig>,
-    events: mpsc::UnboundedSender<SourceEvent>,
+    events: mpsc::UnboundedSender<PendingSourceEvent>,
     status_tx: mpsc::UnboundedSender<SourceInfo>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -43,16 +43,27 @@ pub async fn run_poll(
         let mut round = 0u64;
         let mut errors = Vec::new();
         for repo in &repos {
-            match poll_repo(&gh, repo).await {
-                Ok(items) => {
-                    for event in items {
-                        round += 1;
-                        event_count += 1;
-                        last_event_at = Some(event.received_at);
-                        let _ = events.send(event);
+            for (kind, filter, value) in [
+                ("issue", "--assignee", "@me"),
+                ("pr", "--search", "review-requested:@me"),
+            ] {
+                match poll_items(&gh, repo, kind, filter, value).await {
+                    Ok(items) => {
+                        for item in items.as_array().into_iter().flatten() {
+                            let Some(event) = item_to_event(kind, item, repo) else {
+                                continue;
+                            };
+                            let received_at = event.received_at;
+                            if !event.persist(&events).await {
+                                return;
+                            }
+                            round += 1;
+                            event_count += 1;
+                            last_event_at = Some(received_at);
+                        }
                     }
+                    Err(error) => errors.push(format!("{} ({kind}): {error}", repo.name)),
                 }
-                Err(error) => errors.push(format!("{}: {error}", repo.name)),
             }
         }
         let detail = if errors.is_empty() {
@@ -107,16 +118,22 @@ async fn gh_path() -> Option<PathBuf> {
     output.status.success().then(|| PathBuf::from("gh"))
 }
 
-async fn poll_repo(gh: &Path, repo: &GithubRepoConfig) -> Result<Vec<SourceEvent>> {
-    let issues = gh_json(
+async fn poll_items(
+    gh: &Path,
+    repo: &GithubRepoConfig,
+    kind: &str,
+    filter: &str,
+    value: &str,
+) -> Result<Value> {
+    gh_json(
         gh,
         &[
-            "issue",
+            kind,
             "list",
             "--repo",
             &repo.repo,
-            "--assignee",
-            "@me",
+            filter,
+            value,
             "--state",
             "open",
             "--json",
@@ -125,35 +142,7 @@ async fn poll_repo(gh: &Path, repo: &GithubRepoConfig) -> Result<Vec<SourceEvent
             "30",
         ],
     )
-    .await?;
-    let prs = gh_json(
-        gh,
-        &[
-            "pr",
-            "list",
-            "--repo",
-            &repo.repo,
-            "--search",
-            "review-requested:@me",
-            "--state",
-            "open",
-            "--json",
-            "number,title,body,url,labels,updatedAt",
-            "--limit",
-            "30",
-        ],
-    )
-    .await?;
-
-    let mut events = Vec::new();
-    for (kind, items) in [("issue", issues), ("pr", prs)] {
-        for item in items.as_array().into_iter().flatten() {
-            if let Some(event) = item_to_event(kind, item, repo) {
-                events.push(event);
-            }
-        }
-    }
-    Ok(events)
+    .await
 }
 
 async fn gh_json(gh: &Path, args: &[&str]) -> Result<Value> {
@@ -211,6 +200,7 @@ fn item_to_event(kind: &str, item: &Value, repo: &GithubRepoConfig) -> Option<So
         mentions: Vec::new(),
         labels,
         workspace_id: Some(repo.workspace_id.clone()),
+        github_repo: Some(repo.repo.to_ascii_lowercase()),
         bot_agent_id: None,
         profile: None,
         received_at,

@@ -4,6 +4,9 @@ use agenta_node::WorktreeManager;
 use agenta_runtime::RuntimeManager;
 use tokio::sync::{broadcast, mpsc};
 
+mod router;
+mod watchdog;
+
 async fn fixture() -> AppState {
     fixture_with_events().await.0
 }
@@ -15,6 +18,8 @@ async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<agenta_runt
     let (source_event_tx, _) = mpsc::unbounded_channel();
     let (source_status_tx, _) = mpsc::unbounded_channel();
     let state = AppState {
+        port: 0,
+        mcp_bin: None,
         store,
         auth_token: "test-token".to_string(),
         codex_source_home: home.join("codex-source"),

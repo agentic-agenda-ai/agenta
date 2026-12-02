@@ -1,3 +1,4 @@
+mod agent_tools;
 mod attachments;
 mod conversation_changes;
 mod conversation_checkpoints;
@@ -6,11 +7,14 @@ mod conversation_interaction;
 mod conversation_provider;
 mod conversation_queue;
 mod conversation_references;
+mod conversation_target;
 mod events;
 mod feishu;
 mod rpc;
 mod sources;
+mod scheduler;
 mod state;
+mod watchdog;
 mod ws;
 
 use anyhow::{Context, Result};
@@ -63,11 +67,24 @@ async fn main() -> Result<()> {
         }
     }
 
-    let state = AppState::new().await?;
-    let app = ws::router(state.clone());
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
         .with_context(|| format!("无法监听 {host}:{port}"))?;
+    // Recovery can reclaim leases and rotate auth only after the prior daemon exits.
+    let home = state::agenta_home();
+    std::fs::create_dir_all(&home)?;
+    let home_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join("agentad.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&home_lock).context("此 Agenta 数据目录已有守护进程在运行")?;
+    let state = AppState::new(listener.local_addr()?.port()).await?;
+    scheduler::recover(&state).await?;
+    let app = ws::router(state.clone());
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(scheduler::run(state.clone(), stop_rx));
     let address = listener.local_addr()?;
     println!("agentad listening on http://{address}");
     println!(
@@ -78,6 +95,8 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    let _ = stop.send(true);
+    worker.await?;
     state.lark_setup.stop().await;
     state.runtime_manager.stop_all().await;
     if let Some(manager) = state.source_manager.lock().await.take() {

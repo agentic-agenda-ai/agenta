@@ -2,6 +2,8 @@ import { t } from "../lib/i18n";
 import { useEffect, useState } from "react";
 import type {
   Bootstrap,
+  RouterRole,
+  RouterRule,
   UpdateSettingsParams,
 } from "../protocol";
 import { useApp } from "../state";
@@ -10,6 +12,7 @@ import { interfaceLanguage } from "../lib/preferences";
 import { ChoiceSelect } from "./ChoiceControls";
 import { Modal } from "./ui";
 import { InterfaceLanguageSetting } from "./InterfaceSettings";
+import { formatRuleMatch, RouterRuleEditor } from "./RouterRuleEditor";
 import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage";
 import { TodoCommandsSettings } from "./TodoCommandsSettings";
 
@@ -17,12 +20,16 @@ type SettingsSection = "general" | "routing" | "sources";
 
 const sectionHeaders = {
   general: { title: "通用", description: undefined },
-  routing: { title: "路由规则", description: "配置路由 Agent，查看匹配规则。" },
+  routing: { title: "路由规则", description: "优先级数值越小越先匹配，关键词 * 用于兜底。" },
   sources: { title: "来源", description: "查看飞书和 GitHub 的连接状态。" },
 };
 
 function runtimeReady(runtime: Bootstrap["runtimes"][number]) {
   return runtime.available && runtime.adapterReady && (runtime.loggedIn || runtime.kind === "fake");
+}
+
+function isFallbackRule(rule: RouterRule) {
+  return rule.matchKind === "keyword" && rule.matchValue.trim() === "*";
 }
 
 function RuntimeSettings({ runtimes, detecting, onDetect }: {
@@ -90,8 +97,14 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   const [routerAgentId, setRouterAgentId] = useState(savedRouterAgentId ?? "");
   const [defaultWorkspaceId, setDefaultWorkspaceId] = useState(savedDefaultWorkspaceId ?? "");
   const [saving, setSaving] = useState(false);
+  const [savingRule, setSavingRule] = useState(false);
+  const [editingRuleId, setEditingRuleId] = useState<string | null>();
   const [detecting, setDetecting] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+
+  const rules = [...(bootstrap?.router?.rules ?? [])].sort((a, b) =>
+    Number(isFallbackRule(a)) - Number(isFallbackRule(b)) || a.priority - b.priority);
+  const editingRule = rules.find((rule) => rule.id === editingRuleId);
 
   useEffect(() => {
     setDefaultAgentId(savedDefaultAgentId ?? "");
@@ -119,6 +132,24 @@ export function SettingsView({ section }: { section: SettingsSection }) {
       // handled by rpc
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function changeRule(rule: RouterRule, action: "save" | "delete" = "save") {
+    if (action === "delete" && !window.confirm(t("删除规则「{0}」？", rule.name))) return;
+    setSavingRule(true);
+    try {
+      if (action === "delete") {
+        await rpc<RouterRole>("router.deleteRule", { id: rule.id });
+      } else {
+        await rpc<RouterRole>("router.saveRule", rule);
+      }
+      setEditingRuleId(undefined);
+      toast(t("设置已保存"), "success");
+    } catch {
+      // rpc shows the error. Keep any open draft for a retry.
+    } finally {
+      setSavingRule(false);
     }
   }
 
@@ -277,9 +308,14 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               </div>
             </section>
             <section aria-labelledby="settings-routing-rules-title">
-              <h2 className="settings-section-title" id="settings-routing-rules-title">{t("匹配规则")}</h2>
+              <div className="settings-section-heading">
+                <h2 className="settings-section-title" id="settings-routing-rules-title">{t("匹配规则")}</h2>
+                <button className="primary-button" type="button" disabled={savingRule} onClick={() => setEditingRuleId(null)}>
+                  {t("新建规则")}
+                </button>
+              </div>
               <div className="settings-panel">
-                {(bootstrap?.router?.rules ?? []).map((rule) => (
+                {rules.map((rule) => (
                   <SettingsDisclosure
                     key={rule.id}
                     label={
@@ -292,14 +328,37 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                   >
                     <dl className="settings-data">
                       <dt>{t("匹配")}</dt>
-                      <dd>{rule.matchKind} · {rule.matchValue}</dd>
+                      <dd>{formatRuleMatch(rule, bootstrap?.workspaces ?? [])}</dd>
                       <dt>{t("优先级")}</dt>
                       <dd>{rule.priority}</dd>
                     </dl>
+                    <div className="settings-actions">
+                      <button className="ghost-button" type="button" disabled={savingRule} onClick={() => setEditingRuleId(rule.id)}>
+                        {t("编辑")}
+                      </button>
+                      <button className="ghost-button" type="button" disabled={savingRule}
+                        onClick={() => void changeRule({ ...rule, enabled: !rule.enabled })}>
+                        {t(rule.enabled ? "暂停规则" : "启用规则")}
+                      </button>
+                      <button className="ghost-button danger" type="button" disabled={savingRule} onClick={() => void changeRule(rule, "delete")}>
+                        {t("删除")}
+                      </button>
+                    </div>
                   </SettingsDisclosure>
                 ))}
-                {!bootstrap?.router?.rules.length ? <p className="settings-empty">{t("还没有路由规则")}</p> : null}
+                {!rules.length ? <p className="settings-empty">{t("还没有路由规则")}</p> : null}
               </div>
+              {bootstrap && (editingRuleId === null || editingRule) ? (
+                <RouterRuleEditor
+                  key={editingRuleId}
+                  rule={editingRule}
+                  groups={bootstrap.groups}
+                  workspaces={bootstrap.workspaces}
+                  saving={savingRule}
+                  onSave={(rule) => void changeRule(rule)}
+                  onClose={() => { if (!savingRule) setEditingRuleId(undefined); }}
+                />
+              ) : null}
             </section>
           </>
         ) : null}

@@ -135,8 +135,8 @@ export function dueLabel(value: string | null): string {
   return date.toLocaleDateString(interfaceLanguage(), { month: "short", day: "numeric" });
 }
 
-export function dateTime(value: string): string {
-  return new Date(value).toLocaleString(interfaceLanguage(), { dateStyle: "medium", timeStyle: "short" });
+export function dateTime(value: string, timeZone?: string): string {
+  return new Date(value).toLocaleString(interfaceLanguage(), { dateStyle: "medium", timeStyle: "short", timeZone });
 }
 
 export function truncate(value: string, length: number): string {

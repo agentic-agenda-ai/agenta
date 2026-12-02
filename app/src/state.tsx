@@ -69,6 +69,36 @@ function mergeEvents(existing: SessionEvent[], incoming: SessionEvent[]): Sessio
   return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
 }
 
+type InboxOrRoutineEvent = Extract<
+  ServerEvent,
+  {
+    type:
+      | "inboxUpserted"
+      | "routineUpserted"
+      | "routineRemoved"
+      | "memoryUpserted"
+      | "memoryRemoved"
+      | "pendingActionUpserted";
+  }
+>;
+
+function applyInboxOrRoutineEvent(data: Bootstrap, event: InboxOrRoutineEvent): Bootstrap {
+  switch (event.type) {
+    case "inboxUpserted":
+      return { ...data, inbox: upsert(data.inbox, event.item) };
+    case "routineUpserted":
+      return { ...data, routines: upsert(data.routines ?? [], event.routine) };
+    case "routineRemoved":
+      return { ...data, routines: (data.routines ?? []).filter((routine) => routine.id !== event.id) };
+    case "memoryUpserted":
+      return { ...data, memories: upsert(data.memories ?? [], event.memory) };
+    case "memoryRemoved":
+      return { ...data, memories: (data.memories ?? []).filter((memory) => memory.id !== event.id) };
+    case "pendingActionUpserted":
+      return { ...data, pendingActions: upsert(data.pendingActions ?? [], event.action) };
+  }
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [loading, setLoading] = useState(true);
@@ -97,19 +127,57 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const receiveSnapshot = useCallback(async (request: () => Promise<Bootstrap>) => {
+    // These records have no update revision. Replay socket changes received during
+    // bootstrap so a late reply cannot restore a deleted rule, routine or a snoozed badge.
+    const changes: InboxOrRoutineEvent[] = [];
+    let pushed: Bootstrap | undefined;
+    const stop = clientRef.current?.onEvent((event) => {
+      if (event.type === "bootstrap") {
+        pushed = event.bootstrap;
+        changes.length = 0;
+      } else if (
+        event.type === "inboxUpserted" ||
+        event.type === "routineUpserted" ||
+        event.type === "routineRemoved" ||
+        event.type === "memoryUpserted" ||
+        event.type === "memoryRemoved" ||
+        event.type === "pendingActionUpserted"
+      ) {
+        changes.push(event);
+      }
+    });
+    try {
+      const data = await request();
+      const base = pushed
+        ? {
+            ...data,
+            router: pushed.router,
+            inbox: pushed.inbox,
+            routines: pushed.routines,
+            memories: pushed.memories,
+            pendingActions: pushed.pendingActions,
+          }
+        : data;
+      const snapshot = changes.reduce(applyInboxOrRoutineEvent, base);
+      setBootstrap((current) => mergeWorkSnapshot(current, snapshot));
+    } finally {
+      stop?.();
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
     try {
-      const data = await client.rpc<Bootstrap>("app.bootstrap", {});
-      setBootstrap((current) => mergeWorkSnapshot(current, data));
+      await receiveSnapshot(() => client.rpc<Bootstrap>("app.bootstrap", {}));
       setError(null);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       setError(message);
       throw cause;
     }
-  }, []);
+  }, [receiveSnapshot]);
 
   const rpc = useCallback(
     async <T,>(method: string, params?: unknown): Promise<T> => {
@@ -119,7 +187,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return await client.rpc<T>(method, params);
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
-        toast(message, "error");
+        toast(t(message), "error");
         throw cause;
       }
     },
@@ -131,8 +199,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const resync = useCallback(async () => {
-    const data = await rpc<Bootstrap>("app.bootstrap", {});
-    setBootstrap((current) => mergeWorkSnapshot(current, data));
+    await receiveSnapshot(() => rpc<Bootstrap>("app.bootstrap", {}));
     await Promise.all(
       Object.keys(eventsRef.current).map(async (sessionId) => {
         const last = eventsRef.current[sessionId]?.at(-1)?.seq ?? 0;
@@ -151,7 +218,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         );
       }),
     );
-  }, [rpc]);
+  }, [receiveSnapshot, rpc]);
 
   const loadEvents = useCallback(
     async (sessionId: string) => {
@@ -207,6 +274,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
               : current,
           );
           break;
+        case "routineUpserted":
+        case "routineRemoved":
+        case "inboxUpserted":
+        case "memoryUpserted":
+        case "memoryRemoved":
+        case "pendingActionUpserted":
+          setBootstrap((current) => current && applyInboxOrRoutineEvent(current, event));
+          break;
         case "sessionUpserted":
           setBootstrap((current) =>
             current
@@ -230,11 +305,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
           });
           break;
         }
-        case "inboxUpserted":
-          setBootstrap((current) =>
-            current ? { ...current, inbox: upsert(current.inbox, event.item) } : current,
-          );
-          break;
         case "agentUpserted":
           setBootstrap((current) =>
             current ? { ...current, agents: upsert(current.agents, event.agent) } : current,

@@ -1,0 +1,528 @@
+//! A stdio MCP server that exposes Agenta's Agent tools.
+//!
+//! The runtime launches one bridge per session and injects the session id, so
+//! a tool call can never address another Agent's Todo. The bridge holds no
+//! state: it forwards to `agentad`, which owns the clock, the policy and the
+//! credentials for external writes.
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::time::Duration;
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+// Approval execution can wait on `lark-cli`, so allow more than a UI call.
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Bridge {
+    session_id: String,
+    token: String,
+    addr: SocketAddr,
+}
+
+fn main() {
+    let session_id = match std::env::var("AGENTA_SESSION_ID") {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => {
+            eprintln!("agenta-mcp: AGENTA_SESSION_ID is required");
+            std::process::exit(2);
+        }
+    };
+    let home = std::env::var("AGENTA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let mut path = dirs_home();
+            path.push(".agenta");
+            path
+        });
+    let port: u16 = std::env::var("AGENTA_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4719);
+    let token = match std::fs::read_to_string(home.join("auth.token")) {
+        Ok(token) => token.trim().to_string(),
+        Err(error) => {
+            eprintln!("agenta-mcp: cannot read auth token: {error}");
+            std::process::exit(2);
+        }
+    };
+    let bridge = Bridge {
+        session_id,
+        token,
+        addr: SocketAddr::from(([127, 0, 0, 1], port)),
+    };
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            eprintln!("agenta-mcp: ignoring non-json line");
+            continue;
+        };
+        // Notifications have no id and must not be answered.
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let response = match bridge.handle(&method, params) {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(RpcFailure::Protocol(code, message)) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+            }
+            Err(RpcFailure::Daemon(message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{"type": "text", "text": message}],
+                    "isError": true,
+                },
+            }),
+        };
+        if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn dirs_home() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+enum RpcFailure {
+    Protocol(i64, String),
+    Daemon(String),
+}
+
+impl Bridge {
+    fn handle(&self, method: &str, params: Value) -> Result<Value, RpcFailure> {
+        match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "agenta", "version": env!("CARGO_PKG_VERSION")},
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => self.call_tool(params),
+            other => Err(RpcFailure::Protocol(
+                -32601,
+                format!("unknown method {other}"),
+            )),
+        }
+    }
+
+    fn call_tool(&self, params: Value) -> Result<Value, RpcFailure> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcFailure::Protocol(-32602, "missing tool name".into()))?;
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let text = match name {
+            "schedule_followup" => self.schedule_followup(&args)?,
+            "cancel_followup" => self.cancel_followup()?,
+            "remember" => self.remember(&args)?,
+            "recall" => self.recall(&args)?,
+            "request_approval" => self.request_approval(&args)?,
+            other => {
+                return Err(RpcFailure::Protocol(
+                    -32602,
+                    format!("unknown tool {other}"),
+                ))
+            }
+        };
+        Ok(json!({
+            "content": [{"type": "text", "text": text}],
+            "isError": false,
+        }))
+    }
+
+    fn schedule_followup(&self, args: &Value) -> Result<String, RpcFailure> {
+        let prompt = string_arg(args, "prompt")?;
+        let mut params = json!({"sessionId": self.session_id, "prompt": prompt});
+        if let Some(delay) = args.get("delay_seconds").and_then(Value::as_i64) {
+            params["delaySeconds"] = json!(delay);
+        }
+        if let Some(at) = args.get("at").and_then(Value::as_str) {
+            params["at"] = json!(at);
+        }
+        let routine = self.rpc("session.followup", params)?;
+        let when = routine
+            .get("nextRunAt")
+            .and_then(Value::as_str)
+            .unwrap_or("(未知时间)");
+        Ok(format!(
+            "已安排跟进，将在 {when} 唤醒这段对话。再次调用会替换这个跟进。"
+        ))
+    }
+
+    fn cancel_followup(&self) -> Result<String, RpcFailure> {
+        let result = self.rpc(
+            "session.followupCancel",
+            json!({"sessionId": self.session_id}),
+        )?;
+        let cancelled = result
+            .get("cancelled")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Ok(if cancelled == 0 {
+            "当前没有待执行的跟进。".to_string()
+        } else {
+            format!("已取消 {cancelled} 个跟进。")
+        })
+    }
+
+    fn remember(&self, args: &Value) -> Result<String, RpcFailure> {
+        let content = string_arg(args, "content")?;
+        let mut params = json!({"sessionId": self.session_id, "content": content});
+        if let Some(scope) = args.get("scope").and_then(Value::as_str) {
+            params["scope"] = json!(scope);
+        }
+        let memory = self.rpc("memory.remember", params)?;
+        let scope = memory
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("todo");
+        let content = memory
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Ok(format!("已写入 {scope} 记忆：{content}"))
+    }
+
+    fn recall(&self, args: &Value) -> Result<String, RpcFailure> {
+        let mut params = json!({"sessionId": self.session_id});
+        for key in ["query", "scope"] {
+            if let Some(value) = args.get(key).and_then(Value::as_str) {
+                params[key] = json!(value);
+            }
+        }
+        if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+            params["limit"] = json!(limit);
+        }
+        let memories = self.rpc("memory.recall", params)?;
+        let Some(items) = memories.as_array() else {
+            return Ok("没有找到相关记忆。".to_string());
+        };
+        if items.is_empty() {
+            return Ok("没有找到相关记忆。".to_string());
+        }
+        let mut text = String::from("相关记忆：\n");
+        for item in items {
+            let scope = item.get("scope").and_then(Value::as_str).unwrap_or("todo");
+            let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+            text.push_str(&format!("- [{scope}] {content}\n"));
+        }
+        Ok(text)
+    }
+
+    fn request_approval(&self, args: &Value) -> Result<String, RpcFailure> {
+        let title = string_arg(args, "title")?;
+        let detail = string_arg(args, "detail")?;
+        let action = args
+            .get("action")
+            .cloned()
+            .ok_or_else(|| RpcFailure::Protocol(-32602, "missing action".into()))?;
+        let pending = self.rpc(
+            "approval.request",
+            json!({
+                "sessionId": self.session_id,
+                "title": title,
+                "detail": detail,
+                "action": action,
+            }),
+        )?;
+        let id = pending.get("id").and_then(Value::as_str).unwrap_or("");
+        Ok(format!(
+            "已提交审批「{title}」（{id}）。用户批准前不会执行；批准或拒绝后你会收到结果。"
+        ))
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Result<Value, RpcFailure> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        let response = self
+            .post(&body)
+            .map_err(|error| RpcFailure::Daemon(format!("无法连接 Agenta 守护进程：{error}")))?;
+        let (status, body) = response;
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|error| RpcFailure::Daemon(format!("守护进程返回了无效响应：{error}")))?;
+        // The daemon always includes `error`, as `null` on success.
+        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("调用失败");
+            return Err(RpcFailure::Daemon(message.to_string()));
+        }
+        if !(200..300).contains(&status) {
+            return Err(RpcFailure::Daemon(format!("守护进程返回 HTTP {status}")));
+        }
+        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn post(&self, body: &str) -> io::Result<(u16, Vec<u8>)> {
+        let mut stream = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT)?;
+        stream.set_read_timeout(Some(READ_TIMEOUT))?;
+        stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+        let request = format!(
+            "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.token,
+            body.len(),
+            body
+        );
+        stream.write_all(request.as_bytes())?;
+        stream.flush()?;
+        read_http(&mut stream)
+    }
+}
+
+fn string_arg(args: &Value, key: &str) -> Result<String, RpcFailure> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| RpcFailure::Protocol(-32602, format!("missing {key}")))
+}
+
+fn read_http(stream: &mut TcpStream) -> io::Result<(u16, Vec<u8>)> {
+    parse_http(stream)
+}
+
+fn parse_http<R: Read>(stream: &mut R) -> io::Result<(u16, Vec<u8>)> {
+    let mut reader = Reader::new(stream);
+    let head = reader.until(b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&head).to_string();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid status line"))?;
+    let mut length = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.eq_ignore_ascii_case("chunked")
+        {
+            chunked = true;
+        }
+    }
+    let body = if chunked {
+        reader.chunked()?
+    } else {
+        reader.exact(length.unwrap_or(0))?
+    };
+    Ok((status, body))
+}
+
+struct Reader<'a, R: Read> {
+    stream: &'a mut R,
+    buf: Vec<u8>,
+}
+
+impl<'a, R: Read> Reader<'a, R> {
+    fn new(stream: &'a mut R) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+        }
+    }
+
+    fn fill(&mut self) -> io::Result<usize> {
+        let mut chunk = [0u8; 8192];
+        let read = self.stream.read(&mut chunk)?;
+        self.buf.extend_from_slice(&chunk[..read]);
+        Ok(read)
+    }
+
+    fn until(&mut self, needle: &[u8]) -> io::Result<Vec<u8>> {
+        loop {
+            if let Some(index) = find(&self.buf, needle) {
+                let head = self.buf[..index].to_vec();
+                self.buf.drain(..index + needle.len());
+                return Ok(head);
+            }
+            if self.fill()? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before headers",
+                ));
+            }
+        }
+    }
+
+    fn exact(&mut self, length: usize) -> io::Result<Vec<u8>> {
+        while self.buf.len() < length {
+            if self.fill()? == 0 {
+                break;
+            }
+        }
+        Ok(self.buf.drain(..length.min(self.buf.len())).collect())
+    }
+
+    fn line(&mut self) -> io::Result<String> {
+        let line = self.until(b"\r\n")?;
+        Ok(String::from_utf8_lossy(&line).to_string())
+    }
+
+    fn chunked(&mut self) -> io::Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let size = self.line()?;
+            let size = size.split(';').next().unwrap_or_default().trim();
+            let size = usize::from_str_radix(size, 16)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+            if size == 0 {
+                // Consume the trailer section so the connection can close cleanly.
+                while !self.line()?.is_empty() {}
+                return Ok(body);
+            }
+            body.extend_from_slice(&self.exact(size)?);
+            let _ = self.line()?;
+        }
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "schedule_followup",
+            "description": "为当前 Todo 安排一次自动跟进：到点后 Agenta 会唤醒这段对话，让你继续推进。同一会话同一 Todo 只保留一个跟进，再次调用会替换它。适合等待 CI、等对方回复、隔一段时间再检查的场景。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "delay_seconds": {"type": "integer", "minimum": 10, "maximum": 2592000, "description": "多少秒后跟进，例如 1800 表示 30 分钟后；至少 10 秒，最多 30 天"},
+                    "at": {"type": "string", "description": "绝对时间（RFC3339），与 delay_seconds 二选一；同样限制在 10 秒到 30 天之间"},
+                    "prompt": {"type": "string", "description": "到点时发给自己的指令：要检查什么、做到什么程度"}
+                },
+                "required": ["prompt"]
+            }
+        },
+        {
+            "name": "cancel_followup",
+            "description": "取消这段对话为当前 Todo 安排的跟进。",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "remember",
+            "description": "把一条已验证的结论写入长期记忆，供之后的会话（包括别人接手时）使用。只写结论，不要写过程日志。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "一句话结论，例如「CI 只在 Linux 上失败，原因是路径大小写」"},
+                    "scope": {"type": "string", "enum": ["todo", "group", "agent"], "description": "todo=这个 Todo 的进展（默认）；group=小组可复用的经验；agent=只属于你的偏好"}
+                },
+                "required": ["content"]
+            }
+        },
+        {
+            "name": "recall",
+            "description": "检索此前会话写下的记忆。接手一个 Todo、或需要知道之前试过什么时先调用。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "关键词；留空返回最近的记忆"},
+                    "scope": {"type": "string", "enum": ["todo", "group", "agent"]},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+                }
+            }
+        },
+        {
+            "name": "request_approval",
+            "description": "请求用户批准一个你无法独自完成的外部写入（回复飞书、把 Todo 标记完成）。动作会持久化，用户批准后由 Agenta 执行并把结果告诉你。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "一句话说明要做什么"},
+                    "detail": {"type": "string", "description": "为什么需要批准、会改什么"},
+                    "action": {
+                        "type": "object",
+                        "description": "要执行的动作",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["todoComplete", "larkReply"]},
+                            "text": {"type": "string", "description": "kind=larkReply 时要发送的内容"}
+                        },
+                        "required": ["kind"]
+                    }
+                },
+                "required": ["title", "detail", "action"]
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_are_well_formed() {
+        let tools = tools();
+        let tools = tools.as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        for tool in tools {
+            assert!(tool.get("name").and_then(Value::as_str).is_some());
+            assert!(tool
+                .get("inputSchema")
+                .and_then(|schema| schema.get("type"))
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn content_length_bodies_are_read() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let mut cursor = io::Cursor::new(raw.to_vec());
+        let (status, body) = parse_http(&mut cursor).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{}");
+    }
+
+    #[test]
+    fn chunked_bodies_are_decoded() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut cursor = io::Cursor::new(raw.to_vec());
+        let (status, body) = parse_http(&mut cursor).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello world");
+    }
+
+    #[test]
+    fn missing_arguments_are_protocol_errors() {
+        let args = serde_json::Map::new();
+        assert!(matches!(
+            string_arg(&Value::Object(args), "content"),
+            Err(RpcFailure::Protocol(-32602, _))
+        ));
+    }
+}
