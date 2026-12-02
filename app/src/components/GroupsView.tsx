@@ -1,6 +1,6 @@
 import { t } from "../lib/i18n";
 import { useState } from "react";
-import type { CreateGroupParams, Group, UpdateGroupParams } from "../protocol";
+import type { Agent, CreateGroupParams, Group, UpdateGroupParams } from "../protocol";
 import { useApp } from "../state";
 import { runtimeLabel } from "../lib/format";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -174,24 +174,29 @@ function GroupDetails({ group }: { group: Group }) {
   );
 }
 
-function GroupFormModal({
+export function GroupFormModal({
   group,
+  initialAgent,
   onClose,
   onSaved,
 }: {
   group?: Group;
+  initialAgent?: Agent;
   onClose: () => void;
   onSaved: (group: Group) => Promise<void>;
 }) {
   const { bootstrap, rpc } = useApp();
-  const agents = bootstrap?.agents ?? [];
+  const availableAgents = bootstrap?.agents ?? [];
+  const agents = initialAgent && !availableAgents.some((agent) => agent.id === initialAgent.id)
+    ? [...availableAgents, initialAgent]
+    : availableAgents;
   const workspaces = bootstrap?.workspaces ?? [];
-  const [name, setName] = useState(group?.name ?? "");
+  const [name, setName] = useState(group?.name ?? (initialAgent ? t("{0}小组", initialAgent.name) : ""));
   const [emoji, setEmoji] = useState(group?.emoji ?? "🧠");
   const [description, setDescription] = useState(group?.description ?? "");
-  const [leadId, setLeadId] = useState(group?.leadAgentId ?? agents[0]?.id ?? "");
+  const [leadId, setLeadId] = useState(group?.leadAgentId ?? initialAgent?.id ?? agents[0]?.id ?? "");
   const [memberIds, setMemberIds] = useState<string[]>(
-    (bootstrap?.memberships ?? [])
+    initialAgent ? [initialAgent.id] : (bootstrap?.memberships ?? [])
       .filter((membership) => membership.groupId === group?.id)
       .map((membership) => membership.agentId),
   );
@@ -243,7 +248,7 @@ function GroupFormModal({
   return (
     <Modal
       title={group ? t("编辑小组") : t("新建小组")}
-      width={880}
+      width={720}
       onClose={onClose}
       footer={
         <>

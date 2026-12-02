@@ -1,3 +1,4 @@
+export type { AddGroupMemberParams } from "./AddGroupMemberParams";
 export type { AddWorkspaceParams } from "./AddWorkspaceParams";
 export type { Agent } from "./Agent";
 export type { AgentPermissions } from "./AgentPermissions";

@@ -341,9 +341,11 @@ function createCaptureWindow() {
   captureWindow = new BrowserWindow({
     width: 780,
     height: 620,
+    minWidth: 500,
+    minHeight: 340,
     show: false,
     frame: false,
-    resizable: false,
+    resizable: true,
     movable: true,
     alwaysOnTop: true,
     skipTaskbar: true,

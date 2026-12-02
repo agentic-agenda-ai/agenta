@@ -1125,6 +1125,14 @@ pub struct UpdateGroupParams {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct AddGroupMemberParams {
+    pub group_id: Id,
+    pub agent_id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct DeleteGroupParams {
     pub group_id: Id,
 }

@@ -1,4 +1,12 @@
 {
+  "调整弹窗大小": "Resize dialog",
+  "拖动或用方向键调整大小，双击或按回车恢复": "Drag or use arrow keys to resize. Double-click or press Enter to reset.",
+  "加入小组": "Join group",
+  "加入小组 · {0}": "Join a group · {0}",
+  "选择小组": "Choose a group",
+  "暂无可加入的小组。可以为这个 Agent 新建一个小组。": "There are no groups to join. You can create a group for this agent.",
+  "已加入「{0}」": "Joined “{0}”",
+  "{0}小组": "{0} team",
   "可选": "Available",
   "已选": "Selected",
   "已选 {0} 项": "Selected ({0})",

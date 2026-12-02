@@ -57,6 +57,142 @@ async fn team(state: &AppState, name: &str, allowed: Vec<Id>) -> (Group, Members
     (group, lead)
 }
 
+#[tokio::test]
+async fn group_add_member_preserves_existing_memberships_and_broadcasts_bootstrap() {
+    let state = fixture().await;
+    let (group, mut lead) = team(&state, "Lead", Vec::new()).await;
+    let (_, other_lead) = team(&state, "Joining agent", Vec::new()).await;
+    let agent = service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Member");
+    state.store.save_agent(&agent).await.unwrap();
+    lead.duty = "Custom lead duty".into();
+    lead.extra_skills = vec!["lead-skill".into()];
+    state.store.save_membership(&lead).await.unwrap();
+    let member = Membership {
+        id: new_id(),
+        agent_id: agent.id,
+        group_id: group.id.clone(),
+        role: MembershipRole::Member,
+        duty: "Custom member duty".into(),
+        extra_skills: vec!["member-skill".into()],
+    };
+    state.store.save_membership(&member).await.unwrap();
+
+    let mut events = state.broadcast_tx.subscribe();
+    let add = |agent_id: &str| {
+        dispatch(
+            &state,
+            "group.addMember",
+            Some(json!({"groupId": group.id, "agentId": agent_id})),
+        )
+    };
+    let added = add(&other_lead.agent_id).await.unwrap();
+    assert!(added["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(
+        added,
+        json!({
+            "id": added["id"],
+            "groupId": group.id,
+            "agentId": other_lead.agent_id,
+            "role": "member",
+            "duty": "成员",
+            "extraSkills": [],
+        })
+    );
+    let ServerEvent::Bootstrap { bootstrap } = events.try_recv().unwrap() else {
+        panic!("expected a Bootstrap event after adding a member");
+    };
+    let memberships = serde_json::to_value(bootstrap.memberships).unwrap();
+    let memberships = memberships.as_array().unwrap();
+    assert_eq!(memberships.len(), 4);
+    assert!(memberships.contains(&added));
+    for existing in [&lead, &member, &other_lead] {
+        assert!(memberships.contains(&serde_json::to_value(existing).unwrap()));
+    }
+
+    for existing in [&lead, &member] {
+        assert_eq!(
+            add(&existing.agent_id).await.unwrap(),
+            serde_json::to_value(existing).unwrap()
+        );
+    }
+    assert_eq!(add(&other_lead.agent_id).await.unwrap(), added);
+    assert_eq!(state.store.list_memberships().await.unwrap().len(), 4);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn group_add_member_validates_group_and_agent_ids() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", Vec::new()).await;
+    let mut events = state.broadcast_tx.subscribe();
+    for (params, code) in [
+        (
+            json!({"groupId": "missing", "agentId": lead.agent_id}),
+            -32004,
+        ),
+        (json!({"groupId": group.id, "agentId": "missing"}), -32004),
+        (json!({"agentId": lead.agent_id}), -32602),
+        (json!({"groupId": group.id, "agentId": 42}), -32602),
+    ] {
+        let error = dispatch(&state, "group.addMember", Some(params))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code);
+    }
+    let memberships = state.store.list_memberships().await.unwrap();
+    assert_eq!(serde_json::to_value(memberships).unwrap(), json!([lead]));
+    assert!(matches!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn group_add_member_serializes_concurrent_additions_and_lead_changes() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", Vec::new()).await;
+    let first = service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "First");
+    let second = service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Second");
+    state.store.save_agent(&first).await.unwrap();
+    state.store.save_agent(&second).await.unwrap();
+
+    let add = |agent_id: &str| {
+        dispatch(
+            &state,
+            "group.addMember",
+            Some(json!({"groupId": group.id, "agentId": agent_id})),
+        )
+    };
+    let (added, retried, promoted, updated) = tokio::join!(
+        add(&first.id),
+        add(&first.id),
+        add(&second.id),
+        dispatch(
+            &state,
+            "group.update",
+            Some(json!({"groupId": group.id, "leadAgentId": second.id})),
+        ),
+    );
+    let added = added.unwrap();
+    let promoted = promoted.unwrap();
+    assert_eq!(added, retried.unwrap());
+    assert_eq!(updated.unwrap()["leadAgentId"], second.id);
+
+    let memberships = state.store.list_memberships().await.unwrap();
+    assert_eq!(memberships.len(), 3);
+    for (id, role) in [
+        (added["id"].as_str().unwrap(), MembershipRole::Member),
+        (promoted["id"].as_str().unwrap(), MembershipRole::Lead),
+        (lead.id.as_str(), MembershipRole::Member),
+    ] {
+        assert!(memberships
+            .iter()
+            .any(|membership| membership.id == id && membership.role == role));
+    }
+    cleanup(state).await;
+}
+
 async fn launch(state: &AppState, params: Value) -> Result<Session, RpcError> {
     let result = dispatch(state, "session.create", Some(params)).await?;
     Ok(serde_json::from_value(result).unwrap())

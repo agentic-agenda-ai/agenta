@@ -19,9 +19,11 @@ pub async fn dispatch(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
-    // These operations can rewrite session/Todo rows read before promotion.
+    // Serialize session/Todo rewrites and group membership mutations with
+    // each other, including cleanup when a group or Agent is deleted.
     let _session_update = match method {
         "app.reset"
+        | "app.completeOnboarding"
         | "todo.update"
         | "todo.complete"
         | "todo.delete"
@@ -29,6 +31,9 @@ pub async fn dispatch(
         | "session.archive"
         | "workspace.remove"
         | "agent.delete"
+        | "group.create"
+        | "group.update"
+        | "group.addMember"
         | "group.delete" => Some(state.session_updates.lock().await),
         _ => None,
     };
@@ -1001,14 +1006,7 @@ pub async fn dispatch(
                 if member_id == params.lead_agent_id || !seen.insert(member_id.clone()) {
                     continue;
                 }
-                let membership = Membership {
-                    id: new_id(),
-                    agent_id: member_id,
-                    group_id: group.id.clone(),
-                    role: MembershipRole::Member,
-                    duty: "成员".to_string(),
-                    extra_skills: Vec::new(),
-                };
+                let membership = default_group_member(member_id, &group.id);
                 state
                     .store
                     .save_membership(&membership)
@@ -1141,14 +1139,7 @@ pub async fn dispatch(
                     .collect();
                 for agent_id in member_ids {
                     if !existing.contains(&agent_id) {
-                        let membership = Membership {
-                            id: new_id(),
-                            agent_id,
-                            group_id: group.id.clone(),
-                            role: MembershipRole::Member,
-                            duty: "成员".to_string(),
-                            extra_skills: Vec::new(),
-                        };
+                        let membership = default_group_member(agent_id, &group.id);
                         state
                             .store
                             .save_membership(&membership)
@@ -1162,6 +1153,45 @@ pub async fn dispatch(
                 bootstrap: bootstrap.clone(),
             });
             to_value(group)
+        }
+        "group.addMember" => {
+            let params: AddGroupMemberParams = parse(params)?;
+            state
+                .store
+                .get_group(&params.group_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("小组不存在"))?;
+            state
+                .store
+                .get_agent(&params.agent_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found(format!("成员 Agent 不存在：{}", params.agent_id)))?;
+
+            let existing = state
+                .store
+                .list_memberships()
+                .await
+                .map_err(internal)?
+                .into_iter()
+                .find(|membership| {
+                    membership.group_id == params.group_id && membership.agent_id == params.agent_id
+                });
+            let membership = if let Some(existing) = existing {
+                existing
+            } else {
+                let membership = default_group_member(params.agent_id, &params.group_id);
+                state
+                    .store
+                    .save_membership(&membership)
+                    .await
+                    .map_err(internal)?;
+                membership
+            };
+            let bootstrap = state.bootstrap().await.map_err(internal)?;
+            state.broadcast(ServerEvent::Bootstrap { bootstrap });
+            to_value(membership)
         }
         "group.delete" => {
             let params: DeleteGroupParams = parse(params)?;
@@ -1775,6 +1805,17 @@ fn parse_or_default<T: DeserializeOwned + Default>(params: Option<Value>) -> Res
 
 fn to_value<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(internal)
+}
+
+fn default_group_member(agent_id: Id, group_id: &str) -> Membership {
+    Membership {
+        id: new_id(),
+        agent_id,
+        group_id: group_id.to_string(),
+        role: MembershipRole::Member,
+        duty: "成员".to_string(),
+        extra_skills: Vec::new(),
+    }
 }
 
 async fn validate_group_refs(

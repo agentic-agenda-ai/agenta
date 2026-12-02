@@ -1,11 +1,12 @@
 import { t } from "../lib/i18n";
 import { useState } from "react";
-import type { Agent, CreateAgentParams, Effort, RuntimeKind } from "../protocol";
+import type { AddGroupMemberParams, Agent, CreateAgentParams, Effort, Group, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { effortLabel, runtimeLabel } from "../lib/format";
 import { ChoiceSelect } from "./ChoiceControls";
 import { EditAgentSkillsModal } from "./EditAgentSkillsModal";
 import { EditBotModal } from "./EditBotModal";
+import { GroupFormModal } from "./GroupsView";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { SettingsDisclosure, SettingsEntityPanel, SettingsPage } from "./SettingsPage";
 
@@ -17,6 +18,7 @@ export function AgentsView() {
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [editingSkillsId, setEditingSkillsId] = useState<string | null>(null);
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
+  const [groupSetup, setGroupSetup] = useState<{ agent: Agent; creating: boolean }>();
   const selected = agents.find((agent) => agent.id === selectedId)
     ?? agents.find((agent) => agent.id === bootstrap?.settings.defaultAgentId)
     ?? agents[0];
@@ -69,6 +71,7 @@ export function AgentsView() {
               agent={selected}
               editSkills={() => setEditingSkillsId(selected.id)}
               editBot={() => setEditingBotId(selected.id)}
+              editGroups={(creating) => setGroupSetup({ agent: selected, creating })}
             />
           </SettingsEntityPanel>
         ) : (
@@ -108,11 +111,34 @@ export function AgentsView() {
             setEditingAgentId(null);
           }}
           onSaved={async (agent) => {
-            await refresh();
             setCreating(false);
             setEditingAgentId(null);
             setSelectedId(agent.id);
+            if (!editingAgent) setGroupSetup({ agent, creating: false });
             toast(editingAgent ? t("Agent 已更新") : t("Agent 已创建"), "success");
+            await refresh();
+          }}
+        />
+      ) : null}
+      {groupSetup ? groupSetup.creating ? (
+        <GroupFormModal
+          initialAgent={groupSetup.agent}
+          onClose={() => setGroupSetup(undefined)}
+          onSaved={async () => {
+            setGroupSetup(undefined);
+            toast(t("小组已创建"), "success");
+            await refresh();
+          }}
+        />
+      ) : (
+        <JoinAgentGroupModal
+          agent={groupSetup.agent}
+          onClose={() => setGroupSetup(undefined)}
+          onCreate={() => setGroupSetup({ ...groupSetup, creating: true })}
+          onJoined={async (group) => {
+            setGroupSetup(undefined);
+            toast(t("已加入「{0}」", group.name), "success");
+            await refresh();
           }}
         />
       ) : null}
@@ -120,14 +146,16 @@ export function AgentsView() {
   );
 }
 
-function AgentDetails({ agent, editSkills, editBot }: {
+function AgentDetails({ agent, editSkills, editBot, editGroups }: {
   agent: Agent;
   editSkills: () => void;
   editBot: () => void;
+  editGroups: (creating: boolean) => void;
 }) {
   const { bootstrap } = useApp();
   const { bot, permissions, skillIsolation } = agent;
   const memberships = (bootstrap?.memberships ?? []).filter((entry) => entry.agentId === agent.id);
+  const canJoinGroup = bootstrap?.groups.some((group) => !memberships.some((entry) => entry.groupId === group.id));
   const botGroupName = bot?.groupId
     ? bootstrap?.groups.find((group) => group.id === bot.groupId)?.name ?? t("当前小组不可用")
     : t("默认小组");
@@ -197,31 +225,100 @@ function AgentDetails({ agent, editSkills, editBot }: {
           {t(bot ? "编辑绑定" : "绑定飞书 Bot")}
         </button>
       </div>
-      {memberships.length ? (
-        <SettingsDisclosure label={t("所在小组")} summary={t("{0} 个小组", memberships.length)}>
-          {memberships.map((membership) => {
-            const group = bootstrap?.groups.find((entry) => entry.id === membership.groupId);
-            return (
-              <div className="settings-member" key={membership.id}>
-                <div className="settings-member-copy">
-                  <strong>{group?.emoji} {group?.name ?? membership.groupId}</strong>
-                  {membership.duty ? <div className="settings-row-meta">{membership.duty}</div> : null}
-                  {membership.extraSkills.length > 0 ? (
-                    <div className="settings-row-meta">{t("额外技能")} · {membership.extraSkills.join("、")}</div>
-                  ) : null}
-                </div>
-                <span className="chip dim">{t(membership.role === "lead" ? "组长" : "成员")}</span>
-              </div>
-            );
-          })}
-        </SettingsDisclosure>
-      ) : (
-        <div className="settings-entity-block agent-setting-action">
-          <h3>{t("所在小组")}</h3>
-          <span className="settings-row-meta">{t("还没有加入小组。")}</span>
+      <div className="settings-entity-block">
+        <div className="agent-setting-action">
+          <div>
+            <h3>{t("所在小组")}</h3>
+            {!memberships.length ? <div className="settings-row-meta">{t("还没有加入小组。")}</div> : null}
+          </div>
+          <button className="ghost-button" type="button" onClick={() => editGroups(!canJoinGroup)}>
+            {t(canJoinGroup ? "加入小组" : "新建小组")}
+          </button>
         </div>
-      )}
+        {memberships.map((membership) => {
+          const group = bootstrap?.groups.find((entry) => entry.id === membership.groupId);
+          return (
+            <div className="settings-member" key={membership.id}>
+              <div className="settings-member-copy">
+                <strong>{group?.emoji} {group?.name ?? membership.groupId}</strong>
+                {membership.duty ? <div className="settings-row-meta">{membership.duty}</div> : null}
+                {membership.extraSkills.length > 0 ? (
+                  <div className="settings-row-meta">{t("额外技能")} · {membership.extraSkills.join("、")}</div>
+                ) : null}
+              </div>
+              <span className="chip dim">{t(membership.role === "lead" ? "组长" : "成员")}</span>
+            </div>
+          );
+        })}
+      </div>
     </>
+  );
+}
+
+function JoinAgentGroupModal({ agent, onClose, onCreate, onJoined }: {
+  agent: Agent;
+  onClose: () => void;
+  onCreate: () => void;
+  onJoined: (group: Group) => Promise<void>;
+}) {
+  const { bootstrap, rpc } = useApp();
+  const [groupId, setGroupId] = useState("");
+  const [saving, setSaving] = useState(false);
+  const joined = new Set(bootstrap?.memberships.filter((entry) => entry.agentId === agent.id).map((entry) => entry.groupId));
+  const groups = (bootstrap?.groups ?? []).filter((group) => !joined.has(group.id));
+  const selected = groups.find((group) => group.id === groupId);
+  const close = () => { if (!saving) onClose(); };
+
+  async function join() {
+    if (!selected || saving) return;
+    setSaving(true);
+    try {
+      const params: AddGroupMemberParams = { groupId: selected.id, agentId: agent.id };
+      await rpc("group.addMember", params);
+      await onJoined(selected);
+    } catch {
+      // The RPC surfaces the error.
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      title={t("加入小组 · {0}", agent.name)}
+      onClose={close}
+      footer={
+        <>
+          <button className="ghost-button" type="button" disabled={saving} onClick={close}>{t("稍后")}</button>
+          <button className={groups.length ? "ghost-button" : "primary-button"} type="button" disabled={saving} onClick={onCreate}>
+            {t("新建小组")}
+          </button>
+          {groups.length ? (
+            <button className="primary-button" type="button" disabled={!selected || saving} onClick={() => void join()}>
+              {t(saving ? "保存中…" : "加入小组")}
+            </button>
+          ) : null}
+        </>
+      }
+    >
+      {groups.length ? (
+        <div>
+          <label className="field-label" htmlFor="join-agent-group">{t("小组")}</label>
+          <ChoiceSelect
+            id="join-agent-group"
+            value={selected?.id ?? ""}
+            options={[
+              { value: "", label: t("选择小组") },
+              ...groups.map((group) => ({ value: group.id, label: `${group.emoji} ${group.name}` })),
+            ]}
+            onChange={setGroupId}
+            disabled={saving}
+          />
+        </div>
+      ) : (
+        <div className="settings-detail-text">{t("暂无可加入的小组。可以为这个 Agent 新建一个小组。")}</div>
+      )}
+    </Modal>
   );
 }
 

@@ -2466,14 +2466,22 @@ label.field-label {
   align-items: flex-start;
   justify-content: center;
   padding: 14px;
+  overflow-y: auto;
   background: var(--panel);
 }
 
 .capture-dialog {
   width: min(780px, calc(100% - 32px));
   max-height: calc(100% - 32px);
-  overflow-y: auto;
+  display: flex;
+  overflow: hidden;
   border-radius: 12px;
+}
+
+.capture-dialog > .capture-panel {
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 12px;
 }
 
 .todo-create-dialog {
@@ -2730,11 +2738,55 @@ label.field-label {
   backdrop-filter: blur(6px);
 }
 
+.resizable-dialog {
+  position: relative;
+  min-inline-size: min(380px, calc(100vw - 32px));
+  max-inline-size: calc(100vw - 32px);
+}
+
+.resizable-dialog[data-resized] {
+  min-block-size: min(192px, calc(100dvh - 60px));
+}
+
+.dialog-resize-handle {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  z-index: 1;
+  inset-inline-end: 1px;
+  inset-block-end: 1px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  color: var(--muted);
+  cursor: nwse-resize;
+  touch-action: none;
+}
+
+.dialog-resize-handle::after {
+  content: "";
+  width: 10px;
+  height: 10px;
+  background: linear-gradient(135deg, transparent 51%, currentColor 52% 60%, transparent 61% 73%, currentColor 74% 82%, transparent 83%);
+}
+
+.dialog-resize-handle:hover {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.dialog-resize-handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .modal {
   width: 560px;
-  max-inline-size: calc(100vw - 32px);
-  max-height: calc(100vh - 60px);
-  overflow-y: auto;
+  max-height: calc(100dvh - 60px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: var(--panel);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -2747,6 +2799,7 @@ label.field-label {
   gap: 10px;
   padding: 14px 18px;
   border-bottom: 1px solid var(--border-strong);
+  flex: none;
 }
 
 .modal-head h2 {
@@ -2765,35 +2818,31 @@ label.field-label {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.modal-body > * {
+  flex: none;
+}
+
+.modal-body:has(.multi-choice-columns) {
+  container-type: inline-size;
 }
 
 .modal-foot {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  padding: 12px 18px;
+  padding: 12px 24px 12px 18px;
   border-top: 1px solid var(--border-strong);
+  flex: none;
 }
 
 .skill-settings {
   padding-top: 4px;
   border-top: 1px solid var(--border);
-}
-
-.modal:has(.multi-choice) {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.modal:has(.multi-choice) > :is(.modal-head, .modal-foot) {
-  flex: none;
-}
-
-.modal:has(.multi-choice) > .modal-body {
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .multi-choice {
@@ -2965,7 +3014,7 @@ label.field-label {
   outline-offset: -2px;
 }
 
-@media (max-width: 500px) {
+@container (max-width: 460px) {
   .multi-choice-columns {
     grid-template-columns: minmax(0, 1fr);
   }

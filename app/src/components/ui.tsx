@@ -1,7 +1,11 @@
 import { t } from "../lib/i18n";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import { useApp } from "../state";
 import { initials } from "../lib/format";
+
+const resizeDirections: Partial<Record<string, [number, number]>> = {
+  ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
+};
 
 export function Avatar({
   name,
@@ -23,6 +27,59 @@ export function Avatar({
   );
 }
 
+export function ResizableDialog({ className, width, children, ...props }: Pick<
+  ComponentPropsWithoutRef<"div">, "role" | "aria-modal" | "aria-labelledby" | "onKeyDown"
+> & { className: string; width?: number; children: ReactNode }) {
+  const panel = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ pointerId: number; x: number; y: number; width: number; height: number }>(null);
+  const [size, setSize] = useState<{ width: number; height: number }>();
+
+  function resize(width: number, height: number) {
+    setSize({ width: Math.max(0, width), height: Math.max(0, height) });
+  }
+
+  return (
+    <div
+      {...props}
+      ref={panel}
+      className={`resizable-dialog ${className}`}
+      data-resized={size ? "" : undefined}
+      style={{ width: size?.width ?? width, height: size?.height }}
+      onMouseDown={(event) => event.stopPropagation()}
+    >
+      {children}
+      <button
+        type="button"
+        className="dialog-resize-handle"
+        aria-label={t("调整弹窗大小")}
+        title={t("拖动或用方向键调整大小，双击或按回车恢复")}
+        onPointerDown={(event) => {
+          if (event.button !== 0 || !panel.current) return;
+          const { width, height } = panel.current.getBoundingClientRect();
+          drag.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, width, height };
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onPointerMove={(event) => {
+          const start = drag.current;
+          if (start?.pointerId !== event.pointerId) return;
+          // The dialog stays centered, so each edge moves half of the size change.
+          resize(start.width + 2 * (event.clientX - start.x), start.height + 2 * (event.clientY - start.y));
+        }}
+        onLostPointerCapture={() => { drag.current = null; }}
+        onDoubleClick={() => setSize(undefined)}
+        onClick={(event) => { if (event.detail === 0) setSize(undefined); }}
+        onKeyDown={(event) => {
+          const direction = resizeDirections[event.key];
+          const rect = panel.current?.getBoundingClientRect();
+          if (!direction || !rect) return;
+          event.preventDefault();
+          resize(rect.width + direction[0] * 24, rect.height + direction[1] * 24);
+        }}
+      />
+    </div>
+  );
+}
+
 export function Modal({
   title,
   onClose,
@@ -36,6 +93,7 @@ export function Modal({
   footer?: ReactNode;
   width?: number;
 }) {
+  const titleId = useId();
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (
@@ -51,20 +109,16 @@ export function Modal({
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
-      <div
-        className="modal"
-        style={width ? { width } : undefined}
-        onMouseDown={(event) => event.stopPropagation()}
-      >
+      <ResizableDialog className="modal" width={width} role="dialog" aria-modal="true" aria-labelledby={titleId}>
         <div className="modal-head">
-          <h2>{title}</h2>
+          <h2 id={titleId}>{title}</h2>
           <button className="close" onClick={onClose} aria-label={t("关闭")}>
             ✕
           </button>
         </div>
         <div className="modal-body">{children}</div>
         {footer ? <div className="modal-foot">{footer}</div> : null}
-      </div>
+      </ResizableDialog>
     </div>
   );
 }

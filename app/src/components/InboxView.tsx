@@ -4,7 +4,7 @@ import type { InboxItem, InboxStatus } from "../protocol";
 import { useApp } from "../state";
 import { dateTime, relativeTime, sourceClass, sourceKindLabel, sourceLabel } from "../lib/format";
 import { ChoiceSelect } from "./ChoiceControls";
-import { EmptyState } from "./ui";
+import { EmptyState, Modal } from "./ui";
 
 const statusLabel: Record<InboxStatus, string> = {
   unread: "未读",
@@ -212,28 +212,12 @@ export function InboxView() {
       )}
 
       {replyFor ? (
-        <div className="modal-backdrop" onMouseDown={() => setReplyFor(null)}>
-          <div className="modal" style={{ width: 520 }} onMouseDown={(event) => event.stopPropagation()}>
-            <div className="modal-head">
-              <h2>{t("回复 ·") + " "} {replyFor.title}</h2>
-              <button className="close" onClick={() => setReplyFor(null)}>
-                ✕
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="field-label">{t("回复内容")}</div>
-              <textarea
-                className="textarea"
-                style={{ minHeight: 120 }}
-                value={reply}
-                onChange={(event) => setReply(event.target.value)}
-                placeholder={t("写回复…")}
-              />
-              <div style={{ color: "var(--muted)", fontSize: "0.88rem", lineHeight: 1.6 }}>
-                {t("飞书来源会通过绑定的 lark-cli Bot 真正回复到原消息；其他来源只记录回复动作。")}
-              </div>
-            </div>
-            <div className="modal-foot">
+        <Modal
+          title={`${t("回复 ·")} ${replyFor.title}`}
+          width={520}
+          onClose={() => setReplyFor(null)}
+          footer={
+            <>
               <button className="ghost-button" onClick={() => setReplyFor(null)}>
                 {t("取消")}
               </button>
@@ -245,9 +229,21 @@ export function InboxView() {
               >
                 {t("记录回复")}
               </button>
-            </div>
+            </>
+          }
+        >
+          <div className="field-label">{t("回复内容")}</div>
+          <textarea
+            className="textarea"
+            style={{ minHeight: 120 }}
+            value={reply}
+            onChange={(event) => setReply(event.target.value)}
+            placeholder={t("写回复…")}
+          />
+          <div style={{ color: "var(--muted)", fontSize: "0.88rem", lineHeight: 1.6 }}>
+            {t("飞书来源会通过绑定的 lark-cli Bot 真正回复到原消息；其他来源只记录回复动作。")}
           </div>
-        </div>
+        </Modal>
       ) : null}
     </div>
   );

@@ -19,7 +19,7 @@ import StandaloneChat from "./StandaloneChat";
 import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
 import { WorkspacesView } from "./WorkspacesView";
-import { EmptyState } from "./ui";
+import { EmptyState, ResizableDialog } from "./ui";
 
 const settingsTabs = [
   { id: "general", label: "通用", icon: "settings" },
@@ -619,7 +619,7 @@ export function MainWindow() {
 
       {captureMode ? (
         <div className="modal-backdrop" onMouseDown={() => setCaptureMode(null)}>
-          <div
+          <ResizableDialog
             className={captureMode === "todo" ? "capture-dialog todo-create-dialog" : "capture-dialog"}
             role={captureMode === "todo" ? "dialog" : undefined}
             aria-modal={captureMode === "todo" ? true : undefined}
@@ -629,7 +629,6 @@ export function MainWindow() {
                 setCaptureMode(null);
               }
             }}
-            onMouseDown={(event) => event.stopPropagation()}
           >
             <QuickCapture
               mode={captureMode}
@@ -639,7 +638,7 @@ export function MainWindow() {
               onCreated={openCreatedTodo}
               onOpenSessions={openStandaloneSessions}
             />
-          </div>
+          </ResizableDialog>
         </div>
       ) : null}
     </div>
