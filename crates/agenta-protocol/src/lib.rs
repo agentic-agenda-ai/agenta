@@ -1063,6 +1063,8 @@ pub struct CancelFollowupParams {
 pub enum ApprovalAction {
     TodoComplete,
     LarkReply { text: String },
+    /// The PR is identified by URL so the Agent can copy what it just saw.
+    GithubComment { url: String, body: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

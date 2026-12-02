@@ -597,7 +597,7 @@ fn tools() -> Value {
         },
         {
             "name": "request_approval",
-            "description": "请求用户批准一个你无法独自完成的外部写入（回复飞书、把 Todo 标记完成）。动作会持久化，用户批准后由 Agenta 执行并把结果告诉你。",
+            "description": "请求用户批准一个你无法独自完成的外部写入（回复飞书、评论 GitHub PR、把 Todo 标记完成）。动作会持久化，用户批准后由 Agenta 执行并把结果告诉你。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -607,8 +607,10 @@ fn tools() -> Value {
                         "type": "object",
                         "description": "要执行的动作",
                         "properties": {
-                            "kind": {"type": "string", "enum": ["todoComplete", "larkReply"]},
-                            "text": {"type": "string", "description": "kind=larkReply 时要发送的内容"}
+                            "kind": {"type": "string", "enum": ["todoComplete", "larkReply", "githubComment"]},
+                            "text": {"type": "string", "description": "kind=larkReply 时要发送的内容"},
+                            "url": {"type": "string", "description": "kind=githubComment 时的 PR 链接，例如 https://github.com/acme/repo/pull/42"},
+                            "body": {"type": "string", "description": "kind=githubComment 时要发的评论"}
                         },
                         "required": ["kind"]
                     }

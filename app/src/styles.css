@@ -1474,6 +1474,14 @@ select {
   word-break: break-all;
 }
 
+.approval-target {
+  margin-top: 8px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  word-break: break-all;
+}
+
 .approval-actions {
   display: flex;
   gap: 8px;
@@ -1636,7 +1644,15 @@ select {
   overflow: auto;
 }
 
-.todo-session-body .approval-actions {
+.todo-session-body .approval-target {
+  margin-top: 8px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  word-break: break-all;
+}
+
+.approval-actions {
   flex: none;
 }
 
@@ -4426,6 +4442,14 @@ label.field-label {
   border-radius: 6px;
   font-size: 0.9rem;
   white-space: pre-wrap;
+}
+
+.approval-target {
+  margin-top: 8px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  word-break: break-all;
 }
 
 .approval-actions {

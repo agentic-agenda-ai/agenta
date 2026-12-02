@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
@@ -105,6 +106,40 @@ pub fn repo_slug(remote: &str) -> Option<String> {
         return None;
     }
     Some(format!("{owner}/{repo}"))
+}
+
+/// Posts a comment on a pull request. The body goes through stdin so a comment
+/// full of quotes or newlines needs no escaping.
+pub async fn comment(repo: &str, number: u64, body: &str) -> Result<()> {
+    let mut child = Command::new("gh")
+        .args([
+            "pr",
+            "comment",
+            &number.to_string(),
+            "--repo",
+            repo,
+            "--body-file",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("运行 gh pr comment 失败")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(body.as_bytes()).await?;
+        // Dropping stdin closes the pipe, which is what `--body-file -` waits for.
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+        .await
+        .context("gh pr comment 超时")?
+        .context("等待 gh pr comment 失败")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!("GitHub 评论失败：{stderr}");
+    }
+    Ok(())
 }
 
 async fn gh_path() -> Option<PathBuf> {

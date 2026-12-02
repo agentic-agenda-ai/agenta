@@ -10,6 +10,8 @@ function actionLabel(action: PendingAction): string {
       return t("标记 Todo 完成");
     case "larkReply":
       return t("回复飞书");
+    case "githubComment":
+      return t("评论 GitHub PR");
   }
 }
 
@@ -52,6 +54,12 @@ export function TodoApprovals({ todo }: { todo: Todo }) {
           <p className="approval-detail">{action.detail}</p>
           {action.action.kind === "larkReply" ? (
             <blockquote className="approval-payload">{action.action.text}</blockquote>
+          ) : null}
+          {action.action.kind === "githubComment" ? (
+            <>
+              <div className="approval-target">{action.action.url}</div>
+              <blockquote className="approval-payload">{action.action.body}</blockquote>
+            </>
           ) : null}
           <div className="approval-actions">
             <span className="settings-row-meta">{t("等待你的批准 · {0}", dateTime(action.createdAt))}</span>

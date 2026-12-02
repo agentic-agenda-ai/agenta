@@ -545,7 +545,7 @@ pub fn agent_tools_hint(is_lead: bool) -> String {
          - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前 Todo 安排一次自动跟进；到点会唤醒这段对话。同一 Todo 只保留一个跟进，再次调用会替换。\n\
          - cancel_followup：不再需要跟进时取消。\n\
          - remember / recall：把已验证的结论写进长期记忆，或检索此前会话写下的结论。接手 Todo 前先 recall。\n\
-         - request_approval：回复飞书、把 Todo 标记完成这类外部写入，必须先请求用户批准；批准后由 Agenta 执行，并把结果告诉你。\n\
+         - request_approval：回复飞书、评论 GitHub PR、把 Todo 标记完成这类外部写入，必须先请求用户批准；批准后由 Agenta 执行，并把结果告诉你。\n\
          - link_pull_request：用 gh 建好 PR 后，把 PR 记在当前 Todo 上；CI 失败、review 要求修改或合并时会回到这段对话。",
     );
     if is_lead {

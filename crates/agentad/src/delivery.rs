@@ -21,9 +21,14 @@ pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<()> {
         settle(state, &delivery, None).await;
     }
     for _ in 0..MAX_PER_TICK {
-        let Some(delivery) =
-            outbox::claim(&state.store, DeliveryDestination::Lark, now).await?
-        else {
+        let mut claimed = None;
+        for destination in [DeliveryDestination::Lark, DeliveryDestination::Github] {
+            claimed = outbox::claim(&state.store, destination, now).await?;
+            if claimed.is_some() {
+                break;
+            }
+        }
+        let Some(delivery) = claimed else {
             break;
         };
         if let Err(error) = run(state, &delivery).await {
@@ -61,6 +66,17 @@ async fn send(delivery: &Delivery) -> Result<String> {
             let cli = crate::state::find_lark_cli().ok_or_else(|| anyhow!("没有找到 lark-cli"))?;
             agenta_source::lark::reply(&cli, &profile, &message_id, &body).await?;
             Ok("已回复飞书消息".to_string())
+        }
+        "github_comment" => {
+            let repo = text(&delivery.payload, "repo")?;
+            let number = delivery
+                .payload
+                .get("number")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("投递内容缺少 number"))?;
+            let body = text(&delivery.payload, "body")?;
+            agenta_source::github::comment(&repo, number, &body).await?;
+            Ok(format!("已在 {repo}#{number} 留言"))
         }
         other => Err(anyhow!("未知的投递类型 {other}")),
     }

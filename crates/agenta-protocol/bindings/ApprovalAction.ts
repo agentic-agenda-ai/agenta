@@ -4,4 +4,4 @@
  * An external or irreversible write an Agent may not perform alone. The
  * daemon keeps the pending action in SQLite, so approval survives restarts.
  */
-export type ApprovalAction = { "kind": "todoComplete" } | { "kind": "larkReply", text: string, };
+export type ApprovalAction = { "kind": "todoComplete" } | { "kind": "larkReply", text: string, } | { "kind": "githubComment", url: string, body: string, };

@@ -330,3 +330,115 @@ async fn quiet_hours_must_be_a_real_window() {
     drop(consumer);
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn approving_a_comment_queues_it_for_github() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let todo = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "给 PR 留言".into(),
+            group_id: Some(group.id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let session = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": state.store.settings("").await.unwrap().default_agent_id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let action = crate::agent_tools::request_approval(
+        &state,
+        agenta_protocol::RequestApprovalParams {
+            session_id: session.id.clone(),
+            title: "评论 PR".into(),
+            detail: "CI 失败的根因已经找到".into(),
+            action: ApprovalAction::GithubComment {
+                url: "https://github.com/acme/agenta/pull/7".into(),
+                body: "这个失败是缓存没有命中导致的，已经修好。".into(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    let resolved = dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": action.id, "decision": "approve"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved["status"], "approved");
+    assert!(resolved["result"].is_null());
+
+    let deliveries = dispatch(&state, "delivery.list", None).await.unwrap();
+    let rows = deliveries.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["destination"], "github");
+    assert_eq!(rows[0]["target"], "acme/agenta#7");
+    assert_eq!(rows[0]["kind"], "github_comment");
+    assert_eq!(rows[0]["idempotencyKey"], format!("action:{}", action.id));
+    assert_eq!(rows[0]["payload"]["number"], 7);
+    assert_eq!(
+        rows[0]["payload"]["body"],
+        "这个失败是缓存没有命中导致的，已经修好。"
+    );
+
+    drop(consumer);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn a_comment_needs_a_pull_request_url() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let todo = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "给 PR 留言".into(),
+            group_id: Some(group.id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let session = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": state.store.settings("").await.unwrap().default_agent_id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let error = crate::agent_tools::request_approval(
+        &state,
+        agenta_protocol::RequestApprovalParams {
+            session_id: session.id.clone(),
+            title: "评论 PR".into(),
+            detail: "链接写错了".into(),
+            action: ApprovalAction::GithubComment {
+                url: "https://github.com/acme/agenta/issues/7".into(),
+                body: "看这里".into(),
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("PR 链接"), "{}", error.message);
+
+    drop(consumer);
+    cleanup(state).await;
+}

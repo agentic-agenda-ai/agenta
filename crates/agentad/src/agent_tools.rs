@@ -220,6 +220,17 @@ fn validate_action(todo: &Todo, action: &ApprovalAction) -> Result<(), RpcError>
                 }
             }
         }
+        ApprovalAction::GithubComment { url, body } => {
+            if body.trim().is_empty() {
+                return Err(invalid_params("评论内容不能为空"));
+            }
+            if body.chars().count() > 20000 {
+                return Err(invalid_params("评论内容过长"));
+            }
+            if crate::pr_watch::parse_pull_request_url(url).is_none() {
+                return Err(invalid_params("需要一个 GitHub PR 链接，例如 https://github.com/acme/repo/pull/42"));
+            }
+        }
     }
     Ok(())
 }
@@ -295,6 +306,9 @@ async fn execute(state: &AppState, action: &PendingAction) -> Result<String, Str
         ApprovalAction::LarkReply { .. } => {
             Err("飞书回复由投递队列执行".to_string())
         }
+        ApprovalAction::GithubComment { .. } => {
+            Err("GitHub 评论由投递队列执行".to_string())
+        }
     }
 }
 
@@ -361,6 +375,39 @@ async fn queue_lark_reply(
             }),
             idempotency_key: format!("action:{}", action.id),
             // A reply the person just approved is not held by quiet hours.
+            next_at: None,
+        },
+    )
+    .await
+    .map_err(internal)?;
+    state.broadcast(ServerEvent::PendingActionUpserted {
+        action: action.clone(),
+    });
+    Ok(action)
+}
+
+async fn queue_github_comment(
+    state: &AppState,
+    action: PendingAction,
+    url: &str,
+    body: &str,
+) -> Result<PendingAction, RpcError> {
+    let Some((repo, number)) = crate::pr_watch::parse_pull_request_url(url) else {
+        return settle_action(state, action, "执行失败：PR 链接无法识别", true).await;
+    };
+    agenta_core::outbox::enqueue(
+        &state.store,
+        agenta_core::outbox::NewDelivery {
+            destination: DeliveryDestination::Github,
+            target: format!("{repo}#{number}"),
+            kind: "github_comment".to_string(),
+            payload: json!({
+                "repo": repo,
+                "number": number,
+                "body": body,
+                "actionId": action.id,
+            }),
+            idempotency_key: format!("action:{}", action.id),
             next_at: None,
         },
     )
@@ -443,6 +490,9 @@ pub(crate) async fn resolve_action(
     }
     if let ApprovalAction::LarkReply { text } = claimed.action.clone() {
         return queue_lark_reply(state, claimed, &text).await;
+    }
+    if let ApprovalAction::GithubComment { url, body } = claimed.action.clone() {
+        return queue_github_comment(state, claimed, &url, &body).await;
     }
     let (result, failed) = match execute(state, &claimed).await {
         Ok(result) => (result, false),
