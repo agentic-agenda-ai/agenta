@@ -62,7 +62,7 @@ export function TodoConversationStatus({ session, events, connected, submitting,
 }
 
 type ComposerCommand = { name: string; description: string; inputHint?: string };
-type ComposerModelChoice = { id: string; name: string; description?: string };
+type ComposerModelChoice = { id: string; name: string; description?: string; codexFast?: boolean };
 
 type ComposerMetadata = {
   model?: string | null;
@@ -150,6 +150,50 @@ function decodeModel(runtime: RuntimeKind | undefined, id: string): { model: str
   return { model: id };
 }
 
+function modelProviderLabel(provider?: string) {
+  if (provider === "deepseek-account") return t("DeepSeek 账号");
+  if (provider === "aicolate") return "Aicolate";
+  return provider;
+}
+
+const aicolateModelLabels = new Map([
+  ["deepseek-ai/deepseek-v41-flash-1017-online", "DeepSeek-V4.1-Flash"],
+  ["private/kimi-k3.1-pro", "Kimi K3.1 Pro"],
+]);
+
+function modelDisplayName(model: string, name: string, provider?: string) {
+  return (provider === "aicolate" ? aicolateModelLabels.get(model) : undefined) ?? name;
+}
+
+function modelPaletteItems(
+  choices: ComposerModelChoice[],
+  runtime: RuntimeKind | undefined,
+  activeId: string | undefined,
+  disabled: boolean,
+): ComposerPaletteItem[] {
+  const groups = new Map<string | undefined, ComposerPaletteItem[]>();
+  for (const choice of choices) {
+    const { model, provider } = decodeModel(runtime, choice.id);
+    const name = choice.name || model;
+    const title = modelDisplayName(model, name, provider);
+    const section = modelProviderLabel(provider);
+    const item: ComposerPaletteItem = {
+      id: choice.id,
+      title,
+      section,
+      description: title !== name ? t("目录名 {0}", name) : undefined,
+      tooltip: choice.description?.trim(),
+      detail: choice.codexFast ? t("支持快速模式") : undefined,
+      checked: choice.id === activeId,
+      disabled,
+    };
+    const group = groups.get(section);
+    if (group) group.push(item);
+    else groups.set(section, [item]);
+  }
+  return Array.from(groups.values()).flat();
+}
+
 function useConversationDetails({ session, draftAgent, events }: ConversationIdentityProps) {
   const { bootstrap } = useApp();
   const sessionId = session?.id;
@@ -164,16 +208,19 @@ function useConversationDetails({ session, draftAgent, events }: ConversationIde
     const candidate = decodeModel(runtime, model.id);
     return candidate.model === decoded.model && (!candidate.provider || candidate.provider === provider);
   });
-  const effort = metadata.effort === undefined && catalogModel?.efforts.length !== 0
+  const acp = runtime === "dsh" || runtime === "antigravity";
+  const effort = metadata.effort === undefined && (!session || !acp) && catalogModel?.efforts.length !== 0
     ? configured?.effort : metadata.effort?.trim();
-  const identity = { runtime, model: catalogModel?.name || decoded.model, provider, effort };
+  const name = catalogModel?.name || decoded.model;
+  const model = runtime === "dsh" ? modelDisplayName(decoded.model, name, provider) : name;
+  const identity = { runtime, model, provider, effort };
   return { identity, metadata, modelId, images: metadata.images ?? info?.capabilities.images, models: info?.models ?? [] };
 }
 
 function ConversationIdentityLabel({ runtime, model, provider, effort }: ReturnType<typeof useConversationDetails>["identity"]) {
   if (!runtime) return null;
   const effortName = effort && reasoningName(effort);
-  const providerName = provider ?? t(runtime === "fake" ? "本地模拟" : "提供方未报告");
+  const providerName = modelProviderLabel(provider) ?? t(runtime === "fake" ? "本地模拟" : "提供方未报告");
   const details = [runtimeLabel[runtime], model, providerName, effortName].filter(Boolean).join(" · ");
   const description = [
     `${t("运行时")} ${runtimeLabel[runtime]}`,
@@ -331,8 +378,6 @@ function SessionComposer(props: ConversationComposerProps) {
   // A detection probe can see a different catalog from a specific ACP Agent.
   const modelChoices: ComposerModelChoice[] = codex ? models : session ? metadata.modelChoices ?? [] : [];
   const canChooseModel = modelChoices.some((model) => model.id !== activeModelId);
-  const currentModel = modelChoices.find((model) => model.id === activeModelId);
-  const activeModelName = currentModel?.name || identity.model;
   const modeName = t(settings.planMode ? "计划模式" : "默认模式");
   const canReferenceFile = Boolean(session?.worktreePath && window.agenta?.listSessionFiles);
   const providerName = identity.runtime ? runtimeLabel[identity.runtime] : undefined;
@@ -344,6 +389,12 @@ function SessionComposer(props: ConversationComposerProps) {
     ? t(acpActive === undefined ? "正在检查运行时…" : "继续对话后可用")
     : undefined;
   const modelDisabled = offline ?? (acp ? waitForTurn ?? acpUnavailable : undefined);
+  const modelItems = modelPaletteItems(modelChoices, identity.runtime, activeModelId,
+    busy || Boolean(modelDisabled));
+  const activeModelName = modelItems.find((item) => item.checked)?.title ?? identity.model;
+  const activeProviderLabel = modelProviderLabel(identity.provider);
+  const effortName = selectedEffort ? reasoningName(selectedEffort) : undefined;
+  const modelSearchLabel = t("搜索模型或提供方");
   const steerTurnId = codex && session?.status === "running" && !session.pendingApproval && !stopping
     ? session.turnId ?? undefined
     : undefined;
@@ -414,11 +465,7 @@ function SessionComposer(props: ConversationComposerProps) {
       { id: "default", title: t("默认模式"), description: t("按当前 Agent 权限对话和执行"), checked: !settings.planMode, disabled: busy || !connected, icon: "chat" },
       { id: "planMode", title: t("计划模式"), description: t("先讨论方案和生成计划"), checked: Boolean(settings.planMode), disabled: busy || !connected, icon: "plan" },
     ] },
-    models: { title: t("模型"), items: modelChoices.map((model) => ({
-      id: model.id, title: model.name || model.id, description: model.description || undefined,
-      detail: codex && models.some((entry) => entry.id === model.id && entry.codexFast) ? t("支持快速模式") : undefined,
-      icon: "model", checked: model.id === activeModelId, disabled: busy || Boolean(modelDisabled),
-    })) },
+    models: { title: t("选择模型"), items: modelItems },
     reasoning: { title: t("思考强度"), items: (selectedModel?.efforts ?? []).map((effort) => ({
       id: effort, title: reasoningName(effort), icon: "reasoning", checked: selectedEffort === effort, disabled: busy,
     })) },
@@ -432,11 +479,11 @@ function SessionComposer(props: ConversationComposerProps) {
     status: { title: t("会话信息"), items: [
       { id: "runtime", title: t("运行时"), detail: providerName, disabled: true },
       { id: "activeModel", title: t("模型"), detail: session ? identity.model : activeModelName, disabled: true },
-      ...(codex && session && identity.model && activeModelName !== identity.model ? [{
+      ...(codex && session && modelId && activeModelId !== modelId ? [{
         id: "nextModel", title: t("下轮模型"), detail: activeModelName, disabled: true,
       }] : []),
-      { id: "effort", title: t("思考强度"), detail: selectedEffort ? reasoningName(selectedEffort) : undefined, disabled: true },
-      { id: "provider", title: t("模型提供方"), detail: identity.provider ?? t("提供方未报告"), disabled: true },
+      { id: "effort", title: t("思考强度"), detail: effortName, disabled: true },
+      { id: "provider", title: t("模型提供方"), detail: activeProviderLabel ?? t("提供方未报告"), disabled: true },
       { id: "state", title: t("状态"), detail: session ? t(sessionStatusLabel[session.status]) : t("新对话"), disabled: true },
     ] },
   };
@@ -444,7 +491,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const query = panel === "commands" && filterSlash ? commandPrefix.exec(text)?.[1] ?? "" : filter;
   const needle = query.toLowerCase();
   const options = (menu?.items ?? []).filter((item) =>
-    [item.id, item.title, item.description, item.command, item.section]
+    [item.id, item.title, item.description, item.command, item.section, item.tooltip]
       .some((part) => part?.toLowerCase().includes(needle)));
   const optionIndex = Math.min(activeCommand, options.length - 1);
   const optionId = optionIndex >= 0 ? `${commandsId}-option-${optionIndex}` : undefined;
@@ -709,12 +756,13 @@ function SessionComposer(props: ConversationComposerProps) {
       }}
     >
       {menu ? (
-        <ComposerPalette id={commandsId} title={menu.title}
+        <ComposerPalette id={commandsId} title={menu.title} variant={panel === "models" ? "models" : undefined}
           items={options} activeIndex={optionIndex} onSelect={chooseItem} onHover={setActiveCommand}
           onBack={parentPanel ? goBack : undefined}
           search={searchablePanel ? (
             <input ref={paletteSearch} className="composer-palette__search" value={filter}
-              aria-label={t("筛选选项")} placeholder={t("筛选选项")}
+              aria-label={panel === "models" ? modelSearchLabel : t("筛选选项")}
+              placeholder={panel === "models" ? modelSearchLabel : t("筛选选项")}
               role="combobox" aria-autocomplete="list" aria-expanded={true}
               aria-controls={commandsId} aria-activedescendant={optionId}
               onChange={(event) => { setFilter(event.currentTarget.value); setActiveCommand(0); }}
@@ -723,6 +771,7 @@ function SessionComposer(props: ConversationComposerProps) {
               onKeyDown={onKeyDown} />
           ) : undefined}
           emptyLabel={panel === "branches" && !branches ? t("正在读取分支…")
+            : panel === "models" ? t("没有匹配的模型")
             : panel === "commands" ? t("没有匹配的操作")
             : undefined}
           note={panel === "commands" && providerCommandsPending
@@ -805,7 +854,7 @@ function SessionComposer(props: ConversationComposerProps) {
         {providerName ? (
           <button type="button" className="composer-setting composer-runtime" onClick={() => openPanel("status")}
             title={t("会话信息")} aria-expanded={panel === "status"}>
-            {[providerName, identity.provider].filter(Boolean).join(" · ")}
+            {[providerName, activeProviderLabel].filter(Boolean).join(" · ")}
           </button>
         ) : null}
         <TodoConversationStatus {...{ session, events, connected, stopping }} submitting={submitting || sending} />
@@ -822,7 +871,8 @@ function SessionComposer(props: ConversationComposerProps) {
               {canChooseModel ? (
                 <button type="button" className="composer-setting" disabled={busy || Boolean(modelDisabled)}
                   title={modelDisabled} onClick={() => panel === "models" ? closePanel() : openPanel("models")}
-                  aria-haspopup="listbox" aria-expanded={panel === "models"} aria-label={t("模型") + " " + activeModelName}>
+                  aria-haspopup="listbox" aria-expanded={panel === "models"}
+                  aria-controls={panel === "models" ? commandsId : undefined} aria-label={t("模型") + " " + activeModelName}>
                   {selectedFast ? <span aria-hidden="true">ϟ</span> : null}
                   <span title={activeModelName}>{activeModelName}</span>
                   <span className="composer-setting-chevron" aria-hidden="true" />
@@ -833,15 +883,15 @@ function SessionComposer(props: ConversationComposerProps) {
                   <span title={activeModelName}>{activeModelName}</span>
                 </span>
               )}
-              {codex && selectedEffort && selectedModel?.efforts.length ? (
+              {codex && effortName && selectedModel?.efforts.length ? (
                 <button type="button" className="composer-setting composer-reasoning" disabled={busy || !connected}
                   onClick={() => panel === "reasoning" ? setPanel(null) : openPanel("reasoning")}
                   aria-haspopup="listbox" aria-expanded={panel === "reasoning"}
-                  aria-label={t("思考强度") + " " + reasoningName(selectedEffort)}>
-                  {reasoningName(selectedEffort)}
+                  aria-label={t("思考强度 {0}", effortName)}>
+                  {effortName}
                   <span className="composer-setting-chevron" aria-hidden="true" />
                 </button>
-              ) : selectedEffort ? <span className="composer-setting composer-reasoning">{reasoningName(selectedEffort)}</span> : null}
+              ) : effortName ? <span className="composer-setting composer-reasoning">{t("思考强度 {0}", effortName)}</span> : null}
             </div>
         ) : null}
         <div className="composer-send-actions">

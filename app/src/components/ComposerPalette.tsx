@@ -7,6 +7,7 @@ export type ComposerPaletteItem = {
   title: string;
   command?: string;
   description?: string;
+  tooltip?: string;
   section?: string;
   disabledReason?: string;
   detail?: string;
@@ -29,9 +30,10 @@ const iconSymbols = {
   attachment: "+",
 } satisfies Record<NonNullable<ComposerPaletteItem["icon"]>, string>;
 
-export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHover, onBack, search, emptyLabel, note }: {
+export function ComposerPalette({ id, title, variant, items, activeIndex, onSelect, onHover, onBack, search, emptyLabel, note }: {
   id: string;
   title: string;
+  variant?: "models";
   items: ComposerPaletteItem[];
   activeIndex: number;
   onSelect: (item: ComposerPaletteItem) => void;
@@ -46,6 +48,7 @@ export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHov
   const activeItemId = items[activeIndex]?.id;
   const titleId = `${id}-title`;
   const emptyId = `${id}-empty`;
+  const models = variant === "models";
 
   useLayoutEffect(() => {
     const list = listRef.current;
@@ -60,7 +63,7 @@ export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHov
   }, [id, title, activeIndex, activeItemId]);
 
   return (
-    <div className="composer-palette">
+    <div className={models ? "composer-palette composer-palette--models" : "composer-palette"}>
       <div className="composer-palette__header">
         {onBack ? (
           <button type="button" className="composer-palette__back" aria-label={t("返回")} title={t("返回")}
@@ -91,9 +94,11 @@ export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHov
               ) : null}
             <button ref={active ? activeOption : undefined} type="button" role="option"
               className="composer-palette__option" tabIndex={-1} id={optionId}
-              aria-selected={active} aria-disabled={item.disabled || undefined}
+              data-active={active || undefined}
+              aria-selected={models ? Boolean(item.checked) : active} aria-disabled={item.disabled || undefined}
               aria-haspopup={item.submenu ? "listbox" : undefined}
-              aria-labelledby={`${optionId}-label`}
+              aria-labelledby={models && item.section ? undefined : `${optionId}-label`}
+              aria-label={models && item.section ? `${item.title} · ${item.section}` : undefined}
               aria-describedby={descriptionIds || undefined}
               onMouseDown={(event) => event.preventDefault()}
               onMouseEnter={item.disabled ? undefined : () => onHover(index)}
@@ -105,7 +110,7 @@ export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHov
               ) : null}
               <span className="composer-palette__copy">
                 <span id={`${optionId}-label`} className="composer-palette__label">
-                  <span className="composer-palette__title" title={item.title}>{item.title}</span>
+                  <span className="composer-palette__title" title={item.tooltip || item.title}>{item.title}</span>
                   {command ? <code className="composer-palette__command" title={command}>{command}</code> : null}
                 </span>
                 {description ? (

@@ -13,6 +13,12 @@
   color: var(--text);
 }
 
+.composer-palette--models {
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+  inline-size: min(24rem, 100%);
+}
+
 .composer-palette__header {
   display: flex;
   flex: none;
@@ -113,7 +119,7 @@
   background: var(--panel-2);
 }
 
-.composer-palette__option[aria-selected="true"] {
+.composer-palette__option[data-active="true"] {
   border-inline-start-color: var(--text-accent);
   background: var(--accent-soft);
 }
@@ -183,6 +189,45 @@
 
 .composer-palette__detail {
   max-inline-size: 30%;
+}
+
+.composer-palette--models .composer-palette__section {
+  padding-block: 0.45rem 0.25rem;
+}
+
+.composer-palette--models .composer-palette__section:not(:first-child) {
+  margin-block-start: 0.25rem;
+  border-block-start: 1px solid var(--border);
+}
+
+.composer-palette--models .composer-palette__option {
+  min-block-size: max(32px, 2.15rem);
+  padding-block: 0.35rem;
+}
+
+.composer-palette--models .composer-palette__option[data-active="true"] {
+  border-inline-start-color: var(--border-strong);
+  background: var(--panel-2);
+}
+
+.composer-palette--models .composer-palette__option[aria-selected="true"] {
+  border-inline-start-color: var(--text-accent);
+  background: var(--accent-soft);
+}
+
+.composer-palette--models .composer-palette__copy {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.13rem;
+}
+
+.composer-palette--models .composer-palette__label {
+  max-inline-size: 100%;
+}
+
+.composer-palette--models .composer-palette__description {
+  flex: none;
+  font-size: 0.8rem;
 }
 
 .composer-palette__icon {
