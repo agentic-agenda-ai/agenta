@@ -111,7 +111,7 @@ function SidebarEntry({
         aria-haspopup="menu"
         aria-controls={menuId}
         aria-expanded={isOpen}
-        title={label}
+        data-tooltip={t("更多操作")}
         onClick={(event) => {
           event.preventDefault();
           if (menu.current?.matches(":popover-open")) closeMenu();

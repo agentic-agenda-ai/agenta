@@ -750,6 +750,40 @@ select {
   border-color: var(--accent);
 }
 
+.search-field {
+  position: relative;
+  min-width: 0;
+}
+
+.search-field input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.search-field:has(.search-clear) input {
+  padding-inline-end: 28px;
+}
+
+.search-clear {
+  position: absolute;
+  inset-inline-end: 4px;
+  inset-block-start: 50%;
+  display: grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  padding: 0;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 1.24rem;
+  line-height: 1;
+  transform: translateY(-50%);
+}
+
+.search-clear:is(:hover, :focus-visible) {
+  background: var(--panel-4);
+  color: var(--text);
+}
+
 .todo-layout-switch {
   position: relative;
   display: flex;
@@ -781,44 +815,27 @@ select {
   color: var(--text-accent-strong);
 }
 
-.todo-layout-tooltip {
-  position: absolute;
-  z-index: 8;
-  inset-block-start: calc(100% + 5px);
-  inset-inline-end: 0;
-  display: grid;
+.action-tooltip:popover-open {
+  position: fixed;
+  inset: auto;
   gap: 2px;
+  display: grid;
   inline-size: max-content;
-  max-inline-size: 210px;
-  padding: 6px 9px;
+  max-inline-size: min(230px, calc(100vw - 16px));
+  margin: 0;
+  padding: 5px 9px;
   border: 1px solid var(--border-strong);
   border-radius: 6px;
-  background: var(--panel-3);
+  background: var(--panel);
   color: var(--text-soft);
-  box-shadow: 0 5px 16px rgb(0 0 0 / 18%);
+  box-shadow: 0 6px 16px rgb(0 0 0 / 20%);
   font-size: 0.92rem;
   line-height: 1.45;
-  visibility: hidden;
-  transition: visibility 0s;
 }
 
-.todo-layout-tooltip strong {
+.action-tooltip strong {
   color: var(--text);
-}
-
-.todo-layout-tooltip::before {
-  content: "";
-  position: absolute;
-  inset: -9px 0 100%;
-}
-
-.todo-layout-switch[data-hint-dismissed="false"] .todo-layout-option:hover .todo-layout-tooltip {
-  visibility: visible;
-  transition-delay: 260ms;
-}
-
-.todo-layout-switch[data-hint-dismissed="false"]:not(:has(.todo-layout-option:hover)) button:focus-visible + .todo-layout-tooltip {
-  visibility: visible;
+  font-weight: 600;
 }
 
 .todo-layout-icon {
@@ -2915,7 +2932,7 @@ label.field-label {
   background: var(--bg);
 }
 
-.multi-choice-search:focus {
+.multi-choice-search input:focus {
   border-color: var(--accent);
 }
 

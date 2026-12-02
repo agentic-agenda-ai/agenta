@@ -5,6 +5,7 @@ import { MainWindow } from "./components/MainWindow";
 import { Onboarding } from "./components/Onboarding";
 import { QuickCapture } from "./components/QuickCapture";
 import { Splash, Toasts } from "./components/ui";
+import { ActionTooltips } from "./components/ActionTooltips";
 import { applyLegacyTheme, usePreferences } from "./lib/preferences";
 
 function AppContent() {
@@ -54,6 +55,7 @@ export default function App() {
   return (
     <AppProvider>
       <AppContent />
+      <ActionTooltips />
     </AppProvider>
   );
 }

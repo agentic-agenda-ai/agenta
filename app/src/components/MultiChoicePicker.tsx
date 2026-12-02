@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { t } from "../lib/i18n";
+import { SearchField } from "./SearchField";
 
 type Option = {
   value: string;
@@ -124,8 +125,8 @@ export function MultiChoicePicker({
   }
 
   const search = (
-    <input ref={searchRef} type="search" className="text-input multi-choice-search" aria-label={searchLabel}
-      placeholder={searchLabel} value={query} onChange={(event) => setQuery(event.currentTarget.value)} />
+    <SearchField inputRef={searchRef} className="multi-choice-search" inputClassName="text-input"
+      label={searchLabel} value={query} onChange={setQuery} />
   );
   const resultsList = results.length && !status ? (
     <ul className="multi-choice-options" id={`${id}-available`} aria-label={t("可选")}>

@@ -4,6 +4,7 @@ import type { InboxItem, InboxStatus, Todo } from "../protocol";
 import { useApp } from "../state";
 import { dateTime, relativeTime, sourceClass, sourceKindLabel, sourceLabel } from "../lib/format";
 import { inboxPreview, inboxSection } from "../lib/inbox";
+import { SearchField } from "./SearchField";
 import { EmptyState, Modal } from "./ui";
 
 const statusLabel: Record<InboxStatus, string> = {
@@ -75,7 +76,7 @@ function InboxActions({
             type="button"
             className={action === "todo" ? "primary" : undefined}
             aria-label={compact ? t(label) : undefined}
-            title={compact ? t(label) : undefined}
+            data-tooltip={compact ? t(label) : undefined}
             onClick={() => action === "reply" ? onReply(item) : onAction(item, action)}
           >
             {compact ? (
@@ -207,19 +208,17 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
         <>
           <div className="page-header inbox-list-header">
             <h1 ref={listHeadingRef} tabIndex={-1}>{t("收件箱")}</h1>
-            <label className="todo-search inbox-search">
+            <SearchField
+              className="todo-search inbox-search"
+              label={t("搜索消息")}
+              value={search}
+              onChange={(value) => {
+                setSearch(value);
+                if (listRef.current) listRef.current.scrollTop = 0;
+              }}
+            >
               <span className="todo-search-icon" aria-hidden="true" />
-              <input
-                type="search"
-                aria-label={t("搜索消息")}
-                placeholder={t("搜索消息")}
-                value={search}
-                onChange={(event) => {
-                  setSearch(event.target.value);
-                  if (listRef.current) listRef.current.scrollTop = 0;
-                }}
-              />
-            </label>
+            </SearchField>
           </div>
           <div className="inbox-filters" role="group" aria-label={t("收件箱筛选")}>
             {filters.map(({ id, label }) => (
