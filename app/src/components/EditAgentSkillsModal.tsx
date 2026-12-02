@@ -36,7 +36,7 @@ export function EditAgentSkillsModal({
   return (
     <Modal
       title={`${t("编辑技能")} · ${agent.name}`}
-      width={680}
+      width={880}
       onClose={onClose}
       footer={
         <>

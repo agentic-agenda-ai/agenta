@@ -243,7 +243,7 @@ function GroupFormModal({
   return (
     <Modal
       title={group ? t("编辑小组") : t("新建小组")}
-      width={680}
+      width={880}
       onClose={onClose}
       footer={
         <>

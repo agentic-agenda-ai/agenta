@@ -2732,6 +2732,7 @@ label.field-label {
 
 .modal {
   width: 560px;
+  max-inline-size: calc(100vw - 32px);
   max-height: calc(100vh - 60px);
   overflow-y: auto;
   background: var(--panel);
@@ -2782,7 +2783,6 @@ label.field-label {
 .modal:has(.multi-choice) {
   display: flex;
   flex-direction: column;
-  max-inline-size: calc(100vw - 32px);
   overflow: hidden;
 }
 
