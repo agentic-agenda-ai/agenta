@@ -3,6 +3,7 @@ import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "rea
 import { temporaryWorkspaceId } from "../lib/todos";
 import type { Bootstrap } from "../protocol";
 import type { TodoShortcut, View } from "../types";
+import { ComposeIcon } from "./ui";
 import "./conversation-navigation.css";
 
 type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "conversation";
@@ -189,7 +190,7 @@ export function Sidebar({
               data-tooltip={newConversationLabel}
               onClick={onNewConversation}
             >
-              <span className="create-icon" aria-hidden="true" />
+              <ComposeIcon />
             </button>
           </div>
           <SideLink label={t("收件箱")} icon="inbox" active={view === "inbox"} count={inboxCount}

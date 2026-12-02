@@ -20,7 +20,7 @@ import StandaloneChat from "./StandaloneChat";
 import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
 import { WorkspacesView } from "./WorkspacesView";
-import { EmptyState, ResizableDialog } from "./ui";
+import { ComposeIcon, EmptyState, ResizableDialog } from "./ui";
 
 const settingsTabs = [
   { id: "general", label: "通用", icon: "settings" },
@@ -484,7 +484,7 @@ export function MainWindow() {
         {todoView || conversationView ? (
           <>
             <section className={`list-pane${todoView && layout === "board" ? " board-pane" : ""}`}>
-              <header className="todo-list-top">
+              <header className={todoView ? "todo-list-top todo-list-controls" : "todo-list-top"}>
                 <div className="list-header">
                   <div className="list-identity">
                     <div className="list-title-line">
@@ -500,13 +500,13 @@ export function MainWindow() {
                       </div>
                     ) : null}
                   </div>
-                  {todoView && view === "all" ? (
+                  {todoView ? (
                     <button className="todo-create-action" type="button" onClick={() => setCaptureMode("todo")}>
                       <span className="create-icon" aria-hidden="true" />{t("新建 Todo")}
                     </button>
-                  ) : workspaceView && conversationView ? (
+                  ) : workspaceView ? (
                     <button className="todo-create-action" type="button" onClick={() => openNewConversation(true)}>
-                      <span className="create-icon" aria-hidden="true" />{t("新对话")}
+                      <ComposeIcon />{t("新对话")}
                     </button>
                   ) : null}
                 </div>
@@ -527,7 +527,7 @@ export function MainWindow() {
                 ) : null}
                 {todoView ? (
                   <>
-                    <div className="todo-toolbar">
+                    <div className="todo-toolbar todo-search-row">
                       <label className="todo-search">
                         <span className="todo-search-icon" aria-hidden="true" />
                         <input

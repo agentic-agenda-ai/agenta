@@ -7,6 +7,16 @@ const resizeDirections: Partial<Record<string, [number, number]>> = {
   ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
 };
 
+export function ComposeIcon() {
+  return (
+    <svg className="compose-icon" width="16" height="16" viewBox="0 0 24 24" fill="none"
+      stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M10 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-4" />
+      <path d="m9 15 1-4 7.2-7.2a2.1 2.1 0 0 1 3 3L13 14z" />
+    </svg>
+  );
+}
+
 export function Avatar({
   name,
   color = "#0a84ff",
