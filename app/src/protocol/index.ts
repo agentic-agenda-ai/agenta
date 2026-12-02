@@ -1,6 +1,10 @@
+export type { AcceptDelegationParams } from "./AcceptDelegationParams";
 export type { AddMemoryParams } from "./AddMemoryParams";
 export type { ApprovalAction } from "./ApprovalAction";
 export type { CancelFollowupParams } from "./CancelFollowupParams";
+export type { CheckDelegationsParams } from "./CheckDelegationsParams";
+export type { DelegateParams } from "./DelegateParams";
+export type { Delegation } from "./Delegation";
 export type { DeleteMemoryParams } from "./DeleteMemoryParams";
 export type { ListMemoriesParams } from "./ListMemoriesParams";
 export type { Memory } from "./Memory";
@@ -12,6 +16,7 @@ export type { RememberParams } from "./RememberParams";
 export type { RequestApprovalParams } from "./RequestApprovalParams";
 export type { ResolveActionParams } from "./ResolveActionParams";
 export type { ScheduleFollowupParams } from "./ScheduleFollowupParams";
+export type { SteerDelegationParams } from "./SteerDelegationParams";
 export type { AddGroupMemberParams } from "./AddGroupMemberParams";
 export type { AddWorkspaceParams } from "./AddWorkspaceParams";
 export type { Agent } from "./Agent";

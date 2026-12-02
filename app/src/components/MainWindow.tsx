@@ -646,6 +646,7 @@ export function MainWindow() {
                 onSessionProject={openSessionProject}
                 messageTarget={messageTarget}
                 onForkedConversation={openForkedConversation}
+                onOpenTodo={(todo) => focusTodo(todo.id, null)}
               />
             ) : detailKey ? (
               <StandaloneChat

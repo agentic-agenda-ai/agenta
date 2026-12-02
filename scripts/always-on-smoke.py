@@ -209,7 +209,9 @@ def agent_tools_scenario(daemon):
                                           "clientInfo": {"name": "smoke", "version": "0"}})
         assert init["serverInfo"]["name"] == "agenta"
         names = {tool["name"] for tool in bridge.call("tools/list")["tools"]}
-        assert names == {"schedule_followup", "cancel_followup", "remember", "recall", "request_approval"}, names
+        assert names == {"schedule_followup", "cancel_followup", "remember", "recall",
+                         "request_approval", "delegate", "check_delegations",
+                         "steer_delegation", "accept_delegation"}, names
 
         assert "已写入" in bridge.tool("remember", content="冒烟结论：KV cache 命中率 92%")
         assert "KV cache" in bridge.tool("recall", query="命中率")
@@ -235,6 +237,35 @@ def agent_tools_scenario(daemon):
         assert not [r for r in rpc("routine.list")
                     if r.get("originSessionId") == session_id and r.get("nextRunAt")]
 
+        # A lead hands work to a group member and judges the result.
+        snapshot = rpc("app.bootstrap")
+        group = snapshot["groups"][0]
+        helper = rpc("agent.create", name="小查", runtime="fake", model="fake-smart")
+        rpc("group.addMember", groupId=group["id"], agentId=helper["id"])
+        assert "已把" in bridge.tool("delegate", agent="小查", title="查命中率为什么掉到 92%",
+                                     prompt="只看只读指标，找出原因，不要改配置")
+        snapshot = rpc("app.bootstrap")
+        child = next(t for t in snapshot["todos"] if t.get("parentId") == todo["id"])
+        assert child["status"] == "in_progress" and child["assigneeAgentId"] == helper["id"], child
+        assert "查命中率为什么掉到 92%" in bridge.tool("check_delegations")
+        assert "小查" in bridge.tool("steer_delegation", todo_id=child["id"], message="先只看只读指标")
+        assert "已验收" in bridge.tool("accept_delegation", todo_id=child["id"],
+                                       note="确认是前缀里带了时间戳")
+        snapshot = rpc("app.bootstrap")
+        child = next(t for t in snapshot["todos"] if t["id"] == child["id"])
+        assert child["status"] == "done" and child["progress"] == 100, child
+        assert any(m["scopeId"] == todo["id"] and "验收" in m["content"]
+                   for m in snapshot["memories"]), snapshot["memories"]
+        # A member cannot fan out further, and a non-lead cannot accept.
+        child_session = next(s for s in rpc("session.list") if s.get("todoId") == child["id"])
+        member_bridge = Bridge(daemon, child_session["id"])
+        try:
+            refused = member_bridge.call("tools/call", {"name": "delegate", "arguments": {
+                "agent": "Tools", "title": "再往下派", "prompt": "不行"}})
+            assert refused["isError"] and "只有组长" in refused["content"][0]["text"], refused
+        finally:
+            member_bridge.close()
+
         bridge.tool("request_approval", title="把冒烟 Todo 标记完成", detail="CI 已通过",
                     action={"kind": "todoComplete"})
         snapshot = rpc("app.bootstrap")
@@ -242,7 +273,8 @@ def agent_tools_scenario(daemon):
         assert len(pending) == 1 and pending[0]["status"] == "pending", pending
         attention = next(t for t in snapshot["todos"] if t["id"] == todo["id"])
         assert attention["status"] == "needs_me" and "等待批准" in attention["needsMeReason"]
-        memories = [m for m in snapshot["memories"] if m["scopeId"] == todo["id"]]
+        memories = [m for m in snapshot["memories"]
+                    if m["scopeId"] == todo["id"] and m["content"].startswith("冒烟结论")]
         assert len(memories) == 1 and memories[0]["scope"] == "todo"
     finally:
         bridge.close()

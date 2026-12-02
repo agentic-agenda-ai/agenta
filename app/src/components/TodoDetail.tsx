@@ -33,6 +33,7 @@ import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
 import { RoutinesView } from "./RoutinesView";
 import { TodoMemory } from "./TodoMemory";
 import { TodoApprovals } from "./TodoApprovals";
+import { TodoDelegations } from "./TodoDelegations";
 
 type Tab = "overview" | "plan" | "sessions" | "diff" | "followups" | "memory";
 
@@ -64,6 +65,7 @@ export function TodoDetail({
   onSessionProject,
   messageTarget,
   onForkedConversation,
+  onOpenTodo,
 }: {
   todo: Todo;
   selectedSessionId: string | null;
@@ -73,6 +75,7 @@ export function TodoDetail({
   onSessionProject?: (workspace: Workspace, sessionId: string) => void;
   messageTarget?: MessageTarget & { request: number };
   onForkedConversation?: (session: Session) => void;
+  onOpenTodo?: (todo: Todo) => void;
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>("sessions");
@@ -528,6 +531,7 @@ export function TodoDetail({
                 <span>{dateTime(todo.createdAt)}</span>
               </div>
             </div>
+            <TodoDelegations todo={todo} onOpenTodo={onOpenTodo} />
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               {!activeSession ? (
                 <button className="primary-button" disabled={creating || sending || connection !== "online"} onClick={() => void startTodo()}>

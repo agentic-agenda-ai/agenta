@@ -1094,6 +1094,80 @@ pub struct ResolveActionParams {
     pub decision: String,
 }
 
+// ---------------------------------------------------------------------------
+// Group lead delegation
+// ---------------------------------------------------------------------------
+
+/// A child Todo the group lead handed to a member, plus what the lead needs to
+/// judge it without reading the member's whole conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Delegation {
+    pub todo: Todo,
+    pub agent_name: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub session_id: Option<Id>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub session_status: Option<SessionStatus>,
+    /// The member's latest conclusion, trimmed for a status check.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub last_message: Option<String>,
+    /// A write the member is waiting on the person to approve.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pending_approval: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct DelegateParams {
+    pub session_id: Id,
+    /// Member name or id. The lead may only delegate inside its own group.
+    pub agent: String,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub workspace_id: Option<Id>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CheckDelegationsParams {
+    pub session_id: Id,
+    /// One child Todo, or every child when omitted.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub todo_id: Option<Id>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SteerDelegationParams {
+    pub session_id: Id,
+    pub todo_id: Id,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AcceptDelegationParams {
+    pub session_id: Id,
+    pub todo_id: Id,
+    /// What the lead verified, kept as a memory on the parent Todo.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename_all = "snake_case")]

@@ -539,13 +539,23 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
 /// Tells the model which Agenta tools exist and when to reach for them. The
 /// MCP server also publishes schemas, but a model that never looks at its tool
 /// list still needs to know that time and memory are available.
-pub fn agent_tools_hint() -> &'static str {
-    "Agenta 工具（MCP，服务名 agenta）：\n\
-     - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前 Todo 安排一次自动跟进；到点会唤醒这段对话。同一 Todo 只保留一个跟进，再次调用会替换。\n\
-     - cancel_followup：不再需要跟进时取消。\n\
-     - remember / recall：把已验证的结论写进长期记忆，或检索此前会话写下的结论。接手 Todo 前先 recall。\n\
-     - request_approval：回复飞书、把 Todo 标记完成这类外部写入，必须先请求用户批准；批准后由 Agenta 执行，并把结果告诉你。\n\
-     不要用 sleep 或轮询等待；用 schedule_followup。"
+pub fn agent_tools_hint(is_lead: bool) -> String {
+    let mut hint = String::from(
+        "Agenta 工具（MCP，服务名 agenta）：\n\
+         - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前 Todo 安排一次自动跟进；到点会唤醒这段对话。同一 Todo 只保留一个跟进，再次调用会替换。\n\
+         - cancel_followup：不再需要跟进时取消。\n\
+         - remember / recall：把已验证的结论写进长期记忆，或检索此前会话写下的结论。接手 Todo 前先 recall。\n\
+         - request_approval：回复飞书、把 Todo 标记完成这类外部写入，必须先请求用户批准；批准后由 Agenta 执行，并把结果告诉你。",
+    );
+    if is_lead {
+        hint.push_str(
+            "\n- delegate / check_delegations / steer_delegation / accept_delegation：你是这个小组的组长。\
+             可以把能独立完成的部分委派给组内成员，各自开会话推进；用 check_delegations 看结论，\
+             用 steer_delegation 补充说明，确认后 accept_delegation 验收。验收结论会写进当前 Todo 的记忆。",
+        );
+    }
+    hint.push_str("\n不要用 sleep 或轮询等待；用 schedule_followup。");
+    hint
 }
 
 /// A status event carrying the provider-native conversation id. It has no

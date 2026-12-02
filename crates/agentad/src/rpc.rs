@@ -50,6 +50,8 @@ pub async fn dispatch(
         | "routine.delete"
         | "session.followup"
         | "session.followupCancel"
+        | "delegation.create"
+        | "delegation.accept"
         | "memory.remember"
         | "memory.add"
         | "memory.delete"
@@ -176,6 +178,25 @@ pub async fn dispatch(
             let params: CancelFollowupParams = parse(params)?;
             let cancelled = crate::agent_tools::cancel_followup(state, params).await?;
             to_value(json!({"cancelled": cancelled}))
+        }
+        "delegation.create" => {
+            let delegation = crate::agent_tools::delegate(state, parse(params)?).await?;
+            to_value(delegation)
+        }
+        "delegation.list" => {
+            let delegations =
+                crate::agent_tools::check_delegations(state, parse(params)?).await?;
+            to_value(delegations)
+        }
+        "delegation.steer" => {
+            let delegation =
+                crate::agent_tools::steer_delegation(state, parse(params)?).await?;
+            to_value(delegation)
+        }
+        "delegation.accept" => {
+            let delegation =
+                crate::agent_tools::accept_delegation(state, parse(params)?).await?;
+            to_value(delegation)
         }
         "memory.remember" => {
             let memory = crate::agent_tools::remember(state, parse(params)?).await?;
@@ -2140,7 +2161,17 @@ pub(crate) async fn create_session_locked(
 
     let mut notes = Vec::new();
     if state.mcp_bin.is_some() {
-        notes.push(agenta_runtime::agent_tools_hint().to_string());
+        // Only a lead can delegate, so only a lead is told about it.
+        let is_lead = match session.group_id.as_deref() {
+            Some(group_id) => state
+                .store
+                .get_group(group_id)
+                .await
+                .map_err(internal)?
+                .is_some_and(|group| group.lead_agent_id == agent.id),
+            None => false,
+        };
+        notes.push(agenta_runtime::agent_tools_hint(is_lead));
     }
     if let Some(memory) = agenta_core::memory::context(
         &state.store,

@@ -137,6 +137,10 @@ impl Bridge {
             "remember" => self.remember(&args)?,
             "recall" => self.recall(&args)?,
             "request_approval" => self.request_approval(&args)?,
+            "delegate" => self.delegate(&args)?,
+            "check_delegations" => self.check_delegations(&args)?,
+            "steer_delegation" => self.steer_delegation(&args)?,
+            "accept_delegation" => self.accept_delegation(&args)?,
             other => {
                 return Err(RpcFailure::Protocol(
                     -32602,
@@ -251,6 +255,80 @@ impl Bridge {
         ))
     }
 
+    fn delegate(&self, args: &Value) -> Result<String, RpcFailure> {
+        let agent = string_arg(args, "agent")?;
+        let title = string_arg(args, "title")?;
+        let prompt = string_arg(args, "prompt")?;
+        let mut params = json!({
+            "sessionId": self.session_id,
+            "agent": agent,
+            "title": title,
+            "prompt": prompt,
+        });
+        if let Some(workspace) = args.get("workspace_id").and_then(Value::as_str) {
+            params["workspaceId"] = json!(workspace);
+        }
+        let delegation = self.rpc("delegation.create", params)?;
+        Ok(format!(
+            "已把「{title}」委派给 {agent}。用 check_delegations 查看进展，用 accept_delegation 验收。\n{}",
+            describe(&delegation)
+        ))
+    }
+
+    fn check_delegations(&self, args: &Value) -> Result<String, RpcFailure> {
+        let mut params = json!({"sessionId": self.session_id});
+        if let Some(todo_id) = args.get("todo_id").and_then(Value::as_str) {
+            params["todoId"] = json!(todo_id);
+        }
+        let delegations = self.rpc("delegation.list", params)?;
+        let items = delegations.as_array().cloned().unwrap_or_default();
+        if items.is_empty() {
+            return Ok("还没有委派出去的任务。".to_string());
+        }
+        let mut text = String::from("委派进展：\n");
+        for item in &items {
+            text.push_str(&describe(item));
+            text.push('\n');
+        }
+        Ok(text)
+    }
+
+    fn steer_delegation(&self, args: &Value) -> Result<String, RpcFailure> {
+        let todo_id = string_arg(args, "todo_id")?;
+        let message = string_arg(args, "message")?;
+        let delegation = self.rpc(
+            "delegation.steer",
+            json!({
+                "sessionId": self.session_id,
+                "todoId": todo_id,
+                "message": message,
+            }),
+        )?;
+        let agent = delegation
+            .pointer("/agentName")
+            .and_then(Value::as_str)
+            .unwrap_or("成员");
+        Ok(format!(
+            "已把补充说明发给 {agent}。如果它正在执行，会在当前回合结束后收到。"
+        ))
+    }
+
+    fn accept_delegation(&self, args: &Value) -> Result<String, RpcFailure> {
+        let todo_id = string_arg(args, "todo_id")?;
+        let mut params = json!({"sessionId": self.session_id, "todoId": todo_id});
+        if let Some(note) = args.get("note").and_then(Value::as_str) {
+            params["note"] = json!(note);
+        }
+        let delegation = self.rpc("delegation.accept", params)?;
+        let title = delegation
+            .pointer("/todo/title")
+            .and_then(Value::as_str)
+            .unwrap_or("这个任务");
+        Ok(format!(
+            "已验收「{title}」，并把结论记在当前 Todo 的记忆里。"
+        ))
+    }
+
     fn rpc(&self, method: &str, params: Value) -> Result<Value, RpcFailure> {
         let body = json!({
             "jsonrpc": "2.0",
@@ -292,6 +370,47 @@ impl Bridge {
         stream.write_all(request.as_bytes())?;
         stream.flush()?;
         read_http(&mut stream)
+    }
+}
+
+/// One line the lead can act on: state, owner, and the member's conclusion.
+fn describe(delegation: &Value) -> String {
+    let title = delegation
+        .pointer("/todo/title")
+        .and_then(Value::as_str)
+        .unwrap_or("(无标题)");
+    let status = delegation
+        .pointer("/todo/status")
+        .and_then(Value::as_str)
+        .map(status_label)
+        .unwrap_or("未知");
+    let progress = delegation
+        .pointer("/todo/progress")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let agent = delegation
+        .pointer("/agentName")
+        .and_then(Value::as_str)
+        .unwrap_or("未分配");
+    let mut text = format!("- [{status} {progress}%] {title} · {agent}");
+    if let Some(message) = delegation.get("lastMessage").and_then(Value::as_str) {
+        text.push_str(&format!("\n  最近结论：{message}"));
+    }
+    if let Some(pending) = delegation.get("pendingApproval").and_then(Value::as_str) {
+        text.push_str(&format!("\n  等待批准：{pending}"));
+    }
+    text
+}
+
+fn status_label(status: &str) -> &'static str {
+    match status {
+        "unscheduled" => "未安排",
+        "ready" => "待开始",
+        "in_progress" => "进行中",
+        "needs_me" => "需要我",
+        "blocked" => "阻塞",
+        "done" => "已完成",
+        _ => "未知",
     }
 }
 
@@ -477,6 +596,54 @@ fn tools() -> Value {
                 },
                 "required": ["title", "detail", "action"]
             }
+        },
+        {
+            "name": "delegate",
+            "description": "把一件事委派给本组的成员，并立刻为它开一段新会话。只有组长可以调用；每个 Todo 最多 6 个委派，被委派的 Todo 不能再往下委派。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string", "description": "成员的名字或 id"},
+                    "title": {"type": "string", "description": "一句话任务标题，会显示在 Todo 列表里"},
+                    "prompt": {"type": "string", "description": "给成员的完整说明：目标、边界、做到什么算完成"},
+                    "workspace_id": {"type": "string", "description": "可选，指定工作区；默认沿用当前 Todo 的工作区"}
+                },
+                "required": ["agent", "title", "prompt"]
+            }
+        },
+        {
+            "name": "check_delegations",
+            "description": "查看自己委派出去的任务：状态、进度、成员最近的结论、是否卡在审批上。不传 todo_id 时返回全部。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "todo_id": {"type": "string", "description": "只看某一个委派"}
+                }
+            }
+        },
+        {
+            "name": "steer_delegation",
+            "description": "给某个委派补充说明或纠正方向。成员正在执行时会排队，等当前回合结束后收到。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "todo_id": {"type": "string", "description": "委派出去的 Todo id"},
+                    "message": {"type": "string", "description": "要补充或纠正的内容"}
+                },
+                "required": ["todo_id", "message"]
+            }
+        },
+        {
+            "name": "accept_delegation",
+            "description": "验收一个委派：把子 Todo 标记完成，并把验收结论写进当前 Todo 的记忆。验收前先 check_delegations 看结论。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "todo_id": {"type": "string", "description": "委派出去的 Todo id"},
+                    "note": {"type": "string", "description": "你验证了什么、结论是什么"}
+                },
+                "required": ["todo_id"]
+            }
         }
     ])
 }
@@ -489,7 +656,7 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 9);
         for tool in tools {
             assert!(tool.get("name").and_then(Value::as_str).is_some());
             assert!(tool
