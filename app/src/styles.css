@@ -3111,10 +3111,15 @@ label.field-label {
   margin: 8px 0 0;
 }
 
+.inbox-page {
+  --inbox-gutter: 24px;
+}
+
 .inbox-list-header,
 .inbox-detail-toolbar {
   align-items: center;
   justify-content: space-between;
+  padding-inline: var(--inbox-gutter);
 }
 
 .inbox-list-header {
@@ -3130,8 +3135,8 @@ label.field-label {
 
 .inbox-filters {
   display: flex;
-  gap: 6px;
-  padding-inline: 24px;
+  gap: 24px;
+  padding-inline: var(--inbox-gutter);
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
 }
@@ -3141,15 +3146,13 @@ label.field-label {
   align-items: center;
   gap: 7px;
   min-height: 39px;
-  padding: 0 12px;
+  padding: 0;
   border-bottom: 2px solid transparent;
   color: var(--muted);
   white-space: nowrap;
 }
 
-.inbox-filters button:hover,
-.inbox-filters button:focus-visible {
-  background: var(--panel-2);
+.inbox-filters button:hover {
   color: var(--text);
 }
 
@@ -3181,7 +3184,7 @@ label.field-label {
 }
 
 .inbox-list .empty-state {
-  margin-inline: 24px;
+  margin-inline: var(--inbox-gutter);
 }
 
 .inbox-item {
@@ -3210,7 +3213,7 @@ label.field-label {
   align-items: center;
   gap: 14px;
   min-width: 0;
-  padding: 0 24px;
+  padding: 0 var(--inbox-gutter);
   text-align: left;
 }
 
@@ -3309,7 +3312,7 @@ label.field-label {
   grid-area: 1 / 1;
   position: relative;
   justify-self: end;
-  margin-inline-end: 24px;
+  margin-inline-end: var(--inbox-gutter);
   opacity: 0;
   pointer-events: none;
 }

@@ -167,7 +167,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
   }
 
   return (
-    <div className="page">
+    <div className="page inbox-page">
       {selected ? (
         <>
           <div className="page-header inbox-detail-toolbar">
