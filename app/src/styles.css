@@ -2462,12 +2462,26 @@ label.field-label {
 
 .capture-root {
   height: 100%;
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding: 14px;
-  overflow-y: auto;
   background: var(--panel);
+}
+
+.capture-root > .capture-panel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.capture-root .capture-input,
+.capture-root .capture-footer {
+  flex: none;
+}
+
+.capture-root .capture-body {
+  flex: 1;
+  overflow-y: auto;
 }
 
 .capture-dialog {

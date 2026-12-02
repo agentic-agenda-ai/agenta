@@ -340,7 +340,7 @@ function notifyBadges(badges) {
 function createCaptureWindow() {
   captureWindow = new BrowserWindow({
     width: 780,
-    height: 620,
+    height: 370,
     minWidth: 500,
     minHeight: 340,
     show: false,
