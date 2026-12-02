@@ -210,7 +210,7 @@ export function TodoDetail({
     }
   }
 
-  async function send(attachments: UploadAttachment[]) {
+  async function send(attachments: UploadAttachment[], modelOverride?: string) {
     const value = text.trim();
     if ((!value && !attachments.length) || sending || creating || historySession || connection !== "online") return false;
     setSending(true);
@@ -222,6 +222,7 @@ export function TodoDetail({
           temporaryWorkspace,
           initialPrompt: value,
           attachments,
+          modelOverride,
         });
         if (mounted.current) {
           setSelectedSessionId((current) => current === selectedSessionId ? created.id : current);
@@ -658,6 +659,9 @@ export function TodoDetail({
             submitting={sending || creating} stopping={displayedSession !== undefined && stopping === displayedSession.id}
             text={text} onText={setText} onSend={send}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
+            workspaceIsGit={displayedSession
+              ? bootstrap?.workspaces.some((workspace) => workspace.id === displayedSession.workspaceId && workspace.kind === "repo")
+              : workspaces[0]?.kind === "repo"}
           />
         ) : null}
       </div>

@@ -10,6 +10,8 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -88,6 +90,15 @@ impl SlashCommand {
         };
         json!({"name": self.name(), "description": description})
     }
+}
+
+/// Builds the Codex command catalog without starting app-server.
+pub fn composer_commands(include_review: bool) -> Vec<Value> {
+    SlashCommand::ALL
+        .into_iter()
+        .filter(|command| include_review || *command != SlashCommand::Review)
+        .map(SlashCommand::metadata)
+        .collect()
 }
 
 struct NativeTurn {
@@ -874,6 +885,9 @@ impl CodexClient {
                 return Err(anyhow!("请等当前回合结束后再执行 /{}。", command.name()));
             }
             if command == SlashCommand::Review {
+                if !is_git_worktree_root(&ctx.cwd).await {
+                    return Err(anyhow!("/review 需要在 Git 工作区根目录运行。"));
+                }
                 let status = git_output(
                     &ctx.cwd,
                     &["--no-optional-locks", "status", "--porcelain=v1"],
@@ -942,6 +956,40 @@ async fn git_output(cwd: &str, args: &[&str]) -> std::io::Result<std::process::O
         .stdin(Stdio::null())
         .output()
         .await
+}
+
+async fn is_git_worktree_root(cwd: &str) -> bool {
+    // Git also discovers repositories above scratch directories.
+    let Ok(output) = git_output(cwd, &["rev-parse", "--show-toplevel"]).await else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let root = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    #[cfg(unix)]
+    let root = std::ffi::OsStr::from_bytes(root);
+    #[cfg(not(unix))]
+    let Ok(root) = std::str::from_utf8(root) else {
+        return false;
+    };
+    let Ok(cwd) = tokio::fs::canonicalize(cwd).await else {
+        return false;
+    };
+    tokio::fs::canonicalize(root)
+        .await
+        .is_ok_and(|root| root == cwd)
+}
+
+async fn composer_command_fields(cwd: &str) -> Map<String, Value> {
+    let review_root_verified = is_git_worktree_root(cwd).await;
+    Map::from_iter([
+        ("reviewRootVerified".to_owned(), json!(review_root_verified)),
+        (
+            "commands".to_owned(),
+            json!(composer_commands(review_root_verified)),
+        ),
+    ])
 }
 
 fn thread_composer_fields(settings: &Value, thread: &Value) -> Map<String, Value> {
@@ -1320,18 +1368,10 @@ pub async fn run(
         .ok_or_else(|| anyhow!("thread/start 没有返回 thread id"))?;
     client.thread_id = Some(thread_id.clone());
     emit(&tx, native_session_event(&session_id, &thread_id));
-    let in_worktree = git_output(&ctx.cwd, &["rev-parse", "--is-inside-work-tree"])
-        .await
-        .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"true"));
-    let commands: Vec<_> = SlashCommand::ALL
-        .into_iter()
-        .filter(|command| *command != SlashCommand::Review || in_worktree)
-        .map(SlashCommand::metadata)
-        .collect();
     let mut composer = thread_composer_fields(&thread, &thread["thread"]);
     composer.insert("images".to_owned(), json!(true));
     composer.insert("embeddedContext".to_owned(), json!(true));
-    composer.insert("commands".to_owned(), json!(commands));
+    composer.extend(composer_command_fields(&ctx.cwd).await);
     client.publish_composer(&tx, &session_id, composer);
     if resumed {
         simple_event(
@@ -1466,6 +1506,15 @@ mod composer_tests {
         std::env::temp_dir().join(format!("agenta-codex-composer-{}", uuid::Uuid::new_v4()))
     }
 
+    async fn git_ok(cwd: &Path, args: &[&str]) {
+        let output = git_output(cwd.to_str().unwrap(), args).await.unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[tokio::test]
     async fn attachment_only_initial_message_uses_image_without_todo_prompt() {
         let cwd = std::env::temp_dir();
@@ -1543,6 +1592,101 @@ mod composer_tests {
         for text in ["/help", "/reviewed", "/review/path", "please /compact"] {
             assert_eq!(SlashCommand::parse(text, &[]).unwrap(), None);
         }
+    }
+
+    #[tokio::test]
+    async fn review_rejects_dirty_ancestor_repo_until_scratch_is_initialized() {
+        let repo = fixture_dir();
+        let scratch = repo.join(".data/sessions/scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        git_ok(&repo, &["init", "--quiet"]).await;
+        tokio::fs::write(scratch.join("untracked.txt"), "dirty")
+            .await
+            .unwrap();
+        git_ok(&scratch, &["add", "--force", "untracked.txt"]).await;
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut client = CodexClient::new(child.stdin.take().unwrap());
+        client.thread_id = Some("thread".into());
+        let ctx = context(&scratch);
+
+        let fields = composer_command_fields(&ctx.cwd).await;
+        assert_eq!(fields["reviewRootVerified"], false);
+        assert_eq!(
+            fields["commands"],
+            json!([SlashCommand::Compact.metadata()])
+        );
+        assert!(client.send_composer("/review", &[], &ctx).await.is_err());
+        assert!(client.native_turn.is_none());
+
+        git_ok(&scratch, &["init", "--quiet"]).await;
+        git_ok(&scratch, &["add", "--force", "untracked.txt"]).await;
+        let fields = composer_command_fields(&ctx.cwd).await;
+        assert_eq!(fields["reviewRootVerified"], true);
+        assert_eq!(
+            fields["commands"],
+            json!([
+                SlashCommand::Compact.metadata(),
+                SlashCommand::Review.metadata()
+            ])
+        );
+        assert!(client.send_composer("/review", &[], &ctx).await.is_ok());
+        tokio::fs::remove_dir_all(&repo).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn linked_worktree_root_advertises_review() {
+        let repo = fixture_dir();
+        let worktree = repo.join("linked worktree ");
+        tokio::fs::create_dir(&repo).await.unwrap();
+        git_ok(&repo, &["init", "--quiet"]).await;
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "Initial commit",
+            ],
+        )
+        .await;
+        git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ],
+        )
+        .await;
+
+        for root in [&repo, &worktree] {
+            let fields = composer_command_fields(root.to_str().unwrap()).await;
+            assert_eq!(fields["reviewRootVerified"], true);
+            assert_eq!(fields["commands"], json!(composer_commands(true)));
+        }
+        #[cfg(unix)]
+        {
+            let alias = repo.join("worktree alias");
+            std::os::unix::fs::symlink(&worktree, &alias).unwrap();
+            assert!(is_git_worktree_root(alias.to_str().unwrap()).await);
+        }
+        tokio::fs::remove_dir_all(&repo).await.unwrap();
     }
 
     #[tokio::test]

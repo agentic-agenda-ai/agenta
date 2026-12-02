@@ -759,6 +759,48 @@ async fn local_capture_saves_an_inbox_item_only() {
 }
 
 #[tokio::test]
+async fn inbox_reading_and_archiving_keep_the_processing_result() {
+    let state = fixture().await;
+    let captured = dispatch(
+        &state,
+        "inbox.capture",
+        Some(json!({ "text": "GitHub review", "kind": "manual" })),
+    )
+    .await
+    .unwrap();
+    let id = captured["id"].as_str().unwrap();
+    let act = |action| dispatch(&state, "inbox.act", Some(json!({ "id": id, "action": action })));
+
+    assert_eq!(act("read").await.unwrap()["status"], "read");
+    assert_eq!(act("unread").await.unwrap()["status"], "unread");
+
+    let (converted, retry) = tokio::join!(act("todo"), act("todo"));
+    let converted = converted.unwrap();
+    assert_eq!(converted["status"], "converted");
+    assert_eq!(retry.unwrap()["todoId"], converted["todoId"]);
+    assert_eq!(state.store.list_todos().await.unwrap().len(), 1);
+
+    let archived = act("archive").await.unwrap();
+    assert_eq!(archived["archived"], true);
+    assert_eq!(archived["status"], "converted");
+    assert_eq!(act("read").await.unwrap(), archived);
+    let restored = act("restore").await.unwrap();
+    assert_eq!(restored["archived"], false);
+    assert_eq!(restored["todoId"], converted["todoId"]);
+
+    let mut old_archive = converted;
+    old_archive["status"] = json!("archived");
+    old_archive.as_object_mut().unwrap().remove("archived");
+    let old_item: InboxItem = serde_json::from_value(old_archive).unwrap();
+    state.store.save_inbox(&old_item).await.unwrap();
+    let restored = act("restore").await.unwrap();
+    assert_eq!(restored["archived"], false);
+    assert_eq!(restored["status"], "converted");
+
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn clearing_default_workspace_persists_across_reopen() {
     let mut state = fixture().await;
     let repo = workspace(&state, "repo").await;

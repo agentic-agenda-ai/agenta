@@ -783,6 +783,8 @@ pub struct InboxItem {
     pub sender: Option<String>,
     pub received_at: DateTime<Utc>,
     pub status: InboxStatus,
+    #[serde(default)]
+    pub archived: bool,
     pub suggestion: Option<TriageSuggestion>,
     pub todo_id: Option<Id>,
     /// Workspace inferred from the source (for example a GitHub repo binding).
@@ -1035,6 +1037,8 @@ pub struct CreateSessionParams {
     pub initial_prompt: Option<String>,
     #[ts(optional = nullable)]
     pub attachments: Option<Vec<UploadAttachment>>,
+    #[ts(optional = nullable)]
+    pub model_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

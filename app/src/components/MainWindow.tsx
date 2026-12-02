@@ -4,6 +4,7 @@ import type { Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoShortcut, View } from "../types";
 import { relativeTime, sessionStatusLabel } from "../lib/format";
+import { inboxSection } from "../lib/inbox";
 import { emptyTodoFilters, filterTodos, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
 import { Sidebar } from "./Sidebar";
 import { TodoFilters } from "./TodoFilters";
@@ -138,9 +139,7 @@ export function MainWindow() {
     const needsMeTodos = allTodos.filter((todo) =>
       todo.status === "needs_me" || todo.status === "blocked" || pendingByTodo.has(todo.id)
     );
-    const inboxCount = (bootstrap?.inbox ?? []).filter(
-      (item) => !["archived", "converted", "replied"].includes(item.status),
-    ).length;
+    const inboxCount = (bootstrap?.inbox ?? []).filter((item) => inboxSection(item) === "pending").length;
     return { allTodos, needsMeTodos, pendingByTodo, activeSessions, standaloneApprovals, inboxCount };
   }, [bootstrap]);
   const workspaceShortcutId = selectedScope?.kind === "workspace" ? selectedScope.id : undefined;
@@ -480,7 +479,7 @@ export function MainWindow() {
           ) : undefined}
         />
 
-        {view === "inbox" ? <InboxView /> : null}
+        {view === "inbox" ? <InboxView onOpenTodo={openCreatedTodo} /> : null}
         {view === "settings" ? (
           settingsTab === "agents" ? <AgentsView />
             : settingsTab === "groups" ? <GroupsView />

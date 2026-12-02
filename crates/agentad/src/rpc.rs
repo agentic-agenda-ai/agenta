@@ -579,6 +579,7 @@ pub async fn dispatch(
                 sender: None,
                 received_at: Utc::now(),
                 status: InboxStatus::Unread,
+                archived: false,
                 suggestion: None,
                 todo_id: None,
                 workspace_id: params.workspace_id,
@@ -606,6 +607,7 @@ pub async fn dispatch(
                     .await
                     .map_err(internal)?;
             }
+            let _update = state.session_updates.lock().await;
             let item = service::apply_inbox_action(&state.store, params)
                 .await
                 .map_err(internal)?;
@@ -1332,6 +1334,7 @@ pub async fn dispatch(
                 .ok_or_else(|| not_found("运行时不存在"))?;
             to_value(runtime.models.clone())
         }
+        "runtime.codexCommands" => to_value(agenta_runtime::codex::composer_commands(true)),
         other => Err(RpcError {
             code: -32601,
             message: format!("未知方法：{other}"),
@@ -1420,6 +1423,25 @@ pub(crate) async fn create_session(
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("Agent 不存在"))?;
+    if let Some(model) = params.model_override.filter(|model| model != &agent.model) {
+        let runtimes = state.runtimes.read().await;
+        let model = runtimes
+            .iter()
+            .find(|runtime| runtime.kind == agent.runtime)
+            .and_then(|runtime| runtime.models.iter().find(|entry| entry.id == model))
+            .ok_or_else(|| invalid_params("当前运行时没有这个模型"))?;
+        agent.model.clone_from(&model.id);
+        if !model.efforts.is_empty()
+            && !model.efforts.iter().any(|effort| effort == agent.effort.as_str())
+        {
+            if let Some(effort) = [Effort::Medium, Effort::Low, Effort::High]
+                .into_iter()
+                .find(|effort| model.efforts.iter().any(|value| value == effort.as_str()))
+            {
+                agent.effort = effort;
+            }
+        }
+    }
     let membership = membership(agent_id);
     let membership_id = membership.map(|membership| membership.id.clone());
     merge_skill_grants(&mut agent, group.as_ref(), membership);

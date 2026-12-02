@@ -58,7 +58,7 @@ export default function StandaloneChat({
     input.current?.focus();
   }, [currentId, online, loadEvents]);
 
-  async function send(attachments: UploadAttachment[]) {
+  async function send(attachments: UploadAttachment[], modelOverride?: string) {
     const value = text.trim();
     if ((!value && !attachments.length) || !online || sending || (!session && (!agentId || !workspaceAllowed))) return false;
     setSending(true);
@@ -74,6 +74,7 @@ export default function StandaloneChat({
           temporaryWorkspace: !workspaceChoice,
           initialPrompt: value,
           attachments,
+          modelOverride,
         });
         if (active.current) onStarted(created);
       }
@@ -173,6 +174,7 @@ export default function StandaloneChat({
           session={session} draftAgent={agent} events={events} connected={online} submitting={sending} stopping={stopping}
           text={text} onText={setText} onSend={send} onStop={(target) => void stop(target)} inputRef={input}
           canSubmit={Boolean(session || (agentId && workspaceAllowed))}
+          workspaceIsGit={currentWorkspace?.kind === "repo"}
         />
       </div>
       {session && projectDialog ? (

@@ -582,14 +582,35 @@ pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Res
         .get_inbox(&params.id)
         .await?
         .ok_or_else(|| anyhow!("收件箱条目不存在：{}", params.id))?;
+    item.archived |= item.status == InboxStatus::Archived;
     match params.action.as_str() {
-        "read" => {
-            item.status = InboxStatus::Read;
+        "read" | "unread" => {
+            if !matches!(item.status, InboxStatus::Unread | InboxStatus::Read) {
+                return Ok(item);
+            }
+            item.status = if params.action == "read" {
+                InboxStatus::Read
+            } else {
+                InboxStatus::Unread
+            };
         }
         "archive" => {
-            item.status = InboxStatus::Archived;
+            item.archived = true;
+        }
+        "restore" => {
+            item.archived = false;
+            if item.status == InboxStatus::Archived {
+                item.status = if item.todo_id.is_some() {
+                    InboxStatus::Converted
+                } else {
+                    InboxStatus::Read
+                };
+            }
         }
         "todo" => {
+            if item.todo_id.is_some() || item.status == InboxStatus::Converted {
+                return Ok(item);
+            }
             let mut todo = Todo::new(item.title.clone());
             todo.description = item.body.clone();
             todo.source = Some(item.source.clone());
@@ -736,6 +757,7 @@ pub async fn seed_demo(store: &Store) -> Result<()> {
         sender: Some("王五".to_string()),
         received_at: now - Duration::minutes(24),
         status: InboxStatus::Unread,
+        archived: false,
         suggestion: Some(TriageSuggestion {
             action: TriageAction::Reply,
             priority: Priority::Medium,
@@ -764,6 +786,7 @@ pub async fn seed_demo(store: &Store) -> Result<()> {
         sender: Some("张三".to_string()),
         received_at: now - Duration::hours(2),
         status: InboxStatus::Unread,
+        archived: false,
         suggestion: Some(TriageSuggestion {
             action: TriageAction::Todo,
             priority: Priority::High,
@@ -888,6 +911,7 @@ mod tests {
             sender: None,
             received_at: Utc::now(),
             status: InboxStatus::Unread,
+            archived: false,
             suggestion: None,
             todo_id: None,
             workspace_id: Some("workspace-1".to_string()),

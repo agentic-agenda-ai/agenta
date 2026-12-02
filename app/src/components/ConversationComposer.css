@@ -103,8 +103,13 @@
   background: var(--accent-soft);
 }
 
-.composer-command-picker button:hover {
+.composer-command-picker button:hover:not([aria-disabled="true"]) {
   background: var(--panel-3);
+}
+
+.composer-command-picker button[aria-disabled="true"] {
+  opacity: 0.65;
+  cursor: default;
 }
 
 .composer-command-picker p {

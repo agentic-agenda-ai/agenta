@@ -1,10 +1,11 @@
-import { useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import { t } from "../lib/i18n";
 import type { Agent, Effort, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
 import { dateTime, effortLabel, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { useApp } from "../state";
 import { SessionConversation } from "./SessionConversation";
 import { ConversationFiles } from "./ConversationFiles";
+import { DraftModelDialog } from "./DraftModelDialog";
 import "./ConversationComposer.css";
 
 export function canStopConversation(session: Session | undefined) {
@@ -65,12 +66,14 @@ type ComposerMetadata = {
   effort?: string | null;
   images?: boolean | null;
   embeddedContext?: boolean | null;
+  reviewRootVerified?: boolean | null;
   commands?: ComposerCommand[];
 };
 
 type ConversationIdentityProps = {
   session?: Session;
   draftAgent?: Agent;
+  draftModel?: string;
   events?: SessionEvent[];
 };
 
@@ -94,7 +97,7 @@ function readComposerMetadata(events: SessionEvent[] | undefined, sessionId: str
       const value = update[key];
       if (typeof value === "string" || value === null) metadata[key] = value;
     }
-    for (const key of ["images", "embeddedContext"] as const) {
+    for (const key of ["images", "embeddedContext", "reviewRootVerified"] as const) {
       const value = update[key];
       if (typeof value === "boolean" || value === null) metadata[key] = value;
     }
@@ -130,24 +133,27 @@ function decodeModel(runtime: RuntimeKind | undefined, id: string): { model: str
   return { model: id };
 }
 
-function useConversationDetails({ session, draftAgent, events }: ConversationIdentityProps) {
+function useConversationDetails({ session, draftAgent, draftModel, events }: ConversationIdentityProps) {
   const { bootstrap } = useApp();
   const sessionId = session?.id;
   const metadata = useMemo(() => readComposerMetadata(events, sessionId), [events, sessionId]);
   const configured = session ?? draftAgent;
   const runtime = configured?.runtime;
   const info = bootstrap?.runtimes.find((entry) => entry.kind === runtime);
-  const modelId = metadata.model?.trim() || configured?.model.trim() || "";
+  const modelId = metadata.model?.trim() || draftModel || configured?.model.trim() || "";
   const decoded = decodeModel(runtime, modelId);
   const provider = metadata.modelProvider?.trim() || decoded.provider;
   const catalogModel = info?.models.find((model) => model.id === modelId) ?? info?.models.find((model) => {
     const candidate = decodeModel(runtime, model.id);
     return candidate.model === decoded.model && (!candidate.provider || candidate.provider === provider);
   });
-  const effort = metadata.effort === undefined && catalogModel?.efforts.length !== 0
+  let effort = metadata.effort === undefined && catalogModel?.efforts.length !== 0
     ? configured?.effort : metadata.effort?.trim();
+  if (!session && draftModel && effort && catalogModel?.efforts.length && !catalogModel.efforts.includes(effort)) {
+    effort = ["medium", "low", "high"].find((value) => catalogModel.efforts.includes(value)) ?? effort;
+  }
   const identity = { runtime, model: catalogModel?.name || decoded.model, provider, effort };
-  return { identity, metadata, images: metadata.images ?? info?.capabilities.images };
+  return { identity, metadata, images: metadata.images ?? info?.capabilities.images, models: info?.models ?? [] };
 }
 
 function ConversationIdentityLabel({ runtime, model, provider, effort }: ReturnType<typeof useConversationDetails>["identity"]) {
@@ -204,10 +210,11 @@ type ConversationComposerProps = ConversationIdentityProps & {
   stopping: boolean;
   text: string;
   onText: (text: string) => void;
-  onSend: (attachments: UploadAttachment[]) => Promise<boolean>;
+  onSend: (attachments: UploadAttachment[], modelOverride?: string) => Promise<boolean>;
   onStop: (session: Session) => void;
   inputRef?: Ref<HTMLTextAreaElement>;
   canSubmit?: boolean;
+  workspaceIsGit?: boolean;
 };
 
 export function ConversationComposer(props: ConversationComposerProps) {
@@ -215,8 +222,16 @@ export function ConversationComposer(props: ConversationComposerProps) {
 }
 
 function SessionComposer(props: ConversationComposerProps) {
-  const { session, events, connected, submitting, stopping, text, onText, onSend, onStop, inputRef, canSubmit = true } = props;
-  const { identity, metadata, images } = useConversationDetails(props);
+  const { session, draftAgent, events, connected, submitting, stopping, text, onText, onSend, onStop, inputRef,
+    canSubmit = true, workspaceIsGit = false } = props;
+  const { rpc } = useApp();
+  const [modelOverride, setModelOverride] = useState<{ agentId: string; model: string }>();
+  const draftModel = !session && modelOverride?.agentId === draftAgent?.id ? modelOverride?.model : undefined;
+  const { identity, metadata, images, models } = useConversationDetails({ ...props, draftModel });
+  const codex = identity.runtime === "codex";
+  const canPickModel = !session && codex && Boolean(draftAgent && models.length);
+  const [showModelDialog, setShowModelDialog] = useState(false);
+  const [codexCatalog, setCodexCatalog] = useState<ComposerCommand[]>();
   const [pending, setPending] = useState(emptyAttachments);
   const [sending, setSending] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -237,9 +252,23 @@ function SessionComposer(props: ConversationComposerProps) {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  useEffect(() => {
+    if (!codex || metadata.commands || !connected) return;
+    let current = true;
+    void rpc<ComposerCommand[]>("runtime.codexCommands").then((commands) => {
+      if (current) setCodexCatalog(commands);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [codex, connected, metadata.commands, rpc]);
 
   const query = commandPrefix.exec(text)?.[1].toLowerCase() ?? "";
-  const options = commandsOpen ? (metadata.commands ?? []).filter((command) =>
+  const nativeCommands = metadata.commands ?? (codex ? codexCatalog ?? [] : []);
+  const reviewAllowed = metadata.reviewRootVerified ?? workspaceIsGit;
+  const availableCommands: ComposerCommand[] = [
+    ...(canPickModel ? [{ name: "model", description: "选择这段对话的模型" }] : []),
+    ...nativeCommands.filter((command) => !codex || command.name !== "review" || reviewAllowed),
+  ];
+  const options = commandsOpen ? availableCommands.filter((command) =>
     command.name.toLowerCase().includes(query) || t(command.description).toLowerCase().includes(query)) : [];
   const optionIndex = Math.min(activeCommand, options.length - 1);
   const optionId = optionIndex >= 0 ? `${commandsId}-option-${optionIndex}` : undefined;
@@ -251,7 +280,10 @@ function SessionComposer(props: ConversationComposerProps) {
     metadata.embeddedContext ? t("文件内容可作为会话上下文提供。") : t("文件可作为引用提供。"),
   ].filter(Boolean).join(" ");
   const busy = submitting || sending;
-  const canSend = Boolean(canSubmit && (text.trim() || pending.files.length) && connected && !busy);
+  const typed = text.trim();
+  const draftCompact = !session && codex && /^\/compact(?:\s|$)/.test(typed);
+  const canSend = Boolean(canSubmit && typed !== "/" && !draftCompact &&
+    (typed || pending.files.length) && connected && !busy);
 
   useLayoutEffect(() => {
     activeOption.current?.scrollIntoView({ block: "nearest" });
@@ -285,6 +317,10 @@ function SessionComposer(props: ConversationComposerProps) {
 
   async function send() {
     if (!canSend || sendingNow.current) return;
+    if (canPickModel && typed === "/model") {
+      openModelDialog();
+      return;
+    }
     sendingNow.current = true;
     setSending(true);
     setCommandsOpen(false);
@@ -293,7 +329,7 @@ function SessionComposer(props: ConversationComposerProps) {
     try {
       const attachments = reading ? await Promise.all(pending.files.map(readAttachment)) : [];
       reading = false;
-      if (mounted.current && await onSend(attachments) && mounted.current) setPending(emptyAttachments);
+      if (mounted.current && await onSend(attachments, draftModel) && mounted.current) setPending(emptyAttachments);
     } catch (error) {
       if (mounted.current) {
         const message = reading && error instanceof Error ? error.message : t("消息发送失败，请重试。");
@@ -305,7 +341,18 @@ function SessionComposer(props: ConversationComposerProps) {
     }
   }
 
+  function openModelDialog() {
+    if (commandPrefix.test(text.trim())) onText("");
+    setCommandsOpen(false);
+    setShowModelDialog(true);
+  }
+
   function chooseCommand(command: ComposerCommand) {
+    if (!session && codex && command.name === "compact") return;
+    if (canPickModel && command.name === "model") {
+      openModelDialog();
+      return;
+    }
     const args = text.trimStart().replace(/^\/[^/\s]*(?:\s+|$)/, "");
     onText(`/${command.name} ${args}`);
     textarea.current?.focus();
@@ -379,18 +426,30 @@ function SessionComposer(props: ConversationComposerProps) {
               {options.map((command, index) => (
                 <button key={command.name} id={`${commandsId}-option-${index}`} type="button" role="option"
                   ref={index === optionIndex ? activeOption : undefined} aria-selected={index === optionIndex}
+                  aria-disabled={!session && codex && command.name === "compact" ? true : undefined}
                   tabIndex={-1} onMouseDown={(event) => event.preventDefault()} onClick={() => chooseCommand(command)}>
                   <span className="composer-command-name">/{command.name}</span>
                   {command.description ? <span>{t(command.description)}</span> : null}
+                  {!session && codex && command.name === "compact" ? (
+                    <span className="composer-command-hint">{t("有对话内容后可用")}</span>
+                  ) : null}
                   {command.inputHint ? <span className="composer-command-hint">{command.inputHint}</span> : null}
                 </button>
               ))}
             </div>
           ) : (
-            <p role="status">{!session ? t("对话开始后，这里会显示运行时提供的指令。")
-              : metadata.commands?.length ? t("没有匹配的会话指令。") : t("当前会话没有可用指令。")}</p>
+            <p role="status">{availableCommands.length ? t("没有匹配的会话指令。")
+              : !session ? t("对话开始后，这里会显示运行时提供的指令。") : t("当前会话没有可用指令。")}</p>
           )}
         </div>
+      ) : null}
+      {showModelDialog && canPickModel && draftAgent ? (
+        <DraftModelDialog key={draftAgent.id} current={draftModel ?? draftAgent.model} models={models}
+          onClose={() => setShowModelDialog(false)} onSelect={(model) => {
+            setModelOverride(model === draftAgent.model ? undefined : { agentId: draftAgent.id, model });
+            setShowModelDialog(false);
+            requestAnimationFrame(() => textarea.current?.focus());
+          }} />
       ) : null}
       {pending.files.length ? (
         <ul className="composer-attachments" aria-label={t("待发送附件")}>
