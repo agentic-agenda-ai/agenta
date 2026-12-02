@@ -8,6 +8,7 @@ import type {
   Todo,
   TodoStatus,
   UpdateTodoParams,
+  Workspace,
 } from "../protocol";
 import { useApp } from "../state";
 import {
@@ -20,7 +21,8 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
-import { canStopConversation, TodoConversation, TodoConversationControls, TodoConversationStatus } from "./TodoConversation";
+import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, TodoConversationControls } from "./TodoConversation";
+import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { ChoiceSelect } from "./ChoiceControls";
 import { MultiChoicePicker } from "./MultiChoicePicker";
@@ -53,12 +55,14 @@ export function TodoDetail({
   setSelectedSessionId,
   conversationRequest,
   onApprove,
+  onSessionProject,
 }: {
   todo: Todo;
   selectedSessionId: string | null;
   setSelectedSessionId: Dispatch<SetStateAction<string | null>>;
   conversationRequest: number;
   onApprove: (session: Session, approvalId: string, decision: string) => void;
+  onSessionProject?: (workspace: Workspace, sessionId: string) => void;
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>("sessions");
@@ -69,6 +73,7 @@ export function TodoDetail({
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
+  const [projectSession, setProjectSession] = useState<Session>();
   const [diff, setDiff] = useState<SessionDiff | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
@@ -324,14 +329,6 @@ export function TodoDetail({
     window.open(url, "_blank", "noopener,noreferrer");
   }
 
-  function onComposeKey(event: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      if (!event.repeat) void send();
-    }
-  }
-
   return (
     <div className="detail-pane">
       <div className="detail-header">
@@ -392,6 +389,8 @@ export function TodoDetail({
             onViewHistory={setHistorySessionId}
             onNewSession={openNewConversation}
             onArchive={archiveSession}
+            onPromoteWorkspace={onSessionProject && activeSession && canPromoteDirectory(activeSession, bootstrap?.home)
+              ? setProjectSession : undefined}
           />
         ) : null}
       </div>
@@ -410,6 +409,7 @@ export function TodoDetail({
                     {t("继续这段对话")}
                   </button>
                 ) : <span>{t("已归档")}</span>}
+                <ConversationFiles key={historySession.id} session={historySession} />
               </div>
             ) : null}
             {newConversation && activeSession ? (
@@ -429,24 +429,7 @@ export function TodoDetail({
         ) : null}
 
         {!historySession && !newConversation && pending && activeSession ? (
-          <div className="approval-card">
-            <h3>⚠ {pending.title}</h3>
-            <div className="todo-approval-detail">
-              <p>{pending.detail}</p>
-              {pending.command ? <code>{pending.command}</code> : null}
-            </div>
-            <div className="approval-actions">
-              {pending.options.map((option) => (
-                <button
-                  key={option.id}
-                  className={option.tone === "primary" ? "primary" : option.tone === "danger" ? "danger" : ""}
-                  onClick={() => onApprove(activeSession, pending.id, option.id)}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          <ConversationApproval session={activeSession} onApprove={onApprove} />
         ) : null}
         {!historySession && !newConversation && !pending && otherApproval ? (
           <div className="todo-other-approval">
@@ -664,39 +647,19 @@ export function TodoDetail({
           </>
         ) : null}
         {tab === "sessions" && !historySession ? (
-          <div className="compose todo-composer">
-            <textarea
-              ref={composeRef}
-              value={text}
-              onChange={(event) => setText(event.target.value)}
-              onKeyDown={onComposeKey}
-              placeholder={displayedSession ? t("发消息…") : t("告诉 Agent 你想怎么做…")}
-              aria-label={t("发送消息")}
-              rows={2}
-            />
-            <div className="todo-composer-toolbar">
-              <TodoConversationStatus
-                session={displayedSession}
-                events={events}
-                connected={connection === "online"}
-                submitting={sending || creating}
-                stopping={displayedSession !== undefined && stopping === displayedSession.id}
-              />
-              <button type="button" className="send-button" title={t("发送消息")} aria-label={t("发送消息")}
-                disabled={!text.trim() || sending || creating || connection !== "online"} onClick={() => void send()}>
-                <span aria-hidden="true">↑</span>
-              </button>
-              {displayedSession && canStopConversation(displayedSession) ? (
-                <button type="button" className="ghost-button todo-stop" title={t("停止执行")} aria-label={t("停止执行")}
-                  disabled={stopping === displayedSession.id || connection !== "online"} onClick={() => void interrupt(displayedSession)}>
-                  <span aria-hidden="true" />
-                  {t("停止")}
-                </button>
-              ) : null}
-            </div>
-          </div>
+          <ConversationComposer
+            session={displayedSession} events={events} connected={connection === "online"}
+            submitting={sending || creating} stopping={displayedSession !== undefined && stopping === displayedSession.id}
+            text={text} onText={setText} onSend={() => void send()}
+            onStop={(session) => void interrupt(session)} inputRef={composeRef}
+          />
         ) : null}
       </div>
+
+      {projectSession && onSessionProject ? (
+        <PromoteConversationDialog session={projectSession} onClose={() => setProjectSession(undefined)}
+          onProject={onSessionProject} />
+      ) : null}
 
       {confirmMerge && diff ? (
         <Modal

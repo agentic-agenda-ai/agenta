@@ -147,8 +147,8 @@ pub async fn complete_onboarding(
     settings.router_agent_id = Some(agent.id.clone());
 
     if let Some(workspace) = workspace {
+        let workspace = store.register_workspace(&workspace).await?;
         settings.default_workspace_id = Some(workspace.id.clone());
-        store.save_workspace(&workspace).await?;
     }
     store.save_settings(&settings).await?;
 
@@ -195,26 +195,51 @@ pub async fn workspace_from_path(path: &str, store: &Store) -> Result<Workspace>
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "workspace".to_string());
-    let git_remote = git_output(&canonical_str, &["remote", "get-url", "origin"]).await;
-    let default_branch = git_output(&canonical_str, &["symbolic-ref", "--short", "HEAD"]).await;
     let is_repo = git_output(&canonical_str, &["rev-parse", "--is-inside-work-tree"])
         .await
         .map(|value| value.trim() == "true")
         .unwrap_or(false);
-    Ok(Workspace {
+    Ok(inspect_workspace(canonical_str, name, is_repo).await)
+}
+
+pub async fn workspace_for_scratch(path: String, name: String) -> Workspace {
+    // A Git repository above the scratch directory is outside the project.
+    let has_git = tokio::fs::symlink_metadata(Path::new(&path).join(".git"))
+        .await
+        .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file());
+    if has_git
+        && git_output(&path, &["rev-parse", "--show-toplevel"])
+            .await
+            .is_some_and(|root| Path::new(&root) == Path::new(&path))
+    {
+        inspect_workspace(path, name, true).await
+    } else {
+        directory_workspace(path, name)
+    }
+}
+
+async fn inspect_workspace(path: String, name: String, is_repo: bool) -> Workspace {
+    let mut workspace = directory_workspace(path, name);
+    if is_repo {
+        workspace.kind = WorkspaceKind::Repo;
+    }
+    workspace.git_remote = git_output(&workspace.path, &["remote", "get-url", "origin"]).await;
+    workspace.default_branch =
+        git_output(&workspace.path, &["symbolic-ref", "--short", "HEAD"]).await;
+    workspace
+}
+
+fn directory_workspace(path: String, name: String) -> Workspace {
+    Workspace {
         id: new_id(),
         name,
-        path: canonical_str,
-        kind: if is_repo {
-            WorkspaceKind::Repo
-        } else {
-            WorkspaceKind::Directory
-        },
-        git_remote,
-        default_branch,
+        path,
+        kind: WorkspaceKind::Directory,
+        git_remote: None,
+        default_branch: None,
         default_group_id: None,
         created_at: Utc::now(),
-    })
+    }
 }
 
 async fn git_output(cwd: &str, args: &[&str]) -> Option<String> {

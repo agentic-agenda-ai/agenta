@@ -1,13 +1,13 @@
 use agenta_protocol::{
-    Agent, AppSettings, Group, Id, InboxItem, Membership, RouterRole, Session, SessionEvent, Todo,
-    Workspace,
+    Agent, AppSettings, Group, Id, InboxItem, Membership, RouterRole, Session, SessionEvent,
+    SessionStatus, Todo, Workspace,
 };
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Executor, Row, Sqlite, SqliteConnection, SqlitePool};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -110,6 +110,15 @@ impl Store {
     // -- generic entity helpers ------------------------------------------------
 
     async fn put<T: Serialize>(&self, kind: &str, id: &str, value: &T) -> Result<()> {
+        Self::put_on(&self.pool, kind, id, value).await
+    }
+
+    async fn put_on<'e, T: Serialize>(
+        executor: impl Executor<'e, Database = Sqlite>,
+        kind: &str,
+        id: &str,
+        value: &T,
+    ) -> Result<()> {
         let data = serde_json::to_string(value)?;
         let now = Utc::now().to_rfc3339();
         sqlx::query(
@@ -120,7 +129,7 @@ impl Store {
         .bind(id)
         .bind(data)
         .bind(now)
-        .execute(&self.pool)
+        .execute(executor)
         .await?;
         Ok(())
     }
@@ -139,10 +148,18 @@ impl Store {
     }
 
     async fn get<T: DeserializeOwned>(&self, kind: &str, id: &str) -> Result<Option<T>> {
+        Self::get_on(&self.pool, kind, id).await
+    }
+
+    async fn get_on<'e, T: DeserializeOwned>(
+        executor: impl Executor<'e, Database = Sqlite>,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<T>> {
         let row = sqlx::query("SELECT data FROM entities WHERE kind = ? AND id = ?")
             .bind(kind)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(executor)
             .await?;
         match row {
             Some(row) => {
@@ -289,17 +306,32 @@ impl Store {
     }
 
     pub async fn register_workspace(&self, workspace: &Workspace) -> Result<Workspace> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let workspace = Self::register_workspace_on(&mut tx, workspace).await?;
+        tx.commit().await?;
+        Ok(workspace)
+    }
+
+    async fn register_workspace_on(
+        conn: &mut SqliteConnection,
+        workspace: &Workspace,
+    ) -> Result<Workspace> {
         // Re-adding an existing workspace must preserve its saved preferences.
-        let data: String = sqlx::query_scalar(
-            "INSERT INTO entities (kind, id, data, updated_at) VALUES ('workspace', ?, ?, ?)
-             ON CONFLICT(kind, id) DO UPDATE SET data = entities.data RETURNING data",
+        let data: Option<String> = sqlx::query_scalar(
+            "SELECT data FROM entities WHERE kind = 'workspace'
+             AND (id = ? OR json_extract(data, '$.path') = ?)
+             ORDER BY (id = ?) DESC, updated_at DESC LIMIT 1",
         )
         .bind(&workspace.id)
-        .bind(serde_json::to_string(workspace)?)
-        .bind(Utc::now().to_rfc3339())
-        .fetch_one(&self.pool)
+        .bind(&workspace.path)
+        .bind(&workspace.id)
+        .fetch_optional(&mut *conn)
         .await?;
-        Ok(serde_json::from_str(&data)?)
+        if let Some(data) = data {
+            return Ok(serde_json::from_str(&data)?);
+        }
+        Self::put_on(conn, "workspace", &workspace.id, workspace).await?;
+        Ok(workspace.clone())
     }
 
     pub async fn set_workspace_default_group(
@@ -390,6 +422,75 @@ impl Store {
 
     pub async fn save_session(&self, session: &Session) -> Result<()> {
         self.put("session", &session.id, session).await
+    }
+
+    pub async fn attach_scratch_workspace(
+        &self,
+        checked_session: &Session,
+        candidate: &Workspace,
+    ) -> Result<(Workspace, Session, Option<Todo>)> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut session: Session = Self::get_on(&mut *tx, "session", &checked_session.id)
+            .await?
+            .context("会话不存在")?;
+        ensure!(
+            session.worktree_path == checked_session.worktree_path && session.branch.is_none(),
+            "会话工作目录已变更"
+        );
+        ensure!(session.status != SessionStatus::Archived, "会话已归档");
+
+        let workspace = if let Some(id) = session.workspace_id.as_deref() {
+            Self::get_on(&mut *tx, "workspace", id)
+                .await?
+                .context("会话原有工作区不存在")?
+        } else {
+            Self::register_workspace_on(&mut tx, candidate).await?
+        };
+        ensure!(
+            workspace.path == candidate.path,
+            "会话已关联其他目录的工作区"
+        );
+
+        let parent = match session.todo_id.as_deref() {
+            Some(id) => Self::get_on::<StoredTodo<Todo>>(&mut *tx, "todo", id)
+                .await?
+                .map(StoredTodo::into_todo),
+            None => None,
+        };
+        let mut todo = parent.filter(|todo| todo.workspace_ids.is_empty());
+        let todo_group = todo.as_ref().and_then(|todo| todo.group_id.as_deref());
+        for group_id in [session.group_id.as_deref(), todo_group]
+            .into_iter()
+            .flatten()
+        {
+            let group: Group = Self::get_on(&mut *tx, "group", group_id)
+                .await?
+                .context("会话或 Todo 所属小组不存在")?;
+            ensure!(
+                group.allows_workspace(&workspace.id),
+                "小组「{}」的工作区白名单未授权此目录",
+                group.name
+            );
+        }
+
+        let now = Utc::now();
+        if session.workspace_id.is_none() {
+            session.workspace_id = Some(workspace.id.clone());
+            session.updated_at = now;
+            Self::put_on(&mut *tx, "session", &session.id, &session).await?;
+        }
+        if let Some(todo) = todo.as_mut() {
+            todo.workspace_ids.push(workspace.id.clone());
+            todo.temporary_workspace = false;
+            todo.updated_at = now;
+            let stored = StoredTodo {
+                todo: &*todo,
+                assignee_is_explicit: todo.assignee_is_explicit,
+            };
+            Self::put_on(&mut *tx, "todo", &todo.id, &stored).await?;
+        }
+        tx.commit().await?;
+        Ok((workspace, session, todo))
     }
 
     pub async fn delete_session(&self, id: &str) -> Result<()> {

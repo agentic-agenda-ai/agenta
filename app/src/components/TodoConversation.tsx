@@ -1,8 +1,9 @@
-import { useId, useLayoutEffect, useMemo, useRef } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, type Ref } from "react";
 import { t } from "../lib/i18n";
 import type { Agent, Session, SessionEvent } from "../protocol";
 import { dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { SessionConversation } from "./SessionConversation";
+import { ConversationFiles } from "./ConversationFiles";
 
 export function canStopConversation(session: Session | undefined) {
   return session?.status === "starting" || session?.status === "running" || session?.status === "waiting_approval";
@@ -54,6 +55,84 @@ export function TodoConversationStatus({ session, events, connected, submitting,
   );
 }
 
+export function ConversationComposer({
+  session, events, connected, submitting, stopping, text, onText, onSend, onStop, inputRef, canSubmit = true,
+}: {
+  session: Session | undefined;
+  events: SessionEvent[] | undefined;
+  connected: boolean;
+  submitting: boolean;
+  stopping: boolean;
+  text: string;
+  onText: (text: string) => void;
+  onSend: () => void;
+  onStop: (session: Session) => void;
+  inputRef?: Ref<HTMLTextAreaElement>;
+  canSubmit?: boolean;
+}) {
+  const canSend = Boolean(canSubmit && text.trim() && connected && !submitting);
+  return (
+    <div className="compose todo-composer">
+      <textarea
+        ref={inputRef}
+        value={text}
+        onChange={(event) => onText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            if (!event.repeat && canSend) onSend();
+          }
+        }}
+        placeholder={session ? t("发消息…") : t("告诉 Agent 你想怎么做…")}
+        aria-label={t("发送消息")}
+        rows={2}
+      />
+      <div className="todo-composer-toolbar">
+        <TodoConversationStatus {...{ session, events, connected, submitting, stopping }} />
+        <button type="button" className="send-button" title={t("发送消息")} aria-label={t("发送消息")}
+          disabled={!canSend} onClick={onSend}>
+          <span aria-hidden="true">↑</span>
+        </button>
+        {session && canStopConversation(session) ? (
+          <button type="button" className="ghost-button todo-stop" title={t("停止执行")} aria-label={t("停止执行")}
+            disabled={stopping || !connected} onClick={() => onStop(session)}>
+            <span aria-hidden="true" />
+            {t("停止")}
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export function ConversationApproval({ session, busy, onApprove }: {
+  session: Session;
+  busy?: boolean;
+  onApprove: (session: Session, approvalId: string, decision: string) => void;
+}) {
+  const pending = session.pendingApproval;
+  if (!pending) return null;
+  return (
+    <div className="approval-card">
+      <h3>⚠ {pending.title}</h3>
+      <div className="todo-approval-detail">
+        <p>{pending.detail}</p>
+        {pending.command ? <code>{pending.command}</code> : null}
+      </div>
+      <div className="approval-actions">
+        {pending.options.map((option) => (
+          <button key={option.id} type="button" disabled={busy}
+            className={option.tone === "primary" ? "primary" : option.tone === "danger" ? "danger" : ""}
+            onClick={() => onApprove(session, pending.id, option.id)}>
+            {option.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function TodoConversationControls({
   agents,
   sessions,
@@ -62,6 +141,7 @@ export function TodoConversationControls({
   onViewHistory,
   onNewSession,
   onArchive,
+  onPromoteWorkspace,
 }: {
   agents: Agent[];
   sessions: Session[];
@@ -70,6 +150,7 @@ export function TodoConversationControls({
   onViewHistory: (id: string) => void;
   onNewSession: () => void;
   onArchive: (session: Session) => void;
+  onPromoteWorkspace?: (session: Session) => void;
 }) {
   const historyId = useId();
   const actionsId = useId();
@@ -111,6 +192,7 @@ export function TodoConversationControls({
       ) : null}
       {current ? (
         <>
+          <ConversationFiles key={current.id} session={current} />
           <button type="button" className="ghost-button todo-conversation-more" popoverTarget={actionsId}
             aria-label={t("对话选项")} title={t("对话选项")}>
             ⋯
@@ -121,11 +203,11 @@ export function TodoConversationControls({
               actionsMenu.current?.hidePopover();
               onNewSession();
             }}>{t("新开对话")}</button>
-            {current.worktreePath && window.agenta?.openPath ? (
+            {onPromoteWorkspace ? (
               <button type="button" onClick={() => {
                 actionsMenu.current?.hidePopover();
-                if (current.worktreePath) void window.agenta?.openPath(current.worktreePath);
-              }}>{t("打开工作目录")}</button>
+                onPromoteWorkspace(current);
+              }} disabled={busy || canStopConversation(current) || Boolean(current.pendingApproval)}>{t("转为项目…")}</button>
             ) : null}
             <button type="button" onClick={() => {
               actionsMenu.current?.hidePopover();
@@ -184,6 +266,7 @@ export function TodoConversation({
     <SessionConversation
       sessionId={session.id}
       events={conversationEvents}
+      hasFiles={Boolean(session.worktreePath)}
       logRef={logRef}
       onScroll={(event) => {
         const log = event.currentTarget;

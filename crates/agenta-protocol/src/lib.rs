@@ -1213,6 +1213,14 @@ pub struct SessionIdParams {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct PromoteSessionWorkspaceParams {
+    pub session_id: Id,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct UpdateSettingsParams {
     pub default_agent_id: Option<Id>,
     pub default_group_id: Option<Id>,

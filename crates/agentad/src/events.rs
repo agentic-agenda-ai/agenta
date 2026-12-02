@@ -19,6 +19,7 @@ pub async fn consume(state: AppState, mut rx: mpsc::UnboundedReceiver<SessionEve
 }
 
 async fn handle(state: &AppState, event: &mut SessionEvent) -> anyhow::Result<()> {
+    let _session_update = state.session_updates.lock().await;
     state.store.append_event(event).await?;
 
     let session = state.store.get_session(&event.session_id).await?;

@@ -14,6 +14,7 @@ const {
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
+const { fileURLToPath } = require("url");
 const { spawn } = require("child_process");
 const english = require("../src/lib/messages.en.json");
 
@@ -520,6 +521,57 @@ ipcMain.handle("agenta:open-path", async (_event, target) => {
   if (typeof target === "string" && target) {
     await shell.openPath(target);
   }
+});
+async function resolveSessionFile(sessionId, requestedPath) {
+  if (typeof sessionId !== "string" || typeof requestedPath !== "string") {
+    throw new Error(text("文件不可用"));
+  }
+  const response = await fetch(`http://127.0.0.1:${agentPort}/rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${readAuthToken()}` },
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "session.list", params: { includeArchived: true },
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error(text("文件不可用"));
+  const { result } = await response.json();
+  const workspace = result?.find((session) => session.id === sessionId)?.worktreePath;
+  if (!workspace) throw new Error(text("文件不可用"));
+
+  const root = await fs.promises.realpath(workspace);
+  const input = requestedPath.startsWith("file:") ? fileURLToPath(requestedPath) : requestedPath;
+  const candidate = path.resolve(workspace, input);
+  const target = await fs.promises.realpath(candidate).catch((error) => {
+    if (error.code === "ENOENT" && /:\d+$/.test(candidate)) {
+      return fs.promises.realpath(candidate.replace(/:\d+$/, ""));
+    }
+    throw error;
+  });
+  const relative = path.relative(root, target);
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error(text("文件不在当前对话的工作目录内"));
+  }
+  return target;
+}
+
+ipcMain.handle("agenta:list-session-files", async (_event, sessionId, directory) => {
+  const target = await resolveSessionFile(sessionId, directory);
+  const entries = await fs.promises.readdir(target, { withFileTypes: true });
+  return entries
+    .filter((entry) => entry.name !== ".git" && (entry.isDirectory() || entry.isFile()))
+    .map((entry) => ({ name: entry.name, directory: entry.isDirectory() }));
+});
+
+ipcMain.handle("agenta:open-session-file", async (_event, sessionId, requestedPath) => {
+  const target = await resolveSessionFile(sessionId, requestedPath);
+  const stat = await fs.promises.stat(target);
+  if (!stat.isDirectory() && !stat.isFile()) throw new Error(text("文件不可用"));
+  if ((stat.isFile() && (stat.mode & 0o111)) || /\.(app|command|workflow|pkg|dmg|webloc|inetloc|url)$/i.test(target)) {
+    shell.showItemInFolder(target);
+    return;
+  }
+  if (await shell.openPath(target)) throw new Error(text("文件不可用"));
 });
 ipcMain.handle("agenta:pick-directory", async () => {
   const result = await dialog.showOpenDialog(mainWindow || captureWindow, {

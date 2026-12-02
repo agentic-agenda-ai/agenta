@@ -1,0 +1,207 @@
+import { useEffect, useRef, useState } from "react";
+import { runtimeLabel } from "../lib/format";
+import { t } from "../lib/i18n";
+import { summarizeTodoTitle } from "../lib/todos";
+import type { Session, Todo, Workspace } from "../protocol";
+import { useApp } from "../state";
+import { ChoiceSelect } from "./ChoiceControls";
+import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
+import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation } from "./TodoConversation";
+
+export default function StandaloneChat({
+  session,
+  workspaceId,
+  groupId,
+  onStarted,
+  onOpenTodo,
+  onProject,
+}: {
+  session?: Session;
+  workspaceId?: string;
+  groupId?: string;
+  onStarted: (session: Session) => void;
+  onOpenTodo: (todo: Todo, sessionId: string) => void;
+  onProject: (workspace: Workspace, sessionId: string) => void;
+}) {
+  const { bootstrap, connection, eventsBySession, loadEvents, rpc, refresh, toast } = useApp();
+  const currentId = session?.id;
+  const [workspaceChoice, setWorkspaceChoice] = useState(workspaceId ?? "");
+  const [agentChoice, setAgentChoice] = useState("");
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [approving, setApproving] = useState(false);
+  const [savingTodo, setSavingTodo] = useState(false);
+  const [projectDialog, setProjectDialog] = useState(false);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const active = useRef(true);
+  const events = currentId ? eventsBySession[currentId] : undefined;
+  const online = connection === "online";
+  const group = bootstrap?.groups.find((entry) => entry.id === (groupId ?? bootstrap.settings.defaultGroupId));
+  const currentWorkspace = bootstrap?.workspaces.find((entry) => entry.id === (session ? session.workspaceId : workspaceChoice));
+  const agents = bootstrap?.agents ?? [];
+  const explicitGroup = groupId ? group : undefined;
+  const options = explicitGroup
+    ? agents.filter((agent) => agent.id === explicitGroup.leadAgentId ||
+        bootstrap?.memberships.some((entry) => entry.groupId === explicitGroup.id && entry.agentId === agent.id))
+    : agents;
+  const agentId = session?.agentId ?? (agentChoice || explicitGroup?.leadAgentId || bootstrap?.settings.defaultAgentId || options[0]?.id);
+  const agent = agents.find((entry) => entry.id === agentId);
+  const workspaceAllowed = !workspaceChoice || !group?.allowedWorkspaceIds.length || group.allowedWorkspaceIds.includes(workspaceChoice);
+
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (currentId && online) void loadEvents(currentId).catch(() => {});
+    input.current?.focus();
+  }, [currentId, online, loadEvents]);
+
+  async function send() {
+    const value = text.trim();
+    if (!value || !online || sending || (!session && (!agentId || !workspaceAllowed))) return;
+    setSending(true);
+    try {
+      if (session) {
+        await rpc("session.send", { sessionId: session.id, text: value });
+      } else {
+        const created = await rpc<Session>("session.create", {
+          title: summarizeTodoTitle(value),
+          agentId,
+          groupId: groupId ?? null,
+          workspaceId: workspaceChoice || null,
+          temporaryWorkspace: !workspaceChoice,
+          initialPrompt: value,
+        });
+        if (active.current) onStarted(created);
+      }
+      setText((current) => current === text ? "" : current);
+      await refresh().catch(() => {});
+    } catch {
+      // The RPC shows the error.
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function stop(target: Session) {
+    setStopping(true);
+    try {
+      await rpc("session.interrupt", { sessionId: target.id });
+      await refresh();
+    } catch {
+      // The RPC shows the error.
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  async function approve(target: Session, approvalId: string, decision: string) {
+    setApproving(true);
+    try {
+      await rpc("session.approve", { sessionId: target.id, approvalId, decision });
+      await refresh();
+    } catch {
+      // The RPC shows the error.
+    } finally {
+      setApproving(false);
+    }
+  }
+
+  async function createTodo(target: Session) {
+    setSavingTodo(true);
+    try {
+      const todo = await rpc<Todo>("session.promote", { sessionId: target.id });
+      await refresh().catch(() => {});
+      if (active.current) onOpenTodo(todo, target.id);
+      toast(t("已升级成 Todo"), "success");
+    } catch {
+      // The RPC shows the error.
+    } finally {
+      setSavingTodo(false);
+    }
+  }
+
+  return (
+    <div className="detail-pane">
+      <header className="detail-header">
+        <div className="todo-heading-row">
+          <h1 className="todo-heading" title={session?.title}>{session?.title || t("新对话")}</h1>
+          {session ? (
+            <div className="todo-conversation-controls">
+              <ConversationFiles session={session} />
+              <StandaloneActions
+                session={session} canPromote={canPromoteDirectory(session, bootstrap?.home)}
+                busy={!online || savingTodo || sending}
+                onProject={() => setProjectDialog(true)} onTodo={() => void createTodo(session)}
+              />
+            </div>
+          ) : null}
+        </div>
+        {session ? (
+          <div className="detail-meta">
+            {[agent?.name, runtimeLabel[session.runtime], session.model, currentWorkspace?.name ?? t("临时工作区")]
+              .filter(Boolean).join(" · ")}
+          </div>
+        ) : (
+          <div className="conversation-draft-context">
+            <ChoiceSelect aria-label={t("工作区")} value={workspaceChoice} disabled={sending}
+              options={[
+                { value: "", label: t("临时工作区") },
+                ...(bootstrap?.workspaces ?? []).map((entry) => ({
+                  value: entry.id, label: entry.name,
+                  disabled: Boolean(group?.allowedWorkspaceIds.length && !group.allowedWorkspaceIds.includes(entry.id)),
+                })),
+              ]}
+              onChange={setWorkspaceChoice} />
+            <ChoiceSelect aria-label={t("选择 Agent")} value={agentId ?? ""} disabled={sending}
+              options={options.map((entry) => ({ value: entry.id, label: entry.name }))}
+              onChange={setAgentChoice} />
+          </div>
+        )}
+      </header>
+      <div className="detail-body todo-session-body">
+        <TodoConversation session={session} events={events} pendingApprovalId={session?.pendingApproval?.id}
+          emptyTitle={t("开始对话")} />
+        {session?.pendingApproval ? <ConversationApproval session={session} busy={approving} onApprove={approve} /> : null}
+        {!session && !workspaceAllowed ? <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p> : null}
+        <ConversationComposer
+          session={session} events={events} connected={online} submitting={sending} stopping={stopping}
+          text={text} onText={setText} onSend={() => void send()} onStop={(target) => void stop(target)} inputRef={input}
+          canSubmit={Boolean(session || (agentId && workspaceAllowed))}
+        />
+      </div>
+      {session && projectDialog ? (
+        <PromoteConversationDialog session={session} onClose={() => setProjectDialog(false)} onProject={onProject} />
+      ) : null}
+    </div>
+  );
+}
+
+function StandaloneActions({ session, canPromote, busy, onProject, onTodo }: {
+  session: Session;
+  canPromote: boolean;
+  busy: boolean;
+  onProject: () => void;
+  onTodo: () => void;
+}) {
+  const menu = useRef<HTMLDivElement>(null);
+  const menuId = `chat-actions-${session.id}`;
+  return (
+    <>
+      <button type="button" className="ghost-button todo-conversation-more" popoverTarget={menuId}
+        aria-label={t("对话选项")} title={t("对话选项")}>⋯</button>
+      <div id={menuId} ref={menu} popover="auto" role="group" aria-label={t("对话选项")}
+        className="choice-popover todo-conversation-popover">
+        {canPromote ? (
+          <button type="button" disabled={busy || canStopConversation(session) || Boolean(session.pendingApproval)}
+            onClick={() => { menu.current?.hidePopover(); onProject(); }}>{t("转为项目…")}</button>
+        ) : null}
+        <button type="button" disabled={busy || session.status === "archived"}
+          onClick={() => { menu.current?.hidePopover(); onTodo(); }}>{t("从对话创建 Todo")}</button>
+      </div>
+    </>
+  );
+}

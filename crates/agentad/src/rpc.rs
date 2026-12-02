@@ -19,6 +19,19 @@ pub async fn dispatch(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
+    // These operations can rewrite session/Todo rows read before promotion.
+    let _session_update = match method {
+        "app.reset"
+        | "todo.update"
+        | "todo.complete"
+        | "todo.delete"
+        | "session.promote"
+        | "session.archive"
+        | "workspace.remove"
+        | "agent.delete"
+        | "group.delete" => Some(state.session_updates.lock().await),
+        _ => None,
+    };
     match method {
         "app.health" => Ok(json!({
             "ok": true,
@@ -330,6 +343,41 @@ pub async fn dispatch(
             state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
             state.broadcast(ServerEvent::SessionUpserted { session });
             to_value(todo)
+        }
+        "session.promoteWorkspace" => {
+            let params: PromoteSessionWorkspaceParams = parse(params)?;
+            let name = params.name.trim();
+            if name.is_empty() {
+                return Err(invalid_params("工作区名称不能为空"));
+            }
+            let session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            if session.status == SessionStatus::Archived {
+                return Err(conflict("会话已归档"));
+            }
+            let path = managed_scratch_path(state, &session).await?;
+            let candidate = service::workspace_for_scratch(path.clone(), name.to_string()).await;
+            let _session_update = state.session_updates.lock().await;
+            if managed_scratch_path(state, &session).await? != path {
+                return Err(conflict("临时工作目录已变更"));
+            }
+            let (workspace, session, todo) = state
+                .store
+                .attach_scratch_workspace(&session, &candidate)
+                .await
+                .map_err(internal)?;
+            state.broadcast(ServerEvent::WorkspaceUpserted {
+                workspace: workspace.clone(),
+            });
+            if let Some(todo) = todo {
+                state.broadcast(ServerEvent::TodoUpserted { todo });
+            }
+            state.broadcast(ServerEvent::SessionUpserted { session });
+            to_value(workspace)
         }
         "session.archive" => {
             let params: SessionIdParams = parse(params)?;
@@ -1414,6 +1462,7 @@ pub(crate) async fn create_session(
         updated_at: now,
         last_event_at: None,
     };
+    let _session_update = state.session_updates.lock().await;
     state.store.save_session(&session).await.map_err(internal)?;
     state.broadcast(ServerEvent::SessionUpserted {
         session: session.clone(),
@@ -1440,6 +1489,54 @@ pub(crate) async fn create_session(
         return Err(internal(error));
     }
     Ok(session)
+}
+
+async fn managed_scratch_path(state: &AppState, session: &Session) -> Result<String, RpcError> {
+    let invalid = || invalid_params("会话的当前目录不是 Agenta 管理的临时工作区");
+    let cwd = Path::new(session.worktree_path.as_deref().ok_or_else(invalid)?);
+    if session.branch.is_some()
+        || !Path::new(&session.id)
+            .file_name()
+            .is_some_and(|id| id == session.id.as_str())
+    {
+        return Err(invalid());
+    }
+    let home = tokio::fs::canonicalize(&state.home)
+        .await
+        .map_err(internal)?;
+    // Linking a standalone chat to a Todo keeps its original scratch path.
+    let relative = [
+        state.home.join("scratch"),
+        state.worktrees.root().join("scratch"),
+    ]
+    .into_iter()
+    .find_map(|root| {
+        let expected = root.join(&session.id);
+        let relative = expected.strip_prefix(&state.home).ok()?;
+        (cwd == expected || cwd == home.join(relative)).then(|| relative.to_owned())
+    })
+    .ok_or_else(invalid)?;
+
+    let mut path = home;
+    for component in relative.components() {
+        path.push(component);
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|_| invalid())?;
+        if !metadata.is_dir() {
+            return Err(invalid());
+        }
+    }
+    let canonical = tokio::fs::canonicalize(&path)
+        .await
+        .map_err(|_| invalid())?;
+    if canonical != path {
+        return Err(invalid());
+    }
+    canonical
+        .into_os_string()
+        .into_string()
+        .map_err(|_| invalid())
 }
 
 async fn resolve_session_workspace(

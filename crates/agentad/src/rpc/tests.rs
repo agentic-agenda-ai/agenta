@@ -5,12 +5,16 @@ use agenta_runtime::RuntimeManager;
 use tokio::sync::{broadcast, mpsc};
 
 async fn fixture() -> AppState {
+    fixture_with_events().await.0
+}
+
+async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<SessionEvent>) {
     let home = std::env::temp_dir().join(format!("agenta-rpc-{}", new_id()));
     let store = Store::open(&home.join("agenta.db")).await.unwrap();
-    let (events, _) = mpsc::unbounded_channel();
+    let (events, runtime_events) = mpsc::unbounded_channel();
     let (source_event_tx, _) = mpsc::unbounded_channel();
     let (source_status_tx, _) = mpsc::unbounded_channel();
-    AppState {
+    let state = AppState {
         store,
         auth_token: "test-token".to_string(),
         codex_source_home: home.join("codex-source"),
@@ -18,6 +22,7 @@ async fn fixture() -> AppState {
         machines: Vec::new(),
         runtime_manager: RuntimeManager::new(events, home.join("runtimes/codex")),
         worktrees: WorktreeManager::new(&home),
+        session_updates: Default::default(),
         broadcast_tx: broadcast::channel(32).0,
         sources: Default::default(),
         lark_setup: Default::default(),
@@ -27,7 +32,8 @@ async fn fixture() -> AppState {
         source_status_tx,
         started_at: std::time::Instant::now(),
         home,
-    }
+    };
+    (state, runtime_events)
 }
 
 async fn workspace(state: &AppState, name: &str) -> Workspace {
@@ -54,6 +60,489 @@ async fn team(state: &AppState, name: &str, allowed: Vec<Id>) -> (Group, Members
 async fn launch(state: &AppState, params: Value) -> Result<Session, RpcError> {
     let result = dispatch(state, "session.create", Some(params)).await?;
     Ok(serde_json::from_value(result).unwrap())
+}
+
+async fn promote_workspace(
+    state: &AppState,
+    session_id: &str,
+    name: &str,
+) -> Result<Workspace, RpcError> {
+    let result = dispatch(
+        state,
+        "session.promoteWorkspace",
+        Some(json!({"sessionId": session_id, "name": name})),
+    )
+    .await?;
+    Ok(serde_json::from_value(result).unwrap())
+}
+
+async fn wait_for_input(
+    updates: &mut broadcast::Receiver<ServerEvent>,
+    session_id: &str,
+) -> Session {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut settled = false;
+        loop {
+            match updates.recv().await.unwrap() {
+                ServerEvent::SessionEvent { event }
+                    if event.session_id == session_id
+                        && event.kind == SessionEventKind::Status
+                        && event.status.as_deref() == Some("waiting_input") =>
+                {
+                    settled = true;
+                }
+                ServerEvent::SessionUpserted { session } if settled && session.id == session_id => {
+                    return session;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn standalone_scratch_promotion_preserves_the_live_conversation_and_files() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = launch(
+        &state,
+        json!({
+            "agentId": group.lead_agent_id, "groupId": group.id,
+            "temporaryWorkspace": true
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "Original prompt"})),
+    )
+    .await
+    .unwrap();
+    let mut before = wait_for_input(&mut updates, &session.id).await;
+    before.native_session_id = Some("native-conversation".into());
+    state.store.save_session(&before).await.unwrap();
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    assert!(history
+        .iter()
+        .any(|event| event.kind == SessionEventKind::UserMessage));
+    let cwd = Path::new(before.worktree_path.as_deref().unwrap());
+    let file = cwd.join("notes.txt");
+    tokio::fs::write(&file, "keep these notes").await.unwrap();
+
+    let (first, retry) = tokio::join!(
+        promote_workspace(&state, &session.id, "  Notes  "),
+        promote_workspace(&state, &session.id, "  Notes  "),
+    );
+    let project = first.unwrap();
+    let retry = retry.unwrap();
+    assert_eq!(
+        serde_json::to_value(&project).unwrap(),
+        serde_json::to_value(retry).unwrap()
+    );
+    assert_eq!(project.name, "Notes");
+    assert_eq!(project.kind, WorkspaceKind::Directory);
+    assert_eq!(Path::new(&project.path), cwd.canonicalize().unwrap());
+    assert!(!cwd.join(".git").exists());
+    assert_eq!(
+        tokio::fs::read_to_string(&file).await.unwrap(),
+        "keep these notes"
+    );
+    assert_eq!(state.store.list_workspaces().await.unwrap().len(), 1);
+    assert!(state.store.list_todos().await.unwrap().is_empty());
+
+    let saved: SessionEventsResult = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.events",
+            Some(json!({"sessionId": session.id})),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    before.workspace_id = Some(project.id.clone());
+    before.updated_at = saved.session.updated_at;
+    assert_eq!(
+        serde_json::to_value(&saved.session).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(saved.events).unwrap(),
+        serde_json::to_value(history).unwrap()
+    );
+
+    while updates.try_recv().is_ok() {}
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "Continue in place"})),
+    )
+    .await
+    .unwrap();
+    let continued = wait_for_input(&mut updates, &session.id).await;
+    assert_eq!(continued.workspace_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(continued.worktree_path, session.worktree_path);
+    assert_eq!(
+        continued.native_session_id.as_deref(),
+        Some("native-conversation")
+    );
+    assert!(continued.event_count > saved.session.event_count);
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn linked_scratch_promotion_attaches_the_existing_todo_for_either_scratch_root() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "team", Vec::new()).await;
+    for standalone in [false, true] {
+        let mut todo = Todo::new("Existing task");
+        todo.temporary_workspace = true;
+        todo.group_id = Some(group.id.clone());
+        todo.assignee_agent_id = Some(group.lead_agent_id.clone());
+        todo.assignee_is_explicit = true;
+        let session = if standalone {
+            let session = launch(
+                &state,
+                json!({
+                    "agentId": group.lead_agent_id, "groupId": group.id,
+                    "temporaryWorkspace": true
+                }),
+            )
+            .await
+            .unwrap();
+            let promoted = dispatch(
+                &state,
+                "session.promote",
+                Some(json!({"sessionId": session.id})),
+            )
+            .await
+            .unwrap();
+            todo.id = promoted["id"].as_str().unwrap().to_string();
+            session
+        } else {
+            state.store.save_todo(&todo).await.unwrap();
+            launch(&state, json!({"todoId": todo.id})).await.unwrap()
+        };
+        let before = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+        let mut updates = state.broadcast_tx.subscribe();
+        let project = promote_workspace(&state, &session.id, "Project")
+            .await
+            .unwrap();
+        assert!(matches!(
+            updates.try_recv().unwrap(),
+            ServerEvent::WorkspaceUpserted { workspace } if workspace.id == project.id
+        ));
+        assert!(matches!(
+            updates.try_recv().unwrap(),
+            ServerEvent::TodoUpserted { todo: updated } if updated.id == todo.id
+        ));
+        assert!(matches!(
+            updates.try_recv().unwrap(),
+            ServerEvent::SessionUpserted { session: updated } if updated.id == session.id
+        ));
+        let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(saved.todo_id.as_deref(), Some(todo.id.as_str()));
+        assert_eq!(saved.workspace_id.as_deref(), Some(project.id.as_str()));
+        assert_eq!(saved.worktree_path, session.worktree_path);
+        let updated = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+        assert_eq!(updated.workspace_ids, [project.id.clone()]);
+        assert!(!updated.temporary_workspace);
+        assert_eq!(updated.assignee_is_explicit, before.assignee_is_explicit);
+        assert_eq!(updated.title, before.title);
+        assert_eq!(updated.status, before.status);
+
+        let next = launch(&state, json!({"todoId": todo.id})).await.unwrap();
+        assert_eq!(next.workspace_id.as_deref(), Some(project.id.as_str()));
+        assert_eq!(next.worktree_path.as_deref(), Some(project.path.as_str()));
+    }
+    assert_eq!(state.store.list_todos().await.unwrap().len(), 2);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn concurrent_promotions_bind_the_todo_to_only_one_project() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "team", Vec::new()).await;
+    let mut todo = Todo::new("Two scratch sessions");
+    todo.group_id = Some(group.id);
+    todo.temporary_workspace = true;
+    state.store.save_todo(&todo).await.unwrap();
+    let params = json!({"todoId": todo.id});
+    let first = launch(&state, params.clone()).await.unwrap();
+    let second = launch(&state, params).await.unwrap();
+    let (one, two) = tokio::join!(
+        promote_workspace(&state, &first.id, "First"),
+        promote_workspace(&state, &second.id, "Second"),
+    );
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_ne!(one.id, two.id);
+    let winner = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(winner.workspace_ids.len(), 1);
+    assert!([&one.id, &two.id].contains(&&winner.workspace_ids[0]));
+    for (session, project) in [(&first, &one), (&second, &two)] {
+        let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(saved.workspace_id.as_ref(), Some(&project.id));
+        promote_workspace(&state, &session.id, "Retry")
+            .await
+            .unwrap();
+    }
+    let current = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(current.workspace_ids, winner.workspace_ids);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn scratch_promotion_preserves_other_associations_and_existing_workspace_settings() {
+    let state = fixture().await;
+    let other = workspace(&state, "other-project").await;
+    let (group, _) = team(&state, "team", Vec::new()).await;
+    let mut todo = Todo::new("Has a project");
+    todo.workspace_ids.push(other.id.clone());
+    todo.group_id = Some(group.id.clone());
+    state.store.save_todo(&todo).await.unwrap();
+    let mut session = launch(
+        &state,
+        json!({"todoId": todo.id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap();
+    session.workspace_id = Some(other.id.clone());
+    state.store.save_session(&session).await.unwrap();
+    let error = promote_workspace(&state, &session.id, "Project")
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("其他目录"));
+    assert_eq!(state.store.list_workspaces().await.unwrap().len(), 1);
+
+    session.workspace_id = None;
+    state.store.save_session(&session).await.unwrap();
+    let mut registered =
+        service::workspace_from_path(session.worktree_path.as_deref().unwrap(), &state.store)
+            .await
+            .unwrap();
+    registered.name = "Saved project name".into();
+    registered.default_group_id = Some(group.id.clone());
+    state.store.register_workspace(&registered).await.unwrap();
+    let promoted = promote_workspace(&state, &session.id, "Ignored new name")
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(promoted).unwrap(),
+        serde_json::to_value(registered).unwrap()
+    );
+    let updated = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(updated.workspace_ids, [other.id]);
+    assert_eq!(updated.updated_at, todo.updated_at);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn scratch_promotion_requires_an_existing_directory_owned_by_this_session() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let mut session = launch(
+        &state,
+        json!({"agentId": group.lead_agent_id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap();
+    let scratch = session.worktree_path.clone().unwrap();
+    let outside = state.home.join("outside-scratch");
+    let different_session = state.home.join("scratch").join(new_id());
+    for path in [&outside, &different_session] {
+        tokio::fs::create_dir(path).await.unwrap();
+        session.worktree_path = Some(path.to_str().unwrap().into());
+        state.store.save_session(&session).await.unwrap();
+        assert_eq!(
+            promote_workspace(&state, &session.id, "Project")
+                .await
+                .unwrap_err()
+                .code,
+            -32602
+        );
+    }
+    session.worktree_path = Some(scratch.clone());
+    state.store.save_session(&session).await.unwrap();
+    assert_eq!(
+        promote_workspace(&state, &session.id, "  ")
+            .await
+            .unwrap_err()
+            .code,
+        -32602
+    );
+    tokio::fs::remove_dir(&scratch).await.unwrap();
+    assert_eq!(
+        promote_workspace(&state, &session.id, "Project")
+            .await
+            .unwrap_err()
+            .code,
+        -32602
+    );
+
+    #[cfg(unix)]
+    {
+        tokio::fs::symlink(&outside, &scratch).await.unwrap();
+        assert_eq!(
+            promote_workspace(&state, &session.id, "Project")
+                .await
+                .unwrap_err()
+                .code,
+            -32602
+        );
+
+        let todo_scratch = state.worktrees.root().join("scratch");
+        tokio::fs::create_dir_all(state.worktrees.root())
+            .await
+            .unwrap();
+        tokio::fs::create_dir(outside.join(&session.id))
+            .await
+            .unwrap();
+        tokio::fs::symlink(&outside, &todo_scratch).await.unwrap();
+        session.worktree_path = Some(todo_scratch.join(&session.id).to_str().unwrap().into());
+        state.store.save_session(&session).await.unwrap();
+        assert_eq!(
+            promote_workspace(&state, &session.id, "Project")
+                .await
+                .unwrap_err()
+                .code,
+            -32602
+        );
+    }
+    assert!(state.store.list_workspaces().await.unwrap().is_empty());
+    assert!(state
+        .store
+        .get_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .workspace_id
+        .is_none());
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn scratch_promotion_uses_both_group_allowlists_without_modifying_them() {
+    let state = fixture().await;
+    let allowed = workspace(&state, "allowed-project").await;
+    let (mut restricted, _) = team(&state, "restricted", vec![allowed.id.clone()]).await;
+    let (unrestricted, _) = team(&state, "unrestricted", Vec::new()).await;
+    let mut todo = Todo::new("Restricted parent");
+    todo.temporary_workspace = true;
+    todo.group_id = Some(restricted.id.clone());
+    state.store.save_todo(&todo).await.unwrap();
+
+    for group in [&restricted, &unrestricted] {
+        let session = launch(
+            &state,
+            json!({"todoId": todo.id, "groupId": group.id, "agentId": group.lead_agent_id}),
+        )
+        .await
+        .unwrap();
+        let error = promote_workspace(&state, &session.id, "Project")
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("白名单"));
+        assert_eq!(state.store.list_workspaces().await.unwrap().len(), 1);
+        let preserved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+        assert!(preserved.temporary_workspace && preserved.workspace_ids.is_empty());
+        assert!(state
+            .store
+            .get_session(&session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .workspace_id
+            .is_none());
+    }
+
+    let session = launch(
+        &state, json!({"agentId": restricted.lead_agent_id, "groupId": restricted.id, "temporaryWorkspace": true}),
+    )
+    .await.unwrap();
+    assert!(promote_workspace(&state, &session.id, "Project")
+        .await
+        .is_err());
+    let registered =
+        service::workspace_from_path(session.worktree_path.as_deref().unwrap(), &state.store)
+            .await
+            .unwrap();
+    state.store.register_workspace(&registered).await.unwrap();
+    restricted.allowed_workspace_ids.push(registered.id.clone());
+    state.store.save_group(&restricted).await.unwrap();
+    let promoted = promote_workspace(&state, &session.id, "Project")
+        .await
+        .unwrap();
+    assert_eq!(promoted.id, registered.id);
+    let saved = state
+        .store
+        .get_group(&restricted.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.allowed_workspace_ids, [allowed.id, registered.id]);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn scratch_promotion_preserves_staged_and_unstaged_git_work() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let session = launch(
+        &state,
+        json!({"agentId": group.lead_agent_id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap();
+    let cwd = Path::new(session.worktree_path.as_deref().unwrap());
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    git(&["init", "-b", "main"]);
+    tokio::fs::write(cwd.join("draft.txt"), "staged")
+        .await
+        .unwrap();
+    git(&["add", "draft.txt"]);
+    tokio::fs::write(cwd.join("draft.txt"), "edited")
+        .await
+        .unwrap();
+    let before = git(&["status", "--porcelain"]);
+    assert_eq!(before, b"AM draft.txt\n");
+
+    let project = promote_workspace(&state, &session.id, "Git project")
+        .await
+        .unwrap();
+    assert_eq!(project.kind, WorkspaceKind::Repo);
+    assert_eq!(project.default_branch.as_deref(), Some("main"));
+    assert_eq!(git(&["status", "--porcelain"]), before);
+    assert_eq!(git(&["show", ":draft.txt"]), b"staged");
+    assert_eq!(
+        tokio::fs::read(cwd.join("draft.txt")).await.unwrap(),
+        b"edited"
+    );
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.worktree_path, session.worktree_path);
+    assert!(saved.branch.is_none());
+    assert_eq!(saved.workspace_id.as_deref(), Some(project.id.as_str()));
+    cleanup(state).await;
 }
 
 async fn cleanup(state: AppState) {

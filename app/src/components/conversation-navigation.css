@@ -1,0 +1,26 @@
+.sidebar .side-new-conversation {
+  min-height: 31px;
+  margin-bottom: 5px;
+  padding: 4px 9px;
+  text-align: left;
+}
+
+.side-icon[data-icon="conversation"]::before {
+  inset: 2px 1px 4px;
+  border: 1.4px solid currentColor;
+  border-radius: 4px;
+}
+
+.side-icon[data-icon="conversation"]::after {
+  inset: auto auto 2px 4px;
+  width: 4px;
+  height: 4px;
+  border-bottom: 1.4px solid currentColor;
+  transform: rotate(-40deg);
+}
+
+.todo-layout-switch.workspace-view-switch button {
+  width: auto;
+  padding-inline: 10px;
+  white-space: nowrap;
+}

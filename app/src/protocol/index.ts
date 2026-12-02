@@ -39,6 +39,7 @@ export type { ModelInfo } from "./ModelInfo";
 export type { OkResult } from "./OkResult";
 export type { PlanStep } from "./PlanStep";
 export type { Priority } from "./Priority";
+export type { PromoteSessionWorkspaceParams } from "./PromoteSessionWorkspaceParams";
 export type { Quadrant } from "./Quadrant";
 export type { RouterRole } from "./RouterRole";
 export type { RouterRule } from "./RouterRule";

@@ -124,6 +124,9 @@ pub async fn run(
     emit(&tx, status_event(&session_id, SessionStatus::Running));
 
     let mut pending_approval: Option<String> = None;
+    let mut initial_prompt = ctx.initial_prompt.filter(|prompt| {
+        ctx.todo.is_none() && ctx.send_initial_prompt && !prompt.trim().is_empty()
+    });
 
     if let Some(todo) = &ctx.todo {
         assistant(
@@ -201,42 +204,32 @@ pub async fn run(
             &tx,
             status_event(&session_id, SessionStatus::WaitingApproval),
         );
-    } else {
+    } else if initial_prompt.is_none() {
         assistant(
             &tx,
             &session_id,
-            "你好，我是助手。你可以直接说「帮我做 X」，我会把它变成 Todo 并开始；也可以说「记一下 X」，我只记下来，不派活。",
+            "你好，我是助手。你可以直接跟我对话，需要跟踪进度时再从对话创建 Todo。",
         );
         emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
     }
 
     loop {
-        let command = cmd_rx.recv().await;
+        let (command, record_user) = match initial_prompt.take() {
+            Some(prompt) => (Some(RuntimeCommand::Send(prompt)), false),
+            None => (cmd_rx.recv().await, true),
+        };
         let Some(command) = command else { break };
         match command {
             RuntimeCommand::Send(text) => {
-                user_message(&tx, &session_id, &text);
+                if record_user {
+                    user_message(&tx, &session_id, &text);
+                }
                 emit(&tx, status_event(&session_id, SessionStatus::Running));
                 let mut turn = SessionEvent::new(&session_id, 0, SessionEventKind::TurnStarted);
                 turn.status = Some("inProgress".to_string());
                 emit(&tx, turn);
 
-                let reply = if text.contains("记一下") || text.contains("记录") {
-                    format!(
-                        "好，我先把「{}」记成一个未安排的 Todo，不派给任何人。你之后可以在列表里决定什么时候做、交给谁。",
-                        text.trim_start_matches("记一下").trim()
-                    )
-                } else if text.contains("帮我做") {
-                    format!(
-                        "收到。我会把「{}」建成 Todo，按路由交给默认组，然后在这里实时汇报。",
-                        text.trim_start_matches("帮我做").trim()
-                    )
-                } else {
-                    format!(
-                        "我理解你的意思是：{}。\n\n下一步我建议先确认完成标准；如果你说「帮我做」，我就直接开工。",
-                        text.trim()
-                    )
-                };
+                let reply = format!("我理解你的意思是：{}。", text.trim());
                 let mut buffer = String::new();
                 for chunk in reply.chars().collect::<Vec<_>>().chunks(6) {
                     let piece: String = chunk.iter().collect();

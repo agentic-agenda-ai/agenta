@@ -3,8 +3,9 @@ import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "rea
 import { temporaryWorkspaceId } from "../lib/todos";
 import type { Bootstrap } from "../protocol";
 import type { TodoShortcut, View } from "../types";
+import "./conversation-navigation.css";
 
-type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team";
+type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "conversation";
 
 function SideLink({
   label, icon, active, count, onClick,
@@ -150,7 +151,7 @@ function SidebarEntry({
 
 export function Sidebar({
   bootstrap, view, scope, pins, inboxCount, needsMeCount, connected,
-  settingsMenu, onView, onShortcut, onPin, onManage, onOpenSettings,
+  settingsMenu, onView, onNewConversation, onShortcut, onPin, onManage, onOpenSettings,
 }: {
   bootstrap: Bootstrap;
   view: View;
@@ -161,6 +162,7 @@ export function Sidebar({
   connected: boolean;
   settingsMenu?: ReactNode;
   onView: (view: View) => void;
+  onNewConversation: () => void;
   onShortcut: (shortcut: TodoShortcut) => void;
   onPin: (shortcut: TodoShortcut) => void;
   onManage: (kind: TodoShortcut["kind"]) => void;
@@ -176,6 +178,11 @@ export function Sidebar({
     <aside className="sidebar">
       {settingsMenu ?? <nav className="side-nav" aria-label={t("主导航")}>
         <div className="side-links">
+          <button className="primary-button side-new-conversation" type="button" onClick={onNewConversation}>
+            <span aria-hidden="true">＋</span> {t("新对话")}
+          </button>
+          <SideLink label={t("对话")} icon="conversation" active={view === "sessions"}
+            onClick={() => onView("sessions")} />
           <SideLink label={t("收件箱")} icon="inbox" active={view === "inbox"} count={inboxCount}
             onClick={() => onView("inbox")} />
           <SideLink label={t("需要我")} icon="attention" active={view === "needs_me"} count={needsMeCount}

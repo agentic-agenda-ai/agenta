@@ -29,6 +29,8 @@ interface AgentaBridge {
   onOpenView(callback: (target: AgentaOpenTarget) => void): () => void;
   openExternal(url: string): Promise<void>;
   openPath(target: string): Promise<void>;
+  listSessionFiles(sessionId: string, directory: string): Promise<Array<{ name: string; directory: boolean }>>;
+  openSessionFile(sessionId: string, target: string): Promise<void>;
   pickDirectory(): Promise<string | null>;
   onCaptureFocus(callback: () => void): () => void;
 }

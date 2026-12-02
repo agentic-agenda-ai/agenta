@@ -25,6 +25,8 @@ contextBridge.exposeInMainWorld("agenta", {
   },
   openExternal: (url) => ipcRenderer.invoke("agenta:open-external", url),
   openPath: (target) => ipcRenderer.invoke("agenta:open-path", target),
+  listSessionFiles: (sessionId, directory) => ipcRenderer.invoke("agenta:list-session-files", sessionId, directory),
+  openSessionFile: (sessionId, target) => ipcRenderer.invoke("agenta:open-session-file", sessionId, target),
   pickDirectory: () => ipcRenderer.invoke("agenta:pick-directory"),
   onCaptureFocus: (callback) => {
     const listener = () => callback();

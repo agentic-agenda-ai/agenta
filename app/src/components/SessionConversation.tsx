@@ -4,6 +4,7 @@ import type { SessionEvent } from "../protocol";
 import { clockTime } from "../lib/format";
 import { interfaceLanguage } from "../lib/preferences";
 import { buildTimeline, type TimelineEntry } from "../lib/timeline";
+import { useApp } from "../state";
 import { Markdown } from "./Markdown";
 
 type SessionConversationProps = {
@@ -11,6 +12,7 @@ type SessionConversationProps = {
   events: SessionEvent[] | undefined;
   logRef?: Ref<HTMLDivElement>;
   onScroll?: UIEventHandler<HTMLDivElement>;
+  hasFiles?: boolean;
 };
 
 const emptyEvents: SessionEvent[] = [];
@@ -19,13 +21,19 @@ export function SessionConversation(props: SessionConversationProps) {
   return <ConversationLog key={props.sessionId} {...props} />;
 }
 
-function ConversationLog({ events, logRef, onScroll }: SessionConversationProps) {
+function ConversationLog({ sessionId, events, logRef, onScroll, hasFiles }: SessionConversationProps) {
   const [showExecution, setShowExecution] = useState(false);
+  const { toast } = useApp();
   const language = interfaceLanguage();
   const timeline = useMemo(
     () => buildTimeline(events ?? emptyEvents, showExecution ? "execution" : "conversation"),
     [events, showExecution, language],
   );
+  const openFile = hasFiles && window.agenta?.openSessionFile
+    ? (path: string) => {
+        void window.agenta?.openSessionFile(sessionId, path).catch(() => toast(t("文件不可用"), "error"));
+      }
+    : undefined;
 
   return (
     <div className="session-conversation">
@@ -40,7 +48,7 @@ function ConversationLog({ events, logRef, onScroll }: SessionConversationProps)
         </button>
       </div>
       <div className="event-log" ref={logRef} onScroll={onScroll}>
-        {timeline.map((entry, index) => <TimelineRow key={index} entry={entry} />)}
+        {timeline.map((entry, index) => <TimelineRow key={index} entry={entry} onOpenFile={openFile} />)}
         {timeline.length === 0 ? (
           <div className="event dim">
             {!events ? t("正在读取会话…") : showExecution ? t("还没有执行记录。") : t("还没有对话。")}
@@ -51,7 +59,7 @@ function ConversationLog({ events, logRef, onScroll }: SessionConversationProps)
   );
 }
 
-function TimelineRow({ entry }: { entry: TimelineEntry }) {
+function TimelineRow({ entry, onOpenFile }: { entry: TimelineEntry; onOpenFile?: (path: string) => void }) {
   switch (entry.kind) {
     case "tool": {
       const output = entry.output.length > 1400
@@ -74,7 +82,12 @@ function TimelineRow({ entry }: { entry: TimelineEntry }) {
         <div className="tool-event">
           {entry.changes.map((change) => (
             <div key={change.path}>
-              <span className="tool-name">edit</span> {change.path}{" "}
+              <span className="tool-name">edit</span>{" "}
+              {onOpenFile ? (
+                <button type="button" className="conversation-file-link" onClick={() => onOpenFile(change.path)}>
+                  {change.path}
+                </button>
+              ) : change.path}{" "}
               {change.additions ? <span className="ok">+{change.additions}</span> : null}{" "}
               {change.deletions ? <span className="err">−{change.deletions}</span> : null}
             </div>
@@ -108,7 +121,7 @@ function TimelineRow({ entry }: { entry: TimelineEntry }) {
       return (
         <div className={`event ${entry.kind === "status" ? "dim" : entry.kind}`}>
           <span className="event-time">{clockTime(entry.at)}</span>
-          {entry.kind === "assistant" ? <Markdown text={entry.text} /> : entry.text}
+          {entry.kind === "assistant" ? <Markdown text={entry.text} onOpenFile={onOpenFile} /> : entry.text}
         </div>
       );
   }

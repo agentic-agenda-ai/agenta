@@ -1,10 +1,27 @@
 import { t } from "../lib/i18n";
 import { useState, type ReactNode } from "react";
 
-function inline(text: string): ReactNode[] {
-  return text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).map((part, index) => {
+function inline(text: string, onOpenFile?: (path: string) => void): ReactNode[] {
+  return text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]\n]+\]\([^\)\n]+\))/g).map((part, index) => {
+    const link = /^\[([^\]]+)\]\((.*)\)$/.exec(part);
+    if (link && onOpenFile) {
+      const href = link[2].trim().replace(/^<(.*)>$/, "$1");
+      if (href.startsWith("file:///") || (!/^[\w+.-]+:|^\/\//.test(href) && /[/.]/.test(href))) {
+        let target = href.replace(/#L\d+(?:-L\d+)?$/, "");
+        if (!target.startsWith("file:")) {
+          try { target = decodeURIComponent(target); } catch { /* Keep literal filenames. */ }
+        }
+        return <button key={index} type="button" className="conversation-file-link"
+          title={target} onClick={() => onOpenFile(target)}>{link[1]}</button>;
+      }
+    }
     if (part.startsWith("`") && part.endsWith("`")) {
-      return <code key={index}>{part.slice(1, -1)}</code>;
+      const code = part.slice(1, -1);
+      if (onOpenFile && /^(?:file:\/\/\/|\.{0,2}\/(?!\/)|[^\s/]+\/[^\s/].*\.)|^[^\s/]+\.(?:md|txt|csv|xlsx|docx|pdf|png|jpe?g|json|html|js|ts|rs)$/i.test(code)) {
+        return <button key={index} type="button" className="conversation-file-link"
+          title={code} onClick={() => onOpenFile(code)}><code>{code}</code></button>;
+      }
+      return <code key={index}>{code}</code>;
     }
     if (part.startsWith("**") && part.endsWith("**")) {
       return <strong key={index}>{part.slice(2, -2)}</strong>;
@@ -38,7 +55,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
 }
 
 /** Small, dependency-free Markdown renderer for assistant messages. */
-export function Markdown({ text }: { text: string }) {
+export function Markdown({ text, onOpenFile }: { text: string; onOpenFile?: (path: string) => void }) {
   const lines = text.split("\n");
   const blocks: ReactNode[] = [];
   let index = 0;
@@ -63,7 +80,7 @@ export function Markdown({ text }: { text: string }) {
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       const level = heading[1].length;
-      const content = inline(heading[2]);
+      const content = inline(heading[2], onOpenFile);
       blocks.push(
         level === 1 ? (
           <h1 key={blocks.length}>{content}</h1>
@@ -85,7 +102,7 @@ export function Markdown({ text }: { text: string }) {
       blocks.push(
         <ul key={blocks.length}>
           {items.map((item, itemIndex) => (
-            <li key={itemIndex}>{inline(item)}</li>
+            <li key={itemIndex}>{inline(item, onOpenFile)}</li>
           ))}
         </ul>,
       );
@@ -100,7 +117,7 @@ export function Markdown({ text }: { text: string }) {
       blocks.push(
         <ol key={blocks.length}>
           {items.map((item, itemIndex) => (
-            <li key={itemIndex}>{inline(item)}</li>
+            <li key={itemIndex}>{inline(item, onOpenFile)}</li>
           ))}
         </ol>,
       );
@@ -118,7 +135,7 @@ export function Markdown({ text }: { text: string }) {
       paragraph.push(lines[index]);
       index += 1;
     }
-    blocks.push(<p key={blocks.length}>{inline(paragraph.join("\n"))}</p>);
+    blocks.push(<p key={blocks.length}>{inline(paragraph.join("\n"), onOpenFile)}</p>);
   }
   return <div className="md">{blocks}</div>;
 }

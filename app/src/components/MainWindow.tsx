@@ -1,8 +1,9 @@
 import { t } from "../lib/i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { Session, Todo } from "../protocol";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import type { Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoShortcut, View } from "../types";
+import { relativeTime, sessionStatusLabel } from "../lib/format";
 import { emptyTodoFilters, filterTodos, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
 import { Sidebar } from "./Sidebar";
 import { TodoFilters } from "./TodoFilters";
@@ -14,10 +15,11 @@ import { AgentsView } from "./AgentsView";
 import { GroupsView } from "./GroupsView";
 import { SettingsView } from "./SettingsView";
 import { AppearanceSettings } from "./InterfaceSettings";
-import { SessionsView } from "./SessionsView";
+import StandaloneChat from "./StandaloneChat";
 import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
 import { WorkspacesView } from "./WorkspacesView";
+import { EmptyState } from "./ui";
 
 const settingsTabs = [
   { id: "general", label: "通用", icon: "settings" },
@@ -31,6 +33,18 @@ const settingsTabs = [
 
 const pinStorageKey = "agenta.todo-shortcuts";
 
+type WorkspaceTab = "todo" | "sessions";
+type ConversationSelection = { draft: number } | {
+  sessionId: string;
+  scopeId?: string;
+  standalone: boolean;
+  started?: Session;
+} | null;
+
+function isRunning(session: Session): boolean {
+  return ["starting", "running", "waiting_approval"].includes(session.status);
+}
+
 function readPins(): TodoShortcut[] {
   try {
     const data: unknown = JSON.parse(localStorage.getItem(pinStorageKey) ?? "[]");
@@ -42,8 +56,58 @@ function readPins(): TodoShortcut[] {
   }
 }
 
+function ConversationList({
+  sessions, selectedSessionId, workspaces, onSelect, heading, emptyTitle,
+}: {
+  sessions: Session[];
+  selectedSessionId?: string;
+  workspaces?: Workspace[];
+  onSelect: (session: Session) => void;
+  heading?: string;
+  emptyTitle?: string;
+}) {
+  if (sessions.length === 0) {
+    return emptyTitle ? <EmptyState icon="💬" title={emptyTitle} /> : null;
+  }
+
+  return (
+    <div className="todo-rows">
+      {heading ? <div className="list-group-title">{heading}</div> : null}
+      {sessions.map((session) => {
+        const title = session.title.trim() || t("未命名会话");
+        const selected = session.id === selectedSessionId;
+        const workspace = workspaces && (session.workspaceId
+          ? workspaces.find((entry) => entry.id === session.workspaceId)?.name
+          : t("临时工作区"));
+        return (
+          <button
+            type="button"
+            className={`todo-row${selected ? " selected" : ""}`}
+            key={session.id}
+            aria-current={selected || undefined}
+            onClick={() => onSelect(session)}
+          >
+            <span className="todo-title" title={title}>{title}</span>
+            <span className="todo-meta">
+              <span className={`chip ${session.pendingApproval ? "orange" : "dim"}`}>
+                {t(sessionStatusLabel[session.status])}
+              </span>
+              {session.todoId ? <span className="chip dim">Todo</span> : null}
+              {workspace ? <span>{workspace}</span> : null}
+              <span>{relativeTime(session.updatedAt)}</span>
+            </span>
+            {session.pendingApproval ? (
+              <span className="need-line">{t("● 待批准：")}{session.pendingApproval.title}</span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function MainWindow() {
-  const { bootstrap, connection, rpc, refresh, toast } = useApp();
+  const { bootstrap, connection, rpc, refresh } = useApp();
   const [view, setView] = useState<View>("needs_me");
   const viewBeforeSettings = useRef<View>("needs_me");
   const [layout, setLayout] = useState<Layout>("list");
@@ -53,14 +117,23 @@ export function MainWindow() {
   const [search, setSearch] = useState("");
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [selectedLinkedSessionId, setSelectedLinkedSessionId] = useState<string | null>(null);
+  const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(null);
+  const [conversationSelection, setConversationSelection] = useState<ConversationSelection>(null);
+  const draftRequest = useRef(0);
   const [conversationRequest, setConversationRequest] = useState(0);
   const [retainedApprovalTodo, setRetainedApprovalTodo] = useState<{ id: string } | null>(null);
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("todo");
   const [sessionMode, setSessionMode] = useState<"standalone" | "running">("standalone");
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
   const [captureMode, setCaptureMode] = useState<"todo" | "capture" | null>(null);
 
-  const { allTodos, needsMeTodos, pendingByTodo, inboxCount } = useMemo(() => {
-    const pendingByTodo = pendingApprovalsByTodo(bootstrap?.sessions ?? []);
+  const { allTodos, needsMeTodos, pendingByTodo, activeSessions, standaloneApprovals, inboxCount } = useMemo(() => {
+    const activeSessions = (bootstrap?.sessions ?? [])
+      .filter((session) => session.status !== "archived")
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const pendingByTodo = pendingApprovalsByTodo(activeSessions);
+    const standaloneApprovals = activeSessions.filter((session) => !session.todoId && session.pendingApproval);
     const allTodos = (bootstrap?.todos ?? []).filter((todo) => todo.status !== "archived");
     const needsMeTodos = allTodos.filter((todo) =>
       todo.status === "needs_me" || todo.status === "blocked" || pendingByTodo.has(todo.id)
@@ -68,14 +141,11 @@ export function MainWindow() {
     const inboxCount = (bootstrap?.inbox ?? []).filter(
       (item) => !["archived", "converted", "replied"].includes(item.status),
     ).length;
-    return { allTodos, needsMeTodos, pendingByTodo, inboxCount };
+    return { allTodos, needsMeTodos, pendingByTodo, activeSessions, standaloneApprovals, inboxCount };
   }, [bootstrap]);
-  const workspaceScope = selectedScope?.kind === "workspace"
-    ? bootstrap?.workspaces.find((workspace) => workspace.id === selectedScope.id)
-    : undefined;
-  const workspaceScopeId = selectedScope?.kind === "workspace" && selectedScope.id === temporaryWorkspaceId
-    ? temporaryWorkspaceId
-    : workspaceScope?.id;
+  const workspaceShortcutId = selectedScope?.kind === "workspace" ? selectedScope.id : undefined;
+  const workspaceScope = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceShortcutId);
+  const workspaceScopeId = workspaceShortcutId === temporaryWorkspaceId ? temporaryWorkspaceId : workspaceScope?.id;
   const groupScope = selectedScope?.kind === "group"
     ? bootstrap?.groups.find((group) => group.id === selectedScope.id)
     : undefined;
@@ -85,8 +155,15 @@ export function MainWindow() {
     workspaceId: workspaceScopeId ?? filters.workspaceId,
     groupId: groupScope?.id ?? filters.groupId,
   };
-  const todoView = view === "all" || view === "needs_me";
+  const workspaceView = view === "all" && !!workspaceScopeId;
+  const conversationView = view === "sessions" || (workspaceView && workspaceTab === "sessions");
+  const todoScopeView = view === "all" || view === "needs_me";
+  const todoView = todoScopeView && !conversationView;
   const todos = todoView ? filterTodos(view === "needs_me" ? needsMeTodos : allTodos, scopedFilters, search) : [];
+  const selectedApproval = view === "needs_me"
+    ? activeSessions.find((session) => session.id === selectedApprovalId)
+    : undefined;
+  const needsMeCount = needsMeTodos.length + standaloneApprovals.length;
   const retainedTodo = view === "needs_me" && retainedApprovalTodo?.id === selectedTodoId
     ? allTodos.find((todo) => todo.id === selectedTodoId)
     : undefined;
@@ -101,63 +178,52 @@ export function MainWindow() {
   }, [pins]);
 
   useEffect(() => {
-    const off = window.agenta?.onTodoCreated?.((todoId) => {
-      setRetainedApprovalTodo(null);
-      setView("all");
-      setLayout("list");
-      setSelectedScope(null);
-      setFilters(emptyTodoFilters);
-      setSearch("");
-      setSelectedTodoId(todoId);
-      setSelectedSessionId(null);
-    });
-    return () => off?.();
-  }, []);
-
-  useEffect(() => {
     if (!bootstrap) return;
-    const approvals = bootstrap.sessions
-      .filter((session) => session.status !== "archived" && session.pendingApproval)
+    const approvals = activeSessions
+      .filter((session) => session.pendingApproval)
       .map((session) => ({
         id: session.pendingApproval!.id,
         sessionId: session.id,
         title: session.pendingApproval!.title,
       }));
     window.agenta?.updateBadges?.({
-      needsMe: needsMeTodos.length,
+      needsMe: needsMeCount,
       inbox: inboxCount,
-      running: bootstrap.sessions.filter((session) =>
-        ["starting", "running", "waiting_approval"].includes(session.status),
-      ).length,
+      running: activeSessions.filter(isRunning).length,
       approvals,
     });
-  }, [bootstrap, inboxCount, needsMeTodos.length]);
+  }, [activeSessions, bootstrap, inboxCount, needsMeCount]);
 
-  useEffect(() => {
-    const off = window.agenta?.onOpenView?.((target) => {
-      const session = target.sessionId
-        ? bootstrap?.sessions.find((entry) => entry.id === target.sessionId)
-        : undefined;
-      setRetainedApprovalTodo(null);
-      setSelectedScope(null);
-      setFilters(emptyTodoFilters);
-      setSearch("");
+  const handleTodoCreated = useEffectEvent((todoId: string) => {
+    navigate("all");
+    focusTodo(todoId, null);
+  });
+  const handleOpenView = useEffectEvent((target: AgentaOpenTarget) => {
+    if (target.sessionId) {
+      const session = activeSessions.find((entry) => entry.id === target.sessionId);
       if (session?.todoId) {
-        setView("all");
-        setLayout("list");
-        setSelectedTodoId(session.todoId);
-        setSelectedSessionId(session.id);
-        setConversationRequest((current) => current + 1);
-      } else if (target.view === "sessions" || session) {
-        setSessionMode(target.sessionMode ?? "standalone");
-        setSelectedSessionId(target.sessionId ?? null);
-        setView("sessions");
+        navigate("all");
+        focusTodo(session.todoId, session.id);
+      } else if (session && target.view === "needs_me") {
+        navigate("needs_me");
+        setSelectedApprovalId(session.id);
       } else {
-        setView(target.view);
+        openStandaloneSessions(target.sessionId, target.sessionMode);
       }
-    });
+    } else if (target.view === "sessions") {
+      openStandaloneSessions(undefined, target.sessionMode);
+    } else {
+      navigate(target.view);
+    }
+  });
+  useEffect(() => {
+    const off = window.agenta?.onTodoCreated?.((todoId) => handleTodoCreated(todoId));
     return () => off?.();
-  }, [bootstrap]);
+  }, []);
+  useEffect(() => {
+    const off = window.agenta?.onOpenView?.((target) => handleOpenView(target));
+    return () => off?.();
+  }, []);
 
   if (!bootstrap) return null;
 
@@ -166,17 +232,52 @@ export function MainWindow() {
     ? t("临时工作区")
     : workspaceScope?.name ?? groupScope?.name;
   const todoTitle = view === "needs_me" ? t("需要我") : scopeTitle ?? t("全部 Todo");
+  const runningView = view === "sessions" && sessionMode === "running";
+  const conversationTitle = workspaceView ? scopeTitle ?? t("对话")
+    : runningView ? t("运行中的会话") : t("最近对话");
+  const pendingStandalone = view === "needs_me" ? standaloneApprovals : [];
+  const draft = conversationSelection && "draft" in conversationSelection ? conversationSelection : null;
+  const sessionSelection = conversationSelection && "sessionId" in conversationSelection ? conversationSelection : null;
+  const started = sessionSelection?.started;
+  const availableSessions = started && !bootstrap.sessions.some((session) => session.id === started.id)
+    ? [started, ...activeSessions] : activeSessions;
+  const workspaceId = workspaceView ? workspaceScope?.id : undefined;
+  const scopedConversations = conversationView ? availableSessions.filter((session) =>
+    (!workspaceView || session.workspaceId === (workspaceId ?? null)) &&
+    (!session.todoId || allTodos.some((todo) => todo.id === session.todoId))
+  ) : [];
+  const conversationRows = runningView ? scopedConversations.filter(isRunning) : scopedConversations;
+  // Refreshes can move the selected session out of the list before a promotion
+  // callback runs. Keep its detail open in the scope where it was selected.
+  const selectedConversation = conversationView && sessionSelection
+    ? (sessionSelection.scopeId === workspaceScopeId ? availableSessions : scopedConversations)
+      .find((session) => session.id === sessionSelection.sessionId)
+    : undefined;
+  const linkedTodo = !sessionSelection?.standalone && selectedConversation?.todoId
+    ? allTodos.find((todo) => todo.id === selectedConversation.todoId) : undefined;
+  const selectedLinkedRow = linkedTodo && conversationRows.find((session) =>
+    session.id === selectedLinkedSessionId && session.todoId === linkedTodo.id);
+  const detailTodo = conversationView ? linkedTodo : selectedApproval ? undefined : selectedTodo;
+  const standaloneSession = selectedApproval ?? (sessionSelection?.standalone || !selectedConversation?.todoId
+    ? selectedConversation : undefined);
+  const visibleDraft = conversationView && draft;
+  const detailKey = standaloneSession?.id ?? (visibleDraft ? `draft-${visibleDraft.draft}` : undefined);
 
   function navigate(next: View) {
     setRetainedApprovalTodo(null);
+    setSelectedApprovalId(null);
     setView(next);
     setSelectedScope(null);
+    setWorkspaceTab("todo");
     setFilters(emptyTodoFilters);
     setSearch("");
     setSelectedSessionId(null);
+    setConversationSelection((current) => current && "draft" in current ? null : current);
+    if (next === "sessions") setSessionMode("standalone");
   }
 
   function openScope(shortcut: TodoShortcut) {
+    if (view === "all" && scope?.kind === shortcut.kind && scope.id === shortcut.id) return;
     navigate("all");
     setSelectedScope(shortcut);
     const scopedTodos = allTodos.filter((todo) => shortcut.kind === "workspace"
@@ -207,6 +308,7 @@ export function MainWindow() {
 
   function selectTodo(todo: Todo) {
     setRetainedApprovalTodo(null);
+    setSelectedApprovalId(null);
     if (selectedTodoId === todo.id) {
       setConversationRequest((current) => current + 1);
     } else {
@@ -215,22 +317,28 @@ export function MainWindow() {
     }
   }
 
-  function openTodo(todoId: string, sessionId: string) {
-    // The caller may have just created the Todo (for example by promoting a
-    // standalone session) and this closure can still hold the pre-refresh
-    // bootstrap. Do not gate navigation on finding it here.
-    navigate("all");
+  function focusTodo(todoId: string, sessionId: string | null) {
     setLayout("list");
     setSelectedTodoId(todoId);
     setSelectedSessionId(sessionId);
     setConversationRequest((current) => current + 1);
   }
 
+  function openTodoFromConversation(todo: Todo, sessionId: string) {
+    const nextScope = workspaceScopeId && matchesWorkspace(todo, workspaceScopeId) ? scope : null;
+    navigate("all");
+    setSelectedScope(nextScope);
+    setConversationSelection({ sessionId, scopeId: nextScope?.id, standalone: false });
+    setSelectedLinkedSessionId(sessionId);
+    focusTodo(todo.id, sessionId);
+  }
+
   function openCreatedTodo(todo: Todo) {
     setView("all");
+    setWorkspaceTab("todo");
     setLayout("list");
     setSearch("");
-    if (!todoView ||
+    if (!todoScopeView ||
         (workspaceScopeId && !matchesWorkspace(todo, workspaceScopeId)) ||
         (groupScope && todo.groupId !== groupScope.id)) {
       setSelectedScope(null);
@@ -239,10 +347,46 @@ export function MainWindow() {
     selectTodo(todo);
   }
 
-  function openStandaloneSessions(sessionId?: string) {
+  function openStandaloneSessions(sessionId?: string, mode: typeof sessionMode = "standalone") {
     navigate("sessions");
-    setSessionMode("standalone");
-    setSelectedSessionId(sessionId ?? null);
+    setSessionMode(mode);
+    setConversationSelection(sessionId ? { sessionId, standalone: true } : null);
+    setSelectedLinkedSessionId(sessionId ?? null);
+    setConversationRequest((current) => current + 1);
+  }
+
+  function openNewConversation(inWorkspace: boolean) {
+    if (inWorkspace) setWorkspaceTab("sessions");
+    else navigate("sessions");
+    draftRequest.current += 1;
+    setConversationSelection({ draft: draftRequest.current });
+  }
+
+  function selectConversation(session: Session) {
+    setConversationSelection({ sessionId: session.id, scopeId: workspaceScopeId, standalone: !session.todoId });
+    setSelectedLinkedSessionId(session.id);
+    setConversationRequest((current) => current + 1);
+  }
+
+  function onConversationStarted(session: Session) {
+    if (!draft) return;
+    const scopeId = workspaceView ? session.workspaceId ?? temporaryWorkspaceId : undefined;
+    if (scopeId && scopeId !== workspaceScopeId) {
+      setSelectedScope({ kind: "workspace", id: scopeId });
+    }
+    setConversationSelection((current) => current === draft ? {
+      sessionId: session.id, scopeId, standalone: true, started: session,
+    } : current);
+  }
+
+  function openSessionProject(workspace: Workspace, sessionId: string) {
+    navigate("all");
+    setSelectedScope({ kind: "workspace", id: workspace.id });
+    setWorkspaceTab("sessions");
+    const session = activeSessions.find((entry) => entry.id === sessionId);
+    setConversationSelection({ sessionId, scopeId: workspace.id, standalone: !session?.todoId });
+    setSelectedLinkedSessionId(sessionId);
+    setConversationRequest((current) => current + 1);
   }
 
   async function approve(session: Session, approvalId: string, decision: string) {
@@ -268,6 +412,20 @@ export function MainWindow() {
     }
   }
 
+  const todoRows = layout === "list" ? (
+    <TodoList
+      bootstrap={bootstrap}
+      todos={todos}
+      pendingByTodo={pendingByTodo}
+      needsMeView={view === "needs_me"}
+      selectedTodoId={selectedApproval ? null : selectedTodoId}
+      onSelect={selectTodo}
+    />
+  ) : (
+    <TodoBoard todos={todos} layout={layout} onSelect={selectTodo} />
+  );
+  const listTitle = conversationView ? conversationTitle : todoTitle;
+
   return (
     <div className="app">
       <div className="titlebar" inert={captureMode === "todo"}>
@@ -278,23 +436,24 @@ export function MainWindow() {
             <button className="titlebar-capture" onClick={openCapture}>
               {t("快速录入") + " "} <kbd>⌥ Space</kbd>
             </button>
-            {!todoView ? (
+            {!todoScopeView ? (
               <button className="primary-button" onClick={() => setCaptureMode("todo")}>{t("新建 Todo")}</button>
             ) : null}
           </>
         ) : null}
       </div>
 
-      <div className={todoView ? "app-main todo-main" : "app-main"} inert={captureMode === "todo"}>
+      <div className={todoView || conversationView ? "app-main todo-main" : "app-main"} inert={captureMode === "todo"}>
         <Sidebar
           bootstrap={bootstrap}
           view={view}
           scope={scope}
           pins={pins}
           inboxCount={inboxCount}
-          needsMeCount={needsMeTodos.length}
+          needsMeCount={needsMeCount}
           connected={connection === "online"}
           onView={navigate}
+          onNewConversation={() => openNewConversation(false)}
           onShortcut={openScope}
           onPin={togglePin}
           onManage={manageScope}
@@ -329,24 +488,16 @@ export function MainWindow() {
             : settingsTab === "appearance" ? <AppearanceSettings />
             : <SettingsView key={settingsTab} section={settingsTab} />
         ) : null}
-        {view === "sessions" ? (
-          <SessionsView
-            mode={sessionMode}
-            selectedSessionId={selectedSessionId}
-            onSelectSession={setSelectedSessionId}
-            onOpenTodo={openTodo}
-          />
-        ) : null}
-
-        {todoView ? (
+        {todoView || conversationView ? (
           <>
-            <section className={`list-pane${layout === "board" ? " board-pane" : ""}`}>
+            <section className={`list-pane${todoView && layout === "board" ? " board-pane" : ""}`}>
               <header className="todo-list-top">
                 <div className="list-header">
                   <div className="list-identity">
                     <div className="list-title-line">
-                      <h2 title={todoTitle}>{todoTitle}</h2>
-                      <span className="list-count">{t("{0} 项", todos.length)}</span>
+                      <h2 title={listTitle}>{listTitle}</h2>
+                      <span className="list-count">{t("{0} 项", conversationView ? conversationRows.length
+                        : todos.length + pendingStandalone.length)}</span>
                     </div>
                     {workspaceScope ? (
                       <div className="list-context">
@@ -356,63 +507,109 @@ export function MainWindow() {
                       </div>
                     ) : null}
                   </div>
-                  <button className="todo-create-action" type="button" onClick={() => setCaptureMode("todo")}>
-                    <span aria-hidden="true">+</span> {t("新建 Todo")}
-                  </button>
+                  {todoView ? (
+                    <button className="todo-create-action" type="button" onClick={() => setCaptureMode("todo")}>
+                      <span aria-hidden="true">+</span> {t("新建 Todo")}
+                    </button>
+                  ) : workspaceView ? (
+                    <button className="todo-create-action" type="button" onClick={() => openNewConversation(true)}>
+                      <span aria-hidden="true">+</span> {t("新对话")}
+                    </button>
+                  ) : null}
                 </div>
-                <div className="todo-toolbar">
-                  <label className="todo-search">
-                    <span className="todo-search-icon" aria-hidden="true" />
-                    <input
-                      value={search}
-                      onChange={(event) => {
+                {workspaceView ? (
+                  <div className="todo-toolbar">
+                    <div className="todo-layout-switch workspace-view-switch" role="group" aria-label={t("工作区视图")}>
+                      <button type="button" aria-pressed={workspaceTab === "todo"} onClick={() => setWorkspaceTab("todo")}>
+                        Todo
+                      </button>
+                      <button type="button" aria-pressed={workspaceTab === "sessions"} onClick={() => {
+                        setWorkspaceTab("sessions");
+                        setConversationRequest((current) => current + 1);
+                      }}>
+                        {t("对话")}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                {todoView ? (
+                  <>
+                    <div className="todo-toolbar">
+                      <label className="todo-search">
+                        <span className="todo-search-icon" aria-hidden="true" />
+                        <input
+                          value={search}
+                          onChange={(event) => {
+                            setRetainedApprovalTodo(null);
+                            setSearch(event.target.value);
+                          }}
+                          placeholder={t("搜索 Todo")}
+                          aria-label={t("搜索 Todo")}
+                        />
+                      </label>
+                      <TodoLayoutSwitch layout={layout} onChange={setLayout} />
+                    </div>
+                    <TodoFilters
+                      bootstrap={bootstrap}
+                      filters={filters}
+                      scope={scope}
+                      onChange={(next) => {
                         setRetainedApprovalTodo(null);
-                        setSearch(event.target.value);
+                        setFilters(next);
                       }}
-                      placeholder={t("搜索 Todo")}
-                      aria-label={t("搜索 Todo")}
                     />
-                  </label>
-                  <TodoLayoutSwitch layout={layout} onChange={setLayout} />
-                </div>
-                <TodoFilters
-                  bootstrap={bootstrap}
-                  filters={filters}
-                  scope={scope}
-                  onChange={(next) => {
-                    setRetainedApprovalTodo(null);
-                    setFilters(next);
-                  }}
-                />
+                  </>
+                ) : null}
               </header>
-              {layout === "list" ? (
-                <TodoList
-                  bootstrap={bootstrap}
-                  todos={todos}
-                  pendingByTodo={pendingByTodo}
-                  needsMeView={view === "needs_me"}
-                  selectedTodoId={selectedTodoId}
-                  onSelect={selectTodo}
-                />
-              ) : (
-                <TodoBoard todos={todos} layout={layout} onSelect={selectTodo} />
-              )}
+              {conversationView ? (
+                <div className="list-scroll">
+                  <ConversationList
+                    sessions={conversationRows}
+                    selectedSessionId={selectedLinkedRow?.id ?? selectedConversation?.id}
+                    workspaces={workspaceView ? undefined : bootstrap.workspaces}
+                    onSelect={selectConversation}
+                    emptyTitle={runningView ? t("没有运行中的会话") : t("还没有对话")}
+                  />
+                </div>
+              ) : view === "needs_me" ? (
+                <div className="list-scroll">
+                  <ConversationList
+                    sessions={pendingStandalone}
+                    selectedSessionId={selectedApproval?.id}
+                    workspaces={bootstrap.workspaces}
+                    onSelect={(session) => setSelectedApprovalId(session.id)}
+                    heading={t("待批准的对话")}
+                  />
+                  {todos.length > 0 || pendingStandalone.length === 0 ? todoRows : null}
+                </div>
+              ) : todoRows}
             </section>
 
-            {selectedTodo ? (
+            {detailTodo ? (
               <TodoDetail
-                key={selectedTodo.id}
-                todo={selectedTodo}
-                selectedSessionId={selectedSessionId}
-                setSelectedSessionId={setSelectedSessionId}
+                key={detailTodo.id}
+                todo={detailTodo}
+                selectedSessionId={linkedTodo ? selectedLinkedSessionId : selectedSessionId}
+                setSelectedSessionId={linkedTodo ? setSelectedLinkedSessionId : setSelectedSessionId}
                 conversationRequest={conversationRequest}
                 onApprove={approve}
+                onSessionProject={openSessionProject}
+              />
+            ) : detailKey ? (
+              <StandaloneChat
+                key={detailKey}
+                session={standaloneSession}
+                workspaceId={visibleDraft ? workspaceId : undefined}
+                groupId={visibleDraft ? defaultGroup?.id : undefined}
+                onStarted={onConversationStarted}
+                onOpenTodo={openTodoFromConversation}
+                onProject={openSessionProject}
               />
             ) : (
               <div className="detail-pane">
                 <div className="empty-state todo-detail-placeholder">
-                  <span className="side-icon" data-icon="tasks" aria-hidden="true" />
-                  <h3>{t("选择一条 Todo")}</h3>
+                  <span className="side-icon" data-icon={conversationView ? "conversation" : "tasks"} aria-hidden="true" />
+                  <h3>{conversationView ? t("选择一段对话") : t("选择一条 Todo")}</h3>
                 </div>
               </div>
             )}
@@ -436,8 +633,8 @@ export function MainWindow() {
           >
             <QuickCapture
               mode={captureMode}
-              workspaceId={captureMode === "todo" && todoView ? scopedFilters.workspaceId : undefined}
-              groupId={captureMode === "todo" && todoView && !workspaceScopeId ? scopedFilters.groupId || undefined : undefined}
+              workspaceId={captureMode === "todo" && todoScopeView ? scopedFilters.workspaceId : undefined}
+              groupId={captureMode === "todo" && todoScopeView && !workspaceScopeId ? scopedFilters.groupId || undefined : undefined}
               onClose={() => setCaptureMode(null)}
               onCreated={openCreatedTodo}
               onOpenSessions={openStandaloneSessions}
