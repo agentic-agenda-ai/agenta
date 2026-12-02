@@ -1206,6 +1206,37 @@ pub struct Delivery {
     pub sent_at: Option<DateTime<Utc>>,
 }
 
+/// A window where notifications are held. `end` may be earlier than `start`,
+/// which means the window crosses midnight.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct QuietHours {
+    /// "22:00", local time.
+    pub start: String,
+    /// "08:00", local time.
+    pub end: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct EnqueueDeliveryParams {
+    pub destination: DeliveryDestination,
+    pub kind: String,
+    pub target: String,
+    #[ts(type = "unknown")]
+    pub payload: JsonValue,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct DeliveryAckParams {
+    pub ids: Vec<Id>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -1315,6 +1346,8 @@ pub struct AppSettings {
     pub default_workspace_id: Option<Id>,
     #[serde(default = "default_input_commands")]
     pub input_commands: Vec<InputCommand>,
+    #[serde(default)]
+    pub quiet_hours: Option<QuietHours>,
     pub theme: String,
     pub capture_shortcut: String,
     pub agenta_home: String,
@@ -1330,6 +1363,7 @@ impl Default for AppSettings {
             router_agent_id: None,
             default_workspace_id: None,
             input_commands: default_input_commands(),
+            quiet_hours: None,
             theme: "dark".to_string(),
             capture_shortcut: "Alt+Space".to_string(),
             agenta_home: String::new(),
@@ -1867,6 +1901,10 @@ pub struct UpdateSettingsParams {
     pub clear_default_workspace: Option<bool>,
     #[ts(optional = nullable)]
     pub input_commands: Option<Vec<InputCommand>>,
+    #[ts(optional = nullable)]
+    pub quiet_hours: Option<QuietHours>,
+    #[ts(optional = nullable)]
+    pub clear_quiet_hours: Option<bool>,
     pub theme: Option<String>,
     pub capture_shortcut: Option<String>,
 }

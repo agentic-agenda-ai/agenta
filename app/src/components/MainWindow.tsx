@@ -5,6 +5,7 @@ import { useApp } from "../state";
 import type { Layout, TodoShortcut, View } from "../types";
 import { relativeTime, sessionStatusLabel } from "../lib/format";
 import { inboxSection } from "../lib/inbox";
+import { useDesktopNotifications } from "../lib/notifications";
 import { emptyTodoFilters, filterTodos, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
 import { Sidebar } from "./Sidebar";
 import { TodoFilters } from "./TodoFilters";
@@ -181,22 +182,29 @@ export function MainWindow() {
     }
   }, [pins]);
 
+  const approvals = useMemo(
+    () =>
+      activeSessions
+        .filter((session) => session.pendingApproval)
+        .map((session) => ({
+          id: session.pendingApproval!.id,
+          sessionId: session.id,
+          title: session.pendingApproval!.title,
+        })),
+    [activeSessions],
+  );
+
   useEffect(() => {
     if (!bootstrap) return;
-    const approvals = activeSessions
-      .filter((session) => session.pendingApproval)
-      .map((session) => ({
-        id: session.pendingApproval!.id,
-        sessionId: session.id,
-        title: session.pendingApproval!.title,
-      }));
     window.agenta?.updateBadges?.({
       needsMe: needsMeCount,
       inbox: inboxCount,
       running: activeSessions.filter(isRunning).length,
       approvals,
     });
-  }, [activeSessions, bootstrap, inboxCount, needsMeCount]);
+  }, [activeSessions, approvals, bootstrap, inboxCount, needsMeCount]);
+
+  useDesktopNotifications(approvals, rpc);
 
   const handleTodoCreated = useEffectEvent((todoId: string) => {
     navigate("all");

@@ -6,9 +6,9 @@
 //! and result stay visible instead of living in a log line.
 
 use crate::{new_id, Store};
-use agenta_protocol::{Delivery, DeliveryDestination, DeliveryState};
+use agenta_protocol::{Delivery, DeliveryDestination, DeliveryState, QuietHours};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use serde_json::{json, Value};
 use sqlx::{Row, SqliteConnection};
 
@@ -25,6 +25,49 @@ pub struct NewDelivery {
     pub kind: String,
     pub payload: Value,
     pub idempotency_key: String,
+    /// Set when the delivery is held (quiet hours); `None` means "as soon as
+    /// possible".
+    pub next_at: Option<DateTime<Utc>>,
+}
+
+fn parse_clock(value: &str) -> Result<NaiveTime> {
+    NaiveTime::parse_from_str(value.trim(), "%H:%M")
+        .with_context(|| format!("时间要写成 HH:MM，收到 {value}"))
+}
+
+pub fn validate_quiet_hours(window: &QuietHours) -> Result<()> {
+    let start = parse_clock(&window.start)?;
+    let end = parse_clock(&window.end)?;
+    anyhow::ensure!(start != end, "免打扰的开始和结束时间不能相同");
+    Ok(())
+}
+
+/// The local time the window ends, when `local_now` falls inside it.
+pub fn quiet_end(window: &QuietHours, local_now: NaiveDateTime) -> Option<NaiveDateTime> {
+    let start = parse_clock(&window.start).ok()?;
+    let end = parse_clock(&window.end).ok()?;
+    let now = local_now.time();
+    let today = local_now.date();
+    if start < end {
+        // "12:00"–"13:00": a same-day window.
+        return (start <= now && now < end).then(|| today.and_time(end));
+    }
+    // "22:00"–"08:00": crossing midnight.
+    if now >= start {
+        return Some((today + Duration::days(1)).and_time(end));
+    }
+    (now < end).then(|| today.and_time(end))
+}
+
+/// When a desktop notification may be shown. `None` means immediately.
+pub fn hold_until(window: Option<&QuietHours>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let window = window?;
+    let local = now.with_timezone(&Local).naive_local();
+    let end = quiet_end(window, local)?;
+    Local
+        .from_local_datetime(&end)
+        .single()
+        .map(|time| time.with_timezone(&Utc))
 }
 
 fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Delivery> {
@@ -64,7 +107,7 @@ pub async fn enqueue(store: &Store, new: NewDelivery) -> Result<Delivery> {
     let mut conn = store.pool().begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO deliveries(id,destination,target,kind,payload,idempotency_key,state,attempts,next_at,created_at)
-         VALUES(?,?,?,?,?,?,'pending',0,0,?)
+         VALUES(?,?,?,?,?,?,'pending',0,?,?)
          ON CONFLICT(idempotency_key) DO NOTHING",
     )
     .bind(new_id())
@@ -73,6 +116,7 @@ pub async fn enqueue(store: &Store, new: NewDelivery) -> Result<Delivery> {
     .bind(&new.kind)
     .bind(new.payload.to_string())
     .bind(&new.idempotency_key)
+    .bind(new.next_at.map(|at| at.timestamp_millis()).unwrap_or(0))
     .bind(Utc::now().timestamp_millis())
     .execute(&mut *conn)
     .await?;
@@ -109,14 +153,23 @@ pub async fn get(store: &Store, id: &str) -> Result<Option<Delivery>> {
 
 /// Claim one due delivery. The lease (`next_at`) is what makes a crash
 /// detectable: `recover` turns an expired lease into a reported failure.
-pub async fn claim(store: &Store, now: DateTime<Utc>) -> Result<Option<Delivery>> {
+/// Claims the next delivery the daemon itself can send. Desktop notifications
+/// are claimed by the renderer through `due`/`ack`, so they are never picked up
+/// here.
+pub async fn claim(
+    store: &Store,
+    destination: DeliveryDestination,
+    now: DateTime<Utc>,
+) -> Result<Option<Delivery>> {
     let row = sqlx::query(
         "UPDATE deliveries SET state='sending', attempts=attempts+1, next_at=?
-         WHERE id=(SELECT id FROM deliveries WHERE state='pending' AND next_at<=?
+         WHERE id=(SELECT id FROM deliveries
+                   WHERE state='pending' AND destination=? AND next_at<=?
                    ORDER BY next_at, created_at LIMIT 1)
          RETURNING *",
     )
     .bind(now.timestamp_millis() + LEASE_SECONDS * 1000)
+    .bind(destination_str(destination))
     .bind(now.timestamp_millis())
     .fetch_optional(store.pool())
     .await?;
@@ -180,6 +233,36 @@ pub async fn fail(
     from_row(&row)
 }
 
+/// Desktop notifications that are due. The caller shows them and acks.
+pub async fn due(store: &Store, now: DateTime<Utc>) -> Result<Vec<Delivery>> {
+    let rows = sqlx::query(
+        "SELECT * FROM deliveries
+         WHERE destination='desktop' AND state='pending' AND next_at<=?
+         ORDER BY created_at",
+    )
+    .bind(now.timestamp_millis())
+    .fetch_all(store.pool())
+    .await?;
+    rows.iter().map(from_row).collect()
+}
+
+/// The consumer confirms it showed these; a notification is at-most-once.
+pub async fn ack(store: &Store, ids: &[String], now: DateTime<Utc>) -> Result<usize> {
+    let mut acked = 0;
+    for id in ids {
+        let result = sqlx::query(
+            "UPDATE deliveries SET state='sent', result='已显示', sent_at=?
+             WHERE id=? AND state='pending'",
+        )
+        .bind(now.timestamp_millis())
+        .bind(id)
+        .execute(store.pool())
+        .await?;
+        acked += result.rows_affected() as usize;
+    }
+    Ok(acked)
+}
+
 /// Newest first, for the settings view.
 pub async fn list(store: &Store, limit: i64) -> Result<Vec<Delivery>> {
     let rows = sqlx::query("SELECT * FROM deliveries ORDER BY created_at DESC LIMIT ?")
@@ -206,6 +289,7 @@ mod tests {
             kind: "lark_reply".into(),
             payload: json!({"text": "收到"}),
             idempotency_key: key.into(),
+            next_at: None,
         }
     }
 
@@ -223,9 +307,9 @@ mod tests {
         let store = store().await;
         let now = Utc::now();
         let queued = enqueue(&store, new("action:a1")).await.unwrap();
-        assert!(claim(&store, now).await.unwrap().is_some());
+        assert!(claim(&store, DeliveryDestination::Lark, now).await.unwrap().is_some());
         // The lease is still live, so nothing else may claim it.
-        assert!(claim(&store, now).await.unwrap().is_none());
+        assert!(claim(&store, DeliveryDestination::Lark, now).await.unwrap().is_none());
         assert!(recover(&store, now).await.unwrap().is_empty());
 
         let later = now + Duration::seconds(LEASE_SECONDS + 1);
@@ -244,17 +328,17 @@ mod tests {
         let store = store().await;
         let now = Utc::now();
         let queued = enqueue(&store, new("action:a1")).await.unwrap();
-        claim(&store, now).await.unwrap();
+        claim(&store, DeliveryDestination::Lark, now).await.unwrap();
 
         let retry = fail(&store, &queued.id, "网络错误", now).await.unwrap();
         assert_eq!(retry.state, DeliveryState::Pending);
         assert_eq!(retry.attempts, 1);
         // Not due yet, so the backoff is respected.
-        assert!(claim(&store, now).await.unwrap().is_none());
+        assert!(claim(&store, DeliveryDestination::Lark, now).await.unwrap().is_none());
 
         let mut due = now + Duration::minutes(5);
         for _ in 0..MAX_ATTEMPTS {
-            if claim(&store, due).await.unwrap().is_none() {
+            if claim(&store, DeliveryDestination::Lark, due).await.unwrap().is_none() {
                 break;
             }
             fail(&store, &queued.id, "网络错误", due).await.unwrap();
@@ -263,7 +347,94 @@ mod tests {
         let stored = get(&store, &queued.id).await.unwrap().unwrap();
         assert_eq!(stored.state, DeliveryState::Failed);
         assert_eq!(stored.attempts, MAX_ATTEMPTS);
-        assert!(claim(&store, due + Duration::days(1)).await.unwrap().is_none());
+        assert!(claim(&store, DeliveryDestination::Lark, due + Duration::days(1)).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn quiet_hours_cover_overnight_and_same_day_windows() {
+        let overnight = QuietHours {
+            start: "22:00".into(),
+            end: "08:00".into(),
+        };
+        let at = |hour, minute| {
+            NaiveDateTime::parse_from_str(
+                &format!("2026-03-01 {hour:02}:{minute:02}:00"),
+                "%Y-%m-%d %H:%M:%S",
+            )
+            .unwrap()
+        };
+        // Inside the window, before midnight: held until tomorrow morning.
+        assert_eq!(
+            quiet_end(&overnight, at(23, 30)),
+            Some(at(8, 0) + Duration::days(1))
+        );
+        // Inside the window, after midnight: held until this morning.
+        assert_eq!(quiet_end(&overnight, at(2, 0)), Some(at(8, 0)));
+        // Outside the window on both sides.
+        assert_eq!(quiet_end(&overnight, at(21, 59)), None);
+        assert_eq!(quiet_end(&overnight, at(8, 0)), None);
+
+        let daytime = QuietHours {
+            start: "12:00".into(),
+            end: "13:30".into(),
+        };
+        assert_eq!(quiet_end(&daytime, at(12, 30)), Some(at(13, 30)));
+        assert_eq!(quiet_end(&daytime, at(13, 30)), None);
+        assert_eq!(quiet_end(&daytime, at(11, 0)), None);
+    }
+
+    #[test]
+    fn quiet_hours_must_be_a_real_window() {
+        assert!(validate_quiet_hours(&QuietHours {
+            start: "22:00".into(),
+            end: "08:00".into()
+        })
+        .is_ok());
+        assert!(validate_quiet_hours(&QuietHours {
+            start: "22:00".into(),
+            end: "22:00".into()
+        })
+        .is_err());
+        assert!(validate_quiet_hours(&QuietHours {
+            start: "25:00".into(),
+            end: "08:00".into()
+        })
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn held_notifications_wait_for_the_window_to_end() {
+        let store = store().await;
+        let now = Utc::now();
+        let mut notification = new("approval:a1");
+        notification.destination = DeliveryDestination::Desktop;
+        notification.next_at = Some(now + Duration::hours(6));
+        enqueue(&store, notification).await.unwrap();
+
+        assert!(due(&store, now).await.unwrap().is_empty());
+        let released = due(&store, now + Duration::hours(7)).await.unwrap();
+        assert_eq!(released.len(), 1);
+        assert_eq!(ack(&store, &[released[0].id.clone()], now).await.unwrap(), 1);
+        // Ack is at-most-once: a second ack changes nothing.
+        assert_eq!(ack(&store, &[released[0].id.clone()], now).await.unwrap(), 0);
+        assert!(due(&store, now + Duration::hours(8)).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn desktop_notifications_are_left_for_the_renderer() {
+        let store = store().await;
+        let mut notification = new("approval:desktop");
+        notification.destination = DeliveryDestination::Desktop;
+        enqueue(&store, notification).await.unwrap();
+
+        // The worker only sends what it has a sender for.
+        assert!(claim(&store, DeliveryDestination::Lark, Utc::now())
+            .await
+            .unwrap()
+            .is_none());
+        let due = due(&store, Utc::now()).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].attempts, 0);
     }
 
     #[tokio::test]
@@ -271,10 +442,10 @@ mod tests {
         let store = store().await;
         let now = Utc::now();
         let queued = enqueue(&store, new("action:a1")).await.unwrap();
-        claim(&store, now).await.unwrap();
+        claim(&store, DeliveryDestination::Lark, now).await.unwrap();
         let sent = mark_sent(&store, &queued.id, "已回复飞书消息").await.unwrap();
         assert_eq!(sent.state, DeliveryState::Sent);
         assert!(sent.sent_at.is_some());
-        assert!(claim(&store, now + Duration::days(1)).await.unwrap().is_none());
+        assert!(claim(&store, DeliveryDestination::Lark, now + Duration::days(1)).await.unwrap().is_none());
     }
 }

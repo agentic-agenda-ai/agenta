@@ -33,9 +33,7 @@ let tray = null;
 let openViewReady = false;
 let pendingOpenTarget = null;
 let lastBadges = { needsMe: 0, inbox: 0, running: 0, approvals: [] };
-let badgesInitialized = false;
 let interfaceLanguage = "zh-CN";
-const notifiedApprovals = new Set();
 
 function text(message, count) {
   const label = interfaceLanguage === "en" ? english[message] ?? message : message;
@@ -306,47 +304,16 @@ function updateTray(badges) {
   }
 }
 
-function notifyBadges(badges) {
-  const approvals = Array.isArray(badges.approvals) ? badges.approvals : [];
-  const currentIds = new Set(approvals.map((approval) => approval.id));
-  for (const id of notifiedApprovals) {
-    if (!currentIds.has(id)) notifiedApprovals.delete(id);
+function showNotification(payload) {
+  if (!Notification.isSupported() || mainWindow?.isFocused()) return;
+  const title = String(payload?.title || "Agenta");
+  const body = String(payload?.body || "");
+  const notification = new Notification({ title, body });
+  const target = payload?.target;
+  if (target && typeof target === "object") {
+    notification.on("click", () => openTarget(target));
   }
-
-  if (!badgesInitialized) {
-    badgesInitialized = true;
-    for (const approval of approvals) notifiedApprovals.add(approval.id);
-    lastBadges = badges;
-    return;
-  }
-
-  if (!Notification.isSupported() || mainWindow?.isFocused()) {
-    lastBadges = badges;
-    return;
-  }
-
-  const fresh = approvals.filter((approval) => !notifiedApprovals.has(approval.id));
-  for (const approval of fresh) {
-    notifiedApprovals.add(approval.id);
-    const notification = new Notification({
-      title: text("Agent 等待批准"),
-      body: approval.title || text("打开 Agenta 处理这个审批。"),
-    });
-    notification.on("click", () =>
-      openTarget({ view: "needs_me", sessionId: approval.sessionId }),
-    );
-    notification.show();
-  }
-
-  if (fresh.length === 0 && badges.needsMe > lastBadges.needsMe) {
-    const notification = new Notification({
-      title: text("{0} 件需要你", badges.needsMe),
-      body: text("打开 Agenta 查看需要你处理的 Todo。"),
-    });
-    notification.on("click", () => openTarget({ view: "needs_me" }));
-    notification.show();
-  }
-  lastBadges = badges;
+  notification.show();
 }
 
 function createCaptureWindow() {
@@ -506,6 +473,10 @@ ipcMain.on("agenta:focus-main", (event) => {
   if (process.platform === "darwin") app.focus({ steal: true });
   showMain();
 });
+ipcMain.on("agenta:notify", (event, payload) => {
+  if (event.sender !== mainWindow?.webContents) return;
+  showNotification(payload);
+});
 ipcMain.on("agenta:update-badges", (_event, badges) => {
   if (!badges || typeof badges !== "object") return;
   const safe = {
@@ -523,8 +494,10 @@ ipcMain.on("agenta:update-badges", (_event, badges) => {
           }))
       : [],
   };
+  // Notifications are produced by the renderer through the daemon's outbox,
+  // which applies quiet hours and keeps a record; this only updates the tray
+  // and dock badge.
   updateTray(safe);
-  notifyBadges(safe);
 });
 ipcMain.handle("agenta:open-external", async (_event, url) => {
   if (typeof url === "string" && /^https?:\/\//.test(url)) {

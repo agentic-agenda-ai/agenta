@@ -120,7 +120,7 @@ async fn a_send_that_outlives_its_lease_is_reported_not_retried() {
     // Simulate a daemon that died mid-send: the row is leased, then the lease
     // expires.
     let now = Utc::now();
-    let claimed = agenta_core::outbox::claim(&state.store, now)
+    let claimed = agenta_core::outbox::claim(&state.store, DeliveryDestination::Lark, now)
         .await
         .unwrap()
         .unwrap();
@@ -212,6 +212,7 @@ async fn deliveries_are_listed_newest_first() {
                 kind: "notify".into(),
                 payload: json!({"text": key}),
                 idempotency_key: key.into(),
+                next_at: None,
             },
         )
         .await
@@ -221,6 +222,110 @@ async fn deliveries_are_listed_newest_first() {
         .await
         .unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    drop(consumer);
+    cleanup(state).await;
+}
+
+fn clock(offset: chrono::Duration) -> String {
+    (chrono::Local::now().naive_local() + offset)
+        .format("%H:%M")
+        .to_string()
+}
+
+async fn set_quiet_hours(state: &AppState, start: &str, end: &str) {
+    dispatch(
+        state,
+        "settings.update",
+        Some(json!({
+            "quietHours": {"start": start, "end": end},
+        })),
+    )
+    .await
+    .unwrap();
+}
+
+async fn enqueue_notification(state: &AppState, key: &str) -> serde_json::Value {
+    dispatch(
+        state,
+        "delivery.enqueue",
+        Some(json!({
+            "destination": "desktop",
+            "kind": "approval",
+            "target": "session-1",
+            "payload": {"title": "Agent 等待批准", "body": "改配置", "sessionId": "session-1"},
+            "idempotencyKey": key,
+        })),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn quiet_hours_hold_notifications_until_the_window_ends() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+
+    // A window around "now" is inside quiet hours whatever time the test runs.
+    set_quiet_hours(&state, &clock(chrono::Duration::hours(-1)), &clock(chrono::Duration::hours(1))).await;
+    let held = enqueue_notification(&state, "approval:a1").await;
+    assert_eq!(held["state"], "pending");
+    // Held rows are not due, so the renderer will not show them yet.
+    assert!(dispatch(&state, "delivery.due", None)
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Outside the window the same notification is due immediately.
+    set_quiet_hours(&state, &clock(chrono::Duration::hours(2)), &clock(chrono::Duration::hours(3))).await;
+    enqueue_notification(&state, "approval:a2").await;
+    let listed = dispatch(&state, "delivery.due", None).await.unwrap();
+    let rows = listed.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["idempotencyKey"], "approval:a2");
+
+    let acked = dispatch(
+        &state,
+        "delivery.ack",
+        Some(json!({"ids": [rows[0]["id"]]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(acked["acked"], 1);
+    assert!(dispatch(&state, "delivery.due", None)
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    drop(consumer);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn quiet_hours_must_be_a_real_window() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let error = dispatch(
+        &state,
+        "settings.update",
+        Some(json!({"quietHours": {"start": "22:00", "end": "22:00"}})),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("不能相同"), "{}", error.message);
+
+    let error = dispatch(
+        &state,
+        "settings.update",
+        Some(json!({"quietHours": {"start": "25:00", "end": "08:00"}})),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("HH:MM"), "{}", error.message);
 
     drop(consumer);
     cleanup(state).await;

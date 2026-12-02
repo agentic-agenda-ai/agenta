@@ -360,6 +360,8 @@ async fn queue_lark_reply(
                 "actionId": action.id,
             }),
             idempotency_key: format!("action:{}", action.id),
+            // A reply the person just approved is not held by quiet hours.
+            next_at: None,
         },
     )
     .await

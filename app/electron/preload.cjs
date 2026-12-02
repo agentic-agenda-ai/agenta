@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld("agenta", {
   },
   focusMain: () => ipcRenderer.send("agenta:focus-main"),
   updateBadges: (badges) => ipcRenderer.send("agenta:update-badges", badges),
+  notify: (payload) => ipcRenderer.send("agenta:notify", payload),
   updateInterfacePreferences: (theme, language) => ipcRenderer.send("agenta:interface-preferences", theme, language),
   onOpenView: (callback) => {
     const listener = (_event, target) => callback(target);

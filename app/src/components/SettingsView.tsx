@@ -24,6 +24,94 @@ const sectionHeaders = {
   sources: { title: "来源", description: "查看飞书和 GitHub 的连接状态。" },
 };
 
+function QuietHoursSetting() {
+  const { bootstrap, rpc, refresh, toast } = useApp();
+  const saved = bootstrap?.settings.quietHours ?? null;
+  const [enabled, setEnabled] = useState(Boolean(saved));
+  const [start, setStart] = useState(saved?.start ?? "22:00");
+  const [end, setEnd] = useState(saved?.end ?? "08:00");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setEnabled(Boolean(saved));
+    setStart(saved?.start ?? "22:00");
+    setEnd(saved?.end ?? "08:00");
+  }, [saved?.start, saved?.end]);
+
+  async function save() {
+    setSaving(true);
+    try {
+      const params: UpdateSettingsParams = {
+        defaultAgentId: null,
+        defaultGroupId: null,
+        routerAgentId: null,
+        defaultWorkspaceId: null,
+        clearDefaultWorkspace: null,
+        theme: null,
+        captureShortcut: null,
+        quietHours: enabled ? { start, end } : null,
+        clearQuietHours: !enabled,
+      };
+      await rpc("settings.update", params);
+      await refresh();
+      toast(t("设置已保存"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section aria-labelledby="general-quiet-title">
+      <h2 className="settings-section-title" id="general-quiet-title">{t("免打扰")}</h2>
+      <div className="settings-panel">
+        <div className="setting-choice-row">
+          <div className="setting-copy">
+            <div className="field-label">{t("安静时段")}</div>
+            <p>{t("这段时间里的桌面通知先攒着，到点合成一条摘要；飞书回复这类你刚批准的动作不受影响。")}</p>
+          </div>
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(event) => setEnabled(event.target.checked)}
+            />
+            <span>{enabled ? t("已开启") : t("已关闭")}</span>
+          </label>
+        </div>
+        <div className="setting-choice-row">
+          <div className="setting-copy">
+            <div className="field-label">{t("从")}</div>
+          </div>
+          <div className="quiet-hours-times">
+            <input
+              className="text-input"
+              type="time"
+              value={start}
+              disabled={!enabled}
+              onChange={(event) => setStart(event.target.value)}
+            />
+            <span>{t("到")}</span>
+            <input
+              className="text-input"
+              type="time"
+              value={end}
+              disabled={!enabled}
+              onChange={(event) => setEnd(event.target.value)}
+            />
+          </div>
+        </div>
+        <div className="settings-actions settings-form-actions">
+          <button className="primary-button" disabled={saving} onClick={() => void save()}>
+            {saving ? t("保存中…") : t("保存免打扰")}
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function runtimeReady(runtime: Bootstrap["runtimes"][number]) {
   return runtime.available && runtime.adapterReady && (runtime.loggedIn || runtime.kind === "fake");
 }
@@ -258,6 +346,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               </div>
             </section>
 
+            <QuietHoursSetting />
             <RuntimeSettings runtimes={bootstrap?.runtimes ?? []} detecting={detecting} onDetect={() => void detectRuntimes()} />
             <div className="settings-panel">
               <SettingsDisclosure label={<strong>{t("本地数据")}</strong>} summary={bootstrap?.appVersion}>

@@ -6,7 +6,7 @@
 
 use crate::AppState;
 use agenta_core::outbox;
-use agenta_protocol::{Delivery, DeliveryState};
+use agenta_protocol::{Delivery, DeliveryDestination, DeliveryState};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -21,7 +21,9 @@ pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<()> {
         settle(state, &delivery, None).await;
     }
     for _ in 0..MAX_PER_TICK {
-        let Some(delivery) = outbox::claim(&state.store, now).await? else {
+        let Some(delivery) =
+            outbox::claim(&state.store, DeliveryDestination::Lark, now).await?
+        else {
             break;
         };
         if let Err(error) = run(state, &delivery).await {

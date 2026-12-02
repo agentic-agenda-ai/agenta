@@ -228,6 +228,51 @@ pub async fn dispatch(
             });
             to_value(memory)
         }
+        "delivery.enqueue" => {
+            let params: agenta_protocol::EnqueueDeliveryParams = parse(params)?;
+            let settings = state
+                .store
+                .settings(&state.home.to_string_lossy())
+                .await
+                .map_err(internal)?;
+            // Only notifications are held: an approved reply is something the
+            // person just asked for.
+            let next_at = if params.destination == agenta_protocol::DeliveryDestination::Desktop {
+                agenta_core::outbox::hold_until(
+                    settings.quiet_hours.as_ref(),
+                    Utc::now(),
+                )
+            } else {
+                None
+            };
+            let delivery = agenta_core::outbox::enqueue(
+                &state.store,
+                agenta_core::outbox::NewDelivery {
+                    destination: params.destination,
+                    target: params.target,
+                    kind: params.kind,
+                    payload: params.payload,
+                    idempotency_key: params.idempotency_key,
+                    next_at,
+                },
+            )
+            .await
+            .map_err(internal)?;
+            to_value(delivery)
+        }
+        "delivery.due" => {
+            let due = agenta_core::outbox::due(&state.store, Utc::now())
+                .await
+                .map_err(internal)?;
+            to_value(due)
+        }
+        "delivery.ack" => {
+            let params: agenta_protocol::DeliveryAckParams = parse(params)?;
+            let acked = agenta_core::outbox::ack(&state.store, &params.ids, Utc::now())
+                .await
+                .map_err(internal)?;
+            to_value(json!({ "acked": acked }))
+        }
         "delivery.list" => {
             let limit = params
                 .and_then(|value| value.get("limit").and_then(Value::as_u64))
@@ -1779,6 +1824,12 @@ pub async fn dispatch(
             if let Some(mut commands) = params.input_commands {
                 input_commands::normalize(&mut commands).map_err(invalid_params)?;
                 settings.input_commands = commands;
+            }
+            if params.clear_quiet_hours == Some(true) {
+                settings.quiet_hours = None;
+            } else if let Some(window) = params.quiet_hours {
+                agenta_core::outbox::validate_quiet_hours(&window).map_err(invalid_params)?;
+                settings.quiet_hours = Some(window);
             }
             state
                 .store

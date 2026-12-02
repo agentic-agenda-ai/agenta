@@ -4647,3 +4647,26 @@ label.field-label {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Quiet hours: a window, not a switch, so it reads as two times. */
+.settings-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.settings-toggle input {
+  accent-color: var(--accent);
+}
+.quiet-hours-times {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.quiet-hours-times .text-input {
+  width: 96px;
+}
