@@ -490,7 +490,7 @@ export function TodoDetail({
                 <span className="k">{t("执行 Agent")}</span>
                 <span>{assignee?.name ?? lead?.name ?? t("启动时使用默认 Agent")}</span>
                 <span className="k">{t("工作区")}</span>
-                <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("临时目录")}</span>
+                <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("未关联工作区")}</span>
                 <span className="k">{t("来源")}</span>
                 <span>{sourceLabel(todo.source)}</span>
                 <span className="k">{t("创建时间")}</span>

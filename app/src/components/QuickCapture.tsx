@@ -108,27 +108,29 @@ export function QuickCapture({
   const title = summarizeTodoTitle(todoContent);
   const saveOnly = command?.action === "todo";
   const sendToInbox = command?.action === "inbox";
-  const workspaceId = workspaceChoice ??
-    (manualTodo ? "" : workspaces.find((entry) => entry.name.trim() && triageText.includes(entry.name))?.id ?? "");
-  const workspace = workspaces.find((entry) => entry.id === workspaceId);
-  const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
   const allowsWorkspace = (group: (typeof groups)[number], id: string) =>
     group.allowedWorkspaceIds.length === 0 || group.allowedWorkspaceIds.includes(id);
+  const chosenGroup = command && groupChoice === "chat" ? undefined : groupChoice;
+  const chosenGroupInfo = groups.find((group) => group.id === chosenGroup);
+  const inferredWorkspace = !manualTodo && !sendToInbox
+    ? workspaces.find((entry) => entry.name.trim() && triageText.includes(entry.name))
+    : undefined;
+  const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
+  const inheritedWorkspace = !sendToInbox && defaultDirectory &&
+    (!chosenGroupInfo || allowsWorkspace(chosenGroupInfo, defaultDirectory.id)) ? defaultDirectory : undefined;
+  const workspaceId = workspaceChoice ?? inferredWorkspace?.id ?? inheritedWorkspace?.id ?? "";
+  const workspace = workspaces.find((entry) => entry.id === workspaceId);
   const canUseWorkspace = (group: (typeof groups)[number]) =>
     !workspaceId || allowsWorkspace(group, workspaceId);
   const eligible = (id?: string | null) => groups.find((group) => group.id === id && canUseWorkspace(group))?.id;
   const suggestion = triage?.text === triageText && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
-  const suggestedGroupId = saveOnly ? null : eligible(workspace?.defaultGroupId) ??
-    (manualTodo ? undefined : eligible(suggestion?.groupId)) ?? eligible(bootstrap?.settings.defaultGroupId);
+  const suggestedGroupId = eligible(workspace?.defaultGroupId) ??
+    (manualTodo || saveOnly ? undefined : eligible(suggestion?.groupId)) ?? eligible(bootstrap?.settings.defaultGroupId);
   const wantsChat = !command && mode === "capture" && /^只开个会话/.test(trimmedText);
-  const chosenGroup = command && groupChoice === "chat" ? undefined : groupChoice;
   const target = chosenGroup ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
   const chat = target === "chat";
   const groupId = chat || !target ? null : target;
   const targetGroup = groups.find((group) => group.id === groupId);
-  const useDefaultDirectory = defaultDirectory && (!targetGroup || allowsWorkspace(targetGroup, defaultDirectory.id));
-  const emptyWorkspaceLabel = sendToInbox ? t("未设置")
-    : useDefaultDirectory ? t("默认工作目录 · {0}", defaultDirectory.name) : t("临时目录");
   const invalidGroup = !sendToInbox && !!groupId && (!targetGroup || !canUseWorkspace(targetGroup));
   const choosingCommand = commandOptions.length > 0 || (commands.length > 0 && trimmedText === "/");
   const canSubmit = !invalidGroup && !choosingCommand && (sendToInbox ? !!todoContent : chat || !!title) && !submitting;
@@ -233,7 +235,7 @@ export function QuickCapture({
         title,
         description: command?.content ?? trimmedText,
         doneWhen: doneWhen.trim() || null,
-        status: canStart ? "ready" : "unscheduled",
+        status: groupId ? "ready" : "unscheduled",
         priority: suggestion?.priority ?? "medium",
         quadrant: suggestion?.quadrant ?? "not_urgent_important",
         dueAt: due,
@@ -365,8 +367,11 @@ export function QuickCapture({
               value={workspaceId}
               disabled={submitting}
               options={[
-                { value: "", label: emptyWorkspaceLabel },
-                ...workspaces.map((entry) => ({ value: entry.id, label: entry.name })),
+                { value: "", label: t("不关联工作区") },
+                ...workspaces.map((entry) => ({
+                  value: entry.id,
+                  label: entry.id === defaultDirectory?.id ? t("默认工作区 · {0}", entry.name) : entry.name,
+                })),
               ]}
               onChange={setWorkspaceChoice}
             />
