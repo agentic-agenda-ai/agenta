@@ -1555,13 +1555,129 @@ select {
   margin-inline-start: auto;
 }
 
-.todo-session-body .todo-stop {
+.todo-session-body > .approval-card {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  max-height: 38%;
+}
+
+.todo-session-body .todo-approval-detail {
+  min-height: 0;
+  overflow: auto;
+}
+
+.todo-session-body .approval-actions {
+  flex: none;
+}
+
+.todo-empty-conversation {
+  flex: 1;
   display: grid;
   place-items: center;
-  min-width: 30px;
-  min-height: 27px;
-  padding: 0;
+  color: var(--text-soft);
+}
+
+.todo-empty-conversation h2 {
+  font-size: 1.24rem;
+  font-weight: 600;
+}
+
+.todo-draft-bar {
   flex: none;
+}
+
+.compose.todo-composer {
+  flex-direction: column;
+  align-items: stretch;
+  padding: 9px 10px 7px;
+  border-radius: 12px;
+}
+
+.todo-composer:focus-within {
+  border-color: var(--text-accent);
+}
+
+.todo-composer textarea {
+  min-width: 0;
+  flex: none;
+  padding: 2px 4px;
+  outline: none;
+}
+
+.todo-composer-toolbar,
+.todo-conversation-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.todo-conversation-status {
+  margin-inline-end: auto;
+  padding-inline-start: 4px;
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.2;
+}
+
+.todo-conversation-status[data-tone="active"] {
+  color: var(--text-accent);
+}
+
+.todo-conversation-status[data-tone="attention"] {
+  color: var(--text-warning);
+}
+
+.todo-conversation-status[data-tone="error"] {
+  color: var(--text-danger);
+}
+
+.todo-status-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.todo-conversation-status[data-tone="active"] .todo-status-dot {
+  animation: todo-status-pulse 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes todo-status-pulse {
+  to { opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .todo-conversation-status[data-tone="active"] .todo-status-dot {
+    animation: none;
+  }
+}
+
+.todo-composer .send-button,
+.todo-composer .todo-stop {
+  flex: none;
+  height: 30px;
+  white-space: nowrap;
+}
+
+.todo-composer .send-button {
+  width: 30px;
+  border-radius: 50%;
+  padding: 0;
+  font-size: 1.18rem;
+  line-height: 1;
+}
+
+.todo-composer .send-button:disabled {
+  background: var(--panel-4);
+  color: var(--muted);
+}
+
+.todo-composer .todo-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .todo-stop > span {
@@ -1569,20 +1685,6 @@ select {
   height: 8px;
   border-radius: 1.5px;
   background: currentColor;
-}
-
-.todo-session-body > .approval-card {
-  flex: 0 0 auto;
-  max-height: 30%;
-  overflow: auto;
-}
-
-.todo-session-body .compose textarea {
-  min-width: 0;
-}
-
-.todo-session-body .send-button {
-  white-space: nowrap;
 }
 
 .session-conversation {
@@ -1630,6 +1732,25 @@ select {
 
 .event.assistant {
   color: var(--text);
+}
+
+.todo-session-body .event.user {
+  align-self: flex-end;
+  display: grid;
+  justify-items: end;
+  gap: 3px;
+  max-width: 88%;
+  border: 0;
+  padding: 0;
+  color: var(--text);
+}
+
+.todo-session-body .user-message {
+  min-width: 0;
+  padding: 7px 11px;
+  border-radius: 12px 12px 4px 12px;
+  background: var(--panel-3);
+  overflow-wrap: anywhere;
 }
 
 .event.error {

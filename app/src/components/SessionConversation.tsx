@@ -97,6 +97,13 @@ function TimelineRow({ entry }: { entry: TimelineEntry }) {
           {entry.request.detail ? <div>{entry.request.detail}</div> : null}
         </div>
       );
+    case "user":
+      return (
+        <div className="event user">
+          <span className="event-time">{clockTime(entry.at)}</span>
+          <span className="user-message">{entry.text}</span>
+        </div>
+      );
     default:
       return (
         <div className={`event ${entry.kind === "status" ? "dim" : entry.kind}`}>

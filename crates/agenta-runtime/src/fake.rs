@@ -124,9 +124,6 @@ pub async fn run(
     emit(&tx, status_event(&session_id, SessionStatus::Running));
 
     let mut pending_approval: Option<String> = None;
-    if let Some(prompt) = ctx.initial_prompt.as_deref().filter(|_| ctx.send_initial_prompt) {
-        user_message(&tx, &session_id, prompt);
-    }
 
     if let Some(todo) = &ctx.todo {
         assistant(

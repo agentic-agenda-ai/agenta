@@ -3,10 +3,55 @@ import { t } from "../lib/i18n";
 import type { Agent, Session, SessionEvent } from "../protocol";
 import { dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { SessionConversation } from "./SessionConversation";
-import { EmptyState } from "./ui";
 
 export function canStopConversation(session: Session | undefined) {
   return session?.status === "starting" || session?.status === "running" || session?.status === "waiting_approval";
+}
+
+export function TodoConversationStatus({ session, events, connected, submitting, stopping }: {
+  session: Session | undefined;
+  events: SessionEvent[] | undefined;
+  connected: boolean;
+  submitting: boolean;
+  stopping: boolean;
+}) {
+  const status = session?.pendingApproval ? "waiting_approval" : session?.status;
+  const lastTurn = status === "waiting_input"
+    ? events?.reduce<SessionEvent | undefined>((last, event) =>
+        event.kind === "turn_completed" ? event : last, undefined)
+    : undefined;
+  let label: string | undefined;
+  let tone = "idle";
+  if (!connected) {
+    label = "未连接";
+    tone = "attention";
+  } else if (stopping) {
+    label = "正在停止…";
+    tone = "active";
+  } else if (status === "waiting_approval") {
+    label = "等待你的审批";
+    tone = "attention";
+  } else if (status === "running") {
+    label = "Agent 正在运行…";
+    tone = "active";
+  } else if (status === "starting" || submitting) {
+    label = status === "starting" || !session ? "正在启动 Agent…" : "发送中";
+    tone = "active";
+  } else if (status === "failed") {
+    label = "执行失败";
+    tone = "error";
+  } else if (status === "interrupted" || lastTurn?.status === "interrupted") {
+    label = "已停止";
+  } else if (status === "completed" || lastTurn?.status === "completed") {
+    label = "本轮已完成";
+  } else if (status) {
+    label = sessionStatusLabel[status];
+  }
+  return (
+    <div className="todo-conversation-status" data-tone={tone} role="status">
+      {label ? <><span className="todo-status-dot" aria-hidden="true" />{t(label)}</> : null}
+    </div>
+  );
 }
 
 export function TodoConversationControls({
@@ -103,14 +148,12 @@ export function TodoConversation({
   session,
   events,
   pendingApprovalId,
-  busy,
-  onStart,
+  emptyTitle,
 }: {
   session: Session | undefined;
   events: SessionEvent[] | undefined;
   pendingApprovalId: string | undefined;
-  busy: boolean;
-  onStart: () => void;
+  emptyTitle: string;
 }) {
   const conversationEvents = useMemo(() => {
     if (!pendingApprovalId) return events;
@@ -133,13 +176,7 @@ export function TodoConversation({
 
   if (!session) {
     return (
-      <EmptyState
-        icon="💬"
-        title={t("还没有会话")}
-        action={<button type="button" className="primary-button" disabled={busy} onClick={onStart}>
-          {t("开始处理")}
-        </button>}
-      />
+      <div className="todo-empty-conversation"><h2>{emptyTitle}</h2></div>
     );
   }
 

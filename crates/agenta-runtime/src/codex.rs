@@ -37,6 +37,7 @@ struct CodexClient {
     next_id: u64,
     thread_id: Option<String>,
     turn_id: Option<String>,
+    initial_turn_request: Option<u64>,
     pending: HashMap<String, PendingApproval>,
 }
 
@@ -115,12 +116,20 @@ impl CodexClient {
                 self.handle_notification(&method, params, tx, ctx).await?;
             }
         } else if message.get("id").is_some() {
+            let is_initial_turn = self.initial_turn_request.is_some()
+                && self.initial_turn_request == message.get("id").and_then(Value::as_u64);
+            if is_initial_turn {
+                self.initial_turn_request = None;
+            }
             if let Some(error) = message.get("error") {
                 let text = error
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("未知错误");
                 simple_event(tx, &ctx.session_id, SessionEventKind::Error, text);
+                if is_initial_turn {
+                    emit(tx, status_event(&ctx.session_id, SessionStatus::Failed));
+                }
             } else if let Some(turn_id) = message.pointer("/result/turn/id").and_then(Value::as_str)
             {
                 self.turn_id = Some(turn_id.to_string());
@@ -620,7 +629,7 @@ impl CodexClient {
         Ok(())
     }
 
-    async fn send_turn(&mut self, text: &str, ctx: &RuntimeContext) -> Result<()> {
+    async fn send_turn(&mut self, text: &str, ctx: &RuntimeContext) -> Result<u64> {
         let thread_id = self
             .thread_id
             .clone()
@@ -638,8 +647,7 @@ impl CodexClient {
                 "effort": effort,
             }),
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn interrupt(
@@ -845,6 +853,7 @@ pub async fn run(
         next_id: 1,
         thread_id: None,
         turn_id: None,
+        initial_turn_request: None,
         pending: HashMap::new(),
     };
 
@@ -974,11 +983,8 @@ pub async fn run(
             "已恢复 Codex 会话，发消息继续。",
         );
     }
-    emit(&tx, status_event(&session_id, SessionStatus::Running));
-
-    if ctx.send_initial_prompt {
-        let prompt = ctx
-            .initial_prompt
+    let prompt = if ctx.send_initial_prompt {
+        ctx.initial_prompt
             .as_ref()
             .filter(|prompt| !prompt.trim().is_empty())
             .cloned()
@@ -986,10 +992,14 @@ pub async fn run(
                 ctx.todo
                     .as_ref()
                     .map(|todo| crate::manager::todo_prompt(todo, &ctx.cwd))
-            });
-        if let Some(prompt) = prompt {
-            client.send_turn(&prompt, &ctx).await?;
-        }
+            })
+    } else {
+        None
+    };
+    if let Some(prompt) = prompt {
+        client.initial_turn_request = Some(client.send_turn(&prompt, &ctx).await?);
+    } else {
+        emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
     }
 
     loop {

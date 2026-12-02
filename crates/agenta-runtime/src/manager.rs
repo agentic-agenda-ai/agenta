@@ -76,6 +76,17 @@ impl RuntimeManager {
         let event_tx = self.event_tx.clone();
         let session_id = ctx.session_id.clone();
         let join = tokio::spawn(async move {
+            // Every runtime uses the same transcript for the user's first message.
+            if let Some(prompt) = ctx
+                .initial_prompt
+                .as_deref()
+                .filter(|prompt| ctx.send_initial_prompt && !prompt.trim().is_empty())
+            {
+                let _ = event_tx.send(
+                    SessionEvent::new(&ctx.session_id, 0, SessionEventKind::UserMessage)
+                        .text(prompt),
+                );
+            }
             let result = match ctx.agent.runtime {
                 agenta_protocol::RuntimeKind::Fake => {
                     fake::run(ctx.clone(), cmd_rx, event_tx.clone()).await
