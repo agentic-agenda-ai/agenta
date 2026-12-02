@@ -278,6 +278,9 @@ pub async fn run(
             RuntimeCommand::Steer { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("只有 Codex 会话支持追加消息")));
             }
+            RuntimeCommand::ConfigureAcpModel { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!("只有 ACP 会话支持此模型配置")));
+            }
             RuntimeCommand::Approve {
                 approval_id,
                 decision,

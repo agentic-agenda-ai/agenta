@@ -24,7 +24,11 @@ export function ConversationFiles({ session }: { session: Session }) {
   );
 }
 
-function ConversationFilesDialog({ session, close }: { session: Session; close: () => void }) {
+export function ConversationFilesDialog({ session, close, onReference }: {
+  session: Session;
+  close: () => void;
+  onReference?: (path: string) => void;
+}) {
   const { toast } = useApp();
   const [parts, setParts] = useState<string[]>([]);
   const [entries, setEntries] = useState<Array<{ name: string; directory: boolean }> | null>(null);
@@ -50,7 +54,7 @@ function ConversationFilesDialog({ session, close }: { session: Session; close: 
   }
 
   return (
-    <Modal title={t("文件")} onClose={close} width={460}>
+    <Modal title={t(onReference ? "引用会话文件" : "文件")} onClose={close} width={460}>
       <div className="conversation-files-location">
         {parts.length > 0 ? (
           <button type="button" className="ghost-button" onClick={() => setParts(parts.slice(0, -1))}>
@@ -58,14 +62,15 @@ function ConversationFilesDialog({ session, close }: { session: Session; close: 
           </button>
         ) : null}
         <span title={directory}>{directory || t("当前对话目录")}</span>
-        <button type="button" className="ghost-button" onClick={() => openPath(directory)}>
+        {!onReference ? <button type="button" className="ghost-button" onClick={() => openPath(directory)}>
           {t("在 Finder 中打开")}
-        </button>
+        </button> : null}
       </div>
       <div className="conversation-file-list" aria-busy={!entries && !error}>
         {entries?.map(({ name, directory: folder }) => (
           <button className="conversation-file-row" key={name} type="button" onClick={() => {
             if (folder) setParts([...parts, name]);
+            else if (onReference) onReference([...parts, name].join("/"));
             else openPath([...parts, name].join("/"));
           }}>
             <span className="side-icon" data-icon={folder ? "folder" : "tasks"} aria-hidden="true" />

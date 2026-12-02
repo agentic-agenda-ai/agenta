@@ -79,6 +79,21 @@
   padding: 0;
 }
 
+.composer-palette__section {
+  padding: 0.45rem 0.65rem 0.15rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 620;
+}
+
+.composer-palette__note {
+  margin: 0;
+  padding: 0.4rem 0.8rem;
+  border-block-start: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
 .composer-palette__option {
   position: relative;
   display: flex;

@@ -71,7 +71,7 @@
   cursor: default;
 }
 
-.composer-runtime {
+.composer-setting.composer-runtime {
   color: var(--muted);
   font-size: 0.82rem;
   padding-inline: 3px;

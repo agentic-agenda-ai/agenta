@@ -22,6 +22,13 @@ struct SteerMessageParams {
     expected_turn_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigureAcpModelParams {
+    session_id: String,
+    model_id: String,
+}
+
 pub async fn dispatch(
     state: &AppState,
     method: &str,
@@ -209,6 +216,19 @@ pub async fn dispatch(
                 session: session.clone(),
             });
             to_value(session)
+        }
+        "session.configureAcpModel" => {
+            let params: ConfigureAcpModelParams = parse(params)?;
+            let state = state.clone();
+            // Persist a native change even if the caller disconnects while it is in flight.
+            let session = tokio::spawn(async move { configure_acp_model(&state, params).await })
+                .await
+                .map_err(internal)??;
+            to_value(session)
+        }
+        "session.runtimeActive" => {
+            let params: SessionIdParams = parse(params)?;
+            Ok(json!(state.runtime_manager.is_running(&params.session_id).await))
         }
         "session.send" => {
             let params: SendMessageParams = parse(params)?;
@@ -1493,6 +1513,61 @@ async fn validate_codex_options(
     Ok(())
 }
 
+async fn configure_acp_model(
+    state: &AppState,
+    params: ConfigureAcpModelParams,
+) -> Result<Session, RpcError> {
+    // Keep provider requests and their writes ordered while events continue to persist.
+    let _model_update = state.acp_model_updates.lock().await;
+    let previous = state
+        .store
+        .get_session(&params.session_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("会话不存在"))?;
+    if !matches!(
+        previous.runtime,
+        RuntimeKind::Dsh | RuntimeKind::Antigravity
+    ) {
+        return Err(conflict("只有 ACP 会话支持此模型配置"));
+    }
+    if previous.native_session_id.is_none() || !state.runtime_manager.is_running(&previous.id).await
+    {
+        return Err(conflict("ACP 会话当前未运行"));
+    }
+    if !matches!(
+        previous.status,
+        SessionStatus::WaitingInput | SessionStatus::Interrupted
+    ) {
+        return Err(conflict("ACP 会话正忙，无法切换模型"));
+    }
+    state
+        .runtime_manager
+        .configure_acp_model(&previous.id, params.model_id.clone())
+        .await
+        .map_err(conflict)?;
+
+    let _update = state.session_updates.lock().await;
+    let mut session = state
+        .store
+        .get_session(&previous.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("会话不存在"))?;
+    if session.runtime != previous.runtime
+        || session.native_session_id != previous.native_session_id
+    {
+        return Err(conflict("ACP 会话已变更"));
+    }
+    session.model = params.model_id;
+    session.updated_at = Utc::now();
+    state.store.save_session(&session).await.map_err(internal)?;
+    state.broadcast(ServerEvent::SessionUpserted {
+        session: session.clone(),
+    });
+    Ok(session)
+}
+
 pub(crate) async fn create_session(
     state: &AppState,
     params: CreateSessionParams,
@@ -1573,6 +1648,8 @@ pub(crate) async fn create_session(
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("Agent 不存在"))?;
+    let require_acp_model = params.model_override.is_some()
+        && matches!(agent.runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
     if let Some(model) = params.model_override.filter(|model| model != &agent.model) {
         let runtimes = state.runtimes.read().await;
         let model = runtimes
@@ -1712,6 +1789,7 @@ pub(crate) async fn create_session(
         send_initial_prompt: true,
         initial_prompt: params.initial_prompt,
         initial_attachments: staged.clone(),
+        require_acp_model,
         codex_options: params.codex_options,
     };
     if let Err(error) = state.runtime_manager.start(context).await {
@@ -1940,6 +2018,7 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
             send_initial_prompt: false,
             initial_prompt: None,
             initial_attachments: Vec::new(),
+            require_acp_model: false,
             codex_options: session.codex_options.clone(),
         })
         .await

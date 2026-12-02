@@ -23,6 +23,7 @@ async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<SessionEven
         runtime_manager: RuntimeManager::new(events, home.join("runtimes/codex")),
         worktrees: WorktreeManager::new(&home),
         session_updates: Default::default(),
+        acp_model_updates: Default::default(),
         broadcast_tx: broadcast::channel(32).0,
         sources: Default::default(),
         lark_setup: Default::default(),
@@ -236,6 +237,51 @@ async fn wait_for_input(
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn configure_acp_model_does_not_reopen_a_saved_session() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = launch(
+        &state,
+        json!({"agentId": group.lead_agent_id, "groupId": group.id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap();
+    let _ = wait_for_input(&mut updates, &session.id).await;
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    {
+        let _update = state.session_updates.lock().await;
+        let mut saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+        saved.runtime = RuntimeKind::Dsh;
+        saved.native_session_id = Some("saved-native-session".into());
+        state.store.save_session(&saved).await.unwrap();
+    }
+
+    let result = {
+        let _update = state.session_updates.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            dispatch(
+                &state,
+                "session.configureAcpModel",
+                Some(json!({"sessionId": session.id, "modelId": "other"})),
+            ),
+        )
+        .await
+        .expect("Model validation should run while unrelated session updates hold the lock")
+        .unwrap_err()
+    };
+    assert_eq!(result.code, -32009);
+    assert!(result.message.contains("未运行"));
+    assert!(!state.runtime_manager.is_running(&session.id).await);
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.model, session.model);
+    consumer.abort();
+    cleanup(state).await;
 }
 
 #[tokio::test]

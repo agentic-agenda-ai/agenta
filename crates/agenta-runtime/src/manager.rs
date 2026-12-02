@@ -30,6 +30,8 @@ pub struct RuntimeContext {
     /// prompt when `send_initial_prompt` is true.
     pub initial_prompt: Option<String>,
     pub initial_attachments: Vec<RuntimeAttachment>,
+    /// An explicit ACP model override must be accepted before the first prompt.
+    pub require_acp_model: bool,
     pub codex_options: Option<CodexTurnOptions>,
 }
 
@@ -52,6 +54,10 @@ pub enum RuntimeCommand {
         text: String,
         attachments: Vec<RuntimeAttachment>,
         reply: oneshot::Sender<Result<serde_json::Value>>,
+    },
+    ConfigureAcpModel {
+        model_id: String,
+        reply: oneshot::Sender<Result<()>>,
     },
     Interrupt,
     Approve {
@@ -196,6 +202,18 @@ impl RuntimeManager {
             },
         )
         .await
+    }
+
+    pub async fn configure_acp_model(&self, session_id: &str, model_id: String) -> Result<()> {
+        let (reply, acknowledgement) = oneshot::channel();
+        self.command(
+            session_id,
+            RuntimeCommand::ConfigureAcpModel { model_id, reply },
+        )
+        .await?;
+        acknowledgement
+            .await
+            .map_err(|_| anyhow!("会话已结束，未收到 ACP 模型变更的确认"))?
     }
 
     pub async fn stop(&self, session_id: &str) -> Result<()> {

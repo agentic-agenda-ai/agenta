@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { Fragment, useLayoutEffect, useRef, type ReactNode } from "react";
 import { t } from "../lib/i18n";
 import "./ComposerPalette.css";
 
@@ -7,8 +7,10 @@ export type ComposerPaletteItem = {
   title: string;
   command?: string;
   description?: string;
+  section?: string;
+  disabledReason?: string;
   detail?: string;
-  icon?: "chat" | "review" | "fast" | "plan" | "model" | "reasoning" | "status" | "compact" | "command";
+  icon?: "chat" | "review" | "fast" | "plan" | "model" | "reasoning" | "status" | "compact" | "command" | "attachment";
   submenu?: boolean;
   checked?: boolean;
   disabled?: boolean;
@@ -24,9 +26,10 @@ const iconSymbols = {
   status: "◉",
   compact: "›‹",
   command: ">_",
+  attachment: "+",
 } satisfies Record<NonNullable<ComposerPaletteItem["icon"]>, string>;
 
-export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHover, onBack, search, emptyLabel }: {
+export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHover, onBack, search, emptyLabel, note }: {
   id: string;
   title: string;
   items: ComposerPaletteItem[];
@@ -36,6 +39,7 @@ export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHov
   onBack?: () => void;
   search?: ReactNode;
   emptyLabel?: string;
+  note?: string;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const activeOption = useRef<HTMLButtonElement>(null);
@@ -73,14 +77,19 @@ export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHov
           const optionId = `${id}-option-${index}`;
           const active = activeIndex === index;
           const command = item.command === item.title ? undefined : item.command;
+          const description = item.disabledReason ?? item.description;
           const descriptionIds = [
-            item.description && `${optionId}-description`,
+            description && `${optionId}-description`,
             item.detail && `${optionId}-detail`,
             item.checked && `${optionId}-current`,
           ].filter(Boolean).join(" ");
 
           return (
-            <button key={item.id} ref={active ? activeOption : undefined} type="button" role="option"
+            <Fragment key={item.id}>
+              {item.section && item.section !== items[index - 1]?.section ? (
+                <div className="composer-palette__section" role="presentation">{item.section}</div>
+              ) : null}
+            <button ref={active ? activeOption : undefined} type="button" role="option"
               className="composer-palette__option" tabIndex={-1} id={optionId}
               aria-selected={active} aria-disabled={item.disabled || undefined}
               aria-haspopup={item.submenu ? "listbox" : undefined}
@@ -99,9 +108,9 @@ export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHov
                   <span className="composer-palette__title" title={item.title}>{item.title}</span>
                   {command ? <code className="composer-palette__command" title={command}>{command}</code> : null}
                 </span>
-                {item.description ? (
-                  <span id={`${optionId}-description`} className="composer-palette__description" title={item.description}>
-                    {item.description}
+                {description ? (
+                  <span id={`${optionId}-description`} className="composer-palette__description" title={description}>
+                    {description}
                   </span>
                 ) : null}
               </span>
@@ -116,12 +125,14 @@ export function ComposerPalette({ id, title, items, activeIndex, onSelect, onHov
               ) : null}
               {item.submenu ? <span className="composer-palette__chevron" aria-hidden="true" /> : null}
             </button>
+            </Fragment>
           );
         })}
       </div>
       <p id={emptyId} className="composer-palette__empty" role="status">
         {items.length === 0 ? emptyLabel ?? t("暂无可选项") : null}
       </p>
+      {note ? <p className="composer-palette__note">{note}</p> : null}
     </div>
   );
 }

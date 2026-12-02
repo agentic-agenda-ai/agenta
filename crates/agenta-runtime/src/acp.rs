@@ -590,7 +590,24 @@ fn flatten_options(option: &Value) -> Vec<Value> {
 }
 
 fn is_model_option(option: &Value) -> bool {
-    option["category"] == "model" || option["id"] == "model"
+    match option["category"].as_str() {
+        Some(category) => category == "model",
+        None => option["id"] == "model",
+    }
+}
+
+fn model_select(options: &[Value]) -> Option<&Value> {
+    options.iter().find(|option| {
+        is_model_option(option)
+            && option["id"].as_str().is_some_and(|id| !id.is_empty())
+            && option.get("type").is_none_or(|kind| kind == "select")
+    })
+}
+
+fn has_config_choice(option: &Value, value: &str) -> bool {
+    flatten_options(option)
+        .iter()
+        .any(|entry| entry["value"].as_str() == Some(value))
 }
 
 fn is_effort_option(option: &Value) -> bool {
@@ -736,15 +753,37 @@ fn available_commands(update: &Value) -> Option<Map<String, Value>> {
     Some(Map::from_iter([("commands".into(), json!(commands))]))
 }
 
-fn composer_update(kind: &str, update: &Value, runtime: RuntimeKind) -> Option<Map<String, Value>> {
-    match kind {
+struct AcpComposerUpdate {
+    data: Map<String, Value>,
+    config_options: Option<Vec<Value>>,
+}
+
+impl AcpComposerUpdate {
+    fn from_state(state: &Value, runtime: RuntimeKind) -> Self {
+        Self {
+            data: session_composer_data(state, runtime),
+            config_options: state["configOptions"].as_array().cloned(),
+        }
+    }
+}
+
+fn composer_update(kind: &str, update: &Value, runtime: RuntimeKind) -> Option<AcpComposerUpdate> {
+    if kind == "config_option_update" {
+        let update = AcpComposerUpdate::from_state(update, runtime);
+        return (update.config_options.is_some() || !update.data.is_empty()).then_some(update);
+    }
+    let data = match kind {
         "available_commands_update" => available_commands(update),
-        "config_option_update" | "session_info_update" | "current_model_update" => {
+        "session_info_update" | "current_model_update" => {
             let data = session_composer_data(update, runtime);
             (!data.is_empty()).then_some(data)
         }
         _ => None,
-    }
+    }?;
+    Some(AcpComposerUpdate {
+        data,
+        config_options: None,
+    })
 }
 
 fn attachment_uri(path: &Path) -> Option<String> {
@@ -855,7 +894,8 @@ struct AcpClient {
     session_id: Option<String>,
     capabilities: AcpCapabilities,
     composer: Map<String, Value>,
-    setup_composer_updates: Vec<(String, Map<String, Value>)>,
+    config_options: Vec<Value>,
+    setup_composer_updates: Vec<(String, AcpComposerUpdate)>,
     pending_prompt_id: Option<u64>,
     pending_permissions: HashMap<String, PendingPermission>,
     started_tools: HashSet<String>,
@@ -872,8 +912,34 @@ impl AcpClient {
         &mut self,
         tx: &mpsc::UnboundedSender<SessionEvent>,
         session_id: &str,
-        mut data: Map<String, Value>,
+        update: AcpComposerUpdate,
     ) {
+        let AcpComposerUpdate {
+            mut data,
+            config_options,
+        } = update;
+        if let Some(options) = config_options {
+            let model = model_select(&options);
+            let choices: Vec<_> = model
+                .into_iter()
+                .flat_map(flatten_options)
+                .filter_map(|entry| {
+                    let id = entry["value"].as_str()?;
+                    let name = entry["name"].as_str().unwrap_or(id);
+                    let mut choice = json!({"id": id, "name": name});
+                    if let Some(description) = entry["description"].as_str() {
+                        choice["description"] = json!(description);
+                    }
+                    Some(choice)
+                })
+                .collect();
+            data.insert("modelChoices".into(), json!(choices));
+            data.insert(
+                "modelChoiceId".into(),
+                json!(model.and_then(|option| option["currentValue"].as_str())),
+            );
+            self.config_options = options;
+        }
         if let Some(model) = data.get("model") {
             if self.composer.get("model") != Some(model) {
                 // A provider reported for a different model can be stale.
@@ -958,6 +1024,68 @@ impl AcpClient {
             }
             self.handle_message(message, tx, ctx).await?;
         }
+    }
+
+    async fn set_config_option(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        config_id: &str,
+        value: &str,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        ctx: &RuntimeContext,
+    ) -> Result<AcpComposerUpdate> {
+        let session_id = self
+            .session_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("ACP session 尚未创建"))?;
+        let state = self
+            .request_until(
+                msg_rx,
+                "session/set_config_option",
+                json!({"sessionId": session_id, "configId": config_id, "value": value}),
+                tx,
+                ctx,
+            )
+            .await?;
+        Ok(AcpComposerUpdate::from_state(&state, ctx.agent.runtime))
+    }
+
+    async fn configure_model(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        model_id: &str,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        // Apply notifications already queued ahead of this request.
+        for _ in 0..msg_rx.len() {
+            let Ok(message) = msg_rx.try_recv() else {
+                break;
+            };
+            self.handle_message(message, tx, ctx).await?;
+        }
+        anyhow::ensure!(
+            self.pending_prompt_id.is_none() && self.pending_permissions.is_empty(),
+            "ACP 会话正忙，无法切换模型"
+        );
+        let option = model_select(&self.config_options)
+            .filter(|option| has_config_choice(option, model_id))
+            .ok_or_else(|| anyhow!("ACP 会话没有提供所选模型"))?;
+        let config_id = option["id"].as_str().unwrap_or_default().to_owned();
+        let update = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.set_config_option(msg_rx, &config_id, model_id, tx, ctx),
+        )
+        .await
+        .context("等待 ACP 模型变更确认超时")??;
+        let accepted = update
+            .config_options
+            .as_deref()
+            .and_then(model_select)
+            .is_some_and(|option| option["id"] == config_id && option["currentValue"] == model_id);
+        self.publish_composer(tx, &ctx.session_id, update);
+        anyhow::ensure!(accepted, "ACP 未确认所选模型");
+        Ok(())
     }
 
     async fn handle_message(
@@ -1702,47 +1830,43 @@ async fn open_new_acp_session(
 async fn configure_session(
     client: &mut AcpClient,
     msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-    config_options: &[Value],
     tx: &mpsc::UnboundedSender<SessionEvent>,
     ctx: &RuntimeContext,
 ) -> Result<()> {
-    let session_id = client
-        .session_id
-        .clone()
-        .ok_or_else(|| anyhow!("ACP session 尚未创建"))?;
-    for option in config_options {
+    for option in client.config_options.clone() {
         let id = option.get("id").and_then(Value::as_str).unwrap_or("");
-        let wanted = if is_model_option(option) {
+        let is_model = is_model_option(&option);
+        let wanted = if is_model {
+            if ctx.require_acp_model {
+                continue;
+            }
             ctx.agent.model.as_str()
-        } else if is_effort_option(option) {
+        } else if is_effort_option(&option) {
             effort_name(ctx.agent.effort)
         } else {
             continue;
         };
-        let Some(value) = choose_option(option, wanted) else {
+        // Reapply persisted native model IDs exactly, even if an earlier
+        // choice would match a legacy alias.
+        let value = if is_model && has_config_choice(&option, wanted) {
+            Some(wanted.to_owned())
+        } else {
+            choose_option(&option, wanted)
+        };
+        let Some(value) = value else {
             tracing::debug!(id, wanted, "ACP config option has no matching value");
             continue;
         };
-        let result = client
-            .request_until(
-                msg_rx,
-                "session/set_config_option",
-                json!({
-                    "sessionId": session_id,
-                    "configId": id,
-                    "value": value
-                }),
-                tx,
-                ctx,
-            )
-            .await;
-        match result {
-            Ok(state) => {
-                let data = session_composer_data(&state, ctx.agent.runtime);
-                client.publish_composer(tx, &ctx.session_id, data);
-            }
+        match client.set_config_option(msg_rx, id, &value, tx, ctx).await {
+            Ok(update) => client.publish_composer(tx, &ctx.session_id, update),
             Err(error) => tracing::warn!(%error, id, "failed to set ACP config option"),
         }
+    }
+    if ctx.require_acp_model {
+        client
+            .configure_model(msg_rx, &ctx.agent.model, tx, ctx)
+            .await
+            .context("ACP 会话无法使用指定模型，未发送初始消息")?;
     }
     Ok(())
 }
@@ -1893,6 +2017,7 @@ pub async fn run(
         session_id: None,
         capabilities: AcpCapabilities::default(),
         composer: Map::new(),
+        config_options: Vec::new(),
         setup_composer_updates: Vec::new(),
         pending_prompt_id: None,
         pending_permissions: HashMap::new(),
@@ -1993,27 +2118,28 @@ pub async fn run(
         return Err(anyhow!("ACP 没有返回 session id"));
     }
     emit(&tx, native_session_event(&session_id, &acp_session_id));
-    let mut data = session_composer_data(&session_result, ctx.agent.runtime);
-    data.insert("images".into(), json!(capabilities.images));
-    data.insert(
+    let mut update = AcpComposerUpdate::from_state(&session_result, ctx.agent.runtime);
+    let has_setup_config = update.config_options.is_some();
+    // The replayed timeline may contain model choices from an earlier process.
+    update.config_options.get_or_insert_with(Vec::new);
+    update
+        .data
+        .insert("images".into(), json!(capabilities.images));
+    update.data.insert(
         "embeddedContext".into(),
         json!(capabilities.embedded_context),
     );
-    data.insert("commands".into(), json!([]));
-    client.publish_composer(&tx, &session_id, data);
-    for (native_id, data) in std::mem::take(&mut client.setup_composer_updates) {
-        if native_id == acp_session_id {
-            client.publish_composer(&tx, &session_id, data);
+    update.data.insert("commands".into(), json!([]));
+    client.publish_composer(&tx, &session_id, update);
+    for (native_id, update) in std::mem::take(&mut client.setup_composer_updates) {
+        // The setup response is newer than notifications buffered before it.
+        if native_id == acp_session_id && !(has_setup_config && update.config_options.is_some()) {
+            client.publish_composer(&tx, &session_id, update);
         }
     }
     client.session_id = Some(acp_session_id);
     client.capabilities = capabilities;
-    let config_options = session_result
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    configure_session(&mut client, &mut msg_rx, &config_options, &tx, &ctx).await?;
+    configure_session(&mut client, &mut msg_rx, &tx, &ctx).await?;
 
     emit(&tx, status_event(&session_id, SessionStatus::Running));
 
@@ -2068,6 +2194,10 @@ pub async fn run(
                     }
                     RuntimeCommand::Steer { reply, .. } => {
                         let _ = reply.send(Err(anyhow!("只有 Codex 会话支持追加消息")));
+                    }
+                    RuntimeCommand::ConfigureAcpModel { model_id, reply } => {
+                        let result = client.configure_model(&mut msg_rx, &model_id, &tx, &ctx).await;
+                        let _ = reply.send(result);
                     }
                     RuntimeCommand::Interrupt => {
                         if let Err(error) = client.interrupt(&tx, &ctx).await {
@@ -2147,6 +2277,7 @@ mod tests {
             send_initial_prompt: true,
             initial_prompt: None,
             initial_attachments: Vec::new(),
+            require_acp_model: false,
             codex_options: None,
         }
     }
@@ -2188,7 +2319,7 @@ mod tests {
                 &model_update,
                 RuntimeKind::Antigravity
             )
-            .map(Value::Object),
+            .map(|update| Value::Object(update.data)),
             Some(json!({"model": "other-model", "modelProvider": "reported"}))
         );
     }
@@ -2363,7 +2494,7 @@ done
                 }
             }
             assert_eq!(composer, vec![
-                json!({"model": "native-model", "modelProvider": "reported-provider", "commands": [], "images": true, "embeddedContext": true}),
+                json!({"model": "native-model", "modelProvider": "reported-provider", "commands": [], "images": true, "embeddedContext": true, "modelChoices": [], "modelChoiceId": null}),
                 json!({"commands": [
                     {"name": "review", "description": "Review changes", "inputHint": "change range"},
                     {"name": "compact", "description": "Compact context"}
@@ -2382,11 +2513,198 @@ done
                 }
                 if let Some(data) = event.data.as_ref().and_then(|data| data.get("composer")) {
                     cleared |= data["commands"] == json!([]);
-                    config_updated |= data == &json!({"model": "new-model", "modelProvider": null, "effort": "medium"});
+                    config_updated |= data == &json!({"model": "new-model", "modelProvider": null, "effort": "medium", "modelChoiceId": "new-model"});
                 }
             }
             Err(anyhow!("ACP fixture exited before completing the prompt"))
         }).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn composer_reapplies_and_changes_exact_native_model_ids() -> Result<()> {
+        let model_id = r#"["provider-key","org/second"]"#;
+        let mut launch = AcpLaunch::shell(
+            "ACP model fixture",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/load"'*'"sessionId":"native"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$INITIAL_CONFIG"
+            ;;
+        *'"method":"session/set_config_option"'*'"configId":"model-selector"'*'"sessionId":"native"'*'"value":"default"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$DEFAULT_CONFIG"
+            ;;
+        *'"method":"session/set_config_option"'*'"configId":"model-selector"'*'"sessionId":"native"'*'"value":"rejected"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"native rejected"}}\n' "$id"
+            ;;
+        *'"method":"session/set_config_option"'*'"configId":"model-selector"'*'"sessionId":"native"'*'"value":"default-fast"'*)
+            if [ "$id" = 3 ]; then exit 1; fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$DEFAULT_CONFIG"
+            ;;
+        *'"method":"session/set_config_option"'*'"configId":"model-selector"'*'"sessionId":"native"'*'"value":"[\"provider-key\",\"org/second\"]"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$SELECTED_CONFIG"
+            ;;
+        *'"method":"session/prompt"'*)
+            prompt_id=$id
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"config_option_update","configOptions":[]}}}'
+            ;;
+        *'"method":"session/cancel"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$prompt_id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let mut models = json!({
+            "id": "model-selector", "category": "model", "type": "select", "currentValue": "default-fast",
+            "options": [{"group": "models", "name": "Models", "options": [
+                {"value": "default-fast", "name": "Fast"},
+                {"value": "default", "name": "Default"},
+                {"value": model_id, "name": "Second", "description": "Provider-qualified"},
+                {"value": "rejected", "name": "Rejected"}
+            ]}]
+        });
+        let mode = json!({
+            "id": "tool-mode", "category": "mode", "type": "select", "currentValue": "ask",
+            "options": [{"value": "allow", "name": "Allow"}]
+        });
+        launch
+            .env
+            .push(("INITIAL_CONFIG".into(), json!([models, mode]).to_string()));
+        models["currentValue"] = json!("default");
+        launch
+            .env
+            .push(("DEFAULT_CONFIG".into(), json!([models, mode]).to_string()));
+        models["currentValue"] = json!(model_id);
+        launch
+            .env
+            .push(("SELECTED_CONFIG".into(), json!([models]).to_string()));
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.agent.runtime = RuntimeKind::Dsh;
+        ctx.agent.model = "default".into();
+        ctx.send_initial_prompt = false;
+        ctx.resume_session_id = Some("native".into());
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut choices = Value::Null;
+            let mut current = Value::Null;
+            while let Some(event) = events.recv().await {
+                if let Some(composer) = event.data.as_ref().and_then(|data| data.get("composer")) {
+                    if let Some(value) = composer.get("modelChoices") {
+                        choices = value.clone();
+                    }
+                    current = composer["modelChoiceId"].clone();
+                }
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            assert_eq!(current, "default");
+            assert_eq!(choices, json!([
+                {"id": "default-fast", "name": "Fast"},
+                {"id": "default", "name": "Default"},
+                {"id": model_id, "name": "Second", "description": "Provider-qualified"},
+                {"id": "rejected", "name": "Rejected"}
+            ]));
+            let configure = |model_id: &str| {
+                let model_id = model_id.to_owned();
+                let cmd_tx = &cmd_tx;
+                async move {
+                    let (reply, ack) = tokio::sync::oneshot::channel();
+                    cmd_tx.send(RuntimeCommand::ConfigureAcpModel { model_id, reply }).await?;
+                    ack.await?
+                }
+            };
+            for invalid in ["org/second", "allow"] {
+                assert!(configure(invalid).await.unwrap_err().to_string().contains("没有提供"));
+            }
+            assert!(configure("rejected").await.unwrap_err().to_string().contains("native rejected"));
+            assert!(configure("default-fast").await.unwrap_err().to_string().contains("未确认"));
+            assert!(events.try_recv().is_err());
+            configure(model_id).await?;
+            let selected = events.recv().await.unwrap().data.unwrap();
+            assert_eq!(selected["composer"], json!({
+                "model": "org/second", "modelProvider": "provider-key", "modelChoiceId": model_id
+            }));
+            cmd_tx.send(RuntimeCommand::Send {
+                text: "Prompt".into(), attachments: Vec::new(), codex_options: None,
+            }).await?;
+            while let Some(event) = events.recv().await {
+                if let Some(composer) = event.data.as_ref().and_then(|data| data.get("composer")) {
+                    assert_eq!(composer, &json!({"modelChoices": [], "modelChoiceId": null}));
+                    break;
+                }
+            }
+            assert!(configure(model_id).await.unwrap_err().to_string().contains("正忙"));
+            cmd_tx.send(RuntimeCommand::Interrupt).await?;
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("interrupted") {
+                    break;
+                }
+            }
+            assert!(configure(model_id).await.unwrap_err().to_string().contains("没有提供"));
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<(), anyhow::Error>(())
+        }).await?
+    }
+
+    #[tokio::test]
+    async fn explicit_acp_model_must_be_accepted_before_initial_prompt() -> Result<()> {
+        for (model, error) in [("gemini", "没有提供"), ("gemini-pro", "native rejected")] {
+            let launch = AcpLaunch::shell(
+                "ACP draft fixture",
+                r#"
+while IFS= read -r request; do
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+            ;;
+        *'"method":"session/new"'*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"native","configOptions":[{"id":"model","type":"select","currentValue":"lite","options":[{"value":"lite","name":"Lite"},{"value":"gemini-pro","name":"Pro"}]}]}}'
+            ;;
+        *'"method":"session/set_config_option"'*'"value":"gemini-pro"'*)
+            printf '%s\n' \
+                '{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"native rejected"}}'
+            ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+            );
+            let mut ctx = composer_context(std::env::temp_dir());
+            ctx.agent.model = model.into();
+            ctx.initial_prompt = Some("Run this with the selected model".into());
+            ctx.require_acp_model = true;
+            let (_cmd_tx, cmd_rx) = mpsc::channel(1);
+            let (event_tx, mut events) = mpsc::unbounded_channel();
+
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), run(ctx, cmd_rx, event_tx, launch))
+                    .await?;
+            let failure = format!("{:#}", result.unwrap_err());
+            assert!(
+                failure.contains("未发送初始消息") && failure.contains(error),
+                "{failure}"
+            );
+            while let Ok(event) = events.try_recv() {
+                assert_ne!(event.kind, SessionEventKind::TurnStarted);
+            }
+        }
         Ok(())
     }
 

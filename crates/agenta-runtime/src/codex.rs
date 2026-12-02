@@ -1688,6 +1688,9 @@ pub async fn run(
                         }
                         client.steer(&session_id, expected_turn_id, &text, &attachments, reply).await;
                     }
+                    RuntimeCommand::ConfigureAcpModel { reply, .. } => {
+                        let _ = reply.send(Err(anyhow!("只有 ACP 会话支持此模型配置")));
+                    }
                     RuntimeCommand::Interrupt => {
                         if let Err(error) = client.interrupt(&tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));
@@ -1767,6 +1770,7 @@ mod composer_tests {
             send_initial_prompt: true,
             initial_prompt: None,
             initial_attachments: Vec::new(),
+            require_acp_model: false,
             codex_options: None,
         }
     }
