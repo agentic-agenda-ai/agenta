@@ -180,6 +180,27 @@ pub async fn dispatch(
             let session = create_session(state, params).await?;
             to_value(session)
         }
+        "session.configureCodex" => {
+            let params: ConfigureCodexParams = parse(params)?;
+            let _update = state.session_updates.lock().await;
+            let mut session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            if session.status == SessionStatus::Archived {
+                return Err(conflict("会话已归档"));
+            }
+            validate_codex_options(state, session.runtime, &session.model, &params.options).await?;
+            session.codex_options = Some(params.options);
+            session.updated_at = Utc::now();
+            state.store.save_session(&session).await.map_err(internal)?;
+            state.broadcast(ServerEvent::SessionUpserted {
+                session: session.clone(),
+            });
+            to_value(session)
+        }
         "session.send" => {
             let params: SendMessageParams = parse(params)?;
             let session = state
@@ -203,7 +224,12 @@ pub async fn dispatch(
                 ensure_runtime_started(state, &session).await?;
                 state
                     .runtime_manager
-                    .send(&session.id, params.text, staged.clone())
+                    .send(
+                        &session.id,
+                        params.text,
+                        staged.clone(),
+                        session.codex_options.clone(),
+                    )
                     .await
                     .map_err(internal)
             }
@@ -1335,12 +1361,85 @@ pub async fn dispatch(
             to_value(runtime.models.clone())
         }
         "runtime.codexCommands" => to_value(agenta_runtime::codex::composer_commands(true)),
+        "runtime.codexReviewBranches" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ReviewScope {
+                session_id: Option<String>,
+                workspace_id: Option<String>,
+            }
+            let scope: ReviewScope = parse(params)?;
+            let cwd = match (scope.session_id.as_deref(), scope.workspace_id.as_deref()) {
+                (Some(id), None) => {
+                    let session = state
+                        .store
+                        .get_session(id)
+                        .await
+                        .map_err(internal)?
+                        .filter(|session| session.runtime == RuntimeKind::Codex)
+                        .ok_or_else(|| not_found("Codex 会话不存在"))?;
+                    session
+                        .worktree_path
+                        .ok_or_else(|| invalid_params("会话没有工作目录"))?
+                }
+                (None, Some(id)) => {
+                    state
+                        .store
+                        .get_workspace(id)
+                        .await
+                        .map_err(internal)?
+                        .filter(|workspace| workspace.kind == WorkspaceKind::Repo)
+                        .ok_or_else(|| not_found("Git 工作区不存在"))?
+                        .path
+                }
+                _ => return Err(invalid_params("请选择一个 Git 工作区")),
+            };
+            to_value(
+                agenta_runtime::codex::review_branches(&cwd)
+                    .await
+                    .map_err(invalid_params)?,
+            )
+        }
         other => Err(RpcError {
             code: -32601,
             message: format!("未知方法：{other}"),
             data: None,
         }),
     }
+}
+
+async fn validate_codex_options(
+    state: &AppState,
+    runtime: RuntimeKind,
+    current_model: &str,
+    options: &CodexTurnOptions,
+) -> Result<(), RpcError> {
+    if runtime != RuntimeKind::Codex {
+        return Err(invalid_params("这些会话设置需要 Codex 运行时"));
+    }
+    let requested_model = options.model.as_deref().unwrap_or(current_model);
+    let runtimes = state.runtimes.read().await;
+    let catalog_entry = runtimes
+        .iter()
+        .find(|runtime| runtime.kind == RuntimeKind::Codex)
+        .and_then(|runtime| {
+            runtime
+                .models
+                .iter()
+                .find(|entry| entry.id == requested_model)
+        });
+    if requested_model != current_model && catalog_entry.is_none() {
+        return Err(invalid_params("当前运行时没有这个模型"));
+    }
+    if let Some(effort) = options.reasoning_effort.as_deref() {
+        if !catalog_entry.is_some_and(|model| model.efforts.iter().any(|level| level == effort)) {
+            return Err(invalid_params("这个模型不支持所选思考强度"));
+        }
+    }
+    if options.fast == Some(true) && !catalog_entry.is_some_and(|model| model.codex_fast) {
+        return Err(invalid_params("这个模型没有提供快速模式"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn create_session(
@@ -1442,6 +1541,12 @@ pub(crate) async fn create_session(
             }
         }
     }
+    if let Some(options) = params.codex_options.as_ref() {
+        validate_codex_options(state, agent.runtime, &agent.model, options).await?;
+        if let Some(model) = options.model.as_ref() {
+            agent.model.clone_from(model);
+        }
+    }
     let membership = membership(agent_id);
     let membership_id = membership.map(|membership| membership.id.clone());
     merge_skill_grants(&mut agent, group.as_ref(), membership);
@@ -1520,6 +1625,7 @@ pub(crate) async fn create_session(
         runtime: agent.runtime,
         model: agent.model.clone(),
         effort: agent.effort,
+        codex_options: params.codex_options.clone(),
         status: SessionStatus::Starting,
         title,
         native_session_id: None,
@@ -1555,6 +1661,7 @@ pub(crate) async fn create_session(
         send_initial_prompt: true,
         initial_prompt: params.initial_prompt,
         initial_attachments: staged.clone(),
+        codex_options: params.codex_options,
     };
     if let Err(error) = state.runtime_manager.start(context).await {
         attachments::remove_turn(&staged).await;
@@ -1782,6 +1889,7 @@ async fn ensure_runtime_started(state: &AppState, session: &Session) -> Result<(
             send_initial_prompt: false,
             initial_prompt: None,
             initial_attachments: Vec::new(),
+            codex_options: session.codex_options.clone(),
         })
         .await
         .map_err(internal)?;

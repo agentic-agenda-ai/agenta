@@ -15,6 +15,8 @@ export type { CompleteOnboardingParams } from "./CompleteOnboardingParams";
 export type { CreateAgentParams } from "./CreateAgentParams";
 export type { CreateGroupParams } from "./CreateGroupParams";
 export type { CreateSessionParams } from "./CreateSessionParams";
+export type { CodexTurnOptions } from "./CodexTurnOptions";
+export type { ConfigureCodexParams } from "./ConfigureCodexParams";
 export type { CreateTodoParams } from "./CreateTodoParams";
 export type { DeleteAgentParams } from "./DeleteAgentParams";
 export type { DeleteGroupParams } from "./DeleteGroupParams";

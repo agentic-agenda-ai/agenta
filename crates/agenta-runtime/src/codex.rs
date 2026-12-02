@@ -3,13 +3,13 @@ use crate::manager::{
     RuntimeAttachment, RuntimeCommand, RuntimeContext,
 };
 use agenta_protocol::{
-    ApprovalKind, ApprovalOption, ApprovalRequest, Effort, SessionEvent, SessionEventKind,
-    SessionStatus,
+    ApprovalKind, ApprovalOption, ApprovalRequest, CodexTurnOptions, SessionEvent,
+    SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -54,7 +54,10 @@ impl SlashCommand {
         }
     }
 
-    fn parse(text: &str, attachments: &[RuntimeAttachment]) -> Result<Option<Self>> {
+    fn parse<'a>(
+        text: &'a str,
+        attachments: &[RuntimeAttachment],
+    ) -> Result<Option<(Self, Option<&'a str>)>> {
         let Some(slash) = text.trim_start().strip_prefix('/') else {
             return Ok(None);
         };
@@ -63,13 +66,20 @@ impl SlashCommand {
         let Some(command) = Self::ALL.into_iter().find(|command| command.name() == name) else {
             return Ok(None);
         };
-        if !attachments.is_empty() || words.next().is_some_and(|args| !args.trim().is_empty()) {
-            return Err(anyhow!("/{} 不接受参数或附件。", command.name()));
+        if !attachments.is_empty() {
+            return Err(anyhow!("/{} 不接受附件。", command.name()));
         }
-        Ok(Some(command))
+        let args = words.next().unwrap_or_default().trim();
+        let base = match (command, args) {
+            (_, "") => None,
+            (Self::Review, base) if !base.contains(char::is_whitespace) => Some(base),
+            (Self::Review, _) => return Err(anyhow!("/review 只接受一个基准分支。")),
+            (Self::Compact, _) => return Err(anyhow!("/compact 不接受参数。")),
+        };
+        Ok(Some((command, base)))
     }
 
-    fn request(self, thread_id: &str) -> (&'static str, Value) {
+    fn request(self, thread_id: &str, base: Option<&str>) -> (&'static str, Value) {
         match self {
             Self::Compact => ("thread/compact/start", json!({"threadId": thread_id})),
             Self::Review => (
@@ -77,7 +87,10 @@ impl SlashCommand {
                 json!({
                     "threadId": thread_id,
                     "delivery": "inline",
-                    "target": {"type": "uncommittedChanges"},
+                    "target": match base {
+                        Some(branch) => json!({"type": "baseBranch", "branch": branch}),
+                        None => json!({"type": "uncommittedChanges"}),
+                    },
                 }),
             ),
         }
@@ -86,7 +99,7 @@ impl SlashCommand {
     fn metadata(self) -> Value {
         let description = match self {
             Self::Compact => "压缩当前对话的上下文",
-            Self::Review => "审查工作目录中未提交的 Git 变更",
+            Self::Review => "审查未提交的 Git 变更，或与指定分支比较",
         };
         json!({"name": self.name(), "description": description})
     }
@@ -115,7 +128,7 @@ struct CodexClient {
     thread_id: Option<String>,
     turn_id: Option<String>,
     initial_turn_request: Option<u64>,
-    pending_turn_starts: HashSet<u64>,
+    pending_turn_starts: HashMap<u64, Map<String, Value>>,
     native_turn: Option<NativeTurn>,
     composer: Map<String, Value>,
     model_rerouted: bool,
@@ -130,7 +143,7 @@ impl CodexClient {
             thread_id: None,
             turn_id: None,
             initial_turn_request: None,
-            pending_turn_starts: HashSet::new(),
+            pending_turn_starts: HashMap::new(),
             native_turn: None,
             composer: Map::new(),
             model_rerouted: false,
@@ -179,11 +192,24 @@ impl CodexClient {
                 return false;
             }
             self.composer.insert(key.clone(), value.clone());
-            true
+            key != "model" || !self.model_rerouted
         });
         if !data.is_empty() {
             emit(tx, composer_event(session_id, Value::Object(data)));
         }
+    }
+
+    fn publish_reported_settings(
+        &mut self,
+        tx: &mpsc::UnboundedSender<SessionEvent>,
+        session_id: &str,
+        data: Map<String, Value>,
+    ) {
+        // The server may report actual settings before the turn/start reply.
+        for pending in self.pending_turn_starts.values_mut() {
+            pending.retain(|key, _| !data.contains_key(key));
+        }
+        self.publish_composer(tx, session_id, data);
     }
 
     async fn request(
@@ -235,7 +261,7 @@ impl CodexClient {
             if is_initial_turn {
                 self.initial_turn_request = None;
             }
-            let is_prompt = self.pending_turn_starts.remove(&id);
+            let pending_prompt = self.pending_turn_starts.remove(&id);
             let native_turn = self
                 .native_turn
                 .as_mut()
@@ -264,8 +290,14 @@ impl CodexClient {
                 if let Some(turn) = native_turn.filter(|turn| turn.command == SlashCommand::Review)
                 {
                     turn.review_turn_id = Some(turn_id.to_owned());
-                } else if is_prompt {
+                } else if let Some(fields) = pending_prompt {
                     self.turn_id = Some(turn_id.to_owned());
+                    for (pending_id, pending) in &mut self.pending_turn_starts {
+                        if *pending_id < id {
+                            pending.retain(|key, _| !fields.contains_key(key));
+                        }
+                    }
+                    self.publish_composer(tx, &ctx.session_id, fields);
                 }
             }
         }
@@ -294,7 +326,7 @@ impl CodexClient {
                 if let Some(thread) = params.get("thread").filter(|thread| {
                     self.thread_id.as_deref() == thread.get("id").and_then(Value::as_str)
                 }) {
-                    self.publish_composer(
+                    self.publish_reported_settings(
                         tx,
                         session_id,
                         thread_composer_fields(thread, &Value::Null),
@@ -303,7 +335,7 @@ impl CodexClient {
             }
             "thread/settings/updated" => {
                 if let Some(settings) = params.get("threadSettings") {
-                    self.publish_composer(
+                    self.publish_reported_settings(
                         tx,
                         session_id,
                         thread_composer_fields(settings, &Value::Null),
@@ -871,37 +903,56 @@ impl CodexClient {
         &mut self,
         text: &str,
         attachments: &[RuntimeAttachment],
+        options: Option<&CodexTurnOptions>,
         ctx: &RuntimeContext,
     ) -> Result<u64> {
         let thread_id = self
             .thread_id
             .clone()
             .ok_or_else(|| anyhow!("Codex thread 尚未创建"))?;
-        if let Some(command) = SlashCommand::parse(text, attachments)? {
+        if let Some((command, base)) = SlashCommand::parse(text, attachments)? {
             if self.turn_id.is_some()
                 || self.native_turn.is_some()
                 || !self.pending_turn_starts.is_empty()
             {
                 return Err(anyhow!("请等当前回合结束后再执行 /{}。", command.name()));
             }
-            if command == SlashCommand::Review {
-                if !is_git_worktree_root(&ctx.cwd).await {
-                    return Err(anyhow!("/review 需要在 Git 工作区根目录运行。"));
+            let base_ref = match (command, base) {
+                (SlashCommand::Review, Some(base)) => {
+                    let refs = review_branch_refs(&ctx.cwd).await?;
+                    // Pass the full ref so a tag with the same name cannot change the comparison.
+                    Some(
+                        refs.iter()
+                            .find(|reference| reference.as_str() == base)
+                            .or_else(|| {
+                                refs.iter()
+                                    .find(|reference| short_branch_name(reference) == base)
+                            })
+                            .ok_or_else(|| anyhow!("未找到基准分支：{base}"))?
+                            .clone(),
+                    )
                 }
-                let status = git_output(
-                    &ctx.cwd,
-                    &["--no-optional-locks", "status", "--porcelain=v1"],
-                )
-                .await
-                .context("/review 需要可用的 Git 工作目录")?;
-                if !status.status.success() {
-                    return Err(anyhow!("/review 需要可用的 Git 工作目录。"));
+                (SlashCommand::Review, None) => {
+                    if !is_git_worktree_root(&ctx.cwd).await {
+                        return Err(anyhow!("/review 需要在 Git 工作区根目录运行。"));
+                    }
+                    let status = git_output(
+                        &ctx.cwd,
+                        &["--no-optional-locks", "status", "--porcelain=v1"],
+                    )
+                    .await
+                    .context("/review 需要可用的 Git 工作目录")?;
+                    if !status.status.success() {
+                        return Err(anyhow!("/review 需要可用的 Git 工作目录。"));
+                    }
+                    if status.stdout.is_empty() {
+                        return Err(anyhow!("当前 Git 工作目录没有未提交的变更。"));
+                    }
+                    None
                 }
-                if status.stdout.is_empty() {
-                    return Err(anyhow!("当前 Git 工作目录没有未提交的变更。"));
-                }
-            }
-            let (method, params) = command.request(&thread_id);
+                (SlashCommand::Compact, _) => None,
+            };
+            let (method, params) = command.request(&thread_id, base_ref.as_deref());
             let request_id = self.send(method, params).await?;
             self.native_turn = Some(NativeTurn {
                 command,
@@ -913,9 +964,13 @@ impl CodexClient {
         if let Some(turn) = &self.native_turn {
             return Err(anyhow!("请等 /{} 结束后再发送消息。", turn.command.name()));
         }
-        let params = turn_start_params(&thread_id, text, attachments).await;
+        let mut params = turn_start_params(&thread_id, text, attachments).await;
+        if let Some(options) = options {
+            apply_turn_options(&mut params, options, &self.composer, ctx);
+        }
+        let fields = thread_composer_fields(&params, &Value::Null);
         let id = self.send("turn/start", params).await?;
-        self.pending_turn_starts.insert(id);
+        self.pending_turn_starts.insert(id, fields);
         Ok(id)
     }
 
@@ -981,6 +1036,53 @@ async fn is_git_worktree_root(cwd: &str) -> bool {
         .is_ok_and(|root| root == cwd)
 }
 
+async fn review_branch_refs(cwd: &str) -> Result<Vec<String>> {
+    if !is_git_worktree_root(cwd).await {
+        return Err(anyhow!("/review 需要在 Git 工作区根目录运行。"));
+    }
+    let output = git_output(
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(symref)",
+            "refs/heads/",
+            "refs/remotes/",
+        ],
+    )
+    .await
+    .context("无法读取 Git 基准分支")?;
+    if !output.status.success() {
+        return Err(anyhow!("无法读取 Git 基准分支。"));
+    }
+    Ok(output
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let (reference, symref) = std::str::from_utf8(line).ok()?.split_once('\t')?;
+            symref.is_empty().then(|| reference.to_owned())
+        })
+        .collect())
+}
+
+fn short_branch_name(reference: &str) -> &str {
+    reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/remotes/"))
+        .unwrap_or(reference)
+}
+
+/// Lists local and remote-tracking branch names at the session's Git root.
+pub async fn review_branches(cwd: &str) -> Result<Vec<String>> {
+    let mut branches: Vec<_> = review_branch_refs(cwd)
+        .await?
+        .iter()
+        .map(|reference| short_branch_name(reference).to_owned())
+        .collect();
+    branches.sort_unstable();
+    branches.dedup();
+    Ok(branches)
+}
+
 async fn composer_command_fields(cwd: &str) -> Map<String, Value> {
     let review_root_verified = is_git_worktree_root(cwd).await;
     Map::from_iter([
@@ -993,10 +1095,11 @@ async fn composer_command_fields(cwd: &str) -> Map<String, Value> {
 }
 
 fn thread_composer_fields(settings: &Value, thread: &Value) -> Map<String, Value> {
-    [
+    let mut fields: Map<String, Value> = [
         ("model", "model"),
         ("modelProvider", "modelProvider"),
         ("reasoningEffort", "effort"),
+        ("serviceTier", "serviceTier"),
     ]
     .into_iter()
     .filter_map(|(key, field)| {
@@ -1005,10 +1108,104 @@ fn thread_composer_fields(settings: &Value, thread: &Value) -> Map<String, Value
             .or_else(|| settings.get(field))
             .or_else(|| thread.get(key))?;
         let supported = value.as_str().is_some_and(|text| !text.is_empty())
-            || (field == "effort" && value.is_null());
+            || (matches!(field, "effort" | "serviceTier") && value.is_null());
         supported.then(|| (field.to_owned(), value.clone()))
     })
-    .collect()
+    .collect();
+    let plan_mode = match settings
+        .pointer("/collaborationMode/mode")
+        .and_then(Value::as_str)
+    {
+        Some("plan") => Some(true),
+        Some("default") => Some(false),
+        _ => None,
+    };
+    if let Some(plan_mode) = plan_mode {
+        fields.insert("planMode".to_owned(), json!(plan_mode));
+    }
+    fields
+}
+
+fn service_tier(fast: bool) -> &'static str {
+    // Codex's native Fast tier is "priority". "default" opts out of catalog
+    // defaults, which can themselves select Fast.
+    if fast {
+        "priority"
+    } else {
+        "default"
+    }
+}
+
+fn apply_turn_options(
+    params: &mut Value,
+    options: &CodexTurnOptions,
+    composer: &Map<String, Value>,
+    ctx: &RuntimeContext,
+) {
+    if let Some(model) = &options.model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = &options.reasoning_effort {
+        params["effort"] = json!(effort);
+    }
+    if let Some(fast) = options.fast {
+        params["serviceTier"] = json!(service_tier(fast));
+    }
+    if let Some(plan_mode) = options.plan_mode {
+        // Collaboration settings take precedence. Keep the thread's current
+        // model and effort when this request only switches the mode.
+        let model = params
+            .get("model")
+            .or_else(|| composer.get("model"))
+            .and_then(Value::as_str)
+            .unwrap_or(&ctx.agent.model);
+        let effort = params
+            .get("effort")
+            .or_else(|| composer.get("effort"))
+            .cloned()
+            .unwrap_or_else(|| json!(ctx.agent.effort.as_str()));
+        params["collaborationMode"] = json!({
+            "mode": if plan_mode { "plan" } else { "default" },
+            "settings": {
+                "model": model,
+                "reasoning_effort": effort,
+                // The agent persona is already set on the thread. Null lets
+                // Codex supply the built-in instructions for the selected mode.
+                "developer_instructions": null,
+            },
+        });
+    }
+}
+
+fn thread_start_params(ctx: &RuntimeContext) -> Value {
+    let options = ctx.codex_options.as_ref();
+    let model = options
+        .and_then(|options| options.model.as_deref())
+        .unwrap_or(&ctx.agent.model);
+    let effort = options
+        .and_then(|options| options.reasoning_effort.as_deref())
+        .unwrap_or_else(|| ctx.agent.effort.as_str());
+    let sandbox = if ctx.agent.permissions.can_write {
+        "workspace-write"
+    } else {
+        "read-only"
+    };
+    let mut params = json!({
+        "cwd": ctx.cwd,
+        "model": model,
+        "config": {"model_reasoning_effort": effort},
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "sandbox": sandbox,
+        "ephemeral": false,
+    });
+    if let Some(fast) = options.and_then(|options| options.fast) {
+        params["serviceTier"] = json!(service_tier(fast));
+    }
+    if !ctx.agent.system_prompt.trim().is_empty() {
+        params["developerInstructions"] = json!(ctx.agent.system_prompt);
+    }
+    params
 }
 
 fn turn_event_data(mut params: Value) -> Value {
@@ -1265,28 +1462,7 @@ pub async fn run(
         .write_message(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
         .await?;
 
-    let sandbox = if ctx.agent.permissions.can_write {
-        "workspace-write"
-    } else {
-        "read-only"
-    };
-    let effort = match ctx.agent.effort {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-    };
-    let mut thread_params = json!({
-        "cwd": ctx.cwd,
-        "model": ctx.agent.model,
-        "config": {"model_reasoning_effort": effort},
-        "approvalPolicy": "on-request",
-        "approvalsReviewer": "user",
-        "sandbox": sandbox,
-        "ephemeral": false,
-    });
-    if !ctx.agent.system_prompt.trim().is_empty() {
-        thread_params["developerInstructions"] = json!(ctx.agent.system_prompt);
-    }
+    let thread_params = thread_start_params(&ctx);
     let (thread, resumed) = if let Some(native_id) = ctx.resume_session_id.clone() {
         let mut resume_params = thread_params.clone();
         // `ephemeral` is a thread/start-only field; resume ignores or rejects it.
@@ -1383,7 +1559,12 @@ pub async fn run(
     }
     if let Some(prompt) = initial_message(&ctx) {
         match client
-            .send_composer(&prompt, &ctx.initial_attachments, &ctx)
+            .send_composer(
+                &prompt,
+                &ctx.initial_attachments,
+                ctx.codex_options.as_ref(),
+                &ctx,
+            )
             .await
         {
             Ok(id) => client.initial_turn_request = Some(id),
@@ -1406,8 +1587,8 @@ pub async fn run(
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    RuntimeCommand::Send { text, attachments } => {
-                        match client.send_composer(&text, &attachments, &ctx).await {
+                    RuntimeCommand::Send { text, attachments, codex_options } => {
+                        match client.send_composer(&text, &attachments, codex_options.as_ref(), &ctx).await {
                             Ok(_) => emit(&tx, user_message_event(&session_id, &text, &attachments)),
                             Err(error) => simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}")),
                         }
@@ -1458,7 +1639,7 @@ pub async fn run(
 #[cfg(test)]
 mod composer_tests {
     use super::*;
-    use agenta_protocol::{Agent, RuntimeKind, Todo};
+    use agenta_protocol::{Agent, Effort, RuntimeKind, Todo};
     use std::path::PathBuf;
 
     fn context(cwd: &Path) -> RuntimeContext {
@@ -1491,6 +1672,7 @@ mod composer_tests {
             send_initial_prompt: true,
             initial_prompt: None,
             initial_attachments: Vec::new(),
+            codex_options: None,
         }
     }
 
@@ -1512,6 +1694,213 @@ mod composer_tests {
             output.status.success(),
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn wire_client() -> (
+        CodexClient,
+        tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        tokio::process::Child,
+    ) {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut client = CodexClient::new(child.stdin.take().unwrap());
+        client.thread_id = Some("thread".into());
+        let stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        (client, stdout, child)
+    }
+
+    async fn read_wire(
+        stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    ) -> Value {
+        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn configured_turns_send_native_options_and_publish_only_accepted_settings() {
+        let mut ctx = context(&std::env::temp_dir());
+        ctx.agent.system_prompt = "Use the agent persona.".into();
+        ctx.agent.permissions.can_write = false;
+        let options = CodexTurnOptions {
+            model: Some("requested-model".into()),
+            reasoning_effort: Some("max".into()),
+            plan_mode: Some(true),
+            fast: Some(true),
+        };
+        ctx.codex_options = Some(options.clone());
+        assert_eq!(
+            thread_start_params(&ctx),
+            json!({
+                "cwd": ctx.cwd,
+                "model": "requested-model",
+                "config": {"model_reasoning_effort": "max"},
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+                "sandbox": "read-only",
+                "ephemeral": false,
+                "developerInstructions": "Use the agent persona.",
+                "serviceTier": "priority",
+            })
+        );
+        let (mut client, mut stdout, _child) = wire_client();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let request_id = client
+            .send_composer("Plan it", &[], ctx.codex_options.as_ref(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_wire(&mut stdout).await,
+            json!({
+                "jsonrpc": "2.0", "id": request_id, "method": "turn/start",
+                "params": {
+                    "threadId": "thread",
+                    "input": [{"type": "text", "text": "Plan it", "text_elements": []}],
+                    "model": "requested-model",
+                    "effort": "max",
+                    "serviceTier": "priority",
+                    "collaborationMode": {
+                        "mode": "plan",
+                        "settings": {
+                            "model": "requested-model",
+                            "reasoning_effort": "max",
+                            "developer_instructions": null,
+                        },
+                    },
+                },
+            })
+        );
+        assert!(events.try_recv().is_err());
+        client
+            .handle_message(
+                json!({"id": request_id, "result": {"turn": {"id": "plan"}}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"model": "requested-model", "effort": "max", "planMode": true, "serviceTier": "priority"}),
+        );
+
+        let options = CodexTurnOptions {
+            plan_mode: Some(false),
+            fast: Some(false),
+            ..Default::default()
+        };
+        for accepted in [false, true] {
+            let request_id = client
+                .send_composer("Continue", &[], Some(&options), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_wire(&mut stdout).await,
+                json!({
+                    "jsonrpc": "2.0", "id": request_id, "method": "turn/start",
+                    "params": {
+                        "threadId": "thread",
+                        "input": [{"type": "text", "text": "Continue", "text_elements": []}],
+                        "serviceTier": "default",
+                        "collaborationMode": {
+                            "mode": "default",
+                            "settings": {
+                                "model": "requested-model",
+                                "reasoning_effort": "max",
+                                "developer_instructions": null,
+                            },
+                        },
+                    },
+                })
+            );
+            assert!(events.try_recv().is_err());
+            let reply = if accepted {
+                json!({"id": request_id, "result": {"turn": {"id": "default"}}})
+            } else {
+                json!({"id": request_id, "error": {"message": "Rejected"}})
+            };
+            client.handle_message(reply, &tx, &ctx).await.unwrap();
+            let event = events.try_recv().unwrap();
+            if accepted {
+                assert_eq!(
+                    event.data.unwrap()["composer"],
+                    json!({"planMode": false, "serviceTier": "default"}),
+                );
+            } else {
+                assert_eq!(event.kind, SessionEventKind::Error);
+                assert_eq!(client.composer["serviceTier"], "priority");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reported_settings_and_reroute_take_precedence_over_acknowledged_options() {
+        let (mut client, mut stdout, _child) = wire_client();
+        let ctx = context(&std::env::temp_dir());
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let options = CodexTurnOptions {
+            model: Some("requested-model".into()),
+            fast: Some(true),
+            ..Default::default()
+        };
+        let request_id = client
+            .send_composer("Hello", &[], Some(&options), &ctx)
+            .await
+            .unwrap();
+        read_wire(&mut stdout).await;
+        for (method, params) in [
+            (
+                "model/rerouted",
+                json!({"threadId": "thread", "turnId": "turn", "toModel": "rerouted-model"}),
+            ),
+            (
+                "thread/settings/updated",
+                json!({"threadId": "thread", "threadSettings": {
+                    "model": "reported-model", "modelProvider": "reported-provider", "serviceTier": null,
+                }}),
+            ),
+        ] {
+            client
+                .handle_notification(method, params, &tx, &ctx)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"model": "rerouted-model"}),
+        );
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"modelProvider": "reported-provider", "serviceTier": null}),
+        );
+        client
+            .handle_message(
+                json!({"id": request_id, "result": {"turn": {"id": "turn"}}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
+        client
+            .handle_notification(
+                "turn/completed",
+                json!({"threadId": "thread", "turn": {"id": "turn", "status": "completed"}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().kind,
+            SessionEventKind::TurnCompleted
+        );
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap()["composer"],
+            json!({"model": "reported-model"}),
         );
     }
 
@@ -1582,13 +1971,17 @@ mod composer_tests {
                 json!({"threadId": "thread", "delivery": "inline", "target": {"type": "uncommittedChanges"}}),
             ),
         ] {
-            let command = SlashCommand::parse(text, &[]).unwrap().unwrap();
-            assert_eq!(command.request("thread"), (method, params));
+            let (command, base) = SlashCommand::parse(text, &[]).unwrap().unwrap();
+            assert_eq!(command.request("thread", base), (method, params));
             assert_eq!(command.metadata()["name"], command.name());
             assert!(SlashCommand::parse(text, &[image(Path::new("/tmp"))]).is_err());
         }
         assert!(SlashCommand::parse("/compact\nextra", &[]).is_err());
-        assert!(SlashCommand::parse("/review branch", &[]).is_err());
+        assert_eq!(
+            SlashCommand::parse("/review origin/main  ", &[]).unwrap(),
+            Some((SlashCommand::Review, Some("origin/main")))
+        );
+        assert!(SlashCommand::parse("/review branch extra", &[]).is_err());
         for text in ["/help", "/reviewed", "/review/path", "please /compact"] {
             assert_eq!(SlashCommand::parse(text, &[]).unwrap(), None);
         }
@@ -1621,7 +2014,15 @@ mod composer_tests {
             fields["commands"],
             json!([SlashCommand::Compact.metadata()])
         );
-        assert!(client.send_composer("/review", &[], &ctx).await.is_err());
+        assert!(client
+            .send_composer("/review", &[], None, &ctx)
+            .await
+            .is_err());
+        assert!(review_branches(&ctx.cwd).await.is_err());
+        assert!(client
+            .send_composer("/review main", &[], None, &ctx)
+            .await
+            .is_err());
         assert!(client.native_turn.is_none());
 
         git_ok(&scratch, &["init", "--quiet"]).await;
@@ -1635,12 +2036,15 @@ mod composer_tests {
                 SlashCommand::Review.metadata()
             ])
         );
-        assert!(client.send_composer("/review", &[], &ctx).await.is_ok());
+        assert!(client
+            .send_composer("/review", &[], None, &ctx)
+            .await
+            .is_ok());
         tokio::fs::remove_dir_all(&repo).await.unwrap();
     }
 
     #[tokio::test]
-    async fn linked_worktree_root_advertises_review() {
+    async fn linked_worktree_root_advertises_review_and_uses_local_branch_refs() {
         let repo = fixture_dir();
         let worktree = repo.join("linked worktree ");
         tokio::fs::create_dir(&repo).await.unwrap();
@@ -1663,6 +2067,22 @@ mod composer_tests {
             ],
         )
         .await;
+        git_ok(&repo, &["update-ref", "refs/heads/review-base", "HEAD"]).await;
+        git_ok(
+            &repo,
+            &["update-ref", "refs/remotes/origin/review-base", "HEAD"],
+        )
+        .await;
+        git_ok(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/review-base",
+            ],
+        )
+        .await;
+        git_ok(&repo, &["update-ref", "refs/tags/tag-only", "HEAD"]).await;
         git_ok(
             &repo,
             &[
@@ -1679,6 +2099,12 @@ mod composer_tests {
             let fields = composer_command_fields(root.to_str().unwrap()).await;
             assert_eq!(fields["reviewRootVerified"], true);
             assert_eq!(fields["commands"], json!(composer_commands(true)));
+            let branches = review_branches(root.to_str().unwrap()).await.unwrap();
+            assert!(branches.iter().any(|branch| branch == "review-base"));
+            assert!(branches.iter().any(|branch| branch == "origin/review-base"));
+            assert!(!branches
+                .iter()
+                .any(|branch| branch == "origin/HEAD" || branch == "tag-only"));
         }
         #[cfg(unix)]
         {
@@ -1686,41 +2112,72 @@ mod composer_tests {
             std::os::unix::fs::symlink(&worktree, &alias).unwrap();
             assert!(is_git_worktree_root(alias.to_str().unwrap()).await);
         }
+        let (mut client, mut stdout, _child) = wire_client();
+        let ctx = context(&worktree);
+        for invalid in ["origin/HEAD", "tag-only", "HEAD~1", "--help"] {
+            assert!(client
+                .send_composer(&format!("/review {invalid}"), &[], None, &ctx)
+                .await
+                .is_err());
+        }
+        assert!(client
+            .send_composer("/review", &[], None, &ctx)
+            .await
+            .is_err());
+        let request_id = client
+            .send_composer("/review origin/review-base", &[], None, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_wire(&mut stdout).await,
+            json!({
+                "jsonrpc": "2.0", "id": request_id, "method": "review/start",
+                "params": {
+                    "threadId": "thread",
+                    "delivery": "inline",
+                    "target": {"type": "baseBranch", "branch": "refs/remotes/origin/review-base"},
+                },
+            })
+        );
         tokio::fs::remove_dir_all(&repo).await.unwrap();
     }
 
     #[tokio::test]
     async fn inline_review_uses_distinct_interrupt_and_completion_ids() {
-        let mut child = Command::new("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut client = CodexClient::new(child.stdin.take().unwrap());
-        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-        client.thread_id = Some("thread".into());
+        let (mut client, mut stdout, _child) = wire_client();
         let cwd = fixture_dir();
         tokio::fs::create_dir(&cwd).await.unwrap();
         let ctx = context(&cwd);
-        assert!(client.send_composer("/review", &[], &ctx).await.is_err());
+        assert!(client
+            .send_composer("/review", &[], None, &ctx)
+            .await
+            .is_err());
         let initialized = git_output(&ctx.cwd, &["init", "--quiet"]).await.unwrap();
         assert!(initialized.status.success());
-        assert!(client.send_composer("/review", &[], &ctx).await.is_err());
+        assert!(client
+            .send_composer("/review", &[], None, &ctx)
+            .await
+            .is_err());
         tokio::fs::write(cwd.join("untracked.txt"), "dirty")
             .await
             .unwrap();
-        let request_id = client.send_composer("/review", &[], &ctx).await.unwrap();
+        let request_id = client
+            .send_composer("/review", &[], None, &ctx)
+            .await
+            .unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&stdout.next_line().await.unwrap().unwrap()).unwrap(),
+            read_wire(&mut stdout).await,
             json!({
                 "jsonrpc": "2.0", "id": request_id, "method": "review/start",
                 "params": {"threadId": "thread", "delivery": "inline", "target": {"type": "uncommittedChanges"}},
             })
         );
-        assert!(client.send_composer("/compact", &[], &ctx).await.is_err());
         assert!(client
-            .send_composer("ordinary text", &[], &ctx)
+            .send_composer("/compact", &[], None, &ctx)
+            .await
+            .is_err());
+        assert!(client
+            .send_composer("ordinary text", &[], None, &ctx)
             .await
             .is_err());
         let (tx, mut events) = mpsc::unbounded_channel();
@@ -1752,9 +2209,8 @@ mod composer_tests {
             "review"
         );
         client.interrupt(&tx, &ctx).await.unwrap();
-        let line = stdout.next_line().await.unwrap().unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&line).unwrap(),
+            read_wire(&mut stdout).await,
             json!({
                 "jsonrpc": "2.0", "id": request_id + 1, "method": "turn/interrupt",
                 "params": {"threadId": "thread", "turnId": "live"},
@@ -1776,12 +2232,15 @@ mod composer_tests {
         assert!(client.turn_id.is_none());
         assert!(client.native_turn.is_none());
         assert!(client
-            .send_composer("/compact extra", &[], &ctx)
+            .send_composer("/compact extra", &[], None, &ctx)
             .await
             .is_err());
-        let request_id = client.send_composer("/compact", &[], &ctx).await.unwrap();
+        let request_id = client
+            .send_composer("/compact", &[], None, &ctx)
+            .await
+            .unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&stdout.next_line().await.unwrap().unwrap()).unwrap(),
+            read_wire(&mut stdout).await,
             json!({
                 "jsonrpc": "2.0", "id": request_id, "method": "thread/compact/start",
                 "params": {"threadId": "thread"},

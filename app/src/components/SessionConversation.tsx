@@ -103,6 +103,16 @@ function TimelineRow({ entry, onOpenFile }: { entry: TimelineEntry; onOpenFile?:
           {entry.steps.map((step) => `${step.status === "completed" ? "✓" : "○"} ${step.title}`).join("\n")}
         </div>
       );
+    case "proposedPlan":
+      return (
+        <div className="event assistant">
+          <span className="event-time">{clockTime(entry.at)}</span>
+          <section className="conversation-proposed-plan" aria-label={t("建议计划")}>
+            <div className="conversation-plan-label">{t("建议计划")}</div>
+            <Markdown text={entry.text} onOpenFile={onOpenFile} />
+          </section>
+        </div>
+      );
     case "approval":
       return (
         <div className="event notice">

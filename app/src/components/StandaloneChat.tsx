@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import { summarizeTodoTitle } from "../lib/todos";
-import type { Session, Todo, UploadAttachment, Workspace } from "../protocol";
+import type { Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
-import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation } from "./TodoConversation";
+import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, type ComposerSendInput } from "./TodoConversation";
 
 export default function StandaloneChat({
   session,
@@ -58,8 +58,9 @@ export default function StandaloneChat({
     input.current?.focus();
   }, [currentId, online, loadEvents]);
 
-  async function send(attachments: UploadAttachment[], modelOverride?: string) {
-    const value = text.trim();
+  async function send(input: ComposerSendInput) {
+    const { attachments } = input;
+    const value = input.text.trim();
     if ((!value && !attachments.length) || !online || sending || (!session && (!agentId || !workspaceAllowed))) return false;
     setSending(true);
     try {
@@ -74,11 +75,11 @@ export default function StandaloneChat({
           temporaryWorkspace: !workspaceChoice,
           initialPrompt: value,
           attachments,
-          modelOverride,
+          codexOptions: input.codexOptions,
         });
         if (active.current) onStarted(created);
       }
-      setText((current) => current === text ? "" : current);
+      if (!input.keepDraft) setText((current) => current === text ? "" : current);
       await refresh().catch(() => {});
       return true;
     } catch {
@@ -175,6 +176,8 @@ export default function StandaloneChat({
           text={text} onText={setText} onSend={send} onStop={(target) => void stop(target)} inputRef={input}
           canSubmit={Boolean(session || (agentId && workspaceAllowed))}
           workspaceIsGit={currentWorkspace?.kind === "repo"}
+          reviewWorkspaceId={currentWorkspace?.id}
+          onUseTemporary={!session ? () => setWorkspaceChoice("") : undefined}
         />
       </div>
       {session && projectDialog ? (

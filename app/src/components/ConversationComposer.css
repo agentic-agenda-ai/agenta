@@ -71,62 +71,66 @@
   cursor: default;
 }
 
-.composer-command-picker {
-  position: absolute;
-  z-index: 2;
-  inset-inline: 0;
-  bottom: calc(100% + 5px);
-  max-width: 440px;
-  max-height: min(212px, 32vh);
-  overflow: auto;
-  padding: 4px;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  background: var(--panel);
-  box-shadow: 0 6px 18px var(--overlay);
+.composer-runtime {
+  color: var(--muted);
+  font-size: 0.82rem;
+  padding-inline: 3px;
 }
 
-.composer-command-picker button {
-  display: grid;
-  grid-template-columns: minmax(7ch, max-content) minmax(0, 1fr);
-  align-items: baseline;
-  gap: 2px 10px;
-  width: 100%;
-  padding: 5px 8px;
-  border-radius: 5px;
-  color: var(--text-soft);
-  overflow-wrap: anywhere;
-  text-align: start;
+.composer-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  margin-inline-start: auto;
 }
 
-.composer-command-picker button[aria-selected="true"] {
+.composer-settings + .composer-send-actions { margin-inline-start: 0; }
+
+.composer-setting {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.composer-setting > span[title] {
+  min-width: 0;
+  max-width: min(25vw, 220px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-setting:is(:hover, [aria-expanded="true"]):not(:disabled) {
+  background: var(--panel-4);
+}
+
+.composer-setting:focus-visible {
+  outline: 2px solid var(--text-accent);
+  outline-offset: 1px;
+}
+
+.composer-setting:disabled,
+.composer-reasoning { color: var(--muted); }
+
+.composer-setting-active {
+  color: var(--text-accent);
   background: var(--accent-soft);
 }
 
-.composer-command-picker button:hover:not([aria-disabled="true"]) {
-  background: var(--panel-3);
-}
-
-.composer-command-picker button[aria-disabled="true"] {
-  opacity: 0.65;
-  cursor: default;
-}
-
-.composer-command-picker p {
-  margin: 0;
-  padding: 5px 8px;
-  color: var(--muted);
-}
-
-.composer-command-name {
-  color: var(--text);
-  font-weight: 600;
-}
-
-.composer-command-hint {
-  grid-column: 2;
-  color: var(--muted);
-  font-size: 0.85rem;
+.composer-setting-chevron {
+  width: 5px;
+  height: 5px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(45deg) translateY(-1px);
 }
 
 .composer-input-hint,

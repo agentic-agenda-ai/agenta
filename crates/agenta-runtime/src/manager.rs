@@ -1,4 +1,6 @@
-use agenta_protocol::{Agent, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace};
+use agenta_protocol::{
+    Agent, CodexTurnOptions, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
+};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,6 +30,7 @@ pub struct RuntimeContext {
     /// prompt when `send_initial_prompt` is true.
     pub initial_prompt: Option<String>,
     pub initial_attachments: Vec<RuntimeAttachment>,
+    pub codex_options: Option<CodexTurnOptions>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +45,7 @@ pub enum RuntimeCommand {
     Send {
         text: String,
         attachments: Vec<RuntimeAttachment>,
+        codex_options: Option<CodexTurnOptions>,
     },
     Interrupt,
     Approve {
@@ -132,9 +136,17 @@ impl RuntimeManager {
         session_id: &str,
         text: String,
         attachments: Vec<RuntimeAttachment>,
+        codex_options: Option<CodexTurnOptions>,
     ) -> Result<()> {
-        self.command(session_id, RuntimeCommand::Send { text, attachments })
-            .await
+        self.command(
+            session_id,
+            RuntimeCommand::Send {
+                text,
+                attachments,
+                codex_options,
+            },
+        )
+        .await
     }
 
     pub async fn interrupt(&self, session_id: &str) -> Result<()> {

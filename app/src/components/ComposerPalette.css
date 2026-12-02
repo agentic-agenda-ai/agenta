@@ -1,0 +1,260 @@
+.composer-palette {
+  position: absolute;
+  z-index: 2;
+  inset-inline: -1px;
+  inset-block-end: calc(100% + 0.45rem);
+  display: flex;
+  flex-direction: column;
+  max-block-size: min(21rem, 42vh);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: 0 6px 18px var(--overlay);
+  color: var(--text);
+}
+
+.composer-palette__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.35rem;
+  min-block-size: 2.4rem;
+  padding: 0.2rem 0.8rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.composer-palette__heading {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: 0.92rem;
+  font-weight: 650;
+}
+
+.composer-palette__search {
+  inline-size: min(12rem, 50%);
+  min-inline-size: 0;
+  margin-inline-start: auto;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 0.88rem;
+}
+
+.composer-palette__search:focus-visible {
+  outline: 1px solid var(--text-accent);
+  outline-offset: -1px;
+}
+
+.composer-palette__back {
+  display: grid;
+  flex: none;
+  place-items: center;
+  inline-size: max(24px, 1.9rem);
+  block-size: max(24px, 1.9rem);
+  margin-inline-start: -0.35rem;
+  padding: 0;
+  border-radius: 5px;
+  color: var(--text-soft);
+}
+
+.composer-palette__back:hover {
+  background: var(--panel-3);
+}
+
+.composer-palette :is(.composer-palette__back, .composer-palette__option):focus-visible {
+  outline: 2px solid var(--text-accent);
+  outline-offset: -2px;
+}
+
+.composer-palette__list {
+  min-block-size: 0;
+  padding: 0.25rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.composer-palette__list:empty {
+  padding: 0;
+}
+
+.composer-palette__option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  inline-size: 100%;
+  min-block-size: max(28px, 2.5rem);
+  padding: 0.25rem 0.6rem;
+  border-inline-start: 2px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  text-align: start;
+}
+
+.composer-palette__option:hover:not([aria-disabled="true"]) {
+  background: var(--panel-2);
+}
+
+.composer-palette__option[aria-selected="true"] {
+  border-inline-start-color: var(--text-accent);
+  background: var(--accent-soft);
+}
+
+.composer-palette__option[aria-disabled="true"] {
+  color: var(--dim);
+  cursor: default;
+}
+
+.composer-palette__option[aria-disabled="true"] * {
+  color: inherit;
+}
+
+.composer-palette__copy,
+.composer-palette__label {
+  display: flex;
+  align-items: baseline;
+  min-inline-size: 0;
+}
+
+.composer-palette__copy {
+  flex: 1 1 0;
+  gap: 0.55rem;
+}
+
+.composer-palette__label {
+  flex: none;
+  gap: 0.4rem;
+  max-inline-size: 100%;
+}
+
+.composer-palette__label:not(:last-child) {
+  max-inline-size: max(70%, calc(100% - 8ch));
+}
+
+.composer-palette__heading,
+.composer-palette__title,
+.composer-palette__command,
+.composer-palette__description,
+.composer-palette__detail {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-palette__title {
+  flex: none;
+  max-inline-size: 100%;
+  font-weight: 620;
+}
+
+.composer-palette__command {
+  color: var(--text-accent);
+  font: 0.83rem var(--mono);
+}
+
+.composer-palette__description {
+  flex: 1 1 10ch;
+}
+
+.composer-palette__description,
+.composer-palette__detail {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.composer-palette__detail {
+  max-inline-size: 30%;
+}
+
+.composer-palette__icon {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  inline-size: 1.6rem;
+  block-size: 1.6rem;
+  border-radius: 5px;
+  background: var(--panel-3);
+  color: var(--text-soft);
+  font: 600 1rem/1 var(--font);
+}
+
+.composer-palette__icon[data-icon="chat"]::before {
+  content: "";
+  inline-size: 0.84rem;
+  block-size: 0.6rem;
+  margin-block-end: 0.15rem;
+  border: 1px solid currentColor;
+  border-radius: 0.18rem;
+}
+
+.composer-palette__icon[data-icon="chat"]::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0.51rem;
+  inset-block-end: 0.4rem;
+  inline-size: 0.3rem;
+  block-size: 0.25rem;
+  border-inline-start: 1px solid currentColor;
+  border-block-end: 1px solid currentColor;
+  background: var(--panel-3);
+  transform: skewY(-32deg);
+}
+
+.composer-palette__icon[data-icon="fast"]::before {
+  content: "";
+  inline-size: 0.72rem;
+  block-size: 1rem;
+  background: currentColor;
+  clip-path: polygon(56% 0, 0 59%, 44% 59%, 38% 100%, 100% 40%, 56% 40%);
+}
+
+.composer-palette__icon[data-icon="command"] {
+  font-size: 0.8rem;
+  font-family: var(--mono);
+}
+
+.composer-palette__chevron {
+  flex: none;
+  inline-size: 0.42rem;
+  block-size: 0.42rem;
+  margin-inline-end: 0.15rem;
+  border-block-start: 1px solid currentColor;
+  border-inline-end: 1px solid currentColor;
+  color: var(--muted);
+  transform: rotate(45deg);
+}
+
+.composer-palette__back .composer-palette__chevron {
+  margin-inline: 0.15rem 0;
+  color: inherit;
+  transform: rotate(-135deg);
+}
+
+.composer-palette__check {
+  flex: none;
+  color: var(--text-accent);
+  font-weight: 650;
+}
+
+.composer-palette__empty {
+  margin: 0;
+  padding: 0.6rem 0.8rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.composer-palette__hidden,
+.composer-palette__empty:empty {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  padding: 0;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

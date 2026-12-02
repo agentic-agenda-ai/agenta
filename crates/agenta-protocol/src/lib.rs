@@ -92,6 +92,11 @@ pub struct ModelInfo {
     pub description: String,
     pub is_default: bool,
     pub efforts: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub codex_fast: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -657,6 +662,9 @@ pub struct Session {
     pub runtime: RuntimeKind,
     pub model: String,
     pub effort: Effort,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub codex_options: Option<CodexTurnOptions>,
     pub status: SessionStatus,
     pub title: String,
     /// Provider-native conversation id. Codex stores a thread id; ACP stores
@@ -1039,6 +1047,30 @@ pub struct CreateSessionParams {
     pub attachments: Option<Vec<UploadAttachment>>,
     #[ts(optional = nullable)]
     pub model_override: Option<String>,
+    #[ts(optional = nullable)]
+    pub codex_options: Option<CodexTurnOptions>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CodexTurnOptions {
+    #[ts(optional = nullable)]
+    pub model: Option<String>,
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    #[ts(optional = nullable)]
+    pub plan_mode: Option<bool>,
+    #[ts(optional = nullable)]
+    pub fast: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ConfigureCodexParams {
+    pub session_id: Id,
+    pub options: CodexTurnOptions,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

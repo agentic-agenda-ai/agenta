@@ -137,6 +137,7 @@ pub async fn run(
     .then_some(RuntimeCommand::Send {
         text: first_text,
         attachments: ctx.initial_attachments,
+        codex_options: None,
     });
 
     if let Some(todo) = ctx
@@ -235,7 +236,7 @@ pub async fn run(
         };
         let Some(command) = command else { break };
         match command {
-            RuntimeCommand::Send { text, attachments } => {
+            RuntimeCommand::Send { text, attachments, .. } => {
                 if record_user {
                     emit(&tx, user_message_event(&session_id, &text, &attachments));
                 }

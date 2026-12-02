@@ -10,3 +10,18 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.conversation-proposed-plan {
+  min-width: 0;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.conversation-plan-label {
+  margin-bottom: 0.4rem;
+  color: var(--text-accent-strong);
+  font-size: 0.83rem;
+  font-weight: 650;
+}

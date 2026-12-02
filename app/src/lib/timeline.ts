@@ -23,6 +23,7 @@ export type TimelineEntry =
     }
   | { kind: "file"; changes: FileChange[]; at: string }
   | { kind: "plan"; steps: Array<{ title: string; status: string }>; at: string }
+  | { kind: "proposedPlan"; text: string; at: string }
   | { kind: "approval"; request: ApprovalRequest; at: string }
   | { kind: "notice"; text: string; at: string }
   | { kind: "error"; text: string; at: string }
@@ -100,6 +101,10 @@ export function buildTimeline(
       lastTool = null;
       lastDelta = undefined;
     }
+    if (event.kind === "plan" && event.text?.trim()) {
+      entries.push({ kind: "proposedPlan", text: event.text, at });
+      continue;
+    }
     if (
       view === "conversation" &&
       event.kind !== "user_message" &&
@@ -171,7 +176,6 @@ export function buildTimeline(
       case "plan": {
         const steps = parsePlan(event.data);
         if (steps.length > 0) entries.push({ kind: "plan", steps, at });
-        else if (event.text) entries.push({ kind: "notice", text: event.text, at });
         break;
       }
       case "approval_requested": {

@@ -1,11 +1,12 @@
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import { t } from "../lib/i18n";
-import type { Agent, Effort, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
-import { dateTime, effortLabel, runtimeLabel, sessionStatusLabel } from "../lib/format";
+import type { Agent, CodexTurnOptions, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
+import { dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { useApp } from "../state";
 import { SessionConversation } from "./SessionConversation";
 import { ConversationFiles } from "./ConversationFiles";
-import { DraftModelDialog } from "./DraftModelDialog";
+import { ComposerPalette, type ComposerPaletteItem } from "./ComposerPalette";
+import { reasoningName, useCodexComposer } from "./useCodexComposer";
 import "./ConversationComposer.css";
 
 export function canStopConversation(session: Session | undefined) {
@@ -67,13 +68,13 @@ type ComposerMetadata = {
   images?: boolean | null;
   embeddedContext?: boolean | null;
   reviewRootVerified?: boolean | null;
+  serviceTier?: string | null;
   commands?: ComposerCommand[];
 };
 
 type ConversationIdentityProps = {
   session?: Session;
   draftAgent?: Agent;
-  draftModel?: string;
   events?: SessionEvent[];
 };
 
@@ -93,7 +94,7 @@ function readComposerMetadata(events: SessionEvent[] | undefined, sessionId: str
   for (const event of updates) {
     const update = asRecord(asRecord(event.data)?.composer);
     if (!update) continue;
-    for (const key of ["model", "modelProvider", "effort"] as const) {
+    for (const key of ["model", "modelProvider", "effort", "serviceTier"] as const) {
       const value = update[key];
       if (typeof value === "string" || value === null) metadata[key] = value;
     }
@@ -133,32 +134,29 @@ function decodeModel(runtime: RuntimeKind | undefined, id: string): { model: str
   return { model: id };
 }
 
-function useConversationDetails({ session, draftAgent, draftModel, events }: ConversationIdentityProps) {
+function useConversationDetails({ session, draftAgent, events }: ConversationIdentityProps) {
   const { bootstrap } = useApp();
   const sessionId = session?.id;
   const metadata = useMemo(() => readComposerMetadata(events, sessionId), [events, sessionId]);
   const configured = session ?? draftAgent;
   const runtime = configured?.runtime;
   const info = bootstrap?.runtimes.find((entry) => entry.kind === runtime);
-  const modelId = metadata.model?.trim() || draftModel || configured?.model.trim() || "";
+  const modelId = metadata.model?.trim() || configured?.model.trim() || "";
   const decoded = decodeModel(runtime, modelId);
   const provider = metadata.modelProvider?.trim() || decoded.provider;
   const catalogModel = info?.models.find((model) => model.id === modelId) ?? info?.models.find((model) => {
     const candidate = decodeModel(runtime, model.id);
     return candidate.model === decoded.model && (!candidate.provider || candidate.provider === provider);
   });
-  let effort = metadata.effort === undefined && catalogModel?.efforts.length !== 0
+  const effort = metadata.effort === undefined && catalogModel?.efforts.length !== 0
     ? configured?.effort : metadata.effort?.trim();
-  if (!session && draftModel && effort && catalogModel?.efforts.length && !catalogModel.efforts.includes(effort)) {
-    effort = ["medium", "low", "high"].find((value) => catalogModel.efforts.includes(value)) ?? effort;
-  }
   const identity = { runtime, model: catalogModel?.name || decoded.model, provider, effort };
-  return { identity, metadata, images: metadata.images ?? info?.capabilities.images, models: info?.models ?? [] };
+  return { identity, metadata, modelId, images: metadata.images ?? info?.capabilities.images, models: info?.models ?? [] };
 }
 
 function ConversationIdentityLabel({ runtime, model, provider, effort }: ReturnType<typeof useConversationDetails>["identity"]) {
   if (!runtime) return null;
-  const effortName = effort && Object.hasOwn(effortLabel, effort) ? t(effortLabel[effort as Effort]) : effort;
+  const effortName = effort && reasoningName(effort);
   const providerName = provider ?? t(runtime === "fake" ? "本地模拟" : "提供方未报告");
   const details = [runtimeLabel[runtime], model, providerName, effortName].filter(Boolean).join(" · ");
   const description = [
@@ -204,18 +202,29 @@ function readAttachment(file: File): Promise<UploadAttachment> {
   });
 }
 
+export type ComposerSendInput = {
+  text: string;
+  attachments: UploadAttachment[];
+  codexOptions?: CodexTurnOptions;
+  keepDraft?: boolean;
+};
+
 type ConversationComposerProps = ConversationIdentityProps & {
   connected: boolean;
   submitting: boolean;
   stopping: boolean;
   text: string;
   onText: (text: string) => void;
-  onSend: (attachments: UploadAttachment[], modelOverride?: string) => Promise<boolean>;
+  onSend: (input: ComposerSendInput) => Promise<boolean>;
   onStop: (session: Session) => void;
   inputRef?: Ref<HTMLTextAreaElement>;
   canSubmit?: boolean;
   workspaceIsGit?: boolean;
+  reviewWorkspaceId?: string;
+  onUseTemporary?: () => void;
 };
+
+type PalettePanel = "commands" | "models" | "reasoning" | "review" | "branches" | "status";
 
 export function ConversationComposer(props: ConversationComposerProps) {
   return <SessionComposer key={props.session?.id} {...props} />;
@@ -223,35 +232,42 @@ export function ConversationComposer(props: ConversationComposerProps) {
 
 function SessionComposer(props: ConversationComposerProps) {
   const { session, draftAgent, events, connected, submitting, stopping, text, onText, onSend, onStop, inputRef,
-    canSubmit = true, workspaceIsGit = false } = props;
+    canSubmit = true, workspaceIsGit = false, reviewWorkspaceId, onUseTemporary } = props;
   const { rpc } = useApp();
-  const [modelOverride, setModelOverride] = useState<{ agentId: string; model: string }>();
-  const draftModel = !session && modelOverride?.agentId === draftAgent?.id ? modelOverride?.model : undefined;
-  const { identity, metadata, images, models } = useConversationDetails({ ...props, draftModel });
+  const { identity, metadata, modelId, images, models } = useConversationDetails(props);
   const codex = identity.runtime === "codex";
-  const canPickModel = !session && codex && Boolean(draftAgent && models.length);
-  const [showModelDialog, setShowModelDialog] = useState(false);
+  const codexSetup = useCodexComposer(session, draftAgent, models);
+  const { options: settings } = codexSetup;
+  const selectedModel = models.find((model) => model.id === (settings.model ?? modelId));
+  const selectedEffort = settings.reasoningEffort ?? identity.effort;
+  const selectedFast = settings.fast ?? (metadata.serviceTier === "priority" || metadata.serviceTier === "fast");
   const [codexCatalog, setCodexCatalog] = useState<ComposerCommand[]>();
   const [pending, setPending] = useState(emptyAttachments);
   const [sending, setSending] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
-  const [commandsOpen, setCommandsOpen] = useState(false);
+  const [panel, setPanel] = useState<PalettePanel | null>(null);
+  const [filter, setFilter] = useState("");
+  const [branches, setBranches] = useState<string[]>();
   const [activeCommand, setActiveCommand] = useState(0);
   const textarea = useRef<HTMLTextAreaElement>(null);
+  const paletteSearch = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  const activeOption = useRef<HTMLButtonElement>(null);
   const mounted = useRef(false);
   const sendingNow = useRef(false);
   const composing = useRef(false);
   const commandsId = useId();
   const inputHintId = useId();
   const attachmentHelpId = useId();
+  const searchablePanel = panel === "models" || panel === "reasoning" || panel === "branches";
 
   useImperativeHandle(inputRef, () => textarea.current!, []);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  useLayoutEffect(() => {
+    paletteSearch.current?.focus();
+  }, [panel]);
   useEffect(() => {
     if (!codex || metadata.commands || !connected) return;
     let current = true;
@@ -260,34 +276,108 @@ function SessionComposer(props: ConversationComposerProps) {
     }).catch(() => {});
     return () => { current = false; };
   }, [codex, connected, metadata.commands, rpc]);
+  useEffect(() => {
+    if (panel !== "branches") return;
+    const scope = session ? { sessionId: session.id } : { workspaceId: reviewWorkspaceId };
+    let current = true;
+    setBranches(undefined);
+    void rpc<string[]>("runtime.codexReviewBranches", scope).then((result) => {
+      if (current) setBranches(result);
+    }).catch(() => { if (current) setBranches([]); });
+    return () => { current = false; };
+  }, [panel, session?.id, reviewWorkspaceId, rpc]);
 
-  const query = commandPrefix.exec(text)?.[1].toLowerCase() ?? "";
   const nativeCommands = metadata.commands ?? (codex ? codexCatalog ?? [] : []);
+  const runtimeBusy = canStopConversation(session) || Boolean(session?.pendingApproval);
+  const busy = submitting || sending || codexSetup.saving;
   const reviewAllowed = metadata.reviewRootVerified ?? workspaceIsGit;
-  const availableCommands: ComposerCommand[] = [
-    ...(canPickModel ? [{ name: "model", description: "选择这段对话的模型" }] : []),
-    ...nativeCommands.filter((command) => !codex || command.name !== "review" || reviewAllowed),
-  ];
-  const options = commandsOpen ? availableCommands.filter((command) =>
-    command.name.toLowerCase().includes(query) || t(command.description).toLowerCase().includes(query)) : [];
+  const nativeItems: ComposerPaletteItem[] = nativeCommands
+    .filter((command) => !codex || command.name !== "review" || reviewAllowed)
+    .map((command) => {
+      if (codex && command.name === "review") return {
+        id: "review", title: t("代码审查"), command: "/review", icon: "review", submenu: true,
+        description: t("审查未提交改动或与基准分支比较"), disabled: runtimeBusy || busy,
+      };
+      if (codex && command.name === "compact") return {
+        id: "compact", title: t("压缩上下文"), command: "/compact", icon: "compact",
+        description: t(session ? command.description : "有对话内容后可用"), disabled: !session || runtimeBusy || busy,
+      };
+      return {
+        id: command.name, title: `/${command.name}`, description: t(command.description),
+        detail: command.inputHint, icon: "command", disabled: busy,
+      };
+    });
+  const rootItems: ComposerPaletteItem[] = codex ? [
+    ...(onUseTemporary ? [{
+      id: "chat", title: t("临时对话"), command: "/chat", description: t("使用独立临时目录"),
+      icon: "chat" as const, checked: !reviewWorkspaceId, disabled: busy,
+    }] : []),
+    ...nativeItems.filter((item) => item.id === "review"),
+    ...(selectedModel?.codexFast || selectedFast ? [{
+      id: "fast", title: t("快速模式"), command: "/fast", icon: "fast" as const,
+      description: t(selectedFast ? "恢复标准速度" : "下一轮使用快速服务档"),
+      checked: selectedFast, disabled: busy,
+    }] : []),
+    ...(models.length ? [{
+      id: "model", title: t("模型"), command: "/model", icon: "model" as const,
+      detail: selectedModel?.name ?? identity.model, submenu: true, disabled: busy,
+    }] : []),
+    {
+      id: "plan", title: t("计划模式"), command: "/plan", icon: "plan",
+      description: t(settings.planMode ? "返回普通对话" : "下一轮先制定计划"),
+      checked: Boolean(settings.planMode), disabled: busy,
+    },
+    ...(selectedModel?.efforts.length ? [{
+      id: "reasoning", title: t("思考强度"), command: "/reasoning", icon: "reasoning" as const,
+      detail: selectedEffort ? reasoningName(selectedEffort) : undefined,
+      submenu: true, disabled: busy,
+    }] : []),
+    { id: "status", title: t("会话信息"), command: "/status", icon: "status", submenu: true },
+    ...nativeItems.filter((item) => item.id !== "review"),
+  ] : nativeItems;
+  const panels: Record<PalettePanel, { title: string; items: ComposerPaletteItem[] }> = {
+    commands: { title: t("会话指令"), items: rootItems },
+    models: { title: t("模型"), items: models.map((model) => ({
+      id: model.id, title: model.name || model.id, detail: model.codexFast ? t("支持快速模式") : undefined,
+      icon: "model", checked: model.id === selectedModel?.id, disabled: busy,
+    })) },
+    reasoning: { title: t("思考强度"), items: (selectedModel?.efforts ?? []).map((effort) => ({
+      id: effort, title: reasoningName(effort), icon: "reasoning", checked: selectedEffort === effort, disabled: busy,
+    })) },
+    review: { title: t("代码审查"), items: [
+      { id: "changes", title: t("审查未提交改动"), icon: "review", disabled: runtimeBusy || busy },
+      { id: "compare", title: t("与基准分支比较"), icon: "review", submenu: true, disabled: runtimeBusy || busy },
+    ] },
+    branches: { title: t("与基准分支比较"), items: (branches ?? []).map((branch) => ({
+      id: branch, title: branch, icon: "review", disabled: runtimeBusy || busy,
+    })) },
+    status: { title: t("会话信息"), items: [
+      { id: "runtime", title: t("运行时"), detail: identity.runtime ? runtimeLabel[identity.runtime] : undefined, disabled: true },
+      { id: "activeModel", title: t("模型"), detail: session ? identity.model : selectedModel?.name ?? identity.model, disabled: true },
+      { id: "effort", title: t("思考强度"), detail: selectedEffort ? reasoningName(selectedEffort) : undefined, disabled: true },
+      { id: "provider", title: t("模型提供方"), detail: identity.provider ?? t("提供方未报告"), disabled: true },
+      { id: "state", title: t("状态"), detail: session ? t(sessionStatusLabel[session.status]) : t("新对话"), disabled: true },
+    ] },
+  };
+  const menu = panel ? panels[panel] : null;
+  const query = panel === "commands" ? commandPrefix.exec(text)?.[1] ?? "" : filter;
+  const needle = query.toLowerCase();
+  const options = (menu?.items ?? []).filter((item) =>
+    [item.id, item.title, item.description, item.command].some((part) => part?.toLowerCase().includes(needle)));
   const optionIndex = Math.min(activeCommand, options.length - 1);
   const optionId = optionIndex >= 0 ? `${commandsId}-option-${optionIndex}` : undefined;
-  const inputHint = !commandsOpen && metadata.commands?.find((command) =>
+  const inputHint = !panel && metadata.commands?.find((command) =>
     text.trimStart().startsWith(`/${command.name} `))?.inputHint;
   const attachmentHelp = [
     t("最多 4 个文件，每个 4 MiB，总计 8 MiB。"),
     images && t("当前运行时支持图片输入。"),
     metadata.embeddedContext ? t("文件内容可作为会话上下文提供。") : t("文件可作为引用提供。"),
   ].filter(Boolean).join(" ");
-  const busy = submitting || sending;
   const typed = text.trim();
   const draftCompact = !session && codex && /^\/compact(?:\s|$)/.test(typed);
   const canSend = Boolean(canSubmit && typed !== "/" && !draftCompact &&
     (typed || pending.files.length) && connected && !busy);
 
-  useLayoutEffect(() => {
-    activeOption.current?.scrollIntoView({ block: "nearest" });
-  }, [optionId, options[optionIndex]?.name]);
 
   function addFiles(files: File[]) {
     if (submitting || sendingNow.current || files.length === 0) return;
@@ -315,21 +405,26 @@ function SessionComposer(props: ConversationComposerProps) {
     });
   }
 
-  async function send() {
-    if (!canSend || sendingNow.current) return;
-    if (canPickModel && typed === "/model") {
-      openModelDialog();
+  async function transmit(value: string, direct = false) {
+    if (busy || sendingNow.current || !connected || !canSubmit) return;
+    if (direct && !session && (pending.files.length || (typed && !commandPrefix.test(text)))) {
+      setPending((current) => ({ ...current, error: t("请先发送或清空当前草稿，再运行指令。") }));
+      setPanel(null);
       return;
     }
     sendingNow.current = true;
     setSending(true);
-    setCommandsOpen(false);
+    setPanel(null);
     setPending((current) => ({ ...current, error: "" }));
-    let reading = pending.files.length > 0;
+    let reading = !direct && pending.files.length > 0;
     try {
       const attachments = reading ? await Promise.all(pending.files.map(readAttachment)) : [];
       reading = false;
-      if (mounted.current && await onSend(attachments, draftModel) && mounted.current) setPending(emptyAttachments);
+      const codexOptions = !session && codex && Object.keys(settings).length ? settings : undefined;
+      if (mounted.current && await onSend({ text: value, attachments, codexOptions, keepDraft: direct }) && mounted.current) {
+        if (!direct) setPending(emptyAttachments);
+        else if (commandPrefix.test(text) || typed === value) onText("");
+      }
     } catch (error) {
       if (mounted.current) {
         const message = reading && error instanceof Error ? error.message : t("消息发送失败，请重试。");
@@ -341,37 +436,91 @@ function SessionComposer(props: ConversationComposerProps) {
     }
   }
 
-  function openModelDialog() {
-    if (commandPrefix.test(text.trim())) onText("");
-    setCommandsOpen(false);
-    setShowModelDialog(true);
+  function openPanel(next: PalettePanel) {
+    setPanel(next);
+    setActiveCommand(0);
+    setFilter("");
+    textarea.current?.focus();
   }
 
-  function chooseCommand(command: ComposerCommand) {
-    if (!session && codex && command.name === "compact") return;
-    if (canPickModel && command.name === "model") {
-      openModelDialog();
+  function goBack() {
+    if (panel === "commands") {
+      textarea.current?.focus();
+      setPanel(null);
+    }
+    else openPanel(panel === "branches" ? "review" : "commands");
+  }
+
+  function clearSlash() {
+    if (commandPrefix.test(text.trim())) onText("");
+  }
+
+  function chooseItem(item: ComposerPaletteItem, from: PalettePanel = panel ?? "commands") {
+    if (item.disabled) return;
+    if (from === "review") {
+      if (item.id === "compare") openPanel("branches");
+      else void transmit("/review", true);
       return;
     }
-    const args = text.trimStart().replace(/^\/[^/\s]*(?:\s+|$)/, "");
-    onText(`/${command.name} ${args}`);
-    textarea.current?.focus();
-    setCommandsOpen(false);
+    if (from === "branches") {
+      textarea.current?.focus();
+      void transmit(`/review ${item.id}`, true);
+      return;
+    }
+    if (from === "models" || from === "reasoning") {
+      if (from === "models") codexSetup.chooseModel(item.id);
+      else void codexSetup.update({ ...settings, model: selectedModel?.id, reasoningEffort: item.id });
+      clearSlash();
+      textarea.current?.focus();
+      setPanel(null);
+      return;
+    }
+    if (codex) {
+      switch (item.id) {
+        case "model": return openPanel("models");
+        case "reasoning": return openPanel("reasoning");
+        case "review": return openPanel("review");
+        case "status": return openPanel("status");
+        case "compact": void transmit("/compact", true); return;
+        case "plan": void codexSetup.update({ ...settings, planMode: !settings.planMode }); break;
+        case "fast": void codexSetup.update({ ...settings, model: selectedModel?.id, fast: !selectedFast }); break;
+        case "chat": onUseTemporary?.(); break;
+      }
+      clearSlash();
+      setPanel(null);
+      return;
+    }
+    const command = nativeCommands.find((option) => option.name === item.id);
+    if (!command) return;
+    if (command.inputHint) {
+      onText(`/${command.name} `);
+      textarea.current?.focus();
+      setPanel(null);
+    } else {
+      void transmit(`/${command.name}`, true);
+    }
   }
 
-  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+  function send() {
+    if (!canSend) return;
+    const local = codex ? rootItems.find((item) => item.command === typed) : undefined;
+    if (local) chooseItem(local, "commands");
+    else void transmit(typed);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>) {
     if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
       if (event.key === "Escape") event.stopPropagation();
       return;
     }
-    if (commandsOpen) {
-      if (event.key === "Escape") {
+    if (panel) {
+      if (event.key === "Escape" || (panel !== "commands" && !filter && event.key === "ArrowLeft")) {
         event.preventDefault();
         event.stopPropagation();
-        setCommandsOpen(false);
+        goBack();
         return;
       }
-      if (event.key === "Tab") setCommandsOpen(false);
+      if (event.key === "Tab") setPanel(null);
       if (options.length && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
           (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault();
@@ -379,18 +528,16 @@ function SessionComposer(props: ConversationComposerProps) {
         setActiveCommand((optionIndex + step + options.length) % options.length);
         return;
       }
-      if (event.key === "Enter" && !event.shiftKey) {
+      if ((event.key === "Enter" && !event.shiftKey) ||
+          (event.key === "ArrowRight" && options[optionIndex]?.submenu)) {
         event.preventDefault();
-        if (!event.repeat) {
-          if (options[optionIndex]) chooseCommand(options[optionIndex]);
-          else setCommandsOpen(false);
-        }
+        if (!event.repeat && options[optionIndex]) chooseItem(options[optionIndex]);
         return;
       }
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      if (!event.repeat) void send();
+      if (!event.repeat) send();
     }
   }
 
@@ -399,7 +546,7 @@ function SessionComposer(props: ConversationComposerProps) {
       className="compose todo-composer"
       data-dragging-files={draggingFiles || undefined}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setCommandsOpen(false);
+        if (!event.currentTarget.contains(event.relatedTarget)) setPanel(null);
       }}
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
@@ -419,37 +566,23 @@ function SessionComposer(props: ConversationComposerProps) {
         addFiles(Array.from(event.dataTransfer.files));
       }}
     >
-      {commandsOpen ? (
-        <div className="composer-command-picker" id={commandsId}>
-          {options.length ? (
-            <div role="listbox" id={`${commandsId}-list`} aria-label={t("会话指令")}>
-              {options.map((command, index) => (
-                <button key={command.name} id={`${commandsId}-option-${index}`} type="button" role="option"
-                  ref={index === optionIndex ? activeOption : undefined} aria-selected={index === optionIndex}
-                  aria-disabled={!session && codex && command.name === "compact" ? true : undefined}
-                  tabIndex={-1} onMouseDown={(event) => event.preventDefault()} onClick={() => chooseCommand(command)}>
-                  <span className="composer-command-name">/{command.name}</span>
-                  {command.description ? <span>{t(command.description)}</span> : null}
-                  {!session && codex && command.name === "compact" ? (
-                    <span className="composer-command-hint">{t("有对话内容后可用")}</span>
-                  ) : null}
-                  {command.inputHint ? <span className="composer-command-hint">{command.inputHint}</span> : null}
-                </button>
-              ))}
-            </div>
-          ) : (
-            <p role="status">{availableCommands.length ? t("没有匹配的会话指令。")
-              : !session ? t("对话开始后，这里会显示运行时提供的指令。") : t("当前会话没有可用指令。")}</p>
-          )}
-        </div>
-      ) : null}
-      {showModelDialog && canPickModel && draftAgent ? (
-        <DraftModelDialog key={draftAgent.id} current={draftModel ?? draftAgent.model} models={models}
-          onClose={() => setShowModelDialog(false)} onSelect={(model) => {
-            setModelOverride(model === draftAgent.model ? undefined : { agentId: draftAgent.id, model });
-            setShowModelDialog(false);
-            requestAnimationFrame(() => textarea.current?.focus());
-          }} />
+      {menu ? (
+        <ComposerPalette id={commandsId} title={menu.title}
+          items={options} activeIndex={optionIndex} onSelect={chooseItem} onHover={setActiveCommand}
+          onBack={panel !== "commands" ? goBack : undefined}
+          search={searchablePanel ? (
+            <input ref={paletteSearch} className="composer-palette__search" value={filter}
+              aria-label={t("筛选选项")} placeholder={t("筛选选项")}
+              role="combobox" aria-autocomplete="list" aria-expanded={true}
+              aria-controls={commandsId} aria-activedescendant={optionId}
+              onChange={(event) => { setFilter(event.currentTarget.value); setActiveCommand(0); }}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
+              onKeyDown={onKeyDown} />
+          ) : undefined}
+          emptyLabel={panel === "branches" && !branches ? t("正在读取分支…")
+            : panel === "commands" && !rootItems.length ? t(session ? "当前会话没有可用指令。" : "对话开始后，这里会显示运行时提供的指令。")
+            : undefined} />
       ) : null}
       {pending.files.length ? (
         <ul className="composer-attachments" aria-label={t("待发送附件")}>
@@ -475,7 +608,8 @@ function SessionComposer(props: ConversationComposerProps) {
           const value = event.currentTarget.value;
           onText(value);
           setActiveCommand(0);
-          setCommandsOpen(commandPrefix.test(value));
+          setFilter("");
+          setPanel(commandPrefix.test(value) ? "commands" : null);
         }}
         onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; }}
@@ -492,8 +626,8 @@ function SessionComposer(props: ConversationComposerProps) {
         placeholder={session ? t("发消息…") : t("告诉 Agent 你想怎么做…")}
         aria-label={t("发送消息")}
         aria-autocomplete="list"
-        aria-controls={optionId ? `${commandsId}-list` : undefined}
-        aria-activedescendant={optionId}
+        aria-controls={menu && !searchablePanel ? commandsId : undefined}
+        aria-activedescendant={searchablePanel ? undefined : optionId}
         aria-describedby={inputHint ? inputHintId : undefined}
         rows={2}
       />
@@ -511,19 +645,54 @@ function SessionComposer(props: ConversationComposerProps) {
           <span aria-hidden="true">+</span>
         </button>
         <button type="button" className="composer-icon-button" title={t("会话指令")} aria-label={t("会话指令")}
-          aria-expanded={commandsOpen} aria-controls={commandsOpen ? commandsId : undefined}
+          aria-expanded={panel === "commands"} aria-controls={panel === "commands" ? commandsId : undefined}
           onClick={() => {
-            textarea.current?.focus();
-            setActiveCommand(0);
-            setCommandsOpen(!commandsOpen);
+            if (panel === "commands") setPanel(null);
+            else openPanel("commands");
           }}>
           <span aria-hidden="true">/</span>
         </button>
-        <ConversationIdentityLabel {...identity} />
-        <TodoConversationStatus {...{ session, events, connected, stopping }} submitting={busy} />
+        {codex ? (
+          <>
+            <span className="composer-runtime" title={identity.provider ?? t("提供方未报告")}>
+              {["Codex", identity.provider].filter(Boolean).join(" · ")}
+            </span>
+            <TodoConversationStatus {...{ session, events, connected, stopping }} submitting={submitting || sending} />
+            <div className="composer-settings">
+              {settings.planMode ? (
+                <button type="button" className="composer-setting composer-setting-active" disabled={busy}
+                  onClick={() => void codexSetup.update({ ...settings, planMode: false })} aria-pressed={true}>
+                  {t("计划模式")}
+                </button>
+              ) : null}
+              <button type="button" className="composer-setting" disabled={busy || !models.length}
+                onClick={() => panel === "models" ? setPanel(null) : openPanel("models")}
+                aria-haspopup="listbox" aria-expanded={panel === "models"}
+                aria-label={t("模型") + " " + (selectedModel?.name ?? identity.model)}>
+                {selectedFast ? <span aria-hidden="true">ϟ</span> : null}
+                <span title={selectedModel?.name ?? identity.model}>{selectedModel?.name ?? identity.model}</span>
+                <span className="composer-setting-chevron" aria-hidden="true" />
+              </button>
+              {selectedEffort && selectedModel?.efforts.length ? (
+                <button type="button" className="composer-setting composer-reasoning" disabled={busy}
+                  onClick={() => panel === "reasoning" ? setPanel(null) : openPanel("reasoning")}
+                  aria-haspopup="listbox" aria-expanded={panel === "reasoning"}
+                  aria-label={t("思考强度") + " " + reasoningName(selectedEffort)}>
+                  {reasoningName(selectedEffort)}
+                  <span className="composer-setting-chevron" aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          </>
+        ) : (
+          <>
+            <ConversationIdentityLabel {...identity} />
+            <TodoConversationStatus {...{ session, events, connected, stopping }} submitting={busy} />
+          </>
+        )}
         <div className="composer-send-actions">
           <button type="button" className="send-button" title={t("发送消息")} aria-label={t("发送消息")}
-            disabled={!canSend} onClick={() => void send()}>
+            disabled={!canSend} onClick={send}>
             <span aria-hidden="true">↑</span>
           </button>
           {session && canStopConversation(session) ? (

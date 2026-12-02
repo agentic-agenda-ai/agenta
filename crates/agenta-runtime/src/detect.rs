@@ -28,6 +28,8 @@ pub async fn detect_runtimes(home: &Path) -> Vec<RuntimeInfo> {
                 description: "会模拟计划、工具调用和审批的演示模型。".to_string(),
                 is_default: true,
                 efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                default_effort: None,
+                codex_fast: false,
             },
             ModelInfo {
                 id: "fake-fast".to_string(),
@@ -35,6 +37,8 @@ pub async fn detect_runtimes(home: &Path) -> Vec<RuntimeInfo> {
                 description: "更短的演示输出。".to_string(),
                 is_default: false,
                 efforts: vec!["low".to_string(), "medium".to_string()],
+                default_effort: None,
+                codex_fast: false,
             },
         ],
         capabilities: RuntimeCapabilities::default(),
@@ -266,6 +270,12 @@ async fn query_codex_models(bin: &PathBuf) -> Result<Vec<ModelInfo>> {
                         description,
                         is_default,
                         efforts,
+                        default_effort: model.get("defaultReasoningEffort").and_then(Value::as_str).map(str::to_owned),
+                        codex_fast: model["serviceTiers"].as_array().is_some_and(|tiers| {
+                            tiers.iter().any(|tier| matches!(tier["id"].as_str(), Some("priority" | "fast")))
+                        }) || model["additionalSpeedTiers"].as_array().is_some_and(|tiers| {
+                            tiers.iter().any(|tier| tier.as_str() == Some("fast"))
+                        }),
                     }
                 })
                 .filter(|model| !model.id.is_empty())
@@ -288,6 +298,8 @@ fn fallback_codex_models() -> Vec<ModelInfo> {
             description: "Codex 默认模型。".to_string(),
             is_default: true,
             efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+            default_effort: None,
+            codex_fast: false,
         },
         ModelInfo {
             id: "ferry/ferry-deepseek-v4-1-flash".to_string(),
@@ -295,6 +307,8 @@ fn fallback_codex_models() -> Vec<ModelInfo> {
             description: "快速、便宜的备选模型。".to_string(),
             is_default: false,
             efforts: vec!["low".to_string(), "medium".to_string()],
+            default_effort: None,
+            codex_fast: false,
         },
     ]
 }
@@ -314,6 +328,8 @@ async fn detect_dsh(home: &Path) -> RuntimeInfo {
         description: "DSH 默认模型。".to_string(),
         is_default: true,
         efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+        default_effort: None,
+        codex_fast: false,
     }];
     let Some(path) = path else {
         return RuntimeInfo {
@@ -391,6 +407,8 @@ async fn detect_antigravity(home: &Path) -> RuntimeInfo {
         description: "Antigravity 默认模型。".to_string(),
         is_default: true,
         efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+        default_effort: None,
+        codex_fast: false,
     }];
     let descriptor = acp::antigravity_descriptor(home).await;
     let Ok(Some(launch)) = descriptor else {

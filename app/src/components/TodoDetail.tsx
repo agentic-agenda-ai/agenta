@@ -8,7 +8,6 @@ import type {
   Todo,
   TodoStatus,
   UpdateTodoParams,
-  UploadAttachment,
   Workspace,
 } from "../protocol";
 import { useApp } from "../state";
@@ -22,7 +21,7 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
-import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, TodoConversationControls } from "./TodoConversation";
+import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, TodoConversationControls, type ComposerSendInput } from "./TodoConversation";
 import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -210,8 +209,9 @@ export function TodoDetail({
     }
   }
 
-  async function send(attachments: UploadAttachment[], modelOverride?: string) {
-    const value = text.trim();
+  async function send(input: ComposerSendInput) {
+    const { attachments } = input;
+    const value = input.text.trim();
     if ((!value && !attachments.length) || sending || creating || historySession || connection !== "online") return false;
     setSending(true);
     try {
@@ -222,7 +222,7 @@ export function TodoDetail({
           temporaryWorkspace,
           initialPrompt: value,
           attachments,
-          modelOverride,
+          codexOptions: input.codexOptions,
         });
         if (mounted.current) {
           setSelectedSessionId((current) => current === selectedSessionId ? created.id : current);
@@ -231,7 +231,9 @@ export function TodoDetail({
       } else {
         await rpc("session.send", { sessionId: session.id, text: value, attachments });
       }
-      setDrafts((current) => current[draftKey] === text ? { ...current, [draftKey]: "" } : current);
+      if (!input.keepDraft) {
+        setDrafts((current) => current[draftKey] === text ? { ...current, [draftKey]: "" } : current);
+      }
       await refresh().catch(() => {});
       return true;
     } catch {
@@ -662,6 +664,7 @@ export function TodoDetail({
             workspaceIsGit={displayedSession
               ? bootstrap?.workspaces.some((workspace) => workspace.id === displayedSession.workspaceId && workspace.kind === "repo")
               : workspaces[0]?.kind === "repo"}
+            reviewWorkspaceId={workspaces[0]?.id}
           />
         ) : null}
       </div>

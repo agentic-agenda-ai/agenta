@@ -629,6 +629,8 @@ fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, Vec<String>)
                         .to_string(),
                     is_default: value == current,
                     efforts: Vec::new(),
+                    default_effort: None,
+                    codex_fast: false,
                 });
             }
         } else if is_effort_option(option) {
@@ -2057,7 +2059,7 @@ pub async fn run(
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    RuntimeCommand::Send { text, attachments } => {
+                    RuntimeCommand::Send { text, attachments, .. } => {
                         emit(&tx, user_message_event(&session_id, &text, &attachments));
                         if let Err(error) = client.prompt(&text, &attachments, &tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
@@ -2142,6 +2144,7 @@ mod tests {
             send_initial_prompt: true,
             initial_prompt: None,
             initial_attachments: Vec::new(),
+            codex_options: None,
         }
     }
 
@@ -2363,7 +2366,7 @@ done
                     {"name": "compact", "description": "Compact context"}
                 ]})
             ]);
-            cmd_tx.send(RuntimeCommand::Send { text: "/review HEAD".into(), attachments: Vec::new() }).await?;
+            cmd_tx.send(RuntimeCommand::Send { text: "/review HEAD".into(), attachments: Vec::new(), codex_options: None }).await?;
             let mut cleared = false;
             let mut config_updated = false;
             while let Some(event) = event_rx.recv().await {
