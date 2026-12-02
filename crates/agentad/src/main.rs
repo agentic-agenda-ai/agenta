@@ -8,6 +8,7 @@ mod conversation_provider;
 mod conversation_queue;
 mod conversation_references;
 mod conversation_target;
+mod delivery;
 mod events;
 mod feishu;
 mod pr_watch;

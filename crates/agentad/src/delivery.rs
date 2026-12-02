@@ -1,0 +1,99 @@
+//! Sends what the outbox recorded.
+//!
+//! The worker runs on the scheduler loop, outside the session lock: a network
+//! call must not hold up the timer. Success or failure is written back to the
+//! delivery row and to the approval that asked for it.
+
+use crate::AppState;
+use agenta_core::outbox;
+use agenta_protocol::{Delivery, DeliveryState};
+use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+/// One tick sends at most this many messages, so a burst cannot starve the
+/// timer or the queue worker.
+const MAX_PER_TICK: usize = 8;
+
+pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<()> {
+    for delivery in outbox::recover(&state.store, now).await? {
+        tracing::warn!(id = %delivery.id, "投递结果未知，已停止重试");
+        settle(state, &delivery, None).await;
+    }
+    for _ in 0..MAX_PER_TICK {
+        let Some(delivery) = outbox::claim(&state.store, now).await? else {
+            break;
+        };
+        if let Err(error) = run(state, &delivery).await {
+            tracing::warn!(%error, id = %delivery.id, "投递失败");
+        }
+    }
+    Ok(())
+}
+
+async fn run(state: &AppState, delivery: &Delivery) -> Result<()> {
+    match send(delivery).await {
+        Ok(result) => {
+            outbox::mark_sent(&state.store, &delivery.id, &result).await?;
+            settle(state, delivery, Some(result)).await;
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let stored = outbox::fail(&state.store, &delivery.id, &message, Utc::now()).await?;
+            // Only a permanent failure is reported to the Agent; a retry would
+            // otherwise produce one message per attempt.
+            if stored.state == DeliveryState::Failed {
+                settle(state, &stored, None).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn send(delivery: &Delivery) -> Result<String> {
+    match delivery.kind.as_str() {
+        "lark_reply" => {
+            let profile = text(&delivery.payload, "profile")?;
+            let message_id = text(&delivery.payload, "messageId")?;
+            let body = text(&delivery.payload, "text")?;
+            let cli = crate::state::find_lark_cli().ok_or_else(|| anyhow!("没有找到 lark-cli"))?;
+            agenta_source::lark::reply(&cli, &profile, &message_id, &body).await?;
+            Ok("已回复飞书消息".to_string())
+        }
+        other => Err(anyhow!("未知的投递类型 {other}")),
+    }
+}
+
+fn text(payload: &Value, key: &str) -> Result<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| anyhow!("投递内容缺少 {key}"))
+}
+
+/// The approval that produced this delivery learns the outcome here.
+async fn settle(state: &AppState, delivery: &Delivery, sent: Option<String>) {
+    let Some(action_id) = delivery.payload.get("actionId").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(Some(action)) = agenta_core::actions::get(&state.store, action_id).await else {
+        return;
+    };
+    let (result, failed) = match sent {
+        Some(result) => (result, false),
+        None => (
+            format!(
+                "执行失败：{}",
+                delivery
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "投递失败".to_string())
+            ),
+            true,
+        ),
+    };
+    if let Err(error) = crate::agent_tools::settle_action(state, action, &result, failed).await {
+        tracing::warn!(message = %error.message, "投递结果未能写回批准");
+    }
+}

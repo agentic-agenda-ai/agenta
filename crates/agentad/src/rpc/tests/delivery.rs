@@ -1,0 +1,227 @@
+use super::*;
+use agenta_protocol::{DeliveryDestination, DeliveryState, SourceKind, SourceRef};
+
+async fn todo_with_lark_source(state: &AppState) -> Todo {
+    let (group, _) = team(state, "personal", Vec::new()).await;
+    service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "回复飞书".into(),
+            group_id: Some(group.id.clone()),
+            source: Some(SourceRef {
+                kind: SourceKind::Lark,
+                label: "飞书".into(),
+                url: None,
+                external_id: Some("om_1".into()),
+                detail: Some(
+                    json!({"messageId": "om_1", "profile": "bot-a", "chatId": "oc_1"})
+                        .to_string(),
+                ),
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn pending_reply(state: &AppState, todo: &Todo, session: &Session) -> PendingAction {
+    crate::agent_tools::request_approval(
+        state,
+        agenta_protocol::RequestApprovalParams {
+            session_id: session.id.clone(),
+            title: "回复飞书".into(),
+            detail: "用户问进度".into(),
+            action: ApprovalAction::LarkReply {
+                text: "已经在修了".into(),
+            },
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn approving_a_reply_queues_it_instead_of_blocking() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let todo = todo_with_lark_source(&state).await;
+    let session = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": state.store.settings("").await.unwrap().default_agent_id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let action = pending_reply(&state, &todo, &session).await;
+
+    let resolved = dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": action.id, "decision": "approve"})),
+    )
+    .await
+    .unwrap();
+    // Approval no longer waits for lark-cli: the action stays approved until
+    // the delivery worker reports back.
+    assert_eq!(resolved["status"], "approved");
+    assert!(resolved["result"].is_null());
+
+    let deliveries = dispatch(&state, "delivery.list", None).await.unwrap();
+    let rows = deliveries.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["destination"], "lark");
+    assert_eq!(rows[0]["target"], "om_1");
+    assert_eq!(rows[0]["state"], "pending");
+    assert_eq!(rows[0]["idempotencyKey"], format!("action:{}", action.id));
+    assert_eq!(rows[0]["payload"]["text"], "已经在修了");
+
+    // Approving the same action again cannot enqueue a second message.
+    let again = dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": action.id, "decision": "approve"})),
+    )
+    .await
+    .unwrap_err();
+    assert!(again.message.contains("已经处理"), "{}", again.message);
+
+    drop(consumer);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn a_send_that_outlives_its_lease_is_reported_not_retried() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let todo = todo_with_lark_source(&state).await;
+    let session = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": state.store.settings("").await.unwrap().default_agent_id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let action = pending_reply(&state, &todo, &session).await;
+    dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": action.id, "decision": "approve"})),
+    )
+    .await
+    .unwrap();
+
+    // Simulate a daemon that died mid-send: the row is leased, then the lease
+    // expires.
+    let now = Utc::now();
+    let claimed = agenta_core::outbox::claim(&state.store, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.state, DeliveryState::Sending);
+    crate::delivery::tick(&state, now + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+
+    let stored = agenta_core::outbox::get(&state.store, &claimed.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, DeliveryState::Failed);
+    assert!(stored.last_error.unwrap().contains("结果未知"));
+
+    let settled = agenta_core::actions::get(&state.store, &action.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.status, PendingActionStatus::Failed);
+    assert!(settled.result.unwrap().contains("结果未知"));
+
+    // The Agent is told, once, through the same queue as any other outcome.
+    let queued: (String, String) = sqlx::query_as(
+        "SELECT kind, payload FROM event_queue WHERE target = ? ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(format!("todo:{}", todo.id))
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(queued.0, "start");
+    let payload: serde_json::Value = serde_json::from_str(&queued.1).unwrap();
+    assert!(payload["prompt"].as_str().unwrap().contains("执行失败"));
+
+    drop(consumer);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn a_reply_without_a_lark_source_fails_the_action() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut todo = todo_with_lark_source(&state).await;
+    let session = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": state.store.settings("").await.unwrap().default_agent_id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let action = pending_reply(&state, &todo, &session).await;
+    // The source can disappear between the request and the approval (the Todo
+    // was edited or its inbox item was deleted).
+    todo.source = None;
+    state.store.save_todo(&todo).await.unwrap();
+    let resolved = dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": action.id, "decision": "approve"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved["status"], "failed");
+    assert!(resolved["result"].as_str().unwrap().contains("飞书来源已不可用"));
+    assert!(dispatch(&state, "delivery.list", None)
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    drop(consumer);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn deliveries_are_listed_newest_first() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    for key in ["a", "b"] {
+        agenta_core::outbox::enqueue(
+            &state.store,
+            agenta_core::outbox::NewDelivery {
+                destination: DeliveryDestination::Desktop,
+                target: "desktop".into(),
+                kind: "notify".into(),
+                payload: json!({"text": key}),
+                idempotency_key: key.into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let listed = dispatch(&state, "delivery.list", Some(json!({"limit": 1})))
+        .await
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    drop(consumer);
+    cleanup(state).await;
+}

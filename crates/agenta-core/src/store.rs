@@ -132,6 +132,14 @@ impl Store {
             )",
             "CREATE INDEX IF NOT EXISTS idx_actions_pending ON pending_actions(status, created_at)",
             "CREATE INDEX IF NOT EXISTS idx_actions_todo ON pending_actions(todo_id, status)",
+            "CREATE TABLE IF NOT EXISTS deliveries (
+                id TEXT PRIMARY KEY, destination TEXT NOT NULL, target TEXT NOT NULL,
+                kind TEXT NOT NULL, payload TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE,
+                state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+                next_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, result TEXT,
+                created_at INTEGER NOT NULL, sent_at INTEGER
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_deliveries_due ON deliveries(state, next_at)",
         ];
         for statement in statements {
             sqlx::query(statement)

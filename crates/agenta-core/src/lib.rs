@@ -3,6 +3,7 @@ pub mod automation;
 pub mod delegation;
 pub mod input_commands;
 pub mod memory;
+pub mod outbox;
 pub mod reminders;
 pub mod routines;
 pub mod service;

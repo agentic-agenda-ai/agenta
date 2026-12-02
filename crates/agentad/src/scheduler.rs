@@ -108,6 +108,9 @@ pub(crate) async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
                 if let Err(error) = crate::pr_watch::tick(&state, Utc::now()).await {
                     tracing::warn!(%error, "pull request poll failed");
                 }
+                if let Err(error) = crate::delivery::tick(&state, Utc::now()).await {
+                    tracing::warn!(%error, "delivery worker failed");
+                }
                 for _ in 0..32 {
                     if *stop.borrow() { return; }
                     match next_event(&state, &limits).await {

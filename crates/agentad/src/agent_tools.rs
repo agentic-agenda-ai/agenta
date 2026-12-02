@@ -5,12 +5,13 @@
 //! owns the clock, the Todo state and the credentials.
 use crate::{
     rpc::{conflict, internal, invalid_params, not_found},
-    state::{find_lark_cli, AppState},
+    state::AppState,
 };
 use agenta_core::{actions, automation, memory, routines, service};
 use agenta_protocol::{
     AcceptDelegationParams, Agent, ApprovalAction, CancelFollowupParams, CheckDelegationsParams,
-    DelegateParams, Delegation, DeleteMemoryParams, Group, LinkPullRequestParams,
+    DelegateParams, Delegation, DeleteMemoryParams, DeliveryDestination, Group,
+    LinkPullRequestParams,
     ListMemoriesParams, Memory, MemoryScope, PendingAction, PendingActionStatus,
     PullRequestLink, PullRequestReview, PullRequestState, RecallParams, RememberParams,
     RequestApprovalParams, ResolveActionParams, Routine, RpcError, ScheduleFollowupParams,
@@ -269,8 +270,8 @@ pub(crate) async fn request_approval(
     Ok(action)
 }
 
-/// Execute an approved action. The Agent never holds these credentials; it
-/// only sees the outcome in the follow-up message.
+/// Execute an approved action that is a local write. Anything that leaves the
+/// machine goes through the delivery queue instead.
 async fn execute(state: &AppState, action: &PendingAction) -> Result<String, String> {
     match &action.action {
         ApprovalAction::TodoComplete => {
@@ -291,65 +292,100 @@ async fn execute(state: &AppState, action: &PendingAction) -> Result<String, Str
             state.broadcast(ServerEvent::TodoUpserted { todo: updated });
             Ok("Todo 已标记为完成".to_string())
         }
-        ApprovalAction::LarkReply { text } => {
-            let Some(todo_id) = action.todo_id.as_deref() else {
-                return Err("待批准动作缺少 Todo".to_string());
-            };
-            let todo = state
-                .store
-                .get_todo(todo_id)
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "Todo 已删除".to_string())?;
-            let detail = todo
-                .source
-                .as_ref()
-                .and_then(|source| source.detail.as_deref())
-                .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
-                .ok_or_else(|| "Todo 的飞书来源已不可用".to_string())?;
-            let message_id = detail
-                .get("messageId")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| "缺少飞书 message id".to_string())?;
-            let profile = detail
-                .get("profile")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| "缺少飞书 Bot profile".to_string())?;
-            let cli = find_lark_cli().ok_or_else(|| "没有找到 lark-cli".to_string())?;
-            agenta_source::lark::reply(&cli, profile, message_id, text)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok("已回复飞书消息".to_string())
+        ApprovalAction::LarkReply { .. } => {
+            Err("飞书回复由投递队列执行".to_string())
         }
     }
 }
 
-pub(crate) async fn resolve_action(
-    state: &AppState,
-    params: ResolveActionParams,
-) -> Result<PendingAction, RpcError> {
-    let claimed = actions::resolve(&state.store, &params.id, &params.decision, Utc::now())
+struct LarkTarget {
+    profile: String,
+    message_id: String,
+}
+
+/// The Todo's飞书 source carries the bot profile and the message to reply to.
+async fn lark_target(state: &AppState, action: &PendingAction) -> Result<LarkTarget, String> {
+    let Some(todo_id) = action.todo_id.as_deref() else {
+        return Err("待批准动作缺少 Todo".to_string());
+    };
+    let todo = state
+        .store
+        .get_todo(todo_id)
         .await
-        .map_err(conflict)?;
-    let (result, failed) = if claimed.status == PendingActionStatus::Rejected {
-        ("用户拒绝了此操作".to_string(), false)
-    } else {
-        match execute(state, &claimed).await {
-            Ok(result) => (result, false),
-            Err(error) => (format!("执行失败：{error}"), true),
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Todo 已删除".to_string())?;
+    let detail = todo
+        .source
+        .as_ref()
+        .and_then(|source| source.detail.as_deref())
+        .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
+        .ok_or_else(|| "Todo 的飞书来源已不可用".to_string())?;
+    Ok(LarkTarget {
+        message_id: detail
+            .get("messageId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "缺少飞书 message id".to_string())?
+            .to_string(),
+        profile: detail
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "缺少飞书 Bot profile".to_string())?
+            .to_string(),
+    })
+}
+
+/// Record the approved reply and let the delivery worker send it. Approval
+/// must not block on the network, and a restart in between must not lose it.
+async fn queue_lark_reply(
+    state: &AppState,
+    action: PendingAction,
+    text: &str,
+) -> Result<PendingAction, RpcError> {
+    let target = match lark_target(state, &action).await {
+        Ok(target) => target,
+        Err(error) => {
+            return settle_action(state, action, &format!("执行失败：{error}"), true).await
         }
     };
-    let action = actions::finish(&state.store, &claimed.id, &result, failed)
+    agenta_core::outbox::enqueue(
+        &state.store,
+        agenta_core::outbox::NewDelivery {
+            destination: DeliveryDestination::Lark,
+            target: target.message_id.clone(),
+            kind: "lark_reply".to_string(),
+            payload: json!({
+                "profile": target.profile,
+                "messageId": target.message_id,
+                "text": text,
+                "actionId": action.id,
+            }),
+            idempotency_key: format!("action:{}", action.id),
+        },
+    )
+    .await
+    .map_err(internal)?;
+    state.broadcast(ServerEvent::PendingActionUpserted {
+        action: action.clone(),
+    });
+    Ok(action)
+}
+
+/// Finish an action and tell the Agent what happened. Reusing the durable
+/// queue means the outcome survives a restart between approval and delivery.
+pub(crate) async fn settle_action(
+    state: &AppState,
+    action: PendingAction,
+    result: &str,
+    failed: bool,
+) -> Result<PendingAction, RpcError> {
+    let action = actions::finish(&state.store, &action.id, result, failed)
         .await
         .map_err(internal)?;
     state.broadcast(ServerEvent::PendingActionUpserted {
         action: action.clone(),
     });
-
     if let Some(todo_id) = action.todo_id.clone() {
         clear_approval_reason(state, &todo_id, &action.title).await;
-        // The Agent learns the outcome on its next turn. Reusing the durable
-        // queue means this survives a restart between approval and delivery.
         let closed = state
             .store
             .get_todo(&todo_id)
@@ -391,6 +427,26 @@ pub(crate) async fn resolve_action(
         .map_err(internal)?;
     }
     Ok(action)
+}
+
+pub(crate) async fn resolve_action(
+    state: &AppState,
+    params: ResolveActionParams,
+) -> Result<PendingAction, RpcError> {
+    let claimed = actions::resolve(&state.store, &params.id, &params.decision, Utc::now())
+        .await
+        .map_err(conflict)?;
+    if claimed.status == PendingActionStatus::Rejected {
+        return settle_action(state, claimed, "用户拒绝了此操作", false).await;
+    }
+    if let ApprovalAction::LarkReply { text } = claimed.action.clone() {
+        return queue_lark_reply(state, claimed, &text).await;
+    }
+    let (result, failed) = match execute(state, &claimed).await {
+        Ok(result) => (result, false),
+        Err(error) => (format!("执行失败：{error}"), true),
+    };
+    settle_action(state, claimed, &result, failed).await
 }
 
 async fn clear_approval_reason(state: &AppState, todo_id: &str, title: &str) {

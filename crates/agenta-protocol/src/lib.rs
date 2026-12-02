@@ -1163,6 +1163,49 @@ pub struct Delegation {
     pub pending_approval: Option<String>,
 }
 
+/// Where an outbound message is going. The destination decides which
+/// credential the daemon uses; the Agent never holds one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum DeliveryDestination {
+    Lark,
+    Desktop,
+    Github,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum DeliveryState {
+    Pending,
+    Sending,
+    Sent,
+    Failed,
+}
+
+/// One outbound message. Written before the network call so an approval
+/// survives a restart between the decision and the send.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Delivery {
+    pub id: Id,
+    pub destination: DeliveryDestination,
+    /// The Lark message id, GitHub repo#number, or desktop channel.
+    pub target: String,
+    pub kind: String,
+    #[ts(type = "unknown")]
+    pub payload: JsonValue,
+    pub idempotency_key: String,
+    pub state: DeliveryState,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub result: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub sent_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]

@@ -228,6 +228,16 @@ pub async fn dispatch(
             });
             to_value(memory)
         }
+        "delivery.list" => {
+            let limit = params
+                .and_then(|value| value.get("limit").and_then(Value::as_u64))
+                .unwrap_or(20)
+                .min(100) as i64;
+            let deliveries = agenta_core::outbox::list(&state.store, limit)
+                .await
+                .map_err(internal)?;
+            to_value(deliveries)
+        }
         "memory.list" => {
             let memories = crate::agent_tools::list_memories(state, parse(params)?).await?;
             to_value(memories)
