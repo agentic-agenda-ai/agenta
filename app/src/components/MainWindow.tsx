@@ -494,7 +494,8 @@ export function MainWindow() {
         ) : null}
       </div>
 
-      <div className={todoView || conversationView ? "app-main todo-main" : "app-main"} inert={captureMode === "todo"}>
+      <div className={`app-main${todoView || conversationView ? " todo-main" : view === "inbox" ? " inbox-main" : ""}`}
+        inert={captureMode === "todo"}>
         <Sidebar
           bootstrap={bootstrap}
           view={view}
@@ -543,19 +544,13 @@ export function MainWindow() {
         {todoView || conversationView ? (
           <>
             <section className={`list-pane${todoView && layout === "board" ? " board-pane" : ""}`}>
-              <header className={todoView ? "todo-list-top todo-list-controls" : "todo-list-top"}>
+              <header className={todoView ? "list-pane-header todo-list-controls" : "list-pane-header"}>
                 <div className="list-header">
                   <div className="list-identity">
                     <div className="list-title-line">
                       <h2 title={listTitle}>{listTitle}</h2>
                       <span className="list-count">{t("{0} 项", conversationView ? conversationRows.length
                         : todos.length + pendingStandalone.length)}</span>
-                      {conversationView ? (
-                        <button type="button" className="conversation-list-search ghost-button"
-                          title={t("搜索对话")} aria-label={t("搜索对话")} onClick={() => setConversationSearch(true)}>
-                          <span className="todo-search-icon" aria-hidden="true" />
-                        </button>
-                      ) : null}
                     </div>
                     {workspaceScope ? (
                       <div className="list-context">
@@ -576,7 +571,7 @@ export function MainWindow() {
                   ) : null}
                 </div>
                 {workspaceView ? (
-                  <div className="todo-toolbar">
+                  <div className="list-toolbar">
                     <div className="todo-layout-switch workspace-view-switch" role="group" aria-label={t("工作区视图")}>
                       <button type="button" aria-pressed={workspaceTab === "todo"} onClick={() => setWorkspaceTab("todo")}>
                         Todo
@@ -590,11 +585,26 @@ export function MainWindow() {
                     </div>
                   </div>
                 ) : null}
+                {conversationView ? (
+                  <div className="list-toolbar">
+                    <button
+                      type="button"
+                      className="list-search conversation-list-search"
+                      aria-haspopup="dialog"
+                      aria-keyshortcuts="Meta+K Control+K"
+                      onClick={() => setConversationSearch(true)}
+                    >
+                      <span className="list-search-icon" aria-hidden="true" />
+                      {t("搜索对话")}
+                      <kbd aria-hidden="true">⌘ K</kbd>
+                    </button>
+                  </div>
+                ) : null}
                 {todoView ? (
                   <>
-                    <div className="todo-toolbar todo-search-row">
-                      <label className="todo-search">
-                        <span className="todo-search-icon" aria-hidden="true" />
+                    <div className="list-toolbar todo-search-row">
+                      <label className="list-search">
+                        <span className="list-search-icon" aria-hidden="true" />
                         <input
                           value={search}
                           onChange={(event) => {

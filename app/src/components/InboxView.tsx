@@ -239,7 +239,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
   }
 
   return (
-    <div className="page inbox-page">
+    <div className="page">
       {selected ? (
         <>
           <div className="page-header inbox-detail-toolbar">
@@ -281,36 +281,42 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
         </>
       ) : (
         <>
-          <div className="page-header inbox-list-header">
-            <h1 ref={listHeadingRef} tabIndex={-1}>{t("收件箱")}</h1>
-            <SearchField
-              className="todo-search inbox-search"
-              label={t("搜索消息")}
-              value={search}
-              onChange={(value) => {
-                setSearch(value);
-                if (listRef.current) listRef.current.scrollTop = 0;
-              }}
-            >
-              <span className="todo-search-icon" aria-hidden="true" />
-            </SearchField>
-          </div>
-          <div className="inbox-filters" role="group" aria-label={t("收件箱筛选")}>
-            {filters.map(({ id, label }) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={id === filter}
-                onClick={() => {
-                  setFilter(id);
+          <header className="list-pane-header">
+            <div className="list-header">
+              <div className="list-title-line">
+                <h1 ref={listHeadingRef} tabIndex={-1}>{t("收件箱")}</h1>
+              </div>
+            </div>
+            <div className="list-toolbar">
+              <SearchField
+                className="list-search inbox-search"
+                label={t("搜索消息")}
+                value={search}
+                onChange={(value) => {
+                  setSearch(value);
                   if (listRef.current) listRef.current.scrollTop = 0;
                 }}
               >
-                {t(label)}
-                {id !== "messages" ? <span className="inbox-filter-count">{counts[id]}</span> : null}
-              </button>
-            ))}
-          </div>
+                <span className="list-search-icon" aria-hidden="true" />
+              </SearchField>
+            </div>
+            <div className="inbox-filters" role="group" aria-label={t("收件箱筛选")}>
+              {filters.map(({ id, label }) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={id === filter}
+                  onClick={() => {
+                    setFilter(id);
+                    if (listRef.current) listRef.current.scrollTop = 0;
+                  }}
+                >
+                  {t(label)}
+                  {id !== "messages" ? <span className="inbox-filter-count">{counts[id]}</span> : null}
+                </button>
+              ))}
+            </div>
+          </header>
           <div className="page-body inbox-list" ref={listRef}>
             {items.length === 0 ? (
               <EmptyState icon="📥" title={t(query ? "没有匹配的消息" : emptyTitle)}>
