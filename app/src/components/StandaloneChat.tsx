@@ -149,7 +149,7 @@ export default function StandaloneChat({
   }
 
   return (
-    <ConversationArtifactWorkspace session={session}>
+    <ConversationArtifactWorkspace session={session} heading={
       <header className="detail-header">
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={session?.title}>{session?.title || t("新对话")}</h1>
@@ -186,6 +186,7 @@ export default function StandaloneChat({
           </div>
         )}
       </header>
+    }>
       <div className="detail-body todo-session-body">
         <TodoConversation session={session} events={events} pendingApprovalId={session?.pendingApproval?.id}
           emptyTitle={t("开始对话")}

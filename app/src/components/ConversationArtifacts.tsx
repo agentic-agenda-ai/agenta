@@ -89,19 +89,20 @@ export function useArtifactWorkspace() {
 type ArtifactReaderState = {
   sessionId: string;
   tabs: ConversationArtifact[];
-  active: string;
-  visible: boolean;
+  active?: string;
 };
 
-export function ConversationArtifactWorkspace({ session, children }: {
+export function ConversationArtifactWorkspace({ session, heading, children }: {
   session?: Session;
+  heading: ReactNode;
   children: ReactNode;
 }) {
   const sessionId = session?.id;
   const [overviewSession, setOverviewSession] = useState<string>();
   const [reader, setReader] = useState<ArtifactReaderState>();
   const current = reader?.sessionId === sessionId ? reader : undefined;
-  const { artifacts, status } = useConversationArtifacts(session, Boolean(current?.visible || (sessionId && overviewSession === sessionId)));
+  const activeArtifact = current?.active;
+  const { artifacts, status } = useConversationArtifacts(session, Boolean(activeArtifact || (sessionId && overviewSession === sessionId)));
 
   function openArtifact(artifact: ConversationArtifact) {
     if (!sessionId) return;
@@ -109,7 +110,7 @@ export function ConversationArtifactWorkspace({ session, children }: {
     setReader((previous) => {
       const tabs = previous?.sessionId === sessionId ? previous.tabs : [];
       return {
-        sessionId, active, visible: true,
+        sessionId, active,
         tabs: tabs.some((item) => artifactKey(item) === active) ? tabs : [...tabs, artifact],
       };
     });
@@ -131,44 +132,47 @@ export function ConversationArtifactWorkspace({ session, children }: {
   }
 
   return (
-    <div className="conversation-workspace">
+    <div className="detail-pane conversation-workspace" data-reading={activeArtifact ? "" : undefined}>
       <ArtifactWorkspaceContext.Provider value={{
-        artifacts, status, openArtifact,
-        activeArtifact: current?.visible ? current.active : undefined,
+        artifacts, status, openArtifact, activeArtifact,
         onOverviewToggle: (open) => setOverviewSession((previous) =>
           open ? sessionId : previous === sessionId ? undefined : previous),
       }}>
-        <div className="detail-pane">{children}</div>
+        <div className="conversation-workspace-heading">{heading}</div>
+        {current ? (
+          <div className="conversation-workspace-tabs">
+            <button type="button" className="ghost-button conversation-message-tab" aria-pressed={!activeArtifact}
+              title={t("返回对话")} onClick={() => updateReader((state) => ({ ...state, active: undefined }))}>
+              {t("对话消息")}
+            </button>
+            <div className="conversation-reader-tabs" role="group" aria-label={t("已打开的产物")}>
+              {current.tabs.map((artifact) => {
+                const key = artifactKey(artifact);
+                return (
+                  <div className="conversation-reader-tab" key={key} data-active={key === activeArtifact ? "" : undefined}>
+                    <button type="button" title={artifact.title} aria-pressed={key === activeArtifact}
+                      onClick={() => updateReader((state) => ({ ...state, active: key }))}>{artifact.title}</button>
+                    <button type="button" aria-label={t("关闭产物 {0}", artifact.title)} onClick={() => closeTab(key)}>×</button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+        {children}
       </ArtifactWorkspaceContext.Provider>
       {current && sessionId ? (
-        <aside className="conversation-artifact-reader" hidden={!current.visible} aria-label={t("产物预览")}>
-          <header className="conversation-reader-toolbar">
-            <h2>{t("产物预览")}</h2>
-            <button className="ghost-button conversation-reader-close" type="button" aria-label={t("收起产物预览")}
-              title={t("收起产物预览")} onClick={() => updateReader((state) => ({ ...state, visible: false }))}>×</button>
-          </header>
-          <div className="conversation-reader-tabs" role="group" aria-label={t("已打开的产物")}>
-            {current.tabs.map((artifact) => {
-              const key = artifactKey(artifact);
-              return (
-                <div className="conversation-reader-tab" key={key} data-active={key === current.active ? "" : undefined}>
-                  <button type="button" title={artifact.title} aria-pressed={key === current.active}
-                    onClick={() => updateReader((state) => ({ ...state, active: key }))}>{artifact.title}</button>
-                  <button type="button" aria-label={t("关闭产物 {0}", artifact.title)} onClick={() => closeTab(key)}>×</button>
-                </div>
-              );
-            })}
-          </div>
+        <section className="conversation-artifact-reader" hidden={!activeArtifact} aria-label={t("产物预览")}>
           {current.tabs.map((stored) => {
             const key = artifactKey(stored);
             const artifact = artifacts.find((item) => artifactKey(item) === key) ?? stored;
             return (
-              <div key={key} className="conversation-reader-page" hidden={key !== current.active}>
+              <div key={key} className="conversation-reader-page" hidden={key !== activeArtifact}>
                 <ArtifactPreview key={artifact.updatedAt} artifact={artifact} sessionId={sessionId} />
               </div>
             );
           })}
-        </aside>
+        </section>
       ) : null}
     </div>
   );

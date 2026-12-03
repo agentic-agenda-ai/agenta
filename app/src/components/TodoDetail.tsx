@@ -378,7 +378,7 @@ export function TodoDetail({
   }
 
   return (
-    <ConversationArtifactWorkspace session={tab === "sessions" ? displayedSession : undefined}>
+    <ConversationArtifactWorkspace session={tab === "sessions" ? displayedSession : undefined} heading={<>
       <div className="detail-header">
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={title}>{title}</h1>
@@ -436,21 +436,22 @@ export function TodoDetail({
         </button>
       </div>
 
+      {tab === "sessions" ? (
+        <TodoConversationControls
+          agents={bootstrap?.agents ?? []}
+          sessions={sessions}
+          current={displayedSession}
+          busy={creating || sending}
+          onSelectSession={selectConversation}
+          onNewSession={openNewConversation}
+          onArchive={archiveSession}
+          onOpenChanges={openChanges}
+          onPromoteWorkspace={onSessionProject && displayedSession && !historySession &&
+              canPromoteDirectory(displayedSession, bootstrap?.home) ? setProjectSession : undefined}
+        />
+      ) : null}
+    </>}>
       <div className={tab === "sessions" ? "detail-body todo-session-body" : "detail-body"}>
-        {tab === "sessions" ? (
-          <TodoConversationControls
-            agents={bootstrap?.agents ?? []}
-            sessions={sessions}
-            current={displayedSession}
-            busy={creating || sending}
-            onSelectSession={selectConversation}
-            onNewSession={openNewConversation}
-            onArchive={archiveSession}
-            onOpenChanges={openChanges}
-            onPromoteWorkspace={onSessionProject && displayedSession && !historySession &&
-                canPromoteDirectory(displayedSession, bootstrap?.home) ? setProjectSession : undefined}
-          />
-        ) : null}
         <TodoApprovals todo={todo} />
         {tab === "sessions" ? (
           <>
