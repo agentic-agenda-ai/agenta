@@ -560,15 +560,11 @@ export function MainWindow() {
                       </div>
                     ) : null}
                   </div>
-                  {todoView ? (
-                    <button className="todo-create-action" type="button" onClick={() => setCaptureMode("todo")}>
-                      <span className="create-icon" aria-hidden="true" />{t("新建 Todo")}
-                    </button>
-                  ) : workspaceView ? (
-                    <button className="todo-create-action" type="button" onClick={() => openNewConversation(true)}>
-                      <ComposeIcon />{t("新对话")}
-                    </button>
-                  ) : null}
+                  <button className="list-create-action" type="button" aria-haspopup={todoView ? "dialog" : undefined}
+                    onClick={() => todoView ? setCaptureMode("todo") : openNewConversation(workspaceView)}>
+                    <ComposeIcon />
+                    {t(todoView ? "新建 Todo" : "新对话")}
+                  </button>
                 </div>
                 {workspaceView ? (
                   <div className="list-toolbar">

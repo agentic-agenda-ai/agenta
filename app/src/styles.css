@@ -644,9 +644,10 @@ select {
   white-space: nowrap;
 }
 
-.todo-create-action {
+.list-create-action {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   flex: none;
   gap: 6px;
   min-height: var(--list-control-height);
@@ -658,41 +659,13 @@ select {
   white-space: nowrap;
 }
 
-.todo-list-controls .todo-create-action {
-  justify-content: center;
-}
-
-.todo-create-action:is(:hover, :focus-visible) {
+.list-create-action:is(:hover, :focus-visible) {
   background: var(--panel-3);
   color: var(--text);
 }
 
-.create-icon {
-  position: relative;
-  flex: none;
-  width: 16px;
-  height: 16px;
-}
-
 .compose-icon {
   flex: none;
-}
-
-.create-icon::before,
-.create-icon::after {
-  content: "";
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 10px;
-  height: 1px;
-  border-radius: 1px;
-  background: currentColor;
-  transform: translate(-50%, -50%);
-}
-
-.create-icon::after {
-  transform: translate(-50%, -50%) rotate(90deg);
 }
 
 .list-context {
@@ -1045,7 +1018,7 @@ select {
 .todo-filters select:focus-visible,
 .side-new-conversation:focus-visible,
 .titlebar-capture:focus-visible,
-.todo-create-action:focus-visible {
+.list-create-action:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
 }

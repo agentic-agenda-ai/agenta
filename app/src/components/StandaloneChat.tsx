@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import { runtimeLabel } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
@@ -37,6 +37,8 @@ export default function StandaloneChat({
   const { bootstrap, connection, eventsBySession, loadEvents, rpc, refresh, toast } = useApp();
   const currentId = session?.id;
   const targetSeq = messageTarget?.sessionId === currentId ? messageTarget?.seq : undefined;
+  const workspaceFieldId = useId();
+  const agentFieldId = useId();
   const [workspaceChoice, setWorkspaceChoice] = useState(workspaceId ?? "");
   const [agentChoice, setAgentChoice] = useState("");
   const [sending, setSending] = useState(false);
@@ -171,18 +173,24 @@ export default function StandaloneChat({
           </div>
         ) : (
           <div className="conversation-draft-context">
-            <ChoiceSelect aria-label={t("工作区")} value={workspaceChoice} disabled={sending}
-              options={[
-                { value: "", label: t("临时工作区") },
-                ...(bootstrap?.workspaces ?? []).map((entry) => ({
-                  value: entry.id, label: entry.name,
-                  disabled: Boolean(group?.allowedWorkspaceIds.length && !group.allowedWorkspaceIds.includes(entry.id)),
-                })),
-              ]}
-              onChange={setWorkspaceChoice} />
-            <ChoiceSelect aria-label={t("选择 Agent")} value={agentId ?? ""} disabled={sending}
-              options={options.map((entry) => ({ value: entry.id, label: entry.name }))}
-              onChange={setAgentChoice} />
+            <div>
+              <label htmlFor={workspaceFieldId} className="field-label">{t("工作区")}</label>
+              <ChoiceSelect id={workspaceFieldId} value={workspaceChoice} disabled={sending}
+                options={[
+                  { value: "", label: t("临时工作区") },
+                  ...(bootstrap?.workspaces ?? []).map((entry) => ({
+                    value: entry.id, label: entry.name,
+                    disabled: Boolean(group?.allowedWorkspaceIds.length && !group.allowedWorkspaceIds.includes(entry.id)),
+                  })),
+                ]}
+                onChange={setWorkspaceChoice} />
+            </div>
+            <div>
+              <label htmlFor={agentFieldId} className="field-label">{t("选择 Agent")}</label>
+              <ChoiceSelect id={agentFieldId} value={agentId ?? ""} disabled={sending}
+                options={options.map((entry) => ({ value: entry.id, label: entry.name }))}
+                onChange={setAgentChoice} />
+            </div>
           </div>
         )}
       </header>
