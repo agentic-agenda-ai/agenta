@@ -5,6 +5,7 @@ import { summarizeTodoTitle } from "../lib/todos";
 import type { Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
+import { ConversationArtifactWorkspace } from "./ConversationArtifacts";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { ConversationOverview } from "./ConversationOverview";
 import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, type ComposerSendInput } from "./TodoConversation";
@@ -148,7 +149,7 @@ export default function StandaloneChat({
   }
 
   return (
-    <div className="detail-pane">
+    <ConversationArtifactWorkspace session={session}>
       <header className="detail-header">
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={session?.title}>{session?.title || t("新对话")}</h1>
@@ -231,7 +232,7 @@ export default function StandaloneChat({
       {session && projectDialog ? (
         <PromoteConversationDialog session={session} onClose={() => setProjectDialog(false)} onProject={onProject} />
       ) : null}
-    </div>
+    </ConversationArtifactWorkspace>
   );
 }
 

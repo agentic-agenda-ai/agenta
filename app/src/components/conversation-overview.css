@@ -15,11 +15,6 @@
   background: var(--panel);
 }
 
-.conversation-overview.choice-popover[data-expanded] {
-  inline-size: 820px;
-  padding: 12px;
-}
-
 .conversation-overview-heading {
   display: flex;
   align-items: center;
@@ -79,5 +74,5 @@
   text-align: start;
 }
 
-.conversation-overview-recent button:is(:hover, :focus-visible) { background: var(--accent-soft); }
+.conversation-overview-recent button:is(:hover, :focus-visible, [aria-current="true"]) { background: var(--accent-soft); }
 .conversation-overview-all { margin: 4px 0 0 2px; }

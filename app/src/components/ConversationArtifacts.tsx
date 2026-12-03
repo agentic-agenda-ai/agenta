@@ -1,6 +1,5 @@
-import { useEffect, useEffectEvent, useState } from "react";
+import { createContext, useContext, useEffect, useEffectEvent, useState, type ReactNode } from "react";
 import { workspaceArtifactReferences } from "../lib/conversation-artifacts";
-import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import type {
   ConversationArtifact, ConversationArtifactPreview, ListSessionArtifactsParams, ReadSessionArtifactParams, Session,
@@ -14,12 +13,21 @@ export function artifactKey({ source, path }: ConversationArtifact) {
   return `${source}:${path}`;
 }
 
-export function useConversationArtifacts(session: Session, open: boolean) {
+type ArtifactIndex = {
+  sessionId: string;
+  artifacts?: ConversationArtifact[];
+  failed?: boolean;
+};
+
+function useConversationArtifacts(session: Session | undefined, open: boolean) {
   const { connection, eventsBySession, rpc } = useApp();
-  const [artifacts, setArtifacts] = useState<ConversationArtifact[]>();
-  const [error, setError] = useState(false);
-  const available = Boolean(session.worktreePath || (session.runtime === "antigravity" && session.nativeSessionId));
-  const events = eventsBySession[session.id];
+  const [index, setIndex] = useState<ArtifactIndex>();
+  const sessionId = session?.id;
+  const runtime = session?.runtime;
+  const worktree = session?.worktreePath;
+  const nativeId = session?.nativeSessionId;
+  const available = Boolean(worktree || (runtime === "antigravity" && nativeId));
+  const events = sessionId ? eventsBySession[sessionId] : undefined;
   const readWorkspaceFiles = useEffectEvent(() => workspaceArtifactReferences(visibleConversationEvents(events) ?? []));
 
   // Ignore streamed chunks. A completed message or tool provides a stable file reference.
@@ -27,7 +35,7 @@ export function useConversationArtifacts(session: Session, open: boolean) {
   for (let i = (events?.length ?? 0) - 1; events && i >= 0; i -= 1) {
     const event = events[i];
     if (event.kind === "assistant_message" || event.kind === "file_change" || event.kind === "turn_completed" ||
-        (event.kind === "tool_completed" && session.runtime === "antigravity") ||
+        (event.kind === "tool_completed" && runtime === "antigravity") ||
         (event.kind === "notice" && (event.data as { historyRewind?: unknown } | null)?.historyRewind)) {
       revision = event.seq;
       break;
@@ -35,55 +43,133 @@ export function useConversationArtifacts(session: Session, open: boolean) {
   }
 
   useEffect(() => {
-    if (!open || !available || connection !== "online") return;
+    if (!open || !sessionId || !available || connection !== "online") return;
     let active = true;
     const timer = window.setTimeout(() => {
-      setError(false);
       const params: ListSessionArtifactsParams = {
-        sessionId: session.id,
-        workspaceFiles: session.worktreePath ? readWorkspaceFiles() : [],
+        sessionId,
+        workspaceFiles: worktree ? readWorkspaceFiles() : [],
       };
       void rpc<ConversationArtifact[]>("session.artifacts", params).then((result) => {
-        if (active) setArtifacts(result);
-      }).catch(() => { if (active) setError(true); });
+        if (active) setIndex({ sessionId, artifacts: result });
+      }).catch(() => {
+        if (active) setIndex((current) => ({
+          sessionId, artifacts: current?.sessionId === sessionId ? current.artifacts : undefined, failed: true,
+        }));
+      });
     }, 150);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [available, connection, open, revision, rpc, session.id, session.nativeSessionId, session.worktreePath]);
+  }, [available, connection, nativeId, open, revision, rpc, sessionId, worktree]);
 
-  const status = error ? "无法读取产物列表" : artifacts || !available ? "这段对话还没有产物。"
+  const current = index?.sessionId === sessionId ? index : undefined;
+  const status = current?.failed ? "无法读取产物列表" : current?.artifacts || !available ? "这段对话还没有产物。"
     : connection === "online" ? "正在读取文件…" : "当前不可用";
-  return { artifacts: available ? artifacts ?? [] : [], status: t(status) };
+  return { artifacts: available ? current?.artifacts ?? [] : [], status: t(status) };
 }
 
-export function ConversationArtifactBrowser({ sessionId, artifacts, initialSelection }: {
-  sessionId: string;
+type ArtifactWorkspace = {
   artifacts: ConversationArtifact[];
-  initialSelection?: string;
+  status: string;
+  activeArtifact?: string;
+  onOverviewToggle: (open: boolean) => void;
+  openArtifact: (artifact: ConversationArtifact) => void;
+};
+
+const ArtifactWorkspaceContext = createContext<ArtifactWorkspace | null>(null);
+
+export function useArtifactWorkspace() {
+  const workspace = useContext(ArtifactWorkspaceContext);
+  if (!workspace) throw new Error("Conversation overview needs an artifact workspace");
+  return workspace;
+}
+
+type ArtifactReaderState = {
+  sessionId: string;
+  tabs: ConversationArtifact[];
+  active: string;
+  visible: boolean;
+};
+
+export function ConversationArtifactWorkspace({ session, children }: {
+  session?: Session;
+  children: ReactNode;
 }) {
-  const [selection, setSelection] = useState(initialSelection);
-  const selected = artifacts.find((artifact) => artifactKey(artifact) === selection) ?? artifacts[0];
-  if (!selected) return null;
+  const sessionId = session?.id;
+  const [overviewSession, setOverviewSession] = useState<string>();
+  const [reader, setReader] = useState<ArtifactReaderState>();
+  const current = reader?.sessionId === sessionId ? reader : undefined;
+  const { artifacts, status } = useConversationArtifacts(session, Boolean(current?.visible || (sessionId && overviewSession === sessionId)));
+
+  function openArtifact(artifact: ConversationArtifact) {
+    if (!sessionId) return;
+    const active = artifactKey(artifact);
+    setReader((previous) => {
+      const tabs = previous?.sessionId === sessionId ? previous.tabs : [];
+      return {
+        sessionId, active, visible: true,
+        tabs: tabs.some((item) => artifactKey(item) === active) ? tabs : [...tabs, artifact],
+      };
+    });
+  }
+
+  function updateReader(update: (state: ArtifactReaderState) => ArtifactReaderState | undefined) {
+    setReader((previous) => previous && previous.sessionId === sessionId ? update(previous) : previous);
+  }
+
+  function closeTab(key: string) {
+    updateReader((state) => {
+      const index = state.tabs.findIndex((item) => artifactKey(item) === key);
+      if (index < 0) return state;
+      const tabs = state.tabs.filter((item) => artifactKey(item) !== key);
+      if (!tabs.length) return undefined;
+      const active = state.active === key ? artifactKey(tabs[Math.min(index, tabs.length - 1)]) : state.active;
+      return { ...state, tabs, active };
+    });
+  }
 
   return (
-    <div className="conversation-artifacts">
-      <ul className="conversation-artifact-list" aria-label={t("产物")}>
-        {artifacts.map((artifact) => {
-          const key = artifactKey(artifact);
-          return (
-            <li key={key}>
-              <button type="button" title={artifact.path} autoFocus={artifact === selected}
-                aria-current={artifact === selected ? "true" : undefined} onClick={() => setSelection(key)}>
-                <span>{artifact.title}</span>
-                <time dateTime={artifact.updatedAt}>{dateTime(artifact.updatedAt)}</time>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-      <ArtifactPreview key={`${artifactKey(selected)}:${selected.updatedAt}`} artifact={selected} sessionId={sessionId} />
+    <div className="conversation-workspace">
+      <ArtifactWorkspaceContext.Provider value={{
+        artifacts, status, openArtifact,
+        activeArtifact: current?.visible ? current.active : undefined,
+        onOverviewToggle: (open) => setOverviewSession((previous) =>
+          open ? sessionId : previous === sessionId ? undefined : previous),
+      }}>
+        <div className="detail-pane">{children}</div>
+      </ArtifactWorkspaceContext.Provider>
+      {current && sessionId ? (
+        <aside className="conversation-artifact-reader" hidden={!current.visible} aria-label={t("产物预览")}>
+          <header className="conversation-reader-toolbar">
+            <h2>{t("产物预览")}</h2>
+            <button className="ghost-button conversation-reader-close" type="button" aria-label={t("收起产物预览")}
+              title={t("收起产物预览")} onClick={() => updateReader((state) => ({ ...state, visible: false }))}>×</button>
+          </header>
+          <div className="conversation-reader-tabs" role="group" aria-label={t("已打开的产物")}>
+            {current.tabs.map((artifact) => {
+              const key = artifactKey(artifact);
+              return (
+                <div className="conversation-reader-tab" key={key} data-active={key === current.active ? "" : undefined}>
+                  <button type="button" title={artifact.title} aria-pressed={key === current.active}
+                    onClick={() => updateReader((state) => ({ ...state, active: key }))}>{artifact.title}</button>
+                  <button type="button" aria-label={t("关闭产物 {0}", artifact.title)} onClick={() => closeTab(key)}>×</button>
+                </div>
+              );
+            })}
+          </div>
+          {current.tabs.map((stored) => {
+            const key = artifactKey(stored);
+            const artifact = artifacts.find((item) => artifactKey(item) === key) ?? stored;
+            return (
+              <div key={key} className="conversation-reader-page" hidden={key !== current.active}>
+                <ArtifactPreview key={artifact.updatedAt} artifact={artifact} sessionId={sessionId} />
+              </div>
+            );
+          })}
+        </aside>
+      ) : null}
     </div>
   );
 }
@@ -107,12 +193,9 @@ function ArtifactPreview({ artifact, sessionId }: { artifact: ConversationArtifa
   }, [format, path, rpc, sessionId, source]);
 
   return (
-    <article className="conversation-artifact-preview">
+    <article className="conversation-artifact-preview" aria-label={artifact.title}>
       <header>
-        <div>
-          <h3>{artifact.title}</h3>
-          <small>{path}</small>
-        </div>
+        <small>{path}</small>
         {canOpen ? <button type="button" className={format === "file" ? "primary-button" : "ghost-button"}
           onClick={() => void bridge.openSessionFile(sessionId, path).catch(() => toast(t("文件不可用"), "error"))}>
           {t("打开原文件")}

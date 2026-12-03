@@ -21,6 +21,7 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
+import { ConversationArtifactWorkspace } from "./ConversationArtifacts";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, TodoConversationControls, type ComposerSendInput } from "./TodoConversation";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { Avatar, EmptyState, Modal } from "./ui";
@@ -377,7 +378,7 @@ export function TodoDetail({
   }
 
   return (
-    <div className="detail-pane">
+    <ConversationArtifactWorkspace session={tab === "sessions" ? displayedSession : undefined}>
       <div className="detail-header">
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={title}>{title}</h1>
@@ -834,7 +835,7 @@ export function TodoDetail({
           }}
         />
       ) : null}
-    </div>
+    </ConversationArtifactWorkspace>
   );
 }
 
