@@ -5,8 +5,8 @@ import { summarizeTodoTitle } from "../lib/todos";
 import type { Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
-import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
-import { ConversationArtifacts } from "./ConversationArtifacts";
+import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
+import { ConversationOverview } from "./ConversationOverview";
 import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, type ComposerSendInput } from "./TodoConversation";
 import { conversationDraftKey } from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
@@ -44,6 +44,7 @@ export default function StandaloneChat({
   const [savingTodo, setSavingTodo] = useState(false);
   const [projectDialog, setProjectDialog] = useState(false);
   const [changesOpen, setChangesOpen] = useState(false);
+  const openChanges = session?.worktreePath ? () => setChangesOpen(true) : undefined;
   const input = useRef<HTMLTextAreaElement>(null);
   const active = useRef(true);
   const actions = useConversationActions(session, currentId ? eventsBySession[currentId] : undefined, true, onForkedConversation);
@@ -153,10 +154,7 @@ export default function StandaloneChat({
           <h1 className="todo-heading" title={session?.title}>{session?.title || t("新对话")}</h1>
           {session ? (
             <div className="todo-conversation-controls">
-              <ConversationFiles session={session} />
-              <ConversationArtifacts key={session.id} session={session} />
-              {session.worktreePath ? <button type="button" className="ghost-button"
-                onClick={() => setChangesOpen(true)}>{t("变更")}</button> : null}
+              <ConversationOverview key={session.id} session={session} onOpenChanges={openChanges} />
               <StandaloneActions
                 session={session} canPromote={canPromoteDirectory(session, bootstrap?.home)}
                 busy={!online || savingTodo || sending}
@@ -211,7 +209,7 @@ export default function StandaloneChat({
           reviewWorkspaceId={currentWorkspace?.id}
           groupId={groupId}
           onUseTemporary={!session ? () => setWorkspaceChoice("") : undefined}
-          onOpenChanges={session?.worktreePath ? () => setChangesOpen(true) : undefined}
+          onOpenChanges={openChanges}
         />
       </div>
       {actions.dialog}

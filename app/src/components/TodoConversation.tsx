@@ -4,8 +4,8 @@ import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions, Run
 import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { useApp } from "../state";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
-import { ConversationFiles, ConversationFilesDialog } from "./ConversationFiles";
-import { ConversationArtifacts } from "./ConversationArtifacts";
+import { ConversationFilesDialog } from "./ConversationFiles";
+import { ConversationOverview } from "./ConversationOverview";
 import { ComposerPalette, type ComposerPaletteItem } from "./ComposerPalette";
 import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker";
 import { RuntimeIcon } from "./RuntimeIcon";
@@ -2071,6 +2071,7 @@ export function TodoConversationControls({
   onNewSession,
   onArchive,
   onPromoteWorkspace,
+  onOpenChanges,
 }: {
   agents: Agent[];
   sessions: Session[];
@@ -2080,6 +2081,7 @@ export function TodoConversationControls({
   onNewSession: (agentId: string) => void;
   onArchive: (session: Session) => void;
   onPromoteWorkspace?: (session: Session) => void;
+  onOpenChanges?: () => void;
 }) {
   const sessionsId = useId();
   const actionsId = useId();
@@ -2125,8 +2127,7 @@ export function TodoConversationControls({
           ]}
           onChange={onNewSession} />
         {current ? <>
-          <ConversationFiles key={current.id} session={current} />
-          <ConversationArtifacts key={`artifacts:${current.id}`} session={current} />
+          <ConversationOverview key={current.id} session={current} onOpenChanges={onOpenChanges} />
           <button type="button" className="ghost-button todo-conversation-more" popoverTarget={actionsId}
             aria-label={t("对话选项")} title={t("对话选项")}>
             ⋯

@@ -13,17 +13,6 @@ export function canPromoteDirectory(session: Session, home: string | undefined) 
   return [`${base}/scratch/${session.id}`, `${base}/worktrees/scratch/${session.id}`].includes(cwd);
 }
 
-export function ConversationFiles({ session }: { session: Session }) {
-  const [open, setOpen] = useState(false);
-  if (!session.worktreePath || !window.agenta?.listSessionFiles) return null;
-  return (
-    <>
-      <button type="button" className="ghost-button" onClick={() => setOpen(true)}>{t("文件")}</button>
-      {open ? <ConversationFilesDialog key={session.id} session={session} close={() => setOpen(false)} /> : null}
-    </>
-  );
-}
-
 export function ConversationFilesDialog({ session, close, onReference }: {
   session: Session;
   close: () => void;

@@ -122,6 +122,8 @@ export function TodoDetail({
     : undefined;
   const displayedSession = historySession ?? (newConversation ? undefined : activeSession);
   const displayedSessionId = displayedSession?.id;
+  const openChanges = displayedSession?.worktreePath && displayedSessionId === activeSessionId
+    ? () => setTab("diff") : undefined;
   const composerKey = displayedSession ? conversationDraftKey("session", displayedSession.id) : conversationDraftKey("todo", todo.id);
   const { setDraft: updateDraft } = useConversationDraft(composerKey);
   const actionSession = displayedSession ?? (tab === "diff" ? activeSession : undefined);
@@ -443,6 +445,7 @@ export function TodoDetail({
             onSelectSession={selectConversation}
             onNewSession={openNewConversation}
             onArchive={archiveSession}
+            onOpenChanges={openChanges}
             onPromoteWorkspace={onSessionProject && displayedSession && !historySession &&
                 canPromoteDirectory(displayedSession, bootstrap?.home) ? setProjectSession : undefined}
           />
@@ -708,7 +711,7 @@ export function TodoDetail({
             workspaceIsGit={activeWorkspace?.kind === "repo"}
             workspaceName={activeWorkspace?.name}
             reviewWorkspaceId={activeWorkspaceId}
-            onOpenChanges={displayedSession?.worktreePath ? () => setTab("diff") : undefined}
+            onOpenChanges={openChanges}
           />
         ) : null}
       </div>
