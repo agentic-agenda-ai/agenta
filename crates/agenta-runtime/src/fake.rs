@@ -141,6 +141,7 @@ pub async fn run(
         attachments: ctx.initial_attachments,
         codex_options: None,
         queue_id: None,
+        approval_reviewer: ctx.approval_reviewer,
     });
 
     if let Some(todo) = ctx

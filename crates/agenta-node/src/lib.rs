@@ -996,6 +996,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            default_approval_reviewer: Default::default(),
         };
 
         let diff = manager.diff(&session, Some(&workspace)).await.unwrap();
@@ -1118,6 +1119,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            default_approval_reviewer: Default::default(),
         };
 
         let diff = manager.diff(&session, Some(&workspace)).await.unwrap();

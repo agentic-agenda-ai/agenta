@@ -1,8 +1,8 @@
 import { t } from "../lib/i18n";
 import { useState } from "react";
-import type { AddGroupMemberParams, Agent, CreateAgentParams, Effort, Group, RuntimeKind } from "../protocol";
+import type { AddGroupMemberParams, Agent, ApprovalReviewer, CreateAgentParams, Effort, Group, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
-import { effortLabel, runtimeLabel } from "../lib/format";
+import { approvalReviewerLabel, effortLabel, runtimeLabel } from "../lib/format";
 import { ChoiceSelect } from "./ChoiceControls";
 import { EditAgentSkillsModal } from "./EditAgentSkillsModal";
 import { EditBotModal } from "./EditBotModal";
@@ -166,6 +166,13 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
         <h3>{t("人设")}</h3>
         <div className="settings-detail-text">{agent.description || t("还没有描述。")}</div>
       </div>
+      {agent.runtime === "codex" ? (
+        <div className="settings-entity-block">
+          <h3>{t("默认审批方式")}</h3>
+          <div className="settings-detail-text">{t(approvalReviewerLabel[agent.approvalReviewer])}</div>
+          <p className="settings-row-meta">{t("新建会话时沿用；单个会话可以在对话里改。")}</p>
+        </div>
+      ) : null}
       {agent.systemPrompt ? (
         <SettingsDisclosure label={t("系统提示词")}>
           <div className="settings-detail-text">{agent.systemPrompt}</div>
@@ -348,6 +355,9 @@ function AgentFormModal({
       "",
   );
   const [effort, setEffort] = useState<Effort>(agent?.effort ?? "medium");
+  const [approvalReviewer, setApprovalReviewer] = useState<ApprovalReviewer>(
+    agent?.approvalReviewer ?? "user",
+  );
   const [systemPrompt, setSystemPrompt] = useState(agent?.systemPrompt ?? "");
   const [saving, setSaving] = useState(false);
 
@@ -379,6 +389,7 @@ function AgentFormModal({
         runtime,
         model: model.trim(),
         effort,
+        approvalReviewer: runtime === "codex" ? approvalReviewer : "user",
         systemPrompt: systemPrompt.trim(),
       };
       const saved = agent
@@ -459,6 +470,21 @@ function AgentFormModal({
           onChange={setEffort}
         />
       </div>
+      {runtime === "codex" ? (
+        <div>
+          <div className="field-label" id="agent-reviewer-label">{t("默认审批方式")}</div>
+          <ChoiceSelect
+            aria-labelledby="agent-reviewer-label"
+            value={approvalReviewer}
+            options={(["user", "auto_review"] as const).map((value) => ({
+              value,
+              label: t(approvalReviewerLabel[value]),
+            }))}
+            onChange={setApprovalReviewer}
+          />
+          <p className="settings-row-meta">{t("新建会话时沿用；单个会话可以在对话里改。")}</p>
+        </div>
+      ) : null}
       <div>
         <div className="field-label">{t("系统提示词（可选）")}</div>
         <textarea className="textarea" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} placeholder={t("你是一个…")} />

@@ -643,6 +643,36 @@ pub async fn dispatch(
             .await
             .map_err(internal)?
         }
+        "session.getApprovalReviewer" => {
+            let params: SessionIdParams = parse(params)?;
+            let session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            if session.runtime != RuntimeKind::Codex {
+                return Err(invalid_params("审批方式仅适用于 Codex 会话"));
+            }
+            let reviewer = state
+                .store
+                .session_approval_reviewer(&session)
+                .await
+                .map_err(internal)?;
+            to_value(reviewer)
+        }
+        "session.setApprovalReviewer" => {
+            let params: SetSessionApprovalReviewerParams = parse(params)?;
+            if !state
+                .store
+                .set_session_approval_reviewer(&params.session_id, params.reviewer)
+                .await
+                .map_err(internal)?
+            {
+                return Err(conflict("审批方式只能改未归档的 Codex 会话"));
+            }
+            to_value(params.reviewer)
+        }
         "session.interrupt" => {
             let params: SessionIdParams = parse(params)?;
             conversation_queue::pause(state, &params.session_id).await?;
@@ -1191,6 +1221,10 @@ pub async fn dispatch(
             if params.model.trim().is_empty() {
                 return Err(invalid_params("模型不能为空"));
             }
+            let reviewer = params.approval_reviewer.unwrap_or_default();
+            if params.runtime != RuntimeKind::Codex && reviewer == ApprovalReviewer::AutoReview {
+                return Err(invalid_params("自动审查仅适用于 Codex"));
+            }
             let agent = Agent {
                 id: new_id(),
                 avatar: name.chars().next().unwrap_or('A').to_string(),
@@ -1201,6 +1235,7 @@ pub async fn dispatch(
                 runtime: params.runtime,
                 model: params.model,
                 effort: params.effort.unwrap_or_default(),
+                approval_reviewer: reviewer,
                 system_prompt: params.system_prompt.unwrap_or_default(),
                 skill_isolation: params.skill_isolation.unwrap_or_else(|| {
                     params
@@ -1252,6 +1287,16 @@ pub async fn dispatch(
             }
             if let Some(effort) = params.effort {
                 agent.effort = effort;
+            }
+            if let Some(reviewer) = params.approval_reviewer {
+                if agent.runtime != RuntimeKind::Codex && reviewer == ApprovalReviewer::AutoReview {
+                    return Err(invalid_params("自动审查仅适用于 Codex"));
+                }
+                agent.approval_reviewer = reviewer;
+            }
+            if agent.runtime != RuntimeKind::Codex {
+                // Switching away from Codex leaves no approval flow to review.
+                agent.approval_reviewer = ApprovalReviewer::User;
             }
             if let Some(system_prompt) = params.system_prompt {
                 agent.system_prompt = system_prompt;
@@ -1942,6 +1987,11 @@ pub(crate) async fn send_session_locked(
             .await
             .map_err(internal)?;
         crate::conversation_checkpoints::begin(state, &session).await;
+        let reviewer = state
+            .store
+            .session_approval_reviewer(&session)
+            .await
+            .map_err(internal)?;
         if let Err(error) = state
             .runtime_manager
             .send(
@@ -1950,6 +2000,7 @@ pub(crate) async fn send_session_locked(
                 staged.clone(),
                 session.codex_options.clone(),
                 None,
+                reviewer,
             )
             .await
         {
@@ -2246,6 +2297,7 @@ pub(crate) async fn create_session_locked(
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        default_approval_reviewer: agent.approval_reviewer,
     };
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
@@ -2290,6 +2342,11 @@ pub(crate) async fn create_session_locked(
         todo,
         workspace,
         cwd,
+        approval_reviewer: state
+            .store
+            .session_approval_reviewer(&session)
+            .await
+            .map_err(internal)?,
         codex_source_home: state.codex_source_home.clone(),
         agenta_home: state.home.clone(),
         mcp: state.mcp_bridge(),
@@ -2501,6 +2558,11 @@ pub(crate) async fn ensure_runtime_started(
                 todo,
                 workspace,
                 cwd,
+                approval_reviewer: state
+                    .store
+                    .session_approval_reviewer(session)
+                    .await
+                    .map_err(internal)?,
                 codex_source_home: state.codex_source_home.clone(),
                 agenta_home: state.home.clone(),
                 mcp: state.mcp_bridge(),

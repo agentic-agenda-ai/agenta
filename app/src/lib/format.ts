@@ -2,6 +2,7 @@ import { t } from "./i18n";
 import { interfaceLanguage } from "./preferences";
 import type {
   Agent,
+  ApprovalReviewer,
   Effort,
   Priority,
   Quadrant,
@@ -30,6 +31,11 @@ export const sessionStatusLabel: Record<SessionStatus, string> = {
   failed: "失败",
   interrupted: "已打断",
   archived: "已归档",
+};
+
+export const approvalReviewerLabel: Record<ApprovalReviewer, string> = {
+  user: "我来审批",
+  auto_review: "Codex 自动审查",
 };
 
 export const runtimeLabel: Record<RuntimeKind, string> = {

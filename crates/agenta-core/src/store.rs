@@ -1,6 +1,6 @@
 use agenta_protocol::{
-    Agent, AppSettings, ConversationSearchHit, Group, Id, InboxItem, Membership, RouterRole, Session, SessionEvent,
-    SessionStatus, Todo, Workspace,
+    Agent, AppSettings, ApprovalReviewer, ConversationSearchHit, Group, Id, InboxItem, Membership,
+    RouterRole, Session, SessionEvent, SessionStatus, Todo, Workspace,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
@@ -479,6 +479,43 @@ impl Store {
         self.put("session", &session.id, session).await
     }
 
+    pub async fn session_approval_reviewer(&self, session: &Session) -> Result<ApprovalReviewer> {
+        match self
+            .kv_get(&session_approval_reviewer_key(&session.id))
+            .await?
+        {
+            Some(value) => Ok(serde_json::from_str(&value)?),
+            None => Ok(session.default_approval_reviewer),
+        }
+    }
+
+    /// Returns false when the session cannot carry an override: only an
+    /// unarchived Codex session has an approval flow to configure.
+    pub async fn set_session_approval_reviewer(
+        &self,
+        id: &str,
+        reviewer: ApprovalReviewer,
+    ) -> Result<bool> {
+        // Keep the override outside the session snapshot: runtime event writes
+        // save the session too, and would otherwise restore an older value.
+        let result = sqlx::query(
+            "INSERT INTO kv (key, value, updated_at)
+             SELECT ?, ?, ? WHERE EXISTS (
+               SELECT 1 FROM entities WHERE kind = 'session' AND id = ?
+                 AND json_extract(data, '$.runtime') = 'codex'
+                 AND json_extract(data, '$.status') <> 'archived'
+             )
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(session_approval_reviewer_key(id))
+        .bind(serde_json::to_string(&reviewer)?)
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn conversation_queue<T: DeserializeOwned>(&self, id: &str) -> Result<Option<T>> {
         self.get("conversation_queue", id).await
     }
@@ -740,4 +777,8 @@ impl Store {
             .map(|session| session.id)
             .collect())
     }
+}
+
+fn session_approval_reviewer_key(session_id: &str) -> String {
+    format!("session:{session_id}:approval_reviewer")
 }

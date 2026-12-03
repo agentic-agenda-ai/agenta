@@ -1,7 +1,7 @@
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import { t } from "../lib/i18n";
-import type { AcpOptionSelection, Agent, CodexTurnOptions, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
-import { dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
+import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
+import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { useApp } from "../state";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
 import { ConversationFiles, ConversationFilesDialog } from "./ConversationFiles";
@@ -457,7 +457,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
 };
 
 type PalettePanel = "commands" | "context" | "modes" | "review" | "branches" | "status"
-  | "mentions" | "prs" | "skills" | "nativeOptions" | "nativeValues" | "permissions";
+  | "mentions" | "prs" | "skills" | "nativeOptions" | "nativeValues" | "permissions" | "reviewer";
 
 export function ConversationComposer(props: ConversationComposerProps) {
   return <SessionComposer key={props.draftKey} {...props} />;
@@ -517,6 +517,23 @@ function SessionComposer(props: ConversationComposerProps) {
   const codexSetup = useCodexComposer(session, effectiveAgent, codexCatalogModels, reviewWorkspaceId);
   const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected);
   const { options: settings } = codexSetup;
+  // The per-session override lives outside the session snapshot, so ask the
+  // daemon once per session instead of trusting a stale value.
+  const [approvalReviewer, setApprovalReviewer] = useState<ApprovalReviewer | undefined>(undefined);
+  const sessionId = session?.id;
+  useEffect(() => {
+    setApprovalReviewer(undefined);
+    if (!sessionId || !codex) return;
+    let cancelled = false;
+    void rpc<ApprovalReviewer>("session.getApprovalReviewer", { sessionId })
+      .then((value) => {
+        if (!cancelled) setApprovalReviewer(value);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, codex]);
   const liveAcpChoices = session
     ? metadata.modelChoices
     : (draftAgent?.runtime === effectiveRuntime ? acpSetup.catalog?.modelChoices : undefined);
@@ -866,6 +883,12 @@ function SessionComposer(props: ConversationComposerProps) {
       disabled: (Boolean(session) && runtimeBusy) || busy || !connected,
       disabledReason: offline ?? (session ? waitForTurn : undefined),
     }] : []),
+    ...(codex && session ? [{
+      id: "reviewer", title: t("谁来审批"), icon: "status" as const, submenu: true,
+      detail: t(approvalReviewerLabel[approvalReviewer ?? session.defaultApprovalReviewer]),
+      disabled: runtimeBusy || busy || !connected,
+      disabledReason: offline ?? waitForTurn,
+    }] : []),
     { id: "status", title: t("会话信息"), command: "/status", icon: "status", submenu: true },
   ];
   const rootItems: ComposerPaletteItem[] = [
@@ -921,6 +944,10 @@ function SessionComposer(props: ConversationComposerProps) {
         disabledReason: offline ?? waitForTurn,
       }] : []),
     ] },
+    reviewer: { title: t("谁来审批"), items: (["user", "auto_review"] as const).map((value) => ({
+      id: value, title: t(approvalReviewerLabel[value]), icon: "status", checked: (approvalReviewer ?? session?.defaultApprovalReviewer) === value,
+      description: t(value === "auto_review" ? "Codex 自己判断，结论会记录在对话里。" : "每次需要授权时都来问你。"),
+    })) },
     permissions: { title: t("审批方式"), items: effectivePermissions.map((mode) => ({
       id: mode, title: permissionName(mode), icon: "status", checked: activePermissionMode === mode,
       description: t(mode === "never" ? "在现有 Agent 权限内运行，超出范围的动作仍会被拒绝。" : "需要授权时在对话里确认。"),
@@ -1234,6 +1261,16 @@ function SessionComposer(props: ConversationComposerProps) {
     toast(t("已保存工作区默认模型"), "success");
   }
 
+  function handleSelectReviewer(value: string) {
+    if (!session) return;
+    void rpc<ApprovalReviewer>("session.setApprovalReviewer", {
+      sessionId: session.id,
+      reviewer: value,
+    })
+      .then((saved) => setApprovalReviewer(saved))
+      .catch(() => {});
+  }
+
   function handleSelectPermission(mode: string) {
     if (session) {
       void rpc("session.configurePermissions", { sessionId: session.id, mode })
@@ -1308,6 +1345,11 @@ function SessionComposer(props: ConversationComposerProps) {
       closePanel();
       return;
     }
+    if (from === "reviewer") {
+      handleSelectReviewer(item.id);
+      closePanel();
+      return;
+    }
     if (from === "modes") {
       void codexSetup.update({ ...settings, planMode: item.id === "planMode" });
       clearSlash();
@@ -1328,6 +1370,7 @@ function SessionComposer(props: ConversationComposerProps) {
       case "context": return openPanel("context", "commands");
       case "nativeOptions": return openPanel("nativeOptions", "commands");
       case "permissions": return openPanel("permissions", "commands");
+      case "reviewer": return openPanel("reviewer", "commands");
       case "stashDraft":
       case "restoreDraft": {
         const saved = stash.draft;

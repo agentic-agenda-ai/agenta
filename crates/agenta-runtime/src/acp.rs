@@ -2955,6 +2955,7 @@ mod tests {
                 runtime: RuntimeKind::Antigravity,
                 model: String::new(),
                 effort: Effort::Medium,
+                approval_reviewer: Default::default(),
                 system_prompt: "Agent persona".into(),
                 skills: Vec::new(),
                 skill_isolation: true,
@@ -2966,6 +2967,7 @@ mod tests {
             todo: None,
             workspace: None,
             cwd: cwd.to_string_lossy().into_owned(),
+            approval_reviewer: Default::default(),
             agenta_home: cwd.clone(),
             codex_source_home: cwd,
             resume_session_id: None,
@@ -3208,7 +3210,7 @@ done
                     {"name": "compact", "description": "Compact context"}
             ]}));
             cmd_tx.send(RuntimeCommand::Send {
-                text: "/review HEAD".into(), attachments: Vec::new(), codex_options: None, queue_id: None,
+                text: "/review HEAD".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(),
             }).await?;
             let mut cleared = false;
             let mut config_updated = false;
@@ -3350,7 +3352,7 @@ done
             assert_eq!(selected["composer"]["modelChoiceId"], model_id);
             assert!(selected["composer"]["options"].as_array().unwrap().iter().all(|entry| entry["category"] != "mode"));
             cmd_tx.send(RuntimeCommand::Send {
-                text: "Prompt".into(), attachments: Vec::new(), codex_options: None, queue_id: None,
+                text: "Prompt".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(),
             }).await?;
             while let Some(event) = events.recv().await {
                 if let Some(composer) = event.data.as_ref().and_then(|data| data.get("composer")) {
@@ -3612,6 +3614,7 @@ done
                         attachments: vec![],
                         codex_options: None,
                         queue_id: Some(queue_id.into()),
+                        approval_reviewer: Default::default(),
                     })
                     .await?;
                 let mut accepted = false;

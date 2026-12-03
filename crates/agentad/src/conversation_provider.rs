@@ -367,6 +367,8 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             todo: scope.todo,
             workspace: scope.workspace,
             cwd: cwd.to_string_lossy().into_owned(),
+            // A capability probe never sends a turn, so the reviewer is moot.
+            approval_reviewer: Default::default(),
             codex_source_home: state.codex_source_home.clone(),
             agenta_home: state.home.clone(),
             // A catalog probe must not spawn the Agent tools server.

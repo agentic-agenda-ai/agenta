@@ -19,6 +19,16 @@ fn now() -> DateTime<Utc> {
 // Runtime
 // ---------------------------------------------------------------------------
 
+/// Who decides a Codex approval request: the person, or Codex's own reviewer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum ApprovalReviewer {
+    #[default]
+    User,
+    AutoReview,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export, rename_all = "lowercase")]
@@ -258,6 +268,8 @@ pub struct Agent {
     pub runtime: RuntimeKind,
     pub model: String,
     pub effort: Effort,
+    #[serde(default)]
+    pub approval_reviewer: ApprovalReviewer,
     pub system_prompt: String,
     pub skills: Vec<String>,
     // Older agents already had an enforced allowlist, including empty lists.
@@ -726,6 +738,10 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_event_at: Option<DateTime<Utc>>,
+    /// Copied from the Agent when the session starts. A later per-session
+    /// override lives in the store, not here.
+    #[serde(default)]
+    pub default_approval_reviewer: ApprovalReviewer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1762,6 +1778,7 @@ pub struct CreateAgentParams {
     pub runtime: RuntimeKind,
     pub model: String,
     pub effort: Option<Effort>,
+    pub approval_reviewer: Option<ApprovalReviewer>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
     pub skill_isolation: Option<bool>,
@@ -1778,6 +1795,7 @@ pub struct UpdateAgentParams {
     pub runtime: Option<RuntimeKind>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
+    pub approval_reviewer: Option<ApprovalReviewer>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
     pub skill_isolation: Option<bool>,
@@ -1902,6 +1920,14 @@ pub struct SetTodoDoneParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionIdParams {
     pub session_id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SetSessionApprovalReviewerParams {
+    pub session_id: Id,
+    pub reviewer: ApprovalReviewer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

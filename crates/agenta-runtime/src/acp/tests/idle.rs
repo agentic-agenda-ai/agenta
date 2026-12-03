@@ -102,6 +102,7 @@ async fn failed_cold_load_never_creates_a_replacement_or_sends_the_prompt() {
                 attachments: vec![],
                 codex_options: None,
                 queue_id: None,
+                approval_reviewer: Default::default(),
             })
             .await
             .unwrap();

@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, mpsc};
 mod delegation;
 mod delivery;
 mod pr;
+mod reviewer;
 mod router;
 mod todo;
 mod watchdog;

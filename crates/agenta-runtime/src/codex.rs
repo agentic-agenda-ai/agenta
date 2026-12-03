@@ -4,7 +4,7 @@ use crate::manager::{
 };
 use crate::RuntimeEvents;
 use agenta_protocol::{
-    ApprovalKind, ApprovalOption, ApprovalRequest, CodexTurnOptions, SessionEvent,
+    ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalReviewer, CodexTurnOptions, SessionEvent,
     SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, ensure, Context, Result};
@@ -722,6 +722,28 @@ impl CodexClient {
                     self.handle_item(item, true, tx, ctx);
                 }
             }
+            // Codex reviewed its own approval request. Surface the verdict in
+            // the conversation so an auto-approved command is still visible.
+            "item/autoApprovalReview/completed" => {
+                let (label, status) = match params.pointer("/review/status").and_then(Value::as_str)
+                {
+                    Some("approved") => ("通过", "completed"),
+                    Some("denied") => ("拒绝", "failed"),
+                    Some("timedOut") => ("超时", "failed"),
+                    Some("aborted") => ("已取消", "failed"),
+                    _ => return Ok(()),
+                };
+                let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ToolCompleted);
+                event.tool = Some("Codex".to_string());
+                event.title = Some(format!("自动审查 · {label}"));
+                event.status = Some(status.to_string());
+                event.text = params
+                    .pointer("/review/rationale")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                event.data = Some(params);
+                emit(tx, event);
+            }
             "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
                 let text = params
                     .get("delta")
@@ -1305,6 +1327,7 @@ impl CodexClient {
         text: &str,
         attachments: &[RuntimeAttachment],
         options: Option<&CodexTurnOptions>,
+        approval_reviewer: ApprovalReviewer,
         ctx: &RuntimeContext,
     ) -> Result<u64> {
         ensure!(!self.has_blocking_question(), "请先回答当前回合的问题");
@@ -1367,6 +1390,7 @@ impl CodexClient {
             return Err(anyhow!("请等 /{} 结束后再发送消息。", turn.command.name()));
         }
         let mut params = turn_input_params(&thread_id, text, attachments).await;
+        params["approvalsReviewer"] = json!(approval_reviewer);
         self.add_skill_inputs(text, &mut params);
         if let Some(options) = options {
             apply_turn_options(&mut params, options, &self.composer, ctx);
@@ -1667,7 +1691,7 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
         "model": model,
         "config": {"model_reasoning_effort": effort},
         "approvalPolicy": ctx.permission_mode.as_deref().unwrap_or(DEFAULT_PERMISSION_MODE),
-        "approvalsReviewer": "user",
+        "approvalsReviewer": ctx.approval_reviewer,
         "sandbox": sandbox,
         "ephemeral": false,
     });
@@ -2116,6 +2140,7 @@ pub async fn run(
                 &prompt,
                 &ctx.initial_attachments,
                 ctx.codex_options.as_ref(),
+                ctx.approval_reviewer,
                 &ctx,
             )
             .await
@@ -2150,7 +2175,13 @@ pub async fn run(
                     }
                 }
                 match command {
-                    RuntimeCommand::Send { text, attachments, codex_options, queue_id } => {
+                    RuntimeCommand::Send {
+                        text,
+                        attachments,
+                        codex_options,
+                        queue_id,
+                        approval_reviewer,
+                    } => {
                         if !client.idle() {
                             tx.reject_send();
                             simple_event(&tx, &session_id, SessionEventKind::Error, "当前 Codex 回合仍在运行或等待审批，消息尚未发送");
@@ -2158,7 +2189,10 @@ pub async fn run(
                         }
                         tx.begin_send();
                         client.discover_mentioned_skills(&text, &mut msg_rx, &tx, &ctx).await;
-                        match client.send_composer(&text, &attachments, codex_options.as_ref(), &ctx).await {
+                        match client
+                            .send_composer(&text, &attachments, codex_options.as_ref(), approval_reviewer, &ctx)
+                            .await
+                        {
                             Ok(request) => {
                                 let message = queued_user_message_event(&session_id, &text, &attachments, queue_id.as_deref());
                                 if queue_id.is_some() {
@@ -2270,6 +2304,7 @@ mod composer_tests {
                 runtime: RuntimeKind::Codex,
                 model: "configured-model".into(),
                 effort: Effort::Medium,
+                approval_reviewer: Default::default(),
                 system_prompt: String::new(),
                 skills: Vec::new(),
                 skill_isolation: false,
@@ -2281,6 +2316,7 @@ mod composer_tests {
             todo: None,
             workspace: None,
             cwd: cwd.to_string_lossy().into_owned(),
+            approval_reviewer: Default::default(),
             codex_source_home: cwd.to_owned(),
             agenta_home: cwd.to_owned(),
             resume_session_id: None,
@@ -2389,7 +2425,7 @@ mod composer_tests {
             .await
             .is_err());
         assert!(client
-            .send_composer("Keep going", &[], None, &ctx)
+            .send_composer("Keep going", &[], None, Default::default(), &ctx)
             .await
             .is_err());
         let answers = |color: &str| {
@@ -2935,7 +2971,7 @@ mod composer_tests {
         let (mut client, mut stdout, _child) = wire_client();
         let (tx, mut events) = crate::lifecycle::test_channel();
         let request_id = client
-            .send_composer("Plan it", &[], ctx.codex_options.as_ref(), &ctx)
+            .send_composer("Plan it", &[], ctx.codex_options.as_ref(), Default::default(), &ctx)
             .await
             .unwrap();
         assert_eq!(
@@ -2948,6 +2984,7 @@ mod composer_tests {
                     "model": "requested-model",
                     "effort": "max",
                     "serviceTier": "priority",
+                    "approvalsReviewer": "user",
                     "collaborationMode": {
                         "mode": "plan",
                         "settings": {
@@ -2980,7 +3017,7 @@ mod composer_tests {
         };
         for accepted in [false, true] {
             let request_id = client
-                .send_composer("Continue", &[], Some(&options), &ctx)
+                .send_composer("Continue", &[], Some(&options), Default::default(), &ctx)
                 .await
                 .unwrap();
             assert_eq!(
@@ -2991,6 +3028,7 @@ mod composer_tests {
                         "threadId": "thread",
                         "input": [{"type": "text", "text": "Continue", "text_elements": []}],
                         "serviceTier": "default",
+                        "approvalsReviewer": "user",
                         "collaborationMode": {
                             "mode": "default",
                             "settings": {
@@ -3033,7 +3071,7 @@ mod composer_tests {
             ..Default::default()
         };
         let request_id = client
-            .send_composer("Hello", &[], Some(&options), &ctx)
+            .send_composer("Hello", &[], Some(&options), Default::default(), &ctx)
             .await
             .unwrap();
         read_wire(&mut stdout).await;
@@ -3201,12 +3239,12 @@ mod composer_tests {
             json!([SlashCommand::Compact.metadata()])
         );
         assert!(client
-            .send_composer("/review", &[], None, &ctx)
+            .send_composer("/review", &[], None, Default::default(), &ctx)
             .await
             .is_err());
         assert!(review_branches(&ctx.cwd).await.is_err());
         assert!(client
-            .send_composer("/review main", &[], None, &ctx)
+            .send_composer("/review main", &[], None, Default::default(), &ctx)
             .await
             .is_err());
         assert!(client.native_turn.is_none());
@@ -3223,7 +3261,7 @@ mod composer_tests {
             ])
         );
         assert!(client
-            .send_composer("/review", &[], None, &ctx)
+            .send_composer("/review", &[], None, Default::default(), &ctx)
             .await
             .is_ok());
         tokio::fs::remove_dir_all(&repo).await.unwrap();
@@ -3302,16 +3340,16 @@ mod composer_tests {
         let ctx = context(&worktree);
         for invalid in ["origin/HEAD", "tag-only", "HEAD~1", "--help"] {
             assert!(client
-                .send_composer(&format!("/review {invalid}"), &[], None, &ctx)
+                .send_composer(&format!("/review {invalid}"), &[], None, Default::default(), &ctx)
                 .await
                 .is_err());
         }
         assert!(client
-            .send_composer("/review", &[], None, &ctx)
+            .send_composer("/review", &[], None, Default::default(), &ctx)
             .await
             .is_err());
         let request_id = client
-            .send_composer("/review origin/review-base", &[], None, &ctx)
+            .send_composer("/review origin/review-base", &[], None, Default::default(), &ctx)
             .await
             .unwrap();
         assert_eq!(
@@ -3335,20 +3373,20 @@ mod composer_tests {
         tokio::fs::create_dir(&cwd).await.unwrap();
         let ctx = context(&cwd);
         assert!(client
-            .send_composer("/review", &[], None, &ctx)
+            .send_composer("/review", &[], None, Default::default(), &ctx)
             .await
             .is_err());
         let initialized = git_output(&ctx.cwd, &["init", "--quiet"]).await.unwrap();
         assert!(initialized.status.success());
         assert!(client
-            .send_composer("/review", &[], None, &ctx)
+            .send_composer("/review", &[], None, Default::default(), &ctx)
             .await
             .is_err());
         tokio::fs::write(cwd.join("untracked.txt"), "dirty")
             .await
             .unwrap();
         let request_id = client
-            .send_composer("/review", &[], None, &ctx)
+            .send_composer("/review", &[], None, Default::default(), &ctx)
             .await
             .unwrap();
         assert_eq!(
@@ -3359,11 +3397,11 @@ mod composer_tests {
             })
         );
         assert!(client
-            .send_composer("/compact", &[], None, &ctx)
+            .send_composer("/compact", &[], None, Default::default(), &ctx)
             .await
             .is_err());
         assert!(client
-            .send_composer("ordinary text", &[], None, &ctx)
+            .send_composer("ordinary text", &[], None, Default::default(), &ctx)
             .await
             .is_err());
         let (tx, mut events) = crate::lifecycle::test_channel();
@@ -3417,11 +3455,11 @@ mod composer_tests {
         assert!(client.turn_id.is_none());
         assert!(client.native_turn.is_none());
         assert!(client
-            .send_composer("/compact extra", &[], None, &ctx)
+            .send_composer("/compact extra", &[], None, Default::default(), &ctx)
             .await
             .is_err());
         let request_id = client
-            .send_composer("/compact", &[], None, &ctx)
+            .send_composer("/compact", &[], None, Default::default(), &ctx)
             .await
             .unwrap();
         assert_eq!(

@@ -36,6 +36,7 @@ pub fn default_agent(
         runtime,
         model: model.into(),
         effort,
+        approval_reviewer: Default::default(),
         system_prompt: "你是 Agenta 的默认助手。你负责和用户对话、澄清目标、把模糊的想法变成可执行的 Todo，并在用户把 Todo 交给你之后动手完成。回答简洁、具体，优先给出下一步。".to_string(),
         skills: Vec::new(),
         skill_isolation: false,
@@ -930,6 +931,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            default_approval_reviewer: Default::default(),
         };
         store.save_session(&session).await.unwrap();
         let mut event = SessionEvent::new(&session.id, 1, SessionEventKind::UserMessage)
@@ -1053,6 +1055,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            default_approval_reviewer: Default::default(),
         };
         let mut todo = Todo::new("恢复中的 Todo");
         todo.id = "todo-1".to_string();

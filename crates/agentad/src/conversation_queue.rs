@@ -215,6 +215,11 @@ async fn deliver(
         async {
             ensure_runtime_started(state, session).await?;
             crate::conversation_checkpoints::begin(state, session).await;
+            let reviewer = state
+                .store
+                .session_approval_reviewer(session)
+                .await
+                .map_err(internal)?;
             let result = state.runtime_manager.send(
                 &session.id,
                 entry.text,
@@ -225,6 +230,7 @@ async fn deliver(
                         .flatten()
                 }),
                 Some(entry.id),
+                reviewer,
             ).await.map_err(internal);
             if result.is_err() { crate::conversation_checkpoints::discard(&session.id); }
             result

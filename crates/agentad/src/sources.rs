@@ -487,6 +487,7 @@ mod tests {
             runtime: RuntimeKind::Fake,
             model: "fake-smart".to_string(),
             effort: Effort::Low,
+            approval_reviewer: Default::default(),
             system_prompt: String::new(),
             skills: Vec::new(),
             skill_isolation: false,

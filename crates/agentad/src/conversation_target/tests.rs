@@ -178,6 +178,7 @@ async fn cross_runtime_handoff_preserves_history_worktree_and_todo() {
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
     for (kind, text) in [
@@ -293,6 +294,7 @@ async fn switching_agent_mid_conversation_updates_membership_and_passes_scope_ch
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
 
@@ -364,6 +366,7 @@ async fn same_runtime_codex_switch_keeps_native_id_and_resets_fast_for_non_fast_
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
 
@@ -435,6 +438,7 @@ async fn stopped_acp_switch_updates_model_effort_and_strips_stale_effort_options
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
 
@@ -508,6 +512,7 @@ async fn busy_session_rejects_runtime_or_agent_switch() {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            default_approval_reviewer: Default::default(),
         };
         state.store.save_session(&session).await.unwrap();
         let error = configure_target(

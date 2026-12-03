@@ -1,5 +1,6 @@
 use agenta_protocol::{
-    AcpOptionSelection, Agent, CodexTurnOptions, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
+    AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions, SessionEvent, SessionEventKind,
+    SessionStatus, Todo, Workspace,
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,9 @@ pub struct RuntimeContext {
     pub todo: Option<Todo>,
     pub workspace: Option<Workspace>,
     pub cwd: String,
+    /// Who reviews Codex approval requests. Read again on every turn so a
+    /// per-session override applies without restarting the runtime.
+    pub approval_reviewer: ApprovalReviewer,
     pub codex_source_home: PathBuf,
     pub agenta_home: PathBuf,
     /// The Agent tools bridge. Absent when the binary is not installed, in
@@ -80,6 +84,7 @@ pub enum RuntimeCommand {
         attachments: Vec<RuntimeAttachment>,
         codex_options: Option<CodexTurnOptions>,
         queue_id: Option<String>,
+        approval_reviewer: ApprovalReviewer,
     },
     Steer {
         expected_turn_id: String,
@@ -261,6 +266,7 @@ impl RuntimeManager {
         attachments: Vec<RuntimeAttachment>,
         codex_options: Option<CodexTurnOptions>,
         queue_id: Option<String>,
+        approval_reviewer: ApprovalReviewer,
     ) -> Result<()> {
         self.command(
             session_id,
@@ -269,6 +275,7 @@ impl RuntimeManager {
                 attachments,
                 codex_options,
                 queue_id,
+                approval_reviewer,
             },
         )
         .await
