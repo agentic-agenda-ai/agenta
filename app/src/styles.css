@@ -1232,6 +1232,48 @@ select {
   flex-wrap: wrap;
 }
 
+.todo-detail-header {
+  padding-block: 15px 7px;
+  border-bottom: 0;
+}
+
+.todo-detail-header .todo-heading-row { align-items: center; margin-block-end: 5px; }
+.todo-detail-header .todo-heading { min-width: 0; overflow-wrap: anywhere; }
+
+.todo-detail-edit.ghost-button {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.todo-detail-edit.ghost-button:hover { background: var(--panel-3); color: var(--text); }
+
+.todo-detail-meta {
+  gap: 4px 9px;
+  font-size: 0.86rem;
+}
+
+.todo-detail-fact {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.todo-detail-fact + .todo-detail-fact::before {
+  content: "";
+  flex: none;
+  width: 2px;
+  height: 2px;
+  margin-inline-end: 3px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.todo-detail-due { color: var(--text-warning); }
+.todo-detail-fact .avatar { width: 16px; height: 16px; font-size: 0.7rem; }
+
 .todo-overview-content > * + * {
   margin-top: 14px;
   padding-top: 14px;
@@ -1277,6 +1319,30 @@ select {
   border-bottom-color: var(--accent);
   font-weight: 600;
 }
+
+.todo-detail-nav {
+  container: todo-detail-nav / inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: stretch;
+  gap: 0 12px;
+  padding-inline: 22px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.todo-detail-nav > .tabs {
+  flex: 0 0 auto;
+  max-inline-size: 100%;
+  gap: clamp(8px, 1.9cqw, 17px);
+  padding-inline: 0;
+  overflow-x: auto;
+  border-bottom: 0;
+}
+
+.todo-detail-nav .tab { flex: none; white-space: nowrap; }
+.todo-detail-nav .tab:focus-visible { outline-offset: -2px; }
 
 .detail-body {
   flex: 1;
@@ -1550,18 +1616,28 @@ select {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
+  align-self: center;
+  gap: 4px;
+  margin-inline-start: auto;
+  padding-block: 3px;
   min-width: 0;
+  max-inline-size: 100%;
 }
 
 .todo-session-trigger.ghost-button {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
   min-width: 0;
-  min-height: 30px;
+  min-height: 28px;
+  max-inline-size: clamp(108px, 26cqw, 178px);
+  padding: 3px 6px;
+  border-color: transparent;
+  background: transparent;
   white-space: nowrap;
 }
+
+.todo-session-trigger.ghost-button:is(:hover, :has(+ :popover-open)) { background: var(--panel-3); }
 
 .todo-session-trigger > :first-child {
   overflow: hidden;
@@ -1572,7 +1648,9 @@ select {
 .todo-session-count {
   flex: none;
   color: var(--muted);
-  font-size: 0.88rem;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  padding-inline: 3px;
 }
 
 .todo-conversation-controls {
@@ -1597,19 +1675,37 @@ select {
   color: var(--text);
 }
 
-.todo-conversation-controls > .todo-conversation-more {
-  font-size: 1.2rem;
-  line-height: 1;
-}
-
 .todo-new-session.choice-select {
-  min-height: 30px;
+  min-height: 28px;
   min-width: 0;
   width: auto;
+  padding: 2px 7px;
   color: var(--text-accent-strong);
   background: var(--accent-soft);
   border-color: transparent;
+  border-radius: 6px;
+  font-size: 0.87rem;
   font-weight: 600;
+}
+
+.todo-new-session.choice-select > button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.todo-new-session.choice-select > button::before {
+  content: "+";
+  font-size: 1.12rem;
+  line-height: 1;
+}
+
+.todo-new-session.choice-select::picker-icon { display: none; }
+
+@container todo-detail-nav (max-width: 519px) {
+  .todo-new-session.choice-select { width: 28px; padding-inline: 4px; }
+  .todo-new-session .choice-summary { display: none; }
 }
 
 .todo-conversation-popover.choice-popover {
@@ -1829,10 +1925,6 @@ select {
   min-height: 0;
   display: flex;
   flex-direction: column;
-}
-
-.session-conversation-toolbar {
-  padding: 4px 12px 0;
 }
 
 .session-conversation .event {
@@ -3741,6 +3833,9 @@ label.field-label {
   .todo-main .tabs {
     padding-inline: 12px;
   }
+
+  .todo-detail-nav { padding-inline: 12px; }
+  .todo-detail-nav > .tabs { padding-inline: 0; }
 
   .todo-main .tabs {
     gap: 12px;

@@ -5,7 +5,7 @@ import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } fro
 import { useApp } from "../state";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
 import { ConversationFilesDialog } from "./ConversationFiles";
-import { ConversationOverview } from "./ConversationOverview";
+import { ConversationOverview, type ConversationToolAction } from "./ConversationOverview";
 import { ComposerPalette, type ComposerPaletteItem } from "./ComposerPalette";
 import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker";
 import { RuntimeIcon } from "./RuntimeIcon";
@@ -2084,21 +2084,32 @@ export function TodoConversationControls({
   onOpenChanges?: () => void;
 }) {
   const sessionsId = useId();
-  const actionsId = useId();
   const sessionsMenu = useRef<HTMLDivElement>(null);
-  const actionsMenu = useRef<HTMLDivElement>(null);
   const agentName = (session: Session) => agents.find((agent) => agent.id === session.agentId)?.name
     ?? runtimeLabel[session.runtime];
   const orderedSessions = [...sessions].sort((a, b) => Number(a.status === "archived") - Number(b.status === "archived"));
+  const toolActions: ConversationToolAction[] = [];
+  if (current) {
+    const idle = !canStopConversation(current) && !current.pendingApproval;
+    if (onPromoteWorkspace) {
+      toolActions.push({ label: t("转为项目…"), disabled: busy || !idle, onSelect: () => onPromoteWorkspace(current) });
+    }
+    toolActions.push({ label: t("复制会话 ID"), onSelect: () => void navigator.clipboard.writeText(current.id) });
+    if (current.status !== "archived" && idle) {
+      toolActions.push({ label: t("归档会话"), disabled: busy, onSelect: () => onArchive(current) });
+    }
+  }
 
   return (
     <div className="todo-session-toolbar" role="group" aria-label={t("Todo 会话")}>
       {orderedSessions.length > 0 ? (
         <>
           <button type="button" className="ghost-button todo-session-trigger" popoverTarget={sessionsId}
-            disabled={busy} aria-label={t("切换会话 · {0} 段", sessions.length)}>
+            disabled={busy} aria-label={current ? t("切换会话 · {0} · {1} 段", agentName(current), sessions.length)
+              : t("切换会话 · {0} 段", sessions.length)}
+            data-tooltip={current ? `${agentName(current)} · ${t("{0} 段会话", sessions.length)}` : t("切换会话 · {0} 段", sessions.length)}>
             <span>{current ? agentName(current) : t("会话")}</span>
-            <span className="todo-session-count">{t("{0} 段会话", sessions.length)}</span>
+            <span className="todo-session-count" aria-hidden="true">{sessions.length}</span>
             <span className="composer-setting-chevron" aria-hidden="true" />
           </button>
           <div ref={sessionsMenu} id={sessionsId} popover="auto" role="group" aria-label={t("Todo 会话列表")}
@@ -2120,38 +2131,13 @@ export function TodoConversationControls({
       ) : null}
       <div className="todo-conversation-controls">
         <ChoiceSelect<string> className="todo-new-session" aria-label={t("新会话")}
-          value="" emptyLabel={t("＋ 新会话")} disabled={busy || agents.length === 0}
+          value="" emptyLabel={t("新会话")} disabled={busy || agents.length === 0}
           options={[
             { value: "", label: t("选择 Agent 预设"), disabled: true },
             ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${runtimeLabel[agent.runtime]}` })),
           ]}
           onChange={onNewSession} />
-        {current ? <>
-          <ConversationOverview key={current.id} session={current} onOpenChanges={onOpenChanges} />
-          <button type="button" className="ghost-button todo-conversation-more" popoverTarget={actionsId}
-            aria-label={t("对话选项")} title={t("对话选项")}>
-            ⋯
-          </button>
-          <div ref={actionsMenu} id={actionsId} popover="auto" role="group" aria-label={t("对话选项")}
-            className="choice-popover todo-conversation-popover">
-            {onPromoteWorkspace ? (
-              <button type="button" onClick={() => {
-                actionsMenu.current?.hidePopover();
-                onPromoteWorkspace(current);
-              }} disabled={busy || canStopConversation(current) || Boolean(current.pendingApproval)}>{t("转为项目…")}</button>
-            ) : null}
-            <button type="button" onClick={() => {
-              actionsMenu.current?.hidePopover();
-              void navigator.clipboard.writeText(current.id);
-            }}>{t("复制会话 ID")}</button>
-            {current.status !== "archived" && !canStopConversation(current) && !current.pendingApproval ? (
-              <button type="button" disabled={busy} onClick={() => {
-                actionsMenu.current?.hidePopover();
-                onArchive(current);
-              }}>{t("归档会话")}</button>
-            ) : null}
-          </div>
-        </> : null}
+        {current ? <ConversationOverview key={current.id} session={current} onOpenChanges={onOpenChanges} actions={toolActions} /> : null}
       </div>
     </div>
   );

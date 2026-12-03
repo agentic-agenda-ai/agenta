@@ -1,5 +1,7 @@
 {
-  "对话概览": "Conversation overview",
+  "会话工具": "Conversation tools",
+  "{0}优先级": "{0} priority",
+  "Todo 详情": "Todo details",
   "查看全部产物": "View all artifacts",
   "收起产物列表": "Show fewer artifacts",
   "产物预览": "Artifact preview",
@@ -319,8 +321,8 @@
   "Todo 会话": "Todo sessions",
   "Todo 会话列表": "Todo session list",
   "切换会话 · {0} 段": "Switch session ({0})",
+  "切换会话 · {0} · {1} 段": "Switch session · {0} ({1})",
   "{0} 段会话": "Sessions ({0})",
-  "＋ 新会话": "+ New session",
   "选择 Agent 预设": "Choose an Agent preset",
   "Todo 默认 Agent": "Default Agent for this Todo",
   "默认 · {0}": "Default · {0}",

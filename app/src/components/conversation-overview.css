@@ -1,7 +1,21 @@
 .conversation-overview-trigger.ghost-button {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
+  height: 28px;
+  padding: 0 6px;
+  font-size: 0.87rem;
+}
+
+.conversation-overview-trigger.ghost-button[data-execution] {
+  background: var(--accent-soft);
+  color: var(--text-accent-strong);
+}
+
+@container todo-detail-nav (max-width: 519px) {
+  .conversation-overview-trigger.ghost-button { width: 28px; padding: 0; }
+  .conversation-overview-label { display: none; }
 }
 
 .conversation-overview.choice-popover {
@@ -45,6 +59,11 @@
   min-height: 30px;
 }
 
+.conversation-overview-actions > button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--text-accent-strong);
+}
+
 .conversation-overview-artifacts h3 {
   display: flex;
   align-items: center;
@@ -76,3 +95,25 @@
 
 .conversation-overview-recent button:is(:hover, :focus-visible, [aria-current="true"]) { background: var(--accent-soft); }
 .conversation-overview-all { margin: 4px 0 0 2px; }
+
+.conversation-overview-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-block-start: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+}
+
+.conversation-overview-options button {
+  padding: 4px 6px;
+  border-radius: 5px;
+  color: var(--muted);
+}
+
+.conversation-overview-options button:is(:hover, :focus-visible):not(:disabled) {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.conversation-overview-options button:disabled { opacity: 0.5; }

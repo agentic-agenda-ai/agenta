@@ -379,77 +379,78 @@ export function TodoDetail({
 
   return (
     <ConversationArtifactWorkspace session={tab === "sessions" ? displayedSession : undefined} heading={<>
-      <div className="detail-header">
+      <div className="detail-header todo-detail-header">
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={title}>{title}</h1>
-          <button className="ghost-button" onClick={() => setEditing(true)}>
+          <button className="ghost-button todo-detail-edit" onClick={() => setEditing(true)}>
             {t("编辑")}
           </button>
         </div>
-        <div className="detail-meta">
+        <div className="detail-meta todo-detail-meta">
           <span className={`chip ${todo.status === "needs_me" ? "orange" : todo.status === "done" ? "green" : "blue"}`}>
             {t(todoStatusLabel[todo.status])}
           </span>
-          <span className="chip">{t(priorityLabel[todo.priority])}</span>
-          <span className="chip dim">{t(quadrantLabel[todo.quadrant])}</span>
+          <span className="todo-detail-fact">{t("{0}优先级", t(priorityLabel[todo.priority]))}</span>
+          <span className="todo-detail-fact">{t(quadrantLabel[todo.quadrant])}</span>
           {group ? (
-            <span className="chip dim">
+            <span className="todo-detail-fact">
               {group.emoji} {group.name}
             </span>
           ) : null}
           {assignee ? (
-            <span className="chip dim" title={t("Todo 默认 Agent")}>
+            <span className="todo-detail-fact" title={t("Todo 默认 Agent")}>
               <Avatar name={assignee.name} color={assignee.color} /> {t("默认 · {0}", assignee.name)}
             </span>
           ) : null}
-          {todo.dueAt ? <span className="chip orange">{t("截止") + " "} {dueLabel(todo.dueAt)}</span> : null}
+          {todo.dueAt ? <span className="todo-detail-fact todo-detail-due">{t("截止") + " "} {dueLabel(todo.dueAt)}</span> : null}
           {workspaces.map((workspace) => (
-            <span className="chip dim" key={workspace.id}>
-              ⌥ {workspace.name}
+            <span className="todo-detail-fact" key={workspace.id}>
+              {workspace.name}
             </span>
           ))}
-          <span className="chip dim">{sourceLabel(todo.source)}</span>
+          <span className="todo-detail-fact">{sourceLabel(todo.source)}</span>
         </div>
       </div>
 
-      <div className="tabs">
-        <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"} onClick={() => {
-          setHistorySessionId(null);
-          setTab("sessions");
-        }}>
-          {t("对话")}
-        </button>
-        <button className={`tab${tab === "overview" ? " active" : ""}`} aria-pressed={tab === "overview"} onClick={() => setTab("overview")}>
-          {t("概览")}
-        </button>
-        <button className={`tab${tab === "plan" ? " active" : ""}`} aria-pressed={tab === "plan"} onClick={() => setTab("plan")}>
-          {t("计划") + " "} {todo.plan.length > 0 ? `· ${todo.plan.length}` : ""}
-        </button>
-        <button className={`tab${tab === "diff" ? " active" : ""}`} aria-pressed={tab === "diff"} onClick={() => setTab("diff")}>
-          {t("变更") + " "} {diff?.hasChanges ? "·" : ""}
-        </button>
-        <button className={`tab${tab === "followups" ? " active" : ""}`} aria-pressed={tab === "followups"} onClick={() => setTab("followups")}>
-          {t("定时跟进")}
-        </button>
-        <button className={`tab${tab === "memory" ? " active" : ""}`} aria-pressed={tab === "memory"} onClick={() => setTab("memory")}>
-          {t("记忆") + " "} {memoryCount > 0 ? `· ${memoryCount}` : ""}
-        </button>
+      <div className="todo-detail-nav">
+        <div className="tabs" role="group" aria-label={t("Todo 详情")}>
+          <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"} onClick={() => {
+            setHistorySessionId(null);
+            setTab("sessions");
+          }}>
+            {t("对话")}
+          </button>
+          <button className={`tab${tab === "overview" ? " active" : ""}`} aria-pressed={tab === "overview"} onClick={() => setTab("overview")}>
+            {t("概览")}
+          </button>
+          <button className={`tab${tab === "plan" ? " active" : ""}`} aria-pressed={tab === "plan"} onClick={() => setTab("plan")}>
+            {t("计划") + " "} {todo.plan.length > 0 ? `· ${todo.plan.length}` : ""}
+          </button>
+          <button className={`tab${tab === "diff" ? " active" : ""}`} aria-pressed={tab === "diff"} onClick={() => setTab("diff")}>
+            {t("变更") + " "} {diff?.hasChanges ? "·" : ""}
+          </button>
+          <button className={`tab${tab === "followups" ? " active" : ""}`} aria-pressed={tab === "followups"} onClick={() => setTab("followups")}>
+            {t("定时跟进")}
+          </button>
+          <button className={`tab${tab === "memory" ? " active" : ""}`} aria-pressed={tab === "memory"} onClick={() => setTab("memory")}>
+            {t("记忆") + " "} {memoryCount > 0 ? `· ${memoryCount}` : ""}
+          </button>
+        </div>
+        {tab === "sessions" ? (
+          <TodoConversationControls
+            agents={bootstrap?.agents ?? []}
+            sessions={sessions}
+            current={displayedSession}
+            busy={creating || sending}
+            onSelectSession={selectConversation}
+            onNewSession={openNewConversation}
+            onArchive={archiveSession}
+            onOpenChanges={openChanges}
+            onPromoteWorkspace={onSessionProject && displayedSession && !historySession &&
+                canPromoteDirectory(displayedSession, bootstrap?.home) ? setProjectSession : undefined}
+          />
+        ) : null}
       </div>
-
-      {tab === "sessions" ? (
-        <TodoConversationControls
-          agents={bootstrap?.agents ?? []}
-          sessions={sessions}
-          current={displayedSession}
-          busy={creating || sending}
-          onSelectSession={selectConversation}
-          onNewSession={openNewConversation}
-          onArchive={archiveSession}
-          onOpenChanges={openChanges}
-          onPromoteWorkspace={onSessionProject && displayedSession && !historySession &&
-              canPromoteDirectory(displayedSession, bootstrap?.home) ? setProjectSession : undefined}
-        />
-      ) : null}
     </>}>
       <div className={tab === "sessions" ? "detail-body todo-session-body" : "detail-body"}>
         <TodoApprovals todo={todo} />

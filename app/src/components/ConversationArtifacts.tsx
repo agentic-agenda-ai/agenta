@@ -70,19 +70,21 @@ function useConversationArtifacts(session: Session | undefined, open: boolean) {
   return { artifacts: available ? current?.artifacts ?? [] : [], status: t(status) };
 }
 
-type ArtifactWorkspace = {
+type ConversationWorkspace = {
   artifacts: ConversationArtifact[];
   status: string;
   activeArtifact?: string;
   onOverviewToggle: (open: boolean) => void;
   openArtifact: (artifact: ConversationArtifact) => void;
+  showExecution: boolean;
+  toggleExecution: () => void;
 };
 
-const ArtifactWorkspaceContext = createContext<ArtifactWorkspace | null>(null);
+const ConversationWorkspaceContext = createContext<ConversationWorkspace | null>(null);
 
-export function useArtifactWorkspace() {
-  const workspace = useContext(ArtifactWorkspaceContext);
-  if (!workspace) throw new Error("Conversation overview needs an artifact workspace");
+export function useConversationWorkspace() {
+  const workspace = useContext(ConversationWorkspaceContext);
+  if (!workspace) throw new Error("Conversation needs a workspace");
   return workspace;
 }
 
@@ -100,6 +102,7 @@ export function ConversationArtifactWorkspace({ session, heading, children }: {
   const sessionId = session?.id;
   const [overviewSession, setOverviewSession] = useState<string>();
   const [reader, setReader] = useState<ArtifactReaderState>();
+  const [executionSession, setExecutionSession] = useState<string>();
   const current = reader?.sessionId === sessionId ? reader : undefined;
   const activeArtifact = current?.active;
   const { artifacts, status } = useConversationArtifacts(session, Boolean(activeArtifact || (sessionId && overviewSession === sessionId)));
@@ -133,10 +136,15 @@ export function ConversationArtifactWorkspace({ session, heading, children }: {
 
   return (
     <div className="detail-pane conversation-workspace" data-reading={activeArtifact ? "" : undefined}>
-      <ArtifactWorkspaceContext.Provider value={{
+      <ConversationWorkspaceContext.Provider value={{
         artifacts, status, openArtifact, activeArtifact,
         onOverviewToggle: (open) => setOverviewSession((previous) =>
           open ? sessionId : previous === sessionId ? undefined : previous),
+        showExecution: Boolean(sessionId && executionSession === sessionId),
+        toggleExecution: () => {
+          setExecutionSession((previous) => previous === sessionId ? undefined : sessionId);
+          updateReader((state) => state.active ? { ...state, active: undefined } : state);
+        },
       }}>
         <div className="conversation-workspace-heading">{heading}</div>
         {current ? (
@@ -160,7 +168,7 @@ export function ConversationArtifactWorkspace({ session, heading, children }: {
           </div>
         ) : null}
         {children}
-      </ArtifactWorkspaceContext.Provider>
+      </ConversationWorkspaceContext.Provider>
       {current && sessionId ? (
         <section className="conversation-artifact-reader" hidden={!activeArtifact} aria-label={t("产物预览")}>
           {current.tabs.map((stored) => {

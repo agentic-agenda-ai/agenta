@@ -6,9 +6,6 @@
 
 .conversation-workspace-heading { grid-area: 1 / 1; min-width: 0; }
 
-.conversation-workspace-heading > .todo-session-toolbar { margin: 14px 22px 0; }
-.conversation-workspace-heading:has(> .todo-session-toolbar) ~ .todo-session-body { padding-block-start: 10px; }
-
 .conversation-workspace > :is(.detail-body, .conversation-artifact-reader) { grid-area: 3 / 1; }
 
 /* Keep the chat laid out so the log and draft retain their position while reading. */
@@ -114,6 +111,5 @@
 }
 
 @media (max-width: 900px) {
-  .conversation-workspace-heading > .todo-session-toolbar { margin-inline: 12px; }
   .conversation-reader-page:not([hidden]) { padding-inline: 12px; }
 }

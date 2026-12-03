@@ -1,5 +1,5 @@
 import {
-  useCallback, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
+  useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
   type ReactNode, type Ref, type UIEventHandler,
 } from "react";
 import type { SessionEvent } from "../protocol";
@@ -8,6 +8,7 @@ import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
 import { buildTimeline, findMessageAnchor, isTimelineMessage, type TimelineEntry, type TimelineMessage } from "../lib/timeline";
 import { useApp } from "../state";
+import { useConversationWorkspace } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { SessionTranscriptAttachment } from "./SessionTranscriptAttachment";
 import "./session-transcript.css";
@@ -61,12 +62,11 @@ export function SessionConversation(props: SessionConversationProps) {
 function ConversationLog({
   sessionId, events, logRef, onScroll, hasFiles, onEditMessage, onForkMessage, onQuote, targetSeq, targetRequest,
 }: SessionConversationProps) {
-  const [showExecution, setShowExecution] = useState(false);
+  const { showExecution } = useConversationWorkspace();
   const [showJump, setShowJump] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
-  const logId = useId();
   const { bootstrap, toast } = useApp();
   const language = interfaceLanguage();
   const sessionStatus = bootstrap?.sessions.find((session) => session.id === sessionId)?.status;
@@ -123,20 +123,8 @@ function ConversationLog({
 
   return (
     <div className="session-conversation">
-      <div className="session-conversation-toolbar">
-        <button
-          type="button"
-          className="ghost-button"
-          aria-expanded={showExecution}
-          aria-controls={logId}
-          onClick={() => setShowExecution((current) => !current)}
-        >
-          {t("执行记录")}<span aria-hidden="true">{showExecution ? " ▾" : " ▸"}</span>
-        </button>
-      </div>
       <div
         className="event-log"
-        id={logId}
         ref={scrollRef}
         role="region"
         aria-label={t("会话时间线")}

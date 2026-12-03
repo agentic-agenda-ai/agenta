@@ -7,7 +7,7 @@ import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { ConversationArtifactWorkspace } from "./ConversationArtifacts";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
-import { ConversationOverview } from "./ConversationOverview";
+import { ConversationOverview, type ConversationToolAction } from "./ConversationOverview";
 import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, type ComposerSendInput } from "./TodoConversation";
 import { conversationDraftKey } from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
@@ -150,6 +150,23 @@ export default function StandaloneChat({
     }
   }
 
+  const conversationTools: ConversationToolAction[] = [];
+  if (session) {
+    const busy = !online || savingTodo || sending;
+    if (canPromoteDirectory(session, bootstrap?.home)) {
+      conversationTools.push({
+        label: t("转为项目…"),
+        disabled: busy || canStopConversation(session) || Boolean(session.pendingApproval),
+        onSelect: () => setProjectDialog(true),
+      });
+    }
+    conversationTools.push({
+      label: t("从对话创建 Todo"),
+      disabled: busy || session.status === "archived",
+      onSelect: () => void createTodo(session),
+    });
+  }
+
   return (
     <ConversationArtifactWorkspace session={session} heading={
       <header className="detail-header">
@@ -157,12 +174,7 @@ export default function StandaloneChat({
           <h1 className="todo-heading" title={session?.title}>{session?.title || t("新对话")}</h1>
           {session ? (
             <div className="todo-conversation-controls">
-              <ConversationOverview key={session.id} session={session} onOpenChanges={openChanges} />
-              <StandaloneActions
-                session={session} canPromote={canPromoteDirectory(session, bootstrap?.home)}
-                busy={!online || savingTodo || sending}
-                onProject={() => setProjectDialog(true)} onTodo={() => void createTodo(session)}
-              />
+              <ConversationOverview key={session.id} session={session} onOpenChanges={openChanges} actions={conversationTools} />
             </div>
           ) : null}
         </div>
@@ -242,31 +254,5 @@ export default function StandaloneChat({
         <PromoteConversationDialog session={session} onClose={() => setProjectDialog(false)} onProject={onProject} />
       ) : null}
     </ConversationArtifactWorkspace>
-  );
-}
-
-function StandaloneActions({ session, canPromote, busy, onProject, onTodo }: {
-  session: Session;
-  canPromote: boolean;
-  busy: boolean;
-  onProject: () => void;
-  onTodo: () => void;
-}) {
-  const menu = useRef<HTMLDivElement>(null);
-  const menuId = `chat-actions-${session.id}`;
-  return (
-    <>
-      <button type="button" className="ghost-button todo-conversation-more" popoverTarget={menuId}
-        aria-label={t("对话选项")} title={t("对话选项")}>⋯</button>
-      <div id={menuId} ref={menu} popover="auto" role="group" aria-label={t("对话选项")}
-        className="choice-popover todo-conversation-popover">
-        {canPromote ? (
-          <button type="button" disabled={busy || canStopConversation(session) || Boolean(session.pendingApproval)}
-            onClick={() => { menu.current?.hidePopover(); onProject(); }}>{t("转为项目…")}</button>
-        ) : null}
-        <button type="button" disabled={busy || session.status === "archived"}
-          onClick={() => { menu.current?.hidePopover(); onTodo(); }}>{t("从对话创建 Todo")}</button>
-      </div>
-    </>
   );
 }
