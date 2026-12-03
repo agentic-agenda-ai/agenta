@@ -260,7 +260,7 @@ pub(crate) async fn antigravity_descriptor(agenta_home: &Path) -> Result<Option<
         prepare_antigravity_launch(
             &mut launch,
             agenta_home,
-            agenta_home.join("runtimes/antigravity-sessions/probe"),
+            crate::antigravity_skills::session_home(agenta_home, "probe"),
             None,
             false,
             Some(&[]),
@@ -280,9 +280,7 @@ async fn prepare_antigravity_launch(
     grants: Option<&[String]>,
     sources: Vec<PathBuf>,
 ) -> Result<()> {
-    let legacy = agenta_home
-        .join("runtimes/antigravity")
-        .join(agent_id.unwrap_or("probe"));
+    let legacy = crate::antigravity_skills::legacy_agent_home(agenta_home, agent_id.unwrap_or("probe"));
     let home = dirs::home_dir();
     let user_gemini = home.map(|home| home.join(".gemini"));
     let grants = grants.map(<[String]>::to_vec);
@@ -2508,10 +2506,7 @@ pub async fn run_antigravity(
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
     tx: RuntimeEvents,
 ) -> Result<()> {
-    let target = ctx
-        .agenta_home
-        .join("runtimes/antigravity-sessions")
-        .join(&ctx.session_id);
+    let target = crate::antigravity_skills::session_home(&ctx.agenta_home, &ctx.session_id);
     let (launch, native) = antigravity_launch(&ctx, target).await?;
     if !native && ctx.agent.skill_isolation {
         simple_event(

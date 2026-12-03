@@ -718,6 +718,12 @@ pub async fn dispatch(
             let file = attachments::read_message_file(&state.home, &event, params.index).await.map_err(not_found)?;
             Ok(json!({ "name": file.name, "mimeType": file.mime_type, "dataBase64": file.data }))
         }
+        "session.artifacts" => {
+            to_value(crate::conversation_artifacts::list(state, parse(params)?).await?)
+        }
+        "session.artifactPreview" => {
+            to_value(crate::conversation_artifacts::preview(state, parse(params)?).await?)
+        }
         "session.diff" => {
             let params: SessionIdParams = parse(params)?;
             let session = state

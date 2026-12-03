@@ -5,6 +5,7 @@ import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } fro
 import { useApp } from "../state";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
 import { ConversationFiles, ConversationFilesDialog } from "./ConversationFiles";
+import { ConversationArtifacts } from "./ConversationArtifacts";
 import { ComposerPalette, type ComposerPaletteItem } from "./ComposerPalette";
 import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker";
 import { RuntimeIcon } from "./RuntimeIcon";
@@ -2125,6 +2126,7 @@ export function TodoConversationControls({
           onChange={onNewSession} />
         {current ? <>
           <ConversationFiles key={current.id} session={current} />
+          <ConversationArtifacts key={`artifacts:${current.id}`} session={current} />
           <button type="button" className="ghost-button todo-conversation-more" popoverTarget={actionsId}
             aria-label={t("对话选项")} title={t("对话选项")}>
             ⋯

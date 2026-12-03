@@ -1,4 +1,11 @@
 export type { AcceptDelegationParams } from "./AcceptDelegationParams";
+export type { ArtifactFormat } from "./ArtifactFormat";
+export type { ArtifactSource } from "./ArtifactSource";
+export type { ConversationArtifact } from "./ConversationArtifact";
+export type { ConversationArtifactPreview } from "./ConversationArtifactPreview";
+export type { ListSessionArtifactsParams } from "./ListSessionArtifactsParams";
+export type { ReadSessionArtifactParams } from "./ReadSessionArtifactParams";
+export type { WorkspaceArtifactReference } from "./WorkspaceArtifactReference";
 export type { AddMemoryParams } from "./AddMemoryParams";
 export type { ApprovalAction } from "./ApprovalAction";
 export type { CancelFollowupParams } from "./CancelFollowupParams";

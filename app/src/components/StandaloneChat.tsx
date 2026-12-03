@@ -6,6 +6,7 @@ import type { Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
+import { ConversationArtifacts } from "./ConversationArtifacts";
 import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, type ComposerSendInput } from "./TodoConversation";
 import { conversationDraftKey } from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
@@ -153,6 +154,7 @@ export default function StandaloneChat({
           {session ? (
             <div className="todo-conversation-controls">
               <ConversationFiles session={session} />
+              <ConversationArtifacts key={session.id} session={session} />
               {session.worktreePath ? <button type="button" className="ghost-button"
                 onClick={() => setChangesOpen(true)}>{t("变更")}</button> : null}
               <StandaloneActions

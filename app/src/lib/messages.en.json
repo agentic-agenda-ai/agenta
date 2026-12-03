@@ -1,4 +1,12 @@
 {
+  "产物": "Artifacts",
+  "对话产物": "Conversation artifacts",
+  "这段对话还没有产物。": "This conversation has no artifacts yet.",
+  "无法读取产物列表": "Couldn't load the artifact list",
+  "无法预览产物": "Couldn't preview the artifact",
+  "打开原文件": "Open file",
+  "请在 Agenta 桌面端打开此文件。": "Open this file in the Agenta desktop app.",
+  "预览仅显示文件开头。": "This preview shows the beginning of the file.",
   "调整弹窗大小": "Resize dialog",
   "定时任务": "Scheduled tasks",
   "例行任务每次创建一条新 Todo。要复查已有 Todo，可在其详情中添加单次跟进。": "Each routine creates a new Todo when it runs. To follow up on an existing Todo, schedule a one-time review in its details.",

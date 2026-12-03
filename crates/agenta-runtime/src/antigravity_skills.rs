@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -18,6 +18,39 @@ const IDENTITY: &[&str] = &[
     "jetski_state.pbtxt",
     "installation_id",
 ];
+
+pub(crate) fn session_home(home: &Path, session_id: &str) -> PathBuf {
+    home.join("runtimes/antigravity-sessions").join(session_id)
+}
+
+pub(crate) fn legacy_agent_home(home: &Path, agent_id: &str) -> PathBuf {
+    home.join("runtimes/antigravity").join(agent_id)
+}
+
+/// The native files belong to the runtime session. A migrated brain directory
+/// may point back to the same native session in the old per-agent home.
+pub fn artifact_root(
+    home: &Path,
+    session_id: &str,
+    agent_id: &str,
+    native_id: &str,
+) -> Option<PathBuf> {
+    for id in [session_id, agent_id, native_id] {
+        let mut parts = Path::new(id).components();
+        if !matches!(parts.next(), Some(Component::Normal(part)) if part == id)
+            || parts.next().is_some()
+        {
+            return None;
+        }
+    }
+    let home = home.canonicalize().ok()?;
+    let candidates = [session_home(&home, session_id), legacy_agent_home(&home, agent_id)]
+        .map(|dir| dir.join(CLI).join("brain").join(native_id));
+    candidates.iter().find_map(|candidate| {
+        let root = candidate.canonicalize().ok()?;
+        (candidates.contains(&root) && root.is_dir()).then_some(root)
+    })
+}
 
 /// Prepare a Gemini directory dedicated to one Agenta session. The caller owns
 /// the target and its parent and serializes launches for that session. Keep the

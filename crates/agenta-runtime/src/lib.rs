@@ -7,6 +7,7 @@ pub mod fake;
 mod lifecycle;
 pub mod manager;
 
+pub use antigravity_skills::artifact_root as antigravity_artifact_root;
 pub use detect::detect_runtimes;
 pub use lifecycle::{RuntimeEvent, RuntimeEvents};
 pub use manager::{
