@@ -1,0 +1,36 @@
+.inbox-page :is(.inbox-actions button, .inbox-back, .inbox-filters button):focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+
+:is(.inbox-page, .inbox-dialog) button[aria-disabled="true"] {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.inbox-page .inbox-action-icon[data-action="unsnooze"] {
+  height: 15px;
+  border-radius: 50%;
+  font-size: 13px;
+}
+
+.inbox-page .inbox-action-icon[data-action="unsnooze"]::after {
+  display: none;
+}
+
+.inbox-reply-input {
+  min-height: 120px;
+}
+
+.inbox-reply-hint {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 0.88rem;
+  line-height: 1.6;
+}
+
+.inbox-dialog-error {
+  margin: 8px 0 0;
+  color: var(--text-danger);
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,104 @@
+.todo-heading-actions,
+.todo-action-source,
+.todo-workflow-actions,
+.todo-memory-source {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.todo-heading-actions { justify-content: flex-end; }
+
+.todo-heading-actions > button { white-space: nowrap; }
+
+.todo-action-hint,
+.todo-inline-error,
+.todo-approvals :is(.todo-action-hint, .todo-inline-error) {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+  font-size: 0.86rem;
+}
+
+.todo-action-hint,
+.todo-approvals .todo-action-hint { color: var(--muted); }
+.todo-inline-error,
+.todo-approvals .todo-inline-error { color: var(--text-danger); }
+
+.todo-workflow-body .todo-approvals[hidden] { display: none; }
+
+.todo-workflow-body .todo-approvals {
+  margin-block-end: 0;
+  min-width: 0;
+}
+
+.todo-workflow-body :is(.approval-card-head, .approval-actions, .approval-resolved) {
+  flex-wrap: wrap;
+}
+
+.todo-workflow-body :is(.approval-card, .todo-action-record, .memory-copy) {
+  overflow-wrap: anywhere;
+}
+
+.todo-approvals .todo-action-source { margin-block-start: 8px; }
+
+.todo-action-record { padding-block: 6px; }
+.todo-action-record .approval-resolved { padding-block: 6px 0; }
+.todo-action-record > button { margin-block-start: 6px; }
+
+.todo-approvals .approval-history h3 {
+  margin: 4px 0;
+  font-size: 0.96rem;
+}
+
+.todo-action-result {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  font-size: 0.9rem;
+}
+
+.todo-workflow-body :is(.todo-action-record, .approval-card, .memory-row):focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.todo-workflow-body .todo-history-banner > span { overflow-wrap: anywhere; }
+
+.todo-archived-followups {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.todo-delegations .todo-action-source { justify-content: space-between; }
+.todo-delegations .delegation-status.done { text-decoration: none; }
+.todo-delegations .delegation-arrow { color: var(--muted); }
+
+.todo-pull-requests .pr-row {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  text-decoration: none;
+}
+
+.todo-pull-requests .pr-row:not(a) {
+  cursor: default;
+  background: transparent;
+}
+
+.todo-pr-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.todo-pull-requests .pr-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

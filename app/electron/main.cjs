@@ -199,8 +199,8 @@ function createMainWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
-    minWidth: 1180,
-    minHeight: 760,
+    minWidth: 860,
+    minHeight: 680,
     show: false,
     backgroundColor: backgroundColor(),
     titleBarStyle: "hiddenInset",

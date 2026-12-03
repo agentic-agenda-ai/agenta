@@ -1,4 +1,5 @@
 import type { PullRequestLink, Todo } from "../protocol";
+import { externalConversationUrl } from "../lib/conversation-links";
 import { t } from "../lib/i18n";
 
 const stateLabel: Record<string, string> = {
@@ -30,27 +31,38 @@ export function TodoPullRequests({
 
   const row = (link: PullRequestLink) => {
     const failing = link.failingChecks ?? [];
-    const attention = failing.length > 0 || link.review === "changesRequested";
-    return (
-      <button
-        type="button"
-        className={`pr-row${attention ? " attention" : ""}`}
-        key={`${link.repo}#${link.number}`}
-        onClick={() => onOpenLink(link.url)}
-      >
-        <span className={`pr-state ${link.state}`}>{t(stateLabel[link.state] ?? "待合并")}</span>
-        <span className="pr-title">
-          <span className="pr-repo">{link.repo}</span>
-          <span className="pr-number">#{link.number}</span>
+    const url = externalConversationUrl(link.url);
+    const open = link.state === "open";
+    const attention = open && (failing.length > 0 || link.review === "changesRequested");
+    const key = `${link.repo}#${link.number}`;
+    const className = `pr-row${attention ? " attention" : ""}`;
+    const content = (
+      <>
+        <span className="todo-pr-heading">
+          <span className={`pr-state ${link.state}`}>{t(stateLabel[link.state] ?? "待合并")}</span>
+          <span className="pr-title">
+            <span className="pr-repo">{link.repo}</span>
+            <span className="pr-number">#{link.number}</span>
+          </span>
+          {url ? <span aria-hidden="true">↗</span> : null}
         </span>
-        <span className="pr-meta">
-          {failing.length > 0
-            ? t("CI 失败：{0}", failing.join("、"))
-            : reviewLabel[link.review]
-              ? t(reviewLabel[link.review])
-              : ""}
-        </span>
-      </button>
+        {open && (failing.length || reviewLabel[link.review]) ? (
+          <span className="pr-meta">
+            {failing.length > 0 ? <span>{t("CI 失败：{0}", failing.join(", "))}</span> : null}
+            {reviewLabel[link.review] ? <span>{t(reviewLabel[link.review])}</span> : null}
+          </span>
+        ) : null}
+        {!url ? <span className="settings-row-meta">{t("链接不可用")}</span> : null}
+      </>
+    );
+    return url ? (
+      <a key={key} className={className} href={url} target="_blank" rel="noreferrer" onClick={(event) => {
+        if (!window.agenta?.openExternal) return;
+        event.preventDefault();
+        onOpenLink(url);
+      }}>{content}</a>
+    ) : (
+      <div key={key} className={className}>{content}</div>
     );
   };
 

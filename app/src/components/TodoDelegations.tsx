@@ -19,6 +19,7 @@ export function TodoDelegations({
   const children = todos.filter((item) => item.parentId === todo.id);
   const parent = todo.parentId ? todos.find((item) => item.id === todo.parentId) : undefined;
   const agents = bootstrap?.agents ?? [];
+  const completed = children.filter((item) => item.status === "done").length;
 
   if (children.length === 0 && !parent) return null;
 
@@ -33,7 +34,7 @@ export function TodoDelegations({
         disabled={!onOpenTodo}
       >
         <span className={`delegation-status ${item.status}`}>{t(todoStatusLabel[item.status])}</span>
-        <span className="delegation-title">{item.title}</span>
+        <span className="delegation-title" title={item.title}>{item.title}</span>
         {showOwner ? (
           <span className="delegation-meta">
             {[assignee?.name, item.progress > 0 ? `${item.progress}%` : null]
@@ -41,6 +42,7 @@ export function TodoDelegations({
               .join(" · ")}
           </span>
         ) : null}
+        {onOpenTodo ? <span className="delegation-arrow" aria-hidden="true">→</span> : null}
       </button>
     );
   };
@@ -49,13 +51,16 @@ export function TodoDelegations({
     <div className="card todo-delegations">
       {parent ? (
         <section>
-          <h3>{t("来自委派")}</h3>
+          <h3>{t("父 Todo")}</h3>
           <div className="delegation-list">{row(parent, false)}</div>
         </section>
       ) : null}
       {children.length > 0 ? (
         <section>
-          <h3>{t("委派给成员") + ` · ${children.length}`}</h3>
+          <div className="todo-action-source">
+            <h3>{t("委派给成员")}</h3>
+            <span className="settings-row-meta">{t("{0}/{1} 已完成", completed, children.length)}</span>
+          </div>
           <div className="delegation-list">{children.map((item) => row(item, true))}</div>
         </section>
       ) : null}

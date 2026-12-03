@@ -1,6 +1,8 @@
+import { useState, type ReactNode } from "react";
 import { t } from "../lib/i18n";
 import type { Quadrant, Todo, TodoStatus } from "../protocol";
-import { priorityLabel, quadrantLabel, sourceClass, sourceLabel, todoStatusLabel } from "../lib/format";
+import { dateTime, dueLabel, priorityLabel, quadrantLabel, sourceClass, sourceLabel, todoStatusLabel } from "../lib/format";
+import { todoAttention, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
 import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -20,18 +22,42 @@ type BoardPatch = { status?: TodoStatus; quadrant?: Quadrant };
 function Card({
   todo,
   layout,
+  nextStep,
+  closureBlock,
+  selected,
   onSelect,
   onUpdate,
 }: {
   todo: Todo;
   layout: "quadrant" | "board";
+  nextStep?: TodoNextStep;
+  closureBlock?: string;
+  selected: boolean;
   onSelect: (todo: Todo) => void;
-  onUpdate: (todo: Todo, patch: BoardPatch) => void;
+  onUpdate: (todo: Todo, patch: BoardPatch) => Promise<void>;
 }) {
+  const [saving, setSaving] = useState(false);
   const title = summarizeTodoTitle(todo.title);
+  const decision = todoAttention(nextStep);
+  const nextLabel = nextStep?.kind === "followup"
+    ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
+    : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
+  const closeHint = layout === "board" && closureBlock ? t(closureBlock) : undefined;
+
+  async function update(patch: BoardPatch) {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await onUpdate(todo, patch);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <div className="board-card">
-      <button className="todo-row" type="button" onClick={() => onSelect(todo)}>
+      <button className={`todo-row${selected ? " selected" : ""}`} type="button" data-todo-id={todo.id}
+        aria-current={selected || undefined} onClick={() => onSelect(todo)}>
         <div className="board-card-heading">
           <span className={`source-chip ${sourceClass(todo.source)}`}>
             {sourceLabel(todo.source).split(" · ")[0]}
@@ -45,22 +71,29 @@ function Card({
           {todo.tags.slice(0, 1).map((tag) => (
             <span className="chip" key={tag}>{tag}</span>
           ))}
+          {todo.dueAt ? <span title={dateTime(todo.dueAt)}>{dueLabel(todo.dueAt)}</span> : null}
         </div>
+        {nextLabel ? <span className={decision ? "need-line" : "todo-next-line"}>{nextLabel}</span> : null}
       </button>
-      <div className="board-edit">
+      <div className="board-edit" title={closeHint}>
         {layout === "board" ? (
           <ChoiceSelect
             aria-label={t("{0}的阶段", title)}
             value={todo.status}
-            options={boardStatuses.map((value) => ({ value, label: t(todoStatusLabel[value]) }))}
-            onChange={(status) => onUpdate(todo, { status })}
+            options={boardStatuses.map((value) => ({
+              value, label: t(todoStatusLabel[value]),
+              disabled: Boolean(closureBlock && (value === "done" || value === "archived") && todo.status !== value),
+            }))}
+            disabled={saving}
+            onChange={(status) => void update({ status })}
           />
         ) : (
           <ChoiceSelect
             aria-label={t("{0}的象限", title)}
             value={todo.quadrant}
             options={quadrantOrder.map((value) => ({ value, label: t(quadrantLabel[value]) }))}
-            onChange={(quadrant) => onUpdate(todo, { quadrant })}
+            disabled={saving}
+            onChange={(quadrant) => void update({ quadrant })}
           />
         )}
       </div>
@@ -71,25 +104,37 @@ function Card({
 export function TodoBoard({
   todos,
   layout,
+  nextSteps,
+  closureBlocks,
+  selectedTodoId,
+  empty,
   onSelect,
 }: {
   todos: Todo[];
   layout: "quadrant" | "board";
+  nextSteps: ReadonlyMap<string, TodoNextStep>;
+  closureBlocks: ReadonlyMap<string, string>;
+  selectedTodoId: string | null;
+  empty?: ReactNode;
   onSelect: (todo: Todo) => void;
 }) {
-  const { rpc, refresh } = useApp();
+  const { rpc } = useApp();
 
   async function update(todo: Todo, patch: BoardPatch) {
     try {
       await rpc("todo.update", { id: todo.id, ...patch });
-      await refresh();
     } catch {
       // handled by rpc
     }
   }
 
+  function card(todo: Todo) {
+    return <Card key={todo.id} todo={todo} layout={layout} nextStep={nextSteps.get(todo.id)} closureBlock={closureBlocks.get(todo.id)}
+      selected={selectedTodoId === todo.id} onSelect={onSelect} onUpdate={update} />;
+  }
+
   if (todos.length === 0) {
-    return <div className="list-scroll"><EmptyState icon="🗂" title={t("没有匹配的 Todo")} /></div>;
+    return <div className="list-scroll">{empty ?? <EmptyState icon="🗂" title={t("没有匹配的 Todo")} />}</div>;
   }
 
   if (layout === "quadrant") {
@@ -103,9 +148,7 @@ export function TodoBoard({
                 {t(quadrantLabel[quadrant])} · {items.length}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {items.map((todo) => (
-                  <Card key={todo.id} todo={todo} layout={layout} onSelect={onSelect} onUpdate={update} />
-                ))}
+                {items.map(card)}
                 {items.length === 0 ? (
                   <div style={{ color: "var(--dim)", fontSize: "0.88rem", padding: "4px 6px" }}>{t("空")}</div>
                 ) : null}
@@ -118,20 +161,18 @@ export function TodoBoard({
   }
 
   return (
-    <div className="list-scroll" style={{ padding: "4px 10px 20px" }}>
-      <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+    <div className="list-scroll agenda-board-scroll">
+      <div className="agenda-board-lanes">
         {todoStages.map((status) => {
           const items = todos.filter((todo) => todo.status === status);
           if (items.length === 0) return null;
           return (
-            <div key={status} style={{ flex: 1, minWidth: 120 }}>
+            <div key={status} className="agenda-board-lane">
               <div className="list-group-title" style={{ padding: "6px 4px" }}>
                 {t(todoStatusLabel[status])} · {items.length}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {items.map((todo) => (
-                  <Card key={todo.id} todo={todo} layout={layout} onSelect={onSelect} onUpdate={update} />
-                ))}
+                {items.map(card)}
               </div>
             </div>
           );

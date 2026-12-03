@@ -1,0 +1,22 @@
+.routine-form-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 12px;
+}
+
+.routine-assignment-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+}
+
+.routine-form-fields > div {
+  min-width: 0;
+}
+
+.routine-form-fields input[list][aria-invalid="true"] {
+  border-color: var(--text-danger);
+}
+
+.routine-form .routine-error {
+  color: var(--text-danger);
+  overflow-wrap: anywhere;
+}

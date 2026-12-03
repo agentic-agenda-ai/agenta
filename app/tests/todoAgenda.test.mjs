@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { matchesTodoSearch, sortTodos, todayTodos, todoSearchTerms } from "../src/lib/todoAgenda.ts";
+
+const now = new Date(2026, 11, 4, 13);
+const early = new Date(2026, 11, 4, 9).toISOString();
+const later = new Date(2026, 11, 4, 16).toISOString();
+const tomorrow = new Date(2026, 11, 5).toISOString();
+const todo = (id, fields = {}) => ({
+  id, status: "ready", title: id, description: "", doneWhen: "", needsMeReason: null,
+  tags: [], source: null, priority: "medium", dueAt: null, updatedAt: later,
+  ...fields,
+});
+
+test("Today shows elapsed exact deadlines, upcoming deadlines, and follow-ups separately", () => {
+  const todos = [todo("overdue", { dueAt: early }), todo("today", { dueAt: later }),
+    todo("followup"), todo("paused"), todo("future", { dueAt: tomorrow }),
+    todo("done", { status: "done", dueAt: early }), todo("archive", { status: "archived", dueAt: early })];
+  const expected = [
+    ["overdue", { bucket: "overdue", at: Date.parse(early) }],
+    ["today", { bucket: "today", at: Date.parse(later) }],
+    ["followup", { bucket: "followup", at: Date.parse(early) }],
+  ];
+  assert.deepEqual([...todayTodos(todos, [
+    { todoId: "followup", enabled: true, nextRunAt: later },
+    { todoId: "followup", enabled: true, nextRunAt: early },
+    { todoId: "paused", enabled: false, nextRunAt: later },
+    { todoId: "done", enabled: true, nextRunAt: later },
+    { todoId: "today", enabled: true, nextRunAt: later },
+  ], now)], expected);
+});
+
+test("sorting by deadline keeps timestamp order ahead of urgency and missing dates", () => {
+  const todos = [todo("new", { priority: "urgent", updatedAt: tomorrow }), todo("later", { dueAt: later }),
+    todo("early", { dueAt: early, priority: "low", updatedAt: early })];
+  assert.deepEqual(sortTodos(todos, "due").map(({ id }) => id), ["early", "later", "new"]);
+  assert.deepEqual(sortTodos(todos, "priority").map(({ id }) => id), ["new", "later", "early"]);
+  assert.deepEqual(todos.map(({ id }) => id), ["new", "later", "early"]);
+});
+
+test("search matches terms across completion criteria, sources, blockers, and tags", () => {
+  const item = todo("分析ＡＢＣ", { doneWhen: "验证　截图", needsMeReason: "等回执", tags: ["发布"],
+    source: { label: "GitHub", url: "https://example.test/pull/8" } });
+  assert(matchesTodoSearch(item, todoSearchTerms("ABC  截图 GitHub 发布 等回执")));
+  assert(matchesTodoSearch(item, todoSearchTerms("pull/8 验证")));
+  assert(!matchesTodoSearch(item, todoSearchTerms("截图 结果不存在")));
+});

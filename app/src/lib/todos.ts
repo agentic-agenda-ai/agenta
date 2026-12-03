@@ -1,6 +1,7 @@
 import type { Session, Todo, TodoStatus } from "../protocol";
 import type { TodoFilters } from "../types";
 import { todoDueByEndOfDay } from "./todoLifecycle";
+import { matchesTodoSearch, todoSearchTerms } from "./todoAgenda";
 
 export const temporaryWorkspaceId = "__temporary_workspace__";
 
@@ -45,16 +46,14 @@ export function matchesWorkspace(todo: Todo, workspaceId: string): boolean {
   return !workspaceId || todo.workspaceIds.includes(workspaceId);
 }
 
-export function filterTodos(todos: Todo[], filters: TodoFilters, search: string): Todo[] {
-  const query = search.trim().toLowerCase();
+export function filterTodos(todos: Todo[], filters: TodoFilters, search: string, now?: Date): Todo[] {
+  const terms = todoSearchTerms(search);
   return todos.filter((todo) =>
     (!filters.status || todo.status === filters.status) &&
-    (!filters.due || todoDueByEndOfDay(todo)) &&
+    (!filters.due || todoDueByEndOfDay(todo, now)) &&
     matchesWorkspace(todo, filters.workspaceId) &&
     (!filters.groupId || todo.groupId === filters.groupId) &&
     (!filters.tag || todo.tags.includes(filters.tag)) &&
-    (!query || todo.title.toLowerCase().includes(query) ||
-      todo.description.toLowerCase().includes(query) ||
-      todo.tags.some((tag) => tag.toLowerCase().includes(query)))
+    matchesTodoSearch(todo, terms)
   );
 }

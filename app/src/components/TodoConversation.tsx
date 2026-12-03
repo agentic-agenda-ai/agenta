@@ -20,6 +20,7 @@ import { externalConversationUrl } from "../lib/conversation-links";
 import { openMessage } from "./ConversationSearch";
 import { ConversationQueuePanel, useConversationQueue } from "./ConversationQueuePanel";
 import { ConversationInteraction } from "./ConversationInteraction";
+import { findPendingQuestion, shouldQueueFollowup } from "./conversation-composer-state";
 import { ChoiceSelect } from "./ChoiceControls";
 import "./ConversationComposer.css";
 
@@ -104,15 +105,7 @@ type UsageWindow = { usedPercent?: number; resetsAt?: number; windowDurationMins
 
 function activeQuestion(events: SessionEvent[] | undefined, session: Session | undefined): SessionEvent | undefined {
   if (!session || !canStopConversation(session) || !events) return;
-  const resolved = new Set<string>();
-  for (let index = events.length - 1; index >= 0; index--) {
-    const event = events[index];
-    if (event.kind === "turn_completed") break;
-    const requestId = asRecord(event.data)?.requestId;
-    if (typeof requestId !== "string") continue;
-    if (event.kind === "question_resolved") resolved.add(requestId);
-    if (event.kind === "question_requested" && !resolved.has(requestId)) return event;
-  }
+  return findPendingQuestion(events, session);
 }
 
 type ConversationIdentityProps = {
@@ -608,8 +601,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const [attachmentError, setAttachmentError] = useState("");
   const [cursor, setCursor] = useState(text.length);
   const [skillList, setSkillList] = useState<Array<{ name: string; description?: string }>>([]);
-  const [mentionFiles, setMentionFiles] = useState<FileSearchHit[]>([]);
-  const [mentionFilesLoading, setMentionFilesLoading] = useState(false);
+  const [fileMatches, setFileMatches] = useState<{ queryKey: string; hits: FileSearchHit[] }>();
   const [pullRequests, setPullRequests] = useState<Array<{ number: number; title: string; url: string }>>([]);
   const [activeNativeOption, setActiveNativeOption] = useState<string>();
   const lastDraftPatch = useRef<ComposerDraftPatch | undefined>(undefined);
@@ -620,7 +612,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const [panel, setPanel] = useState<PalettePanel | null>(null);
   const [pickerOpen, setPickerOpen] = useState<"model" | "agent" | null>(null);
   const [parentPanel, setParentPanel] = useState<PalettePanel>();
-  const [filterSlash, setFilterSlash] = useState(false);
+  const [filterFromInput, setFilterFromInput] = useState(false);
   const [filter, setFilter] = useState("");
   const [branches, setBranches] = useState<string[]>();
   const [activeCommand, setActiveCommand] = useState(0);
@@ -639,12 +631,15 @@ function SessionComposer(props: ConversationComposerProps) {
   const attachmentHelpId = useId();
   const trigger = inlineTrigger.exec(text.slice(0, cursor));
   const triggerPanel = trigger && (trigger[1] === "@" ? "mentions" : trigger[1] === "#" ? "prs" : "skills");
-  const query = panel === "commands" && filterSlash ? commandPrefix.exec(text)?.[1] ?? ""
-    : panel === triggerPanel ? trigger?.[2] ?? "" : filter;
+  const query = !filterFromInput ? filter
+    : panel === "commands" ? commandPrefix.exec(text)?.[1] ?? "" : trigger?.[2] ?? "";
   const needle = query.toLowerCase();
-  const searchablePanel = panel === "branches" ||
-    ((panel === "mentions" || panel === "prs" || panel === "skills") && triggerPanel !== panel) ||
-    (panel === "commands" && !filterSlash);
+  const searchablePanel = panel === "branches" || (!filterFromInput &&
+    (panel === "commands" || panel === "mentions" || panel === "prs" || panel === "skills"));
+  const fileQueryKey = panel === "mentions" && connected && (sessionId || allowedWorkspaceId)
+    ? JSON.stringify([sessionId, allowedWorkspaceId, needle]) : undefined;
+  const mentionFiles = fileMatches && fileMatches.queryKey === fileQueryKey ? fileMatches.hits : [];
+  const mentionFilesLoading = Boolean(fileQueryKey && fileMatches?.queryKey !== fileQueryKey);
   const pending = { files: draft.files, error: attachmentError };
 
   useImperativeHandle(inputRef, () => textarea.current!, []);
@@ -692,40 +687,32 @@ function SessionComposer(props: ConversationComposerProps) {
     return () => { active = false; };
   }, [panel, allowedWorkspaceId, connected, rpc]);
   useEffect(() => {
-    if (panel !== "mentions" || !connected || (!session?.id && !allowedWorkspaceId)) {
-      setMentionFiles([]);
-      setMentionFilesLoading(false);
+    if (!fileQueryKey) {
+      setFileMatches(undefined);
       return;
     }
     let active = true;
-    setMentionFilesLoading(true);
     const timer = window.setTimeout(() => {
       void rpc<FileSearchHit[]>("conversation.searchFiles", {
-        sessionId: session?.id ?? null,
+        sessionId: sessionId ?? null,
         workspaceId: allowedWorkspaceId ?? null,
         query: needle,
         limit: 30,
       }).then((hits) => {
-        if (active) {
-          setMentionFiles(Array.isArray(hits) ? hits : []);
-          setMentionFilesLoading(false);
-        }
+        if (active) setFileMatches({ queryKey: fileQueryKey, hits: Array.isArray(hits) ? hits : [] });
       }).catch(() => {
-        if (active) {
-          setMentionFiles([]);
-          setMentionFilesLoading(false);
-        }
+        if (active) setFileMatches({ queryKey: fileQueryKey, hits: [] });
       });
     }, needle ? 80 : 0);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [panel, needle, connected, session?.id, allowedWorkspaceId, rpc]);
+  }, [fileQueryKey, needle, sessionId, allowedWorkspaceId, rpc]);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
   useLayoutEffect(() => {
     paletteSearch.current?.focus({ preventScroll: true });
-  }, [panel]);
+  }, [panel, searchablePanel]);
   useEffect(() => {
     if (!codex || metadata.commands || !connected) return;
     let current = true;
@@ -1017,15 +1004,15 @@ function SessionComposer(props: ConversationComposerProps) {
     : "";
   const codexAction = /^(?:\/compact|\/review)(?:\s|$)/.test(typed);
   const draftCompact = !session && codex && /^\/compact(?:\s|$)/.test(typed);
-  const queueNext = Boolean(session) && (runtimeBusy || Boolean(queue.sendingId));
+  const queueNext = Boolean(session) && shouldQueueFollowup(runtimeBusy, queue);
   const canCompose = canSubmit && draftReady && connected && !busy && !stopping;
   const canSend = canCompose && hasDraft && typed !== "/" && !draftCompact;
   const showTodoStart = Boolean(todoId && !session && !hasDraft);
   const canStartTodo = showTodoStart && canCompose;
-  const sendLabel = t(queueNext ? "发送到下一轮" : "发送消息");
+  const sendLabel = t(queueNext ? (queue?.paused ? "加入消息队列" : "发送到下一轮") : "发送消息");
   const messagePlaceholder = runtimeBusy
     ? (codex && steerTurnId ? "运行中：Enter 排队下一轮，⌘↵ 追加当前轮…" : "运行中：发消息将排到下一轮…")
-    : "发消息…（@ 引用文件或对话，/ 命令，$ 技能）";
+    : queueNext ? "消息可排到下一轮…" : "发消息…（@ 引用文件或对话，/ 命令，$ 技能）";
   const footerWorkspace = bootstrap?.workspaces.find((entry) => entry.id === allowedWorkspaceId);
   const footerWorkspaceLabel = workspaceName ?? footerWorkspace?.name ?? t("临时工作区");
   const footerWorkspacePath = session?.worktreePath ?? footerWorkspace?.path;
@@ -1151,12 +1138,16 @@ function SessionComposer(props: ConversationComposerProps) {
         );
         payload += "\n\nReferenced conversation excerpt\n" + JSON.stringify(excerpt);
       }
-      if (mounted.current && await onSend({
+      // A cold composer has not loaded the persisted queue yet.
+      const currentQueue = !queue && session && !direct && !steer && !runtimeBusy
+        ? await queueRequest("session.queue") : queue;
+      if (!mounted.current) return;
+      const sent = await onSend({
         text: payload, attachments, codexOptions, startFromTodo, keepDraft: direct,
         agentId: effectiveAgent?.id,
         runtimeOverride: !session && effectiveRuntime && effectiveRuntime !== draftAgent?.runtime ? effectiveRuntime : undefined,
-        queue: !direct && queueNext && !steer,
-        expectedTurnId: steer && !codexAction ? steerTurnId : undefined,
+        queue: !direct && !steer && Boolean(session && shouldQueueFollowup(runtimeBusy, currentQueue)),
+        expectedTurnId: steer ? steerTurnId : undefined,
         modelOverride: !session && activeModelId && (activeModelId !== draftAgent?.model || effectiveRuntime !== draftAgent?.runtime)
           ? activeModelId
           : (!session && acp && draftAgent?.runtime === effectiveRuntime && acpSetup.model && acpSetup.model !== acpSetup.catalog?.configuredModelChoiceId
@@ -1164,11 +1155,18 @@ function SessionComposer(props: ConversationComposerProps) {
               : undefined),
         effortOverride: !session ? selectedEffort : undefined,
         acpOptions: acpOptions?.length ? acpOptions : undefined,
-      })) {
-        if (!direct) clearDraft(draft);
-        else if (commandPrefix.test(text) || typed === value) onText("");
-        if (!session && mounted.current) setDraftOverride(undefined);
-        if (mounted.current) setHistoryIndex(undefined);
+      });
+      if (!sent) {
+        if (mounted.current) setAttachmentError(t("消息发送失败，请重试。"));
+        return;
+      }
+      if (!direct) clearDraft(draft);
+      else if (commandPrefix.test(text) || typed === value) {
+        setDraft((current) => current.text === text ? { text: "" } : {});
+      }
+      if (mounted.current) {
+        if (!session) setDraftOverride(undefined);
+        setHistoryIndex(undefined);
       }
     } catch (error) {
       if (mounted.current) {
@@ -1186,7 +1184,7 @@ function SessionComposer(props: ConversationComposerProps) {
     setPickerOpen(null);
     setPanel(next);
     setParentPanel(parent);
-    if (next === "commands") setFilterSlash(false);
+    setFilterFromInput(false);
     const current = next === "modes"
       ? panels[next].items.findIndex((item) => item.checked)
       : 0;
@@ -1331,8 +1329,9 @@ function SessionComposer(props: ConversationComposerProps) {
       return;
     }
     if (from === "mentions" || from === "prs" || from === "skills") {
-      const matched = from === triggerPanel && trigger
-        ? cursor - trigger[1].length - trigger[2].length : cursor;
+      const replaceTrigger = filterFromInput && from === triggerPanel && trigger;
+      const matched = replaceTrigger
+        ? cursor - replaceTrigger[1].length - replaceTrigger[2].length : cursor;
       const before = text.slice(0, matched);
       const after = text.slice(cursor);
       if (from === "mentions") {
@@ -1344,18 +1343,18 @@ function SessionComposer(props: ConversationComposerProps) {
           if (workspace) addReference({ kind: "project", workspaceId: workspace.id, label: workspace.name, path: workspace.path });
           if (thread) addReference({ kind: "thread", sessionId: thread.id, label: thread.title });
         }
-        if (from === triggerPanel) {
+        if (replaceTrigger) {
           onText(before + after);
           requestAnimationFrame(() => textarea.current?.setSelectionRange(before.length, before.length));
         }
       } else if (from === "prs") {
         const pr = pullRequests.find((entry) => String(entry.number) === item.id);
         if (pr) addReference({ kind: "pr", url: pr.url, label: `#${pr.number} ${pr.title}` });
-        if (from === triggerPanel) {
+        if (replaceTrigger) {
           onText(before + after);
           requestAnimationFrame(() => textarea.current?.setSelectionRange(before.length, before.length));
         }
-      } else if (from === triggerPanel && trigger) {
+      } else if (replaceTrigger) {
         const inserted = before + `$${item.id} `;
         onText(inserted + after);
         requestAnimationFrame(() => textarea.current?.setSelectionRange(inserted.length, inserted.length));
@@ -1448,12 +1447,18 @@ function SessionComposer(props: ConversationComposerProps) {
 
   function send(steer = false) {
     if (!canSend) return;
+    if (steer) {
+      if (steerTurnId && !codexAction) void transmit(typed, "steer");
+      else setAttachmentError(t("此消息无法追加到当前回合。请按 Enter 发送或排队。"));
+      return;
+    }
     const local = rootItems.find((item) => item.command === typed ||
       (item.id.startsWith("provider:") && item.title === typed));
-    if (local && !steer && !(local.disabled && queueNext && (local.id.startsWith("provider:") || local.id === "compact" || local.id === "review"))) {
+    if (local && !(local.disabled && (runtimeBusy || queue?.sendingId) &&
+        (local.id.startsWith("provider:") || local.id === "compact" || local.id === "review"))) {
       chooseItem(local, "commands");
     } else {
-      void transmit(typed, steer && steerTurnId && !codexAction ? "steer" : "message");
+      void transmit(typed);
     }
   }
 
@@ -1462,32 +1467,35 @@ function SessionComposer(props: ConversationComposerProps) {
       if (event.key === "Escape") event.stopPropagation();
       return;
     }
+    const unmodified = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
     if (panel) {
-      if (event.key === "Escape" || (panel !== "commands" && !filter && event.key === "ArrowLeft")) {
+      if (event.key === "Escape" || (parentPanel && !filter && unmodified && event.key === "ArrowLeft")) {
         event.preventDefault();
         event.stopPropagation();
         goBack();
         return;
       }
       if (event.key === "Tab") setPanel(null);
-      if (options.length && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
-          (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      if (options.length && unmodified && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 1 : -1;
         setActiveCommand((optionIndex + step + options.length) % options.length);
         return;
       }
-      if ((event.key === "Enter" && !event.shiftKey) ||
-          (event.key === "ArrowRight" && options[optionIndex]?.submenu)) {
+      const option = options[optionIndex];
+      if (unmodified && (event.key === "Enter" || (event.key === "ArrowRight" && option?.submenu))) {
         event.preventDefault();
-        if (!event.repeat && options[optionIndex]) chooseItem(options[optionIndex]);
+        if (!event.repeat) {
+          if (option) chooseItem(option);
+          else if (filterFromInput) closePanel();
+        }
         return;
       }
     }
     if (!panel && event.currentTarget === textarea.current &&
         (event.key === "ArrowUp" || event.key === "ArrowDown") &&
         (historyIndex !== undefined || (!text && event.key === "ArrowUp")) &&
-        !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        unmodified) {
       const prompts = (events ?? []).flatMap((entry) =>
         entry.kind === "user_message" && entry.text?.trim() ? [entry.text] : []);
       if (prompts.length) {
@@ -1499,7 +1507,7 @@ function SessionComposer(props: ConversationComposerProps) {
         return;
       }
     }
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.altKey && event.currentTarget === textarea.current) {
       event.preventDefault();
       if (!event.repeat) send(event.metaKey || event.ctrlKey);
     }
@@ -1551,7 +1559,7 @@ function SessionComposer(props: ConversationComposerProps) {
         ) : null}
       </div>
     ) : null}
-    {session ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest} online={connected} /> : null}
+    {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest} online={connected} /> : null}
     {hasStash ? (
       <div className="composer-stash-banner" role="region" aria-label={t("已暂存草稿")}>
         <span className="composer-stash-badge">{t("已暂存草稿")}</span>
@@ -1705,7 +1713,7 @@ function SessionComposer(props: ConversationComposerProps) {
           setParentPanel(undefined);
           const slash = commandPrefix.test(value);
           const inline = inlineTrigger.exec(value.slice(0, cursor))?.[1];
-          setFilterSlash(slash);
+          setFilterFromInput(true);
           setPanel(slash ? "commands" : inline === "@" ? "mentions" : inline === "#" && allowedWorkspaceId
             ? "prs" : inline === "$" ? "skills" : null);
         }}
@@ -2041,13 +2049,41 @@ function DraftImageLightbox({ file, onClose }: { file: File; onClose: () => void
   );
 }
 
-export function ConversationApproval({ session, busy, onApprove }: {
+type ConversationApprovalProps = {
   session: Session;
   busy?: boolean;
-  onApprove: (session: Session, approvalId: string, decision: string) => void;
-}) {
+  onApprove: (session: Session, approvalId: string, decision: string) => void | Promise<void>;
+};
+
+export function ConversationApproval(props: ConversationApprovalProps) {
+  const { session } = props;
   const pending = session.pendingApproval;
   if (!pending) return null;
+  return <PendingConversationApproval key={`${session.id}:${pending.id}`} pending={pending} {...props} />;
+}
+
+function PendingConversationApproval({ session, pending, busy, onApprove }: ConversationApprovalProps & {
+  pending: NonNullable<Session["pendingApproval"]>;
+}) {
+  const { connection } = useApp();
+  const [submitting, setSubmitting] = useState(false);
+  const approvalInFlight = useRef(false);
+  const disabled = connection !== "online" || submitting || busy;
+
+  async function decide(decision: string) {
+    if (disabled || approvalInFlight.current) return;
+    approvalInFlight.current = true;
+    setSubmitting(true);
+    try {
+      await onApprove(session, pending.id, decision);
+    } catch {
+      // The RPC surfaces the error and the approval can be retried.
+    } finally {
+      approvalInFlight.current = false;
+      setSubmitting(false);
+    }
+  }
+
   return (
     <div className="approval-card">
       <h3>⚠ {pending.title}</h3>
@@ -2057,12 +2093,15 @@ export function ConversationApproval({ session, busy, onApprove }: {
       </div>
       <div className="approval-actions">
         {pending.options.map((option) => (
-          <button key={option.id} type="button" disabled={busy}
+          <button key={option.id} type="button" disabled={disabled}
             className={option.tone === "primary" ? "primary" : option.tone === "danger" ? "danger" : ""}
-            onClick={() => onApprove(session, pending.id, option.id)}>
+            onClick={() => void decide(option.id)}>
             {option.label}
           </button>
         ))}
+        {submitting || connection !== "online" ? (
+          <span className="dim" role="status">{t(submitting ? "发送中" : "连接恢复后可用")}</span>
+        ) : null}
       </div>
     </div>
   );

@@ -1,0 +1,119 @@
+.agenda-list-search > button {
+  width: 21px;
+  height: 21px;
+  flex: none;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.agenda-list-search > button:is(:hover, :focus-visible) {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.side-icon[data-icon="archive"]::before {
+  inset: 4px 2px 2px;
+  border: 1.4px solid currentColor;
+  border-radius: 2px;
+}
+
+.side-icon[data-icon="archive"]::after {
+  inset: 2px 1px auto;
+  height: 4px;
+  border: 1.4px solid currentColor;
+  border-radius: 1px;
+  background: var(--bg-deep);
+}
+
+.agenda-board-scroll {
+  overflow: auto;
+  padding: 5px 10px 20px;
+}
+
+.agenda-board-lanes {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.agenda-board-lane {
+  flex: 1 0 190px;
+  min-width: 0;
+}
+
+.agenda-board-lanes .todo-title {
+  display: -webkit-box;
+  overflow: hidden;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.agenda-narrow-back { display: none; }
+
+@media (max-width: 920px) {
+  .todo-main[data-agenda-panel] {
+    --agenda-nav-width: min(190px, 25vw);
+    display: grid;
+    grid-template-columns: var(--agenda-nav-width) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .todo-main[data-agenda-panel] > .sidebar {
+    grid-area: 1 / 1 / 3 / 2;
+    width: auto;
+  }
+
+  .todo-main[data-agenda-panel] > .list-pane {
+    grid-area: 1 / 2 / 3 / 3;
+    width: auto;
+    min-width: 0;
+  }
+
+  .todo-main[data-agenda-panel="list"] > .detail-pane,
+  .todo-main[data-agenda-panel="detail"] > .list-pane {
+    display: none;
+  }
+
+  .todo-main[data-agenda-panel="detail"] > .agenda-narrow-back {
+    grid-area: 1 / 2 / 2 / 3;
+    display: flex;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+
+  .todo-main[data-agenda-panel="detail"] > .detail-pane {
+    grid-area: 2 / 2 / 3 / 3;
+    min-height: 0;
+  }
+}
+
+@media (max-width: 540px) {
+  .todo-main[data-agenda-panel] {
+    --agenda-nav-width: 52px;
+  }
+
+  .todo-main[data-agenda-panel] > .sidebar {
+    padding-inline: 3px;
+  }
+
+  .todo-main[data-agenda-panel] .side-item {
+    position: relative;
+    justify-content: center;
+    padding-inline: 2px;
+  }
+
+  .todo-main[data-agenda-panel] :is(.side-label, .side-more, .side-new-conversation, .side-section) {
+    display: none;
+  }
+
+  .todo-main[data-agenda-panel] .side-count {
+    position: absolute;
+    inset: 0 0 auto auto;
+    font-size: 0.58rem;
+  }
+}

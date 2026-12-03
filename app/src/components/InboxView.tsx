@@ -1,13 +1,14 @@
 import { t } from "../lib/i18n";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 import type { InboxItem, InboxStatus, Todo } from "../protocol";
 import { useApp } from "../state";
 import { dateTime, relativeTime, sourceClass, sourceKindLabel, sourceLabel } from "../lib/format";
-import { hasConvertedTodo, inboxPreview, inboxSection } from "../lib/inbox";
+import { compareInboxItems, hasConvertedTodo, inboxPreview, inboxSection, type InboxFilter } from "../lib/inbox";
 import { futureInstant, inOneHour, localDateTimeInput } from "../lib/schedule";
 import { ScheduleTimeField } from "./ScheduleTimeField";
 import { SearchField } from "./SearchField";
 import { EmptyState, Modal } from "./ui";
+import "./InboxView.css";
 
 const statusLabel: Record<InboxStatus, string> = {
   unread: "未读",
@@ -37,18 +38,24 @@ const filters = [
   { id: "archive", label: "归档", empty: "没有归档的消息" },
 ] as const;
 
-type InboxFilter = (typeof filters)[number]["id"];
 type InboxAction = "read" | "unread" | "archive" | "restore" | "snooze" | "unsnooze" | "todo" | "reply";
+type InboxControl = InboxAction | "openTodo";
+type ItemFocus = { id: string; index: number; button?: HTMLButtonElement };
+type MessageDialog = { kind: "snooze" | "reply"; item: InboxItem };
 
-const actionAppearance: Record<InboxAction, { label: string; glyph: string }> = {
+// Keep unsent drafts in this window when Inbox is unmounted during navigation.
+const replyDrafts = new Map<string, string>();
+
+const actionAppearance: Record<InboxControl, { label: string; glyph: string }> = {
   read: { label: "标记已读", glyph: "✓" },
   unread: { label: "标记未读", glyph: "" },
   archive: { label: "归档", glyph: "↓" },
   restore: { label: "移回收件箱", glyph: "↑" },
   snooze: { label: "稍后提醒", glyph: "" },
-  unsnooze: { label: "恢复为未读", glyph: "" },
+  unsnooze: { label: "清除稍后提醒", glyph: "×" },
   todo: { label: "转为 Todo", glyph: "+" },
   reply: { label: "回复", glyph: "" },
+  openTodo: { label: "查看 Todo", glyph: "↗" },
 };
 
 const actionFeedback: Record<InboxAction, string> = {
@@ -57,9 +64,18 @@ const actionFeedback: Record<InboxAction, string> = {
   archive: "已归档",
   restore: "已移回收件箱",
   snooze: "已稍后",
-  unsnooze: "已标记未读",
+  unsnooze: "已清除稍后提醒，消息已移回待处理",
   todo: "已转成 Todo",
   reply: "已回复",
+};
+
+const replacementActions: Partial<Record<string, InboxControl>> = {
+  read: "unread",
+  unread: "read",
+  archive: "restore",
+  restore: "archive",
+  unsnooze: "snooze",
+  todo: "openTodo",
 };
 
 function InboxActions({
@@ -67,14 +83,16 @@ function InboxActions({
   onAction,
   busy,
   compact = false,
+  canOpenTodo = false,
 }: {
   item: InboxItem;
-  onAction: (item: InboxItem, action: InboxAction) => void;
+  onAction: (item: InboxItem, action: InboxControl, button: HTMLButtonElement) => void;
   busy: boolean;
   compact?: boolean;
+  canOpenTodo?: boolean;
 }) {
   const section = inboxSection(item);
-  const actions: InboxAction[] = [];
+  const actions: InboxControl[] = [];
   if (item.status !== "replied" && item.source.kind === "lark") actions.push("reply");
   if (item.status === "unread") actions.push("read");
   if (item.status === "read") actions.push("unread");
@@ -82,6 +100,7 @@ function InboxActions({
   if (section === "snoozed") actions.push("unsnooze");
   actions.push(section === "archive" ? "restore" : "archive");
   if (!item.todoId && item.status !== "converted") actions.push("todo");
+  if (compact && canOpenTodo) actions.push("openTodo");
 
   return (
     <div className="inbox-actions" role="group" aria-label={item.title + t("的操作")}>
@@ -93,10 +112,11 @@ function InboxActions({
             key={action}
             type="button"
             className={action === "todo" ? "primary" : undefined}
+            data-inbox-action={action}
             aria-label={compact ? t(label) : undefined}
             data-tooltip={compact ? t(label) : undefined}
-            disabled={busy}
-            onClick={() => onAction(item, action)}
+            aria-disabled={busy || undefined}
+            onClick={(event) => onAction(item, action, event.currentTarget)}
           >
             {compact ? (
               <span className="inbox-action-icon" data-action={action} aria-hidden="true">{glyph}</span>
@@ -108,9 +128,10 @@ function InboxActions({
   );
 }
 
-function SnoozeDialog({ item, busy, onClose, onSave }: {
+function SnoozeDialog({ item, busy, error, onClose, onSave }: {
   item: InboxItem;
   busy: boolean;
+  error: string | null;
   onClose: () => void;
   onSave: (snoozeUntil: string) => void;
 }) {
@@ -119,11 +140,13 @@ function SnoozeDialog({ item, busy, onClose, onSave }: {
     ? localDateTimeInput(new Date(item.snoozeUntil)) : inOneHour());
   const valid = Boolean(futureInstant(time));
   const formId = useId();
+  const saveButton = useRef<HTMLButtonElement>(null);
   return (
-    <Modal title={t("稍后提醒")} width={400} onClose={() => { if (!busy) onClose(); }}
+    <Modal title={t(item.status === "snoozed" ? "调整提醒时间" : "稍后提醒")} width={400} onClose={onClose}
       footer={<>
         <button type="button" className="ghost-button" disabled={busy} onClick={onClose}>{t("取消")}</button>
-        <button type="submit" form={formId} className="primary-button" disabled={busy || !valid}>
+        <button type="submit" form={formId} className="primary-button" ref={saveButton}
+          disabled={!valid && !busy} aria-disabled={busy || undefined}>
           {t(busy ? "保存中…" : "设置提醒")}
         </button>
       </>}>
@@ -132,82 +155,210 @@ function SnoozeDialog({ item, busy, onClose, onSave }: {
         event.preventDefault();
         if (busy) return;
         const instant = futureInstant(time);
-        if (instant) onSave(instant);
-        else toast(t("请选择未来有效的本地时间。"), "warning");
+        if (instant) {
+          saveButton.current?.focus();
+          onSave(instant);
+        } else {
+          toast(t("请选择未来有效的本地时间。"), "warning");
+        }
       }}>
         <ScheduleTimeField label={t("提醒时间")} value={time} onChange={setTime}
           invalid={!valid} disabled={busy} autoFocus />
+        {error ? <p className="inbox-dialog-error" role="alert">{error}</p> : null}
       </form>
     </Modal>
   );
 }
 
+function ReplyDialog({ item, busy, error, onClose, onSend }: {
+  item: InboxItem;
+  busy: boolean;
+  error: string | null;
+  onClose: () => void;
+  onSend: (reply: string) => void;
+}) {
+  const [draft, setDraft] = useState(() => replyDrafts.get(item.id) ?? item.suggestion?.replyDraft ?? "");
+  const formId = useId();
+  const inputId = useId();
+  return (
+    <Modal title={`${t("回复 ·")} ${item.title}`} width={520} onClose={onClose}
+      footer={<>
+        <button type="button" className="ghost-button" disabled={busy} onClick={onClose}>{t("取消")}</button>
+        <button type="submit" form={formId} className="primary-button"
+          disabled={!draft.trim()} aria-disabled={busy || undefined}>
+          {t(busy ? "发送中" : "发送回复")}
+        </button>
+      </>}>
+      <form id={formId} onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy && draft.trim()) onSend(draft.trim());
+      }}>
+        <label className="field-label" htmlFor={inputId}>{t("回复内容")}</label>
+        <textarea id={inputId} className="textarea inbox-reply-input" autoFocus readOnly={busy}
+          value={draft} placeholder={t("写回复…")} onChange={(event) => {
+            const value = event.target.value;
+            replyDrafts.set(item.id, value);
+            setDraft(value);
+          }} />
+        <p className="inbox-reply-hint">
+          {t("飞书来源会通过绑定的 lark-cli Bot 真正回复到原消息；其他来源只记录回复动作。")}
+        </p>
+        {error ? <p className="inbox-dialog-error" role="alert">{error}</p> : null}
+      </form>
+    </Modal>
+  );
+}
+
+function containDialogTab(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.key !== "Tab" || event.defaultPrevented) return;
+  const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("button:enabled, input:enabled, textarea:enabled"));
+  const first = controls[0];
+  const last = controls.at(-1);
+  const focused = document.activeElement;
+  if (event.shiftKey ? focused === first : focused === last) {
+    event.preventDefault();
+    (event.shiftKey ? last : first)?.focus();
+  }
+}
+
 export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) {
-  const { bootstrap, rpc, refresh, toast } = useApp();
+  const { bootstrap, rpc, toast } = useApp();
   const [filter, setFilter] = useState<InboxFilter>("messages");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [snoozeFor, setSnoozeFor] = useState<InboxItem | null>(null);
+  const [dialog, setDialog] = useState<MessageDialog | null>(null);
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  const inFlight = useRef(new Set<string>());
   const [busyIds, setBusyIds] = useState(() => new Set<string>());
-  const [replyFor, setReplyFor] = useState<InboxItem | null>(null);
-  const [reply, setReply] = useState("");
+  const pageRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const listHeadingRef = useRef<HTMLHeadingElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const activeFilterRef = useRef<HTMLButtonElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
-  const returnPosition = useRef<{ id: string; scrollTop: number } | null>(null);
+  const returnPosition = useRef<(ItemFocus & { scrollTop: number }) | null>(null);
+  const lastItemFocus = useRef<ItemFocus | null>(null);
+  const dialogOpener = useRef<ItemFocus | null>(null);
 
   const inbox = (bootstrap?.inbox ?? []).map(localizeReminder);
   const selected = inbox.find((item) => item.id === selectedId);
-  const emptyTitle = filters.find((entry) => entry.id === filter)?.empty ?? "收件箱是空的";
-  const linkedTodo = selected?.todoId
-    ? bootstrap?.todos.find((todo) => todo.id === selected.todoId && todo.status !== "archived")
-    : undefined;
+  const openTodos = new Map((bootstrap?.todos ?? []).filter((todo) => todo.status !== "archived")
+    .map((todo) => [todo.id, todo]));
+  const linkedTodo = selected?.todoId ? openTodos.get(selected.todoId) : undefined;
   const counts = { pending: 0, processed: 0, snoozed: 0, archive: 0 };
   const query = search.trim().toLocaleLowerCase();
   const items: InboxItem[] = [];
   for (const item of inbox) {
-    const section = inboxSection(item);
-    counts[section] += 1;
-    if (filter === "messages" ? section === "archive" : section !== filter) continue;
     if (query && ![item.title, item.body, item.sender, sourceLabel(item.source)].some(
       (value) => value?.toLocaleLowerCase().includes(query)
     )) continue;
+    const section = inboxSection(item);
+    counts[section] += 1;
+    if (filter === "messages" ? section === "archive" : section !== filter) continue;
     items.push(item);
   }
-  items.sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
+  items.sort((a, b) => compareInboxItems(a, b, filter));
+  const archiveOnly = filter === "messages" && items.length === 0 && counts.archive > 0;
+  const emptyTitle = query ? "没有匹配的消息" : archiveOnly ? "没有未归档的消息"
+    : filters.find((entry) => entry.id === filter)?.empty ?? "收件箱是空的";
+
+  function messageButtons() {
+    return Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("[data-message-id]") ?? []);
+  }
+
+  function restoreItemFocus({ id, index, button }: ItemFocus) {
+    if (button?.isConnected) {
+      button.focus();
+      return;
+    }
+    const rows = messageButtons();
+    const row = rows.find((candidate) => candidate.dataset.messageId === id);
+    const replacement = replacementActions[button?.dataset.inboxAction ?? ""];
+    const scope = selected ? pageRef.current : row?.closest(".inbox-item");
+    const nextAction = replacement && scope?.querySelector<HTMLButtonElement>(`[data-inbox-action="${replacement}"]`);
+    const nearby = rows[Math.max(0, Math.min(index, rows.length - 1))];
+    const fallback = selected ? backRef.current : row ?? nearby ?? activeFilterRef.current;
+    (nextAction || fallback)?.focus();
+  }
 
   useLayoutEffect(() => {
-    if (selected?.id) {
+    if (selected) {
       backRef.current?.focus();
       return;
     }
     const position = returnPosition.current;
     const list = listRef.current;
     if (position && list) {
-      const row = list.querySelector<HTMLButtonElement>(`[data-message-id="${CSS.escape(position.id)}"]`);
-      (row ?? listHeadingRef.current)?.focus({ preventScroll: true });
       list.scrollTop = position.scrollTop;
       returnPosition.current = null;
+      restoreItemFocus(position);
     }
   }, [selected?.id]);
 
-  function openMessage(item: InboxItem) {
-    returnPosition.current = { id: item.id, scrollTop: listRef.current?.scrollTop ?? 0 };
-    setSelectedId(item.id);
-    if (item.status === "unread") void act(item, "read", { quiet: true });
+  useLayoutEffect(() => {
+    if (dialog) return;
+    const focus = dialogOpener.current ?? lastItemFocus.current;
+    if (!focus || (!dialogOpener.current && focus.button?.isConnected)) return;
+    dialogOpener.current = null;
+    lastItemFocus.current = null;
+    // An asynchronous update may finish after the user has moved to a different control.
+    if (document.activeElement === document.body) restoreItemFocus(focus);
+  });
+
+  function rememberItemFocus(event: FocusEvent<HTMLDivElement>) {
+    const button = event.target;
+    const id = button.closest<HTMLElement>("[data-inbox-item]")?.dataset.inboxItem;
+    lastItemFocus.current = id && button instanceof HTMLButtonElement
+      ? { id, index: items.findIndex((item) => item.id === id), button }
+      : null;
   }
 
-  function handleAction(item: InboxItem, action: InboxAction) {
-    if (action === "snooze") setSnoozeFor(item);
-    else if (action === "reply") {
-      setReplyFor(item);
-      setReply(item.suggestion?.replyDraft ?? "");
-    } else void act(item, action);
+  function moveBetweenMessages(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+    const rows = messageButtons();
+    const current = rows.indexOf(event.currentTarget);
+    let next: number;
+    switch (event.key) {
+      case "ArrowUp": next = Math.max(0, current - 1); break;
+      case "ArrowDown": next = Math.min(rows.length - 1, current + 1); break;
+      case "Home": next = 0; break;
+      case "End": next = rows.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    rows[next]?.focus();
+  }
+
+  function openMessage(item: InboxItem) {
+    returnPosition.current = {
+      id: item.id, index: items.findIndex((entry) => entry.id === item.id),
+      scrollTop: listRef.current?.scrollTop ?? 0,
+    };
+    setSelectedId(item.id);
+    if (item.status === "unread") void act(item, "read", { quiet: true }).catch(() => undefined);
+  }
+
+  function handleAction(item: InboxItem, action: InboxControl, button: HTMLButtonElement) {
+    if (inFlight.current.has(item.id)) return;
+    if (action === "openTodo") {
+      const todo = item.todoId && openTodos.get(item.todoId);
+      if (todo) onOpenTodo(todo);
+      return;
+    }
+    const focus = { id: item.id, index: items.findIndex((entry) => entry.id === item.id), button };
+    if (action === "snooze" || action === "reply") {
+      dialogOpener.current = focus;
+      setDialogError(null);
+      setDialog({ kind: action, item });
+    } else {
+      if (document.activeElement === button) lastItemFocus.current = focus;
+      void act(item, action).catch(() => undefined);
+    }
   }
 
   async function act(item: InboxItem, action: InboxAction, extra?: { reply?: string; snoozeUntil?: string; quiet?: boolean }) {
-    if (busyIds.has(item.id)) return false;
-    setBusyIds((current) => new Set(current).add(item.id));
+    if (inFlight.current.has(item.id)) return false;
+    inFlight.current.add(item.id);
+    setBusyIds(new Set(inFlight.current));
     try {
       await rpc("inbox.act", {
         id: item.id,
@@ -221,196 +372,208 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
         snoozeUntil: extra?.snoozeUntil,
       });
       if (!extra?.quiet) toast(t(actionFeedback[action]), "success");
-      if (action === "todo") {
-        // inboxUpserted carries the link. Fetch the newly converted Todo for navigation.
-        await refresh().catch(() => toast(t("Todo 已创建，暂时无法刷新列表。"), "warning"));
-      }
       return true;
-    } catch {
-      // handled by rpc
-      return false;
     } finally {
-      setBusyIds((current) => {
-        const next = new Set(current);
-        next.delete(item.id);
-        return next;
-      });
+      inFlight.current.delete(item.id);
+      setBusyIds(new Set(inFlight.current));
     }
   }
 
-  return (
-    <div className="page">
-      {selected ? (
-        <>
-          <div className="page-header inbox-detail-toolbar">
-            <button type="button" className="inbox-back" ref={backRef} onClick={() => setSelectedId(null)}>
-              <span aria-hidden="true">←</span> {" " + t("返回收件箱")}
-            </button>
-            <InboxActions item={selected} onAction={handleAction} busy={busyIds.has(selected.id)} />
-          </div>
-          <div className="page-body">
-            <article className="inbox-detail" aria-labelledby="inbox-subject">
-              <h1 id="inbox-subject">{selected.title}</h1>
-              <div className="inbox-detail-meta">
-                <span className={`source-chip inbox-source ${sourceClass(selected.source)}`}>
-                  {sourceLabel(selected.source)}
-                </span>
-                {selected.sender ? <strong>{selected.sender}</strong> : null}
-                <span className="chip dim">
-                  {selected.status === "snoozed" && selected.snoozeUntil
-                    ? t("稍后至 {0}", dateTime(selected.snoozeUntil)) : t(statusLabel[selected.status])}
-                </span>
-                {selected.archived && selected.status !== "archived" ? (
-                  <span className="chip dim">{t("已归档")}</span>
-                ) : null}
-                {linkedTodo ? (
-                  <button type="button" className="inbox-back" onClick={() => onOpenTodo(linkedTodo)}>
-                    {t("查看 Todo")}
-                  </button>
-                ) : selected.todoId && selected.status !== "converted" ? (
-                  <span className="chip dim">{t("已关联 Todo")}</span>
-                ) : null}
-                <time dateTime={selected.receivedAt}>{dateTime(selected.receivedAt)}</time>
-              </div>
-              {selected.suggestion ? (
-                <p className="inbox-detail-suggestion">{t("分拣建议 ·") + " "} {selected.suggestion.reason}</p>
-              ) : null}
-              <div className="inbox-detail-body">{selected.body}</div>
-            </article>
-          </div>
-        </>
-      ) : (
-        <>
-          <header className="list-pane-header">
-            <div className="list-header">
-              <div className="list-title-line">
-                <h1 ref={listHeadingRef} tabIndex={-1}>{t("收件箱")}</h1>
-              </div>
-            </div>
-            <div className="list-toolbar">
-              <SearchField
-                className="list-search inbox-search"
-                label={t("搜索消息")}
-                value={search}
-                onChange={(value) => {
-                  setSearch(value);
-                  if (listRef.current) listRef.current.scrollTop = 0;
-                }}
-              >
-                <span className="list-search-icon" aria-hidden="true" />
-              </SearchField>
-            </div>
-            <div className="inbox-filters" role="group" aria-label={t("收件箱筛选")}>
-              {filters.map(({ id, label }) => (
-                <button
-                  key={id}
-                  type="button"
-                  aria-pressed={id === filter}
-                  onClick={() => {
-                    setFilter(id);
-                    if (listRef.current) listRef.current.scrollTop = 0;
-                  }}
-                >
-                  {t(label)}
-                  {id !== "messages" ? <span className="inbox-filter-count">{counts[id]}</span> : null}
-                </button>
-              ))}
-            </div>
-          </header>
-          <div className="page-body inbox-list" ref={listRef}>
-            {items.length === 0 ? (
-              <EmptyState icon="📥" title={t(query ? "没有匹配的消息" : emptyTitle)}>
-                {!query && filter === "messages" && inbox.length === 0
-                  ? t("接上飞书或 GitHub 后，新消息会先出现在这里；也可以先用「快速录入」记一条。")
-                  : null}
-              </EmptyState>
-            ) : items.map((item) => {
-              const unread = item.status === "unread";
-              const platform = t(sourceKindLabel[item.source.kind]);
-              const sender = item.sender?.trim();
-              const preview = inboxPreview(item);
-              const snoozeUntil = item.status === "snoozed" ? item.snoozeUntil : null;
-              const outcome = snoozeUntil ? "稍后至"
-                : item.status === "replied" || item.status === "snoozed" ? statusLabel[item.status]
-                : hasConvertedTodo(item) ? statusLabel.converted : item.todoId ? "Todo 提醒" : null;
-              const shownTime = snoozeUntil || item.receivedAt;
-              return (
-                <div className={`inbox-item${unread ? " unread" : ""}`} key={item.id}>
-                  <button
-                    type="button"
-                    className="inbox-message-trigger"
-                    data-message-id={item.id}
-                    aria-label={[unread ? t("未读") : null, platform, sender, item.title, outcome && t(outcome), snoozeUntil && dateTime(snoozeUntil)].filter(Boolean).join(" · ")}
-                    onClick={() => openMessage(item)}
-                  >
-                    <span className="inbox-origin">
-                      <span className={`source-chip inbox-source ${sourceClass(item.source)}`} title={sourceLabel(item.source)}>
-                        {platform}
-                      </span>
-                      {sender ? <span className="inbox-sender" title={sender}>{sender}</span> : null}
-                    </span>
-                    <span className="inbox-summary">
-                      <span className="inbox-subject">{item.title}</span>
-                      {preview ? <span className="inbox-preview"> — {preview}</span> : null}
-                    </span>
-                    <span className={`inbox-row-meta${snoozeUntil ? " snooze-time" : ""}`}>
-                      <span className="inbox-outcome">{outcome && t(outcome)}</span>
-                      <time className="inbox-row-time" dateTime={shownTime} title={dateTime(shownTime)}>
-                        {snoozeUntil ? dateTime(snoozeUntil) : relativeTime(item.receivedAt)}
-                      </time>
-                    </span>
-                  </button>
-                  <div className="inbox-row-end">
-                    <InboxActions item={item} onAction={handleAction} busy={busyIds.has(item.id)} compact />
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </>
-      )}
+  function closeDialog() {
+    if (dialog && !inFlight.current.has(dialog.item.id)) setDialog(null);
+  }
 
-      {snoozeFor ? (
-        <SnoozeDialog item={snoozeFor} busy={busyIds.has(snoozeFor.id)} onClose={() => setSnoozeFor(null)}
-          onSave={async (snoozeUntil) => {
-            if (await act(snoozeFor, "snooze", { snoozeUntil })) setSnoozeFor(null);
-          }} />
-      ) : null}
-      {replyFor ? (
-        <Modal
-          title={`${t("回复 ·")} ${replyFor.title}`}
-          width={520}
-          onClose={() => setReplyFor(null)}
-          footer={
-            <>
-              <button className="ghost-button" onClick={() => setReplyFor(null)}>
-                {t("取消")}
-              </button>
-              <button
-                className="primary-button"
-                disabled={busyIds.has(replyFor.id)}
-                onClick={async () => {
-                  if (await act(replyFor, "reply", { reply })) setReplyFor(null);
-                }}
-              >
-                {t("记录回复")}
-              </button>
-            </>
+  async function submitDialog(extra: { reply?: string; snoozeUntil?: string }) {
+    if (!dialog || inFlight.current.has(dialog.item.id)) return;
+    setDialogError(null);
+    try {
+      if (await act(dialog.item, dialog.kind, extra)) {
+        if (dialog.kind === "reply") replyDrafts.delete(dialog.item.id);
+        setDialog(null);
+      }
+    } catch (error) {
+      setDialogError(t(error instanceof Error ? error.message : String(error)));
+    }
+  }
+
+  function updateSearch(value: string) {
+    setSearch(value);
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }
+
+  function updateFilter(value: InboxFilter) {
+    setFilter(value);
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }
+
+  const emptyAction = query ? (
+    <button type="button" className="ghost-button" onClick={() => {
+      updateSearch("");
+      searchRef.current?.focus();
+    }}>{t("清除搜索")}</button>
+  ) : archiveOnly ? (
+    <button type="button" className="ghost-button" onClick={() => {
+      updateFilter("archive");
+      pageRef.current?.querySelector<HTMLButtonElement>('[data-inbox-filter="archive"]')?.focus();
+    }}>{t("查看归档")}</button>
+  ) : null;
+
+  return (
+    <>
+      <div className="page inbox-page" ref={pageRef} inert={!!dialog} onFocus={rememberItemFocus}
+        onKeyDown={(event) => {
+          if (selected && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            setSelectedId(null);
           }
-        >
-          <div className="field-label">{t("回复内容")}</div>
-          <textarea
-            className="textarea"
-            style={{ minHeight: 120 }}
-            value={reply}
-            onChange={(event) => setReply(event.target.value)}
-            placeholder={t("写回复…")}
-          />
-          <div style={{ color: "var(--muted)", fontSize: "0.88rem", lineHeight: 1.6 }}>
-            {t("飞书来源会通过绑定的 lark-cli Bot 真正回复到原消息；其他来源只记录回复动作。")}
-          </div>
-        </Modal>
+        }}>
+        {selected ? (
+          <>
+            <div className="page-header inbox-detail-toolbar" data-inbox-item={selected.id}>
+              <button type="button" className="inbox-back" ref={backRef} onClick={() => setSelectedId(null)}>
+                <span aria-hidden="true">←</span> {" " + t("返回收件箱")}
+              </button>
+              <InboxActions item={selected} onAction={handleAction} busy={busyIds.has(selected.id)} />
+            </div>
+            <div className="page-body">
+              <article className="inbox-detail" aria-labelledby="inbox-subject" data-inbox-item={selected.id}>
+                <h1 id="inbox-subject">{selected.title}</h1>
+                <div className="inbox-detail-meta">
+                  <span className={`source-chip inbox-source ${sourceClass(selected.source)}`}>
+                    {sourceLabel(selected.source)}
+                  </span>
+                  {selected.sender ? <strong>{selected.sender}</strong> : null}
+                  {inboxSection(selected) === "pending" ? <span className="chip dim">{t("待处理")}</span> : null}
+                  <span className="chip dim">
+                    {selected.status === "snoozed" && selected.snoozeUntil
+                      ? t("稍后至 {0}", dateTime(selected.snoozeUntil)) : t(statusLabel[selected.status])}
+                  </span>
+                  {selected.archived && selected.status !== "archived" ? (
+                    <span className="chip dim">{t("已归档")}</span>
+                  ) : null}
+                  {linkedTodo ? (
+                    <button type="button" className="inbox-back" data-inbox-action="openTodo" onClick={() => onOpenTodo(linkedTodo)}>
+                      {t("查看 Todo")}
+                    </button>
+                  ) : selected.todoId ? (
+                    <span className="chip dim">{t("已关联 Todo")}</span>
+                  ) : null}
+                  <time dateTime={selected.receivedAt}>{dateTime(selected.receivedAt)}</time>
+                </div>
+                {selected.suggestion ? (
+                  <p className="inbox-detail-suggestion">{t("分拣建议 ·") + " "} {selected.suggestion.reason}</p>
+                ) : null}
+                <div className="inbox-detail-body">{selected.body}</div>
+              </article>
+            </div>
+          </>
+        ) : (
+          <>
+            <header className="list-pane-header">
+              <div className="list-header">
+                <div className="list-title-line">
+                  <h1>{t("收件箱")}</h1>
+                </div>
+              </div>
+              <div className="list-toolbar">
+                <SearchField
+                  className="list-search inbox-search"
+                  inputRef={searchRef}
+                  label={t("搜索消息")}
+                  value={search}
+                  onChange={updateSearch}
+                >
+                  <span className="list-search-icon" aria-hidden="true" />
+                </SearchField>
+              </div>
+              <div className="inbox-filters" role="group" aria-label={t("收件箱筛选")}>
+                {filters.map(({ id, label }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    data-inbox-filter={id}
+                    ref={id === filter ? activeFilterRef : undefined}
+                    aria-pressed={id === filter}
+                    onClick={() => updateFilter(id)}
+                  >
+                    {t(label)}
+                    {id !== "messages" ? <span className="inbox-filter-count">{counts[id]}</span> : null}
+                  </button>
+                ))}
+              </div>
+            </header>
+            <div className="page-body inbox-list" ref={listRef}>
+              {items.length === 0 ? (
+                <EmptyState icon="📥" title={t(emptyTitle)} action={emptyAction}>
+                  {!query && filter === "messages" && inbox.length === 0
+                    ? t("接上飞书或 GitHub 后，新消息会先出现在这里；也可以先用「快速录入」记一条。")
+                    : null}
+                </EmptyState>
+              ) : items.map((item) => {
+                const unread = item.status === "unread";
+                const section = inboxSection(item);
+                const platform = t(sourceKindLabel[item.source.kind]);
+                const sender = item.sender?.trim();
+                const preview = inboxPreview(item);
+                const snoozeUntil = item.status === "snoozed" ? item.snoozeUntil : null;
+                const outcome = snoozeUntil ? "稍后至"
+                  : item.status === "replied" || item.status === "snoozed" ? statusLabel[item.status]
+                  : hasConvertedTodo(item) ? statusLabel.converted : item.todoId ? "Todo 提醒" : statusLabel[item.status];
+                const shownTime = snoozeUntil || item.receivedAt;
+                const summaryStatus = snoozeUntil ? t("稍后至 {0}", dateTime(snoozeUntil)) : t(outcome);
+                const label = [platform, sender, item.title, section === "pending" ? t("待处理") : null,
+                  summaryStatus, section === "pending" && item.todoId ? t(statusLabel[item.status]) : null]
+                  .filter(Boolean).join(" · ");
+                return (
+                  <div className={`inbox-item${unread ? " unread" : ""}`} key={item.id} data-inbox-item={item.id}>
+                    <button
+                      type="button"
+                      className="inbox-message-trigger"
+                      data-message-id={item.id}
+                      aria-label={label}
+                      aria-keyshortcuts="ArrowUp ArrowDown Home End"
+                      onKeyDown={moveBetweenMessages}
+                      onClick={() => openMessage(item)}
+                    >
+                      <span className="inbox-origin">
+                        <span className={`source-chip inbox-source ${sourceClass(item.source)}`} title={sourceLabel(item.source)}>
+                          {platform}
+                        </span>
+                        {sender ? <span className="inbox-sender" title={sender}>{sender}</span> : null}
+                      </span>
+                      <span className="inbox-summary">
+                        <span className="inbox-subject">{item.title}</span>
+                        {preview ? <span className="inbox-preview"> — {preview}</span> : null}
+                      </span>
+                      <span className={`inbox-row-meta${snoozeUntil ? " snooze-time" : ""}`}>
+                        <span className="inbox-outcome">{t(outcome)}</span>
+                        <time className="inbox-row-time" dateTime={shownTime} title={dateTime(shownTime)}>
+                          {snoozeUntil ? dateTime(snoozeUntil) : relativeTime(item.receivedAt)}
+                        </time>
+                      </span>
+                    </button>
+                    <div className="inbox-row-end">
+                      <InboxActions item={item} onAction={handleAction} busy={busyIds.has(item.id)} compact
+                        canOpenTodo={!!item.todoId && openTodos.has(item.todoId)} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </div>
+      {dialog ? (
+        <div className="inbox-dialog" onKeyDown={containDialogTab}>
+          {dialog.kind === "snooze" ? (
+            <SnoozeDialog item={dialog.item} busy={busyIds.has(dialog.item.id)} error={dialogError}
+              onClose={closeDialog} onSave={(snoozeUntil) => void submitDialog({ snoozeUntil })} />
+          ) : (
+            <ReplyDialog item={dialog.item} busy={busyIds.has(dialog.item.id)} error={dialogError}
+              onClose={closeDialog} onSend={(reply) => void submitDialog({ reply })} />
+          )}
+        </div>
       ) : null}
-    </div>
+    </>
   );
 }

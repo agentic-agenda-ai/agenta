@@ -1096,6 +1096,7 @@ pub async fn dispatch(
         "inbox.act" => {
             let params: InboxActionParams = parse(params)?;
             let _update = state.session_updates.lock().await;
+            let convert = params.action == "todo";
             if params.action == "reply" {
                 let item = state
                     .store
@@ -1103,6 +1104,10 @@ pub async fn dispatch(
                     .await
                     .map_err(internal)?
                     .ok_or_else(|| not_found("收件箱条目不存在"))?;
+                if item.status == InboxStatus::Replied {
+                    state.broadcast(ServerEvent::InboxUpserted { item: item.clone() });
+                    return to_value(item);
+                }
                 let text = params
                     .reply
                     .as_deref()
@@ -1116,6 +1121,11 @@ pub async fn dispatch(
             let item = service::apply_inbox_action(&state.store, params)
                 .await
                 .map_err(internal)?;
+            if let Some(todo_id) = item.todo_id.as_deref().filter(|_| convert) {
+                if let Some(todo) = state.store.get_todo(todo_id).await.map_err(internal)? {
+                    state.broadcast(ServerEvent::TodoUpserted { todo });
+                }
+            }
             state.broadcast(ServerEvent::InboxUpserted { item: item.clone() });
             to_value(item)
         }

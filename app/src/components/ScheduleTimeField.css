@@ -1,0 +1,7 @@
+.schedule-time-field input[aria-invalid="true"] {
+  border-color: var(--text-danger);
+}
+
+.schedule-time-field .schedule-time-error {
+  color: var(--text-danger);
+}

@@ -1,0 +1,52 @@
+.capture-due {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.capture-body .capture-due .field-label {
+  margin: 0;
+}
+
+.capture-due .text-input {
+  width: auto;
+  padding: 4px 7px;
+  font-size: 0.92rem;
+}
+
+.capture-confirmation {
+  flex: none;
+  padding: 8px 18px;
+  border-top: 1px solid var(--border);
+}
+
+.capture-confirmation p {
+  margin: 0 0 4px;
+  color: var(--orange);
+}
+
+.capture-confirmation > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.capture-criteria-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+
+.capture-body .capture-criteria-header .field-label {
+  margin: 0;
+}
+
+.capture-criteria-header .ghost-button {
+  margin-inline-start: auto;
+}
+
+.capture-criteria-hint {
+  color: var(--muted);
+  font-size: 0.8rem;
+}

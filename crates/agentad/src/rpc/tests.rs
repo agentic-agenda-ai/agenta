@@ -883,16 +883,31 @@ async fn inbox_reading_and_archiving_keep_the_processing_result() {
     .await
     .unwrap();
     let id = captured["id"].as_str().unwrap();
-    let act = |action| dispatch(&state, "inbox.act", Some(json!({ "id": id, "action": action })));
+    let act = |action| {
+        dispatch(
+            &state,
+            "inbox.act",
+            Some(json!({ "id": id, "action": action })),
+        )
+    };
 
     assert_eq!(act("read").await.unwrap()["status"], "read");
     assert_eq!(act("unread").await.unwrap()["status"], "unread");
 
+    let mut conversion_events = state.broadcast_tx.subscribe();
     let (converted, retry) = tokio::join!(act("todo"), act("todo"));
     let converted = converted.unwrap();
     assert_eq!(converted["status"], "converted");
     assert_eq!(retry.unwrap()["todoId"], converted["todoId"]);
     assert_eq!(state.store.list_todos().await.unwrap().len(), 1);
+    assert!(matches!(
+        conversion_events.try_recv().unwrap(),
+        ServerEvent::TodoUpserted { todo } if Some(todo.id.as_str()) == converted["todoId"].as_str()
+    ));
+    assert!(matches!(
+        conversion_events.try_recv().unwrap(),
+        ServerEvent::InboxUpserted { item } if item.todo_id.as_deref() == converted["todoId"].as_str()
+    ));
 
     let archived = act("archive").await.unwrap();
     assert_eq!(archived["archived"], true);
@@ -911,6 +926,38 @@ async fn inbox_reading_and_archiving_keep_the_processing_result() {
     assert_eq!(restored["archived"], false);
     assert_eq!(restored["status"], "converted");
 
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn inbox_reply_retry_to_a_replied_item_never_calls_the_adapter() {
+    let state = fixture().await;
+    let captured = dispatch(
+        &state,
+        "inbox.capture",
+        Some(json!({ "text": "Fixture message", "kind": "manual" })),
+    )
+    .await
+    .unwrap();
+    let mut item: InboxItem = serde_json::from_value(captured).unwrap();
+    item.source.kind = SourceKind::Lark;
+    // A missing message ID fails before the adapter can send anything.
+    state.store.save_inbox(&item).await.unwrap();
+    let act = || {
+        dispatch(
+            &state,
+            "inbox.act",
+            Some(json!({ "id": item.id, "action": "reply", "reply": "Fixture reply" })),
+        )
+    };
+    assert!(act().await.is_err());
+    let replied = InboxItem {
+        status: InboxStatus::Replied,
+        ..item.clone()
+    };
+    state.store.save_inbox(&replied).await.unwrap();
+    let retried = act().await.unwrap();
+    assert_eq!(retried, serde_json::to_value(replied).unwrap());
     cleanup(state).await;
 }
 

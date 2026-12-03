@@ -4,8 +4,6 @@ import type { ConversationQueue, Session } from "../protocol";
 import { useApp } from "../state";
 import "./ConversationFeatures.css";
 
-const emptyQueue: ConversationQueue = { messages: [], paused: false, sendingId: null, error: null };
-
 export function useConversationQueue(sessionId: string | undefined, online: boolean) {
   const { rpc, onEvent } = useApp();
   const [record, setRecord] = useState<{ id: string; queue: ConversationQueue }>();
@@ -34,7 +32,7 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
   }, [sessionId, online, onEvent, rpc]);
 
   return {
-    queue: record && record.id === sessionId ? record.queue : emptyQueue,
+    queue: record && record.id === sessionId ? record.queue : undefined,
     request,
   };
 }

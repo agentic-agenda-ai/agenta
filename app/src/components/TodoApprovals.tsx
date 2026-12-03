@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
 import { useApp } from "../state";
+import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
 
@@ -15,71 +16,172 @@ function actionLabel(action: PendingAction): string {
   }
 }
 
+function outcomeLabel(action: PendingAction): string {
+  if (action.status === "failed") return t("执行失败");
+  if (action.action.kind === "todoComplete") {
+    return t(action.status === "approved" ? "已验收" : "已退回");
+  }
+  return t(action.status === "approved" ? "已批准" : "已拒绝");
+}
+
 export function todoActionCardId(id: string) {
   return `todo-action-${id}`;
 }
 
-export function TodoApprovals({ todo, showHistory, sessions, onOpenSession, onResolve }: {
+type Decision = "approve" | "reject";
+
+function ReviewDecision({ id, disabled, approveBlock, busy, onDecide }: {
+  id: string;
+  disabled: boolean;
+  approveBlock?: string;
+  busy?: Decision;
+  onDecide: (decision: Decision, feedback?: string) => Promise<boolean>;
+}) {
+  const { draft, setDraft, clearDraft, ready, error } = useConversationDraft(`todo-review:${id}`);
+  const [returning, setReturning] = useState(false);
+  const editFeedback = returning || draft.text.length > 0;
+  const feedbackId = `feedback-${id}`;
+  const approveBlockId = `review-block-${id}`;
+
+  async function decide(decision: Decision) {
+    if (await onDecide(decision, decision === "reject" ? draft.text.trim() : undefined)) {
+      clearDraft(draft);
+    }
+  }
+
+  return editFeedback ? (
+    <form className="todo-review-return" onSubmit={(event) => {
+      event.preventDefault();
+      if (draft.text.trim() && !disabled) void decide("reject");
+    }}>
+      <label className="field-label" htmlFor={feedbackId}>{t("需要补充或修正什么？")}</label>
+      <textarea id={feedbackId} className="textarea" autoFocus={returning}
+        rows={3} required maxLength={4000} value={draft.text} disabled={Boolean(busy)}
+        onChange={(event) => setDraft({ text: event.target.value })} />
+      {error ? <p className="todo-inline-error" role="alert">{error.message}</p> : null}
+      <div className="approval-actions">
+        <button type="button" className="ghost-button" disabled={Boolean(busy)} onClick={() => {
+          setReturning(false);
+          clearDraft(draft);
+        }}>{t("取消")}</button>
+        <button type="submit" className="primary primary-button" disabled={!draft.text.trim() || disabled}>
+          {t(busy === "reject" ? "处理中…" : "退回给 Agent")}
+        </button>
+      </div>
+    </form>
+  ) : (
+    <>
+      {approveBlock ? <p id={approveBlockId} className="todo-action-hint">{approveBlock}</p> : null}
+      <div className="approval-actions">
+        <button type="button" className="ghost-button" disabled={!ready || Boolean(busy)}
+          onClick={() => setReturning(true)}>{t("退回修改")}</button>
+        <button type="button" className="primary primary-button" disabled={!ready || disabled || Boolean(approveBlock)}
+          aria-describedby={approveBlock ? approveBlockId : undefined} onClick={() => void decide("approve")}>
+          {t(busy === "approve" ? "处理中…" : "验收完成")}
+        </button>
+      </div>
+    </>
+  );
+}
+
+export function TodoApprovals({ todo, visible, sessions, actions, acceptBlock, mutationsPaused, onOpenSession, onResolve }: {
   todo: Todo;
-  showHistory: boolean;
+  visible: boolean;
   sessions: Session[];
-  onOpenSession: (session: Session) => void;
+  actions: PendingAction[];
+  acceptBlock?: string;
+  mutationsPaused: boolean;
+  onOpenSession: (session: Session, focusId: string) => void;
   onResolve: (action: PendingAction, params: ResolveActionParams) => Promise<PendingAction>;
 }) {
-  const { bootstrap, toast } = useApp();
-  const [busy, setBusy] = useState<string | null>(null);
-  const [returnDraft, setReturnDraft] = useState<{ id: string; text: string }>();
-  const actions = (bootstrap?.pendingActions ?? []).filter((action) => action.todoId === todo.id);
-  const pending = todo.status === "done" || todo.status === "archived" ? []
-    : actions.filter((action) => action.status === "pending").sort((a, b) =>
-      Number(a.action.kind === "todoComplete") - Number(b.action.kind === "todoComplete") ||
+  const { connection, toast } = useApp();
+  const deciding = useRef(false);
+  const [busy, setBusy] = useState<{ id: string; decision: Decision }>();
+  const [failure, setFailure] = useState<{ id: string; message: string }>();
+  const closed = todo.status === "done" || todo.status === "archived";
+  const pending = closed ? [] : actions.filter((action) => action.status === "pending")
+    .sort((a, b) => Number(a.action.kind === "todoComplete") - Number(b.action.kind === "todoComplete") ||
       Date.parse(a.createdAt) - Date.parse(b.createdAt));
-  const resolved = actions
-    .filter((action) => action.status !== "pending")
+  const resolved = actions.filter((action) => action.status !== "pending")
     .sort((a, b) => Date.parse(b.resolvedAt ?? b.createdAt) - Date.parse(a.resolvedAt ?? a.createdAt));
-  const accepted = todo.status === "done"
+  const accepted = closed
     ? resolved.find((action) => action.action.kind === "todoComplete" && action.status === "approved")
     : undefined;
-  const history = showHistory ? resolved.filter((action) => action !== accepted).slice(0, 3) : [];
-  if (pending.length === 0 && !accepted && history.length === 0) return null;
+  const history = resolved.filter((action) => action !== accepted);
+  if (!pending.length && !accepted && !history.length) return null;
 
-  async function decide(action: PendingAction, decision: "approve" | "reject", feedback?: string) {
-    if (busy) return;
-    setBusy(action.id);
+  async function decide(action: PendingAction, decision: Decision, feedback?: string): Promise<boolean> {
+    if (deciding.current || connection !== "online" || closed || mutationsPaused || action.status !== "pending"
+        || (action.action.kind === "todoComplete" && decision === "approve" && acceptBlock)) return false;
+    deciding.current = true;
+    setBusy({ id: action.id, decision });
+    setFailure(undefined);
     try {
       const result = await onResolve(action, { id: action.id, decision, feedback });
-      setReturnDraft(undefined);
-      toast(result.result ?? t("已处理"), result.status === "failed" ? "warning" : "success");
-    } catch {
-      // rpc already surfaced the error.
+      if (result.status === "failed") {
+        setFailure({ id: action.id, message: result.result ? t(result.result) : t("执行失败") });
+        return false;
+      }
+      const label = action.action.kind === "todoComplete"
+        ? t(decision === "approve" ? "已标记完成" : "已退回")
+        : result.result ? t(result.result) : t("已处理");
+      toast(label, "success");
+      return true;
+    } catch (error) {
+      setFailure({ id: action.id, message: error instanceof Error ? t(error.message) : t("请求处理失败") });
+      return false;
     } finally {
-      setBusy(null);
+      deciding.current = false;
+      setBusy(undefined);
     }
   }
 
   function sourceLink(action: PendingAction) {
     const session = sessions.find((entry) => entry.id === action.sessionId);
     return session ? (
-      <button type="button" className="ghost-button" onClick={() => onOpenSession(session)}>
+      <button type="button" className="ghost-button" onClick={() => onOpenSession(session, todoActionCardId(action.id))}>
         {t("查看提交会话")}
       </button>
-    ) : null;
+    ) : <span className="settings-row-meta">{t("来源会话不可用")}</span>;
+  }
+
+  function historyEntry(action: PendingAction) {
+    return (
+      <section key={action.id} id={todoActionCardId(action.id)} tabIndex={-1} className="todo-action-record">
+        <div className="approval-resolved">
+          <strong>{action.title}</strong>
+          <span className="settings-row-meta">{outcomeLabel(action)} · {action.resolvedAt
+            ? dateTime(action.resolvedAt) : t("提交于 {0}", dateTime(action.createdAt))}</span>
+        </div>
+        <p className="approval-detail">{action.detail}</p>
+        {action.result ? <p className="todo-action-result">{t(action.result)}</p> : null}
+        {sourceLink(action)}
+      </section>
+    );
   }
 
   return (
-    <section className="todo-approvals" aria-label={t("审批与验收")}>
+    <section hidden={!visible} className="todo-approvals" aria-label={t("审批与验收")}>
+      {pending.length > 0 && connection !== "online" ? (
+        <p className="todo-action-hint" role="status">{t("连接恢复后可用")}</p>
+      ) : null}
+      {failure && !pending.some((action) => action.id === failure.id) ? (
+        <p className="todo-inline-error" role="alert">{failure.message}</p>
+      ) : null}
       {pending.map((action) => {
         const review = action.action.kind === "todoComplete";
-        const feedback = returnDraft?.id === action.id ? returnDraft.text : undefined;
+        const decision = busy?.id === action.id ? busy.decision : undefined;
+        const disabled = Boolean(busy) || mutationsPaused || connection !== "online";
         return (
-          <div key={action.id} id={todoActionCardId(action.id)} tabIndex={-1} className="approval-card">
+          <section key={action.id} id={todoActionCardId(action.id)} tabIndex={-1} className="approval-card">
             <div className="approval-card-head">
               <strong>{action.title}</strong>
               <span className="approval-kind">{actionLabel(action)}</span>
             </div>
             {review ? (
               <dl className="todo-review-evidence">
-                {todo.doneWhen ? <><dt>{t("完成标准")}</dt><dd>{todo.doneWhen}</dd></> : null}
+                <dt>{t("完成标准")}</dt>
+                <dd>{todo.doneWhen.trim() || t("未填写完成标准")}</dd>
                 <dt>{t("交付说明")}</dt>
                 <dd>{action.detail}</dd>
               </dl>
@@ -93,71 +195,37 @@ export function TodoApprovals({ todo, showHistory, sessions, onOpenSession, onRe
                 <blockquote className="approval-payload">{action.action.body}</blockquote>
               </>
             ) : null}
-            {feedback !== undefined ? (
-              <form className="todo-review-return" onSubmit={(event) => {
-                event.preventDefault();
-                if (feedback.trim()) void decide(action, "reject", feedback.trim());
-              }}>
-                <label className="field-label" htmlFor={`feedback-${action.id}`}>{t("需要补充或修正什么？")}</label>
-                <textarea id={`feedback-${action.id}`} className="textarea" autoFocus
-                  rows={2} required maxLength={4000} value={feedback} disabled={busy !== null}
-                  onChange={(event) => setReturnDraft({ id: action.id, text: event.target.value })} />
-                <div className="approval-actions">
-                  <button type="button" className="ghost-button" disabled={busy !== null}
-                    onClick={() => setReturnDraft(undefined)}>{t("取消")}</button>
-                  <button type="submit" className="primary-button" disabled={!feedback.trim() || busy !== null}>
-                    {t("退回给 Agent")}
-                  </button>
-                </div>
-              </form>
+            <div className="todo-action-source">
+              <span className="settings-row-meta">{t("提交于 {0}", dateTime(action.createdAt))}</span>
+              {sourceLink(action)}
+            </div>
+            {failure?.id === action.id ? <p className="todo-inline-error" role="alert">{failure.message}</p> : null}
+            {review ? (
+              <ReviewDecision id={action.id} busy={decision} disabled={disabled} approveBlock={acceptBlock}
+                onDecide={(choice, feedback) => decide(action, choice, feedback)} />
             ) : (
               <div className="approval-actions">
-                <span className="settings-row-meta">
-                  {t(review ? "提交于 {0}" : "等待你的批准 · {0}", dateTime(action.createdAt))}
-                </span>
-                {review ? sourceLink(action) : null}
-                <button type="button" className="ghost-button" disabled={busy !== null}
-                  onClick={() => {
-                    if (review) setReturnDraft({ id: action.id, text: "" });
-                    else void decide(action, "reject");
-                  }}>
-                  {t(review ? "退回修改" : "拒绝")}
+                <button type="button" className="ghost-button" disabled={disabled} onClick={() => void decide(action, "reject")}>
+                  {t(decision === "reject" ? "处理中…" : "拒绝")}
                 </button>
-                <button type="button" className="primary-button" disabled={busy !== null}
-                  onClick={() => void decide(action, "approve")}>
-                  {t(review ? "验收完成" : "批准并执行")}
+                <button type="button" className="primary primary-button" disabled={disabled} onClick={() => void decide(action, "approve")}>
+                  {t(decision === "approve" ? "处理中…" : "批准并执行")}
                 </button>
               </div>
             )}
-          </div>
+          </section>
         );
       })}
       {accepted ? (
-        <details className="approval-history" open={showHistory || undefined}>
-          <summary>{t("验收记录")} · {accepted.title}</summary>
-          <p className="approval-detail">{accepted.detail}</p>
-          <div className="approval-actions">
-            <span className="settings-row-meta">{dateTime(accepted.resolvedAt ?? accepted.createdAt)}</span>
-            {sourceLink(accepted)}
-          </div>
-        </details>
+        <section className="approval-history">
+          <h3>{t("最近一次验收")}</h3>
+          {historyEntry(accepted)}
+        </section>
       ) : null}
-      {history.length > 0 ? (
+      {history.length ? (
         <details className="approval-history">
           <summary>{t("已处理的请求 · {0}", String(history.length))}</summary>
-          {history.map((action) => (
-            <section key={action.id}>
-              <div className="approval-resolved">
-                <span>{action.title}</span>
-                <span className="settings-row-meta">
-                  {t(action.status === "approved" ? "已批准" :
-                    action.status === "rejected" ? action.action.kind === "todoComplete" ? "已退回" : "已拒绝" : "执行失败")}
-                </span>
-              </div>
-              {action.action.kind === "todoComplete" ? <p className="approval-detail">{action.detail}</p> : null}
-              {action.result ? <p className="approval-detail">{action.result}</p> : null}
-            </section>
-          ))}
+          {history.map(historyEntry)}
         </details>
       ) : null}
     </section>

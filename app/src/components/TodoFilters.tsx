@@ -1,5 +1,6 @@
 import { t } from "../lib/i18n";
-import type { Bootstrap } from "../protocol";
+import type { Bootstrap, Todo } from "../protocol";
+import type { TodoSort } from "../lib/todoAgenda";
 import type { TodoFilters as Filters, TodoShortcut } from "../types";
 import { todoStatusLabel } from "../lib/format";
 import { emptyTodoFilters, temporaryWorkspaceId, todoStages } from "../lib/todos";
@@ -9,14 +10,25 @@ export function TodoFilters({
   bootstrap,
   filters,
   scope,
+  candidates,
+  showStatus = true,
+  showDue = true,
+  sort,
   onChange,
+  onSort,
 }: {
   bootstrap: Bootstrap;
   filters: Filters;
   scope: TodoShortcut | null;
+  candidates: Todo[];
+  showStatus?: boolean;
+  showDue?: boolean;
+  sort?: TodoSort;
   onChange: (filters: Filters) => void;
+  onSort?: (sort: TodoSort) => void;
 }) {
-  const tags = [...new Set(bootstrap.todos.flatMap((todo) => todo.tags).filter(Boolean))].sort();
+  const tags = [...new Set(candidates.flatMap((todo) => todo.tags).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b));
   const scopes = [
     {
       kind: "workspace", field: "workspaceId", label: t("工作区"), allLabel: t("所有工作区"),
@@ -28,7 +40,7 @@ export function TodoFilters({
 
   return (
     <div className="todo-filters" role="group" aria-label={t("筛选")}>
-      <ChoiceSelect
+      {showStatus ? <ChoiceSelect
         className="todo-filter-choice"
         emptyLabel={t("阶段")}
         aria-label={t("阶段")}
@@ -38,7 +50,7 @@ export function TodoFilters({
           ...todoStages.map((status) => ({ value: status, label: t(todoStatusLabel[status]) })),
         ]}
         onChange={(status) => onChange({ ...filters, status })}
-      />
+      /> : null}
       {scopes.filter(({ kind, entries }) => kind !== scope?.kind && entries.length).map(
         ({ kind, field, label, allLabel, entries }) => (
           <ChoiceSelect
@@ -68,14 +80,25 @@ export function TodoFilters({
           onChange={(tag) => onChange({ ...filters, tag })}
         />
       ) : null}
-      <button
+      {showDue ? <button
         type="button"
         className="todo-today"
         aria-pressed={filters.due}
         onClick={() => onChange({ ...filters, due: !filters.due })}
       >
         {t("今天到期或已逾期")}
-      </button>
+      </button> : null}
+      {sort && onSort ? <ChoiceSelect
+        className="todo-filter-choice"
+        aria-label={t("排序 Todo")}
+        value={sort}
+        options={[
+          { value: "priority", label: t("按优先级") },
+          { value: "due", label: t("按截止时间") },
+          { value: "recent", label: t("最近更新") },
+        ]}
+        onChange={onSort}
+      /> : null}
       {hasActiveFilters ? (
         <button
           type="button"

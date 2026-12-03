@@ -43,12 +43,12 @@ export default function StandaloneChat({
   const [agentChoice, setAgentChoice] = useState("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
-  const [approving, setApproving] = useState(false);
+  const [historyErrorId, setHistoryErrorId] = useState<string>();
+  const [historyRetry, setHistoryRetry] = useState(0);
   const [savingTodo, setSavingTodo] = useState(false);
   const [projectDialog, setProjectDialog] = useState(false);
   const [changesOpen, setChangesOpen] = useState(false);
   const openChanges = session?.worktreePath ? () => setChangesOpen(true) : undefined;
-  const input = useRef<HTMLTextAreaElement>(null);
   const active = useRef(true);
   const actions = useConversationActions(session, currentId ? eventsBySession[currentId] : undefined, true, onForkedConversation);
   const events = actions.visible;
@@ -71,9 +71,14 @@ export default function StandaloneChat({
   }, []);
 
   useEffect(() => {
-    if (currentId && online) void loadEvents(currentId).catch(() => {});
-    if (targetSeq === undefined) input.current?.focus();
-  }, [currentId, online, loadEvents, targetSeq]);
+    if (!currentId || !online) return;
+    let current = true;
+    setHistoryErrorId(undefined);
+    void loadEvents(currentId).catch(() => {
+      if (current) setHistoryErrorId(currentId);
+    });
+    return () => { current = false; };
+  }, [currentId, online, loadEvents, historyRetry]);
 
   async function send(input: ComposerSendInput) {
     const { attachments } = input;
@@ -125,15 +130,8 @@ export default function StandaloneChat({
   }
 
   async function approve(target: Session, approvalId: string, decision: string) {
-    setApproving(true);
-    try {
-      await rpc("session.approve", { sessionId: target.id, approvalId, decision });
-      await refresh();
-    } catch {
-      // The RPC shows the error.
-    } finally {
-      setApproving(false);
-    }
+    await rpc("session.approve", { sessionId: target.id, approvalId, decision });
+    await refresh().catch(() => {});
   }
 
   async function createTodo(target: Session) {
@@ -166,6 +164,15 @@ export default function StandaloneChat({
       onSelect: () => void createTodo(session),
     });
   }
+
+  const historyFailed = Boolean(currentId && historyErrorId === currentId);
+  const historyFeedback = historyFailed ? (
+    <div className="conversation-feature-actions">
+      <p className="capture-error" role="alert">{t("无法读取会话记录。")}</p>
+      <button type="button" className="ghost-button" disabled={!online}
+        onClick={() => setHistoryRetry((value) => value + 1)}>{t("重试")}</button>
+    </div>
+  ) : session && !events && !online ? <p role="status">{t("连接恢复后可用")}</p> : null;
 
   return (
     <ConversationArtifactWorkspace session={session} heading={
@@ -208,12 +215,17 @@ export default function StandaloneChat({
       </header>
     }>
       <div className="detail-body todo-session-body">
-        <TodoConversation session={session} events={events} pendingApprovalId={session?.pendingApproval?.id}
-          emptyTitle={t("开始对话")}
-          targetSeq={targetSeq}
-          targetRequest={messageTarget?.sessionId === currentId ? messageTarget?.request : undefined}
-          {...actions.timeline} />
-        {session?.pendingApproval ? <ConversationApproval session={session} busy={approving} onApprove={approve} /> : null}
+        {historyFeedback && !events ? <div className="todo-empty-conversation">{historyFeedback}</div> : (
+          <>
+            <TodoConversation session={session} events={events} pendingApprovalId={session?.pendingApproval?.id}
+              emptyTitle={t("开始对话")}
+              targetSeq={targetSeq}
+              targetRequest={messageTarget?.sessionId === currentId ? messageTarget?.request : undefined}
+              {...actions.timeline} />
+            {historyFeedback}
+          </>
+        )}
+        {session?.pendingApproval ? <ConversationApproval session={session} onApprove={approve} /> : null}
         {!session && !workspaceAllowed ? <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p> : null}
         <ConversationComposer
           key={session ? undefined : agentChoice}
@@ -224,7 +236,7 @@ export default function StandaloneChat({
           draftPatch={actions.draftPatch}
           onDraftPatchApplied={actions.consumePatch}
           focusOnMount={targetSeq === undefined}
-          onSend={send} onStop={(target) => void stop(target)} inputRef={input}
+          onSend={send} onStop={(target) => void stop(target)}
           canSubmit={Boolean(session || (agentId && workspaceAllowed))}
           workspaceIsGit={currentWorkspace?.kind === "repo"}
           workspaceName={currentWorkspace?.name}

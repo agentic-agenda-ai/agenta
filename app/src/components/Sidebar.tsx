@@ -6,7 +6,7 @@ import type { TodoShortcut, View } from "../types";
 import { ComposeIcon } from "./ui";
 import "./conversation-navigation.css";
 
-type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "conversation";
+type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "conversation" | "schedule" | "archive";
 
 function SideLink({
   label, icon, active, count, onClick,
@@ -20,6 +20,8 @@ function SideLink({
   return (
     <button
       className={active ? "side-item active" : "side-item"}
+      type="button"
+      aria-label={count ? `${label} · ${count}` : label}
       aria-current={active ? "page" : undefined}
       title={label}
       onClick={onClick}
@@ -151,7 +153,7 @@ function SidebarEntry({
 }
 
 export function Sidebar({
-  bootstrap, view, scope, pins, inboxCount, needsMeCount, connected,
+  bootstrap, view, scope, pins, inboxCount, needsMeCount, todayCount, connected,
   settingsMenu, onView, onNewConversation, onShortcut, onPin, onManage, onOpenSettings,
 }: {
   bootstrap: Bootstrap;
@@ -160,6 +162,7 @@ export function Sidebar({
   pins: TodoShortcut[];
   inboxCount: number;
   needsMeCount: number;
+  todayCount: number;
   connected: boolean;
   settingsMenu?: ReactNode;
   onView: (view: View) => void;
@@ -197,8 +200,12 @@ export function Sidebar({
             onClick={() => onView("inbox")} />
           <SideLink label={t("需要我")} icon="attention" active={view === "needs_me"} count={needsMeCount}
             onClick={() => onView("needs_me")} />
+          <SideLink label={t("今日")} icon="schedule" active={view === "today"} count={todayCount}
+            onClick={() => onView("today")} />
           <SideLink label={t("全部 Todo")} icon="tasks" active={view === "all" && !scope}
             onClick={() => onView("all")} />
+          <SideLink label={t("已归档 Todo")} icon="archive" active={view === "archive"}
+            onClick={() => onView("archive")} />
         </div>
         {sections.map(({ kind, label, icon, entries }) => {
           const fixed = new Set(pins.filter((pin) => pin.kind === kind).map((pin) => pin.id));

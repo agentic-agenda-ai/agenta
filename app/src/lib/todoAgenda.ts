@@ -1,0 +1,62 @@
+import type { Routine, Todo } from "../protocol";
+
+export type TodayBucket = "overdue" | "today" | "followup";
+export type TodayEntry = { bucket: TodayBucket; at: number };
+export type TodoSort = "priority" | "due" | "recent";
+
+const priorities: Record<Todo["priority"], number> = { urgent: 0, high: 1, medium: 2, low: 3 };
+
+function dueTime(todo: Todo) {
+  const value = todo.dueAt ? Date.parse(todo.dueAt) : NaN;
+  return Number.isFinite(value) ? value : Infinity;
+}
+
+export function todayTodos(todos: Todo[], routines: Routine[], now: Date): Map<string, TodayEntry> {
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+  const followups = new Map<string, number>();
+  for (const routine of routines) {
+    const next = routine.nextRunAt ? Date.parse(routine.nextRunAt) : NaN;
+    if (routine.todoId && routine.enabled && next >= start && next < end) {
+      const previous = followups.get(routine.todoId) ?? Infinity;
+      if (next < previous) followups.set(routine.todoId, next);
+    }
+  }
+  const result = new Map<string, TodayEntry>();
+  for (const todo of todos) {
+    if (todo.status === "done" || todo.status === "archived") continue;
+    const deadline = dueTime(todo);
+    const followup = followups.get(todo.id);
+    if (deadline <= now.getTime()) result.set(todo.id, { bucket: "overdue", at: deadline });
+    else if (deadline < end) result.set(todo.id, { bucket: "today", at: deadline });
+    else if (followup !== undefined) result.set(todo.id, { bucket: "followup", at: followup });
+  }
+  return result;
+}
+
+export function sortTodos(todos: Todo[], sort: TodoSort, attention = false): Todo[] {
+  return [...todos].sort((a, b) => {
+    if (sort !== "recent") {
+      const priority = priorities[a.priority] - priorities[b.priority];
+      if (sort === "priority" && priority) return priority;
+      const dueA = dueTime(a);
+      const dueB = dueTime(b);
+      if ((attention || sort === "due") && dueA !== dueB) return dueA - dueB;
+      if (priority) return priority;
+    }
+    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+  });
+}
+
+export function todoSearchTerms(search: string): string[] {
+  return search.normalize("NFKC").toLowerCase().trim().split(/\s+/).filter(Boolean);
+}
+
+export function matchesTodoSearch(todo: Todo, terms: string[]): boolean {
+  if (!terms.length) return true;
+  const text = [
+    todo.title, todo.description, todo.doneWhen, todo.needsMeReason,
+    todo.source?.label, todo.source?.url, ...todo.tags,
+  ].join(" ").normalize("NFKC").toLowerCase();
+  return terms.every((term) => text.includes(term));
+}
