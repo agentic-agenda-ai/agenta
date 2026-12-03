@@ -1,5 +1,6 @@
 import { Fragment, useLayoutEffect, useRef, type ReactNode } from "react";
 import { t } from "../lib/i18n";
+import { useComposerPopover } from "./useComposerPopover";
 import "./ComposerPalette.css";
 
 export type ComposerPaletteItem = {
@@ -30,20 +31,21 @@ const iconSymbols = {
   attachment: "+",
 } satisfies Record<NonNullable<ComposerPaletteItem["icon"]>, string>;
 
-export function ComposerPalette({ id, title, variant, items, activeIndex, onSelect, onHover, onBack, search, emptyLabel, note }: {
+export function ComposerPalette({ anchor, id, title, variant, items, activeIndex, onSelect, onBack, search, emptyLabel, note }: {
+  anchor: HTMLElement | null;
   id: string;
   title: string;
   variant?: "models";
   items: ComposerPaletteItem[];
   activeIndex: number;
   onSelect: (item: ComposerPaletteItem) => void;
-  onHover: (index: number) => void;
   onBack?: () => void;
   search?: ReactNode;
   emptyLabel?: string;
   note?: string;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
+  const popover = useComposerPopover(anchor);
   const activeOption = useRef<HTMLButtonElement>(null);
   const activeItemId = items[activeIndex]?.id;
   const titleId = `${id}-title`;
@@ -63,7 +65,8 @@ export function ComposerPalette({ id, title, variant, items, activeIndex, onSele
   }, [id, title, activeIndex, activeItemId]);
 
   return (
-    <div className={models ? "composer-palette composer-palette--models" : "composer-palette"}>
+    <div ref={popover} popover="manual"
+      className={`composer-popover composer-palette${models ? " composer-palette--models" : ""}`}>
       <div className="composer-palette__header">
         {onBack ? (
           <button type="button" className="composer-palette__back" aria-label={t("返回")} title={t("返回")}
@@ -101,7 +104,6 @@ export function ComposerPalette({ id, title, variant, items, activeIndex, onSele
               aria-label={models && item.section ? `${item.title} · ${item.section}` : undefined}
               aria-describedby={descriptionIds || undefined}
               onMouseDown={(event) => event.preventDefault()}
-              onMouseEnter={item.disabled ? undefined : () => onHover(index)}
               onClick={item.disabled ? undefined : () => onSelect(item)}>
               {item.icon ? (
                 <span className="composer-palette__icon" data-icon={item.icon} aria-hidden="true">

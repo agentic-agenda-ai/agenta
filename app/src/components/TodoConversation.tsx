@@ -627,6 +627,8 @@ function SessionComposer(props: ConversationComposerProps) {
   const [historyIndex, setHistoryIndex] = useState<number>();
   const composerShell = useRef<HTMLDivElement>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
+  const modelTrigger = useRef<HTMLButtonElement>(null);
+  const popoverAnchor = useRef<HTMLElement>(null);
   const paletteSearch = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(false);
@@ -722,7 +724,7 @@ function SessionComposer(props: ConversationComposerProps) {
     return () => { mounted.current = false; };
   }, []);
   useLayoutEffect(() => {
-    paletteSearch.current?.focus();
+    paletteSearch.current?.focus({ preventScroll: true });
   }, [panel]);
   useEffect(() => {
     if (!codex || metadata.commands || !connected) return;
@@ -1179,7 +1181,8 @@ function SessionComposer(props: ConversationComposerProps) {
     }
   }
 
-  function openPanel(next: PalettePanel, parent?: PalettePanel) {
+  function openPanel(next: PalettePanel, parent?: PalettePanel, anchor = popoverAnchor.current) {
+    popoverAnchor.current = anchor ?? textarea.current;
     setPickerOpen(null);
     setPanel(next);
     setParentPanel(parent);
@@ -1189,17 +1192,18 @@ function SessionComposer(props: ConversationComposerProps) {
       : 0;
     setActiveCommand(Math.max(0, current));
     setFilter("");
-    textarea.current?.focus();
+    textarea.current?.focus({ preventScroll: true });
   }
 
-  function openPicker(next: "model" | "agent") {
+  function openPicker(next: "model" | "agent", anchor = modelTrigger.current) {
+    popoverAnchor.current = anchor ?? textarea.current;
     setPanel(null);
     setPickerOpen(next);
   }
 
   function closePicker() {
     setPickerOpen(null);
-    textarea.current?.focus();
+    textarea.current?.focus({ preventScroll: true });
   }
 
   function goBack() {
@@ -1212,7 +1216,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }
 
   function closePanel() {
-    textarea.current?.focus();
+    textarea.current?.focus({ preventScroll: true });
     setPanel(null);
   }
 
@@ -1413,8 +1417,7 @@ function SessionComposer(props: ConversationComposerProps) {
       case "model":
       case "reasoning":
         clearSlash();
-        setPanel(null);
-        setPickerOpen("model");
+        openPicker("model");
         return;
       case "review": return openPanel("review", "commands");
       case "status": return openPanel("status", "commands");
@@ -1596,6 +1599,7 @@ function SessionComposer(props: ConversationComposerProps) {
       ) : null}
       {pickerOpen === "model" ? (
         <ComposerModelPicker
+          anchor={popoverAnchor.current}
           models={unifiedModels}
           runtimes={bootstrap?.runtimes ?? []}
           activeRuntime={effectiveRuntime}
@@ -1620,6 +1624,7 @@ function SessionComposer(props: ConversationComposerProps) {
       ) : null}
       {pickerOpen === "agent" ? (
         <ComposerAgentPicker
+          anchor={popoverAnchor.current}
           agents={availableAgents}
           models={unifiedModels}
           activeAgentId={effectiveAgent?.id}
@@ -1630,8 +1635,8 @@ function SessionComposer(props: ConversationComposerProps) {
         />
       ) : null}
       {menu ? (
-        <ComposerPalette id={commandsId} title={menu.title}
-          items={options} activeIndex={optionIndex} onSelect={chooseItem} onHover={setActiveCommand}
+        <ComposerPalette anchor={popoverAnchor.current} id={commandsId} title={menu.title}
+          items={options} activeIndex={optionIndex} onSelect={chooseItem}
           onBack={parentPanel ? goBack : undefined}
           search={searchablePanel ? (
             <input ref={paletteSearch} className="composer-palette__search" value={filter}
@@ -1689,6 +1694,7 @@ function SessionComposer(props: ConversationComposerProps) {
         onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
         onChange={(event) => {
           if (pickerOpen) setPickerOpen(null);
+          popoverAnchor.current = event.currentTarget;
           const value = event.currentTarget.value;
           const cursor = event.currentTarget.selectionStart;
           setCursor(cursor);
@@ -1735,7 +1741,7 @@ function SessionComposer(props: ConversationComposerProps) {
             data-tooltip={t("添加文件或上下文")} data-tooltip-detail="@ · # · $"
             aria-label={t("添加上下文")} aria-describedby={attachmentHelpId} disabled={busy}
             aria-expanded={panel === "context"} aria-controls={panel === "context" ? commandsId : undefined}
-            onClick={() => panel === "context" ? closePanel() : openPanel("context")}>
+            onClick={(event) => panel === "context" ? closePanel() : openPanel("context", undefined, event.currentTarget)}>
             <PlusIcon />
           </button>
           {effectiveAgent && availableAgents.length > 0 ? (
@@ -1744,14 +1750,14 @@ function SessionComposer(props: ConversationComposerProps) {
               title={session && runtimeBusy ? waitForTurn : t("切换承担此对话的 Agent")}
               data-tooltip={session && runtimeBusy ? undefined : t("切换 Agent")}
               aria-haspopup="dialog" aria-expanded={pickerOpen === "agent"}
-              onClick={() => pickerOpen === "agent" ? closePicker() : openPicker("agent")}>
+              onClick={(event) => pickerOpen === "agent" ? closePicker() : openPicker("agent", event.currentTarget)}>
               <span className="composer-agent-dot" style={{ background: effectiveAgent.color || "#0a84ff" }} aria-hidden="true" />
               <span title={effectiveAgent.name}>{effectiveAgent.name}</span>
               <span className="composer-setting-chevron" aria-hidden="true" />
             </button>
           ) : null}
           {canChooseModel ? (
-            <button type="button" className="composer-setting composer-model-trigger"
+            <button ref={modelTrigger} type="button" className="composer-setting composer-model-trigger"
               disabled={busy || !connected}
               title={offline}
               data-tooltip={offline ? undefined : t("切换运行时、模型与思考强度")}
@@ -1791,7 +1797,7 @@ function SessionComposer(props: ConversationComposerProps) {
             <button type="button" className={`composer-setting${settings.planMode ? " composer-setting-active" : ""}`}
               disabled={busy || !connected}
               data-tooltip={t("对话模式")} data-tooltip-detail={t("⇧Tab 切换")}
-              onClick={() => panel === "modes" ? closePanel() : openPanel("modes")}
+              onClick={(event) => panel === "modes" ? closePanel() : openPanel("modes", undefined, event.currentTarget)}
               aria-haspopup="listbox" aria-expanded={panel === "modes"} aria-label={t("对话模式") + " " + modeName}>
               <span>{modeName}</span>
               <span className="composer-setting-chevron" aria-hidden="true" />
@@ -1799,7 +1805,7 @@ function SessionComposer(props: ConversationComposerProps) {
           ) : null}
           {acp && nativeOptions.length ? (
             <button type="button" className="composer-setting" disabled={busy || Boolean(modelDisabled)}
-              onClick={() => panel === "nativeOptions" ? closePanel() : openPanel("nativeOptions")}
+              onClick={(event) => panel === "nativeOptions" ? closePanel() : openPanel("nativeOptions", undefined, event.currentTarget)}
               aria-expanded={panel === "nativeOptions"}>
               <span>{t("运行时选项")}</span>
               <span className="composer-setting-chevron" aria-hidden="true" />
@@ -1837,7 +1843,7 @@ function SessionComposer(props: ConversationComposerProps) {
               data-tooltip-detail={contextText
                 ? t("点击查看会话信息与压缩上下文")
                 : [providerName, activeProviderLabel].filter(Boolean).join(" · ")}
-              onClick={() => panel === "status" ? closePanel() : openPanel("status")}>
+              onClick={(event) => panel === "status" ? closePanel() : openPanel("status", undefined, event.currentTarget)}>
               <ContextRingIcon percent={contextPct} />
               <span>
                 {contextPct !== undefined ? `${contextPct}%`
@@ -1849,9 +1855,9 @@ function SessionComposer(props: ConversationComposerProps) {
           <button type="button" className="composer-icon-button"
             data-tooltip={t("对话操作")} data-tooltip-detail="/" aria-label={t("对话操作")}
             aria-expanded={panel === "commands"} aria-controls={panel === "commands" ? commandsId : undefined}
-            onClick={() => {
+            onClick={(event) => {
               if (panel === "commands") setPanel(null);
-              else openPanel("commands");
+              else openPanel("commands", undefined, event.currentTarget);
             }}>
             <DotsIcon />
           </button>
@@ -1924,7 +1930,7 @@ function SessionComposer(props: ConversationComposerProps) {
             data-tooltip-detail={!(session && runtimeBusy) ? t("点击切换此会话审批策略") : undefined}
             aria-label={t("审批方式") + " " + permissionName(activePermissionMode)}
             aria-haspopup="listbox" aria-expanded={panel === "permissions"}
-            onClick={() => panel === "permissions" ? closePanel() : openPanel("permissions")}>
+            onClick={(event) => panel === "permissions" ? closePanel() : openPanel("permissions", undefined, event.currentTarget)}>
             <ShieldIcon />
             <span>{permissionName(activePermissionMode)}</span>
             <span className="composer-setting-chevron" aria-hidden="true" />

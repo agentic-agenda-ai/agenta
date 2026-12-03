@@ -1,11 +1,6 @@
 .composer-palette {
-  position: absolute;
-  z-index: 2;
-  inset-inline: -1px;
-  inset-block-end: calc(100% + 0.45rem);
-  display: flex;
-  flex-direction: column;
-  max-block-size: min(21rem, 42vh);
+  inline-size: 310px;
+  max-block-size: min(19rem, 42dvh);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--panel);
@@ -14,9 +9,7 @@
 }
 
 .composer-palette--models {
-  inset-inline-start: auto;
-  inset-inline-end: 0;
-  inline-size: min(24rem, 100%);
+  inline-size: 24rem;
 }
 
 .composer-palette__header {

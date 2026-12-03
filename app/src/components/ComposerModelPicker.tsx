@@ -17,6 +17,7 @@ import type { Agent, RuntimeInfo, RuntimeKind } from "../protocol";
 import { reasoningName } from "./useCodexComposer";
 import { RuntimeIcon, StarIcon } from "./RuntimeIcon";
 import { Avatar } from "./ui";
+import { useComposerPopover } from "./useComposerPopover";
 import "./ComposerModelPicker.css";
 
 type RailTab = "favorites" | RuntimeKind;
@@ -51,6 +52,7 @@ function ShieldSmallIcon() {
 }
 
 export function ComposerModelPicker({
+  anchor,
   models,
   runtimes,
   activeRuntime,
@@ -72,6 +74,7 @@ export function ComposerModelPicker({
   onSelectPermission,
   onClose,
 }: {
+  anchor: HTMLElement | null;
   models: UnifiedModelChoice[];
   runtimes: RuntimeInfo[];
   activeRuntime?: RuntimeKind;
@@ -99,6 +102,8 @@ export function ComposerModelPicker({
   onClose: () => void;
 }) {
   const searchInput = useRef<HTMLInputElement>(null);
+  const modelList = useRef<HTMLDivElement>(null);
+  const popover = useComposerPopover(anchor);
   const composing = useRef(false);
   const [favorites, setFavorites] = useState<FavoriteModelRef[]>(() => loadFavoriteModels(models));
   const [railTab, setRailTab] = useState<RailTab>(() => {
@@ -143,8 +148,8 @@ export function ComposerModelPicker({
   }, [favorites, modelByKey, models, query, railTab]);
 
   useLayoutEffect(() => {
-    searchInput.current?.focus();
-  }, []);
+    searchInput.current?.focus({ preventScroll: true });
+  }, [anchor]);
 
   useEffect(() => {
     setFavorites((current) => {
@@ -153,16 +158,27 @@ export function ComposerModelPicker({
     });
   }, [modelByKey]);
 
-  useEffect(() => {
-    if (!visibleModels.length) {
-      setHighlightedIndex(0);
-      return;
-    }
+  useLayoutEffect(() => {
     const activeIndex = visibleModels.findIndex(
       (entry) => entry.runtime === activeRuntime && entry.id === activeModelId,
     );
-    setHighlightedIndex(activeIndex >= 0 ? activeIndex : 0);
+    const index = Math.max(0, activeIndex);
+    const entry = visibleModels[index];
+    setHighlightedIndex(index);
+    setInspectedKey(entry && modelKey(entry.runtime, entry.id));
+    if (modelList.current) modelList.current.scrollTop = 0;
+    revealModel(index);
   }, [railTab, query, activeRuntime, activeModelId]);
+
+  function revealModel(index: number) {
+    const list = modelList.current;
+    const row = list?.children[index];
+    if (!list || !row) return;
+    const viewport = list.getBoundingClientRect();
+    const option = row.getBoundingClientRect();
+    if (option.top < viewport.top) list.scrollTop += option.top - viewport.top;
+    else if (option.bottom > viewport.bottom) list.scrollTop += option.bottom - viewport.bottom;
+  }
 
   const inspectedModel = useMemo(() => {
     if (inspectedKey) {
@@ -182,11 +198,7 @@ export function ComposerModelPicker({
     inspectedModel && inspectedModel.runtime === activeRuntime && inspectedModel.id === activeModelId,
   );
   const normalizedActiveEffort = normalizeEffort(activeEffort);
-  const selectedOrDefaultEffort = inspectedModel
-    ? isInspectingActive
-      ? pickEffortForModel(inspectedModel, normalizedActiveEffort)
-      : pickEffortForModel(inspectedModel, normalizedActiveEffort)
-    : undefined;
+  const selectedOrDefaultEffort = inspectedModel ? pickEffortForModel(inspectedModel, normalizedActiveEffort) : undefined;
 
   function modelBlockedReason(model: UnifiedModelChoice): string | undefined {
     if (!connected) return t("连接恢复后可用");
@@ -255,6 +267,7 @@ export function ComposerModelPicker({
       setHighlightedIndex(next);
       const nextModel = visibleModels[next];
       if (nextModel) setInspectedKey(modelKey(nextModel.runtime, nextModel.id));
+      revealModel(next);
       return;
     }
     if (event.key === "Enter" && !event.shiftKey) {
@@ -274,12 +287,14 @@ export function ComposerModelPicker({
 
   return (
     <div
-      className="composer-model-picker"
+      ref={popover}
+      popover="manual"
+      className="composer-popover composer-model-picker"
       role="dialog"
       aria-label={t("选择模型与思考强度")}
       onKeyDown={handleKeyDown}
       onMouseDown={(event) => {
-        if (!(event.target instanceof HTMLInputElement)) {
+        if (event.target instanceof Element && event.target.closest("button")) {
           event.preventDefault();
         }
       }}
@@ -350,7 +365,7 @@ export function ComposerModelPicker({
             ) : null}
           </div>
 
-          <div className="picker-model-list" role="listbox" aria-label={t("模型列表")}>
+          <div ref={modelList} className="picker-model-list" role="listbox" aria-label={t("模型列表")}>
             {visibleModels.length === 0 ? (
               <div className="picker-model-empty">
                 {query
@@ -376,7 +391,7 @@ export function ComposerModelPicker({
                     data-active={isActive || undefined}
                     data-highlighted={isHighlighted || isInspected || undefined}
                     data-disabled={blocked ? true : undefined}
-                    onMouseEnter={() => {
+                    onPointerMove={() => {
                       setHighlightedIndex(index);
                       setInspectedKey(key);
                     }}
@@ -528,6 +543,7 @@ export function ComposerModelPicker({
 }
 
 export function ComposerAgentPicker({
+  anchor,
   agents,
   models,
   activeAgentId,
@@ -536,6 +552,7 @@ export function ComposerAgentPicker({
   onSelectAgent,
   onClose,
 }: {
+  anchor: HTMLElement | null;
   agents: Agent[];
   models?: UnifiedModelChoice[];
   activeAgentId?: string;
@@ -544,12 +561,19 @@ export function ComposerAgentPicker({
   onSelectAgent: (agent: Agent) => void;
   onClose: () => void;
 }) {
+  const popover = useComposerPopover(anchor);
+  useLayoutEffect(() => {
+    popover.current?.focus({ preventScroll: true });
+  }, [anchor, popover]);
+
   return (
     <div
-      className="composer-agent-picker"
+      ref={popover}
+      popover="manual"
+      className="composer-popover composer-agent-picker"
+      tabIndex={-1}
       role="dialog"
       aria-label={t("选择 Agent")}
-      onMouseDown={(event) => event.preventDefault()}
       onKeyDown={(event) => {
         if (event.key === "Escape" && !event.nativeEvent.isComposing) {
           event.preventDefault();

@@ -6,6 +6,35 @@
   min-width: 0;
 }
 
+.composer-popover {
+  position: fixed;
+  inset: auto;
+  position-area: block-start span-inline-end;
+  justify-self: start;
+  align-self: end;
+  position-try-fallbacks: flip-inline, flip-block, flip-inline flip-block, --composer-center-above, --composer-center-below;
+  max-inline-size: calc(100dvw - 16px);
+  margin: 6px 0;
+  padding: 0;
+}
+
+.composer-popover:popover-open {
+  display: flex;
+  flex-direction: column;
+}
+
+@position-try --composer-center-above {
+  position-area: block-start span-all;
+  justify-self: anchor-center;
+  align-self: end;
+}
+
+@position-try --composer-center-below {
+  position-area: block-end span-all;
+  justify-self: anchor-center;
+  align-self: start;
+}
+
 .conversation-identity {
   display: block;
   min-width: 0;
