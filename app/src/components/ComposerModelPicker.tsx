@@ -500,6 +500,7 @@ export function ComposerModelPicker({
               type="button"
               className="picker-footer-action"
               disabled={!connected || busy}
+              title={t("用于该 Agent 在此工作区的新会话")}
               onClick={() => {
                 onSaveWorkspaceDefault(activeRuntime, activeModelId, normalizedActiveEffort);
               }}
@@ -559,7 +560,7 @@ export function ComposerAgentPicker({
     >
       <div className="composer-agent-picker__head">
         <strong>{t("承担 Agent")}</strong>
-        <span>{t("切换 Agent 将使用其提示词、技能与默认模型")}</span>
+        <span>{t("使用所选 Agent 的提示词、技能和默认模型与强度")}</span>
       </div>
       <div className="composer-agent-picker__list" role="listbox" aria-label={t("承担 Agent")}>
         {agents.map((agent) => {

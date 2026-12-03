@@ -19,6 +19,7 @@ import { externalConversationUrl } from "../lib/conversation-links";
 import { openMessage } from "./ConversationSearch";
 import { ConversationQueuePanel, useConversationQueue } from "./ConversationQueuePanel";
 import { ConversationInteraction } from "./ConversationInteraction";
+import { ChoiceSelect } from "./ChoiceControls";
 import "./ConversationComposer.css";
 
 export function canStopConversation(session: Session | undefined) {
@@ -416,6 +417,7 @@ function readAttachment(file: File): Promise<UploadAttachment> {
 export type ComposerSendInput = {
   text: string;
   attachments: UploadAttachment[];
+  startFromTodo?: boolean;
   agentId?: string;
   runtimeOverride?: RuntimeKind;
   codexOptions?: CodexTurnOptions;
@@ -436,6 +438,7 @@ export type ComposerDraftPatch = {
 type ConversationComposerProps = ConversationIdentityProps & {
   availableAgents?: Agent[];
   onSelectDraftAgent?: (agentId: string) => void;
+  preferAgentPreset?: boolean;
   connected: boolean;
   submitting: boolean;
   stopping: boolean;
@@ -466,7 +469,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
 function SessionComposer(props: ConversationComposerProps) {
   const { session: rawSession, draftAgent, onSelectDraftAgent, events, connected, submitting, stopping, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
     onSend, onStop, inputRef, canSubmit = true, workspaceIsGit = false, workspaceName, reviewWorkspaceId, onUseTemporary, onOpenChanges,
-    focusOnMount = true } = props;
+    focusOnMount = true, preferAgentPreset = false } = props;
   const { rpc, refresh, bootstrap, toast } = useApp();
   const { draft, setDraft, clearDraft, ready: draftReady, error: draftError } = useConversationDraft(draftKey);
   const stash = useConversationDraft(`${draftKey}:stash`);
@@ -494,13 +497,13 @@ function SessionComposer(props: ConversationComposerProps) {
     fast?: boolean;
   };
   const [draftOverride, setDraftOverride] = useState<DraftTargetOverride>();
-  const workspaceTargetDefaultKey = allowedWorkspaceId && draftAgent?.id
-    ? `agenta.workspace.targetDefault:${draftAgent.id}:${allowedWorkspaceId}`
+  const workspaceTargetDefaultKey = allowedWorkspaceId && effectiveAgent?.id
+    ? `agenta.workspace.targetDefault:${effectiveAgent.id}:${allowedWorkspaceId}`
     : undefined;
   const rememberedTargetDefault = useMemo(() => {
-    if (session || !workspaceTargetDefaultKey) return undefined;
+    if (session || preferAgentPreset || !workspaceTargetDefaultKey) return undefined;
     return readChoicePreferences<{ runtime: RuntimeKind; modelId: string; effort?: string }>(workspaceTargetDefaultKey);
-  }, [session, workspaceTargetDefaultKey]);
+  }, [session, preferAgentPreset, workspaceTargetDefaultKey]);
   const activeDraftTarget = !session
     ? (draftOverride?.key === targetDraftKey
         ? draftOverride
@@ -514,8 +517,8 @@ function SessionComposer(props: ConversationComposerProps) {
   const codex = effectiveRuntime === "codex";
   const acp = effectiveRuntime === "dsh" || effectiveRuntime === "antigravity";
   const codexCatalogModels = bootstrap?.runtimes.find((entry) => entry.kind === "codex")?.models ?? [];
-  const codexSetup = useCodexComposer(session, effectiveAgent, codexCatalogModels, reviewWorkspaceId);
-  const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected);
+  const codexSetup = useCodexComposer(session, effectiveAgent, codexCatalogModels, reviewWorkspaceId, preferAgentPreset);
+  const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected, preferAgentPreset);
   const { options: settings } = codexSetup;
   // The per-session override lives outside the session snapshot, so ask the
   // daemon once per session instead of trusting a stale value.
@@ -1012,7 +1015,10 @@ function SessionComposer(props: ConversationComposerProps) {
   const codexAction = /^(?:\/compact|\/review)(?:\s|$)/.test(typed);
   const draftCompact = !session && codex && /^\/compact(?:\s|$)/.test(typed);
   const queueNext = Boolean(session) && (runtimeBusy || Boolean(queue.sendingId));
-  const canSend = canSubmit && draftReady && hasDraft && typed !== "/" && !draftCompact && connected && !busy && !stopping;
+  const canCompose = canSubmit && draftReady && connected && !busy && !stopping;
+  const canSend = canCompose && hasDraft && typed !== "/" && !draftCompact;
+  const showTodoStart = Boolean(todoId && !session && !hasDraft);
+  const canStartTodo = showTodoStart && canCompose;
   const sendLabel = t(queueNext ? "发送到下一轮" : "发送消息");
   const messagePlaceholder = runtimeBusy
     ? (codex && steerTurnId ? "运行中：Enter 排队下一轮，⌘↵ 追加当前轮…" : "运行中：发消息将排到下一轮…")
@@ -1104,8 +1110,12 @@ function SessionComposer(props: ConversationComposerProps) {
     }
   }
 
-  async function transmit(value: string, direct = false, steer = false) {
-    if (busy || sendingNow.current || !connected || !canSubmit || (direct ? runtimeBusy : !canSend)) return;
+  async function transmit(value: string, mode: "message" | "command" | "steer" | "startTodo" = "message") {
+    const direct = mode === "command";
+    const steer = mode === "steer";
+    const startFromTodo = mode === "startTodo";
+    if (busy || sendingNow.current || !connected || !canSubmit) return;
+    if (startFromTodo ? !canStartTodo : direct ? runtimeBusy : !canSend) return;
     if (direct && !session && (pending.files.length || draft.context.length || (typed && !commandPrefix.test(text)))) {
       setAttachmentError(t("请先发送或清空当前草稿，再运行指令。"));
       setPanel(null);
@@ -1139,7 +1149,7 @@ function SessionComposer(props: ConversationComposerProps) {
         payload += "\n\nReferenced conversation excerpt\n" + JSON.stringify(excerpt);
       }
       if (mounted.current && await onSend({
-        text: payload, attachments, codexOptions, keepDraft: direct,
+        text: payload, attachments, codexOptions, startFromTodo, keepDraft: direct,
         agentId: effectiveAgent?.id,
         runtimeOverride: !session && effectiveRuntime && effectiveRuntime !== draftAgent?.runtime ? effectiveRuntime : undefined,
         queue: !direct && queueNext && !steer,
@@ -1249,6 +1259,8 @@ function SessionComposer(props: ConversationComposerProps) {
     if (!session) {
       onSelectDraftAgent?.(targetAgent.id);
       setDraftOverride(undefined);
+      codexSetup.resetDraft();
+      acpSetup.resetDraft();
       return;
     }
     if (targetAgent.id === session.agentId || switchingTarget) return;
@@ -1376,12 +1388,12 @@ function SessionComposer(props: ConversationComposerProps) {
     }
     if (from === "review") {
       if (item.id === "compare") openPanel("branches", "review");
-      else void transmit("/review", true);
+      else void transmit("/review", "command");
       return;
     }
     if (from === "branches") {
       textarea.current?.focus();
-      void transmit(`/review ${item.id}`, true);
+      void transmit(`/review ${item.id}`, "command");
       return;
     }
     switch (item.id) {
@@ -1406,7 +1418,7 @@ function SessionComposer(props: ConversationComposerProps) {
       case "review": return openPanel("review", "commands");
       case "status": return openPanel("status", "commands");
       case "plan": return openPanel("modes", "commands");
-      case "compact": void transmit("/compact", true); return;
+      case "compact": void transmit("/compact", "command"); return;
       case "fast":
         if (!session && activeDraftTarget) {
           setDraftOverride({ ...activeDraftTarget, fast: !selectedFast });
@@ -1421,7 +1433,7 @@ function SessionComposer(props: ConversationComposerProps) {
           onText(`/${command.name} `);
           closePanel();
         } else {
-          void transmit(`/${command.name}`, true);
+          void transmit(`/${command.name}`, "command");
         }
         return;
       }
@@ -1437,7 +1449,7 @@ function SessionComposer(props: ConversationComposerProps) {
     if (local && !steer && !(local.disabled && queueNext && (local.id.startsWith("provider:") || local.id === "compact" || local.id === "review"))) {
       chooseItem(local, "commands");
     } else {
-      void transmit(typed, false, steer && Boolean(steerTurnId) && !codexAction);
+      void transmit(typed, steer && steerTurnId && !codexAction ? "steer" : "message");
     }
   }
 
@@ -1529,7 +1541,7 @@ function SessionComposer(props: ConversationComposerProps) {
         </span>
         {!runtimeBusy && !metadata.runtimeLimit.willRetry && resetAt <= quotaClock ? (
           <button type="button" className="ghost-button" disabled={!connected || busy}
-            onClick={() => void transmit(metadata.runtimeLimit?.kind === "context" ? "/compact" : "Continue from where you paused.", true)}>
+            onClick={() => void transmit(metadata.runtimeLimit?.kind === "context" ? "/compact" : "Continue from where you paused.", "command")}>
             {t(metadata.runtimeLimit.kind === "context" ? "压缩上下文" : "继续执行")}
           </button>
         ) : null}
@@ -1742,7 +1754,7 @@ function SessionComposer(props: ConversationComposerProps) {
               disabled={busy || !connected}
               title={offline}
               data-tooltip={offline ? undefined : t("切换运行时、模型与思考强度")}
-              data-tooltip-detail={offline ? undefined : "⌘⇧M"}
+              data-tooltip-detail={offline ? undefined : t("仅应用于此会话 · ⌘⇧M")}
               onClick={() => pickerOpen === "model" ? closePicker() : openPicker("model")}
               aria-haspopup="dialog" aria-expanded={pickerOpen === "model"}
               aria-label={t("模型") + " " + (activeModelName || t("选择模型"))}>
@@ -1854,7 +1866,13 @@ function SessionComposer(props: ConversationComposerProps) {
                 <span aria-hidden="true" />
               </button>
             ) : null}
-            {!runtimeBusy || hasDraft ? (
+            {showTodoStart ? (
+              <button type="button" className="primary-button composer-todo-start" disabled={!canStartTodo}
+                data-tooltip={t("用 Todo 标题、描述和完成标准开始新会话")}
+                onClick={() => void transmit("", "startTodo")}>
+                {t("按 Todo 开工")}
+              </button>
+            ) : !runtimeBusy || hasDraft ? (
               <button type="button" className="send-button" title={sendLabel} aria-label={sendLabel}
                 disabled={!canSend} onClick={() => send()}>
                 <SendArrowIcon />
@@ -2048,7 +2066,7 @@ export function TodoConversationControls({
   sessions,
   current,
   busy,
-  onViewHistory,
+  onSelectSession,
   onNewSession,
   onArchive,
   onPromoteWorkspace,
@@ -2057,51 +2075,55 @@ export function TodoConversationControls({
   sessions: Session[];
   current: Session | undefined;
   busy: boolean;
-  onViewHistory: (id: string) => void;
-  onNewSession: () => void;
+  onSelectSession: (session: Session) => void;
+  onNewSession: (agentId: string) => void;
   onArchive: (session: Session) => void;
   onPromoteWorkspace?: (session: Session) => void;
 }) {
-  const historyId = useId();
+  const sessionsId = useId();
   const actionsId = useId();
-  const historyMenu = useRef<HTMLDivElement>(null);
+  const sessionsMenu = useRef<HTMLDivElement>(null);
   const actionsMenu = useRef<HTMLDivElement>(null);
-  const history = [...sessions]
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-    .map((session, index) => ({ session, number: index + 1 }))
-    .filter(({ session }) => session.id !== current?.id)
-    .reverse();
-
-  if (!current && history.length === 0) return null;
+  const agentName = (session: Session) => agents.find((agent) => agent.id === session.agentId)?.name
+    ?? runtimeLabel[session.runtime];
+  const orderedSessions = [...sessions].sort((a, b) => Number(a.status === "archived") - Number(b.status === "archived"));
 
   return (
-    <div className="todo-conversation-controls">
-      {history.length > 0 ? (
+    <div className="todo-session-toolbar" role="group" aria-label={t("Todo 会话")}>
+      {orderedSessions.length > 0 ? (
         <>
-          <button type="button" className="ghost-button" popoverTarget={historyId} title={t("查看对话历史")}>
-            {t("历史")}
+          <button type="button" className="ghost-button todo-session-trigger" popoverTarget={sessionsId}
+            disabled={busy} aria-label={t("切换会话 · {0} 段", sessions.length)}>
+            <span>{current ? agentName(current) : t("会话")}</span>
+            <span className="todo-session-count">{t("{0} 段会话", sessions.length)}</span>
+            <span className="composer-setting-chevron" aria-hidden="true" />
           </button>
-          <div ref={historyMenu} id={historyId} popover="auto" role="group" aria-label={t("对话历史")}
-            className="choice-popover todo-conversation-popover todo-conversation-history">
-            {history.map(({ session, number }) => {
-              const agent = agents.find((entry) => entry.id === session.agentId);
-              return (
-                <button key={session.id} type="button" onClick={() => {
-                  historyMenu.current?.hidePopover();
-                  onViewHistory(session.id);
-                }}>
-                  <span>{t("第 {0} 次 · {1}", number, dateTime(session.createdAt))}</span>
-                  <span className="history-row-meta">
-                    {agent?.name ?? runtimeLabel[session.runtime]} · {t(sessionStatusLabel[session.status])}
-                  </span>
-                </button>
-              );
-            })}
+          <div ref={sessionsMenu} id={sessionsId} popover="auto" role="group" aria-label={t("Todo 会话列表")}
+            className="choice-popover todo-conversation-popover todo-session-list">
+            {orderedSessions.map((session) => (
+              <button key={session.id} type="button" aria-current={session.id === current?.id || undefined} onClick={() => {
+                sessionsMenu.current?.hidePopover();
+                onSelectSession(session);
+              }}>
+                <span className="todo-session-option">
+                  <span>{agentName(session)}</span>
+                  <span className="todo-session-state" data-status={session.status}>{t(sessionStatusLabel[session.status])}</span>
+                </span>
+                <span className="todo-session-time">{runtimeLabel[session.runtime]} · {dateTime(session.createdAt)}</span>
+              </button>
+            ))}
           </div>
         </>
       ) : null}
-      {current ? (
-        <>
+      <div className="todo-conversation-controls">
+        <ChoiceSelect<string> className="todo-new-session" aria-label={t("新会话")}
+          value="" emptyLabel={t("＋ 新会话")} disabled={busy || agents.length === 0}
+          options={[
+            { value: "", label: t("选择 Agent 预设"), disabled: true },
+            ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${runtimeLabel[agent.runtime]}` })),
+          ]}
+          onChange={onNewSession} />
+        {current ? <>
           <ConversationFiles key={current.id} session={current} />
           <button type="button" className="ghost-button todo-conversation-more" popoverTarget={actionsId}
             aria-label={t("对话选项")} title={t("对话选项")}>
@@ -2109,10 +2131,6 @@ export function TodoConversationControls({
           </button>
           <div ref={actionsMenu} id={actionsId} popover="auto" role="group" aria-label={t("对话选项")}
             className="choice-popover todo-conversation-popover">
-            <button type="button" disabled={busy} onClick={() => {
-              actionsMenu.current?.hidePopover();
-              onNewSession();
-            }}>{t("新开对话")}</button>
             {onPromoteWorkspace ? (
               <button type="button" onClick={() => {
                 actionsMenu.current?.hidePopover();
@@ -2123,15 +2141,15 @@ export function TodoConversationControls({
               actionsMenu.current?.hidePopover();
               void navigator.clipboard.writeText(current.id);
             }}>{t("复制会话 ID")}</button>
-            {!canStopConversation(current) && !current.pendingApproval ? (
+            {current.status !== "archived" && !canStopConversation(current) && !current.pendingApproval ? (
               <button type="button" disabled={busy} onClick={() => {
                 actionsMenu.current?.hidePopover();
                 onArchive(current);
               }}>{t("归档会话")}</button>
             ) : null}
           </div>
-        </>
-      ) : null}
+        </> : null}
+      </div>
     </div>
   );
 }

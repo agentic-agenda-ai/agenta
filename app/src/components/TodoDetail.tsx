@@ -22,7 +22,7 @@ import {
 } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, TodoConversationControls, type ComposerSendInput } from "./TodoConversation";
-import { canPromoteDirectory, ConversationFiles, PromoteConversationDialog } from "./ConversationFiles";
+import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { ChoiceSelect } from "./ChoiceControls";
 import { MultiChoicePicker } from "./MultiChoicePicker";
@@ -80,7 +80,7 @@ export function TodoDetail({
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>("sessions");
-  const [newConversation, setNewConversation] = useState(false);
+  const [newConversation, setNewConversation] = useState<number>();
   const [draftAgentChoice, setDraftAgentChoice] = useState("");
   const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -143,8 +143,8 @@ export function TodoDetail({
   const memoryCount = (bootstrap?.memories ?? []).filter(
     (memory) => memory.scope === "todo" && memory.scopeId === todo.id,
   ).length;
-  const pending = activeSession?.pendingApproval;
-  const otherApproval = currentSessions.find((session) => session.id !== activeSessionId && session.pendingApproval);
+  const pending = displayedSession?.pendingApproval;
+  const otherApproval = currentSessions.find((session) => session.id !== displayedSessionId && session.pendingApproval);
 
   useEffect(() => {
     mounted.current = true;
@@ -166,7 +166,7 @@ export function TodoDetail({
   }, [connection, displayedSessionId, loadEvents, tab]);
 
   useEffect(() => {
-    setNewConversation(false);
+    setNewConversation(undefined);
     setDraftAgentChoice("");
     setHistorySessionId(null);
     setTab("sessions");
@@ -204,16 +204,25 @@ export function TodoDetail({
 
   function showCurrentConversation(sessionId?: string, focus = false) {
     if (sessionId) setSelectedSessionId(sessionId);
-    setNewConversation(false);
+    setNewConversation(undefined);
+    setDraftAgentChoice("");
     setHistorySessionId(null);
     setTab("sessions");
     if (focus) requestAnimationFrame(() => composeRef.current?.focus());
   }
 
-  function openNewConversation() {
-    setNewConversation(true);
+  function openNewConversation(agentId: string) {
+    setNewConversation((previous) => (previous ?? 0) + 1);
+    setDraftAgentChoice(agentId);
     setHistorySessionId(null);
-    requestAnimationFrame(() => composeRef.current?.focus());
+  }
+
+  function selectConversation(session: Session) {
+    if (session.status === "archived") {
+      setHistorySessionId(session.id);
+    } else {
+      showCurrentConversation(session.id, true);
+    }
   }
 
   async function startTodo() {
@@ -234,16 +243,17 @@ export function TodoDetail({
   async function send(input: ComposerSendInput) {
     const { attachments } = input;
     const value = input.text.trim();
-    if ((!value && !attachments.length) || sending || creating || historySession || connection !== "online") return false;
+    const session = displayedSession;
+    if ((!value && !attachments.length && !input.startFromTodo) || (input.startFromTodo && session)
+        || sending || creating || historySession || connection !== "online") return false;
     setSending(true);
     try {
-      const session = newConversation ? undefined : activeSession;
       if (!session) {
         const created = await rpc<Session>("session.create", {
           todoId: todo.id,
           agentId: input.agentId ?? (draftAgentChoice || undefined),
           temporaryWorkspace,
-          initialPrompt: value,
+          initialPrompt: input.startFromTodo ? undefined : value,
           attachments,
           runtimeOverride: input.runtimeOverride,
           codexOptions: input.codexOptions,
@@ -253,7 +263,7 @@ export function TodoDetail({
         });
         if (mounted.current) {
           setSelectedSessionId((current) => current === selectedSessionId ? created.id : current);
-          setNewConversation(false);
+          setNewConversation(undefined);
           setDraftAgentChoice("");
         }
       } else {
@@ -285,7 +295,7 @@ export function TodoDetail({
   }
 
   async function archiveSession(session: Session) {
-    if (!window.confirm(t("归档这段对话？之后仍可在历史中查看。"))) return;
+    if (!window.confirm(t("归档这段对话？之后仍可在会话列表中查看。"))) return;
     try {
       await rpc("session.archive", { sessionId: session.id });
       await refresh();
@@ -385,8 +395,8 @@ export function TodoDetail({
             </span>
           ) : null}
           {assignee ? (
-            <span className="chip dim">
-              <Avatar name={assignee.name} color={assignee.color} /> {assignee.name}
+            <span className="chip dim" title={t("Todo 默认 Agent")}>
+              <Avatar name={assignee.name} color={assignee.color} /> {t("默认 · {0}", assignee.name)}
             </span>
           ) : null}
           {todo.dueAt ? <span className="chip orange">{t("截止") + " "} {dueLabel(todo.dueAt)}</span> : null}
@@ -421,45 +431,34 @@ export function TodoDetail({
         <button className={`tab${tab === "memory" ? " active" : ""}`} aria-pressed={tab === "memory"} onClick={() => setTab("memory")}>
           {t("记忆") + " "} {memoryCount > 0 ? `· ${memoryCount}` : ""}
         </button>
-        {tab === "sessions" && !historySession && !newConversation ? (
-          <TodoConversationControls
-            agents={bootstrap?.agents ?? []}
-            sessions={sessions}
-            current={activeSession}
-            busy={creating || sending}
-            onViewHistory={setHistorySessionId}
-            onNewSession={openNewConversation}
-            onArchive={archiveSession}
-            onPromoteWorkspace={onSessionProject && activeSession && canPromoteDirectory(activeSession, bootstrap?.home)
-              ? setProjectSession : undefined}
-          />
-        ) : null}
       </div>
 
       <div className={tab === "sessions" ? "detail-body todo-session-body" : "detail-body"}>
+        {tab === "sessions" ? (
+          <TodoConversationControls
+            agents={bootstrap?.agents ?? []}
+            sessions={sessions}
+            current={displayedSession}
+            busy={creating || sending}
+            onSelectSession={selectConversation}
+            onNewSession={openNewConversation}
+            onArchive={archiveSession}
+            onPromoteWorkspace={onSessionProject && displayedSession && !historySession &&
+                canPromoteDirectory(displayedSession, bootstrap?.home) ? setProjectSession : undefined}
+          />
+        ) : null}
         <TodoApprovals todo={todo} />
         {tab === "sessions" ? (
           <>
             {historySession ? (
               <div className="todo-history-banner">
-                <button ref={returnFromHistory} type="button" className="ghost-button" onClick={() => showCurrentConversation(undefined, true)}>
-                  {t("返回当前对话")}
-                </button>
-                <span>{t("历史对话 · {0}", dateTime(historySession.createdAt))}</span>
-                <ConversationIdentity session={historySession} events={events} />
-                {historySession.status !== "archived" ? (
-                  <button type="button" className="ghost-button" onClick={() => showCurrentConversation(historySession.id, true)}>
-                    {t("继续这段对话")}
+                {activeSession ? (
+                  <button ref={returnFromHistory} type="button" className="ghost-button" onClick={() => showCurrentConversation(undefined, true)}>
+                    {t("返回当前对话")}
                   </button>
-                ) : <span>{t("已归档")}</span>}
-                <ConversationFiles key={historySession.id} session={historySession} />
-              </div>
-            ) : null}
-            {newConversation && activeSession ? (
-              <div className="todo-draft-bar">
-                <button type="button" className="ghost-button" onClick={() => showCurrentConversation(undefined, true)}>
-                  {t("返回当前对话")}
-                </button>
+                ) : null}
+                <span>{t("已归档")} · {dateTime(historySession.createdAt)}</span>
+                <ConversationIdentity session={historySession} events={events} />
               </div>
             ) : null}
             <TodoConversation
@@ -474,10 +473,10 @@ export function TodoDetail({
           </>
         ) : null}
 
-        {!historySession && !newConversation && pending && activeSession ? (
-          <ConversationApproval session={activeSession} onApprove={onApprove} />
+        {!historySession && pending && displayedSession ? (
+          <ConversationApproval session={displayedSession} onApprove={onApprove} />
         ) : null}
-        {!historySession && !newConversation && !pending && otherApproval ? (
+        {!pending && otherApproval ? (
           <div className="todo-other-approval">
             <span>{t("另一段对话等待审批")}</span>
             <button type="button" className="ghost-button" onClick={() => showCurrentConversation(otherApproval.id)}>
@@ -522,7 +521,7 @@ export function TodoDetail({
                 <span>{t(quadrantLabel[todo.quadrant])}</span>
                 <span className="k">{t("小组")}</span>
                 <span>{group ? `${group.emoji} ${group.name}` : t("未分配")}</span>
-                <span className="k">{t("执行 Agent")}</span>
+                <span className="k">{t("Todo 默认 Agent")}</span>
                 <span>{assignee?.name ?? lead?.name ?? t("启动时使用默认 Agent")}</span>
                 <span className="k">{t("工作区")}</span>
                 <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("临时工作区")}</span>
@@ -696,7 +695,9 @@ export function TodoDetail({
         ) : null}
         {tab === "sessions" && !historySession ? (
           <ConversationComposer
+            key={newConversation}
             session={displayedSession} draftAgent={draftAgent} availableAgents={bootstrap?.agents ?? []}
+            preferAgentPreset={Boolean(draftAgentChoice)}
             onSelectDraftAgent={setDraftAgentChoice} events={events} connected={connection === "online"}
             submitting={sending || creating} stopping={displayedSession !== undefined && stopping === displayedSession.id}
             draftKey={composerKey}
@@ -1015,7 +1016,7 @@ function EditTodoModal({
         </div>
       </div>
       <div>
-        <div className="field-label" id="edit-todo-assignee-label">{t("执行 Agent")}</div>
+        <div className="field-label" id="edit-todo-assignee-label">{t("Todo 默认 Agent")}</div>
         <ChoiceSelect
           aria-labelledby="edit-todo-assignee-label"
           value={assigneeId}

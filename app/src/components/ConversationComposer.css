@@ -139,6 +139,11 @@
   margin-inline-start: 2px;
 }
 
+.composer-todo-start.primary-button {
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
 .composer-icon-button {
   display: grid;
   flex: none;

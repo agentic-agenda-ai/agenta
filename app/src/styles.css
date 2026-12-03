@@ -1554,6 +1554,35 @@ select {
   overflow: hidden;
 }
 
+.todo-session-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.todo-session-trigger.ghost-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 30px;
+  white-space: nowrap;
+}
+
+.todo-session-trigger > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.todo-session-count {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
 .todo-conversation-controls {
   display: flex;
   align-items: center;
@@ -1581,6 +1610,16 @@ select {
   line-height: 1;
 }
 
+.todo-new-session.choice-select {
+  min-height: 30px;
+  min-width: 0;
+  width: auto;
+  color: var(--text-accent-strong);
+  background: var(--accent-soft);
+  border-color: transparent;
+  font-weight: 600;
+}
+
 .todo-conversation-popover.choice-popover {
   position-area: block-end span-inline-start;
   justify-self: end;
@@ -1603,15 +1642,44 @@ select {
   background: var(--accent-soft);
 }
 
-.todo-conversation-history button {
+.todo-session-list.choice-popover {
+  position-area: block-end span-inline-end;
+  justify-self: start;
+  min-inline-size: 228px;
+  max-inline-size: min(340px, 90vw);
+}
+
+.todo-session-list button {
   padding-block: 7px;
 }
 
-.history-row-meta,
+.todo-session-list button[aria-current="true"] {
+  background: var(--accent-soft);
+}
+
+.todo-session-option {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-weight: 600;
+}
+
+.todo-session-state,
+.todo-session-time,
 .todo-history-banner > span,
 .todo-other-approval > span {
   color: var(--muted);
   font-size: 0.88rem;
+}
+
+.todo-session-state {
+  flex: none;
+  font-weight: 400;
+}
+
+.todo-session-state:is([data-status="starting"], [data-status="running"]) {
+  color: var(--text-accent-strong);
 }
 
 .todo-history-banner,
@@ -1626,10 +1694,6 @@ select {
 .todo-history-banner {
   padding-block-end: 8px;
   border-bottom: 1px solid var(--border);
-}
-
-.todo-history-banner > :last-child {
-  margin-inline-start: auto;
 }
 
 .todo-session-body > .approval-card {
@@ -1666,10 +1730,6 @@ select {
 .todo-empty-conversation h2 {
   font-size: 1.24rem;
   font-weight: 600;
-}
-
-.todo-draft-bar {
-  flex: none;
 }
 
 .compose.todo-composer {

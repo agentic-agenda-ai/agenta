@@ -34,13 +34,13 @@ export function writeChoicePreferences(key: string, value: unknown) {
 export function useAcpConversation(
   session: Session | undefined, agent: Agent | undefined, events: SessionEvent[] | undefined,
   workspaceId: string | undefined, todoId: string | undefined, groupId: string | undefined, connected: boolean,
+  preferAgentPreset: boolean,
 ) {
   const { rpc } = useApp();
   const agentId = session?.agentId ?? agent?.id;
   const runtime = session?.runtime ?? agent?.runtime;
   const supported = runtime === "dsh" || runtime === "antigravity";
   const key = [runtime, agentId, workspaceId, todoId, groupId].map((part) => part ?? "").join(":");
-  const recentKey = `agenta.acp.recent:${runtime}:${agentId}`;
   const projectKey = `agenta.acp.default:${runtime}:${agentId}:${workspaceId}`;
   const [response, setResponse] = useState<{ key: string; catalog: NativeCatalog }>();
   const [draft, setDraft] = useState<{ key: string; choices: Preferences }>();
@@ -56,10 +56,9 @@ export function useAcpConversation(
   }, [events, session?.id]);
   const nativeOptions = session ? reportedOptions ?? [] : catalog?.options ?? [];
   const remembered = useMemo(() => {
-    if (!supported) return {};
-    return (workspaceId && readChoicePreferences<Preferences>(projectKey))
-      || readChoicePreferences<Preferences>(recentKey) || {};
-  }, [supported, workspaceId, projectKey, recentKey]);
+    return supported && workspaceId && !preferAgentPreset
+      ? readChoicePreferences<Preferences>(projectKey) ?? {} : {};
+  }, [supported, workspaceId, projectKey, preferAgentPreset]);
   const explicit = draft?.key === key ? draft.choices : remembered;
   const validChoices = catalog?.modelChoices ?? [];
   const model = !session ? validChoices.some((choice) => choice.id === explicit.model)
@@ -81,15 +80,10 @@ export function useAcpConversation(
     return () => { active = false; };
   }, [supported, session, agentId, connected, key, workspaceId, groupId, todoId, rpc]);
 
-  function remember(next: Preferences) {
-    setDraft({ key, choices: next });
-    writeChoicePreferences(recentKey, next);
-  }
-
   async function chooseModel(modelId: string) {
     if (pending) return;
     if (!session) {
-      remember({ model: modelId, options: choices });
+      setDraft({ key, choices: { model: modelId, options: choices } });
     } else {
       setPending(true);
       try {
@@ -100,7 +94,6 @@ export function useAcpConversation(
         } else {
           await rpc("session.configureAcpModel", { sessionId: session.id, modelId });
         }
-        writeChoicePreferences(recentKey, { model: modelId, options: choices });
       } catch { /* The RPC client displays the error. */ }
       finally { setPending(false); }
     }
@@ -110,12 +103,11 @@ export function useAcpConversation(
     if (pending) return;
     const next = [...choices.filter((choice) => choice.configId !== configId), { configId, value }];
     if (!session) {
-      remember({ model, options: next });
+      setDraft({ key, choices: { model, options: next } });
     } else {
       setPending(true);
       try {
         await rpc("session.configureAcpOption", { sessionId: session.id, configId, value });
-        writeChoicePreferences(recentKey, { model: session.model, options: next });
       } catch { /* The RPC client displays the error. */ }
       finally { setPending(false); }
     }
@@ -123,6 +115,7 @@ export function useAcpConversation(
 
   return {
     catalog, model, choices, nativeOptions, pending, chooseModel, chooseOption,
+    resetDraft: () => setDraft(undefined),
     saveProjectDefault: (modelId: string | undefined) => writeChoicePreferences(projectKey, { model: modelId, options: choices }),
   };
 }

@@ -13,7 +13,8 @@ export function reasoningName(value: string) {
   return t(labels[value] ?? value);
 }
 
-export function useCodexComposer(session: Session | undefined, agent: Agent | undefined, models: ModelInfo[], workspaceId?: string) {
+export function useCodexComposer(session: Session | undefined, agent: Agent | undefined, models: ModelInfo[],
+  workspaceId: string | undefined, preferAgentPreset: boolean) {
   const { rpc } = useApp();
   const scope = session?.workspaceId ?? workspaceId;
   const agentId = session?.agentId ?? agent?.id;
@@ -25,11 +26,11 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const [saving, setSaving] = useState(false);
   const lock = useRef(false);
   const current = saved && session && saved.id === session.id && saved.updatedAt >= session.updatedAt ? saved : session;
-  const remembered = (scope && readChoicePreferences<CodexTurnOptions>(projectKey))
-    || readChoicePreferences<CodexTurnOptions>(recentKey);
+  const remembered = !preferAgentPreset && scope ? readChoicePreferences<CodexTurnOptions>(projectKey) : undefined;
   const defaultModel = models.find((model) => model.id === remembered?.model);
-  const rememberedPermission = remembered?.permissionMode === "on-request" || remembered?.permissionMode === "never"
-    ? remembered.permissionMode : undefined;
+  const permissionPreference = (remembered ?? (!preferAgentPreset ? readChoicePreferences<CodexTurnOptions>(recentKey) : undefined))?.permissionMode;
+  const rememberedPermission = permissionPreference === "on-request" || permissionPreference === "never"
+    ? permissionPreference : undefined;
   const options = (current ? current.codexOptions : draft?.key === draftKey ? draft.options
     : defaultModel ? {
       model: defaultModel.id, fast: defaultModel.codexFast ? remembered?.fast : undefined,
@@ -37,27 +38,18 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
       permissionMode: rememberedPermission,
     } : rememberedPermission ? { permissionMode: rememberedPermission } : undefined) ?? {};
 
-  function remember(next: CodexTurnOptions) {
-    const prev = readChoicePreferences<CodexTurnOptions>(recentKey);
-    const model = next.model ?? prev?.model;
-    const reasoningEffort = next.reasoningEffort ?? prev?.reasoningEffort;
-    const fast = next.fast ?? prev?.fast;
-    const permissionMode = next.permissionMode ?? prev?.permissionMode;
-    writeChoicePreferences(recentKey, { model, reasoningEffort, fast, permissionMode });
-  }
-
   async function update(next: CodexTurnOptions) {
     if (lock.current) return false;
     if (!session) {
       setDraft({ key: draftKey, options: next });
-      if (next.model || next.reasoningEffort || next.fast !== undefined || next.permissionMode) remember(next);
+      if (next.permissionMode) writeChoicePreferences(recentKey, { permissionMode: next.permissionMode });
       return true;
     }
     lock.current = true;
     setSaving(true);
     try {
       setSaved(await rpc<Session>("session.configureCodex", { sessionId: session.id, options: next }));
-      if (next.model || next.reasoningEffort || next.fast !== undefined || next.permissionMode) remember(next);
+      if (next.permissionMode) writeChoicePreferences(recentKey, { permissionMode: next.permissionMode });
       return true;
     } catch {
       return false;
@@ -84,6 +76,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
 
   return {
     options, saving, update, chooseModel,
+    resetDraft: () => setDraft(undefined),
     saveProjectDefault: (model: string) => writeChoicePreferences(projectKey, { ...options, model, planMode: undefined }),
   };
 }

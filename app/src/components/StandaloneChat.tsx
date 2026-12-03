@@ -194,7 +194,9 @@ export default function StandaloneChat({
         {session?.pendingApproval ? <ConversationApproval session={session} busy={approving} onApprove={approve} /> : null}
         {!session && !workspaceAllowed ? <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p> : null}
         <ConversationComposer
+          key={session ? undefined : agentChoice}
           session={session} draftAgent={agent} availableAgents={agents} onSelectDraftAgent={setAgentChoice}
+          preferAgentPreset={Boolean(agentChoice)}
           events={events} connected={online} submitting={sending} stopping={stopping}
           draftKey={session ? conversationDraftKey("session", session.id) : conversationDraftKey("standalone", workspaceId ?? groupId)}
           draftPatch={actions.draftPatch}
