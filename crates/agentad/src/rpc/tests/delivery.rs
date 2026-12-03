@@ -26,6 +26,7 @@ async fn todo_with_lark_source(state: &AppState) -> Todo {
 }
 
 async fn pending_reply(state: &AppState, todo: &Todo, session: &Session) -> PendingAction {
+    assert_eq!(session.todo_id.as_deref(), Some(todo.id.as_str()));
     crate::agent_tools::request_approval(
         state,
         agenta_protocol::RequestApprovalParams {
@@ -259,6 +260,30 @@ async fn enqueue_notification(state: &AppState, key: &str) -> serde_json::Value 
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn delivery_rpc_cannot_create_unapproved_external_messages() {
+    let state = fixture().await;
+    for destination in ["lark", "github"] {
+        let error = dispatch(
+            &state,
+            "delivery.enqueue",
+            Some(json!({
+                "destination": destination,
+                "kind": "unapproved",
+                "target": "test-only",
+                "payload": {"body": "test"},
+                "idempotencyKey": "unapproved",
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("已批准"));
+    }
+    assert!(agenta_core::outbox::list(&state.store, 10).await.unwrap().is_empty());
+    cleanup(state).await;
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@ use agenta_node::WorktreeManager;
 use agenta_runtime::RuntimeManager;
 use tokio::sync::{broadcast, mpsc};
 
+mod always_on;
 mod delegation;
 mod delivery;
 mod pr;

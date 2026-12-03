@@ -187,25 +187,38 @@ pub async fn link(state: &AppState, todo: &mut Todo, link: PullRequestLink) -> R
 /// a crash cannot deliver the same change twice.
 async fn apply(
     state: &AppState,
-    mut todo: Todo,
-    index: usize,
+    todo_id: &str,
+    repo: &str,
+    number: u64,
     snapshot: Snapshot,
-    now: DateTime<Utc>,
 ) -> Result<bool> {
-    let previous = todo.pull_requests[index].clone();
-    if !snapshot.differs_from(&previous) {
+    // Todo edits and earlier PR observations may have landed during the poll.
+    let _update = state.session_updates.lock().await;
+    let Some(mut todo) = state
+        .store
+        .get_todo(todo_id)
+        .await?
+        .filter(|todo| todo.status.is_open())
+    else {
+        return Ok(false);
+    };
+    let Some(link) = todo.pull_requests.iter_mut().find(|link| {
+        link.repo == repo && link.number == number && link.state == PullRequestState::Open
+    }) else {
+        return Ok(false);
+    };
+    if !snapshot.differs_from(link) {
         return Ok(false);
     }
-    let prompt = prompt_for(&snapshot, &previous);
-    let mut updated = previous.clone();
-    updated.state = snapshot.state;
-    updated.review = snapshot.review;
-    updated.failing_checks = snapshot.failing_checks.clone();
-    if let Some(url) = snapshot.url.clone() {
-        updated.url = url;
+    let prompt = prompt_for(&snapshot, link);
+    let now = Utc::now();
+    link.state = snapshot.state;
+    link.review = snapshot.review;
+    link.failing_checks = snapshot.failing_checks;
+    if let Some(url) = snapshot.url {
+        link.url = url;
     }
-    updated.updated_at = now;
-    todo.pull_requests[index] = updated.clone();
+    link.updated_at = now;
     todo.updated_at = now;
 
     let session = state
@@ -219,13 +232,7 @@ async fn apply(
     let mut conn = state.store.pool().begin_with("BEGIN IMMEDIATE").await?;
     Store::save_todo_on(&mut conn, &todo).await?;
     if let (Some(prompt), Some(session)) = (prompt.as_deref(), session.as_ref()) {
-        let key = format!(
-            "pr:{}:{}#{}:{}",
-            todo.id,
-            updated.repo,
-            updated.number,
-            now.timestamp_millis()
-        );
+        let key = format!("pr:{todo_id}:{repo}#{number}:{}", now.timestamp_millis());
         automation::enqueue_on(
             &mut conn,
             &key,
@@ -241,25 +248,23 @@ async fn apply(
         .await?;
     }
     conn.commit().await?;
-    state.broadcast(ServerEvent::TodoUpserted {
-        todo: todo.clone(),
-    });
+    state.broadcast(ServerEvent::TodoUpserted { todo });
     Ok(true)
-}
-
-#[cfg(test)]
-pub async fn apply_for_test(
-    state: &AppState,
-    todo: Todo,
-    index: usize,
-    snapshot: Snapshot,
-    now: DateTime<Utc>,
-) -> Result<bool> {
-    apply(state, todo, index, snapshot, now).await
 }
 
 /// Poll every linked open PR, at most once per `POLL_SECONDS`.
 pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<()> {
+    tick_with_view(state, now, view).await
+}
+
+pub(crate) async fn tick_with_view<F>(
+    state: &AppState,
+    now: DateTime<Utc>,
+    mut observe: impl FnMut(String, u64) -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<Snapshot>>,
+{
     let last = state.store.kv_get(LAST_POLL_KEY).await?;
     let due = last
         .as_deref()
@@ -268,21 +273,17 @@ pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<()> {
     if !due {
         return Ok(());
     }
-    let targets: Vec<(Todo, usize)> = state
+    let targets: Vec<_> = state
         .store
         .list_todos()
         .await?
         .into_iter()
         .filter(|todo| todo.status.is_open())
         .flat_map(|todo| {
-            let indexes: Vec<usize> = todo
-                .pull_requests
-                .iter()
-                .enumerate()
-                .filter(|(_, link)| link.state == PullRequestState::Open)
-                .map(|(index, _)| index)
-                .collect();
-            indexes.into_iter().map(move |index| (todo.clone(), index))
+            todo.pull_requests
+                .into_iter()
+                .filter(|link| link.state == PullRequestState::Open)
+                .map(move |link| (todo.id.clone(), link.repo, link.number))
         })
         .take(MAX_PRS)
         .collect();
@@ -292,18 +293,16 @@ pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<()> {
     state.store.kv_set(LAST_POLL_KEY, &now.to_rfc3339()).await?;
 
     let mut changed = 0usize;
-    for (todo, index) in targets {
-        let link = todo.pull_requests[index].clone();
-        match view(&link).await {
-            Ok(snapshot) => {
-                let _update = state.session_updates.lock().await;
-                match apply(state, todo.clone(), index, snapshot, Utc::now()).await {
-                    Ok(applied) => changed += usize::from(applied),
-                    Err(error) => tracing::warn!(%error, todo = %todo.id, "could not record pull request change"),
+    for (todo_id, repo, number) in targets {
+        match observe(repo.clone(), number).await {
+            Ok(snapshot) => match apply(state, &todo_id, &repo, number, snapshot).await {
+                Ok(applied) => changed += usize::from(applied),
+                Err(error) => {
+                    tracing::warn!(%error, todo = %todo_id, "could not record pull request change")
                 }
-            }
+            },
             Err(error) => {
-                tracing::debug!(%error, repo = %link.repo, number = link.number, "pull request poll skipped")
+                tracing::debug!(%error, %repo, number, "pull request poll skipped")
             }
         }
     }
@@ -313,16 +312,16 @@ pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
-async fn view(link: &PullRequestLink) -> Result<Snapshot> {
+async fn view(repo: String, number: u64) -> Result<Snapshot> {
     let output = tokio::time::timeout(
         GH_TIMEOUT,
         Command::new("gh")
             .args([
                 "pr",
                 "view",
-                &link.number.to_string(),
+                &number.to_string(),
                 "--repo",
-                &link.repo,
+                &repo,
                 "--json",
                 "state,reviewDecision,statusCheckRollup,url,title",
             ])

@@ -1,5 +1,6 @@
 use crate::{conversation_queue, rpc, state::AppState};
 use agenta_core::{
+    actions,
     automation::{self, Event},
     routines::{self, Changes},
 };
@@ -13,6 +14,10 @@ use std::time::Duration as StdDuration;
 use tokio::sync::watch;
 
 const MAX_DELIVERY_ATTEMPTS: u32 = 3;
+const INTERRUPTED_DISPATCH_REASON: &str = "后台任务提交时守护进程中断，请核对会话后继续";
+const UNCONFIRMED_DISPATCH_REASON: &str = "后台运行的交付结果未能确认，请核对会话";
+// The legacy, unattributed reason in service::recover_active_sessions.
+const RESTART_REASON: &str = "agentad 重启，会话已中断，需要继续";
 
 struct Limits {
     concurrent: i64,
@@ -44,10 +49,8 @@ struct Start {
     #[serde(default)]
     followup: bool,
     prompt: Option<String>,
-    /// The session that asked for this run, when it is not a routine. An
-    /// approval outcome must go back to the Agent that requested it.
-    #[serde(default)]
     session_id: Option<String>,
+    routine_id: Option<String>,
 }
 
 fn broadcast(state: &AppState, changes: Changes) {
@@ -73,13 +76,7 @@ async fn finish(state: &AppState, event: &Event, problem: Option<&str>, pause: b
 pub(crate) async fn recover(state: &AppState) -> Result<()> {
     let _update = state.session_updates.lock().await;
     for event in automation::recover(&state.store).await? {
-        finish(
-            state,
-            &event,
-            Some("后台任务提交时守护进程中断，请核对会话后继续"),
-            true,
-        )
-        .await?;
+        finish(state, &event, Some(INTERRUPTED_DISPATCH_REASON), true).await?;
     }
     Ok(())
 }
@@ -132,13 +129,7 @@ async fn tick(state: &AppState) -> Result<()> {
     // A storage failure after a provider handoff needs the same treatment as a crash.
     // This single worker finishes delivery before the next tick can start.
     for event in automation::unconfirmed_dispatches(&state.store).await? {
-        finish(
-            state,
-            &event,
-            Some("后台运行的交付结果未能确认，请核对会话"),
-            true,
-        )
-        .await?;
+        finish(state, &event, Some(UNCONFIRMED_DISPATCH_REASON), true).await?;
     }
     let now = Utc::now();
     broadcast(state, routines::tick(&state.store, now).await?);
@@ -181,35 +172,81 @@ async fn next_event(state: &AppState, limits: &Limits) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(test)]
+pub(crate) async fn deliver_next_for_test(state: &AppState) -> Result<bool> {
+    next_event(
+        state,
+        &Limits {
+            concurrent: i64::MAX,
+            daily: i64::MAX,
+            per_todo: i64::MAX,
+        },
+    )
+    .await
+}
+
 async fn wait_for_capacity(state: &AppState, event: &Event) -> Result<()> {
     automation::defer(&state.store, event, Utc::now() + Duration::seconds(5), None).await
 }
 
 async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     let request: Start = serde_json::from_value(event.payload.clone())?;
+    let Some(todo) = state.store.get_todo(&request.todo_id).await? else {
+        return finish(state, event, None, false).await;
+    };
+    // The durable trigger key identifies approval outcomes independently of
+    // their address. Only an approval can call back after its Todo closes.
+    let approval_outcome = event.key.starts_with("approval:");
+    if !todo.status.is_open() && !approval_outcome {
+        return finish(state, event, None, false).await;
+    }
     if request.followup
         && request
             .prompt
             .as_deref()
             .is_none_or(|p| p.trim().is_empty())
     {
-        anyhow::bail!("缺少定时跟进内容");
+        anyhow::bail!("缺少后台跟进内容");
     }
-    let Some(todo) = state.store.get_todo(&request.todo_id).await? else {
-        return finish(state, event, None, false).await;
+    let addressed_session = match (&request.session_id, &request.routine_id) {
+        (Some(id), _) => Some(id.clone()),
+        (None, Some(id)) => {
+            // Older queued occurrences stored only the routine ID.
+            let Some(routine) = routines::find(&state.store, id).await? else {
+                return finish(state, event, Some("定时任务已不可用，跟进未送达"), false).await;
+            };
+            routine.origin_session_id
+        }
+        (None, None) => None,
     };
-    // An approval outcome must reach the Agent even when the approved action
-    // closed the Todo; a routine follow-up on a closed Todo must not start.
-    let outcome_reply = request.session_id.is_some();
-    if !todo.status.is_open() && !outcome_reply {
-        return finish(state, event, None, false).await;
-    }
+    let callback = if approval_outcome {
+        "审批结果"
+    } else if event.key.starts_with("pr:") {
+        "PR 状态更新"
+    } else {
+        "定时跟进"
+    };
     let sessions = state.store.sessions_for_todo(&todo.id).await?;
+    let previous = sessions.iter().find(|s| {
+        !matches!(s.status, SessionStatus::Archived | SessionStatus::Completed)
+            && addressed_session.as_ref().is_none_or(|id| s.id == *id)
+    });
+    if (addressed_session.is_some() && previous.is_none())
+        || (approval_outcome && addressed_session.is_none())
+    {
+        return finish(
+            state,
+            event,
+            Some(&format!("原会话已不可用，{callback}未送达")),
+            false,
+        )
+        .await;
+    }
     if !request.followup && !sessions.is_empty() {
         // A person already started this Todo while its launch was queued.
         return finish(state, event, None, false).await;
     }
-    if matches!(todo.status, TodoStatus::NeedsMe | TodoStatus::Blocked)
+    if todo.status == TodoStatus::Blocked
         || sessions.iter().any(|s| {
             matches!(
                 s.status,
@@ -219,18 +256,40 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     {
         return wait_for_capacity(state, event).await;
     }
-    // An addressed run (an approval outcome) must never fall back to another
-    // conversation: the result belongs to the Agent that asked for it.
-    let previous = match request.session_id.as_deref() {
-        Some(id) => sessions.iter().find(|s| {
-            s.id == id && !matches!(s.status, SessionStatus::Archived | SessionStatus::Completed)
-        }),
-        None => sessions
-            .iter()
-            .find(|s| !matches!(s.status, SessionStatus::Archived | SessionStatus::Completed)),
-    };
-    if request.session_id.is_some() && previous.is_none() {
-        return finish(state, event, Some("原会话已不可用，审批结果未送达"), false).await;
+    if todo.status == TodoStatus::NeedsMe {
+        let reason = todo.needs_me_reason.as_deref();
+        let recovery_hold = matches!(
+            reason,
+            Some(INTERRUPTED_DISPATCH_REASON | UNCONFIRMED_DISPATCH_REASON | RESTART_REASON)
+        );
+        let Some(session) = previous.filter(|_| approval_outcome && recovery_hold) else {
+            return wait_for_capacity(state, event).await;
+        };
+        // Session recovery may have replaced an unrelated hold. Only a
+        // recorded handoff failure for this exact session and Todo state
+        // proves that the current hold came from its interrupted dispatch.
+        if reason != Some(INTERRUPTED_DISPATCH_REASON)
+            || !routines::dispatch_set_needs_me(&state.store, &todo, &session.id).await?
+        {
+            let problem = "无法确认「需要我」来自原会话的中断，审批结果未送达，请手动继续";
+            tracing::warn!(key = %event.key, %problem);
+            return finish(state, event, Some(problem), false).await;
+        }
+        if !actions::pending_for_todo(&state.store, &todo.id)
+            .await?
+            .is_empty()
+        {
+            return wait_for_capacity(state, event).await;
+        }
+        for session in &sessions {
+            if state
+                .runtime_manager
+                .has_pending_approval(&session.id)
+                .await
+            {
+                return wait_for_capacity(state, event).await;
+            }
+        }
     }
     if let Some(s) = previous {
         let live = state.runtime_manager.is_running(&s.id).await;
@@ -241,12 +300,12 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
         // still receive it (the runtime resumes or restarts). A scheduled
         // follow-up needs the original turn to be intact.
         let deliverable = s.status == SessionStatus::WaitingInput
-            || (outcome_reply && s.status == SessionStatus::Interrupted);
+            || (approval_outcome && s.status == SessionStatus::Interrupted);
         if !deliverable {
             return finish(
                 state,
                 event,
-                Some("原会话已中断或失败，请核对后继续定时跟进"),
+                Some(&format!("原会话已中断或失败，{callback}未送达，请手动继续")),
                 false,
             )
             .await;

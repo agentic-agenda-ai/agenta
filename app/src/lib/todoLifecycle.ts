@@ -1,0 +1,91 @@
+import type { PendingAction, Routine, Session, Todo } from "../protocol";
+
+export type TodoNextStep =
+  | { kind: "approval"; title: string; sessionId?: string; actionId?: string }
+  | { kind: "review"; title: string; actionId: string }
+  | { kind: "attention"; reason: string | null }
+  | { kind: "running"; sessionId: string }
+  | { kind: "followup"; at: string; timezone: string; prompt: string }
+  | { kind: "continue" };
+
+export type TodoAttention = "approval" | "review" | "attention";
+
+export const todoStepLabel: Record<Exclude<TodoNextStep["kind"], "followup">, string> = {
+  approval: "待审批",
+  review: "待验收",
+  attention: "待处理",
+  running: "Agent 执行中",
+  continue: "等待下一步",
+};
+
+export function todoAttention(step: TodoNextStep | undefined): TodoAttention | undefined {
+  if (step?.kind === "approval" || step?.kind === "review" || step?.kind === "attention") return step.kind;
+}
+
+export function todoDueByEndOfDay(todo: Pick<Todo, "status" | "dueAt">, now = new Date()): boolean {
+  if (!todo.dueAt || todo.status === "done" || todo.status === "archived") return false;
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  return Date.parse(todo.dueAt) < tomorrow.getTime();
+}
+
+export function todoNextSteps(
+  todos: Todo[],
+  sessions: Session[],
+  runtimeApprovals: ReadonlyMap<string, Session>,
+  actions: PendingAction[],
+  routines: Routine[],
+): Map<string, TodoNextStep> {
+  const approvals = new Map<string, PendingAction>();
+  const reviews = new Map<string, PendingAction>();
+  const followups = new Map<string, Routine & { nextRunAt: string }>();
+  const running = new Map<string, Session>();
+  for (const action of actions) {
+    if (!action.todoId || action.status !== "pending") continue;
+    const target = action.action.kind === "todoComplete" ? reviews : approvals;
+    const previous = target.get(action.todoId);
+    if (!previous || Date.parse(action.createdAt) < Date.parse(previous.createdAt)) {
+      target.set(action.todoId, action);
+    }
+  }
+  for (const routine of routines) {
+    if (!routine.todoId || !routine.enabled || !routine.nextRunAt) continue;
+    const previous = followups.get(routine.todoId);
+    if (!previous || Date.parse(routine.nextRunAt) < Date.parse(previous.nextRunAt)) {
+      followups.set(routine.todoId, { ...routine, nextRunAt: routine.nextRunAt });
+    }
+  }
+  for (const session of sessions) {
+    if (!session.todoId || (session.status !== "starting" && session.status !== "running")) continue;
+    const previous = running.get(session.todoId);
+    if (!previous || Date.parse(session.updatedAt) > Date.parse(previous.updatedAt)) {
+      running.set(session.todoId, session);
+    }
+  }
+
+  const steps = new Map<string, TodoNextStep>();
+  for (const todo of todos) {
+    const runtime = runtimeApprovals.get(todo.id);
+    const approval = approvals.get(todo.id);
+    const review = reviews.get(todo.id);
+    const executing = running.get(todo.id);
+    const scheduled = followups.get(todo.id);
+    if (runtime?.pendingApproval) {
+      steps.set(todo.id, { kind: "approval", title: runtime.pendingApproval.title, sessionId: runtime.id });
+    } else if (todo.status === "done" || todo.status === "archived") {
+      continue;
+    } else if (approval) {
+      steps.set(todo.id, { kind: "approval", title: approval.title, actionId: approval.id });
+    } else if (review) {
+      steps.set(todo.id, { kind: "review", title: review.title, actionId: review.id });
+    } else if (todo.status === "needs_me" || todo.status === "blocked") {
+      steps.set(todo.id, { kind: "attention", reason: todo.needsMeReason });
+    } else if (executing) {
+      steps.set(todo.id, { kind: "running", sessionId: executing.id });
+    } else if (scheduled) {
+      steps.set(todo.id, { kind: "followup", at: scheduled.nextRunAt, timezone: scheduled.timezone, prompt: scheduled.prompt });
+    } else if (todo.status === "in_progress") {
+      steps.set(todo.id, { kind: "continue" });
+    }
+  }
+  return steps;
+}

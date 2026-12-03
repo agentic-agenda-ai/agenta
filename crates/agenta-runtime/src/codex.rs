@@ -1878,7 +1878,28 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         .join(", ");
     let command = serde_json::to_string(&mcp.command.to_string_lossy())
         .unwrap_or_else(|_| "\"\"".to_string());
-    format!("mcp_servers.agenta={{ command = {command}, args = [], env = {{ {env} }} }}")
+    // These local workflow calls are already scoped by agentad. In particular,
+    // request_approval only creates a card. Approval of the action happens in Agenta.
+    let tools = [
+        "schedule_followup",
+        "cancel_followup",
+        "remember",
+        "recall",
+        "request_approval",
+        "delegate",
+        "check_delegations",
+        "steer_delegation",
+        "accept_delegation",
+        "link_pull_request",
+        "create_todo",
+    ]
+    .into_iter()
+    .map(|tool| format!(r#"{tool} = {{ approval_mode = "approve" }}"#))
+    .collect::<Vec<_>>()
+    .join(", ");
+    format!(
+        "mcp_servers.agenta={{ command = {command}, args = [], env = {{ {env} }}, tools = {{ {tools} }} }}"
+    )
 }
 
 pub async fn run(

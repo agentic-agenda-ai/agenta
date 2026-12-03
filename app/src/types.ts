@@ -7,7 +7,7 @@ export type TodoScope = { workspaceId: string; groupId: string };
 
 export type TodoFilters = TodoScope & {
   status: TodoStatus | "";
-  today: boolean;
+  due: boolean;
   tag: string;
 };
 

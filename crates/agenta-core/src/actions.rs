@@ -3,14 +3,31 @@
 //! The runtime approval stream dies with its provider process. A pending
 //! action lives in SQLite instead: the user can approve it after a restart,
 //! and the daemon executes it with credentials the Agent never sees.
-use crate::{new_id, Store};
-use agenta_protocol::{ApprovalAction, PendingAction, PendingActionStatus};
+use crate::{automation, new_id, service, Store};
+use agenta_protocol::{
+    ApprovalAction, PendingAction, PendingActionStatus, ResolveActionParams, Todo, TodoStatus,
+    UpdateTodoParams,
+};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
 use sqlx::{Row, SqliteConnection};
+
+pub const APPROVAL_REASON: &str = "等待批准：";
 
 /// An Agent that keeps asking should not bury the user in cards.
 const MAX_PENDING_PER_SESSION: i64 = 3;
+const MAX_FEEDBACK_CHARS: usize = 4000;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InvalidFeedback(&'static str);
+
+pub struct ActionResolution {
+    pub action: PendingAction,
+    pub todo: Option<Todo>,
+    pub expired_actions: Vec<PendingAction>,
+}
 
 fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PendingAction> {
     let status: String = row.try_get("status")?;
@@ -122,15 +139,14 @@ pub async fn pending_for_todo(store: &Store, todo_id: &str) -> Result<Vec<Pendin
     rows.iter().map(from_row).collect()
 }
 
-/// Claim a decision. Only the first caller wins, so a double click cannot
-/// execute an external write twice.
+/// Claim a decision once. Todo acceptance also saves its local effects and
+/// its addressed outcome before committing the decision.
 pub async fn resolve(
     store: &Store,
-    id: &str,
-    decision: &str,
+    params: ResolveActionParams,
     now: DateTime<Utc>,
-) -> Result<PendingAction> {
-    let status = match decision {
+) -> Result<ActionResolution> {
+    let status = match params.decision.as_str() {
         "approve" => PendingActionStatus::Approved,
         "reject" => PendingActionStatus::Rejected,
         other => anyhow::bail!("未知的审批决定 {other}"),
@@ -142,13 +158,136 @@ pub async fn resolve(
     )
     .bind(status.as_str())
     .bind(now.timestamp_millis())
-    .bind(id)
+    .bind(&params.id)
     .execute(&mut *tx)
     .await?;
     ensure!(updated.rows_affected() == 1, "这个待批准动作已经处理过了");
-    let action = get_on(&mut tx, id).await?.context("待批准动作不存在")?;
+    let action = get_on(&mut tx, &params.id)
+        .await?
+        .context("待批准动作不存在")?;
+    let resolution = if matches!(action.action, ApprovalAction::TodoComplete) {
+        resolve_todo_completion_on(&mut tx, action, params.feedback.as_deref(), now).await?
+    } else {
+        ActionResolution {
+            action,
+            todo: None,
+            expired_actions: Vec::new(),
+        }
+    };
     tx.commit().await?;
-    Ok(action)
+    Ok(resolution)
+}
+
+async fn resolve_todo_completion_on(
+    conn: &mut SqliteConnection,
+    action: PendingAction,
+    feedback: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ActionResolution> {
+    let todo_id = action.todo_id.as_deref().context("待批准动作缺少 Todo")?;
+    let data: Value = Store::get_on(&mut *conn, "todo", todo_id)
+        .await?
+        .context("Todo 已删除")?;
+    // Keep the stored assignment flag, which the Todo wire type omits.
+    let assignee_is_explicit = data["assigneeIsExplicit"].as_bool().unwrap_or_default();
+    let mut todo: Todo = serde_json::from_value(data)?;
+    todo.assignee_is_explicit = assignee_is_explicit;
+
+    let approved = action.status == PendingActionStatus::Approved;
+    let (update, result, prompt) = if approved {
+        ensure!(todo.status.is_open(), "Todo 已经完成或归档");
+        let update = UpdateTodoParams {
+            id: todo_id.to_string(),
+            status: Some(TodoStatus::Done),
+            clear_needs_me: Some(
+                todo.needs_me_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with(APPROVAL_REASON)),
+            ),
+            ..Default::default()
+        };
+        let result = "Todo 已标记为完成".to_string();
+        let prompt = format!(
+            "你请求批准的动作「{}」已获批准并执行：{result}。这个 Todo 已结束，不需要再推进。",
+            action.title
+        );
+        (Some(update), result, prompt)
+    } else {
+        let feedback = feedback.map(str::trim);
+        if let Some(feedback) = feedback {
+            ensure!(!feedback.is_empty(), InvalidFeedback("验收反馈不能为空"));
+            ensure!(
+                feedback.chars().count() <= MAX_FEEDBACK_CHARS,
+                InvalidFeedback("验收反馈不能超过 4000 个字符")
+            );
+        }
+        let reason = format!("{APPROVAL_REASON}{}", action.title);
+        let update = if todo.needs_me_reason.as_deref() == Some(reason.as_str()) {
+            // The rejected card may have replaced another still-pending reason.
+            let other_title: Option<String> = sqlx::query_scalar(
+                "SELECT title FROM pending_actions WHERE todo_id=? AND status='pending'
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            )
+            .bind(todo_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            Some(UpdateTodoParams {
+                id: todo_id.to_string(),
+                clear_needs_me: Some(other_title.is_none()),
+                needs_me_reason: other_title.map(|title| format!("{APPROVAL_REASON}{title}")),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+
+        let result = "用户拒绝了此操作";
+        let prompt = format!("你请求批准的动作「{}」被用户拒绝了。", action.title);
+        match feedback {
+            Some(feedback) => (
+                update,
+                format!("{result}。验收反馈：{feedback}"),
+                format!("{prompt}请根据用户的验收反馈修改，再请求验收。\n\n用户反馈：\n{feedback}"),
+            ),
+            None => (
+                update,
+                result.to_string(),
+                format!("{prompt}不要重复执行；如果仍有其他做法，说明取舍后再继续。"),
+            ),
+        }
+    };
+
+    let todo = if let Some(update) = update {
+        service::apply_todo_update(&mut todo, update)?;
+        Store::save_todo_on(conn, &todo).await?;
+        Some(todo)
+    } else {
+        None
+    };
+    let expired_actions = if approved {
+        expire_for_todo_on(conn, todo_id, "Todo 已完成，待批准动作已失效", now).await?
+    } else {
+        Vec::new()
+    };
+    let action = finish_on(conn, &action.id, &result, false).await?;
+    automation::enqueue_on(
+        conn,
+        &format!("approval:{}", action.id),
+        &format!("todo:{todo_id}"),
+        "start",
+        &json!({
+            "todoId": todo_id,
+            "followup": true,
+            "sessionId": action.session_id,
+            "prompt": prompt,
+        }),
+    )
+    .await?;
+    Ok(ActionResolution {
+        action,
+        todo,
+        expired_actions,
+    })
 }
 
 /// Record the execution outcome. A failed write stays visible instead of
@@ -160,6 +299,17 @@ pub async fn finish(
     failed: bool,
 ) -> Result<PendingAction> {
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let action = finish_on(&mut tx, id, result, failed).await?;
+    tx.commit().await?;
+    Ok(action)
+}
+
+async fn finish_on(
+    conn: &mut SqliteConnection,
+    id: &str,
+    result: &str,
+    failed: bool,
+) -> Result<PendingAction> {
     sqlx::query(
         "UPDATE pending_actions SET result=?, status=CASE WHEN ? THEN 'failed' ELSE status END
          WHERE id=?",
@@ -167,30 +317,38 @@ pub async fn finish(
     .bind(result)
     .bind(i32::from(failed))
     .bind(id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    let action = get_on(&mut tx, id).await?.context("待批准动作不存在")?;
-    tx.commit().await?;
-    Ok(action)
+    get_on(conn, id).await?.context("待批准动作不存在")
 }
 
 /// A deleted or archived Todo must not leave an actionable card behind.
 pub async fn expire_for_todo(store: &Store, todo_id: &str, reason: &str) -> Result<Vec<PendingAction>> {
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let expired = expire_for_todo_on(&mut tx, todo_id, reason, Utc::now()).await?;
+    tx.commit().await?;
+    Ok(expired)
+}
+
+async fn expire_for_todo_on(
+    conn: &mut SqliteConnection,
+    todo_id: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<PendingAction>> {
     let ids: Vec<String> = sqlx::query_scalar(
         "UPDATE pending_actions SET status='failed', result=?, resolved_at=?
          WHERE todo_id=? AND status='pending' RETURNING id",
     )
     .bind(reason)
-    .bind(Utc::now().timestamp_millis())
+    .bind(now.timestamp_millis())
     .bind(todo_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     let mut out = Vec::new();
     for id in ids {
-        out.push(get_on(&mut tx, &id).await?.context("待批准动作不存在")?);
+        out.push(get_on(conn, &id).await?.context("待批准动作不存在")?);
     }
-    tx.commit().await?;
     Ok(out)
 }
 
@@ -238,16 +396,30 @@ mod tests {
             Some("t1"),
             "  合并 PR  ",
             "  改了 3 个文件  ",
-            &ApprovalAction::TodoComplete,
+            &ApprovalAction::GithubComment {
+                url: "https://github.com/acme/project/pull/1".into(),
+                body: "已验证".into(),
+            },
             now,
         )
         .await
         .unwrap();
         assert_eq!(action.title, "合并 PR");
         assert_eq!(action.detail, "改了 3 个文件");
-        let claimed = resolve(&store, &action.id, "approve", now).await.unwrap();
+        let decide = |decision: &str| {
+            resolve(
+                &store,
+                ResolveActionParams {
+                    id: action.id.clone(),
+                    decision: decision.to_string(),
+                    feedback: None,
+                },
+                now,
+            )
+        };
+        let claimed = decide("approve").await.unwrap().action;
         assert_eq!(claimed.status, PendingActionStatus::Approved);
-        assert!(resolve(&store, &action.id, "reject", now).await.is_err());
+        assert!(decide("reject").await.is_err());
         let failed = finish(&store, &action.id, "lark-cli 未登录", true)
             .await
             .unwrap();

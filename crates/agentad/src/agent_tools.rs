@@ -7,6 +7,7 @@ use crate::{
     rpc::{conflict, internal, invalid_params, not_found},
     state::AppState,
 };
+use agenta_core::actions::APPROVAL_REASON;
 use agenta_core::{actions, automation, memory, routines, service};
 use agenta_protocol::{
     AcceptDelegationParams, Agent, ApprovalAction, CancelFollowupParams, CheckDelegationsParams,
@@ -21,8 +22,6 @@ use agenta_protocol::{
 };
 use chrono::{Duration, Utc};
 use serde_json::json;
-
-const APPROVAL_REASON: &str = "等待批准：";
 
 pub(crate) struct SessionScope {
     pub(crate) session: Session,
@@ -335,37 +334,6 @@ pub(crate) async fn request_approval(
     Ok(action)
 }
 
-/// Execute an approved action that is a local write. Anything that leaves the
-/// machine goes through the delivery queue instead.
-async fn execute(state: &AppState, action: &PendingAction) -> Result<String, String> {
-    match &action.action {
-        ApprovalAction::TodoComplete => {
-            let Some(todo_id) = action.todo_id.as_deref() else {
-                return Err("待批准动作缺少 Todo".to_string());
-            };
-            let updated = service::update_todo(
-                &state.store,
-                UpdateTodoParams {
-                    id: todo_id.to_string(),
-                    status: Some(TodoStatus::Done),
-                    progress: Some(100),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            state.broadcast(ServerEvent::TodoUpserted { todo: updated });
-            Ok("Todo 已标记为完成".to_string())
-        }
-        ApprovalAction::LarkReply { .. } => {
-            Err("飞书回复由投递队列执行".to_string())
-        }
-        ApprovalAction::GithubComment { .. } => {
-            Err("GitHub 评论由投递队列执行".to_string())
-        }
-    }
-}
-
 struct LarkTarget {
     profile: String,
     message_id: String,
@@ -536,23 +504,40 @@ pub(crate) async fn resolve_action(
     state: &AppState,
     params: ResolveActionParams,
 ) -> Result<PendingAction, RpcError> {
-    let claimed = actions::resolve(&state.store, &params.id, &params.decision, Utc::now())
+    let actions::ActionResolution {
+        action,
+        todo,
+        expired_actions,
+    } = actions::resolve(&state.store, params, Utc::now())
         .await
-        .map_err(conflict)?;
-    if claimed.status == PendingActionStatus::Rejected {
-        return settle_action(state, claimed, "用户拒绝了此操作", false).await;
+        .map_err(|error| {
+            if error.is::<actions::InvalidFeedback>() {
+                invalid_params(error)
+            } else {
+                conflict(error)
+            }
+        })?;
+    match action.action.clone() {
+        ApprovalAction::TodoComplete => {
+            if let Some(todo) = todo {
+                state.broadcast(ServerEvent::TodoUpserted { todo });
+            }
+            for expired in expired_actions {
+                state.broadcast(ServerEvent::PendingActionUpserted { action: expired });
+            }
+            state.broadcast(ServerEvent::PendingActionUpserted {
+                action: action.clone(),
+            });
+            Ok(action)
+        }
+        _ if action.status == PendingActionStatus::Rejected => {
+            settle_action(state, action, "用户拒绝了此操作", false).await
+        }
+        ApprovalAction::LarkReply { text } => queue_lark_reply(state, action, &text).await,
+        ApprovalAction::GithubComment { url, body } => {
+            queue_github_comment(state, action, &url, &body).await
+        }
     }
-    if let ApprovalAction::LarkReply { text } = claimed.action.clone() {
-        return queue_lark_reply(state, claimed, &text).await;
-    }
-    if let ApprovalAction::GithubComment { url, body } = claimed.action.clone() {
-        return queue_github_comment(state, claimed, &url, &body).await;
-    }
-    let (result, failed) = match execute(state, &claimed).await {
-        Ok(result) => (result, false),
-        Err(error) => (format!("执行失败：{error}"), true),
-    };
-    settle_action(state, claimed, &result, failed).await
 }
 
 async fn clear_approval_reason(state: &AppState, todo_id: &str, title: &str) {

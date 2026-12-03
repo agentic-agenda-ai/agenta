@@ -71,10 +71,10 @@ export function TodoFilters({
       <button
         type="button"
         className="todo-today"
-        aria-pressed={filters.today}
-        onClick={() => onChange({ ...filters, today: !filters.today })}
+        aria-pressed={filters.due}
+        onClick={() => onChange({ ...filters, due: !filters.due })}
       >
-        {t("今天到期")}
+        {t("今天到期或已逾期")}
       </button>
       {hasActiveFilters ? (
         <button

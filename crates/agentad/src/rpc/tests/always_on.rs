@@ -1,0 +1,369 @@
+use super::*;
+use crate::scheduler;
+use agenta_core::{automation, routines};
+use agenta_protocol::Routine;
+
+async fn start_todo(state: &AppState) -> Todo {
+    let (group, _) = team(state, "Always-On test", Vec::new()).await;
+    let mut todo = Todo::new("Verify background delivery");
+    todo.group_id = Some(group.id);
+    state.store.save_todo(&todo).await.unwrap();
+    todo
+}
+
+async fn idle_session(
+    state: &AppState,
+    updates: &mut broadcast::Receiver<ServerEvent>,
+    todo: &Todo,
+    prompt: &str,
+) -> Session {
+    let session = launch(state, json!({"todoId": todo.id, "initialPrompt": prompt}))
+        .await
+        .unwrap();
+    wait_for_input(updates, &session.id).await
+}
+
+async fn queue_timer(state: &AppState, session: &Session, prompt: &str) -> (Routine, String) {
+    let routine: Routine = serde_json::from_value(
+        dispatch(
+            state,
+            "session.followup",
+            Some(json!({"sessionId": session.id, "delaySeconds": 60, "prompt": prompt})),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let due = routine.next_run_at.unwrap();
+    routines::tick(&state.store, due).await.unwrap();
+    let key = format!("routine:{}:{}", routine.id, due.timestamp_millis());
+    (routine, key)
+}
+
+async fn request_approval(state: &AppState, session: &Session, title: &str) -> String {
+    let action = dispatch(
+        state,
+        "approval.request",
+        Some(json!({
+            "sessionId": session.id, "title": title, "detail": "Test action",
+            "action": {"kind": "todoComplete"},
+        })),
+    )
+    .await
+    .unwrap();
+    action["id"].as_str().unwrap().to_owned()
+}
+
+async fn resolve_approval(state: &AppState, id: &str, decision: &str) -> String {
+    dispatch(
+        state,
+        "approval.resolve",
+        Some(json!({"id": id, "decision": decision})),
+    )
+    .await
+    .unwrap();
+    format!("approval:{id}")
+}
+
+async fn delivery(state: &AppState, key: &str) -> (String, Option<String>, Option<String>) {
+    sqlx::query_as("SELECT state, session_id, error FROM event_queue WHERE key=?")
+        .bind(key)
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap()
+}
+
+async fn wait_for_callback(
+    updates: &mut broadcast::Receiver<ServerEvent>,
+    session: &Session,
+    text: &str,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let ServerEvent::SessionEvent { event } = updates.recv().await.unwrap() {
+                if event.session_id == session.id
+                    && event.kind == SessionEventKind::UserMessage
+                    && event
+                        .text
+                        .as_deref()
+                        .is_some_and(|body| body.contains(text))
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    wait_for_input(updates, &session.id).await;
+}
+
+async fn saved_todo(state: &AppState, todo: &Todo) -> Todo {
+    state.store.get_todo(&todo.id).await.unwrap().unwrap()
+}
+
+async fn restart_during_turn(state: &AppState, mut session: Session) {
+    state.runtime_manager.stop_all().await;
+    session.status = SessionStatus::Running;
+    state.store.save_session(&session).await.unwrap();
+    assert_eq!(
+        service::recover_active_sessions(&state.store)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+async fn received(state: &AppState, session: &Session, text: &str) -> bool {
+    state
+        .store
+        .list_events(&session.id, None)
+        .await
+        .unwrap()
+        .iter()
+        .any(|event| {
+            event.kind == SessionEventKind::UserMessage
+                && event
+                    .text
+                    .as_deref()
+                    .is_some_and(|body| body.contains(text))
+        })
+}
+
+#[tokio::test]
+async fn agent_timer_targets_its_origin_and_explains_an_unavailable_legacy_origin() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let origin = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let sibling = idle_session(&state, &mut updates, &todo, "Newer session").await;
+    let sessions = state.store.sessions_for_todo(&todo.id).await.unwrap();
+    assert_eq!(sessions[0].id, sibling.id);
+
+    let (_, key) = queue_timer(&state, &origin, "Timer goes to the origin").await;
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    let landed = delivery(&state, &key).await;
+    assert_eq!(landed, ("done".into(), Some(origin.id.clone()), None));
+    wait_for_callback(&mut updates, &origin, "Timer goes to the origin").await;
+    assert!(received(&state, &origin, "Timer goes to the origin").await);
+    assert!(!received(&state, &sibling, "Timer goes to the origin").await);
+
+    let (routine, key) = queue_timer(&state, &origin, "Queued by the old daemon").await;
+    sqlx::query("UPDATE event_queue SET payload=json_remove(payload,'$.sessionId') WHERE key=?")
+        .bind(&key)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    dispatch(
+        &state,
+        "session.archive",
+        Some(json!({"sessionId": origin.id})),
+    )
+    .await
+    .unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    let (status, dispatched_to, error) = delivery(&state, &key).await;
+    assert_eq!(status, "failed");
+    assert!(dispatched_to.is_none());
+    let error = error.unwrap();
+    assert!(error.contains("原会话已不可用，定时跟进未送达"));
+    let saved = routines::find(&state.store, &routine.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.last_error.as_deref(), Some(error.as_str()));
+    assert_eq!(
+        state.store.sessions_for_todo(&todo.id).await.unwrap().len(),
+        2
+    );
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn closed_todo_skips_queued_timer_and_pr_but_delivers_its_approval() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let origin = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let (_, timer) = queue_timer(&state, &origin, "Skip the timer after closing").await;
+    // Exercise the persisted PR callback shape without polling GitHub.
+    let pr = format!("pr:{}:example/agenta#42:1", todo.id);
+    automation::enqueue(
+        &state.store,
+        &pr,
+        &format!("todo:{}", todo.id),
+        "start",
+        &json!({
+            "todoId": todo.id, "followup": true, "sessionId": origin.id,
+            "prompt": "Skip the PR update after closing",
+        }),
+    )
+    .await
+    .unwrap();
+    let approval = request_approval(&state, &origin, "Complete this Todo").await;
+    let approval = resolve_approval(&state, &approval, "approve").await;
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
+
+    restart_during_turn(&state, origin.clone()).await;
+
+    for key in [timer, pr] {
+        assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+        assert_eq!(delivery(&state, &key).await, ("done".into(), None, None));
+    }
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(
+        delivery(&state, &approval).await,
+        ("done".into(), Some(origin.id.clone()), None)
+    );
+    wait_for_callback(&mut updates, &origin, "已获批准并执行").await;
+    assert!(received(&state, &origin, "已获批准并执行").await);
+    assert!(!received(&state, &origin, "Skip the timer after closing").await);
+    assert!(!received(&state, &origin, "Skip the PR update after closing").await);
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn manual_attention_survives_restart_and_a_legacy_hold_reports_failure() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let session = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let approval = request_approval(&state, &session, "Review needed").await;
+    let approval = resolve_approval(&state, &approval, "reject").await;
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": todo.id, "status": "needs_me", "needsMeReason": "Manual hold"})),
+    )
+    .await
+    .unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(
+        delivery(&state, &approval).await,
+        ("ready".into(), None, None)
+    );
+    assert_eq!(
+        saved_todo(&state, &todo).await.needs_me_reason.as_deref(),
+        Some("Manual hold")
+    );
+
+    restart_during_turn(&state, session).await;
+    assert_eq!(
+        saved_todo(&state, &todo).await.needs_me_reason.as_deref(),
+        Some("Manual hold")
+    );
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({
+            "id": todo.id, "status": "needs_me", "needsMeReason": "agentad 重启，会话已中断，需要继续",
+        })),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE event_queue SET available_at=0 WHERE key=?")
+        .bind(&approval)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    let (status, dispatched_to, error) = delivery(&state, &approval).await;
+    assert_eq!(status, "failed");
+    assert!(dispatched_to.is_none());
+    assert!(error.unwrap().contains("审批结果未送达"));
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn review_requested_before_interruption_can_return_feedback_after_restart() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let session = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let review_id = request_approval(&state, &session, "Review my result").await;
+    restart_during_turn(&state, session.clone()).await;
+    assert_eq!(
+        saved_todo(&state, &todo).await.needs_me_reason.as_deref(),
+        Some("等待批准：Review my result")
+    );
+
+    dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({
+            "id": review_id, "decision": "reject", "feedback": "Explain the coverage",
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::InProgress);
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    wait_for_callback(&mut updates, &session, "Explain the coverage").await;
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn approval_only_bypasses_a_proven_dispatch_hold_without_other_approvals() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let origin = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let sibling = idle_session(&state, &mut updates, &todo, "Sibling").await;
+    let (_, timer) = queue_timer(&state, &origin, "Interrupted handoff").await;
+    let first = request_approval(&state, &origin, "First approval").await;
+    let first = resolve_approval(&state, &first, "reject").await;
+    let now = Utc::now();
+    let handoff = automation::claim(&state.store, now).await.unwrap().unwrap();
+    assert_eq!(handoff.key, timer);
+    automation::reserve_dispatch(&state.store, &handoff, &origin.id, now)
+        .await
+        .unwrap();
+    state.runtime_manager.stop_all().await;
+    scheduler::recover(&state).await.unwrap();
+    let held = saved_todo(&state, &todo).await;
+    assert_eq!(held.status, TodoStatus::NeedsMe);
+
+    let other = request_approval(&state, &sibling, "Sibling approval").await;
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(delivery(&state, &first).await, ("ready".into(), None, None));
+    let other = resolve_approval(&state, &other, "reject").await;
+    sqlx::query("UPDATE event_queue SET available_at=0 WHERE key=?")
+        .bind(&first)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(
+        delivery(&state, &first).await,
+        ("done".into(), Some(origin.id.clone()), None)
+    );
+    wait_for_callback(&mut updates, &origin, "First approval").await;
+    assert!(received(&state, &origin, "First approval").await);
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    let (status, dispatched_to, error) = delivery(&state, &other).await;
+    assert_eq!(status, "failed");
+    assert!(dispatched_to.is_none());
+    assert!(error.unwrap().contains("审批结果未送达"));
+    assert_eq!(
+        saved_todo(&state, &todo).await.needs_me_reason,
+        held.needs_me_reason
+    );
+
+    consumer.abort();
+    cleanup(state).await;
+}

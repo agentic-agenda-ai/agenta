@@ -149,14 +149,3 @@ export function truncate(value: string, length: number): string {
   if (value.length <= length) return value;
   return `${value.slice(0, length)}…`;
 }
-
-export function isToday(value: string | null): boolean {
-  if (!value) return false;
-  const date = new Date(value);
-  const now = new Date();
-  return (
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate()
-  );
-}

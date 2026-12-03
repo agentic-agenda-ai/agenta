@@ -4,4 +4,4 @@ export type ResolveActionParams = { id: string,
 /**
  * `approve` or `reject`.
  */
-decision: string, };
+decision: string, feedback?: string | null, };

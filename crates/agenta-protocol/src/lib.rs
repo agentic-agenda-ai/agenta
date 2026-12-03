@@ -1151,6 +1151,10 @@ pub struct ResolveActionParams {
     pub id: Id,
     /// `approve` or `reject`.
     pub decision: String,
+    // Only used when rejecting Todo completion.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub feedback: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

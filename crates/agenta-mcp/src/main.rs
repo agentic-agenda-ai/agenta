@@ -614,7 +614,7 @@ fn tools() -> Value {
         },
         {
             "name": "request_approval",
-            "description": "请求用户批准一个你无法独自完成的外部写入（回复飞书、评论 GitHub PR、把 Todo 标记完成）。动作会持久化，用户批准后由 Agenta 执行并把结果告诉你。",
+            "description": "提交 Todo 验收，或请求批准回复飞书、评论 GitHub PR。提交验收时，在 detail 中按 Todo 的完成标准写出实际结果、验证证据和仍有的限制。用户批准后才会完成 Todo 或发送内容。仍需等待外部结果时，安排跟进。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

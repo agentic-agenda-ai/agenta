@@ -230,21 +230,15 @@ pub async fn dispatch(
         }
         "delivery.enqueue" => {
             let params: agenta_protocol::EnqueueDeliveryParams = parse(params)?;
+            if params.destination != agenta_protocol::DeliveryDestination::Desktop {
+                return Err(invalid_params("外发消息须由已批准的动作创建"));
+            }
             let settings = state
                 .store
                 .settings(&state.home.to_string_lossy())
                 .await
                 .map_err(internal)?;
-            // Only notifications are held: an approved reply is something the
-            // person just asked for.
-            let next_at = if params.destination == agenta_protocol::DeliveryDestination::Desktop {
-                agenta_core::outbox::hold_until(
-                    settings.quiet_hours.as_ref(),
-                    Utc::now(),
-                )
-            } else {
-                None
-            };
+            let next_at = agenta_core::outbox::hold_until(settings.quiet_hours.as_ref(), Utc::now());
             let delivery = agenta_core::outbox::enqueue(
                 &state.store,
                 agenta_core::outbox::NewDelivery {

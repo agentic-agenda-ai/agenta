@@ -71,6 +71,10 @@ pub async fn list(store: &Store) -> Result<Vec<Routine>> {
     rows.iter().map(|s| Ok(serde_json::from_str(s)?)).collect()
 }
 
+pub async fn find(store: &Store, id: &str) -> Result<Option<Routine>> {
+    get(&mut *store.pool().acquire().await?, id).await
+}
+
 async fn cancel_pending(conn: &mut SqliteConnection, routine_id: &str) -> Result<()> {
     sqlx::query("UPDATE event_queue SET state='cancelled',lease=NULL,lease_until=NULL
         WHERE kind='start' AND state IN ('ready','leased') AND json_extract(payload,'$.routineId')=?")
@@ -149,6 +153,11 @@ pub async fn save(store: &Store, params: SaveRoutineParams, now: DateTime<Utc>) 
     };
     validate_target(&mut tx, &routine).await?;
     if let Some(old) = old {
+        ensure!(
+            old.origin_session_id.is_none() || routine.todo_id == old.todo_id,
+            "Agent 安排的定时跟进不能更换目标 Todo"
+        );
+        routine.origin_session_id = old.origin_session_id;
         // A completed one-shot can be scheduled again by choosing a new date.
         routine.enabled = old.enabled
             || (rescheduled && old.cadence == Cadence::Once && old.last_run_at.is_some());
@@ -443,6 +452,7 @@ async fn enqueue_occurrence(
         "todoId": todo_id,
         "followup": routine.todo_id.is_some(),
         "prompt": routine.prompt,
+        "sessionId": routine.origin_session_id,
     });
     automation::enqueue_on(conn, &key, &format!("todo:{todo_id}"), "start", &payload).await?;
     routine.last_todo_id = Some(todo_id);
@@ -541,6 +551,16 @@ pub async fn finish(
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(data) = data {
+            // Tie this NeedsMe state to the dispatch that set it. A later
+            // Todo edit invalidates the receipt even if the reason is reused.
+            sqlx::query(
+                "UPDATE event_queue SET payload=json_set(payload,'$.needsMeAt',?)
+                 WHERE key=? AND dispatched_at IS NOT NULL",
+            )
+            .bind(&timestamp)
+            .bind(&event.key)
+            .execute(&mut *tx)
+            .await?;
             changes.todos.push(serde_json::from_str(&data)?);
         }
     } else {
@@ -569,6 +589,19 @@ pub async fn finish(
     }
     tx.commit().await?;
     Ok(changes)
+}
+
+pub async fn dispatch_set_needs_me(store: &Store, todo: &Todo, session_id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM event_queue WHERE session_id=? AND target=?
+         AND state='failed' AND error=? AND json_extract(payload,'$.needsMeAt')=?)",
+    )
+    .bind(session_id)
+    .bind(format!("todo:{}", todo.id))
+    .bind(&todo.needs_me_reason)
+    .bind(todo.updated_at.to_rfc3339())
+    .fetch_one(store.pool())
+    .await?)
 }
 
 #[cfg(test)]
@@ -689,6 +722,15 @@ mod tests {
         assert_eq!(first.cadence, Cadence::Once);
         assert!(first.title.starts_with("跟进："));
         assert!(automation::claim(&store, now).await.unwrap().is_none());
+        let edited = SaveRoutineParams {
+            id: Some(first.id.clone()),
+            todo_id: Some(todo.id.clone()),
+            ..schedule("2025-03-08T09:30:00Z", Cadence::Once)
+        };
+        let saved = save(&store, edited.clone(), now).await.unwrap();
+        assert_eq!(saved.origin_session_id.as_deref(), Some("s1"));
+        let retargeted = SaveRoutineParams { todo_id: None, ..edited };
+        assert!(save(&store, retargeted, now).await.is_err());
         let replaced = save_followup(&store, "s1", &todo.id, now + Duration::hours(2), "再看一次", now)
             .await
             .unwrap();

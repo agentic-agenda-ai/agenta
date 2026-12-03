@@ -135,3 +135,223 @@ async fn an_agent_todo_needs_a_title() {
     drop(consumer);
     cleanup(state).await;
 }
+
+async fn todo_for_acceptance(state: &AppState) -> (Todo, Session) {
+    let (group, lead) = team(state, "Acceptance", Vec::new()).await;
+    let mut todo = Todo::new("验证发布结果");
+    todo.group_id = Some(group.id);
+    todo.assignee_agent_id = Some(lead.agent_id);
+    todo.assignee_is_explicit = true;
+    todo.progress = 42;
+    state.store.save_todo(&todo).await.unwrap();
+    let session = launch(
+        state,
+        json!({"todoId": todo.id, "temporaryWorkspace": true, "initialPrompt": "检查发布结果"}),
+    )
+    .await
+    .unwrap();
+    (todo, session)
+}
+
+async fn request_review(
+    state: &AppState,
+    session: &Session,
+    title: &str,
+    action: ApprovalAction,
+) -> PendingAction {
+    let action = dispatch(
+        state,
+        "approval.request",
+        Some(json!({"sessionId": session.id, "title": title, "detail": "结果已准备好", "action": action})),
+    )
+    .await
+    .unwrap();
+    serde_json::from_value(action).unwrap()
+}
+
+fn comment_review() -> ApprovalAction {
+    ApprovalAction::GithubComment {
+        url: "https://github.com/acme/agenta/pull/7".into(),
+        body: "发布结果已核对".into(),
+    }
+}
+
+#[tokio::test]
+async fn todo_acceptance_rolls_back_if_its_outcome_cannot_be_queued() {
+    use agenta_core::{actions, automation};
+
+    let state = fixture().await;
+    let (todo, session) = todo_for_acceptance(&state).await;
+    let review = request_review(&state, &session, "验收发布", ApprovalAction::TodoComplete).await;
+    let other = request_review(&state, &session, "给 PR 留言", comment_review()).await;
+    let before = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    let approve = || {
+        dispatch(
+            &state,
+            "approval.resolve",
+            Some(json!({"id": review.id, "decision": "approve"})),
+        )
+    };
+
+    sqlx::query(
+        "CREATE TRIGGER fail_outcome BEFORE INSERT ON event_queue
+         BEGIN SELECT RAISE(ABORT, 'acceptance outcome write failed'); END",
+    )
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let error = approve().await.unwrap_err();
+    assert!(error.message.contains("acceptance outcome write failed"));
+    assert_eq!(
+        json!(state.store.get_todo(&todo.id).await.unwrap().unwrap()),
+        json!(before)
+    );
+    for id in [&review.id, &other.id] {
+        let action = actions::get(&state.store, id).await.unwrap().unwrap();
+        assert_eq!(action.status, PendingActionStatus::Pending);
+        assert!(action.result.is_none());
+        assert!(action.resolved_at.is_none());
+    }
+    assert!(automation::claim(&state.store, Utc::now())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        updates.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+
+    sqlx::query("DROP TRIGGER fail_outcome")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let approved = approve().await.unwrap();
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["result"], "Todo 已标记为完成");
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::Done);
+    assert_eq!(saved.progress, 100);
+    assert!(saved.completed_at.is_some());
+    assert!(saved.assignee_is_explicit);
+    assert!(saved.needs_me_reason.is_none());
+    let expired = actions::get(&state.store, &other.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired.status, PendingActionStatus::Failed);
+    assert!(expired.result.unwrap().contains("已失效"));
+
+    let repeated = dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": review.id, "decision": "reject", "feedback": null})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(repeated.code, -32009);
+    assert!(repeated.message.contains("已经处理"));
+    let outcome = automation::claim(&state.store, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.key, format!("approval:{}", review.id));
+    assert_eq!(outcome.target, format!("todo:{}", todo.id));
+    assert_eq!(outcome.payload["sessionId"], session.id);
+    assert!(outcome.payload["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("已获批准并执行"));
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_queue")
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(queued, 1);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn todo_acceptance_rejection_preserves_other_reasons_and_persists_feedback() {
+    use agenta_core::{actions, automation};
+
+    let mut state = fixture().await;
+    let (todo, session) = todo_for_acceptance(&state).await;
+    let other = request_review(&state, &session, "给 PR 留言", comment_review()).await;
+    let review = request_review(&state, &session, "验收发布", ApprovalAction::TodoComplete).await;
+    let reject = |feedback: Value| {
+        dispatch(
+            &state,
+            "approval.resolve",
+            Some(json!({"id": review.id, "decision": "reject", "feedback": feedback})),
+        )
+    };
+    for invalid in [json!(42), json!(" \n\t"), json!("补".repeat(4001))] {
+        assert_eq!(reject(invalid).await.unwrap_err().code, -32602);
+        let pending = actions::get(&state.store, &review.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.status, PendingActionStatus::Pending);
+    }
+
+    let feedback = "请补充失败用例\n再重新运行。";
+    let result = format!("用户拒绝了此操作。验收反馈：{feedback}");
+    let rejected = reject(json!(format!(" \n{feedback}\t "))).await.unwrap();
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["result"], result);
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::NeedsMe);
+    assert_eq!(saved.progress, todo.progress);
+    assert_eq!(
+        saved.needs_me_reason.as_deref(),
+        Some("等待批准：给 PR 留言")
+    );
+    let other = actions::get(&state.store, &other.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.status, PendingActionStatus::Pending);
+
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": todo.id, "needsMeReason": "等用户确认发布窗口"})),
+    )
+    .await
+    .unwrap();
+    let legacy = request_review(&state, &session, "再次验收", ApprovalAction::TodoComplete).await;
+    let legacy = dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": legacy.id, "decision": "reject"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy["result"], "用户拒绝了此操作");
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::NeedsMe);
+    assert_eq!(saved.needs_me_reason.as_deref(), Some("等用户确认发布窗口"));
+
+    state.store.pool().close().await;
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let action = actions::get(&state.store, &review.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(action.status, PendingActionStatus::Rejected);
+    assert_eq!(action.result.as_deref(), Some(result.as_str()));
+    let outcome = automation::claim(&state.store, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.key, format!("approval:{}", review.id));
+    assert_eq!(outcome.kind, "start");
+    assert_eq!(outcome.target, format!("todo:{}", todo.id));
+    assert_eq!(outcome.payload["sessionId"], session.id);
+    assert_eq!(outcome.payload["followup"], true);
+    assert!(outcome.payload["prompt"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("用户反馈：\n{feedback}")));
+    cleanup(state).await;
+}

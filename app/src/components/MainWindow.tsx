@@ -1,12 +1,13 @@
 import { t } from "../lib/i18n";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
-import type { Session, Todo, Workspace } from "../protocol";
+import type { PendingAction, ResolveActionParams, Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoShortcut, View } from "../types";
 import { relativeTime, sessionStatusLabel } from "../lib/format";
 import { inboxSection } from "../lib/inbox";
 import { useDesktopNotifications } from "../lib/notifications";
 import { emptyTodoFilters, filterTodos, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
+import { todoAttention, todoNextSteps } from "../lib/todoLifecycle";
 import { Sidebar } from "./Sidebar";
 import { TodoFilters } from "./TodoFilters";
 import { TodoList } from "./TodoList";
@@ -135,18 +136,18 @@ export function MainWindow() {
   const [conversationSearch, setConversationSearch] = useState(false);
   const [messageTarget, setMessageTarget] = useState<MessageTarget & { request: number }>();
 
-  const { allTodos, needsMeTodos, pendingByTodo, activeSessions, standaloneApprovals, inboxCount } = useMemo(() => {
+  const { allTodos, needsMeTodos, nextSteps, activeSessions, standaloneApprovals, inboxCount } = useMemo(() => {
     const activeSessions = (bootstrap?.sessions ?? [])
       .filter((session) => session.status !== "archived")
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const pendingByTodo = pendingApprovalsByTodo(activeSessions);
     const standaloneApprovals = activeSessions.filter((session) => !session.todoId && session.pendingApproval);
     const allTodos = (bootstrap?.todos ?? []).filter((todo) => todo.status !== "archived");
-    const needsMeTodos = allTodos.filter((todo) =>
-      todo.status === "needs_me" || todo.status === "blocked" || pendingByTodo.has(todo.id)
-    );
+    const nextSteps = todoNextSteps(allTodos, activeSessions, pendingByTodo,
+      bootstrap?.pendingActions ?? [], bootstrap?.routines ?? []);
+    const needsMeTodos = allTodos.filter((todo) => todoAttention(nextSteps.get(todo.id)));
     const inboxCount = (bootstrap?.inbox ?? []).filter((item) => inboxSection(item) === "pending").length;
-    return { allTodos, needsMeTodos, pendingByTodo, activeSessions, standaloneApprovals, inboxCount };
+    return { allTodos, needsMeTodos, nextSteps, activeSessions, standaloneApprovals, inboxCount };
   }, [bootstrap]);
   const workspaceShortcutId = selectedScope?.kind === "workspace" ? selectedScope.id : undefined;
   const workspaceScope = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceShortcutId);
@@ -172,8 +173,7 @@ export function MainWindow() {
   const retainedTodo = view === "needs_me" && retainedApprovalTodo?.id === selectedTodoId
     ? allTodos.find((todo) => todo.id === selectedTodoId)
     : undefined;
-  const selectedTodo = todos.find((todo) => todo.id === selectedTodoId)
-    ?? (retainedTodo ? filterTodos([retainedTodo], scopedFilters, search)[0] : undefined);
+  const selectedTodo = todos.find((todo) => todo.id === selectedTodoId) ?? retainedTodo;
   useEffect(() => {
     try {
       localStorage.setItem(pinStorageKey, JSON.stringify(pins));
@@ -446,19 +446,34 @@ export function MainWindow() {
     setConversationRequest((current) => current + 1);
   }
 
-  async function approve(session: Session, approvalId: string, decision: string) {
-    // The updated session can arrive before the approval RPC returns.
-    const retention = view === "needs_me" && selectedTodo?.id === session.todoId && !retainedApprovalTodo
+  function retainTodoForDecision(todoId: string | null) {
+    // A decision can remove the selected Todo from Needs Me before its RPC returns.
+    const retention = view === "needs_me" && selectedTodo && selectedTodo.id === todoId && !retainedApprovalTodo
       ? { id: selectedTodo.id }
       : null;
     if (retention) setRetainedApprovalTodo(retention);
+    return () => setRetainedApprovalTodo((current) => current === retention ? null : current);
+  }
+
+  async function approve(session: Session, approvalId: string, decision: string) {
+    const revertSelection = retainTodoForDecision(session.todoId);
     try {
       await rpc("session.approve", { sessionId: session.id, approvalId, decision });
     } catch {
-      setRetainedApprovalTodo((current) => current === retention ? null : current);
+      revertSelection();
       return;
     }
     await refresh().catch(() => {});
+  }
+
+  async function resolveAction(action: PendingAction, params: ResolveActionParams) {
+    const revertSelection = retainTodoForDecision(action.todoId);
+    try {
+      return await rpc<PendingAction>("approval.resolve", params);
+    } catch (error) {
+      revertSelection();
+      throw error;
+    }
   }
 
   function openCapture() {
@@ -469,11 +484,11 @@ export function MainWindow() {
     }
   }
 
-  const todoRows = layout === "list" ? (
+  const todoRows = layout === "list" || view === "needs_me" ? (
     <TodoList
       bootstrap={bootstrap}
       todos={todos}
-      pendingByTodo={pendingByTodo}
+      nextSteps={nextSteps}
       needsMeView={view === "needs_me"}
       selectedTodoId={selectedApproval ? null : selectedTodoId}
       onSelect={selectTodo}
@@ -611,7 +626,7 @@ export function MainWindow() {
                           aria-label={t("搜索 Todo")}
                         />
                       </label>
-                      <TodoLayoutSwitch layout={layout} onChange={setLayout} />
+                      {view === "all" ? <TodoLayoutSwitch layout={layout} onChange={setLayout} /> : null}
                     </div>
                     <TodoFilters
                       bootstrap={bootstrap}
@@ -653,10 +668,12 @@ export function MainWindow() {
               <TodoDetail
                 key={detailTodo.id}
                 todo={detailTodo}
+                nextStep={nextSteps.get(detailTodo.id)}
                 selectedSessionId={linkedTodo ? selectedLinkedSessionId : selectedSessionId}
                 setSelectedSessionId={linkedTodo ? setSelectedLinkedSessionId : setSelectedSessionId}
                 conversationRequest={conversationRequest}
                 onApprove={approve}
+                onResolveAction={resolveAction}
                 onSessionProject={openSessionProject}
                 messageTarget={messageTarget}
                 onForkedConversation={openForkedConversation}

@@ -350,9 +350,10 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         ) {
             continue;
         }
+        let was_waiting_for_approval = session.status == SessionStatus::WaitingApproval;
+        let lost_approval = session.pending_approval.take();
         session.status = SessionStatus::Interrupted;
         session.turn_id = None;
-        session.pending_approval = None;
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
         event.text = Some(
             "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。"
@@ -365,7 +366,16 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         store.save_session(&session).await?;
         if let Some(todo_id) = session.todo_id.as_deref() {
             if let Some(mut todo) = store.get_todo(todo_id).await? {
-                if !matches!(todo.status, TodoStatus::Done | TodoStatus::Archived) {
+                let reason = todo.needs_me_reason.as_deref();
+                let lost_session_approval = was_waiting_for_approval
+                    && (reason == Some("等待审批")
+                        || lost_approval.as_ref().is_some_and(|request| {
+                            reason == Some(request.title.as_str())
+                        }));
+                if todo.status.is_open()
+                    && todo.status != TodoStatus::Blocked
+                    && (todo.status != TodoStatus::NeedsMe || lost_session_approval)
+                {
                     todo.status = TodoStatus::NeedsMe;
                     todo.needs_me_reason = Some("agentad 重启，会话已中断，需要继续".to_string());
                     todo.updated_at = Utc::now();
@@ -446,6 +456,12 @@ pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo
         .get_todo(&params.id)
         .await?
         .ok_or_else(|| anyhow!("Todo 不存在：{}", params.id))?;
+    apply_todo_update(&mut todo, params)?;
+    store.save_todo(&todo).await?;
+    Ok(todo)
+}
+
+pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Result<()> {
     if let Some(title) = params.title {
         if !title.trim().is_empty() {
             todo.title = title;
@@ -495,7 +511,7 @@ pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo
         }
         todo.assignee_agent_id = Some(agent_id);
     }
-    set_todo_workspace(&mut todo, params.workspace_ids, params.temporary_workspace)?;
+    set_todo_workspace(todo, params.workspace_ids, params.temporary_workspace)?;
     if params.clear_needs_me.unwrap_or(false) {
         todo.needs_me_reason = None;
         if todo.status == TodoStatus::NeedsMe {
@@ -523,8 +539,7 @@ pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo
         todo.tags = tags;
     }
     todo.updated_at = Utc::now();
-    store.save_todo(&todo).await?;
-    Ok(todo)
+    Ok(())
 }
 
 pub fn triage(

@@ -1,6 +1,6 @@
 import type { Session, Todo, TodoStatus } from "../protocol";
 import type { TodoFilters } from "../types";
-import { isToday } from "./format";
+import { todoDueByEndOfDay } from "./todoLifecycle";
 
 export const temporaryWorkspaceId = "__temporary_workspace__";
 
@@ -17,7 +17,7 @@ export const emptyTodoFilters: TodoFilters = {
   workspaceId: "",
   groupId: "",
   status: "",
-  today: false,
+  due: false,
   tag: "",
 };
 
@@ -49,7 +49,7 @@ export function filterTodos(todos: Todo[], filters: TodoFilters, search: string)
   const query = search.trim().toLowerCase();
   return todos.filter((todo) =>
     (!filters.status || todo.status === filters.status) &&
-    (!filters.today || isToday(todo.dueAt)) &&
+    (!filters.due || todoDueByEndOfDay(todo)) &&
     matchesWorkspace(todo, filters.workspaceId) &&
     (!filters.groupId || todo.groupId === filters.groupId) &&
     (!filters.tag || todo.tags.includes(filters.tag)) &&

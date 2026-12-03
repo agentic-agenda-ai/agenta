@@ -1144,6 +1144,11 @@ select {
   white-space: nowrap;
 }
 
+.todo-next-line {
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
 .progress {
   height: 3px;
   background: var(--panel-4);
@@ -1252,6 +1257,13 @@ select {
   gap: 4px 9px;
   font-size: 0.86rem;
 }
+
+.todo-next-step {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.todo-next-step:hover { text-decoration: underline; }
 
 .todo-detail-fact {
   display: inline-flex;
@@ -3087,11 +3099,36 @@ label.field-label {
 .modal-foot {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 12px 24px 12px 18px;
   border-top: 1px solid var(--border-strong);
   flex: none;
 }
+
+.todo-review-evidence {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0 0;
+}
+
+.todo-review-evidence dt {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.todo-review-evidence dd {
+  margin: 0;
+  padding: 7px 9px;
+  background: var(--panel-2);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.todo-review-evidence dd + dt { margin-top: 4px; }
+.todo-review-return { margin-top: 10px; }
+.todo-review-return textarea { width: 100%; }
 
 .skill-settings {
   padding-top: 4px;
