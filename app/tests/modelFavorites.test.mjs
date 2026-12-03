@@ -97,6 +97,16 @@ test("pickEffortForModel respects preferred, falls back to defaultEffort, then f
   assert.equal(pickEffortForModel({ efforts: [], defaultEffort: undefined }, "high"), undefined);
 });
 
+test("ACP's live effort choices apply only to its reported model", () => {
+  const modelId = "claude-opus-5-5";
+  const models = resolveRuntimeModels(sampleRuntimes, "antigravity", [{ id: modelId, name: "Claude Opus 5.5" }], {
+    modelId, efforts: ["lite", "deep"], currentValue: "lite",
+  });
+  assert.deepEqual(models.find((model) => model.id === modelId)?.efforts, ["lite", "deep"]);
+  assert.equal(models.find((model) => model.id === modelId)?.defaultEffort, "lite");
+  assert.deepEqual(models.find((model) => model.id === "gemini-4-neon")?.efforts, ["low", "medium", "high", "xhigh"]);
+});
+
 test("favorite models seed, toggle, filter unavailable entries, and persist in storage", () => {
   const models = resolveRuntimeModels(sampleRuntimes);
   const store = new Map();

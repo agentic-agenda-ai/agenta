@@ -2219,7 +2219,7 @@ pub(crate) async fn create_session_locked(
         )
     });
     let resolved_reasoning_effort = if let Some(ref requested) = explicit_effort {
-        if let Some(ref model) = catalog_model {
+        if let Some(model) = catalog_model.as_ref().filter(|_| !is_acp) {
             if !model.efforts.is_empty() && !model.efforts.iter().any(|entry| entry == requested) {
                 return Err(invalid_params("这个模型不支持所选思考强度"));
             }
@@ -2549,6 +2549,10 @@ pub(crate) async fn ensure_runtime_started(
             .to_string()
     });
     tokio::fs::create_dir_all(&cwd).await.map_err(internal)?;
+    // A handoff with no native session must use the chosen model before delivering the next turn.
+    let require_acp_model = matches!(session.runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity)
+        && session.native_session_id.is_none()
+        && !session.model.trim().is_empty();
     state
         .runtime_manager
         .start_with_resume(
@@ -2570,7 +2574,7 @@ pub(crate) async fn ensure_runtime_started(
                 send_initial_prompt: false,
                 initial_prompt: None,
                 initial_attachments: Vec::new(),
-                require_acp_model: false,
+                require_acp_model,
                 acp_options: session.acp_options.clone().unwrap_or_default(),
                 effort_override: session.reasoning_effort.clone(),
                 history_context,

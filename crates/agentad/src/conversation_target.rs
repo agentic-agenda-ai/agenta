@@ -186,6 +186,7 @@ pub(crate) async fn configure_target(
     }
 
     let target_runtime = params.runtime.unwrap_or(initial.runtime);
+    let is_acp = matches!(target_runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
     let requested_model = params
         .model
         .as_deref()
@@ -202,7 +203,7 @@ pub(crate) async fn configure_target(
             }
         }
         let target_model_preview = if let Some(model) = requested_model.as_ref() {
-            if !matches!(target_runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity)
+            if !is_acp
                 && (model != &initial.model || target_runtime != initial.runtime)
             {
                 if let Some(rt) = runtime_info {
@@ -243,7 +244,10 @@ pub(crate) async fn configure_target(
     let target_reasoning_effort = if params.clear_reasoning_effort == Some(true) {
         None
     } else if let Some(ref requested) = explicit_effort {
-        validate_effort_for_model(catalog_model.as_ref(), requested)?;
+        // ACP can report different choices for this session and after changing its model.
+        if !is_acp {
+            validate_effort_for_model(catalog_model.as_ref(), requested)?;
+        }
         Some(requested.clone())
     } else if target_runtime != initial.runtime
         || target_model != initial.model
@@ -279,7 +283,6 @@ pub(crate) async fn configure_target(
 
     let needs_handoff =
         target_agent.id != initial.agent_id || target_runtime != initial.runtime;
-    let is_acp = matches!(target_runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
 
     if !needs_handoff
         && is_acp
@@ -336,7 +339,7 @@ pub(crate) async fn configure_target(
                     .await
                     .map_err(conflict)?;
             }
-            if target_reasoning_effort != previous.reasoning_effort {
+            if explicit_effort_given || target_reasoning_effort != previous.reasoning_effort {
                 if let Some(eff) = target_reasoning_effort.as_deref() {
                     let result = state
                         .runtime_manager

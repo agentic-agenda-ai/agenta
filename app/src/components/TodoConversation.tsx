@@ -537,9 +537,19 @@ function SessionComposer(props: ConversationComposerProps) {
   const liveAcpChoices = session
     ? metadata.modelChoices
     : (draftAgent?.runtime === effectiveRuntime ? acpSetup.catalog?.modelChoices : undefined);
+  const liveAcpModelId = acp ? (session
+    ? metadata.modelChoiceId
+    : (draftAgent?.runtime === effectiveRuntime ? acpSetup.catalog?.modelChoiceId : undefined)) : undefined;
+  const liveAcpEffort = liveAcpModelId
+    ? acpSetup.nativeOptions.find((option) => option.category === "thought_level")
+    : undefined;
   const unifiedModels = useMemo(
-    () => resolveRuntimeModels(bootstrap?.runtimes ?? [], effectiveRuntime, liveAcpChoices),
-    [bootstrap?.runtimes, effectiveRuntime, liveAcpChoices],
+    () => resolveRuntimeModels(bootstrap?.runtimes ?? [], effectiveRuntime, liveAcpChoices, liveAcpModelId ? {
+      modelId: liveAcpModelId,
+      efforts: liveAcpEffort?.choices.map((choice) => choice.value) ?? [],
+      currentValue: liveAcpEffort?.currentValue,
+    } : undefined),
+    [bootstrap?.runtimes, effectiveRuntime, liveAcpChoices, liveAcpModelId, liveAcpEffort],
   );
   const fallbackRuntimeModel = useMemo(
     () => unifiedModels.find((entry) => entry.runtime === effectiveRuntime && entry.isDefault)
@@ -562,13 +572,16 @@ function SessionComposer(props: ConversationComposerProps) {
     return candidate.model === decoded.model;
   });
   const selectedModel = activeModelEntry;
+  const currentAcpEffort = liveAcpModelId === activeModelId ? normalizeEffort(liveAcpEffort?.currentValue) : undefined;
+  const rememberedAcpEffort = liveAcpModelId === activeModelId
+    ? acpSetup.choices.find((choice) => choice.configId === liveAcpEffort?.id)?.value : undefined;
   const rawPreferredEffort = session
     ? (codex
         ? normalizeEffort(settings.reasoningEffort) ?? normalizeEffort(session.reasoningEffort) ?? normalizeEffort(metadata.effort) ?? session.effort
-        : normalizeEffort(session.reasoningEffort) ?? normalizeEffort(metadata.effort) ?? session.effort)
+        : currentAcpEffort ?? normalizeEffort(session.reasoningEffort) ?? normalizeEffort(metadata.effort) ?? session.effort)
     : (activeDraftTarget
         ? activeDraftTarget.effort
-        : (codex ? normalizeEffort(settings.reasoningEffort) : undefined) ?? draftAgent?.effort);
+        : (codex ? normalizeEffort(settings.reasoningEffort) : rememberedAcpEffort) ?? draftAgent?.effort);
   const selectedEffort = activeModelEntry
     ? (activeModelEntry.efforts.length === 0
         ? undefined
@@ -608,6 +621,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const [branches, setBranches] = useState<string[]>();
   const [activeCommand, setActiveCommand] = useState(0);
   const [historyIndex, setHistoryIndex] = useState<number>();
+  const composerShell = useRef<HTMLDivElement>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const paletteSearch = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -628,7 +642,11 @@ function SessionComposer(props: ConversationComposerProps) {
   const pending = { files: draft.files, error: attachmentError };
 
   useImperativeHandle(inputRef, () => textarea.current!, []);
-  useEffect(() => { if (draftReady && focusOnMount) textarea.current?.focus(); }, [draftReady, focusOnMount]);
+  useEffect(() => {
+    if (draftReady && focusOnMount && !composerShell.current?.contains(document.activeElement)) {
+      textarea.current?.focus();
+    }
+  }, [draftReady, focusOnMount]);
 
   useEffect(() => {
     if (!draftPatch || !draftReady || !stash.ready || lastDraftPatch.current === draftPatch) return;
@@ -1109,6 +1127,9 @@ function SessionComposer(props: ConversationComposerProps) {
             ...(activeDraftTarget?.fast !== undefined ? { fast: activeDraftTarget.fast } : {}),
           }
         : undefined;
+      const acpOptions = !session && acp && draftAgent?.runtime === effectiveRuntime
+        ? acpSetup.choices.filter((choice) => !activeDraftTarget || choice.configId !== liveAcpEffort?.id)
+        : undefined;
       let payload = direct ? value : appendConversationContext(value, draft.context);
       for (const reference of direct ? [] : draft.context) {
         if (reference.kind !== "thread") continue;
@@ -1129,9 +1150,7 @@ function SessionComposer(props: ConversationComposerProps) {
               ? acpSetup.model
               : undefined),
         effortOverride: !session ? selectedEffort : undefined,
-        acpOptions: !session && acp && draftAgent?.runtime === effectiveRuntime && acpSetup.choices.length
-          ? acpSetup.choices
-          : undefined,
+        acpOptions: acpOptions?.length ? acpOptions : undefined,
       })) {
         if (!direct) clearDraft(draft);
         else if (commandPrefix.test(text) || typed === value) onText("");
@@ -1240,7 +1259,6 @@ function SessionComposer(props: ConversationComposerProps) {
         agentId: targetAgent.id,
         runtime: targetAgent.runtime,
         model: targetAgent.model,
-        reasoningEffort: targetAgent.effort,
       });
       if (mounted.current) setSwitchedSession(next);
       await refresh().catch(() => {});
@@ -1474,6 +1492,7 @@ function SessionComposer(props: ConversationComposerProps) {
   return (
     <div
       className="composer-shell"
+      ref={composerShell}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
           setPanel(null);

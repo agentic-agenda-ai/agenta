@@ -247,6 +247,7 @@ export function ComposerModelPicker({
       }
       return;
     }
+    if (event.target !== searchInput.current) return;
     if (visibleModels.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
       const step = event.key === "ArrowDown" ? 1 : -1;
@@ -565,6 +566,7 @@ export function ComposerAgentPicker({
           const active = agent.id === activeAgentId;
           const catalogEntry = models?.find((entry) => entry.runtime === agent.runtime && entry.id === agent.model);
           const modelTitle = catalogEntry?.name ?? formatModelTitle(agent.runtime, agent.model, agent.model).title;
+          const effort = catalogEntry ? pickEffortForModel(catalogEntry, agent.effort) : agent.effort;
           return (
             <button
               key={agent.id}
@@ -585,7 +587,7 @@ export function ComposerAgentPicker({
                 <span className="composer-agent-picker__name">{agent.name}</span>
                 <span className="composer-agent-picker__meta">
                   <RuntimeIcon runtime={agent.runtime} size={12} />
-                  <span>{runtimeLabel[agent.runtime]} · {modelTitle} · {reasoningName(agent.effort)}</span>
+                  <span>{runtimeLabel[agent.runtime]} · {modelTitle}{effort ? ` · ${reasoningName(effort)}` : ""}</span>
                 </span>
               </span>
               {active ? <span className="picker-model-check" aria-hidden="true">✓</span> : null}

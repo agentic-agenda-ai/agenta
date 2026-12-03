@@ -2356,10 +2356,15 @@ async fn configure_session(
 
     // The model can change which effort and other values the provider offers.
     if ctx.require_acp_model {
+        let context = if ctx.send_initial_prompt {
+            "ACP 会话无法使用指定模型，未发送初始消息"
+        } else {
+            "ACP 会话无法使用指定模型，未发送消息"
+        };
         client
             .configure_model(msg_rx, &ctx.agent.model, tx, ctx)
             .await
-            .context("ACP 会话无法使用指定模型，未发送初始消息")?;
+            .context(context)?;
     } else if let Some(model) = client.composer.model() {
         let model = model.clone();
         if !ctx
@@ -2410,7 +2415,7 @@ async fn configure_session(
             tracing::warn!(%error, id = selection.config_id, "could not restore ACP configuration");
         }
     }
-    if ctx.send_initial_prompt {
+    if ctx.require_acp_model || ctx.send_initial_prompt {
         client.drain_updates(msg_rx, tx, ctx).await?;
         anyhow::ensure!(
             !ctx.require_acp_model
@@ -2418,8 +2423,10 @@ async fn configure_session(
                     .composer
                     .model()
                     .is_some_and(|model| model["currentValue"] == ctx.agent.model),
-            "ACP 会话没有保留指定模型，未发送初始消息"
+            "ACP 会话没有保留指定模型，未发送消息"
         );
+    }
+    if ctx.send_initial_prompt {
         for selection in &ctx.acp_options {
             anyhow::ensure!(
                 client.option_selected(&selection.config_id, &selection.value),
@@ -2772,7 +2779,6 @@ pub async fn run(
     if acp_session_id.is_empty() {
         return Err(anyhow!("ACP 没有返回 session id"));
     }
-    emit(&tx, native_session_event(&session_id, &acp_session_id));
     let mut update = AcpComposerUpdate::from_state(&session_result, ctx.agent.runtime);
     let has_setup_config = update.config_options.is_some();
     // The replayed timeline may contain model choices from an earlier process.
@@ -2795,10 +2801,11 @@ pub async fn run(
             client.publish_composer(&tx, &session_id, update, ctx.agent.runtime);
         }
     }
-    client.session_id = Some(acp_session_id);
+    client.session_id = Some(acp_session_id.clone());
     client.capabilities = capabilities;
     configure_session(&mut client, &mut msg_rx, &tx, &ctx).await?;
 
+    emit(&tx, native_session_event(&session_id, &acp_session_id));
     emit(&tx, status_event(&session_id, SessionStatus::Running));
 
     if ctx.send_initial_prompt {
@@ -3375,8 +3382,12 @@ done
     }
 
     #[tokio::test]
-    async fn explicit_acp_model_must_be_accepted_before_initial_prompt() -> Result<()> {
-        for (model, error) in [("gemini", "没有提供"), ("gemini-pro", "native rejected")] {
+    async fn explicit_acp_model_must_be_accepted_before_delivering_a_turn() -> Result<()> {
+        for (model, error, initial) in [
+            ("gemini", "没有提供", true),
+            ("gemini-pro", "native rejected", true),
+            ("gemini-pro", "native rejected", false),
+        ] {
             let launch = AcpLaunch::shell(
                 "ACP draft fixture",
                 r#"
@@ -3401,21 +3412,28 @@ done
             );
             let mut ctx = composer_context(std::env::temp_dir());
             ctx.agent.model = model.into();
-            ctx.initial_prompt = Some("Run this with the selected model".into());
+            ctx.send_initial_prompt = initial;
+            let prompt = "Run this with the selected model";
+            ctx.initial_prompt = initial.then(|| prompt.into());
             ctx.require_acp_model = true;
-            let (_cmd_tx, cmd_rx) = mpsc::channel(1);
+            let (cmd_tx, cmd_rx) = mpsc::channel(1);
+            if !initial {
+                cmd_tx.try_send(RuntimeCommand::Send {
+                    text: prompt.into(), attachments: Vec::new(), codex_options: None,
+                    queue_id: None, approval_reviewer: Default::default(),
+                })?;
+            }
             let (event_tx, mut events) = crate::lifecycle::test_channel();
 
             let result =
                 tokio::time::timeout(Duration::from_secs(5), run(ctx, cmd_rx, event_tx, launch))
                     .await?;
             let failure = format!("{:#}", result.unwrap_err());
-            assert!(
-                failure.contains("未发送初始消息") && failure.contains(error),
-                "{failure}"
-            );
+            let expected = if initial { "未发送初始消息" } else { "未发送消息" };
+            assert!(failure.contains(expected) && failure.contains(error), "{failure}");
             while let Ok(event) = events.try_recv() {
                 assert_ne!(event.kind, SessionEventKind::TurnStarted);
+                assert!(event.data.and_then(|data| data.get("nativeSessionId").cloned()).is_none());
             }
         }
         Ok(())

@@ -86,6 +86,7 @@ export function resolveRuntimeModels(
     provider?: string;
     codexFast?: boolean;
   }>,
+  liveEffort?: { modelId: string; efforts: string[]; currentValue?: string },
 ): UnifiedModelChoice[] {
   const out: UnifiedModelChoice[] = [];
   const runtimeByKind = new Map(runtimes.map((entry) => [entry.kind, entry]));
@@ -138,6 +139,13 @@ export function resolveRuntimeModels(
     }
   }
 
+  if (liveEffort) {
+    const current = out.find((model) => model.runtime === activeRuntime && model.id === liveEffort.modelId);
+    if (current) {
+      current.efforts = liveEffort.efforts;
+      current.defaultEffort = normalizeEffort(liveEffort.currentValue);
+    }
+  }
   return out;
 }
 
