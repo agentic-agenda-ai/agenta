@@ -445,7 +445,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
       ) : null}
       {projectUnavailable ? <p className="space-note" role="status">{t("此协作项目暂不可用")}</p> : null}
       {space && !projectUnavailable ? (
-        <div className="space-board" key={activeProjectId} hidden={Boolean(management)}>
+        <div className="space-board" key={`board:${activeProjectId}`} hidden={Boolean(management)}>
           <section className="space-list" aria-label={t("全部 Todo")}>
             <div className="space-actions space-list-top" role="group" aria-label={t("筛选 Todo")}>
               <button className="tab" aria-pressed={!reviewOnly} onClick={() => setReviewOnly(false)}>{t("全部 Todo")}</button>
@@ -550,7 +550,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
         </div>
       ) : null}
       {space && !projectUnavailable && management ? (
-        <div ref={managementPanel} key={activeProjectId} className="space-management">
+        <div ref={managementPanel} key={`management:${activeProjectId}`} className="space-management">
           <fieldset className="space-management-fields" disabled={locked || needsRefresh}>
             {invitation && (!archived || invitation.method !== "space.agentInvite") ? (
               <button className="ghost-button" type="button"
