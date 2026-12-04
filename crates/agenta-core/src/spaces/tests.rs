@@ -46,6 +46,7 @@ async fn a_lost_lease_fails_the_run_and_requires_explicit_redispatch() {
             description: String::new(),
             done_when: "Verified".into(),
             project_id: None,
+            parent_id: None,
         },
     )
     .await;
@@ -164,7 +165,7 @@ async fn legacy_space_migration_keeps_review_and_default_worker_authorization() 
         migrated["projects"],
         json!([{
             "id": migrated["defaultProjectId"], "name": "共享待办",
-            "reviewPolicy": "two_person", "agentIds": [agent_id],
+            "reviewPolicy": "two_person", "archived": false, "agentIds": [agent_id],
         }])
     );
     assert_eq!(
@@ -194,6 +195,7 @@ async fn legacy_space_migration_keeps_review_and_default_worker_authorization() 
             project_id: migrated["defaultProjectId"].as_str().unwrap().into(),
             name: None,
             review_policy: Some(SpaceReviewPolicy::Assignee),
+            archived: None,
         },
     )
     .await;

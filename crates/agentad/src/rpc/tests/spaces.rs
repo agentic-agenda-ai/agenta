@@ -754,7 +754,7 @@ async fn project_invites_preserve_space_membership_and_review_recovers_revoked_a
         view["projects"],
         json!([{
             "id": view["defaultProjectId"], "name": "共享待办",
-            "reviewPolicy": "assignee", "agentIds": [],
+            "reviewPolicy": "assignee", "archived": false, "agentIds": [],
         }])
     );
     let default_todo = owner(
@@ -924,5 +924,276 @@ async fn project_invites_preserve_space_membership_and_review_recovers_revoked_a
     .await;
     assert_eq!(status, StatusCode::OK, "{approved}");
     assert_eq!(approved["result"]["status"], "done");
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn shared_child_todos_require_a_parent_in_the_same_project_and_complete_independently() {
+    let state = fixture().await;
+    let app = crate::ws::router(state.clone());
+    let space = owner(&app, "space.create", json!({"name": "Shared"})).await;
+    let space = string(&space, "id");
+    let project = owner(
+        &app,
+        "space.projectCreate",
+        json!({
+            "spaceId": space, "name": "Project",
+        }),
+    )
+    .await;
+    let parent = owner(
+        &app,
+        "space.todoCreate",
+        json!({
+            "spaceId": space, "projectId": project["id"], "title": "Parent",
+            "description": "", "doneWhen": "All done",
+        }),
+    )
+    .await;
+    let (path, member_token) = join(&app, space, "Child assignee").await;
+    let create = |project_id: Value, parent_id: &Value| {
+        member(
+            &app,
+            &path,
+            &member_token,
+            "space.todoCreate",
+            json!({
+                "projectId": project_id, "parentId": parent_id, "title": "Child",
+                "description": "", "doneWhen": "Child done",
+            }),
+        )
+    };
+    assert_eq!(
+        create(Value::Null, &parent["id"]).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        create(project["id"].clone(), &json!("missing")).await.0,
+        StatusCode::CONFLICT
+    );
+    let (status, child) = create(project["id"].clone(), &parent["id"]).await;
+    assert_eq!(status, StatusCode::OK, "{child}");
+    let child = &child["result"];
+    assert_eq!(child["parentId"], parent["id"]);
+    assert_eq!(child["projectId"], parent["projectId"]);
+    assert_ne!(child["assigneeId"], parent["assigneeId"]);
+
+    let (status, result) = member(
+        &app,
+        &path,
+        &member_token,
+        "space.todoUpdate",
+        json!({
+            "todoId": child["id"], "version": 1, "status": "done", "result": "Child evidence",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let historical = owner(&app, "space.get", json!({"spaceId": space})).await;
+    assert_eq!(historical["todos"], json!([parent, result["result"]]));
+    assert_eq!(historical["todos"][0]["status"], "open");
+    assert_eq!(historical["todos"][1]["result"], "Child evidence");
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn archiving_keeps_history_and_clears_unstarted_runs_and_agent_invites() {
+    let state = fixture().await;
+    let app = crate::ws::router(state.clone());
+    let space = owner(&app, "space.create", json!({"name": "Shared"})).await;
+    let space = string(&space, "id");
+    let (path, member_token) = join(&app, space, "Operator").await;
+    let worker_path = format!("{path}/worker");
+    let project = owner(
+        &app,
+        "space.projectCreate",
+        json!({
+            "spaceId": space, "name": "Project",
+        }),
+    )
+    .await;
+    let project_id = &project["id"];
+    assert_eq!(project["archived"], false);
+    let create = |title| {
+        json!({
+            "spaceId": space, "projectId": project_id, "title": title,
+            "description": "", "doneWhen": "Checked",
+        })
+    };
+    let invitation = || async {
+        let (status, result) = member(
+            &app,
+            &path,
+            &member_token,
+            "space.agentInvite",
+            json!({
+                "projectId": project_id,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        invite(&result["result"])
+    };
+    let accept = async |link: Url| {
+        post(
+            &app,
+            link.path(),
+            link.fragment().unwrap(),
+            json!({
+                "projectId": project_id, "name": "Worker", "runtime": "fake",
+            }),
+        )
+        .await
+    };
+    let pending_invite = invitation().await;
+    let (status, worker) = accept(invitation().await).await;
+    assert_eq!(status, StatusCode::OK, "{worker}");
+    let token = string(&worker, "credential");
+    let call_worker = |params| post(&app, &worker_path, token, params);
+    let claim = || {
+        call_worker(json!({
+            "operation": "claim", "projectId": project_id, "deferredStart": true,
+        }))
+    };
+    assert_eq!(claim().await.0, StatusCode::OK);
+
+    let ready = owner(&app, "space.todoCreate", create("Ready")).await;
+    let queued = owner(&app, "space.todoCreate", create("Queued")).await;
+    let evidence = owner(&app, "space.todoCreate", create("Completed")).await;
+    let evidence = owner(
+        &app,
+        "space.todoUpdate",
+        json!({
+            "spaceId": space, "todoId": evidence["id"], "version": 1,
+            "status": "done", "result": "Previously delivered",
+        }),
+    )
+    .await;
+    let dispatch = |todo: &Value, version| {
+        json!({
+            "todoId": todo["id"], "version": version, "agentId": worker["agentId"],
+        })
+    };
+    assert_eq!(
+        member(
+            &app,
+            &path,
+            &member_token,
+            "space.todoDispatch",
+            dispatch(&ready, 1)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, leased) = claim().await;
+    assert_eq!(status, StatusCode::OK);
+    let lease = &leased["result"];
+    assert_eq!(lease["todoId"], ready["id"]);
+    assert_eq!(
+        member(
+            &app,
+            &path,
+            &member_token,
+            "space.todoDispatch",
+            dispatch(&queued, 1)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let archive = |archived| {
+        owner(
+            &app,
+            "space.projectUpdate",
+            json!({
+                "spaceId": space, "projectId": project_id, "archived": archived,
+            }),
+        )
+    };
+    assert_eq!(archive(true).await["archived"], true);
+    assert_eq!(
+        member(
+            &app,
+            &path,
+            &member_token,
+            "space.agentInvite",
+            json!({
+                "projectId": project_id,
+            })
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        accept(pending_invite.clone()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        member(
+            &app,
+            &path,
+            &member_token,
+            "space.todoCreate",
+            create("Blocked")
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        member(
+            &app,
+            &path,
+            &member_token,
+            "space.todoDispatch",
+            dispatch(&queued, 2)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(call_worker(json!({
+        "operation": "heartbeat", "runId": lease["runId"], "leaseId": lease["leaseId"], "started": true,
+    })).await.0, StatusCode::CONFLICT);
+    assert_eq!(claim().await, (StatusCode::OK, json!({"result": null})));
+
+    let (status, view) = member(&app, &path, &member_token, "space.get", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let view = &view["result"];
+    assert_eq!(view["projects"][1]["archived"], true);
+    assert_eq!(view["todos"][2], evidence);
+    assert_eq!(view["runs"][0]["status"], "failed");
+    assert_eq!(view["runs"][1]["status"], "failed");
+
+    let (_, rejected) = post(
+        &app,
+        "/rpc",
+        "test-token",
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "space.projectUpdate",
+            "params": {"spaceId": space, "projectId": view["defaultProjectId"], "archived": true},
+        }),
+    )
+    .await;
+    assert!(string(&rejected["error"], "message").contains("默认项目不可归档"));
+    assert_eq!(archive(false).await["archived"], false);
+    assert_eq!(accept(pending_invite).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(claim().await, (StatusCode::OK, json!({"result": null})));
+    assert_eq!(
+        member(
+            &app,
+            &path,
+            &member_token,
+            "space.todoDispatch",
+            dispatch(&queued, 2)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(claim().await.1["result"]["todoId"], queued["id"]);
     cleanup(state).await;
 }

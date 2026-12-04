@@ -84,6 +84,15 @@ struct Project {
     id: Id,
     name: String,
     review_policy: SpaceReviewPolicy,
+    #[serde(default)]
+    archived: bool,
+}
+
+impl Project {
+    fn ensure_active(&self) -> Result<()> {
+        ensure!(!self.archived, "项目已归档");
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,6 +263,9 @@ pub async fn redeem(
             None
         }
         (InviteKind::Agent, Redemption::Agent(params)) => {
+            space
+                .project(project_id.as_deref().unwrap_or(space.default_project_id()))?
+                .ensure_active()?;
             let agent = SpaceAgent {
                 id: new_id(),
                 project_id: project_id.clone(),
@@ -360,6 +372,7 @@ impl Space {
             id: project.id.clone(),
             name: project.name.clone(),
             review_policy: project.review_policy,
+            archived: project.archived,
             agent_ids: self
                 .agents
                 .iter()
@@ -482,9 +495,8 @@ impl Space {
                 return Ok(self.issue(&actor.id, InviteKind::Member(name), project_id, now));
             }
             AgentInvite { project_id } => {
-                if let Some(id) = &project_id {
-                    self.project(id)?;
-                }
+                self.project(project_id.as_deref().unwrap_or(self.default_project_id()))?
+                    .ensure_active()?;
                 self.record(
                     conn,
                     &actor.id,
@@ -501,6 +513,7 @@ impl Space {
                     id: new_id(),
                     name: required_text(&name, "项目名称不能为空")?,
                     review_policy: SpaceReviewPolicy::Assignee,
+                    archived: false,
                 };
                 let data = json!(self.project_view(&project));
                 self.projects.push(project);
@@ -510,11 +523,16 @@ impl Space {
                 project_id,
                 name,
                 review_policy,
+                archived,
             } => {
                 require_owner(owner)?;
                 ensure!(
-                    name.is_some() || review_policy.is_some(),
+                    name.is_some() || review_policy.is_some() || archived.is_some(),
                     "请提供要更新的项目字段"
+                );
+                ensure!(
+                    archived != Some(true) || project_id != self.default_project_id(),
+                    "内置默认项目不可归档"
                 );
                 let project = self
                     .projects
@@ -526,6 +544,17 @@ impl Space {
                 }
                 if let Some(policy) = review_policy {
                     project.review_policy = policy;
+                }
+                if let Some(archived) = archived {
+                    project.archived = archived;
+                    if archived {
+                        self.invites.retain(|invite| {
+                            !matches!(invite.kind, InviteKind::Agent)
+                                || invite.project_id.as_deref() != Some(&project_id)
+                        });
+                        self.fail_archived_project_runs(conn, &actor.id, &project_id, now)
+                            .await?;
+                    }
                 }
                 (
                     "space.projectUpdate",
@@ -572,14 +601,26 @@ impl Space {
                 description,
                 done_when,
                 project_id,
+                parent_id,
             } => {
-                let project_id = self
-                    .project(project_id.as_deref().unwrap_or(self.default_project_id()))?
-                    .id
-                    .clone();
+                let project =
+                    self.project(project_id.as_deref().unwrap_or(self.default_project_id()))?;
+                project.ensure_active()?;
+                if let Some(id) = &parent_id {
+                    let parent = self
+                        .todos
+                        .iter()
+                        .find(|todo| &todo.id == id)
+                        .context("父 Todo 不属于此协作空间")?;
+                    ensure!(
+                        self.todo_project_id(parent) == project.id,
+                        "父子 Todo 必须属于同一项目"
+                    );
+                }
                 let todo = SpaceTodo {
                     id: new_id(),
-                    project_id: Some(project_id),
+                    project_id: Some(project.id.clone()),
+                    parent_id,
                     title: required_text(&title, "Todo 标题不能为空")?,
                     description,
                     done_when,
@@ -825,6 +866,7 @@ fn default_project(id: &str, review_policy: SpaceReviewPolicy) -> Project {
         id: id.into(),
         name: "共享待办".into(),
         review_policy,
+        archived: false,
     }
 }
 
