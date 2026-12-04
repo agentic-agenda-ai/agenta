@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
-import { copyText } from "../lib/clipboard";
+import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
 import type { Agent, BotBinding, BotRoute, LarkGroupTrigger, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
 import { useApp } from "../state";
@@ -489,7 +489,7 @@ export function EditBotModal({
           <h3 className="field-label">{t("群派工示例（默认指令）")}</h3>
           <div className="bot-dispatch-example">
             <pre><code>{dispatchExample}</code></pre>
-            <button type="button" className="ghost-button" onClick={() => void copyText(dispatchExample, toast)}>
+            <button type="button" className="ghost-button" onClick={() => void copyTextWithFeedback(dispatchExample, toast)}>
               {t("复制示例")}
             </button>
           </div>

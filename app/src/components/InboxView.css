@@ -1,4 +1,4 @@
-.inbox-page :is(.inbox-actions button, .inbox-back, .inbox-filters button):focus-visible {
+.inbox-page :is(.inbox-actions button, .inbox-back, .inbox-filters button, .inbox-undo button):focus-visible {
   outline: 1px solid var(--accent);
   outline-offset: -2px;
 }
@@ -16,6 +16,25 @@
 
 .inbox-page .inbox-action-icon[data-action="unsnooze"]::after {
   display: none;
+}
+
+.inbox-undo {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  padding: 8px var(--list-gutter);
+  border-top: 1px solid var(--border);
+}
+
+.inbox-undo span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-undo button {
+  flex: none;
 }
 
 .inbox-reply-input {

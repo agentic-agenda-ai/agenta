@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { t } from "./lib/i18n";
 import { AppProvider, useApp } from "./state";
+import { EnvironmentFrame } from "./components/EnvironmentFrame";
 import { MainWindow } from "./components/MainWindow";
 import { Onboarding } from "./components/Onboarding";
 import { QuickCapture } from "./components/QuickCapture";
@@ -52,9 +53,12 @@ function AppContent() {
 
 export default function App() {
   usePreferences();
+  const capture = new URLSearchParams(window.location.search).get("capture") === "1";
   return (
     <AppProvider>
-      <AppContent />
+      <EnvironmentFrame capture={capture}>
+        <AppContent />
+      </EnvironmentFrame>
       <ActionTooltips />
     </AppProvider>
   );

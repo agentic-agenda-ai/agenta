@@ -35,7 +35,7 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
   }
 
   async function addWorkspace() {
-    const directory = await window.agenta?.pickDirectory();
+    const directory = await window.agenta?.pickDirectory?.();
     if (!directory) return;
     const workspace = await changeWorkspace<Workspace>("workspace.add", { path: directory, name: null }, t("工作区已添加"));
     if (workspace) setSelectedId(workspace.id);
@@ -59,7 +59,9 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
     <SettingsPage
       title={t("工作区")}
       subtitle={t("管理 Git 仓库和普通目录。")}
-      action={<button className="primary-button" type="button" disabled={saving} onClick={() => void addWorkspace()}>{t("＋ 添加工作区")}</button>}
+      action={window.agenta?.pickDirectory && (
+        <button className="primary-button" type="button" disabled={saving} onClick={() => void addWorkspace()}>{t("＋ 添加工作区")}</button>
+      )}
     >
       {selected ? (
         <SettingsEntityPanel
@@ -75,7 +77,7 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
           title={selected.name}
           subtitle={workspaceKind(selected)}
           action={window.agenta?.openPath ? (
-            <button className="ghost-button" type="button" onClick={() => void window.agenta?.openPath(selected.path)}>{t("打开目录")}</button>
+            <button className="ghost-button" type="button" onClick={() => void window.agenta?.openPath?.(selected.path)}>{t("打开目录")}</button>
           ) : null}
           footer={<button className="settings-entity-delete" type="button" disabled={saving} onClick={() => void removeWorkspace(selected)}>{t("移除工作区")}</button>}
         >

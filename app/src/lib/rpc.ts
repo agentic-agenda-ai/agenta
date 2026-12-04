@@ -38,6 +38,12 @@ export class RpcClient {
   }
 
   private async refreshEndpoint(): Promise<void> {
+    if (window.agenta?.remotePort) {
+      this.port = window.agenta.remotePort;
+      // Electron supplies remote authorization in the handshake.
+      this.token = "";
+      return;
+    }
     this.port = await this.resolvePort();
     this.token = await this.resolveToken();
   }

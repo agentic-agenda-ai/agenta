@@ -64,7 +64,12 @@ function installFixture(inbox, rejectRefresh) {
         switch (params.action) {
           case "read": item.status = "read"; break;
           case "unread": item.status = "unread"; break;
-          case "archive": item.archived = true; break;
+          case "archive": {
+            item.archived = true;
+            if (item.status === "snoozed") item.status = "read";
+            item.snoozeUntil = null;
+            break;
+          }
           case "restore": item.archived = false; break;
           case "snooze": item.status = "snoozed"; item.snoozeUntil = params.snoozeUntil; break;
           case "unsnooze": item.status = "unread"; item.snoozeUntil = null; break;
@@ -99,6 +104,7 @@ const action = (id, name) =>
 const activeFilter = '.inbox-filters button[aria-pressed="true"]';
 const dialog = '[role="dialog"]';
 const search = '.inbox-search input';
+const undo = '.inbox-undo button';
 const date = (offset = 0) => new Date(Date.now() + offset).toISOString();
 const item = (id, status = "unread", offset = 0, extra = {}) => ({
   id, status, title: "Message " + id, body: "Notes for " + id,
@@ -177,10 +183,13 @@ async function run() {
       field.dispatchEvent(new Event("input", { bubbles: true }));
     }, selector, value);
     const key = async (key, modifiers = 0) => {
-      const keyCode = { Tab: 9, Enter: 13, Escape: 27, End: 35, Home: 36, ArrowUp: 38, ArrowDown: 40 }[key];
-      const params = { key, code: key, windowsVirtualKeyCode: keyCode, modifiers };
-      await cdp.sendCommand("Input.dispatchKeyEvent", key === "Enter"
-        ? { ...params, type: "keyDown", text: "\r", unmodifiedText: "\r" }
+      const letter = /^[a-z]$/.test(key);
+      const keyCode = letter ? key.toUpperCase().charCodeAt(0)
+        : { Tab: 9, Enter: 13, Escape: 27, End: 35, Home: 36, ArrowUp: 38, ArrowDown: 40 }[key];
+      const params = { key, code: letter ? "Key" + key.toUpperCase() : key, windowsVirtualKeyCode: keyCode, modifiers };
+      const input = key === "Enter" ? "\r" : letter && modifiers === 0 ? key : "";
+      await cdp.sendCommand("Input.dispatchKeyEvent", input
+        ? { ...params, type: "keyDown", text: input, unmodifiedText: input }
         : { ...params, type: "rawKeyDown" });
       await cdp.sendCommand("Input.dispatchKeyEvent", { ...params, type: "keyUp" });
     };
@@ -205,6 +214,144 @@ async function run() {
     const finish = (error = null) => page((message) => window.inboxFixture.pending.shift()(message), error);
 
     const scenarios = [
+      ["keyboard archive and undo across the message list", async () => {
+        await load([item("first", "read"), item("second", "read", -1000), item("third", "read", -2000)]);
+        await page((s) => document.querySelector(s).focus(), row("first"));
+        await key("ArrowDown");
+        assert.ok(await focusIs(row("second")), "Down selects the second message");
+        await key("e");
+        await until(() => focusIs(row("third")), "E archives the focused message and advances to the next one");
+        assert.ok(!(await matches(row("second"))));
+        await key("z");
+        await until(() => matches(row("second")), "Z restores the archived message in place");
+        assert.ok(await focusIs(row("third")), "Undo keeps the current row focused");
+        assert.equal((await requests("restore"))[0].id, "second");
+        assert.ok(!(await matches(undo)));
+        await key("e");
+        await until(() => focusIs(row("second")), "Archiving the last row falls back to the previous row");
+      }],
+      ["Z undoes an archive made with the existing button", async () => {
+        await load([item("first", "read"), item("second", "read", -1000)]);
+        await click(action("first", "archive"));
+        await until(() => focusIs(row("second")), "Archive advances to the remaining row");
+        await key("z");
+        await until(() => matches(row("first")), "Z restores a message archived by button");
+      }],
+      ["detail archive and undo in an empty list", async () => {
+        await load([item("only", "replied")]);
+        await click(row("only"));
+        await until(() => matches(".inbox-detail"), "The message opens");
+        await page(() => document.querySelector(".inbox-detail").focus());
+        await key("e");
+        await until(() => focusIs(undo), "E returns to the empty list and focuses Undo");
+        assert.equal(await text(undo), "撤销归档");
+        assert.equal(await text(".empty-state h3"), "没有未归档的消息");
+        await click(undo);
+        await until(() => focusIs(row("only")), "Clicking Undo restores focus to the message");
+        assert.equal(await text(".inbox-outcome"), "已回复");
+        await key("e");
+        await until(() => focusIs(undo), "Undo can be used by keyboard in the empty list");
+        await key("z");
+        await until(() => focusIs(row("only")), "Z restores the only message and focuses it");
+      }],
+      ["search, modifiers, IME and dialogs protect the shortcuts", async () => {
+        await load([item("first", "read"), lark("second")]);
+        await click(action("first", "archive"));
+        await until(() => focusIs(row("second")), "The second row remains");
+        for (const modifier of [1, 2, 4, 8]) {
+          await key("e", modifier);
+          await key("z", modifier);
+        }
+        await page(() => {
+          for (const key of ["e", "z"]) {
+            document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, isComposing: true }));
+          }
+        });
+        assert.ok(await focusIs(row("second")));
+        await page((s) => document.querySelector(s).focus(), search);
+        await key("e");
+        await key("z");
+        assert.equal(await page((s) => document.querySelector(s).value, search), "ez");
+        assert.ok(await focusIs(search));
+        await key("Tab");
+        assert.ok(await focusIs(".inbox-search .search-clear"));
+        await key("z");
+        await fill(search, "");
+        await click(action("second", "reply"));
+        const textarea = `${dialog} textarea`;
+        await until(() => focusIs(textarea), "Reply focuses the input");
+        await page((s) => {
+          const input = document.querySelector(s);
+          input.setSelectionRange(input.value.length, input.value.length);
+        }, textarea);
+        await key("e");
+        await key("z");
+        assert.equal(await page((s) => document.querySelector(s).value, textarea), "Suggested replyez");
+        await key("Tab");
+        assert.ok(await focusIs(`${dialog} button`));
+        await key("e");
+        await key("z");
+        assert.equal((await requests("archive")).length, 1);
+        assert.equal((await requests("restore")).length, 0);
+        await key("Escape");
+        await key("z");
+        await until(() => matches(row("first")), "Leaving the dialog re-enables Z");
+      }],
+      ["failed archive and undo retain focus and can be retried", async () => {
+        await load([item("first", "read"), item("second", "read", -1000)]);
+        await click(action("first", "archive"));
+        await until(() => focusIs(row("second")), "First archive succeeds");
+        await defer("archive");
+        await key("e");
+        await key("e");
+        assert.equal((await requests("archive")).length, 2, "Pending archive cannot submit again");
+        await finish("Fixture archive failed");
+        assert.ok(await focusIs(row("second")));
+        assert.ok(await matches(row("second")));
+        assert.match(await text(".inbox-undo"), /Message first/);
+        await defer("restore");
+        await click(undo);
+        await key("z");
+        assert.equal((await requests("restore")).length, 1, "Pending undo cannot submit again");
+        await finish("Fixture restore failed");
+        assert.ok(await focusIs(undo));
+        assert.ok(!(await matches(row("first"))));
+        await key("z");
+        await finish();
+        await until(() => focusIs(row("first")), "Undo retry restores the message and its focus");
+      }],
+      ["undo tracks only the latest ordinary archive", async () => {
+        await load([
+          item("first", "read"), item("second", "read", -1000),
+          item("later", "snoozed", -2000, { snoozeUntil: date(3600_000) }),
+        ]);
+        await filter("稍后");
+        await click(action("later", "archive"));
+        await until(() => focusIs(activeFilter), "Archiving a reminder returns focus to its filter");
+        assert.ok(!(await matches(undo)));
+        await filter("归档");
+        await click(action("later", "restore"));
+        await until(() => focusIs(activeFilter), "Manual restore remains available");
+        await filter("消息列表");
+        assert.equal(await text(`.inbox-item:has(${row("later")}) .inbox-outcome`), "已读");
+        // Re-snooze the restored message so we can also test preserving a previous undo.
+        await click(action("later", "snooze"));
+        await clickText(`${dialog} button`, "设置提醒");
+        await until(() => text(`.inbox-item:has(${row("later")}) .inbox-outcome`).then((value) => value === "稍后至"),
+          "The restored message can be snoozed again");
+        await click(action("first", "archive"));
+        await until(() => focusIs(row("second")), "Archiving the first row advances");
+        await key("e");
+        await until(() => focusIs(row("later")), "Archiving the second row advances");
+        await key("e");
+        await until(() => focusIs(undo), "A reminder archive preserves the previous Undo button");
+        assert.match(await text(".inbox-undo"), /Message second/);
+        await key("z");
+        await until(() => focusIs(row("second")), "Undo restores the latest ordinary archive only");
+        assert.ok(!(await matches(row("later"))));
+        assert.ok(!(await matches(row("first"))));
+        assert.ok(!(await matches(undo)));
+      }],
       ["keyboard selection and Back", async () => {
         await load([item("first"), item("second", "read", -1000), item("third", "read", -2000)]);
         await page((s) => document.querySelector(s).focus(), row("first"));
@@ -235,7 +382,7 @@ async function run() {
         await click(action("first", "archive"));
         await until(() => focusIs(row("second")), "Moving out of the filter focuses the next row");
         await click(action("second", "archive"));
-        await until(() => focusIs(activeFilter), "Removing the final row returns focus to its filter");
+        await until(() => focusIs(undo), "Removing the final row focuses Undo");
         assert.equal(await text(".empty-state h3"), "没有待处理的消息");
       }],
       ["automatic mark-read failure can be retried from details", async () => {
