@@ -15,7 +15,11 @@ function installFixture() {
     { id: "maintenance", name: "巡检小组", allowedWorkspaceIds: ["repo"] },
   ];
   const projects = [{ id: "personal", name: "个人待办", isDefault: true, archived: false }];
-  const todos = [];
+  const todos = [{
+    id: "attention-personal", projectId: "personal", title: "个人待处理事项", status: "needs_me",
+    needsMeReason: "核对记录", description: "", doneWhen: "", priority: "medium", quadrant: "not_urgent_important",
+    tags: [], workspaceIds: [], plan: [], pullRequests: [], createdAt: at, updatedAt: at,
+  }];
   const space = { id: "team", name: "客户端团队", role: "owner" };
   const snapshot = {
     settings: { onboarded: true, theme: "dark", inputCommands: [], defaultWorkspaceId: "repo" },
@@ -28,7 +32,21 @@ function installFixture() {
   const sharedTodos = [
     { id: "shared-todo", projectId: "shared", title: "团队公共事项" },
     { id: "feishu-todo", projectId: "feishu", title: "接入消息来源" },
-  ].map((todo) => ({ ...todo, description: "", doneWhen: "", status: "open", version: 1 }));
+    { id: "mine", projectId: "feishu", title: "负责人验收", status: "in_review",
+      assigneeId: "member", submittedBy: "member", submittedReviewPolicy: "assignee" },
+    { id: "theirs", projectId: "feishu", title: "他人的负责人验收", status: "in_review",
+      assigneeId: "partner", submittedBy: "member", submittedReviewPolicy: "assignee" },
+    { id: "two-person", projectId: "feishu", title: "同伴双人验收", status: "in_review",
+      submittedBy: "partner-agent", submittedReviewPolicy: "two_person" },
+    { id: "own-submission", projectId: "feishu", title: "自己的双人验收", status: "in_review",
+      submittedBy: "member", submittedReviewPolicy: "two_person" },
+    { id: "inactive-submission", projectId: "feishu", title: "已失效的提交者", status: "in_review",
+      submittedBy: "inactive", submittedReviewPolicy: "two_person" },
+  ].map((todo) => ({ description: "", doneWhen: "", status: "open", version: 1, updatedAt: at, ...todo }));
+  const runs = [{ id: "pending-run", todoId: "feishu-todo", agentId: "own-agent",
+    status: "running", awaitingStart: true, updatedAt: at, todoVersion: 1 }];
+  const worker = { id: "worker", agentId: "own-agent", status: "online", source: "http://localhost/spaces/team",
+    run: { runId: "pending-run", title: "确认项目运行", status: "pending" } };
   window.agenta = {
     openExternal: async (url) => { opened.push(url); },
     onOpenView: (callback) => {
@@ -66,13 +84,20 @@ function installFixture() {
         case "approval.listForTodo": return reply([]);
         case "space.list": return reply([space]);
         case "space.get": return reply({
-          ...space, actorId: "member", members: [], groups: [], agents: [], runs: [],
+          ...space, actorId: "member", groups: [], runs,
+          members: [
+            { id: "member", name: "我", active: true },
+            { id: "partner", name: "同事", active: true },
+            { id: "inactive", name: "已移除成员", active: false },
+          ],
+          agents: [{ id: "partner-agent", name: "同事的 Agent", memberId: "partner", active: true }],
           todos: sharedTodos,
           projects: [{ id: "shared", name: "共享待办" }, { id: "feishu", name: "飞书接入" },
             { id: "archived", name: "已归档项目", archived: true }]
             .map((project) => ({ ...project, agentIds: [], reviewPolicy: "assignee" })),
           defaultProjectId: "shared",
         });
+        case "spaceWorker.list": return reply([worker]);
         case "space.todoCreate": {
           const todo = { ...params, id: "shared-captured", status: "open", version: 1 };
           sharedTodos.push(todo);
@@ -193,6 +218,19 @@ async function run() {
 
   try {
     await window.loadFile(join(outDir, "index.html"), { query: { port: "1" } });
+    await find(".space-attention .todo-row", "负责人验收");
+    await find(".space-attention .todo-row", "确认项目运行");
+    const attention = await page(() => [...document.querySelectorAll(".space-attention .todo-title")].map((entry) => entry.textContent));
+    assert.deepEqual(attention, ["负责人验收", "同伴双人验收", "确认项目运行"]);
+    assert.equal(await page(() => document.querySelector('.side-item[aria-label="需要我 · 1"] .side-count')?.textContent), "1");
+    await input(".agenda-list-search input", "无匹配任务");
+    assert.doesNotMatch(await listText(), /个人待处理事项/);
+    await find(".space-attention .todo-row", "确认项目运行");
+    await click(".space-attention .todo-row", "确认项目运行");
+    await find(".side-space-projects .side-item[aria-current=page]", "飞书接入");
+    if (process.env.AGENTA_TEST_PROJECT_SPACES === "1") {
+      await find(".space-list .todo-row[aria-current=true]", "接入消息来源");
+    }
     await newProject("Agenta 发版");
     // No directory or group is required for a project or its first Todo.
     assert.deepEqual((await calls("project.create"))[0], { name: "Agenta 发版" });
