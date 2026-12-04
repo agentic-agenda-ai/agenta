@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import type { SpaceGroup } from "../protocol/SpaceGroup";
 import type { SpaceReviewDecision } from "../protocol/SpaceReviewDecision";
 import type { SpaceSnapshot } from "../protocol/SpaceSnapshot";
@@ -17,10 +17,10 @@ const runStages = { queued: "排队中", running: "运行中", in_review: "待�
 
 type Mutation = (method: string, params: object, onSuccess?: () => void) => void;
 
-function NameForm({ label, action, onCreate, autoFocus = false }: {
+function NameForm({ label, action, onCreate, primary = false }: {
   label: string;
   action: string;
-  autoFocus?: boolean;
+  primary?: boolean;
   onCreate: (name: string, reset: () => void) => void;
 }) {
   const [name, setName] = useState("");
@@ -29,9 +29,9 @@ function NameForm({ label, action, onCreate, autoFocus = false }: {
       event.preventDefault();
       if (name.trim()) onCreate(name.trim(), () => setName(""));
     }}>
-      <input className="text-input" aria-label={t(label)} placeholder={t(label)} autoFocus={autoFocus} required value={name}
+      <input className="text-input" aria-label={t(label)} placeholder={t(label)} required value={name}
         onChange={(event) => setName(event.target.value)} />
-      <button className={autoFocus ? "primary-button" : "ghost-button"} disabled={!name.trim()}>{t(action)}</button>
+      <button className={primary ? "primary-button" : "ghost-button"} disabled={!name.trim()}>{t(action)}</button>
     </form>
   );
 }
@@ -56,9 +56,10 @@ function todoFields(event: FormEvent<HTMLFormElement>) {
   };
 }
 
-export function CreateSpaceDialog({ onClose, onCreated }: {
+export function CreateSpaceDialog({ onClose, onCreated, returnFocus }: {
   onClose: () => void;
   onCreated: (summary: SpaceSummary) => void;
+  returnFocus: RefObject<HTMLButtonElement | null>;
 }) {
   const { connection, rpc } = useApp();
   const [busy, setBusy] = useState(false);
@@ -77,9 +78,10 @@ export function CreateSpaceDialog({ onClose, onCreated }: {
   }
 
   return (
-    <Modal title={t("新建空间")} onClose={() => { if (!busy) onClose(); }} width={440}>
+    <Modal title={t("新建空间")} onClose={() => { if (!busy) onClose(); }} width={440}
+      initialFocus="input" returnFocus={returnFocus}>
       <fieldset className="space-create" disabled={!online || busy}>
-        <NameForm label="空间名称" action="创建空间" autoFocus onCreate={(name) => void create(name)} />
+        <NameForm label="空间名称" action="创建空间" primary onCreate={(name) => void create(name)} />
       </fieldset>
       {!online ? <p role="status">{t("连接恢复后可用")}</p> : null}
     </Modal>

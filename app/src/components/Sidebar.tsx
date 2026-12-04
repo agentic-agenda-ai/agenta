@@ -170,7 +170,7 @@ export function Sidebar({
   activeSpaceId?: string;
   spaceListStatus: "loading" | "ready" | "error";
   onSpace: (id: string) => void;
-  onNewSpace: () => void;
+  onNewSpace: (trigger: HTMLButtonElement) => void;
   onRefreshSpaces: () => void;
   settingsMenu?: ReactNode;
   onView: (view: View) => void;
@@ -261,7 +261,7 @@ export function Sidebar({
                         data-tooltip={t("刷新空间列表")} disabled={!connected || spaceListStatus === "loading"}
                         onClick={onRefreshSpaces}>↻</button>
                       <button type="button" className="side-manage" aria-label={t("新建空间")}
-                        disabled={!connected} onClick={onNewSpace}>{t("新建")}</button>
+                        disabled={!connected} onClick={(event) => onNewSpace(event.currentTarget)}>{t("新建")}</button>
                     </div>
                   </header>
                   <div className="side-links">
