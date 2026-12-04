@@ -25,8 +25,20 @@ function installFixture() {
   };
   const calls = [];
   const opened = [];
-  window.agenta = { openExternal: async (url) => { opened.push(url); } };
-  window.projectFixture = { calls, snapshot, opened };
+  const sharedTodos = [
+    { id: "shared-todo", projectId: "shared", title: "团队公共事项" },
+    { id: "feishu-todo", projectId: "feishu", title: "接入消息来源" },
+  ].map((todo) => ({ ...todo, description: "", doneWhen: "", status: "open", version: 1 }));
+  window.agenta = {
+    openExternal: async (url) => { opened.push(url); },
+    onOpenView: (callback) => {
+      window.projectFixture.openView = callback;
+      return () => {};
+    },
+    closeCapture: () => {},
+    openSharedTodo: (target) => { window.projectFixture.sharedTarget = target; },
+  };
+  window.projectFixture = { calls, snapshot, opened, sharedTodos };
 
   window.WebSocket = class {
     static CONNECTING = 0;
@@ -55,14 +67,16 @@ function installFixture() {
         case "space.list": return reply([space]);
         case "space.get": return reply({
           ...space, actorId: "member", members: [], groups: [], agents: [], runs: [],
-          todos: [
-            { id: "shared-todo", projectId: "shared", title: "团队公共事项" },
-            { id: "feishu-todo", projectId: "feishu", title: "接入消息来源" },
-          ].map((todo) => ({ ...todo, description: "", doneWhen: "", status: "open", version: 1 })),
+          todos: sharedTodos,
           projects: [{ id: "shared", name: "共享待办" }, { id: "feishu", name: "飞书接入" }]
             .map((project) => ({ ...project, agentIds: [], reviewPolicy: "assignee" })),
           defaultProjectId: "shared",
         });
+        case "space.todoCreate": {
+          const todo = { ...params, id: "shared-captured", status: "open", version: 1 };
+          sharedTodos.push(todo);
+          return reply(todo);
+        }
         case "router.suggest": return reply({
           groupId: params.workspaceId === "repo" ? "maintenance" : null,
           priority: "medium", quadrant: "not_urgent_important",
@@ -112,7 +126,8 @@ async function run() {
   window.webContents.session.webRequest.onBeforeRequest(({ url }, respond) => {
     respond({ cancel: /^(https?|wss?):/.test(url) });
   });
-  const page = (fn, ...args) => window.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
+  let activeWindow = window;
+  const page = (fn, ...args) => activeWindow.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
   const find = (selector, label, click) => page((selector, label, click) => new Promise((resolve, reject) => {
     const observer = new MutationObserver(check);
     const timer = setTimeout(() => {
@@ -221,7 +236,7 @@ async function run() {
     await input("#join-space-invite", `https://example.test${invitePath}/agent-accept#demo-secret`);
     await click(`${dialog} button[type=submit]`, "打开邀请");
     assert.deepEqual(await page(() => window.projectFixture.opened), []);
-    for (const invite of [`https://example.test${invitePath}#demo-secret`, `http://127.0.0.1:4719${invitePath}#local-secret`]) {
+    for (const invite of [`https://example.test${invitePath}?project=12345678-1234-1234-1234-123456789abc#demo-secret`, `http://127.0.0.1:4719${invitePath}#local-secret`]) {
       await input("#join-space-invite", invite);
       await click(`${dialog} button[type=submit]`, "打开邀请");
       await find(".app-main:not([inert])");
@@ -262,7 +277,48 @@ async function run() {
       { projectId: "project-2", workspaceIds: ["repo"], groupId: "maintenance" },
       { projectId: "personal", workspaceIds: [], groupId: null },
     ]);
-    console.log("Personal projects: name-only creation, shared directory, group override, isolated list bookmarks and global capture");
+    const captureWindow = new BrowserWindow({ show: false, width: 780, height: 370,
+      webPreferences: { preload, contextIsolation: false, backgroundThrottling: false } });
+    try {
+      activeWindow = captureWindow;
+      await captureWindow.loadFile(join(outDir, "index.html"), { query: { port: "1", capture: "1" } });
+      await find(".capture-project", "个人待办");
+      assert.deepEqual(await calls("space.list"), []);
+      await input(".capture-input textarea", "共享快录任务");
+      await click(".capture-actions button", "选择共享项目");
+      await find("#capture-shared-space");
+      assert.equal(await page(() => document.querySelector('.capture-footer button[type=submit]').disabled), true);
+      await input("#capture-shared-space", "team");
+      await input("#capture-shared-project", "feishu");
+      await find(".capture-sharing-note", "客户端团队");
+      await input("#capture-shared-criteria", "收到消息");
+      await click(".capture-footer button[type=submit]", "保存到共享项目");
+      await find(".capture-project", "个人待办");
+      assert.deepEqual(await calls("space.todoCreate"), [
+        { spaceId: "team", projectId: "feishu", title: "共享快录任务", description: "共享快录任务", doneWhen: "收到消息" },
+      ]);
+      assert.deepEqual(await calls("todo.create"), []);
+      assert.deepEqual(await calls("session.create"), []);
+      const target = await page(() => window.projectFixture.sharedTarget);
+      assert.deepEqual(target, {
+        spaceId: "team", projectId: "feishu", todoId: "shared-captured", spaceName: "客户端团队", projectName: "飞书接入",
+      });
+      activeWindow = window;
+      await page((target) => {
+        window.projectFixture.sharedTodos.push({ id: target.todoId, projectId: target.projectId,
+          title: "共享快录任务", description: "", doneWhen: "", status: "open", version: 1 });
+        window.projectFixture.openView({ ...target, view: "spaces" });
+      }, target);
+      await find(".toast.success", "客户端团队 / 飞书接入");
+      await find(".side-space-projects .side-item[aria-current=page]", "飞书接入");
+      if (process.env.AGENTA_TEST_PROJECT_SPACES === "1") {
+        await find(".space-list .todo-row[aria-current=true]", "共享快录任务");
+      }
+    } finally {
+      activeWindow = window;
+      captureWindow.destroy();
+    }
+    console.log("Personal projects, collaboration invites and explicit shared capture passed");
   } finally {
     window.destroy();
   }

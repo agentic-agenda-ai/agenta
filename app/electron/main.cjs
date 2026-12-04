@@ -582,6 +582,13 @@ ipcMain.on("agenta:toggle-capture", () => {
   toggleCapture();
 });
 ipcMain.handle("agenta:capture-visible", () => Boolean(captureWindow?.isVisible()));
+ipcMain.on("agenta:open-shared-todo", (event, target) => {
+  if (event.sender !== captureWindow?.webContents || !target) return;
+  const { spaceId, projectId, todoId, spaceName, projectName } = target;
+  if (![spaceId, projectId, todoId, spaceName, projectName].every((value) => typeof value === "string" && value)) return;
+  captureWindow.hide();
+  openTarget({ view: "spaces", spaceId, projectId, todoId, spaceName, projectName });
+});
 ipcMain.on("agenta:todo-created", (_event, todoId) => {
   if (mainWindow) {
     mainWindow.webContents.send("agenta:todo-created", todoId);

@@ -416,7 +416,9 @@ export function MainWindow() {
     openTodoLocation(todoId, null, todo);
   });
   const handleOpenView = useEffectEvent((target: AgentaOpenTarget) => {
-    if (target.sessionId) {
+    if (target.view === "spaces") {
+      openCapturedSpaceTodo(target);
+    } else if (target.sessionId) {
       if (target.seq) {
         showMessage({ sessionId: target.sessionId, seq: target.seq });
         return;
@@ -598,6 +600,12 @@ export function MainWindow() {
       const key = spaceBookmarkKey(id, projectId ?? spaceProjectIndex[id]?.defaultProjectId ?? undefined);
       setSpaceTodoBookmarks((current) => ({ ...current, [key]: todoId }));
     }
+  }
+
+  function openCapturedSpaceTodo(target: AgentaSharedTodoTarget) {
+    setSpaceListRequest((current) => current + 1);
+    openSpace(target.spaceId, target.projectId, target.todoId);
+    toast(t("已保存到「{0} / {1}」。", target.spaceName, target.projectName), "success");
   }
 
   function openSpaceSession(id: string, origin: SpaceTodoLocation) {
@@ -1159,6 +1167,7 @@ export function MainWindow() {
               onClose={() => setCaptureMode(null)}
               onCreated={openCreatedTodo}
               onOpenSessions={openStandaloneSessions}
+              onOpenSharedTodo={openCapturedSpaceTodo}
             />
           </ResizableDialog>
         </div>

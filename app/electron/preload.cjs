@@ -33,6 +33,7 @@ contextBridge.exposeInMainWorld("agenta", {
   openStandaloneSessions: (sessionId) => ipcRenderer.send("agenta:open-standalone-sessions", sessionId),
   toggleCapture: () => ipcRenderer.send("agenta:toggle-capture"),
   isCaptureVisible: () => ipcRenderer.invoke("agenta:capture-visible"),
+  openSharedTodo: (target) => ipcRenderer.send("agenta:open-shared-todo", target),
   notifyCreated: (todoId) => ipcRenderer.send("agenta:todo-created", todoId),
   onTodoCreated: (callback) => {
     const listener = (_event, todoId) => callback(todoId);
