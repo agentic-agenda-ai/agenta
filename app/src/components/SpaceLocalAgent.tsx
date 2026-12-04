@@ -4,7 +4,7 @@ import { t } from "../lib/i18n";
 import type { SpaceWorkerConnectParams, SpaceWorkerConnection } from "../protocol";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
-import { SpaceWorkerDirectorySelect, useSpaceWorkerConnections, WorkerConnection } from "./SpaceWorkerSettings";
+import { SpaceWorkerDirectorySelect, useSpaceWorkerConnections, WorkerConnection, type WorkerResultDraft } from "./SpaceWorkerSettings";
 import { Modal } from "./ui";
 
 function isLocalDesktop() {
@@ -132,6 +132,7 @@ type RunProps = {
   disabled?: boolean;
   onOpenSession: (sessionId: string) => void;
   onUpdated?: () => void | Promise<void>;
+  resultDraft?: WorkerResultDraft;
 };
 
 export function SpaceLocalRun(props: RunProps) {
@@ -139,11 +140,11 @@ export function SpaceLocalRun(props: RunProps) {
   return <LocalRun {...props} />;
 }
 
-function LocalRun({ spaceId, runId, disabled, onOpenSession, onUpdated }: RunProps) {
+function LocalRun({ spaceId, runId, disabled, onOpenSession, onUpdated, resultDraft }: RunProps) {
   const shares = useSpaceWorkerConnections();
   const matches = shares.filter((share) => share.run?.runId === runId && belongsToSpace(share, spaceId));
   if (matches.length !== 1) return null;
   const [share] = matches;
   return <WorkerConnection key={`${share.id}/${runId}`} share={share} runOnly disabled={disabled}
-    onOpenSession={onOpenSession} onUpdated={onUpdated} />;
+    onOpenSession={onOpenSession} onUpdated={onUpdated} resultDraft={resultDraft} />;
 }
