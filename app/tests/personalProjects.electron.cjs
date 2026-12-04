@@ -72,6 +72,16 @@ function installFixture() {
     run: { runId: "pending-run", title: "确认项目运行", status: "pending" } };
   window.agenta = {
     openExternal: async (url) => { opened.push(url); },
+    pickDirectory: () => {
+      const fixture = window.projectFixture;
+      fixture.pickerCalls = (fixture.pickerCalls ?? 0) + 1;
+      return new Promise((resolve) => { fixture.finishPicker = resolve; });
+    },
+    openPath: async (path) => { opened.push(path); },
+    onTodoCreated: (callback) => {
+      window.projectFixture.notifyCreated = callback;
+      return () => {};
+    },
     onOpenView: (callback) => {
       window.projectFixture.openView = callback;
       return () => {};
@@ -87,6 +97,9 @@ function installFixture() {
     readyState = 0;
 
     constructor() {
+      window.projectFixture.publish = () => this.onmessage?.({
+        data: JSON.stringify({ type: "bootstrap", bootstrap: snapshot }),
+      });
       window.projectFixture.goOffline = () => {
         window.projectFixture.offline = true;
         this.close();
@@ -107,7 +120,22 @@ function installFixture() {
       const reply = (result) => emit({ jsonrpc: "2.0", id, result });
       calls.push({ method, params });
       switch (method) {
-        case "app.bootstrap": return reply(snapshot);
+        case "app.bootstrap":
+          return window.projectFixture.blockBootstrap
+            ? emit({ jsonrpc: "2.0", id, error: { code: -32000, message: "Fixture bootstrap unavailable" } })
+            : reply(snapshot);
+        case "workspace.add": {
+          const entry = { id: "added", name: "Added", path: params.path, kind: "directory" };
+          snapshot.workspaces.push(entry);
+          return reply(entry);
+        }
+        case "workspace.remove": {
+          snapshot.workspaces = snapshot.workspaces.filter((entry) => entry.id !== params.id);
+          for (const project of projects) {
+            if (project.workspaceId === params.id) delete project.workspaceId;
+          }
+          return reply(snapshot);
+        }
         case "project.list": return reply(projects);
         case "delivery.due":
         case "approval.listForTodo": return reply([]);
@@ -249,6 +277,18 @@ async function run() {
   const listTitle = (label) => find(".list-title-line h2", label);
   const listText = () => page(() => [...document.querySelectorAll(".todo-row")].map((row) => row.innerText).join("\n"));
   const dialog = "[role=dialog]";
+  const projectSettings = () => click(".list-context-link", "项目设置");
+  const submitProject = (label = "保存") => click(`${dialog} button[type=submit]`, label);
+  const modalClosed = () => find(".app-main:not([inert])");
+  const disabled = (selector) => page((selector) => document.querySelector(selector)?.disabled, selector);
+  const focused = async (selector) => {
+    const matches = await page((selector) => new Promise((resolve) => {
+      // Focus moves after React commits and the narrow layout reveals its target.
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(document.activeElement?.matches(selector))));
+    }), selector);
+    assert.equal(matches, true, `Expected focus on ${selector}`);
+  };
+  const verified = (id, name) => console.log(`NAV-${id} ${name}`);
 
   async function newProject(name) {
     await click(".side-manage", "新建个人项目");
@@ -485,7 +525,200 @@ async function run() {
     await find(".space-list .todo-row[aria-current=true]", "明天跟进客户");
     await find(".space-heading h1", "客户端团队 / 共享待办");
 
+    await click(".side-manage", "新建个人项目");
+    await find("#personal-project-directory-hint", "未关联目录，开工时使用临时目录。");
+    assert.equal(await field("#personal-project-directory"), "");
+    verified("01", "unbound project explains temporary execution");
+    await input("#personal-project-name", "Agenta 发版");
+    await input("#personal-project-directory", "repo");
+    await input("#personal-project-group", "maintenance");
+    await submitProject("创建项目");
+    await find(".side-item[aria-current=page]", "Agenta 发版 (2)");
+    assert.deepEqual((await calls("project.create")).at(-1), {
+      name: "Agenta 发版", workspaceId: "repo", defaultGroupId: "maintenance",
+    });
+    await newTodo("Agenta 发版", "同目录第二个项目", "repo", "maintenance");
+    assert.equal((await calls("todo.create")).at(-1).projectId, "project-3");
+    verified("02", "creation saves directory and group before first Todo");
+    await project("Agenta 发版 (1)");
+    await find(".todo-row", "补 SSH 断线测试");
+    assert.doesNotMatch(await listText(), /同目录第二个项目/);
+    await project("Agenta 发版 (2)");
+    await find(".todo-row", "同目录第二个项目");
+    assert.doesNotMatch(await listText(), /补 SSH/);
+    verified("03", "same-name projects sharing a directory remain individually identifiable");
+
+    await projectSettings();
+    await click(`${dialog} button`, "取消");
+    await focused(".project-list-context button:first-child");
+    verified("04", "cancelling settings restores focus to the trigger");
+
+    await projectSettings();
+    await input("#personal-project-name", "Agenta 发版二组");
+    await page(() => {
+      const fixture = window.projectFixture;
+      fixture.snapshot.projects.find((project) => project.id === "project-3").defaultGroupId = "release";
+      fixture.publish();
+    });
+    await submitProject();
+    await listTitle("Agenta 发版二组");
+    assert.deepEqual((await calls("project.update")).at(-1), { id: "project-3", name: "Agenta 发版二组" });
+    await projectSettings();
+    assert.equal(await field("#personal-project-group"), "release");
+    verified("05", "rename preserves a concurrently changed binding");
+
+    await input("#personal-project-group", "maintenance");
+    await page(() => {
+      const fixture = window.projectFixture;
+      fixture.snapshot.groups.find((group) => group.id === "maintenance").allowedWorkspaceIds = ["other"];
+      fixture.publish();
+    });
+    await find(`${dialog} [role=status]`, "小组无权访问此工作区");
+    assert.equal(await disabled(`${dialog} button[type=submit]`), true);
+    await input("#personal-project-group", "");
+    await submitProject();
+    await modalClosed();
+    assert.deepEqual((await calls("project.update")).at(-1), { id: "project-3", defaultGroupId: null });
+    verified("06", "an invalid draft binding explains the restriction and can be cleared");
+
+    await newProject("空项目");
+    await projectSettings();
+    await input("#personal-project-name", "   ");
+    await click(`${dialog} button`, "归档项目");
+    await find(".side-archived-projects[open] .side-item[aria-current=page]", "空项目");
+    assert.deepEqual((await calls("project.update")).at(-1), { id: "project-4", archived: true });
+    await projectSettings();
+    await click(`${dialog} button`, "恢复项目");
+    await find("section[aria-label='个人空间'] .side-links > .side-entry .side-item[aria-current=page]", "空项目");
+    await find(".list-create-action", "新建 Todo");
+    verified("07", "archiving ignores the blank name draft and an empty project can be restored");
+
+    await page(() => {
+      const fixture = window.projectFixture;
+      const model = fixture.snapshot.todos[0];
+      fixture.snapshot.projects.push({ id: "historical", name: "历史项目", archived: true, isDefault: false });
+      fixture.snapshot.todos.push({ ...model, id: "historical-row", title: "已归档旧任务", projectId: "historical", status: "archived" },
+        { ...model, id: "done-row", title: "已完成但未归档", projectId: "historical", status: "done" });
+      fixture.publish();
+    });
+    if (!(await page(() => document.querySelector(".side-archived-projects").open))) {
+      await click(".side-archived-projects summary");
+    }
+    await project("历史项目");
+    await find(".todo-row[aria-current=true]", "已完成但未归档");
+    verified("08", "archived project opens on a non-archived Todo when available");
+    await click(".todo-row", "已归档旧任务");
+    await find(".todo-heading", "已归档旧任务");
+    verified("19", "archived Todo rows are available in their archived project in list view");
+
+    await page(() => { window.projectFixture.blockBootstrap = true; });
+    await newProject("待同步项目");
+    await find(".list-pane [role=status]", "项目已保存，等待同步。");
+    assert.equal(await disabled(".list-create-action"), true);
+    const creates = (await calls("project.create")).length;
+    await page(() => { window.projectFixture.blockBootstrap = false; });
+    await click(".list-pane [role=status] button", "刷新");
+    await find(".list-create-action", "新建 Todo");
+    assert.equal((await calls("project.create")).length, creates);
+    verified("09", "failed refresh keeps the new project selected and retries only the read");
+
+    await page(() => {
+      const fixture = window.projectFixture;
+      const parent = fixture.snapshot.todos[0];
+      fixture.notifyCreated("separate-capture");
+      fixture.pendingCapture = { ...parent, id: "separate-capture", title: "系统快录稍后到达", projectId: "project-3", status: "ready",
+        prerequisiteIds: ["todo-2"] };
+    });
+    await page(() => {
+      const fixture = window.projectFixture;
+      fixture.snapshot.todos.push(fixture.pendingCapture);
+      fixture.publish();
+    });
+    await listTitle("Agenta 发版二组");
+    await find(".todo-row[aria-current=true]", "系统快录稍后到达");
+    verified("10", "capture event arriving before the Todo resolves to its actual project");
+    await click(".todo-prerequisites button", "补 SSH 断线测试");
+    await listTitle("Agenta 发版");
+    await find(".todo-row[aria-current=true]", "补 SSH 断线测试");
+    await project("Agenta 发版二组");
+    await find(".todo-row[aria-current=true]", "系统快录稍后到达");
+    verified("20", "cross-project prerequisite opens within its own project");
+
+    await page(() => {
+      const fixture = window.projectFixture;
+      fixture.snapshot.workspaces.unshift(
+        { id: "other", name: "Agenta repo", path: "/fixture/other/agenta", kind: "repo" },
+      );
+      fixture.snapshot.workspaces.push({ id: "last", name: "Last directory", path: "/fixture/last", kind: "directory" });
+      fixture.publish();
+    });
+    await click(".project-directory-link", "/fixture/agenta");
+    await find(".settings-entity-row[aria-pressed=true]", "/fixture/agenta");
+    await click(".settings-back");
+    await listTitle("Agenta 发版二组");
+    await focused(".project-directory-link");
+    await find(".todo-row[aria-current=true]", "系统快录稍后到达");
+    verified("11", "project directory opens the exact settings row and Back restores list and focus");
+
+    await click(".project-directory-link");
+    await find(".settings-entity-row", "/fixture/other/agenta");
+    await find(".settings-entity-row", "/fixture/agenta");
+    verified("12", "directory list distinguishes same-name folders by path");
+    await page(() => {
+      window.confirm = (message) => {
+        window.projectFixture.confirmation = message;
+        return window.projectFixture.confirmRemoval ?? false;
+      };
+    });
+    await click(".settings-entity-delete");
+    assert.match(await page(() => window.projectFixture.confirmation), /Agenta 发版二组/);
+    assert.equal((await calls("workspace.remove")).length, 0);
+    verified("13", "directory removal discloses affected projects and respects cancellation");
+
+    await page(() => { window.projectFixture.confirmRemoval = true; });
+    await click(".settings-entity-delete");
+    await find(".settings-entity-row[aria-pressed=true]", "/fixture/last");
+    assert.deepEqual(await calls("workspace.remove"), [{ id: "repo" }]);
+    verified("14", "removing a middle directory selects its next neighbor");
+
+    await page(() => {
+      const add = document.querySelector(".settings-heading button");
+      add.click();
+      add.click();
+    });
+    assert.equal(await page(() => window.projectFixture.pickerCalls), 1);
+    await page(() => window.projectFixture.finishPicker("/fixture/new"));
+    await find(".settings-entity-row[aria-pressed=true]", "/fixture/new");
+    assert.deepEqual(await calls("workspace.add"), [{ path: "/fixture/new", name: null }]);
+    verified("15", "repeated Add clicks open one picker and send one directory write");
+
+    await click(".settings-back");
+    window.setSize(850, 800);
+    await click(".side-new-conversation");
+    await click(".agenda-narrow-back button", "返回列表");
+    await focused(".conversation-list-search");
+    verified("16", "returning from an empty conversation draft focuses conversation search");
+    window.setSize(1280, 850);
+    await project("Agenta 发版二组");
+    await projectSettings();
+    await input("#personal-project-name", "断线时的草稿");
     await page(() => window.projectFixture.goOffline());
+    await find(`${dialog} [role=status]`, "连接恢复后可保存项目设置。");
+    await input("#personal-project-name", "离线仍可编辑");
+    assert.equal(await field("#personal-project-name"), "离线仍可编辑");
+    assert.equal(await disabled(`${dialog} button[type=submit]`), true);
+    await click(`${dialog} button`, "取消");
+    verified("17", "offline project draft remains editable while writes stay disabled");
+
+    await click(".side-settings");
+    await click(".settings-nav-item", "执行目录");
+    await find("[role=status]", "连接恢复后可修改执行目录。");
+    assert.equal(await disabled(".settings-heading button"), true);
+    assert.equal(await disabled(".settings-entity-delete"), true);
+    await find(".settings-entity-row", "/fixture/new");
+    await click(".settings-back");
+    verified("18", "offline directories remain browsable with mutations disabled");
+
     await click(todayLink);
     await find(".todo-row", "个人待处理事项");
     const offlineReads = (await calls("space.get")).length;
