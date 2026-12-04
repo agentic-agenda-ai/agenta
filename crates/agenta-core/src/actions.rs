@@ -268,14 +268,7 @@ pub async fn resolve(
 }
 
 async fn todo_on(conn: &mut SqliteConnection, id: &str) -> Result<Todo> {
-    let data: Value = Store::get_on(&mut *conn, "todo", id)
-        .await?
-        .context("Todo 已删除")?;
-    // The wire type skips this flag, but mutations must preserve stored assignment.
-    let explicit = data["assigneeIsExplicit"].as_bool().unwrap_or_default();
-    let mut todo: Todo = serde_json::from_value(data)?;
-    todo.assignee_is_explicit = explicit;
-    Ok(todo)
+    Store::get_todo_on(conn, id).await?.context("Todo 已删除")
 }
 
 async fn next_pending_reason_on(
@@ -585,13 +578,13 @@ mod tests {
         let now = Utc::now();
         let mut oldest = String::new();
         for index in 0..105 {
-            let action = request(
+            let (action, _) = request(
                 &store,
                 &format!("resolved-{index}"),
                 Some("old-todo"),
                 "Old approval",
                 "Evidence",
-                &ApprovalAction::TodoComplete,
+                &comment(),
                 now + Duration::seconds(index),
             )
             .await
@@ -610,7 +603,7 @@ mod tests {
                 Some("pending-todo"),
                 "Pending",
                 "Evidence",
-                &ApprovalAction::TodoComplete,
+                &comment(),
                 now,
             )
             .await

@@ -69,7 +69,10 @@ function installFixture() {
       switch (method) {
         case "app.bootstrap": return reply(snapshot);
         case "delivery.due": return reply([]);
-        case "session.changeSources": return reply(null);
+        case "approval.listForTodo": return reply(params.todoId === reviewTodo.id ? [submission] : []);
+        case "background.inspect": return reply({ todoId: params.todoId, paused: false, runs: [] });
+        case "session.changeSources": return reply({ git: true, baseBranch: "main", branches: ["main", "agenta/other"], commits: [], turns: [] });
+        case "session.changes": return reply({ diff: params.source.kind === "base" ? "diff --git a/receipt.txt b/receipt.txt\n--- a/receipt.txt\n+++ b/receipt.txt\n@@ -0,0 +1 @@\n+Accepted receipt" : "", stat: params.source.kind === "base" ? "receipt.txt | 1 +" : "" });
         case "session.diff": return reply({ sessionId: archivedSession.id, path: archivedSession.worktreePath,
           branch: "agenta/fixture", baseBranch: "main", remote: "git@github.com:example/repo.git",
           github: true, ghAvailable: false, clean: true, hasChanges: true, aheadCommits: 1 });
@@ -175,7 +178,12 @@ async function run() {
     await shows(`${action} [role=alert]`, "Decision unavailable");
     await until((selector, feedback) => document.querySelector(selector)?.value === feedback, field, feedback);
     await click(`${action} button`, "退回给 Agent");
-    await click(".approval-history summary", "已处理的请求");
+    await until(() => {
+      const history = document.querySelector("details.approval-history");
+      if (!history) return false;
+      if (!history.open) history.querySelector("summary").click();
+      return history.open;
+    });
     await shows(action, feedback);
 
     await click(".side-item", "已归档 Todo");
@@ -187,6 +195,17 @@ async function run() {
     await click(".todo-heading-actions button", "恢复 Todo");
     await shows(".todo-detail-meta", "待开始");
     await tab("变更");
+    await shows(".conversation-changes", "Accepted receipt");
+    await page(() => {
+      const select = document.querySelector(".conversation-changes-controls select");
+      if (select.value !== "base:main" || [...select.options].some(o => o.value === "base:agenta/other")) throw Error("Unexpected branch choices");
+      select.value = "uncommitted";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click(".conversation-changes-controls button", "刷新");
+    await shows(".conversation-changes-message", "没有变更");
+    await click(".conversation-changes-controls button", "本任务分支差异");
+    await shows(".conversation-changes", "Accepted receipt");
     await click(".todo-workflow-actions button", "仅本地合并到 main");
     await click(".modal button", "确认合并");
     await until(() => window.todoDetailFixture.calls.some((call) => call.method === "session.finish"));

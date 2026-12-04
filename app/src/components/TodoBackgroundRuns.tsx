@@ -19,6 +19,7 @@ const sourceLabels: Record<BackgroundTrigger, string> = {
   routine: "例行任务",
   followup: "定时跟进",
   agent_followup: "Agent 安排的跟进",
+  question: "问题答复",
   approval: "审批结果",
   pull_request: "PR 状态更新",
   weekly: "周回顾",

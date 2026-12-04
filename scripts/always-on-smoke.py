@@ -211,7 +211,8 @@ def agent_tools_scenario(daemon):
                                           "clientInfo": {"name": "smoke", "version": "0"}})
         assert init["serverInfo"]["name"] == "agenta"
         names = {tool["name"] for tool in bridge.call("tools/list")["tools"]}
-        assert names == {"schedule_followup", "cancel_followup", "remember", "recall",
+        assert names == {"get_todo_context", "ask_user", "report_progress",
+                         "schedule_followup", "cancel_followup", "remember", "recall",
                          "request_approval", "delegate", "check_delegations",
                          "steer_delegation", "accept_delegation",
                          "link_pull_request", "create_todo"}, names

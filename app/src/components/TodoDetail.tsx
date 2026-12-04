@@ -873,7 +873,7 @@ export function TodoDetail({
         {tab === "diff" ? (
           <>
             {displayedSession?.worktreePath ? (
-              <SessionChangesPanel session={displayedSession} events={events} onFeedback={readOnly ? undefined : (feedback) => {
+              <SessionChangesPanel taskBase={diff?.baseBranch ?? undefined} preferTaskBase={Boolean(diff?.clean && diff.aheadCommits > 0)} session={displayedSession} events={events} onFeedback={readOnly ? undefined : (feedback) => {
                 actions.addReference(reviewReference(displayedSession.id, feedback));
                 showCurrentConversation(displayedSession.id, true);
               }} />

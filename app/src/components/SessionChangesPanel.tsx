@@ -18,8 +18,10 @@ export function reviewReference(sessionId: string, feedback: DiffFeedback): Conv
   };
 }
 
-export function SessionChangesPanel({ session, events, onFeedback }: {
+export function SessionChangesPanel({ session, events, taskBase, preferTaskBase, onFeedback }: {
   session: Session;
+  taskBase?: string;
+  preferTaskBase?: boolean;
   events?: SessionEvent[];
   onFeedback?: (feedback: DiffFeedback) => void;
 }) {
@@ -41,5 +43,5 @@ export function SessionChangesPanel({ session, events, onFeedback }: {
     event.kind === "turn_completed" ? event.seq : last, undefined)
     ?? (session.status === "waiting_input" ? session.updatedAt : session.id);
   return <ConversationChanges sessionId={session.id} loadSources={loadSources} loadDiff={loadDiff}
-    revision={revision} turnLabels={turnLabels} onFeedback={onFeedback} />;
+    taskBase={taskBase} preferTaskBase={preferTaskBase} revision={revision} turnLabels={turnLabels} onFeedback={onFeedback} />;
 }

@@ -42,6 +42,15 @@ pub async fn dispatch(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
+    // Keep the large method-dispatch future off caller stacks, including concurrent RPCs.
+    Box::pin(dispatch_inner(state, method, params)).await
+}
+
+async fn dispatch_inner(
+    state: &AppState,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
     // Serialize session/Todo rewrites and group membership mutations with
     // each other, including cleanup when a group or Agent is deleted.
     let _session_update = match method {

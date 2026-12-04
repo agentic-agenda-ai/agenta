@@ -1015,6 +1015,7 @@ pub enum BackgroundTrigger {
     Routine,
     Followup,
     AgentFollowup,
+    Question,
     Approval,
     PullRequest,
     Weekly,

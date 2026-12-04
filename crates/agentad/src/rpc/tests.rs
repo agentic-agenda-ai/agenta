@@ -208,7 +208,7 @@ async fn group_add_member_serializes_concurrent_additions_and_lead_changes() {
 }
 
 async fn launch(state: &AppState, params: Value) -> Result<Session, RpcError> {
-    let result = Box::pin(dispatch(state, "session.create", Some(params))).await?;
+    let result = dispatch(state, "session.create", Some(params)).await?;
     Ok(serde_json::from_value(result).unwrap())
 }
 
@@ -1172,11 +1172,10 @@ async fn todo_launch_resolves_the_saved_group_assignee_and_workspace() {
 #[tokio::test]
 async fn temporary_workspaces_keep_sessions_away_from_the_default_project() {
     let state = fixture().await;
-    // Keep repeated dispatcher futures off this test's small task stack.
-    let call = |method: &'static str, params| Box::pin(dispatch(&state, method, params));
     let default = workspace(&state, "default").await;
     let (group, _) = team(&state, "lead", vec![default.id.clone()]).await;
-    call(
+    dispatch(
+        &state,
         "settings.update",
         Some(json!({
             "defaultGroupId": group.id,
@@ -1187,7 +1186,7 @@ async fn temporary_workspaces_keep_sessions_away_from_the_default_project() {
     .await
     .unwrap();
 
-    let create = |params| call("todo.create", Some(params));
+    let create = |params| dispatch(&state, "todo.create", Some(params));
     let todo = create(json!({"title": "临时任务", "temporaryWorkspace": true, "workspaceIds": []}))
         .await
         .unwrap();
@@ -1259,7 +1258,8 @@ async fn temporary_workspaces_keep_sessions_away_from_the_default_project() {
     }))
     .await;
     assert!(invalid_todo.is_err());
-    let moved = call(
+    let moved = dispatch(
+        &state,
         "todo.update",
         Some(json!({"id": id, "workspaceIds": [default.id]})),
     )

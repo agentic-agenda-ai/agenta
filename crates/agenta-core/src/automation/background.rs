@@ -50,8 +50,10 @@ fn read_run(row: sqlx::sqlite::SqliteRow, todo: &Todo, paused: bool) -> Result<R
     let origin: Option<String> = row.try_get("origin_session_id")?;
     let followup = payload["followup"].as_bool().unwrap_or_default();
     let trigger = key.trim_start_matches("retry:");
+    let response = trigger.starts_with("approval:") || trigger.starts_with("question:");
     let todo_source = todo.source.as_ref().map(|source| source.kind);
     let source = match trigger.split(':').next() {
+        Some("question") => Trigger::Question,
         Some("approval") => Trigger::Approval,
         Some("pr") => Trigger::PullRequest,
         Some("weekly") => Trigger::Weekly,
@@ -80,11 +82,11 @@ fn read_run(row: sqlx::sqlite::SqliteRow, todo: &Todo, paused: bool) -> Result<R
     let can_retry = state == "failed"
         && dispatched_at.is_none()
         && !row.try_get::<bool, _>("retried")?
-        && (todo.status.is_open() || trigger.starts_with("approval:"))
+        && (todo.status.is_open() || response)
         && Start::deserialize(&payload).is_ok_and(|start| {
             start.todo_id == todo.id
                 && (!start.followup || start.prompt.is_some_and(|prompt| !prompt.trim().is_empty()))
-                && (!trigger.starts_with("approval:")
+                && (!response
                     || (start.followup && start.session_id.is_some()))
         });
     let reason = note.map(str::to_owned).or(row.try_get("error")?);

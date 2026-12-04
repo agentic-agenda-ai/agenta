@@ -2410,6 +2410,7 @@ mod composer_tests {
             })
             .collect();
         let expected = [
+            "report_progress",
             "get_todo_context",
             "ask_user",
             "schedule_followup",

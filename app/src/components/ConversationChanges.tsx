@@ -26,6 +26,8 @@ export type ConversationChangesProps = {
   sessionId: string;
   loadSources: (sessionId: string) => Promise<ConversationChangeSources | null>;
   loadDiff: (sessionId: string, source: ConversationChangeSource) => Promise<ConversationChangeDiff | null>;
+  taskBase?: string;
+  preferTaskBase?: boolean;
   initialSource?: ConversationChangeSource;
   revision?: string | number;
   turnLabels?: Readonly<Record<string, string>>;
@@ -46,7 +48,7 @@ export function ConversationChanges(props: ConversationChangesProps) {
   return <SessionChanges key={JSON.stringify([props.sessionId, sourceKey(props.initialSource)])} {...props} />;
 }
 
-function SessionChanges({ sessionId, loadSources, loadDiff, initialSource, revision, turnLabels, onFeedback }: ConversationChangesProps) {
+function SessionChanges({ sessionId, loadSources, loadDiff, initialSource, taskBase, preferTaskBase, revision, turnLabels, onFeedback }: ConversationChangesProps) {
   const [sources, setSources] = useState<ConversationChangeSources | null>();
   const [selection, setSelection] = useState(initialSource);
   const [refresh, setRefresh] = useState(0);
@@ -72,17 +74,18 @@ function SessionChanges({ sessionId, loadSources, loadDiff, initialSource, revis
       const push = (source: ConversationChangeSource) => result.set(sourceKey(source), source);
       if (sources.git) push({ kind: "uncommitted" });
       for (const turnId of sources.turns) push({ kind: "turn", turnId });
-      for (const branch of sources.branches) push({ kind: "base", branch });
+      for (const branch of sources.branches.filter((name) => !taskBase || name === taskBase || !name.startsWith("agenta/"))) push({ kind: "base", branch });
       for (const { id } of sources.commits) push({ kind: "commit", commit: id });
     }
     return result;
-  }, [sources]);
+  }, [sources, taskBase]);
   const git = sources?.git;
   const latestTurn = sources?.turns[0];
   const defaultSource = useMemo<ConversationChangeSource | undefined>(() => {
+    if (git && preferTaskBase && taskBase) return { kind: "base", branch: taskBase };
     if (git) return { kind: "uncommitted" };
     if (latestTurn) return { kind: "turn", turnId: latestTurn };
-  }, [git, latestTurn]);
+  }, [git, latestTurn, taskBase, preferTaskBase]);
   const source = selection ?? defaultSource;
   const key = sourceKey(source);
 
@@ -128,6 +131,10 @@ function SessionChanges({ sessionId, loadSources, loadDiff, initialSource, revis
   return (
     <section className="conversation-changes" aria-label={t("变更")}>
       <div className="conversation-changes-controls">
+        {git && taskBase ? <button type="button" className="ghost-button" aria-pressed={key === `base:${taskBase}`}
+          onClick={() => setSelection({ kind: "base", branch: taskBase })}>
+          {english ? "Task branch diff" : "本任务分支差异"} · {taskBase}
+        </button> : null}
         {source ? <select value={key}
           aria-label={english ? "Change source" : "变更来源"} onChange={(event) => setSelection(options.get(event.target.value))}>
           {!options.has(key) ? <option value={key}>{labelSource(source)}</option> : null}

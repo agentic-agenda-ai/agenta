@@ -99,7 +99,11 @@ pub async fn claim(store: &Store, now: DateTime<Utc>) -> Result<Option<Event>> {
           WHERE ((q.state='ready' AND q.available_at<=?) OR (q.state='leased' AND q.lease_until<=?))
             AND NOT EXISTS (SELECT 1 FROM kv WHERE key='background.paused:' || q.target AND value='true')
             AND NOT EXISTS (SELECT 1 FROM event_queue prior WHERE prior.target=q.target
-              AND prior.rowid<q.rowid AND prior.state IN ('ready','leased','dispatching'))
+              AND prior.rowid<q.rowid AND prior.state IN ('ready','leased','dispatching')
+              AND NOT (prior.state='ready' AND prior.wait_reason IS NOT NULL
+                AND (q.key GLOB 'approval:*' OR q.key GLOB 'question:*' OR q.key GLOB 'retry:approval:*' OR q.key GLOB 'retry:question:*')
+                AND prior.key NOT GLOB 'approval:*' AND prior.key NOT GLOB 'question:*'
+                AND prior.key NOT GLOB 'retry:approval:*' AND prior.key NOT GLOB 'retry:question:*'))
           ORDER BY q.rowid LIMIT 1)
          RETURNING key, target, kind, payload, attempts",
     )
