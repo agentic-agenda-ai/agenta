@@ -1,4 +1,5 @@
 import { projectName, todoProject } from "../lib/personalProjects";
+import { TodoCopyActions } from "./TodoCopyActions";
 import { t } from "../lib/i18n";
 import { useEffect, useEffectEvent, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type {
@@ -103,6 +104,7 @@ export function TodoDetail({
   messageTarget,
   onForkedConversation,
   onOpenTodo,
+  onOpenSharedCopy,
 }: {
   todo: Todo;
   nextStep?: TodoNextStep;
@@ -115,6 +117,7 @@ export function TodoDetail({
   messageTarget?: MessageTarget & { request: number };
   onForkedConversation?: (session: Session) => void;
   onOpenTodo?: (todo: Todo) => void;
+  onOpenSharedCopy?: (spaceId: string, projectId: string, todoId: string) => void;
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>(() => openingTab(todo, nextStep, selectedSessionId));
@@ -611,6 +614,7 @@ export function TodoDetail({
           ))}
           <span className="todo-detail-fact">{sourceLabel(todo.source)}</span>
         </div>
+        {onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
         {prerequisites.length > 0 ? (
           <div className="todo-prerequisites">
             <span className="field-label">{t("前置 Todo")}</span>

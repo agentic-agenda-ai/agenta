@@ -376,6 +376,11 @@ async fn dispatch_inner(
             state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
             to_value(todo)
         }
+        "todo.listCopies" => {
+            let params: crate::todo_copies::ListParams = parse(params)?;
+            crate::todo_copies::list(state, &params.todo_id).await
+        }
+        "todo.publishCopy" => crate::todo_copies::publish(state, parse(params)?).await,
         "todo.createFromSession" => {
             let params: CreateTodoFromSessionParams = parse(params)?;
             to_value(crate::agent_tools::create_todo(state, params).await?)

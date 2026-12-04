@@ -251,6 +251,14 @@ pub enum SpaceOperation {
         project_id: Option<Id>,
         parent_id: Option<Id>,
     },
+    #[serde(rename = "space.todoCreateCopy")]
+    TodoCreateCopy {
+        request_id: Id,
+        title: String,
+        description: String,
+        done_when: String,
+        project_id: Id,
+    },
     #[serde(rename = "space.todoUpdate")]
     TodoUpdate {
         todo_id: Id,

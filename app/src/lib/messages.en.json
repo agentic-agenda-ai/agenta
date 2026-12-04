@@ -1532,5 +1532,16 @@
   "归档「{0}」？Todo 和执行记录仍可从历史查看。": "Archive {0}? Its todos and run history remain available.",
   "新建子 Todo": "New child todo",
   "子 Todo": "Child todos",
-  "上级 Todo": "Parent todo"
+  "上级 Todo": "Parent todo",
+  "发布副本": "Publish a copy",
+  "已发布共享副本": "Shared copy published",
+  "打开共享副本 · {0} / {1}": "Open shared copy · {0} / {1}",
+  "重试发布 · {0} / {1}": "Retry publishing · {0} / {1}",
+  "打开共享副本": "Open shared copy",
+  "重试发布": "Retry publishing",
+  "确认发布": "Publish copy",
+  "包含正文": "Include description",
+  "包含完成标准": "Include acceptance criteria",
+  "可共享的证据链接（每行一条）": "Shareable evidence links (one per line)",
+  "发布失败，请重试。": "Publishing failed. Try again."
 }

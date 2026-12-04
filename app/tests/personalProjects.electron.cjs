@@ -30,6 +30,7 @@ function installFixture() {
     machines: [], sources: [], sessions: [], pendingActions: [], appVersion: "test", home: "/fixture",
   };
   const calls = [];
+  const copies = [];
   const opened = [];
   const sharedTodos = [
     { id: "shared-todo", projectId: "shared", title: "团队公共事项" },
@@ -125,6 +126,15 @@ function installFixture() {
             defaultProjectId: "shared",
           });
         case "spaceWorker.list": return reply([worker]);
+        case "todo.listCopies": return reply(copies.filter((copy) => copy.todoId === params.todoId));
+        case "todo.publishCopy": {
+          const { spaceId, projectId, todoId, fields } = params;
+          const copy = { todoId, spaceId, projectId, spaceName: space.name,
+            projectName: "飞书接入", sharedTodoId: "published-copy", pendingFields: null };
+          sharedTodos.push({ ...fields, projectId, id: copy.sharedTodoId, status: "open", version: 1, updatedAt: at });
+          copies.push(copy);
+          return reply(copy);
+        }
         case "space.todoCreate": {
           const todo = { ...params, id: "shared-captured", status: "open", version: 1 };
           sharedTodos.push(todo);
@@ -319,6 +329,27 @@ async function run() {
       if (invite.startsWith("https:")) await click(".side-manage", "加入空间");
     }
 
+    await click(".todo-prerequisites button", "发布副本");
+    await input("#publish-copy-space", "team");
+    await input("#publish-copy-project", "feishu");
+    await find(".capture-sharing-note", "客户端团队");
+    assert.equal(await page(() =>
+      Boolean(document.querySelector('#publish-copy-project option[value="archived"]'))), false);
+    await input("#publish-copy-title", "共享版 SSH 回归");
+    await click(`${dialog} label`, "包含完成标准");
+    await input(`${dialog} textarea[aria-label="完成标准"]`, "共享验收");
+    await input("#publish-copy-links", "https://example.test/review");
+    assert.deepEqual(await calls("todo.publishCopy"), []);
+    await click(`${dialog} button[type=submit]`, "确认发布");
+    await find(".todo-heading", "补 SSH 断线测试");
+    assert.deepEqual(await calls("todo.publishCopy"), [{
+      todoId: "todo-2", spaceId: "team", projectId: "feishu",
+      fields: { title: "共享版 SSH 回归", description: "", doneWhen: "共享验收",
+        evidenceLinks: ["https://example.test/review"] },
+    }]);
+    await click(".todo-prerequisites button", "打开共享副本");
+    await find(".space-list .todo-row[aria-current=true]", "共享版 SSH 回归");
+
     await project("客户端团队");
     await find(".side-space-projects .side-item", "飞书接入");
     await click(".side-space-projects .side-item", "飞书接入");
@@ -437,7 +468,7 @@ async function run() {
     assert.equal((await calls("space.get")).length, offlineReads);
     assert.deepEqual(await agendaTitles(), []);
 
-    console.log("Personal projects, shared capture and the Today/Upcoming collaboration agenda passed");
+    console.log("Personal projects, collaboration invites, shared capture, copy publishing and Today/Upcoming passed");
   } finally {
     window.destroy();
   }
