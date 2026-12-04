@@ -386,7 +386,7 @@ async fn spaces_workers_run_only_their_leases_and_keep_obsolete_results_in_histo
                 json!({"operation": "heartbeat"})
             )
             .await,
-            (StatusCode::OK, json!({"result": null})),
+            (StatusCode::OK, json!({"result": {"deferredStart": true}})),
         );
     }
     let other_path = format!("/spaces/{}", string(&other, "id"));
@@ -461,6 +461,9 @@ async fn spaces_workers_run_only_their_leases_and_keep_obsolete_results_in_histo
     assert_eq!(claimed["runId"], run["runId"]);
     assert_eq!(claimed["doneWhen"], "Old criteria");
     assert_eq!(claimed["description"], "Old goal");
+    let legacy = owner(&app, "space.get", json!({"spaceId": space})).await;
+    assert_eq!(legacy["runs"][0]["status"], "running");
+    assert!(legacy["runs"][0].get("awaitingStart").is_none());
 
     let result = |claim: &Value, text| {
         json!({
@@ -553,9 +556,52 @@ async fn spaces_workers_run_only_their_leases_and_keep_obsolete_results_in_histo
     assert_eq!(snapshot["runs"][0]["result"], "Obsolete evidence");
 
     let next = dispatch(todo_id, 3, &agent).await;
-    let (_, claim) = post(&app, &worker_path, &token, json!({"operation":"claim"})).await;
+    let (_, claim) = post(
+        &app,
+        &worker_path,
+        &token,
+        json!({"operation":"claim", "deferredStart": true}),
+    )
+    .await;
     let replaced = &claim["result"];
     assert_eq!(replaced["runId"], next["runId"]);
+    let mut heartbeat = json!({
+        "operation": "heartbeat", "runId": replaced["runId"], "leaseId": replaced["leaseId"],
+    });
+    assert_eq!(
+        post(&app, &worker_path, &token, heartbeat.clone()).await.0,
+        StatusCode::OK,
+    );
+    heartbeat["started"] = json!(true);
+    assert_eq!(
+        post(&app, &worker_path, &replacement_token, heartbeat.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT,
+    );
+    let waiting = owner(&app, "space.get", json!({"spaceId": space})).await;
+    let (_, jo_waiting) = member(&app, &path, &jo, "space.get", json!({})).await;
+    assert_eq!(waiting["runs"][1]["awaitingStart"], true);
+    assert_eq!(waiting["runs"], jo_waiting["result"]["runs"]);
+    for _ in 0..2 {
+        assert_eq!(
+            post(&app, &worker_path, &token, heartbeat.clone()).await.0,
+            StatusCode::OK,
+        );
+    }
+    let started = owner(&app, "space.get", json!({"spaceId": space})).await;
+    let (_, jo_started) = member(&app, &path, &jo, "space.get", json!({})).await;
+    assert_eq!(started["runs"][1]["status"], "running");
+    assert!(started["runs"][1].get("awaitingStart").is_none());
+    assert_eq!(started["runs"], jo_started["result"]["runs"]);
+    assert_eq!(started["todos"], waiting["todos"]);
+    let starts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM space_activity WHERE operation='space.workerStart'",
+    )
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(starts, 1);
     let new_run = dispatch(todo_id, 4, &replacement).await;
     assert_eq!(
         post(
