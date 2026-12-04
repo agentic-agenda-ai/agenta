@@ -553,6 +553,7 @@ async fn capture_project(
         CreateTodoParams {
             title,
             description: Some(content.to_owned()),
+            project_id: Some(target.project_id.clone()),
             source: Some(source.clone()),
             status: Some(if start {
                 TodoStatus::Ready
@@ -568,9 +569,6 @@ async fn capture_project(
         None,
         None,
     )?;
-    let Some(todo) = source_projects::attach_personal_project(todo, &target.project_id)? else {
-        return Ok(None);
-    };
     Store::save_todo_on(conn, &todo).await?;
     message.bind_todo(conn, &todo.id, start).await?;
     if start {

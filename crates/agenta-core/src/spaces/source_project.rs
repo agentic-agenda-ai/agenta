@@ -1,44 +1,22 @@
-use super::{Access, Reply, Space, KIND};
+use super::{Access, Space, KIND};
 use crate::Store;
 use agenta_protocol::{
-    LarkProjectAgentOption, LarkProjectOption, LarkProjectTarget, SpaceOperation, SpaceSnapshot,
+    LarkProjectAgentOption, LarkProjectOption, LarkProjectTarget, SpaceAgent, SpaceOperation,
+    SpaceProject, SpaceRunStatus, SpaceSnapshot, SpaceTodoStatus,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use chrono::Utc;
-use serde::Deserialize;
-use serde_json::{json, Value};
-use sqlx::{Acquire, SqliteConnection};
+use sqlx::SqliteConnection;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Project {
-    id: String,
-    name: String,
-    agent_ids: Vec<String>,
-    #[serde(default)]
-    archived: bool,
-}
-
-fn projects(snapshot: &SpaceSnapshot) -> Result<Vec<Project>> {
-    // Older Hubs have no explicit project routing. Never map a configured
-    // project to the legacy space-wide Todo or execution group.
-    match serde_json::to_value(snapshot)?.get("projects") {
-        Some(value) => Ok(serde_json::from_value(value.clone())?),
-        None => Ok(Vec::new()),
-    }
-}
-
-fn can_dispatch(snapshot: &SpaceSnapshot, project: &Project, id: &str) -> bool {
-    project.agent_ids.iter().any(|agent| agent == id)
-        && snapshot.agents.iter().any(|agent| {
-            agent.id == id
-                && agent.active
-                && agent.online
-                && snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.id == agent.member_id && member.active)
-        })
+fn available(project: &SpaceProject, snapshot: &SpaceSnapshot, agent: &SpaceAgent) -> bool {
+    agent.active
+        && agent.online
+        && agent
+            .project_id
+            .as_deref()
+            .unwrap_or(&snapshot.default_project_id)
+            == project.id
+        && project.agent_ids.contains(&agent.id)
 }
 
 pub(crate) async fn options(conn: &mut SqliteConnection) -> Result<Vec<LarkProjectOption>> {
@@ -56,21 +34,18 @@ pub(crate) async fn options(conn: &mut SqliteConnection) -> Result<Vec<LarkProje
             continue;
         };
         let snapshot = space.snapshot(&owner, Utc::now());
-        for project in projects(&snapshot)?
-            .into_iter()
-            .filter(|project| !project.archived)
-        {
+        for project in &snapshot.projects {
             let agents = snapshot
                 .agents
                 .iter()
-                .filter(|agent| can_dispatch(&snapshot, &project, &agent.id))
+                .filter(|agent| available(project, &snapshot, agent))
                 .map(|agent| LarkProjectAgentOption {
                     id: agent.id.clone(),
                     name: agent.name.clone(),
                 })
                 .collect();
             options.push(LarkProjectOption {
-                project_id: project.id,
+                project_id: project.id.clone(),
                 space_id: Some(id.clone()),
                 name: format!("{} / {}", snapshot.name, project.name),
                 agents,
@@ -85,8 +60,8 @@ pub struct SharedCapture {
     pub dispatched: bool,
 }
 
-// The caller owns the source transaction (receipt, topic, outbox). Execute the
-// same owner operations as RPC against the Hub, with its normal dispatch guard.
+// The source owns the transaction containing the receipt, topic and outbox.
+// Use the Hub's owner operations and guarded queue on that same connection.
 pub async fn capture_shared(
     conn: &mut SqliteConnection,
     target: &LarkProjectTarget,
@@ -105,72 +80,64 @@ pub async fn capture_shared(
     };
     let now = Utc::now();
     let snapshot = space.snapshot(&owner, now);
-    let Some(project) = projects(&snapshot)?
-        .into_iter()
-        .find(|project| project.id == target.project_id && !project.archived)
+    let Some(project) = snapshot
+        .projects
+        .iter()
+        .find(|project| project.id == target.project_id)
     else {
         return Ok(None);
     };
-    let Ok(create) = operation(
-        "space.todoCreate",
-        json!({
-            "projectId": project.id, "title": title, "description": description,
-            "doneWhen": if start { "完成任务正文中的要求并回报结果" } else { "" },
-        }),
-    ) else {
-        return Ok(None);
-    };
+    let agent = target.agent_id.as_ref().filter(|id| {
+        start
+            && snapshot
+                .agents
+                .iter()
+                .any(|agent| &agent.id == *id && available(project, &snapshot, agent))
+    });
 
     space.expire_runs(conn, now).await?;
-    let Reply::Value(todo) = space.apply(conn, &owner, create, now).await? else {
-        anyhow::bail!("协作空间未返回已创建的 Todo");
-    };
-    ensure!(
-        todo["projectId"].as_str() == Some(&project.id),
-        "协作 Todo 项目归属不一致"
-    );
-    let todo_id = todo["id"].as_str().context("协作 Todo 缺少 ID")?;
-    let dispatch = target
-        .agent_id
-        .as_deref()
-        .filter(|id| start && can_dispatch(&snapshot, &project, id))
-        .and_then(|id| {
-            operation(
-                "space.todoDispatch",
-                json!({
-                    "todoId": todo_id, "version": todo["version"], "agentId": id,
-                }),
+    let index = space.todos.len();
+    space
+        .apply(
+            conn,
+            &owner,
+            SpaceOperation::TodoCreate {
+                title: title.to_owned(),
+                description: description.to_owned(),
+                done_when: if start {
+                    "完成任务正文中的要求并回报结果".into()
+                } else {
+                    String::new()
+                },
+                project_id: Some(project.id.clone()),
+            },
+            now,
+        )
+        .await?;
+    let todo = space
+        .todos
+        .get(index)
+        .filter(|todo| todo.project_id.as_ref() == Some(&project.id))
+        .context("协作 Todo 项目归属不一致")?;
+    let todo_id = todo.id.clone();
+    if let Some(agent) = agent {
+        space
+            .enqueue(
+                conn,
+                &owner.id,
+                &todo_id,
+                todo.version,
+                None,
+                agent.clone(),
+                now,
             )
-            .ok()
-        });
+            .await?;
+    }
     space.save(conn).await?;
-    let dispatched = if let Some(dispatch) = dispatch {
-        let mut attempt = conn.begin().await?;
-        match space.apply(&mut attempt, &owner, dispatch, now).await {
-            Ok(_) => {
-                space.save(&mut attempt).await?;
-                attempt.commit().await?;
-                true
-            }
-            Err(error) if error.is::<sqlx::Error>() || error.is::<serde_json::Error>() => {
-                return Err(error);
-            }
-            Err(_) => {
-                attempt.rollback().await?;
-                false
-            }
-        }
-    } else {
-        false
-    };
     Ok(Some(SharedCapture {
-        todo_id: todo_id.to_owned(),
-        dispatched,
+        todo_id,
+        dispatched: agent.is_some(),
     }))
-}
-
-fn operation(method: &str, params: Value) -> serde_json::Result<SpaceOperation> {
-    serde_json::from_value(json!({ "method": method, "params": params }))
 }
 
 pub async fn shared_topic_status(
@@ -188,21 +155,23 @@ pub async fn shared_topic_status(
         return Ok(None);
     };
     let snapshot = space.snapshot(&owner, Utc::now());
-    if !projects(&snapshot)?
+    if !snapshot
+        .projects
         .iter()
-        .any(|project| project.id == target.project_id && !project.archived)
+        .any(|project| project.id == target.project_id)
     {
         return Ok(None);
     }
-    let Some(todo) = snapshot.todos.iter().find(|todo| todo.id == todo_id) else {
+    let Some(todo) = snapshot
+        .todos
+        .iter()
+        .find(|todo| todo.id == todo_id && todo.project_id.as_ref() == Some(&target.project_id))
+    else {
         return Ok(None);
     };
-    if serde_json::to_value(todo)?["projectId"].as_str() != Some(&target.project_id) {
-        return Ok(None);
-    }
     let status = match todo.status {
-        agenta_protocol::SpaceTodoStatus::Open => "待安排",
-        agenta_protocol::SpaceTodoStatus::InProgress => {
+        SpaceTodoStatus::Open => "待安排",
+        SpaceTodoStatus::InProgress => {
             match snapshot
                 .runs
                 .iter()
@@ -210,17 +179,16 @@ pub async fn shared_topic_status(
                 .find(|run| run.todo_id == todo.id)
             {
                 Some(run)
-                    if run.awaiting_start == Some(true)
-                        || run.status == agenta_protocol::SpaceRunStatus::Queued =>
+                    if run.awaiting_start == Some(true) || run.status == SpaceRunStatus::Queued =>
                 {
                     "待接单"
                 }
-                Some(run) if run.status == agenta_protocol::SpaceRunStatus::Failed => "执行失败",
+                Some(run) if run.status == SpaceRunStatus::Failed => "执行失败",
                 _ => "进行中",
             }
         }
-        agenta_protocol::SpaceTodoStatus::InReview => "待验收",
-        agenta_protocol::SpaceTodoStatus::Done => "已完成",
+        SpaceTodoStatus::InReview => "待验收",
+        SpaceTodoStatus::Done => "已完成",
     };
     Ok(Some(format!(
         "「{}」· {status}\nAgenta → 协作空间 · Todo ID {}",

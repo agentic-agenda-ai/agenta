@@ -447,25 +447,38 @@ async fn project_topic_personal_todos_keep_scope_and_auto_reply_is_revoked_on_re
     let (state, _) = fixture_with_events().await;
     let mut agent = bound_group_bot(&state).await;
     let workspace = workspace(&state, "project-workspace").await;
-    let project = match dispatch(
+    let project: Project = serde_json::from_value(
+        dispatch(
+            &state,
+            "project.create",
+            Some(json!({
+                "name": "Personal", "workspaceId": workspace.id,
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let options = dispatch(
         &state,
-        "project.create",
+        "lark.projectOptions",
         Some(json!({
-            "name": "Personal", "workspaceId": workspace.id,
+            "agentId": agent.id, "routeTo": "self_",
         })),
     )
     .await
-    {
-        Ok(project) => project,
-        Err(error) if error.code == -32601 => {
-            cleanup(state).await; // Standalone branch; project contract is tested in the integrated tree.
-            return;
-        }
-        Err(error) => panic!("{error:?}"),
-    };
-    let project_id = project["id"].as_str().unwrap();
+    .unwrap();
+    let option = options
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["projectId"] == project.id)
+        .unwrap();
+    assert!(option["spaceId"].is_null());
+    assert_eq!(option["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(option["agents"][0]["id"], agent.id);
     let target = LarkProjectTarget {
-        project_id: project_id.into(),
+        project_id: project.id.clone(),
         space_id: None,
         topic_id: None,
         agent_id: Some(agent.id.clone()),
@@ -477,20 +490,14 @@ async fn project_topic_personal_todos_keep_scope_and_auto_reply_is_revoked_on_re
         group_event(&agent, "om_record", "@Test Bot /todo 记下来"),
     )
     .await;
-    assert_eq!(
-        serde_json::to_value(&record).unwrap()["projectId"],
-        project_id
-    );
+    assert_eq!(record.project_id.as_deref(), Some(project.id.as_str()));
     assert_eq!(record.status, TodoStatus::Unscheduled);
     assert_eq!(record.workspace_ids, [workspace.id.clone()]);
     let start = group_event(&agent, "om_start", "@Test Bot /do 检查构建");
     let todo = ingest_todo(&state, start.clone()).await;
     feed(&state, start).await;
     assert_eq!(state.store.count("todo").await.unwrap(), 2);
-    assert_eq!(
-        serde_json::to_value(&todo).unwrap()["projectId"],
-        project_id
-    );
+    assert_eq!(todo.project_id.as_deref(), Some(project.id.as_str()));
     assert_eq!(todo.assignee_agent_id.as_deref(), Some(agent.id.as_str()));
     assert!(crate::scheduler::deliver_next_for_test(&state)
         .await
@@ -551,36 +558,19 @@ async fn project_topic_shared_capture_is_atomic_and_dispatches_only_to_the_proje
     let space_id = space.id;
     let get = || dispatch(&state, "space.get", Some(json!({"spaceId": space_id})));
     let initial = get().await.unwrap();
-    if initial["defaultProjectId"].is_null() {
-        set_project(
-            &state,
-            &mut agent,
-            Some(LarkProjectTarget {
-                project_id: "missing-project".into(),
-                space_id: Some(space_id.clone()),
-                topic_id: None,
-                agent_id: None,
-            }),
-        )
-        .await;
-        feed(
-            &state,
-            group_event(&agent, "om_unsupported", "@Test Bot /todo 共享任务"),
-        )
-        .await;
-        assert!(get().await.unwrap()["todos"].as_array().unwrap().is_empty());
-        assert_reply(&state, "om_unsupported", "绑定的项目或执行目标不可用").await;
-        cleanup(state).await;
-        return;
-    }
-    let project = dispatch(&state, "space.projectCreate", Some(json!({
-        "spaceId": space_id, "name": "Bound project",
-    }))).await.unwrap();
-    let project_id = project["id"].as_str().unwrap().to_owned();
-    let invitation = serde_json::from_value(json!({
-        "method": "space.agentInvite", "params": {"projectId": project_id},
-    }))
+    let project = dispatch(
+        &state,
+        "space.projectCreate",
+        Some(json!({
+            "spaceId": space_id, "name": "Bound project",
+        })),
+    )
+    .await
     .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let invitation = SpaceOperation::AgentInvite {
+        project_id: Some(project_id.clone()),
+    };
     let spaces::Reply::Invite { secret, .. } =
         spaces::operate(&state.store, &space_id, spaces::Access::Owner, invitation)
             .await
@@ -592,30 +582,60 @@ async fn project_topic_shared_capture_is_atomic_and_dispatches_only_to_the_proje
         &state.store,
         &space_id,
         &secret,
-        spaces::Redemption::Agent(
-            serde_json::from_value(json!({
-                "name": "Fixture Worker", "runtime": "fake", "projectId": project_id,
-            }))
-            .unwrap(),
-        ),
+        spaces::Redemption::Agent(SpaceAgentAccept {
+            name: "Fixture Worker".into(),
+            runtime: RuntimeKind::Fake,
+            project_id: Some(project_id.clone()),
+        }),
     )
     .await
     .unwrap();
     let agent_id = accepted.agent_id.unwrap();
     let worker =
         |operation| spaces::worker(&state.store, &space_id, &accepted.credential, operation);
-    worker(serde_json::from_value(json!({"operation": "heartbeat"})).unwrap())
-        .await
-        .unwrap();
-
+    worker(SpaceWorkerOperation::Heartbeat {
+        run_id: None,
+        lease_id: None,
+        started: None,
+    })
+    .await
+    .unwrap();
+    let options = dispatch(
+        &state,
+        "lark.projectOptions",
+        Some(json!({
+            "agentId": agent.id, "routeTo": "self_",
+        })),
+    )
+    .await
+    .unwrap();
+    let options = options.as_array().unwrap();
+    let option = |id| {
+        options
+            .iter()
+            .find(|option| option["spaceId"] == space_id && option["projectId"] == id)
+            .unwrap()
+    };
+    assert_eq!(option(project_id.as_str())["agents"][0]["id"], agent_id);
+    assert!(
+        option(initial["defaultProjectId"].as_str().unwrap())["agents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let target = LarkProjectTarget {
         project_id: project_id.clone(),
         space_id: Some(space_id.clone()),
-        topic_id: None,
+        topic_id: Some("om_sharedroot".into()),
         agent_id: None,
     };
     set_project(&state, &mut agent, Some(target.clone())).await;
-    let record = group_event(&agent, "om_record", "@Test Bot /todo 记录共享问题");
+    let record = reply_event(
+        &agent,
+        "om_record",
+        "om_sharedroot",
+        "@Test Bot /todo 记录共享问题",
+    );
     sqlx::query("CREATE TRIGGER fail_receipt BEFORE INSERT ON deliveries BEGIN SELECT RAISE(ABORT, 'fixture'); END")
         .execute(state.store.pool()).await.unwrap();
     assert!(crate::sources::deliver(&state, record.clone())
@@ -628,15 +648,40 @@ async fn project_topic_shared_capture_is_atomic_and_dispatches_only_to_the_proje
         .unwrap();
     feed(&state, record.clone()).await;
     feed(&state, record).await;
-    let unassigned = group_event(&agent, "om_unassigned", "@Test Bot /do 暂无选定 Agent");
+    let unassigned = reply_event(
+        &agent,
+        "om_unassigned",
+        "om_sharedroot",
+        "@Test Bot /do 暂无选定 Agent",
+    );
     feed(&state, unassigned).await;
     assert_reply(&state, "om_unassigned", "待安排").await;
-    set_project(&state, &mut agent, Some(LarkProjectTarget {
+    let mismatched = LarkProjectTarget {
         project_id: initial["defaultProjectId"].as_str().unwrap().into(),
         agent_id: Some(agent_id.clone()),
         ..target.clone()
-    })).await;
-    feed(&state, group_event(&agent, "om_other_project", "@Test Bot /do 不能跨项目派工")).await;
+    };
+    let mut bot = agent.bot.clone().unwrap();
+    bot.group_trigger.as_mut().unwrap().project = Some(mismatched.clone());
+    let error = dispatch(
+        &state,
+        "agent.updateBot",
+        Some(json!({"agentId": agent.id, "bot": bot})),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("缺少项目授权"));
+    set_project(&state, &mut agent, Some(mismatched)).await;
+    feed(
+        &state,
+        reply_event(
+            &agent,
+            "om_other_project",
+            "om_sharedroot",
+            "@Test Bot /do 不能跨项目派工",
+        ),
+    )
+    .await;
     assert_reply(&state, "om_other_project", "待安排").await;
     let snapshot = get().await.unwrap();
     assert_eq!(snapshot["todos"].as_array().unwrap().len(), 3);
@@ -651,25 +696,61 @@ async fn project_topic_shared_capture_is_atomic_and_dispatches_only_to_the_proje
         }),
     )
     .await;
+    let start = reply_event(
+        &agent,
+        "om_dispatch",
+        "om_sharedroot",
+        "@Test Bot /do 交给项目 Agent",
+    );
+    sqlx::query("CREATE TRIGGER fail_dispatch_receipt BEFORE INSERT ON deliveries BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        .execute(state.store.pool()).await.unwrap();
+    assert!(crate::sources::deliver(&state, start.clone())
+        .await
+        .is_err());
+    let rolled_back = get().await.unwrap();
+    assert_eq!(rolled_back["todos"].as_array().unwrap().len(), 3);
+    assert!(rolled_back["runs"].as_array().unwrap().is_empty());
+    sqlx::query("DROP TRIGGER fail_dispatch_receipt")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    feed(&state, start.clone()).await;
+    feed(&state, start).await;
+    assert_reply(&state, "om_dispatch", "待接单").await;
     feed(
         &state,
-        group_event(&agent, "om_dispatch", "@Test Bot /do 交给项目 Agent"),
+        reply_event(&agent, "om_status", "om_sharedroot", "@Test Bot /status"),
     )
     .await;
-    assert_reply(&state, "om_dispatch", "待接单").await;
+    assert_reply(&state, "om_status", "待接单").await;
+    feed(
+        &state,
+        reply_event(
+            &agent,
+            "om_conflict",
+            "om_sharedroot",
+            "@Test Bot /do 另一条请求",
+        ),
+    )
+    .await;
+    assert_reply(&state, "om_conflict", "交给项目 Agent").await;
     let snapshot = get().await.unwrap();
     let todos = snapshot["todos"].as_array().unwrap();
     assert_eq!(todos.len(), 4);
-    assert_eq!(todos.iter().filter(|todo| todo["projectId"] == project_id).count(), 3);
+    assert_eq!(
+        todos
+            .iter()
+            .filter(|todo| todo["projectId"] == project_id)
+            .count(),
+        3
+    );
     assert_eq!(snapshot["runs"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["runs"][0]["agentId"], agent_id);
     assert_eq!(snapshot["runs"][0]["status"], "queued");
-    let claimed = worker(
-        serde_json::from_value(json!({
-            "operation": "claim", "projectId": project_id, "deferredStart": true,
-        }))
-        .unwrap(),
-    )
+    let claimed = worker(SpaceWorkerOperation::Claim {
+        project_id: Some(project_id),
+        deferred_start: Some(true),
+    })
     .await
     .unwrap();
     assert_eq!(claimed["todoId"], snapshot["runs"][0]["todoId"]);

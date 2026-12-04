@@ -3,25 +3,13 @@
 use crate::{spaces::source_project as shared, Store};
 use agenta_protocol::{
     Agent, BotRoute, Group, LarkProjectAgentOption, LarkProjectOption, LarkProjectTarget,
-    Membership, Todo, Workspace,
+    Membership, Project, Workspace,
 };
 use anyhow::Result;
-use serde::Deserialize;
-use serde_json::Value;
 use sqlx::SqliteConnection;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PersonalProject {
-    id: String,
-    name: String,
-    workspace_id: Option<String>,
-    default_group_id: Option<String>,
-    archived: bool,
-}
-
-async fn personal(conn: &mut SqliteConnection, id: &str) -> Result<Option<PersonalProject>> {
-    let project: Option<PersonalProject> = Store::get_on(&mut *conn, "project", id).await?;
+async fn personal(conn: &mut SqliteConnection, id: &str) -> Result<Option<Project>> {
+    let project: Option<Project> = Store::get_on(&mut *conn, "project", id).await?;
     let Some(project) = project.filter(|project| project.id == id && !project.archived) else {
         return Ok(None);
     };
@@ -36,20 +24,9 @@ async fn personal(conn: &mut SqliteConnection, id: &str) -> Result<Option<Person
     Ok(Some(project))
 }
 
-// This boundary also works before the personal project protocol lands. Require
-// the real Todo type to carry the field through storage and RPC before routing.
-pub fn attach_personal_project(todo: Todo, id: &str) -> Result<Option<Todo>> {
-    let explicit = todo.assignee_is_explicit;
-    let mut wire = serde_json::to_value(todo)?;
-    wire["projectId"] = Value::String(id.to_owned());
-    let mut todo: Todo = serde_json::from_value(wire)?;
-    todo.assignee_is_explicit = explicit;
-    Ok((serde_json::to_value(&todo)?["projectId"].as_str() == Some(id)).then_some(todo))
-}
-
 async fn personal_agents(
     conn: &mut SqliteConnection,
-    project: &PersonalProject,
+    project: &Project,
     bot_agent_id: &str,
     route: BotRoute,
     group_id: Option<&str>,
@@ -152,25 +129,19 @@ pub async fn options(
     route: BotRoute,
     group_id: Option<&str>,
 ) -> Result<Vec<LarkProjectOption>> {
+    let projects = store.list_projects().await?;
     let mut conn = store.pool().acquire().await?;
     let mut options = Vec::new();
-    if attach_personal_project(Todo::new(""), "probe")?.is_some() {
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM entities WHERE kind='project' ORDER BY updated_at DESC",
-        )
-        .fetch_all(&mut *conn)
-        .await?;
-        for id in ids {
-            if let Some(project) = personal(&mut conn, &id).await? {
-                let (_, agents) =
-                    personal_agents(&mut conn, &project, bot_agent_id, route, group_id).await?;
-                options.push(LarkProjectOption {
-                    project_id: project.id,
-                    space_id: None,
-                    name: project.name,
-                    agents,
-                });
-            }
+    for project in projects {
+        if let Some(project) = personal(&mut conn, &project.id).await? {
+            let (_, agents) =
+                personal_agents(&mut conn, &project, bot_agent_id, route, group_id).await?;
+            options.push(LarkProjectOption {
+                project_id: project.id,
+                space_id: None,
+                name: project.name,
+                agents,
+            });
         }
     }
     options.extend(shared::options(&mut conn).await?);

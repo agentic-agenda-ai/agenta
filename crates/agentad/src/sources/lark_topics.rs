@@ -79,7 +79,7 @@ impl Binding {
                     .iter()
                     .eq(destination.workspace_id.iter())
                 && todo.temporary_workspace == destination.workspace_id.is_none()
-        }) && serde_json::to_value(todo)?["projectId"].as_str() == Some(&target.project_id))
+        }) && todo.project_id.as_deref() == Some(target.project_id.as_str()))
     }
 
     fn topic_prefix(&self) -> Result<String> {
@@ -311,6 +311,11 @@ impl Message<'_> {
             format!("请在原话题发送 {command}，无需附加参数。")
         } else {
             let (has_start, candidates) = self.candidates(conn).await?;
+            // Recorded Todos don't occupy the start slot of a project topic.
+            // An explicit /do can create the first execution in that topic.
+            if start && !has_start && self.binding.project.is_some() && !candidates.is_empty() {
+                return Ok(None);
+            }
             match candidates.as_slice() {
                 [] if start && !self.has_legacy_topic(store, target).await? => return Ok(None),
                 [] => "此话题没有可安全定位的 Todo。旧 Todo 可在 Agenta → 全部 Todo 查找；如需新开工，请在新话题发 /do。".into(),
