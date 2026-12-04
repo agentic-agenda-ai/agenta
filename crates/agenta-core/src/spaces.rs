@@ -755,7 +755,9 @@ impl Space {
             } => {
                 let index = self.todo_index(&todo_id, version)?;
                 let current = &self.todos[index];
-                let policy = self.project(self.todo_project_id(current))?.review_policy;
+                let project = self.project(self.todo_project_id(current))?;
+                project.ensure_active()?;
+                let policy = project.review_policy;
                 if let Some(Some(id)) = &assignee_id {
                     ensure!(self.active_member(id), "负责人须为此协作空间的有效成员");
                 }
@@ -869,6 +871,7 @@ impl Space {
             } => {
                 let index = self.todo_index(&todo_id, version)?;
                 let todo = &self.todos[index];
+                self.project(self.todo_project_id(todo))?.ensure_active()?;
                 ensure!(todo.status == InReview, "Todo 当前未提交验收");
                 let submitted_by = todo.submitted_by.as_deref().context("Todo 缺少提交者")?;
                 match todo

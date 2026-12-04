@@ -1115,6 +1115,17 @@ async fn archiving_keeps_history_and_clears_unstarted_runs_and_agent_invites() {
         )
     };
     assert_eq!(archive(true).await["archived"], true);
+    for (method, patch) in [
+        ("space.todoUpdate", json!({"title": "Changed after archival"})),
+        ("space.todoReview", json!({"decision": "approve"})),
+    ] {
+        let mut params = patch;
+        params["todoId"] = evidence["id"].clone();
+        params["version"] = evidence["version"].clone();
+        let (status, denied) = member(&app, &path, &member_token, method, params).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(denied["error"]["message"], "项目已归档");
+    }
     assert_eq!(
         member(
             &app,

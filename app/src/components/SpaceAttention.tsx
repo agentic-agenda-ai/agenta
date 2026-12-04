@@ -7,15 +7,17 @@ import type { SpaceWorkerConnection } from "../protocol/SpaceWorkerConnection";
 import { useApp } from "../state";
 
 type AttentionTodo = SpaceTodo & { projectId?: string; submittedReviewPolicy?: "assignee" | "two_person" };
-type AttentionSpace = Omit<SpaceSnapshot, "todos"> & {
+type AttentionSpace = Omit<SpaceSnapshot, "todos" | "projects" | "defaultProjectId"> & {
   defaultProjectId?: string;
-  projects?: { id: string; name: string }[];
+  projects?: SpaceSnapshot["projects"];
   todos: AttentionTodo[];
 };
 
 function canReview(todo: AttentionTodo, space: AttentionSpace) {
   if (todo.status !== "in_review" || !todo.submittedBy ||
       !space.members.some((member) => member.id === space.actorId && member.active)) return false;
+  const projectId = todo.projectId ?? space.defaultProjectId;
+  if (space.projects?.some((project) => project.id === projectId && project.archived)) return false;
   if (todo.submittedReviewPolicy === "assignee") return todo.assigneeId === space.actorId;
   const contributor = space.agents.find((agent) => agent.id === todo.submittedBy)?.memberId ?? todo.submittedBy;
   return contributor !== space.actorId && space.members.some((member) => member.id === contributor && member.active);

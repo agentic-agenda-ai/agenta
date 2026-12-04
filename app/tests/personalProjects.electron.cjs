@@ -53,6 +53,8 @@ function installFixture() {
     { id: "agenda-waiting", projectId: "shared", title: "昨日跟进仍在等待", assigneeId: "member" },
     { id: "agenda-undated", projectId: "feishu", title: "撤销跟进的事项", assigneeId: "member" },
     { id: "agenda-archived", projectId: "archived", title: "归档项目里的本人事项", assigneeId: "member" },
+    { id: "review-archived", projectId: "archived", title: "归档项目待验收", status: "in_review",
+      assigneeId: "member", submittedBy: "member", submittedReviewPolicy: "assignee" },
     { id: "agenda-done", projectId: "feishu", title: "已完成的本人事项", assigneeId: "member", status: "done" },
     { id: "agenda-other", projectId: "feishu", title: "同事今天跟进", assigneeId: "partner" },
     { id: "agenda-orphan", projectId: "missing", title: "缺少项目的本人事项", assigneeId: "member" },
