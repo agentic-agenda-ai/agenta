@@ -1,3 +1,5 @@
+pub(crate) mod lark_topics;
+
 use crate::state::{find_lark_cli, AppState};
 use agenta_core::{automation, input_commands, service, Store};
 use agenta_orch::Router;
@@ -48,9 +50,10 @@ pub async fn persist_events(store: Store, mut rx: mpsc::UnboundedReceiver<Pendin
 }
 
 pub async fn deliver(state: &AppState, event: SourceEvent) -> Result<()> {
-    match ingest_into(&state.store, &state.home, event).await? {
+    match ingest(&state.store, &state.home, event, Some(&state.runtime_manager)).await? {
         IngestOutcome::Todo(todo) => state.broadcast(ServerEvent::TodoUpserted { todo }),
         IngestOutcome::Inbox(item) => state.broadcast(ServerEvent::InboxUpserted { item }),
+        IngestOutcome::Topic(effect) => effect.apply(state).await,
         IngestOutcome::Duplicate | IngestOutcome::Ignored => {}
     }
     Ok(())
@@ -59,6 +62,7 @@ pub async fn deliver(state: &AppState, event: SourceEvent) -> Result<()> {
 enum IngestOutcome {
     Todo(Todo),
     Inbox(InboxItem),
+    Topic(lark_topics::Effect),
     Duplicate,
     Ignored,
 }
@@ -78,7 +82,17 @@ pub async fn consume_status(state: AppState, mut rx: mpsc::UnboundedReceiver<Sou
     }
 }
 
-async fn ingest_into(store: &Store, home: &Path, mut event: SourceEvent) -> Result<IngestOutcome> {
+#[cfg(test)]
+async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<IngestOutcome> {
+    ingest(store, home, event, None).await
+}
+
+async fn ingest(
+    store: &Store,
+    home: &Path,
+    mut event: SourceEvent,
+    runtime: Option<&agenta_runtime::RuntimeManager>,
+) -> Result<IngestOutcome> {
     let agents = store.list_agents().await?;
     let groups = store.list_groups().await?;
     let workspaces = store.list_workspaces().await?;
@@ -103,13 +117,18 @@ async fn ingest_into(store: &Store, home: &Path, mut event: SourceEvent) -> Resu
         .filter(|_| {
             event.source == SourceKind::Lark && event.chat_type.as_deref() == Some("group")
         });
-    if let Some(group) = group_trigger {
-        let Some(body) = owner_bot
-            .and_then(|(_, bot)| bot.owner_open_id.as_deref())
-            .and_then(|owner| lark::group_command_text(&event, group, owner.trim()))
-        else {
+    let topic = if let Some(group) = group_trigger {
+        let Some((agent, _)) = owner_bot else {
             return Ok(IngestOutcome::Ignored);
         };
+        let Some(binding) = lark_topics::Binding::from_agent(agent) else {
+            return Ok(IngestOutcome::Ignored);
+        };
+        let owner = event.sender.as_deref().unwrap_or_default();
+        let Some(body) = lark::group_command_text(&event, group, owner) else {
+            return Ok(IngestOutcome::Ignored);
+        };
+        let bot_mention = lark::group_bot_text(&event, group, owner).is_some();
         event.body = body.to_string();
         event.title = event
             .body
@@ -118,9 +137,22 @@ async fn ingest_into(store: &Store, home: &Path, mut event: SourceEvent) -> Resu
             .filter(|line| !line.is_empty())
             .map(|line| line.chars().take(80).collect())
             .unwrap_or_else(|| "飞书消息".to_string());
-    }
+        Some(lark_topics::Message {
+            binding,
+            id: &event.external_id,
+            topic: lark::Topic::from_event(&event),
+            bot_mention,
+        })
+    } else {
+        None
+    };
     let (key, target) = source_address(&event);
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(message) = &topic {
+        if !message.still_bound(&mut tx).await? {
+            return Ok(IngestOutcome::Ignored);
+        }
+    }
     // The receipt survives edits or deletion of the Todo between commit and
     // queue acknowledgement. All effects below roll back with this receipt.
     if !insert_receipt(&mut tx, &key).await? || already_ingested(&mut tx, &event, &target).await? {
@@ -129,7 +161,7 @@ async fn ingest_into(store: &Store, home: &Path, mut event: SourceEvent) -> Resu
     }
 
     let unknown_group_command = group_trigger.is_some() && event.body.starts_with('/');
-    let invocation = owner_bot
+    let explicit = owner_bot
         .filter(|_| {
             event.source == SourceKind::Lark
                 && (group_trigger.is_some() || event.chat_type.as_deref() == Some("p2p"))
@@ -141,14 +173,23 @@ async fn ingest_into(store: &Store, home: &Path, mut event: SourceEvent) -> Resu
                 .as_ref()
                 .is_some_and(|ids| ids.contains(&command.id));
             Some((command.action, content, disabled))
-        })
-        .or_else(|| {
-            (group_trigger.is_some() && !unknown_group_command).then_some((
-                InputCommandAction::Start,
-                event.body.as_str(),
-                false,
-            ))
         });
+    if let Some(message) = &topic {
+        if let Some(effect) = message
+            .handle(&mut tx, store, runtime, &event, &key, &target, explicit)
+            .await?
+        {
+            tx.commit().await?;
+            return Ok(IngestOutcome::Topic(effect));
+        }
+    }
+    let invocation = explicit.or_else(|| {
+        (group_trigger.is_some() && !unknown_group_command).then_some((
+            InputCommandAction::Start,
+            event.body.as_str(),
+            false,
+        ))
+    });
     let command_inbox_reason = match invocation {
         Some((_, _, true)) => Some("此 Bot 已关闭这条指令"),
         Some((_, "", false)) => Some("指令缺少任务内容"),
@@ -285,6 +326,22 @@ async fn ingest_into(store: &Store, home: &Path, mut event: SourceEvent) -> Resu
             None,
         )?;
         Store::save_todo_on(&mut tx, &todo).await?;
+        if let Some(message) = &topic {
+            message.bind_todo(&mut tx, &todo, start).await?;
+            let receipt = if start { "已接单，已排队启动" } else { "已保存" };
+            message
+                .reply(
+                    &mut tx,
+                    &key,
+                    &format!(
+                        "{receipt} ·「{}」· {}\nAgenta → 全部 Todo，搜索标题或 ID {}",
+                        todo.title,
+                        lark_topics::todo_status(todo.status),
+                        todo.id
+                    ),
+                )
+                .await?;
+        }
         if start {
             if let Some((agent, bot)) = owner_bot.filter(|_| group_trigger.is_some()) {
                 agenta_core::lark_results::record_start_on(
@@ -344,6 +401,16 @@ async fn ingest_into(store: &Store, home: &Path, mut event: SourceEvent) -> Resu
         workspace_id,
     };
     Store::save_inbox_on(&mut tx, &item).await?;
+    if let Some(message) = &topic {
+        let reason = item.suggestion.as_ref().map(|value| value.reason.as_str()).unwrap_or_default();
+        message
+            .reply(
+                &mut tx,
+                &key,
+                &format!("已放入 Agenta 收件箱 ·「{}」\n{reason}", item.title),
+            )
+            .await?;
+    }
     tx.commit().await?;
     Ok(IngestOutcome::Inbox(item))
 }
@@ -621,8 +688,8 @@ mod tests {
         request.raw = json!({
             "sender_type": "user",
             "message_type": "text",
-            "thread_id": "omt_topic",
-            "root_id": "om_topic",
+            "thread_id": format!("omt_{id}"),
+            "root_id": format!("om_root_{id}"),
             "mentions": [{"key": "@_user_1", "id": "ou_bot", "name": "Bot"}],
         });
         request
@@ -637,9 +704,12 @@ mod tests {
             ("start", "@Bot /do 检查\n保留正文", true),
             ("record", "@Bot /todo 检查\n保留正文", false),
         ] {
-            let IngestOutcome::Todo(todo) = ingest_into(&store, &root, group_event(id, body))
-                .await
-                .unwrap()
+            let mut request = group_event(id, body);
+            if id == "plain" {
+                request.raw.as_object_mut().unwrap().remove("root_id");
+                request.raw.as_object_mut().unwrap().remove("thread_id");
+            }
+            let IngestOutcome::Todo(todo) = ingest_into(&store, &root, request).await.unwrap()
             else {
                 panic!("expected Todo for {body}");
             };
@@ -650,7 +720,11 @@ mod tests {
             let detail: Value = serde_json::from_str(&source.detail.unwrap()).unwrap();
             assert_eq!(detail["chatId"], "oc_1");
             assert_eq!(detail["chatType"], "group");
-            assert_eq!(detail["threadId"], "omt_topic");
+            if id == "plain" {
+                assert!(detail["threadId"].is_null());
+            } else {
+                assert_eq!(detail["threadId"], format!("omt_{id}"));
+            }
             assert_eq!(detail["messageId"], id);
             assert_eq!(detail["profile"], "cli_test");
         }

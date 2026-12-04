@@ -660,6 +660,21 @@ impl Store {
         self.get("conversation_queue", id).await
     }
 
+    pub async fn conversation_queue_on<T: DeserializeOwned>(
+        conn: &mut SqliteConnection,
+        id: &str,
+    ) -> Result<Option<T>> {
+        Self::get_on(conn, "conversation_queue", id).await
+    }
+
+    pub async fn save_conversation_queue_on<T: Serialize>(
+        conn: &mut SqliteConnection,
+        id: &str,
+        queue: &T,
+    ) -> Result<()> {
+        Self::put_on(conn, "conversation_queue", id, queue).await
+    }
+
     pub async fn save_conversation_queue<T: Serialize>(&self, id: &str, queue: &T) -> Result<()> {
         self.put("conversation_queue", id, queue).await
     }

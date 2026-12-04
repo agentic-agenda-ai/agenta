@@ -136,7 +136,7 @@ pub async fn enqueue(store: &Store, new: NewDelivery) -> Result<Delivery> {
     Ok(delivery)
 }
 
-pub(crate) async fn enqueue_on(conn: &mut SqliteConnection, new: NewDelivery) -> Result<Delivery> {
+pub async fn enqueue_on(conn: &mut SqliteConnection, new: NewDelivery) -> Result<Delivery> {
     sqlx::query(
         "INSERT INTO deliveries(id,destination,target,kind,payload,idempotency_key,state,attempts,next_at,created_at)
          VALUES(?,?,?,?,?,?,'pending',0,?,?)

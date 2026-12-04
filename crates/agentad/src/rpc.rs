@@ -726,12 +726,7 @@ async fn dispatch_inner(
         }
         "session.interrupt" => {
             let params: SessionIdParams = parse(params)?;
-            conversation_queue::pause(state, &params.session_id).await?;
-            state
-                .runtime_manager
-                .interrupt(&params.session_id)
-                .await
-                .map_err(internal)?;
+            interrupt_session_locked(state, &params.session_id, None).await?;
             Ok(json!({"ok": true}))
         }
         "session.approve" => {
@@ -2051,6 +2046,19 @@ async fn dispatch_inner(
     }
 }
 
+pub(crate) async fn interrupt_session_locked(
+    state: &AppState,
+    session_id: &str,
+    expected_anchor: Option<String>,
+) -> Result<(), RpcError> {
+    conversation_queue::pause(state, session_id).await?;
+    state
+        .runtime_manager
+        .interrupt(session_id, expected_anchor)
+        .await
+        .map_err(internal)
+}
+
 pub(crate) async fn session_dependency_block(
     state: &AppState,
     session: &Session,
@@ -2631,8 +2639,24 @@ pub(crate) async fn ensure_runtime_started(
     state: &AppState,
     session: &Session,
 ) -> Result<(), RpcError> {
+    ensure_runtime_started_with_resume(state, session, false).await
+}
+
+pub(crate) async fn ensure_runtime_started_with_resume(
+    state: &AppState,
+    session: &Session,
+    require_original: bool,
+) -> Result<(), RpcError> {
     if state.runtime_manager.is_running(&session.id).await {
         return Ok(());
+    }
+    let require_original = require_original && session.runtime != RuntimeKind::Fake;
+    let has_native_session = session
+        .native_session_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
+    if require_original && !has_native_session {
+        return Err(conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"));
     }
     let mut agent =
         recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
@@ -2730,12 +2754,10 @@ pub(crate) async fn ensure_runtime_started(
                 permission_mode,
                 codex_options: session.codex_options.clone(),
             },
-            session.status == SessionStatus::WaitingInput
-                && session.runtime != RuntimeKind::Fake
-                && session
-                    .native_session_id
-                    .as_deref()
-                    .is_some_and(|id| !id.trim().is_empty()),
+            require_original
+                || (session.status == SessionStatus::WaitingInput
+                    && session.runtime != RuntimeKind::Fake
+                    && has_native_session),
         )
         .await
         .map_err(internal)?;

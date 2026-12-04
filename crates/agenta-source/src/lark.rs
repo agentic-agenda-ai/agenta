@@ -413,6 +413,23 @@ pub fn group_command_text<'a>(
     group: &agenta_protocol::LarkGroupTrigger,
     owner: &str,
 ) -> Option<&'a str> {
+    group_text(event, group, owner, group.allow_owner_mention)
+}
+
+pub fn group_bot_text<'a>(
+    event: &'a SourceEvent,
+    group: &agenta_protocol::LarkGroupTrigger,
+    owner: &str,
+) -> Option<&'a str> {
+    group_text(event, group, owner, false)
+}
+
+fn group_text<'a>(
+    event: &'a SourceEvent,
+    group: &agenta_protocol::LarkGroupTrigger,
+    owner: &str,
+    allow_owner_mention: bool,
+) -> Option<&'a str> {
     let (message, sender) = message_parts(&event.raw);
     if event.chat_id.as_deref() != Some(group.chat_id.as_str())
         || event.sender.as_deref() != Some(owner)
@@ -449,7 +466,7 @@ pub fn group_command_text<'a>(
             .or_else(|| mention["id"]["open_id"].as_str());
         if matched.is_some()
             || !(id == Some(group.bot_open_id.as_str())
-                || (group.allow_owner_mention && id == Some(owner)))
+                || (allow_owner_mention && id == Some(owner)))
         {
             return None;
         }
@@ -471,6 +488,35 @@ pub fn thread_id(event: &SourceEvent) -> Option<&str> {
     message["thread_id"]
         .as_str()
         .or_else(|| message["threadId"].as_str())
+}
+
+/// Only message envelope fields can identify a topic. Text and mention names
+/// can never supply an anchor.
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+pub struct Topic {
+    pub root: Option<String>,
+    pub parent: Option<String>,
+    pub thread: Option<String>,
+}
+
+impl Topic {
+    pub fn from_event(event: &SourceEvent) -> Self {
+        let (message, _) = message_parts(&event.raw);
+        let id = |keys: &[&str]| {
+            keys.iter().find_map(|key| {
+                message[*key].as_str().filter(|id| !id.trim().is_empty()).map(str::to_owned)
+            })
+        };
+        Self {
+            root: id(&["root_id", "rootId"]),
+            parent: id(&["parent_id", "reply_to", "parentId"]),
+            thread: id(&["thread_id", "threadId"]),
+        }
+    }
+
+    pub fn is_reply(&self) -> bool {
+        self.root.is_some() || self.parent.is_some() || self.thread.is_some()
+    }
 }
 
 fn value_to_text(value: &Value) -> String {
@@ -533,6 +579,17 @@ pub async fn reply(
     text: &str,
     reply_in_thread: bool,
 ) -> Result<String> {
+    reply_message(cli, profile, message_id, text, reply_in_thread, None).await
+}
+
+pub async fn reply_message(
+    cli: &Path,
+    profile: &str,
+    message_id: &str,
+    text: &str,
+    reply_in_thread: bool,
+    idempotency_key: Option<&str>,
+) -> Result<String> {
     let mut command = Command::new(cli);
     command.args([
         "--profile",
@@ -548,6 +605,9 @@ pub async fn reply(
     ]);
     if reply_in_thread {
         command.arg("--reply-in-thread");
+    }
+    if let Some(key) = idempotency_key {
+        command.args(["--idempotency-key", key]);
     }
     let output = command
         .stdin(Stdio::null())

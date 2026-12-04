@@ -46,6 +46,11 @@ test("search matches terms across completion criteria, sources, blockers, and ta
   assert(!matchesTodoSearch(item, todoSearchTerms("截图 结果不存在")));
 });
 
+test("All Todos search finds the ID copied from a group receipt", () => {
+  const item = todo("88a5a784-b16d-4fb1-ad54-ea4b9c1e7301", { title: "记录一个问题" });
+  assert(matchesTodoSearch(item, todoSearchTerms(item.id)));
+});
+
 test("Today includes planned starts on the local day without treating them as deadlines", () => {
   const entries = todayTodos([
     todo("start", { plannedStartAt: early, dueAt: tomorrow }),

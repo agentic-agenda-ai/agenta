@@ -348,7 +348,10 @@ pub async fn run(
                     emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                 }
             }
-            RuntimeCommand::Interrupt => {
+            RuntimeCommand::Interrupt { expected_anchor } => {
+                if !tx.permits_interrupt(expected_anchor.as_deref()) {
+                    continue;
+                }
                 let mut turn = SessionEvent::new(&session_id, 0, SessionEventKind::TurnCompleted);
                 turn.status = Some("interrupted".to_string());
                 emit(&tx, turn);

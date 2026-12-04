@@ -175,6 +175,18 @@ impl RuntimeEvents {
         self.activity.lock().unwrap().completed_turn
     }
 
+    pub(crate) fn interruptible_turn(&self) -> Option<String> {
+        let a = self.activity.lock().unwrap();
+        if a.retired || a.queued_send || a.accepts_input {
+            return None;
+        }
+        a.turn_anchor.clone()
+    }
+
+    pub(crate) fn permits_interrupt(&self, expected: Option<&str>) -> bool {
+        expected.is_none_or(|anchor| self.interruptible_turn().as_deref() == Some(anchor))
+    }
+
     pub(crate) fn quiet_turn(&self) -> Option<String> {
         let a = self.activity.lock().unwrap();
         if a.retired
@@ -239,5 +251,33 @@ impl TestEvents {
         let delivery = self.0.try_recv()?;
         delivery.applied();
         Ok(delivery.event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_scoped_interrupt_expires_at_completion_and_cannot_stop_the_next_turn() {
+        let (events, _receiver) = test_channel();
+        let current = crate::status_event("session", agenta_protocol::SessionStatus::Running);
+        let original = current.id.clone();
+        events.send(current);
+        assert!(events.permits_interrupt(Some(&original)));
+
+        events.send(SessionEvent::new("session", 0, SessionEventKind::TurnCompleted));
+        assert!(!events.permits_interrupt(Some(&original)));
+        assert!(events.reserve_send());
+        assert!(!events.permits_interrupt(Some(&original)));
+
+        events.begin_send();
+        let next = crate::status_event("session", agenta_protocol::SessionStatus::Running);
+        assert_ne!(original, next.id);
+        let next_id = next.id.clone();
+        events.send(next);
+        assert!(!events.permits_interrupt(Some(&original)));
+        assert!(events.permits_interrupt(Some(&next_id)));
+        assert!(events.permits_interrupt(None));
     }
 }
