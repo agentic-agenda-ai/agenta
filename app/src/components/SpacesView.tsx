@@ -17,6 +17,13 @@ const runStages = { queued: "排队中", running: "运行中", in_review: "待�
 
 type Mutation = (method: string, params: object, onSuccess?: () => void) => void;
 
+type SpaceBoardNavigation = {
+  todoId: string;
+  onSelectTodo: (spaceId: string, todoId: string) => void;
+  onDraftChange: (dirty: boolean) => void;
+  onOpenSession: (id: string, origin: { spaceId: string; todoId: string }) => void;
+};
+
 function NameForm({ label, action, onCreate, primary = false }: {
   label: string;
   action: string;
@@ -88,21 +95,22 @@ export function CreateSpaceDialog({ onClose, onCreated, returnFocus }: {
   );
 }
 
-export function SpacesView({ summary, listStatus, onDraftChange, onOpenSession }: {
+export function SpacesView({ summary, listStatus, spaceId, todoId, onSelectTodo, onDraftChange, onOpenSession }: {
   summary?: SpaceSummary;
   listStatus: "loading" | "ready" | "error";
-  onDraftChange: (dirty: boolean) => void;
-  onOpenSession: (id: string) => void;
-}) {
+  spaceId?: string;
+} & SpaceBoardNavigation) {
   const { connection } = useApp();
   const online = connection === "online";
   return (
     <main className="spaces-view" aria-label={summary?.name ?? t("协作空间")}>
       {summary ? <SpaceBoard key={summary.id} spaceId={summary.id} name={summary.name} online={online}
+        todoId={todoId} onSelectTodo={onSelectTodo}
         onDraftChange={onDraftChange} onOpenSession={onOpenSession} /> : (
         <p className="space-note" role="status">{t(!online ? "连接恢复后可用"
           : listStatus === "loading" ? "正在加载…"
-          : listStatus === "error" ? "请在侧栏重试加载空间列表" : "请在侧栏选择或新建空间")}</p>
+          : listStatus === "error" ? "请在侧栏重试加载空间列表"
+          : spaceId ? "此协作空间已不可用" : "请在侧栏选择或新建空间")}</p>
       )}
     </main>
   );
@@ -110,20 +118,17 @@ export function SpacesView({ summary, listStatus, onDraftChange, onOpenSession }
 
 type ManagementSection = "members" | "agents" | "groups";
 
-function SpaceBoard({ spaceId, name, online, onDraftChange, onOpenSession }: {
+function SpaceBoard({ spaceId, name, online, todoId, onSelectTodo, onDraftChange, onOpenSession }: {
   spaceId: string;
   name: string;
   online: boolean;
-  onDraftChange: (dirty: boolean) => void;
-  onOpenSession: (id: string) => void;
-}) {
+} & SpaceBoardNavigation) {
   const { rpc, toast } = useApp();
   const [space, setSpace] = useState<SpaceSnapshot>();
   const [busy, setBusy] = useState(false);
   const [needsRefresh, setNeedsRefresh] = useState(false);
   const [management, setManagement] = useState<ManagementSection>();
   const [reviewOnly, setReviewOnly] = useState(false);
-  const [todoId, setTodoId] = useState("");
   const [creating, setCreating] = useState(false);
   const [invitation, setInvitation] = useState<{ url: string; method: string; local: boolean }>();
   const [staleDraft, setStaleDraft] = useState(false);
@@ -237,7 +242,7 @@ function SpaceBoard({ spaceId, name, online, onDraftChange, onOpenSession }: {
       if (method === "space.todoCreate") {
         setCreating(false);
         setReviewOnly(false);
-        setTodoId(result?.id ?? "");
+        onSelectTodo(spaceId, result?.id ?? "");
       }
       await read();
     });
@@ -293,7 +298,7 @@ function SpaceBoard({ spaceId, name, online, onDraftChange, onOpenSession }: {
               <button className="tab" aria-pressed={reviewOnly} onClick={() => {
                 setReviewOnly(true);
                 if (!locked && !creating && !dirty.current && todo?.status !== "in_review") {
-                  setTodoId(space.todos.find((item) => item.status === "in_review")?.id ?? "");
+                  onSelectTodo(spaceId, space.todos.find((item) => item.status === "in_review")?.id ?? "");
                 }
               }}>{t("待验收")} · {reviewCount}</button>
             </div>
@@ -305,7 +310,7 @@ function SpaceBoard({ spaceId, name, online, onDraftChange, onOpenSession }: {
                   if (item.id === todoId && !creating) return;
                   if (!discardCurrentDraft()) return;
                   if (staleDraft) void run(() => read(true));
-                  setTodoId(item.id);
+                  onSelectTodo(spaceId, item.id);
                   setCreating(false);
                 }}>
                 <strong className="todo-title">{item.title}</strong>
@@ -345,7 +350,8 @@ function SpaceBoard({ spaceId, name, online, onDraftChange, onOpenSession }: {
                         {run.result ? <p className="space-text">{run.result}</p> : null}
                         {run.id === latestRun.id ? (
                           <SpaceLocalRun key={run.id} spaceId={spaceId} runId={run.id}
-                            disabled={locked || needsRefresh || staleDraft} onOpenSession={onOpenSession}
+                            disabled={locked || needsRefresh || staleDraft}
+                            onOpenSession={(id) => onOpenSession(id, { spaceId, todoId: run.todoId })}
                             onUpdated={runRefresh} />
                         ) : null}
                       </div>
@@ -353,7 +359,8 @@ function SpaceBoard({ spaceId, name, online, onDraftChange, onOpenSession }: {
                   </section>
                 ) : null}
               </div>
-            ) : <p>{t(visibleTodos.length ? "选择一条空间 Todo" : "在此空间新建共享 Todo")}</p>}
+            ) : <p>{t(todoId ? "此协作 Todo 已不可用"
+              : visibleTodos.length ? "选择一条空间 Todo" : "在此空间新建共享 Todo")}</p>}
           </section>
         </div>
       ) : null}

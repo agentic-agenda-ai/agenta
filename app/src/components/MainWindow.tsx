@@ -47,6 +47,7 @@ const layoutStorageKey = "agenta.todo-layout";
 const sortStorageKey = "agenta.todo-sort";
 
 type ListBookmark = { filters: TodoFilterValues; search: string; todoId: string | null };
+type SpaceTodoLocation = { spaceId: string; todoId: string };
 
 type WorkspaceTab = "todo" | "sessions";
 type ConversationSelection = { draft: number } | {
@@ -171,6 +172,8 @@ export function MainWindow() {
   const [creatingSpace, setCreatingSpace] = useState(false);
   const createSpaceTrigger = useRef<HTMLButtonElement>(null);
   const spaceDraft = useRef(false);
+  const [spaceTodoBookmarks, setSpaceTodoBookmarks] = useState<Record<string, string>>({});
+  const [sessionSpaceOrigins, setSessionSpaceOrigins] = useState<Record<string, SpaceTodoLocation>>({});
   const activeSpace = view === "spaces" && (spaceId
     ? spaces.find((space) => space.id === spaceId)
     : spaces[0]);
@@ -472,6 +475,7 @@ export function MainWindow() {
   const detailTodo = conversationView ? linkedTodo : selectedApproval ? undefined : selectedTodo;
   const standaloneSession = selectedApproval ?? (sessionSelection?.standalone || !selectedConversation?.todoId
     ? selectedConversation : undefined);
+  const spaceOrigin = standaloneSession && sessionSpaceOrigins[standaloneSession.id];
   const visibleDraft = conversationView && draft;
   const detailKey = standaloneSession?.id ?? (visibleDraft ? `draft-${visibleDraft.draft}` : undefined);
 
@@ -528,9 +532,21 @@ export function MainWindow() {
     spaceDraft.current = value;
   }
 
-  function openSpace(id: string) {
-    if (view === "spaces" && activeSpace && activeSpace.id === id) return;
-    if (navigate("spaces")) setSpaceId(id);
+  function selectSpaceTodo(id: string, todoId: string) {
+    setSpaceTodoBookmarks((current) => ({ ...current, [id]: todoId }));
+  }
+
+  function openSpace(id: string, todoId?: string) {
+    if (view === "spaces" && activeSpace && activeSpace.id === id && todoId === undefined) return;
+    if (!navigate("spaces")) return;
+    setSpaceId(id);
+    if (todoId !== undefined) selectSpaceTodo(id, todoId);
+  }
+
+  function openSpaceSession(id: string, origin: SpaceTodoLocation) {
+    if (openStandaloneSessions(id)) {
+      setSessionSpaceOrigins((current) => ({ ...current, [id]: origin }));
+    }
   }
 
   function openSettings(tab?: typeof settingsTab) {
@@ -822,8 +838,10 @@ export function MainWindow() {
 
         {view === "inbox" ? <InboxView onOpenTodo={openCreatedTodo} /> : null}
         {view === "spaces" ? <SpacesView key={activeSpace ? activeSpace.id : spaceId}
-          summary={activeSpace || undefined} listStatus={spaceListStatus}
-          onDraftChange={setSpaceDraft} onOpenSession={openStandaloneSessions} /> : null}
+          summary={activeSpace || undefined} listStatus={spaceListStatus} spaceId={spaceId}
+          todoId={activeSpace ? spaceTodoBookmarks[activeSpace.id] ?? "" : ""}
+          onSelectTodo={selectSpaceTodo}
+          onDraftChange={setSpaceDraft} onOpenSession={openSpaceSession} /> : null}
         {view === "settings" ? (
           settingsTab === "agents" ? <AgentsView onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />
@@ -991,6 +1009,7 @@ export function MainWindow() {
                 groupId={visibleDraft ? defaultGroup?.id : undefined}
                 onStarted={onConversationStarted}
                 onOpenTodo={openTodoFromConversation}
+                onReturnToSpaceTodo={spaceOrigin ? () => openSpace(spaceOrigin.spaceId, spaceOrigin.todoId) : undefined}
                 onProject={openSessionProject}
                 messageTarget={messageTarget}
                 onForkedConversation={openForkedConversation}

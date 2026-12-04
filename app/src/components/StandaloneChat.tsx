@@ -21,6 +21,7 @@ export default function StandaloneChat({
   groupId,
   onStarted,
   onOpenTodo,
+  onReturnToSpaceTodo,
   onProject,
   messageTarget,
   onForkedConversation,
@@ -30,6 +31,7 @@ export default function StandaloneChat({
   groupId?: string;
   onStarted: (session: Session) => void;
   onOpenTodo: (todo: Todo, sessionId: string) => void;
+  onReturnToSpaceTodo?: () => void;
   onProject: (workspace: Workspace, sessionId: string) => void;
   messageTarget?: MessageTarget & { request: number };
   onForkedConversation?: (session: Session) => void;
@@ -181,6 +183,10 @@ export default function StandaloneChat({
           <h1 className="todo-heading" title={session?.title}>{session?.title || t("新对话")}</h1>
           {session ? (
             <div className="todo-conversation-controls">
+              {onReturnToSpaceTodo ? (
+                <button type="button" className="ghost-button" onClick={onReturnToSpaceTodo} disabled={!online}
+                  title={!online ? t("连接恢复后可用") : undefined}>{t("返回协作 Todo")}</button>
+              ) : null}
               <ConversationOverview key={session.id} session={session} onOpenChanges={openChanges} actions={conversationTools} />
             </div>
           ) : null}

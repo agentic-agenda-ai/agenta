@@ -15,25 +15,37 @@ app.commandLine.appendSwitch("lang", "zh-CN");
 app.on("window-all-closed", () => {});
 
 let daemon, origin, port, token;
+const daemonLog = [];
 const windows = [];
 const page = (window, fn, ...args) => window.webContents.executeJavaScript(
   `(${fn})(...${JSON.stringify(args)})`,
 );
 
 async function start() {
-  const env = { ...process.env, AGENTA_HOME: home, AGENTA_HOST: "127.0.0.1", AGENTA_PORT: String(port ?? 0) };
-  delete env.AGENTA_COLLABORATION_BASE;
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => !/^(AGENTA_|LARK_|FEISHU_|CODEX_)/i.test(name)));
+  Object.assign(env, {
+    AGENTA_HOME: home, AGENTA_HOST: "127.0.0.1", AGENTA_PORT: String(port ?? 0),
+    RUST_LOG: "agentad=info,agenta_core=info,agenta_runtime=info",
+  });
   daemon = spawn(process.env.AGENTA_AGENTAD_BIN || join(root, "target/debug/agentad"), { env });
-  daemon.stderr.resume();
   const lines = createInterface({ input: daemon.stdout });
-  for await (const line of lines) {
-    if (!line.startsWith("AGENTAD_READY ")) continue;
-    ({ port } = JSON.parse(line.slice("AGENTAD_READY ".length)));
-    token = readFileSync(join(home, "auth.token"), "utf8").trim();
-    origin = `http://127.0.0.1:${port}`;
-    return;
-  }
-  throw new Error("Space Hub did not start");
+  const record = (line) => {
+    daemonLog.push(line);
+    if (daemonLog.length > 80) daemonLog.shift();
+  };
+  createInterface({ input: daemon.stderr }).on("line", record);
+  lines.on("line", record);
+  const ready = await new Promise((resolve, reject) => {
+    daemon.once("error", reject);
+    daemon.once("exit", (code, signal) => reject(new Error(`Space Hub exited before ready (${code ?? signal})`)));
+    lines.on("line", (line) => {
+      if (line.startsWith("AGENTAD_READY ")) resolve(JSON.parse(line.slice("AGENTAD_READY ".length)));
+    });
+  });
+  ({ port } = ready);
+  token = readFileSync(join(home, "auth.token"), "utf8").trim();
+  origin = `http://127.0.0.1:${port}`;
 }
 
 const request = (path, credential, body) => fetch(origin + path, {
@@ -119,7 +131,7 @@ async function run() {
   const ownerButton = (text) => click(owner, ".spaces-view button", text);
   const ownerTodo = (text) => click(owner, ".space-list .todo-row", text);
   const manage = () => ownerButton("管理空间");
-  const ownerTodos = () => ownerButton("返回 Todo");
+  const ownerTodos = () => click(owner, ".space-header button", "返回 Todo");
   const spaceLink = (name) => click(owner, `.side-item[title="${name}"]`);
   const assertScope = async (name, absent) => {
     await find(owner, '.side-item[aria-current="page"]', name);
@@ -367,6 +379,48 @@ async function run() {
   await find(owner, ".space-detail .space-group", "执行失败");
   console.log("PASS: local reconnect preserves the space draft; local Agent connects in the selected space and receives its run inline");
 
+  await ownerButton("指派执行");
+  await ownerButton("确认在本机开工");
+  await find(owner, ".space-worker-fields button", "确认回传结果");
+  const [{ run: localRun }] = await rpc("spaceWorker.list");
+  const history = await rpc("session.events", { sessionId: localRun.sessionId });
+  assert.equal(history.session.runtime, "fake");
+  assert.ok(history.events.some(({ kind, status }) => kind === "turn_completed" && status === "completed"));
+  await ownerButton("打开本机会话");
+  await find(owner, ".detail-header h1", "Other space fixture");
+  const returnButton = ".detail-header button";
+  await find(owner, returnButton, "返回协作 Todo");
+  await stop();
+  await find(owner, returnButton + ":disabled", "返回协作 Todo");
+  await start();
+  await click(owner, returnButton, "返回协作 Todo");
+  await assertScope("Other", "Shared fixture");
+  await find(owner, ".space-list .todo-row[aria-current]", "Other space fixture");
+  await ownerButton("使用会话摘要");
+  await input(owner, ".space-worker-fields textarea", "Result from the original Todo");
+  await ownerButton("确认回传结果");
+  await find(owner, ".space-detail .space-text", "Result from the original Todo");
+
+  const sharedTodo = (await rpc("space.get", { spaceId: other.id })).todos
+    .find(({ title }) => title === "Other space fixture");
+  assert.equal(sharedTodo.result, "Result from the original Todo");
+
+  await spaceLink("Design");
+  await find(owner, ".space-list .todo-row[aria-current]", "Agent work");
+  await ownerTodo("Companion fixture");
+  await spaceLink("Other");
+  await find(owner, ".space-list .todo-row[aria-current]", "Other space fixture");
+  await spaceLink("Design");
+  await find(owner, ".space-list .todo-row[aria-current]", "Companion fixture");
+
+  const personalChat = await rpc("session.create", {
+    title: "Personal chat fixture", agentId: onboarding.agents[0].id, initialPrompt: "Ordinary local chat",
+  });
+  owner.webContents.send("agenta:open-view", { view: "sessions", sessionId: personalChat.id });
+  await find(owner, ".detail-header h1", "Personal chat fixture");
+  assert.ok(await page(owner, () => [...document.querySelectorAll(".detail-header button")]
+    .every((button) => button.textContent !== "返回协作 Todo")));
+  console.log("PASS: local conversation returns to its original Todo after reconnect and can publish there; space selections and personal chats stay separate");
 }
 
 async function stop() {
@@ -386,5 +440,6 @@ async function finish(code) {
 
 app.whenReady().then(run).then(() => finish(0), (error) => {
   console.error(error);
+  console.error(daemonLog.join("\n"));
   return finish(1);
 });
