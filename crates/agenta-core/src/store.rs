@@ -414,8 +414,14 @@ impl Store {
     }
 
     pub async fn get_todo(&self, id: &str) -> Result<Option<Todo>> {
-        Ok(self
-            .get::<StoredTodo<Todo>>("todo", id)
+        Self::get_todo_on(&self.pool, id).await
+    }
+
+    pub(crate) async fn get_todo_on<'e>(
+        executor: impl Executor<'e, Database = Sqlite>,
+        id: &str,
+    ) -> Result<Option<Todo>> {
+        Ok(Self::get_on::<StoredTodo<Todo>>(executor, "todo", id)
             .await?
             .map(StoredTodo::into_todo))
     }

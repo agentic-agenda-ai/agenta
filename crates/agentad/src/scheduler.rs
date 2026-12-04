@@ -200,6 +200,12 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     if !todo.status.is_open() && !approval_outcome {
         return finish(state, event, None, false).await;
     }
+    if agenta_core::service::todo_dependency_block(&state.store, &todo)
+        .await?
+        .is_some()
+    {
+        return wait_for_capacity(state, event).await;
+    }
     if request.followup
         && request
             .prompt

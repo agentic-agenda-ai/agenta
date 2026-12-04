@@ -367,3 +367,54 @@ async fn approval_only_bypasses_a_proven_dispatch_hold_without_other_approvals()
     consumer.abort();
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn prerequisites_hold_background_followups_and_new_turns_until_completed() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let session = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let (_, key) = queue_timer(&state, &session, "Follow up after prerequisite").await;
+
+    let prerequisite = Todo::new("Prepare inputs");
+    state.store.save_todo(&prerequisite).await.unwrap();
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": todo.id, "prerequisiteIds": [prerequisite.id]})),
+    )
+    .await
+    .unwrap();
+
+    let error = dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "Start a new turn"})),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("Prepare inputs"));
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(delivery(&state, &key).await, ("ready".into(), None, None));
+    assert!(!received(&state, &session, "Follow up after prerequisite").await);
+
+    dispatch(
+        &state,
+        "todo.complete",
+        Some(json!({"id": prerequisite.id, "done": true})),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE event_queue SET available_at=0 WHERE key=?")
+        .bind(&key)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    wait_for_callback(&mut updates, &session, "Follow up after prerequisite").await;
+    assert_eq!(delivery(&state, &key).await, ("done".into(), Some(session.id.clone()), None));
+
+    consumer.abort();
+    cleanup(state).await;
+}

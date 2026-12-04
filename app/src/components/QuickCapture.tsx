@@ -238,6 +238,7 @@ export function QuickCapture({
         priority: suggestion?.priority ?? "medium",
         quadrant: suggestion?.quadrant ?? "not_urgent_important",
         dueAt: captureDueAt(date),
+        plannedStartAt: draft.plannedStart ? new Date(draft.plannedStart).toISOString() : null,
         groupId,
         assigneeAgentId: null,
         workspaceIds: workspaceId ? [workspaceId] : [],
@@ -467,6 +468,17 @@ export function QuickCapture({
                   }}
                 >{t("清空")}</button>}
               </div>
+            </div>
+            <div className="capture-due">
+              <label htmlFor={`${dateId}-planned`} className="field-label">{t("计划开始")}</label>
+              <input
+                id={`${dateId}-planned`}
+                className="text-input"
+                type="datetime-local"
+                value={draft.plannedStart}
+                disabled={locked}
+                onChange={(event) => store.edit({ plannedStart: event.currentTarget.value })}
+              />
             </div>
             <div className="capture-criteria">
               <div className="capture-criteria-header">

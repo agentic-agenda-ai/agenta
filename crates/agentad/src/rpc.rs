@@ -1960,6 +1960,20 @@ pub async fn dispatch(
     }
 }
 
+pub(crate) async fn session_dependency_block(
+    state: &AppState,
+    session: &Session,
+) -> Result<Option<String>, RpcError> {
+    if let Some(id) = &session.todo_id {
+        if let Some(todo) = state.store.get_todo(id).await.map_err(internal)? {
+            return service::todo_dependency_block(&state.store, &todo)
+                .await
+                .map_err(internal);
+        }
+    }
+    Ok(None)
+}
+
 /// Caller holds `session_updates` from admission through the handoff to the runtime.
 pub(crate) async fn send_session_locked(
     state: &AppState,
@@ -1980,6 +1994,9 @@ pub(crate) async fn send_session_locked(
     ) || session.pending_approval.is_some()
     {
         return Err(conflict("当前回合还未结束，可以将消息加入队列"));
+    }
+    if let Some(reason) = session_dependency_block(state, &session).await? {
+        return Err(conflict(reason));
     }
     conversation_queue::ensure_no_delivery(state, &session.id).await?;
     let uploads = message_uploads(&params.text, params.attachments)?;
@@ -2137,6 +2154,14 @@ pub(crate) async fn create_session_locked(
 ) -> Result<Session, RpcError> {
     let SessionScope { mut agent, todo, group_id, membership_id, workspace, cwd_override } =
         resolve_session_scope(state, (&params).into()).await?;
+    if let Some(todo) = &todo {
+        if let Some(reason) = service::todo_dependency_block(&state.store, todo)
+            .await
+            .map_err(internal)?
+        {
+            return Err(conflict(reason));
+        }
+    }
     let uploads =
         attachments::decode(params.attachments.unwrap_or_default()).map_err(invalid_params)?;
     let runtime_changed = params

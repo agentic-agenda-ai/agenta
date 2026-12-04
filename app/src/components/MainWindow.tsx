@@ -8,7 +8,7 @@ import { inboxSection } from "../lib/inbox";
 import { useDesktopNotifications } from "../lib/notifications";
 import { emptyTodoFilters, filterTodos, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
 import { todoAttention, todoNextSteps } from "../lib/todoLifecycle";
-import { sortTodos, todayTodos, todoSearchTerms, type TodoSort } from "../lib/todoAgenda";
+import { sortTodos, todayTodos, upcomingTodos, todoSearchTerms, type TodoSort } from "../lib/todoAgenda";
 import { Sidebar } from "./Sidebar";
 import { TodoFilters } from "./TodoFilters";
 import { TodoList } from "./TodoList";
@@ -197,17 +197,21 @@ export function MainWindow() {
   const workspaceView = view === "all" && !!workspaceScopeId;
   const conversationView = view === "sessions" || (workspaceView && workspaceTab === "sessions");
   const todayView = view === "today";
+  const upcomingView = view === "upcoming";
+  const agendaView = todayView || upcomingView;
   const archiveView = view === "archive";
-  const todoScopeView = view === "all" || view === "needs_me" || todayView || archiveView;
+  const todoScopeView = view === "all" || view === "needs_me" || agendaView || archiveView;
   const todoView = todoScopeView && !conversationView;
   const todayBuckets = useMemo(() => todayTodos(allTodos, bootstrap?.routines ?? [], agendaNow),
     [allTodos, bootstrap?.routines, agendaNow]);
+  const agendaBuckets = useMemo(() => upcomingView ? upcomingTodos(allTodos, bootstrap?.routines ?? [], agendaNow) : todayBuckets,
+    [upcomingView, allTodos, bootstrap?.routines, agendaNow, todayBuckets]);
   const candidates = view === "needs_me" ? needsMeTodos : archiveView ? archivedTodos
-    : todayView ? allTodos.filter((todo) => todayBuckets.has(todo.id)) : allTodos;
+    : agendaView ? allTodos.filter((todo) => agendaBuckets.has(todo.id)) : allTodos;
   const todos = todoView ? sortTodos(filterTodos(candidates, scopedFilters, search, agendaNow),
-    archiveView ? "recent" : todayView || view === "needs_me" ? "priority" : sort, view === "needs_me") : [];
-  if (todayView) {
-    todos.sort((a, b) => (todayBuckets.get(a.id)?.at ?? Infinity) - (todayBuckets.get(b.id)?.at ?? Infinity));
+    archiveView ? "recent" : agendaView || view === "needs_me" ? "priority" : sort, view === "needs_me") : [];
+  if (agendaView) {
+    todos.sort((a, b) => (agendaBuckets.get(a.id)?.at ?? Infinity) - (agendaBuckets.get(b.id)?.at ?? Infinity));
   }
   const selectedApproval = view === "needs_me"
     ? activeSessions.find((session) => !session.todoId && session.id === selectedApprovalId)
@@ -217,11 +221,11 @@ export function MainWindow() {
     ? allTodos.find((todo) => todo.id === selectedTodoId)
     : undefined;
   // A paused or triggered follow-up can leave Today while its details are open.
-  const previousTodayTodo = todayView && selectedTodoId && !todayBuckets.has(selectedTodoId)
+  const previousAgendaTodo = agendaView && selectedTodoId && !agendaBuckets.has(selectedTodoId)
     ? allTodos.find((todo) => todo.id === selectedTodoId)
     : undefined;
   const selectedTodo = todos.find((todo) => todo.id === selectedTodoId) ?? retainedTodo ??
-    (previousTodayTodo ? filterTodos([previousTodayTodo], scopedFilters, search, agendaNow)[0] : undefined);
+    (previousAgendaTodo ? filterTodos([previousAgendaTodo], scopedFilters, search, agendaNow)[0] : undefined);
   useEffect(() => {
     try {
       localStorage.setItem(pinStorageKey, JSON.stringify(pins));
@@ -352,7 +356,7 @@ export function MainWindow() {
   const scopeTitle = workspaceScopeId === temporaryWorkspaceId
     ? t("临时工作区")
     : workspaceScope?.name ?? groupScope?.name;
-  const todoTitle = view === "needs_me" ? t("需要我") : todayView ? t("今日") :
+  const todoTitle = view === "needs_me" ? t("需要我") : todayView ? t("今日") : upcomingView ? t("接下来") :
     archiveView ? t("已归档 Todo") : scopeTitle ?? t("全部 Todo");
   const runningView = view === "sessions" && sessionMode === "running";
   const conversationTitle = workspaceView ? scopeTitle ?? t("对话")
@@ -624,7 +628,8 @@ export function MainWindow() {
   const detailOpen = Boolean(detailTodo || detailKey);
   const filtered = search.trim() !== "" || Object.values(filters).some(Boolean);
   const empty = <EmptyState icon="🗂" title={t(filtered ? "没有匹配的 Todo" :
-    archiveView ? "还没有归档的 Todo" : todayView ? "今天没有到期或跟进事项" :
+    archiveView ? "还没有归档的 Todo" : todayView ? "今天没有安排、到期或跟进事项" :
+    upcomingView ? "接下来没有安排、到期或跟进事项" :
       view === "needs_me" ? "暂时没有需要处理的事项" : "还没有 Todo")}
     action={filtered ? <button type="button" className="ghost-button" onClick={() => {
       setFilters(emptyTodoFilters);
@@ -640,7 +645,8 @@ export function MainWindow() {
       nextSteps={nextSteps}
       needsMeView={view === "needs_me"}
       archiveView={archiveView}
-      todayBuckets={todayView ? todayBuckets : undefined}
+      agendaBuckets={agendaView ? agendaBuckets : undefined}
+      upcomingView={upcomingView}
       empty={empty}
       selectedTodoId={selectedApproval ? null : selectedTodoId}
       onSelect={selectTodo}
@@ -806,7 +812,7 @@ export function MainWindow() {
                       candidates={scope ? candidates.filter((todo) => scope.kind === "workspace"
                         ? matchesWorkspace(todo, scope.id) : todo.groupId === scope.id) : candidates}
                       showStatus={!archiveView}
-                      showDue={!todayView && !archiveView}
+                      showDue={!agendaView && !archiveView}
                       sort={view === "all" ? sort : undefined}
                       onSort={setSort}
                       onChange={(next) => {

@@ -7,6 +7,8 @@ use agenta_protocol::{
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration, Utc};
+use sqlx::SqliteConnection;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -292,7 +294,10 @@ pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo
         settings.default_group_id.as_deref(),
         settings.default_agent_id.as_deref(),
     )?;
-    store.save_todo(&todo).await?;
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    validate_prerequisites(&mut tx, &todo, &[]).await?;
+    Store::save_todo_on(&mut tx, &todo).await?;
+    tx.commit().await?;
     Ok(todo)
 }
 
@@ -312,6 +317,8 @@ pub fn build_todo(
     todo.priority = params.priority.unwrap_or_default();
     todo.quadrant = params.quadrant.unwrap_or_default();
     todo.due_at = params.due_at;
+    todo.planned_start_at = params.planned_start_at;
+    todo.prerequisite_ids = params.prerequisite_ids.unwrap_or_default();
     todo.group_id = params.group_id.or_else(|| {
         if todo.status == TodoStatus::Unscheduled || params.assignee_agent_id.is_some() {
             None
@@ -441,6 +448,7 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
             source: None,
             tags: Some(vec!["会话升级".to_string()]),
             parent_id: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -452,13 +460,66 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
 }
 
 pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo> {
-    let mut todo = store
-        .get_todo(&params.id)
+    // Serialize the graph read and write so two updates cannot introduce a cycle.
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut todo = Store::get_todo_on(&mut *tx, &params.id)
         .await?
         .ok_or_else(|| anyhow!("Todo 不存在：{}", params.id))?;
+    let original = todo.prerequisite_ids.clone();
     apply_todo_update(&mut todo, params)?;
-    store.save_todo(&todo).await?;
+    if original != todo.prerequisite_ids {
+        validate_prerequisites(&mut tx, &todo, &original).await?;
+    }
+    Store::save_todo_on(&mut tx, &todo).await?;
+    tx.commit().await?;
     Ok(todo)
+}
+
+async fn validate_prerequisites(
+    conn: &mut SqliteConnection,
+    todo: &Todo,
+    original: &[String],
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in &todo.prerequisite_ids {
+        if !seen.insert(id) {
+            return Err(anyhow!("前置 Todo 重复：{id}"));
+        }
+        if id == &todo.id {
+            return Err(anyhow!("Todo 不能依赖自身"));
+        }
+        // Existing references may point at deleted Todos. Keep them editable
+        // while rejecting newly supplied invalid IDs.
+        if !original.contains(id) && Store::get_todo_on(&mut *conn, id).await?.is_none() {
+            return Err(anyhow!("前置 Todo 不存在：{id}"));
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut pending = todo.prerequisite_ids.clone();
+    while let Some(id) = pending.pop() {
+        if id == todo.id {
+            return Err(anyhow!("前置 Todo 不能形成循环依赖"));
+        }
+        if visited.insert(id.clone()) {
+            if let Some(prerequisite) = Store::get_todo_on(&mut *conn, &id).await? {
+                pending.extend(prerequisite.prerequisite_ids);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn todo_dependency_block(store: &Store, todo: &Todo) -> Result<Option<String>> {
+    for id in &todo.prerequisite_ids {
+        match store.get_todo(id).await? {
+            Some(prerequisite) if prerequisite.status == TodoStatus::Done => {}
+            Some(prerequisite) => {
+                return Ok(Some(format!("等待前置 Todo 完成：{}", prerequisite.title)));
+            }
+            None => return Ok(Some(format!("前置 Todo 不可用，无法确认已完成：{id}"))),
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Result<()> {
@@ -495,6 +556,14 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
         todo.due_at = None;
     } else if let Some(due_at) = params.due_at {
         todo.due_at = Some(due_at);
+    }
+    if params.clear_planned_start_at.unwrap_or(false) {
+        todo.planned_start_at = None;
+    } else if let Some(planned_start_at) = params.planned_start_at {
+        todo.planned_start_at = Some(planned_start_at);
+    }
+    if let Some(prerequisite_ids) = params.prerequisite_ids {
+        todo.prerequisite_ids = prerequisite_ids;
     }
     if params.clear_group.unwrap_or(false) {
         todo.group_id = None;

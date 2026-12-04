@@ -2,6 +2,7 @@ type CaptureDraft = {
   text: string;
   doneWhen: string | null;
   dueDate: string | null;
+  plannedStart: string;
   workspaceChoice: string | null;
   groupChoice: string | null;
   unconfirmed: boolean;
@@ -18,7 +19,7 @@ export function createCaptureDraftStore(
   storage?: DraftStorage,
 ) {
   const initial: CaptureDraft = {
-    text: "", doneWhen: null, dueDate: null, workspaceChoice: workspaceId || null,
+    text: "", doneWhen: null, dueDate: null, plannedStart: "", workspaceChoice: workspaceId || null,
     groupChoice: groupId ?? null, unconfirmed: false,
   };
   let snapshot: Snapshot = { draft: initial, operation: null };
@@ -31,6 +32,7 @@ export function createCaptureDraftStore(
           text: saved.text,
           doneWhen: typeof saved.doneWhen === "string" ? saved.doneWhen : null,
           dueDate: typeof saved.dueDate === "string" ? saved.dueDate : null,
+          plannedStart: typeof saved.plannedStart === "string" ? saved.plannedStart : "",
           workspaceChoice: typeof saved.workspaceChoice === "string" ? saved.workspaceChoice : initial.workspaceChoice,
           groupChoice: typeof saved.groupChoice === "string" ? saved.groupChoice : initial.groupChoice,
           unconfirmed: saved.unconfirmed === true,

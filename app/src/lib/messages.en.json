@@ -1136,5 +1136,17 @@
   "返回审批与验收": "Back to approvals and reviews",
   "返回概览": "Back to overview",
   "返回记忆": "Back to memory",
-  "链接不可用": "Link unavailable"
+  "链接不可用": "Link unavailable",
+  "接下来": "Upcoming",
+  "未来事项": "Upcoming items",
+  "计划开始": "Planned start",
+  "今日计划开始": "Planned for today",
+  "今天没有安排、到期或跟进事项": "Nothing planned, due, or scheduled for follow-up today",
+  "接下来没有安排、到期或跟进事项": "No upcoming starts, deadlines, or follow-ups",
+  "前置 Todo": "Prerequisites",
+  "添加前置 Todo": "Add prerequisite",
+  "搜索前置 Todo": "Search prerequisites",
+  "等待前置 Todo 完成：{0}": "Waiting for {0} to be completed",
+  "前置 Todo 不可用": "Prerequisite unavailable",
+  "前置 Todo 不可用，无法确认已完成": "Prerequisite unavailable. Completion cannot be verified."
 }

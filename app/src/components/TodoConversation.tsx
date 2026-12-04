@@ -446,6 +446,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
   onStop: (session: Session) => void;
   inputRef?: Ref<HTMLTextAreaElement>;
   canSubmit?: boolean;
+  submitBlock?: string;
   workspaceIsGit?: boolean;
   workspaceName?: string;
   reviewWorkspaceId?: string;
@@ -462,7 +463,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
 
 function SessionComposer(props: ConversationComposerProps) {
   const { session: rawSession, draftAgent, onSelectDraftAgent, events, connected, submitting, stopping, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
-    onSend, onStop, inputRef, canSubmit = true, workspaceIsGit = false, workspaceName, reviewWorkspaceId, onUseTemporary, onOpenChanges,
+    onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, reviewWorkspaceId, onUseTemporary, onOpenChanges,
     focusOnMount = true, preferAgentPreset = false } = props;
   const { rpc, refresh, bootstrap, toast } = useApp();
   const { draft, setDraft, clearDraft, ready: draftReady, error: draftError } = useConversationDraft(draftKey);
@@ -986,8 +987,8 @@ function SessionComposer(props: ConversationComposerProps) {
       .some((part) => part?.toLowerCase().includes(needle)));
   const optionIndex = Math.min(activeCommand, options.length - 1);
   const optionId = optionIndex >= 0 ? `${commandsId}-option-${optionIndex}` : undefined;
-  const inputHint = !panel && metadata.commands?.find((command) =>
-    text.trimStart().startsWith(`/${command.name} `))?.inputHint;
+  const inputHint = submitBlock ?? (!panel ? metadata.commands?.find((command) =>
+    text.trimStart().startsWith(`/${command.name} `))?.inputHint : undefined);
   const attachmentHelp = [
     t("最多 12 个文件，每个 8 MiB，总计 20 MiB。"),
     images && t("当前运行时支持图片输入。"),
@@ -1005,7 +1006,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const codexAction = /^(?:\/compact|\/review)(?:\s|$)/.test(typed);
   const draftCompact = !session && codex && /^\/compact(?:\s|$)/.test(typed);
   const queueNext = Boolean(session) && shouldQueueFollowup(runtimeBusy, queue);
-  const canCompose = canSubmit && draftReady && connected && !busy && !stopping;
+  const canCompose = canSubmit && !submitBlock && draftReady && connected && !busy && !stopping;
   const canSend = canCompose && hasDraft && typed !== "/" && !draftCompact;
   const showTodoStart = Boolean(todoId && !session && !hasDraft);
   const canStartTodo = showTodoStart && canCompose;
@@ -1104,7 +1105,7 @@ function SessionComposer(props: ConversationComposerProps) {
     const direct = mode === "command";
     const steer = mode === "steer";
     const startFromTodo = mode === "startTodo";
-    if (busy || sendingNow.current || !connected || !canSubmit) return;
+    if (busy || sendingNow.current || !connected || !canSubmit || submitBlock) return;
     if (startFromTodo ? !canStartTodo : direct ? runtimeBusy : !canSend) return;
     if (direct && !session && (pending.files.length || draft.context.length || (typed && !commandPrefix.test(text)))) {
       setAttachmentError(t("请先发送或清空当前草稿，再运行指令。"));
@@ -1883,7 +1884,7 @@ function SessionComposer(props: ConversationComposerProps) {
             ) : null}
             {showTodoStart ? (
               <button type="button" className="primary-button composer-todo-start" disabled={!canStartTodo}
-                data-tooltip={t("用 Todo 标题、描述和完成标准开始新会话")}
+                data-tooltip={submitBlock ?? t("用 Todo 标题、描述和完成标准开始新会话")}
                 onClick={() => void transmit("", "startTodo")}>
                 {t("按 Todo 开工")}
               </button>
@@ -2114,6 +2115,7 @@ export function TodoConversationControls({
   busy,
   onSelectSession,
   onNewSession,
+  startBlock,
   onArchive,
   onPromoteWorkspace,
   onOpenChanges,
@@ -2124,6 +2126,7 @@ export function TodoConversationControls({
   busy: boolean;
   onSelectSession: (session: Session) => void;
   onNewSession: (agentId: string) => void;
+  startBlock?: string;
   onArchive: (session: Session) => void;
   onPromoteWorkspace?: (session: Session) => void;
   onOpenChanges?: () => void;
@@ -2176,7 +2179,7 @@ export function TodoConversationControls({
       ) : null}
       <div className="todo-conversation-controls">
         <ChoiceSelect<string> className="todo-new-session" aria-label={t("新会话")}
-          value="" emptyLabel={t("新会话")} disabled={busy || agents.length === 0}
+          value="" emptyLabel={t("新会话")} disabled={busy || Boolean(startBlock) || agents.length === 0}
           options={[
             { value: "", label: t("选择 Agent 预设"), disabled: true },
             ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${runtimeLabel[agent.runtime]}` })),

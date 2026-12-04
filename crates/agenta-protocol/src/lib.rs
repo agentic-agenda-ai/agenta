@@ -586,6 +586,9 @@ pub struct Todo {
     pub priority: Priority,
     pub quadrant: Quadrant,
     pub due_at: Option<DateTime<Utc>>,
+    pub planned_start_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub prerequisite_ids: Vec<Id>,
     pub group_id: Option<Id>,
     pub assignee_agent_id: Option<Id>,
     #[serde(skip)]
@@ -620,6 +623,8 @@ impl Todo {
             priority: Priority::Medium,
             quadrant: Quadrant::NotUrgentImportant,
             due_at: None,
+            planned_start_at: None,
+            prerequisite_ids: Vec::new(),
             group_id: None,
             assignee_agent_id: None,
             assignee_is_explicit: false,
@@ -1537,6 +1542,10 @@ pub struct CreateTodoParams {
     pub priority: Option<Priority>,
     pub quadrant: Option<Quadrant>,
     pub due_at: Option<DateTime<Utc>>,
+    #[ts(optional = nullable)]
+    pub planned_start_at: Option<DateTime<Utc>>,
+    #[ts(optional = nullable)]
+    pub prerequisite_ids: Option<Vec<Id>>,
     pub group_id: Option<Id>,
     pub assignee_agent_id: Option<Id>,
     pub workspace_ids: Option<Vec<Id>>,
@@ -1572,6 +1581,12 @@ pub struct UpdateTodoParams {
     pub priority: Option<Priority>,
     pub quadrant: Option<Quadrant>,
     pub due_at: Option<DateTime<Utc>>,
+    #[ts(optional = nullable)]
+    pub planned_start_at: Option<DateTime<Utc>>,
+    #[ts(optional = nullable)]
+    pub prerequisite_ids: Option<Vec<Id>>,
+    #[ts(optional = nullable)]
+    pub clear_planned_start_at: Option<bool>,
     pub clear_due_at: Option<bool>,
     pub group_id: Option<Id>,
     pub clear_group: Option<bool>,
