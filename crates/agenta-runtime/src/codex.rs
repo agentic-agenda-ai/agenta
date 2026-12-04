@@ -1909,6 +1909,8 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
     // These local workflow calls are already scoped by agentad. In particular,
     // request_approval only creates a card. Approval of the action happens in Agenta.
     let tools = [
+        "get_todo_context",
+        "ask_user",
         "schedule_followup",
         "cancel_followup",
         "remember",
@@ -2381,6 +2383,56 @@ mod composer_tests {
             history_context: None,
             context_notes: None,
         }
+    }
+
+    #[test]
+    fn agenta_mcp_config_registers_the_exact_session_scoped_tools() {
+        let ctx = context(Path::new("/tmp/agenta-mcp-registration"));
+        let bridge = crate::McpBridge {
+            command: PathBuf::from("/tmp/agenta-mcp"),
+            port: 4719,
+        };
+        let config = mcp_config(&bridge, &ctx);
+        assert!(config.starts_with("mcp_servers.agenta={"));
+        assert!(config.contains(r#"AGENTA_SESSION_ID = "session""#));
+        let registrations = config
+            .split_once(", tools = { ")
+            .unwrap()
+            .1
+            .strip_suffix(" } }")
+            .unwrap();
+        let registered: Vec<_> = registrations
+            .split(", ")
+            .map(|entry| {
+                entry
+                    .strip_suffix(r#" = { approval_mode = "approve" }"#)
+                    .expect("each local tool must have an explicit approval mode")
+            })
+            .collect();
+        let expected = [
+            "get_todo_context",
+            "ask_user",
+            "schedule_followup",
+            "cancel_followup",
+            "remember",
+            "recall",
+            "request_approval",
+            "delegate",
+            "check_delegations",
+            "steer_delegation",
+            "accept_delegation",
+            "link_pull_request",
+            "create_todo",
+        ];
+        assert_eq!(registered.len(), expected.len());
+        assert_eq!(
+            registered
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+        );
     }
 
     fn image(cwd: &Path) -> RuntimeAttachment {
