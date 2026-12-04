@@ -285,6 +285,9 @@ async function run() {
       window.projectFixture.sharedTodos.find((todo) => todo.id === "mine").title = "Hub 已更新验收";
     });
     await find(".space-attention .todo-row", "Hub 已更新验收");
+    await page(() => {
+      window.projectFixture.sharedTodos.find((todo) => todo.id === "mine").title = "负责人验收";
+    });
     assert.equal(await page(() => document.querySelector('.side-item[aria-label="需要我 · 1"] .side-count')?.textContent), "1");
     await input(".agenda-list-search input", "无匹配任务");
     assert.doesNotMatch(await listText(), /个人待处理事项/);
@@ -347,6 +350,10 @@ async function run() {
     assert.deepEqual(await page(() => window.projectFixture.opened), []);
     assert.doesNotMatch(await page(() => JSON.stringify([Object.values(localStorage), Object.values(sessionStorage)])), /demo-secret/);
 
+    await project("Agenta 发版");
+    await listTitle("Agenta 发版");
+    await click(".todo-main .todo-row", "补 SSH 断线测试");
+    await find(".todo-heading", "补 SSH 断线测试");
     await click(".todo-prerequisites button", "发布副本");
     await input("#publish-copy-space", "team");
     await input("#publish-copy-project", "feishu");
@@ -454,7 +461,8 @@ async function run() {
     await find(`${agenda} [aria-label="已安排跟进"] .todo-row`, "昨日跟进仍在等待");
     await find(`${agenda} [aria-label="未安排跟进"] .todo-row`, "撤销跟进的事项");
     assert.deepEqual((await agendaTitles()).sort(), ["今天跟进接入", "撤销跟进的事项", "昨日跟进仍在等待", "负责人验收"].sort());
-    assert.equal((await calls("space.get")).length, reads + 1);
+    assert.deepEqual((await calls("space.get")).slice(reads).map(({ spaceId }) => spaceId).sort(),
+      ["12345678-1234-1234-1234-123456789abc", "team"]);
     assert.equal(await page(() => document.querySelector(".list-count").textContent), "1 项");
 
     await click(upcomingLink);
