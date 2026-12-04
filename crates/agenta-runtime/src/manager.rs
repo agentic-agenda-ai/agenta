@@ -519,26 +519,8 @@ impl RuntimeManager {
 /// GitHub issue's body lives in `todo.description`. Dropping it here makes
 /// issue-driven work lose the actual request.
 pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
-    let mut prompt = format!("这是 Agenta 里的 Todo「{}」。\n", todo.title);
-    if !todo.description.trim().is_empty() {
-        prompt.push_str("\n背景与要求：\n");
-        prompt.push_str(todo.description.trim());
-        prompt.push('\n');
-    }
-    prompt.push_str(&format!(
-        "\n完成标准：{}\n工作目录：{}\n",
-        if todo.done_when.trim().is_empty() {
-            "（未填写，请先向我确认）"
-        } else {
-            todo.done_when.trim()
-        },
-        cwd
-    ));
-    if let Some(source) = &todo.source {
-        if let Some(url) = source.url.as_deref().filter(|url| !url.trim().is_empty()) {
-            prompt.push_str(&format!("来源：{url}\n"));
-        }
-        if source.kind == agenta_protocol::SourceKind::Lark
+    let lark_group = todo.source.as_ref().is_some_and(|source| {
+        source.kind == agenta_protocol::SourceKind::Lark
             && source
                 .detail
                 .as_deref()
@@ -551,9 +533,30 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
                                 .is_some_and(|value| !value.trim().is_empty())
                         })
                 })
-        {
-            prompt.push_str("\n需要在飞书原话题回应时，请通过 Agenta MCP 的 request_approval 提交 larkReply。批准后，Agenta 会回复触发这条 Todo 的原消息。\n");
+    });
+    let mut prompt = format!("这是 Agenta 里的 Todo「{}」。\n", todo.title);
+    if !todo.description.trim().is_empty() {
+        prompt.push_str("\n背景与要求：\n");
+        prompt.push_str(todo.description.trim());
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!(
+        "\n完成标准：{}\n工作目录：{}\n",
+        match (todo.done_when.trim(), lark_group) {
+            ("", true) =>
+                "按原消息中明确、可执行的要求直接开始，仅在缺少会阻碍执行或验收的关键条件时提问。",
+            ("", false) => "（未填写，请先向我确认）",
+            (done_when, _) => done_when,
+        },
+        cwd
+    ));
+    if let Some(source) = &todo.source {
+        if let Some(url) = source.url.as_deref().filter(|url| !url.trim().is_empty()) {
+            prompt.push_str(&format!("来源：{url}\n"));
         }
+    }
+    if lark_group {
+        prompt.push_str("\n完成后，请为飞书原触发话题草拟简短结果，通过 Agenta MCP 的 request_approval 提交 larkReply。批准后，Agenta 会回复原消息。用户明确要求不回帖时，跳过回帖草稿和审批。\n");
     }
     prompt.push_str("\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。");
     prompt
@@ -722,5 +725,72 @@ mod tests {
         assert!(prompt.contains("Reconnect without a reload"));
         assert!(prompt.contains("https://github.com/acme/agenta/issues/42"));
         assert!(prompt.contains("/tmp/agenta"));
+    }
+
+    #[test]
+    fn lark_group_prompt_starts_clear_work_and_offers_an_approved_thread_reply() {
+        let mut todo = Todo::new("计算 6 × 7");
+        todo.description = "计算 6 × 7，给出结果。".into();
+        todo.done_when = " \n ".into();
+        todo.source = Some(SourceRef {
+            kind: SourceKind::Lark,
+            label: "飞书 · 群聊".into(),
+            url: None,
+            external_id: Some("om_1".into()),
+            detail: Some(
+                serde_json::json!({
+                    "chatType": "group", "messageId": "om_1", "profile": "bot-a"
+                })
+                .to_string(),
+            ),
+        });
+
+        let prompt = todo_prompt(&todo, "/tmp/agenta");
+        assert!(prompt.contains(&todo.description));
+        assert!(prompt.contains("按原消息中明确、可执行的要求直接开始"));
+        assert!(prompt.contains("仅在缺少会阻碍执行或验收的关键条件时提问"));
+        assert!(!prompt.contains("请先向我确认"));
+        assert!(prompt.contains("为飞书原触发话题草拟简短结果"));
+        assert!(prompt.contains("request_approval 提交 larkReply。批准后"));
+        assert!(prompt.contains("用户明确要求不回帖时，跳过回帖草稿和审批"));
+
+        todo.done_when = "给出算式并验证结果".into();
+        let prompt = todo_prompt(&todo, "/tmp/agenta");
+        assert!(prompt.contains("完成标准：给出算式并验证结果"));
+        assert!(!prompt.contains("按原消息中明确、可执行的要求直接开始"));
+    }
+
+    #[test]
+    fn missing_completion_criteria_keep_confirmation_for_other_sources() {
+        let mut todo = Todo::new("整理结果");
+        assert!(todo_prompt(&todo, "/tmp/agenta").contains("未填写，请先向我确认"));
+        for (kind, detail) in [
+            (
+                SourceKind::Lark,
+                r#"{"chatType":"p2p","messageId":"om_1","profile":"bot-a"}"#,
+            ),
+            (
+                SourceKind::Lark,
+                r#"{"chatType":"group","messageId":"om_1","profile":" "}"#,
+            ),
+            (
+                SourceKind::Github,
+                r#"{"chatType":"group","messageId":"om_1","profile":"bot-a"}"#,
+            ),
+        ] {
+            todo.source = Some(SourceRef {
+                kind,
+                label: "来源".into(),
+                url: None,
+                external_id: None,
+                detail: Some(detail.into()),
+            });
+            let prompt = todo_prompt(&todo, "/tmp/agenta");
+            assert!(
+                prompt.contains("未填写，请先向我确认"),
+                "{kind:?}: {detail}"
+            );
+            assert!(!prompt.contains("larkReply"), "{kind:?}: {detail}");
+        }
     }
 }
