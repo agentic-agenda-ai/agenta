@@ -1475,5 +1475,12 @@
   "跟进说明": "Follow-up note",
   "跟进时间须在未来 30 天内": "Choose a follow-up time within the next 30 days.",
   "请填写完成标准后再安排跟进": "Add acceptance criteria before scheduling a follow-up.",
-  "添加此项目的 Agent 后可安排跟进。": "Add an Agent to this project to schedule a follow-up."
+  "添加此项目的 Agent 后可安排跟进。": "Add an Agent to this project to schedule a follow-up.",
+  "已归档项目": "Archived projects",
+  "归档项目": "Archive project",
+  "恢复项目": "Restore project",
+  "归档「{0}」？Todo 和执行记录仍可从历史查看。": "Archive {0}? Its todos and run history remain available.",
+  "新建子 Todo": "New child todo",
+  "子 Todo": "Child todos",
+  "上级 Todo": "Parent todo"
 }

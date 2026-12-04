@@ -2,6 +2,11 @@
 
 const copy = {
   project: ["项目", "Project"],
+  archived: ["已归档", "Archived"],
+  "project-history": ["已归档项目", "Archived projects"],
+  "parent-todo": ["上级 Todo", "Parent todo"],
+  "new-child": ["新建子 Todo", "New child todo"],
+  children: ["子 Todo", "Child todos"],
   "member-invite": ["邀请成员", "Invite member"],
   "member-name": ["成员显示名", "Member name"],
   "copy-member-invite": ["邀请并复制链接", "Create and copy invite"],
@@ -117,6 +122,8 @@ let space;
 let spaceFingerprint;
 let detailSpace;
 let projectId;
+let showHistory = false;
+let parentId;
 const selections = new Map();
 let memberInvite;
 let invitingMember = false;
@@ -221,15 +228,7 @@ function renderList() {
       const button = document.createElement("button");
       button.type = "button";
       button.onclick = () => {
-        if (creating || selectedId !== todo.id) {
-          if (!discardDraft()) return;
-          resetDetail();
-          creating = false;
-          selectedId = todo.id;
-          detailSpace = space;
-        }
-        render();
-        byId("todo-title").focus();
+        selectTodo(todo.id);
       };
       for (const className of ["row-title", "row-owner", "chip"]) {
         const span = document.createElement("span");
@@ -255,6 +254,52 @@ function renderList() {
       else list.insertBefore(item, position);
     }
     position = item.nextElementSibling;
+  }
+}
+
+function selectTodo(id) {
+  if (busy) return;
+  if (creating || selectedId !== id) {
+    if (!discardDraft()) return;
+    resetDetail();
+    creating = false;
+    parentId = undefined;
+    selectedId = id;
+    detailSpace = space;
+  }
+  render();
+  byId("todo-title").focus();
+}
+
+function renderTodoLinks(todo, project) {
+  const scoped = projectTodos(detailSpace);
+  const parent = scoped.find((entry) => entry.id === (creating ? parentId : todo?.parentId));
+  const children = todo ? scoped.filter((entry) => entry.parentId === todo.id) : [];
+  const showNew = !!project && !project.archived && !creating;
+  const showParent = Boolean(parent && !creating);
+  show("todo-links", !!project && (showNew || !!parent || children.length > 0));
+  show("parent-todo", !!parent);
+  show("new-child", showNew);
+  show("child-todos", children.length > 0);
+  disable("parent-todo", busy || !showParent);
+  disable("new-child", busy);
+  setText("parent-todo", parent ? `${message("parent-todo")} · ${parent.title}` : "");
+  byId("parent-todo").onclick = () => { if (showParent) selectTodo(parent.id); };
+  setAttribute(byId("child-todos"), "aria-label", message("children"));
+  const childList = byId("child-todos");
+  const childRows = children.map((child) => [child.id, child.title]);
+  if (fingerprint(childRows) !== fingerprint(Array.from(childList.children, (item) => [item.dataset.id, item.textContent]))) {
+    childList.replaceChildren(...children.map((child) => {
+      const item = document.createElement("li");
+      item.dataset.id = child.id;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "quiet";
+      button.textContent = child.title;
+      button.onclick = () => { view = "all"; selectTodo(child.id); };
+      item.append(button);
+      return item;
+    }));
   }
 }
 
@@ -287,10 +332,19 @@ function render() {
   }
 
   const project = projectFor(space);
-  setText("title", project ? `${space.name} / ${project.name}` : space.name);
+  const archived = project?.archived === true;
+  setText("title", project ? `${space.name} / ${project.name}${archived ? ` · ${message("archived")}` : ""}` : space.name);
   show("project-field", !!project);
-  renderOptions(byId("project"), "project", space.projects ?? [], project?.id, false);
+  const projects = space.projects ?? [];
+  const choices = projects.filter((entry) => !entry.archived || showHistory || archived)
+    .map((entry) => ({ id: entry.id, name: entry.archived ? `${entry.name} · ${message("archived")}` : entry.name }));
+  renderOptions(byId("project"), "project", choices, project?.id, false);
   disable("project", busy);
+  show("project-history", !archived && projects.some((entry) => entry.archived));
+  setAttribute(byId("project-history"), "aria-pressed", String(showHistory));
+  show("agent-invite", !archived);
+  show("agent-recopy", !archived && !!agentInvite);
+  show("new", !archived);
   show("member-invite-toggle", space.role === "owner");
   show("member-invite-form", space.role === "owner" && invitingMember);
   show("member-recopy", !!memberInvite);
@@ -320,15 +374,16 @@ function render() {
   const locked = busy || stale || pending;
   show("version-notice", pending);
   disable("load-version", busy);
-  setText("todo-title", creating ? message("new") : todo.title);
+  setText("todo-title", creating ? message(parentId ? "new-child" : "new") : todo.title);
+  renderTodoLinks(todo, project);
   setText("todo-status", message(todo?.status));
   show("todo-status", !!todo);
   if (todo) setAttribute(byId("todo-status"), "data-status", todo.status);
-  const editable = creating || todo.status === "open" || todo.status === "in_progress";
+  const editable = creating || (!archived && (todo.status === "open" || todo.status === "in_progress"));
   const runs = space.runs.filter((run) => run.todoId === todo?.id);
   const activeRun = runs.find((run) => ["queued", "running"].includes(run.status) && (!project || run.todoVersion === todo?.version));
   const running = !!activeRun;
-  show("withdraw", Boolean(project && (activeRun?.status === "queued" || activeRun?.awaitingStart)));
+  show("withdraw", Boolean(project && !archived && (activeRun?.status === "queued" || activeRun?.awaitingStart)));
   disable("withdraw", locked);
   disable("todo-fields", busy || (running && !pending));
   disable("dispatch-fields", busy || (running && !pending));
@@ -378,7 +433,7 @@ function render() {
     : message("own-submission"));
   show("own-submission", todo?.status === "in_review" && !canReview(todo, detailSpace));
   const missingReviewer = todo?.status === "in_review" && reviewPolicy === "assignee" && !reviewer;
-  show("reviewer-recovery", missingReviewer);
+  show("reviewer-recovery", missingReviewer && !archived);
   show("reviewer-picker", detailSpace.role === "owner");
   if (missingReviewer) {
     const picker = byId("reviewer-picker");
@@ -388,7 +443,7 @@ function render() {
     disable("recover-reviewer", locked);
   }
   setText("recover-reviewer", message(detailSpace.role === "owner" ? "assign-review" : "claim-review"));
-  show("review", canReview(todo, detailSpace));
+  show("review", !archived && canReview(todo, detailSpace));
   show("evidence", Boolean(todo?.result || todo?.review?.feedback));
   show("result-area", Boolean(todo?.result));
   show("feedback-area", Boolean(todo?.review?.feedback));
@@ -483,7 +538,7 @@ byId("dispatch").onsubmit = (event) => {
   const todo = selectedTodo();
   const project = projectFor(detailSpace);
   const target = byId("dispatch-agent").value;
-  if (!todo || stale || detailSpace !== space || hasDraft(todo) ||
+  if (!todo || stale || detailSpace !== space || project?.archived || hasDraft(todo) ||
     !availableAgents().some((agent) => agent.id === target && agent.online)) return;
   void run(async () => {
     if (!todo.doneWhen.trim()) throw new Error("missing_criteria");
@@ -620,6 +675,8 @@ function resetAccess(nextCredential) {
   credential = nextCredential;
   space = detailSpace = spaceFingerprint = agentInvite = memberInvite = selectedId = projectId = undefined;
   invitingMember = false;
+  showHistory = false;
+  parentId = undefined;
   selections.clear();
   byId("member-invite-form").reset();
   creating = stale = false;
@@ -732,6 +789,7 @@ byId("project").onchange = (event) => {
   }
   selections.set(projectId, selectedId);
   projectId = id;
+  parentId = undefined;
   selectedId = initialTodo(space);
   creating = false;
   detailSpace = space;
@@ -743,17 +801,27 @@ byId("project").onchange = (event) => {
   render();
 };
 
-byId("new").onclick = () => {
-  if (!discardDraft()) return;
+byId("project-history").onclick = () => { showHistory = !showHistory; render(); };
+
+function startCreating(parent) {
+  if (busy || projectFor(space)?.archived || !discardDraft()) return;
   resetDetail();
+  parentId = parent;
   detailSpace = space;
   creating = true;
   render();
   field("title").focus();
+}
+
+byId("new").onclick = () => startCreating();
+byId("new-child").onclick = () => {
+  const todo = selectedTodo();
+  if (todo) startCreating(todo.id);
 };
 byId("cancel").onclick = () => {
   if (!discardDraft()) return;
   creating = false;
+  parentId = undefined;
   resetDetail();
   render();
 };
@@ -765,7 +833,7 @@ function todoPatch() {
 function update(status) {
   const todo = selectedTodo();
   const patch = todoPatch();
-  if (!todo || stale || detailSpace !== space || !patch.title) return;
+  if (!todo || stale || detailSpace !== space || projectFor(space)?.archived || !patch.title) return;
   const assignee = field("assignee").value || null;
   if (assignee !== (todo.assigneeId ?? null)) patch.assigneeId = assignee;
   if (status === "in_review" || status === "done") patch.result = field("result").value.trim() || undefined;
@@ -780,12 +848,13 @@ function update(status) {
 form.onsubmit = (event) => {
   event.preventDefault();
   if (!creating) return update();
-  if (stale || detailSpace !== space) return;
+  if (stale || detailSpace !== space || projectFor(space)?.archived) return;
   const patch = todoPatch();
   if (!patch.title) return;
   void run(async () => {
-    const todo = await rpc("space.todoCreate", { ...patch, projectId });
+    const todo = await rpc("space.todoCreate", { ...patch, projectId, parentId });
     creating = false;
+    parentId = undefined;
     selectedId = todo?.id;
     await afterWrite();
   });
@@ -822,7 +891,7 @@ byId("review").onsubmit = (event) => event.preventDefault();
 
 function decide(decision) {
   const todo = selectedTodo();
-  if (!todo || !canReview(todo, detailSpace) || stale || detailSpace !== space) return;
+  if (!todo || !canReview(todo, detailSpace) || stale || detailSpace !== space || projectFor(space)?.archived) return;
   const feedback = byId("feedback").value.trim();
   void run(async () => {
     if (decision === "changes" && !feedback) throw new Error("missing_feedback");

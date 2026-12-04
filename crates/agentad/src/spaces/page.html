@@ -26,6 +26,7 @@
       <div class="actions board-actions">
         <span id="identity"></span>
         <label id="project-field" hidden><span data-text="project"></span><select id="project"></select></label>
+        <button class="quiet" id="project-history" type="button" aria-pressed="false" data-text="project-history" hidden></button>
         <button class="quiet" id="member-invite-toggle" type="button" data-text="member-invite" hidden></button>
         <button class="quiet" id="agent-invite" type="button" data-text="agent-invite"></button>
         <button class="quiet" id="agent-recopy" type="button" data-text="agent-recopy" hidden></button>
@@ -58,6 +59,11 @@
             <span id="todo-status" class="chip"></span>
           </div>
           <p id="submitted-by" hidden></p>
+          <div class="actions" id="todo-links" hidden>
+            <button id="parent-todo" type="button" hidden></button>
+            <button id="new-child" type="button" data-text="new-child" hidden></button>
+            <ul id="child-todos" hidden></ul>
+          </div>
           <div id="version-notice" class="version-notice" hidden>
             <span role="status" data-text="new-version"></span>
             <button id="load-version" type="button" data-text="load-version"></button>

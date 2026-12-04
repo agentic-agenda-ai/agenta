@@ -42,6 +42,7 @@ function projectsIn(space?: SpaceSnapshot) {
       (project.reviewPolicy !== "assignee" && project.reviewPolicy !== "two_person")) return [];
     return [{
       id: project.id, name: project.name, reviewPolicy: project.reviewPolicy,
+      archived: "archived" in project && project.archived === true,
       agentIds: (project.agentIds as unknown[]).filter((id) => typeof id === "string"),
     }];
   });
@@ -49,6 +50,10 @@ function projectsIn(space?: SpaceSnapshot) {
 
 function projectOf(record: object | undefined) {
   return record && "projectId" in record && typeof record.projectId === "string" ? record.projectId : undefined;
+}
+
+function parentOf(todo: SpaceTodo) {
+  return "parentId" in todo && typeof todo.parentId === "string" ? todo.parentId : undefined;
 }
 
 type Project = ReturnType<typeof projectsIn>[number];
@@ -158,6 +163,8 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   const [management, setManagement] = useState<ManagementSection>();
   const [reviewOnly, setReviewOnly] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [parentId, setParentId] = useState<string>();
+  const [showHistory, setShowHistory] = useState(false);
   const [invitation, setInvitation] = useState<{ url: string; method: string; local: boolean }>();
   const [staleDraft, setStaleDraft] = useState(false);
   const [hasDraft, setHasDraft] = useState(false);
@@ -183,11 +190,17 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     return () => { currentProject.current = null; };
   }, [activeProjectId]);
   const projectTodos = space?.todos.filter((item) => !project || (projectOf(item) ?? defaultProjectId) === project.id) ?? [];
+  const archived = project?.archived === true;
+  const activeProjects = projects.filter((entry) => !entry.archived);
+  const historicalProjects = projects.filter((entry) => entry.archived);
   const projectAgents = space?.agents.filter((agent) => !project || project.agentIds.includes(agent.id)) ?? [];
   const draftInProject = draftTodo && (!project || (projectOf(draftTodo) ?? defaultProjectId) === project.id);
   const selectedTodoId = activeProjectId && !onSelectProject
     ? localBookmarks.current.get(activeProjectId) ?? todoId : todoId;
   const todo = (draftInProject ? draftTodo : undefined) ?? projectTodos.find((item) => item.id === selectedTodoId);
+  const parent = todo ? projectTodos.find((item) => item.id === parentOf(todo)) : undefined;
+  const children = todo ? projectTodos.filter((item) => parentOf(item) === todo.id) : [];
+  const creationParent = projectTodos.find((item) => item.id === parentId);
   const runs = space?.runs.filter((run) => run.todoId === todo?.id).reverse() ?? [];
   const latestRun = runs[0];
   const activeRun = runs.find((run) => (run.status === "queued" || run.status === "running") &&
@@ -215,6 +228,20 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     else setLocalProjectId(id);
   }
 
+  function openRelatedTodo(id: string) {
+    if (!discardCurrentDraft()) return;
+    if (staleDraft) void run(() => read(true));
+    selectTodo(id);
+    setReviewOnly(false);
+    setCreating(false);
+  }
+
+  function startCreating(parentId?: string) {
+    if (creating || !discardCurrentDraft()) return;
+    setParentId(parentId);
+    setCreating(true);
+  }
+
   function selectTodo(id: string) {
     if (activeProjectId && !onSelectProject) localBookmarks.current.set(activeProjectId, id);
     onSelectTodo(spaceId, id);
@@ -223,6 +250,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   // Sidebar navigation is guarded by the shell's draft confirmation.
   useEffect(() => {
     setCreating(false);
+    setParentId(undefined);
     setCreatingProject(false);
     setManagement(undefined);
     setReviewOnly(false);
@@ -308,7 +336,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
 
   const mutate: Mutation = (method, params, onSuccess) => {
     const todoMutation = method.startsWith("space.todo");
-    if (needsRefresh || (staleDraft && todoMutation)) return;
+    if (needsRefresh || (todoMutation && (staleDraft || archived))) return;
     void run(async () => {
       const result = await rpc<SpaceTodo | undefined>(method, { ...params, spaceId });
       if (currentProject.current === activeProjectId) {
@@ -345,6 +373,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
         <div className="space-heading">
           <span className="settings-row-meta">{t("协作空间")}</span>
           <h1>{project && !projectUnavailable ? `${name} / ${project.name}` : name}</h1>
+          {archived ? <span className="settings-row-meta">{t("已归档")}</span> : null}
         </div>
         <div className="space-actions">
           {project ? (
@@ -353,8 +382,17 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                 if (discardCurrentDraft()) selectProject(event.target.value);
               }}>
               {projectUnavailable ? <option value="" disabled>{t("此协作项目暂不可用")}</option> : null}
-              {projects.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+              {activeProjects.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+              {showHistory || archived ? (
+                <optgroup label={t("已归档项目")}>
+                  {historicalProjects.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                </optgroup>
+              ) : null}
             </select>
+          ) : null}
+          {historicalProjects.length > 0 && !archived ? (
+            <button className="ghost-button" type="button" aria-pressed={showHistory}
+              onClick={() => setShowHistory(!showHistory)}>{t("已归档项目")}</button>
           ) : null}
           {project && space?.role === "owner" ? (
             <button className="ghost-button" disabled={locked || needsRefresh} onClick={() => {
@@ -368,11 +406,9 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
           <button className="ghost-button" disabled={!space || busy || projectUnavailable} onClick={() => setManagement(management ? undefined : "members")}>
             {t(management ? "返回 Todo" : "管理空间")}
           </button>
-          {!management ? (
+          {!management && !archived ? (
             <button className="primary-button" disabled={!space || locked || needsRefresh || staleDraft || projectUnavailable}
-              onClick={() => {
-                if (!creating && discardCurrentDraft()) setCreating(true);
-              }}>{t("新建 Todo")}</button>
+              onClick={() => startCreating()}>{t("新建 Todo")}</button>
           ) : null}
         </div>
       </header>
@@ -439,13 +475,16 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
             ))}
           </section>
           <section className="space-detail">
-            {creating ? (
+            {creating && !archived ? (
               <fieldset disabled={locked || needsRefresh}>
                 <form className="space-fields" onChange={() => markDraft(true)} onSubmit={(event) => {
                   const fields = todoFields(event);
-                  if (fields.title) mutate("space.todoCreate", { ...fields, projectId: activeProjectId });
+                  if (fields.title && (!parentId || creationParent)) {
+                    mutate("space.todoCreate", { ...fields, projectId: activeProjectId, parentId });
+                  }
                 }}>
-                  <h2>{t("新建 Todo")}</h2>
+                  <h2>{t(parentId ? "新建子 Todo" : "新建 Todo")}</h2>
+                  {creationParent ? <p className="settings-row-meta">{t("上级 Todo")} · {creationParent.title}</p> : null}
                   <TodoFields />
                   <div className="space-actions">
                     <button className="primary primary-button">{t("创建 Todo")}</button>
@@ -455,12 +494,31 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
               </fieldset>
             ) : todo ? (
               <div className="space-fields">
+                {project ? (
+                  <section className="space-fields space-todo-links" aria-label={t("关联 Todo")}>
+                    <div className="space-actions">
+                      {parent ? <button className="ghost-button" disabled={busy} type="button"
+                        onClick={() => openRelatedTodo(parent.id)}>{t("上级 Todo")} · {parent.title}</button> : null}
+                      {!archived ? <button className="ghost-button" disabled={locked || needsRefresh || staleDraft} type="button"
+                        onClick={() => startCreating(todo.id)}>{t("新建子 Todo")}</button> : null}
+                    </div>
+                    {children.length ? (
+                      <ul aria-label={t("子 Todo")}>
+                        {children.map((child) => <li key={child.id}>
+                          <button className="ghost-button" disabled={busy} type="button"
+                            onClick={() => openRelatedTodo(child.id)}>{child.title}</button>
+                          <span className="settings-row-meta">{t(stages[child.status])}</span>
+                        </li>)}
+                      </ul>
+                    ) : null}
+                  </section>
+                ) : null}
                 <SpaceTodoDetail key={`${todo.id}:${todo.version}`} todo={todo} space={space} project={project} latestRun={activeRun ?? latestRun}
-                  running={running && !hasDraft} disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
+                  archived={archived} running={running && !hasDraft} disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
                   onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate} />
                 {project && "followups" in space && Array.isArray(space.followups) ? (
                   <SpaceTodoFollowups key={todo.id} todo={todo} entries={space.followups}
-                    agents={projectAgents} disabled={locked || needsRefresh || staleDraft || hasDraft} mutate={mutate} />
+                    agents={projectAgents} readOnly={archived} disabled={locked || needsRefresh || staleDraft || hasDraft} mutate={mutate} />
                 ) : null}
                 {latestRun ? (
                   <section className="space-fields" aria-label={t("执行记录")}>
@@ -487,19 +545,19 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                 ) : null}
               </div>
             ) : <p>{t(visibleTodos.length ? "选择一条空间 Todo"
-              : project ? "在此项目新建共享 Todo" : "在此空间新建共享 Todo")}</p>}
+              : archived ? "还没有 Todo" : project ? "在此项目新建共享 Todo" : "在此空间新建共享 Todo")}</p>}
           </section>
         </div>
       ) : null}
       {space && !projectUnavailable && management ? (
         <div ref={managementPanel} key={activeProjectId} className="space-management">
           <fieldset className="space-management-fields" disabled={locked || needsRefresh}>
-            {invitation ? (
+            {invitation && (!archived || invitation.method !== "space.agentInvite") ? (
               <button className="ghost-button" type="button"
                 onClick={() => void copyTextWithFeedback(invitation.url, toast, "邀请链接已复制")}>{t("再次复制上次邀请")}</button>
             ) : null}
             {project && space.role === "owner" ? (
-              <ProjectSettings key={`${project.id}:${project.name}:${project.reviewPolicy}`} project={project} mutate={mutate} />
+              <ProjectSettings key={`${project.id}:${project.name}:${project.reviewPolicy}:${project.archived}`} project={project} canArchive={project.id !== defaultProjectId} mutate={mutate} />
             ) : null}
             <section className="space-fields" data-section="members">
               <h2>{t("成员")}</h2>
@@ -519,8 +577,10 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
             <section className="space-fields" data-section="agents">
               <h2>{t(project ? "执行成员" : "团队 Agent")}</h2>
               <div className="space-actions space-agent-actions">
-                <ConnectSpaceAgentButton spaceId={spaceId} projectId={activeProjectId} projectName={project?.name} disabled={locked || needsRefresh} onConnected={runRefresh} />
-                <button className="ghost-button space-agent-invite" type="button" onClick={() => invite("space.agentInvite")}>{t("复制 Agent 接入邀请")}</button>
+                {!archived ? <>
+                  <ConnectSpaceAgentButton spaceId={spaceId} projectId={activeProjectId} projectName={project?.name} disabled={locked || needsRefresh} onConnected={runRefresh} />
+                  <button className="ghost-button space-agent-invite" type="button" onClick={() => invite("space.agentInvite")}>{t("复制 Agent 接入邀请")}</button>
+                </> : null}
               </div>
               {invitation?.local && invitation.method === "space.agentInvite" ? <LocalInvitationNote /> : null}
               {projectAgents.map((agent) => (
@@ -548,7 +608,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   );
 }
 
-function ProjectSettings({ project, mutate }: { project: Project; mutate: Mutation }) {
+function ProjectSettings({ project, canArchive, mutate }: { project: Project; canArchive: boolean; mutate: Mutation }) {
   return (
     <form className="space-fields" data-section="project" onSubmit={(event) => {
       event.preventDefault();
@@ -564,7 +624,14 @@ function ProjectSettings({ project, mutate }: { project: Project; mutate: Mutati
           <option value="two_person">{t("双人验收")}</option>
         </select>
       </label>
-      <button className="ghost-button">{t("保存项目设置")}</button>
+      <div className="space-actions">
+        <button type="submit" className="ghost-button">{t("保存项目设置")}</button>
+        {canArchive ? <button type="button" className="ghost-button" onClick={() => {
+          if (project.archived || window.confirm(t("归档「{0}」？Todo 和执行记录仍可从历史查看。", project.name))) {
+            mutate("space.projectUpdate", { projectId: project.id, archived: !project.archived });
+          }
+        }}>{t(project.archived ? "恢复项目" : "归档项目")}</button> : null}
+      </div>
     </form>
   );
 }
@@ -609,11 +676,12 @@ function GroupAgents({ group, space, mutate }: { group: SpaceGroup; space: Space
   );
 }
 
-function SpaceTodoDetail({ todo, space, project, latestRun, running, disabled, hasDraft, onDraft, onManage, mutate }: {
+function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, disabled, hasDraft, onDraft, onManage, mutate }: {
   todo: SpaceTodo;
   space: SpaceSnapshot;
   project?: Project;
   latestRun?: SpaceSnapshot["runs"][number];
+  archived: boolean;
   running: boolean;
   disabled: boolean;
   hasDraft: boolean;
@@ -629,7 +697,7 @@ function SpaceTodoDetail({ todo, space, project, latestRun, running, disabled, h
   const [groupId, setGroupId] = useState("");
   const [agentId, setAgentId] = useState("");
   const scope = { todoId: todo.id, version: todo.version };
-  const editable = todo.status === "open" || todo.status === "in_progress";
+  const editable = !archived && (todo.status === "open" || todo.status === "in_progress");
   const activeAgents = space.agents.filter((agent) => agent.active && (!project || project.agentIds.includes(agent.id)));
   const readyGroups = space.groups.filter((entry) =>
     activeAgents.some((agent) => agent.online && entry.agentIds.includes(agent.id)));
@@ -693,7 +761,7 @@ function SpaceTodoDetail({ todo, space, project, latestRun, running, disabled, h
           : latestRun.status === "queued" ? t(currentAgent?.online ? "等待 {0} 接单" : "等待 {0} 的设备上线", workerOwner)
           : t("由 {0} 执行，等待确认回传", currentAgent?.name ?? workerOwner)}
       </p>
-        {project && (latestRun.status === "queued" || latestRun.awaitingStart) ? (
+        {project && !archived && (latestRun.status === "queued" || latestRun.awaitingStart) ? (
           <button type="button" className="ghost-button" disabled={disabled} onClick={() => {
             if (window.confirm(t("撤回派工并将 Todo 放回待开始？"))) {
               mutate("space.todoUpdate", { ...scope, status: "open" });
@@ -757,7 +825,7 @@ function SpaceTodoDetail({ todo, space, project, latestRun, running, disabled, h
         {assigneeReviews ? assignee?.active ? t("等待 {0} 验收", assignee.name) : t("请选择有效负责人验收。")
           : t("等待其他成员验收")}
       </p> : null}
-      {missingReviewer ? (
+      {missingReviewer && !archived ? (
         <form className="space-actions" onSubmit={(event) => {
           event.preventDefault();
           const assigneeId = new FormData(event.currentTarget).get("reviewer");
@@ -773,7 +841,7 @@ function SpaceTodoDetail({ todo, space, project, latestRun, running, disabled, h
           </button>
         </form>
       ) : null}
-      {todo.status === "in_review" && canReview ? (
+      {todo.status === "in_review" && canReview && !archived ? (
         <fieldset className="space-fields" disabled={disabled}>
           <h3>{t("待验收")}</h3>
           <label>{t("验收意见")}<textarea value={feedback} onChange={(event) => { setFeedback(event.target.value); onDraft(); }} rows={2} /></label>
@@ -835,10 +903,11 @@ function SpaceNote({ label, value }: { label: string; value: string }) {
 }
 
 
-function SpaceTodoFollowups({ todo, entries, agents, disabled, mutate }: {
+function SpaceTodoFollowups({ todo, entries, agents, readOnly, disabled, mutate }: {
   todo: SpaceTodo;
   entries: unknown[];
   agents: SpaceSnapshot["agents"];
+  readOnly: boolean;
   disabled: boolean;
   mutate: Mutation;
 }) {
@@ -863,7 +932,7 @@ function SpaceTodoFollowups({ todo, entries, agents, disabled, mutate }: {
   }).reverse().slice(0, 5);
   const scope = { todoId: todo.id, version: todo.version };
   const pending = recent.find((plan) => plan.status === "scheduled" || plan.status === "waiting");
-  const canSchedule = todo.status !== "done" && Boolean(todo.doneWhen.trim()) && candidates.length > 0;
+  const canSchedule = !readOnly && todo.status !== "done" && Boolean(todo.doneWhen.trim()) && candidates.length > 0;
 
   return (
     <details className="space-followups">
@@ -875,7 +944,7 @@ function SpaceTodoFollowups({ todo, entries, agents, disabled, mutate }: {
               dateTime(plan.at), agents.find((agent) => agent.id === plan.agentId)?.name ?? t("Agent"),
               t(followupStages[plan.status]),
             ].join(" · ")}>
-              {plan.id === pending?.id ? (
+              {!readOnly && plan.id === pending?.id ? (
                 <button type="button" className="ghost-button" disabled={disabled}
                   onClick={() => mutate("space.todoCancelFollowup", scope)}>{t("取消跟进")}</button>
               ) : plan.runId ? <button type="button" className="ghost-button"
@@ -921,7 +990,7 @@ function SpaceTodoFollowups({ todo, entries, agents, disabled, mutate }: {
               <button type="submit" className="ghost-button">{t(pending ? "更新跟进" : "添加定时跟进")}</button>
             </form>
           </fieldset>
-        ) : todo.status !== "done" ? <p className="settings-row-meta">
+        ) : !readOnly && todo.status !== "done" ? <p className="settings-row-meta">
           {t(candidates.length ? "请填写完成标准后再安排跟进" : "添加此项目的 Agent 后可安排跟进。")}
         </p> : null}
       </div>

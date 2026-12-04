@@ -193,7 +193,8 @@ async function run() {
   await spaceLink("Other");
   await ownerTodo("Other space fixture");
   await assertScope("Other", "Shared fixture");
-  await spaceLink("临时工作区");
+  const personalEntry = await page(owner, () => document.querySelector('.side-item[title="个人待办"]') ? "个人待办" : "临时工作区");
+  await spaceLink(personalEntry);
   await find(owner, ".todo-main .todo-row", "Personal fixture");
   assert.equal(await page(owner, () => document.querySelector(".spaces-view")), null);
   await spaceLink("Design");
@@ -237,11 +238,19 @@ async function run() {
   await guest.loadURL(origin + invitation.pathname);
   await find(guest, "#identity", "Alex · 成员");
 
-  const invitedMember = (await rpc("space.get", { spaceId: space.id })).members.find((member) => member.name === "Alex");
-  await ownerButton("刷新");
-  await find(owner, ".space-detail select[name=assignee]", "Alex", "input");
-  await input(owner, ".space-detail select[name=assignee]", invitedMember.id);
-  await click(owner, ".space-todo-actions button", "保存");
+  const joinedSpace = await rpc("space.get", { spaceId: space.id });
+  const invitedMember = joinedSpace.members.find((member) => member.name === "Alex");
+  if (hasProjects) {
+    // Seed the assignee for the cross-renderer draft and review scenario.
+    const todo = joinedSpace.todos.find(({ title }) => title === "Shared fixture");
+    await rpc("space.todoUpdate", { spaceId: space.id, todoId: todo.id, version: todo.version, assigneeId: invitedMember.id });
+    await ownerButton("刷新");
+  } else {
+    await ownerButton("刷新");
+    await find(owner, ".space-detail select[name=assignee]", "Alex", "input");
+    await input(owner, ".space-detail select[name=assignee]", invitedMember.id);
+    await click(owner, ".space-todo-actions button", "保存");
+  }
   await find(owner, ".space-todo-heading .settings-row-meta", "Alex");
   await click(guest, "#refresh");
 
@@ -540,6 +549,29 @@ async function run() {
     await ownerButton("验收并完成");
     await find(owner, ".space-detail .chip", "已完成");
 
+    if (typeof second.archived === "boolean") {
+      await ownerButton("新建子 Todo");
+      await find(owner, ".space-detail", "上级 Todo · Release work");
+      await input(owner, ".space-detail input[name=title]", "Release child");
+      await input(owner, ".space-detail textarea[name=doneWhen]", "Check the child independently");
+      await ownerButton("创建 Todo");
+      await find(owner, ".space-detail h2", "Release child");
+      const snapshot = await rpc("space.get", { spaceId: other.id });
+      const parent = snapshot.todos.find((todo) => todo.title === "Release work");
+      const child = snapshot.todos.find((todo) => todo.title === "Release child");
+      assert.equal(child.parentId, parent.id);
+      assert.equal(child.projectId, second.id);
+      await ownerButton("指派执行");
+      await find(owner, ".space-detail .space-row", "待接单");
+      await ownerButton("撤回派工");
+      await find(owner, ".space-detail .space-row", "执行失败");
+      assert.equal((await rpc("space.get", { spaceId: other.id })).todos.find((todo) => todo.id === parent.id).status, "done");
+      await ownerButton("上级 Todo");
+      await find(owner, ".space-detail h2", "Release work");
+      await click(owner, ".space-todo-links button", "Release child");
+      await find(owner, ".space-detail h2", "Release child");
+    }
+
     await manage();
     await input(owner, "input[aria-label='成员显示名']", "Release member");
     await ownerButton("邀请并复制链接");
@@ -567,6 +599,38 @@ async function run() {
     const finalSpace = await rpc("space.get", { spaceId: other.id });
     assert.ok(finalSpace.todos.some((todo) => todo.title === "Release manual" && todo.projectId === second.id && todo.status === "done"));
     assert.equal(finalSpace.groups.length, 0);
+    if (typeof second.archived === "boolean") {
+      await ownerTodos();
+      await ownerButton("项目设置");
+      await ownerButton("归档项目");
+      await find(owner, ".space-header .space-heading", "已归档");
+      await ownerTodos();
+      await find(owner, ".space-list .todo-row", "Release child");
+      assert.equal(await page(owner, () => [...document.querySelectorAll(".space-header button")].some((button) =>
+        button.textContent === "新建 Todo")), false);
+      await input(owner, ".space-header select", otherSnapshot.defaultProjectId);
+      assert.equal(await page(owner, (id) => [...document.querySelector(".space-header select").options]
+        .some((option) => option.value === id), second.id), false);
+      await ownerButton("已归档项目");
+      await input(owner, ".space-header select", second.id);
+      await find(owner, ".space-list .todo-row", "Release child");
+
+      await click(guest, "#refresh");
+      await click(guest, "#project-history");
+      await input(guest, "#project", second.id);
+      await find(guest, "#title", "已归档");
+      await click(guest, "#todos button", "Release child");
+      await click(guest, "#parent-todo", "Release work");
+      await click(guest, "#child-todos button", "Release child");
+      assert.equal(await page(guest, () => document.querySelector("#new-child").hidden), true);
+
+      await ownerButton("项目设置");
+      await ownerButton("恢复项目");
+      await find(owner, '[data-section="project"] button', "归档项目", "input");
+      await ownerTodos();
+      await find(owner, ".space-header button", "新建 Todo", "input");
+      console.log("PASS: child Todo keeps its project and dispatches independently; archived history preserves parent/child navigation and can be restored");
+    }
     console.log("PASS: second project isolates Todos and Agent grants, supports no-group redispatch and review, and opens the invited project for manual delivery");
   }
 
