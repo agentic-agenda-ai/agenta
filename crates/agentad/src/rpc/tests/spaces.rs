@@ -1,0 +1,631 @@
+use super::{cleanup, fixture};
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request, StatusCode},
+    Router,
+};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use url::Url;
+
+async fn post(app: &Router, route: &str, token: &str, params: Value) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(route)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(params.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let data =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
+    (status, data)
+}
+
+async fn owner(app: &Router, method: &str, params: Value) -> Value {
+    let (status, json) = post(
+        app,
+        "/rpc",
+        "test-token",
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json["error"].is_null(), "{json}");
+    json["result"].clone()
+}
+
+async fn member(
+    app: &Router,
+    path: &str,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> (StatusCode, Value) {
+    post(
+        app,
+        &format!("{path}/rpc"),
+        token,
+        json!({"method": method, "params": params}),
+    )
+    .await
+}
+
+fn string<'a>(json: &'a Value, key: &str) -> &'a str {
+    json[key].as_str().unwrap()
+}
+
+fn invite(value: &Value) -> Url {
+    Url::parse(string(value, "url")).unwrap()
+}
+
+async fn join(app: &Router, space: &str, name: &str) -> (String, String) {
+    let link = invite(&owner(app, "space.invite", json!({"spaceId": space, "name": name})).await);
+    let path = link.path().to_owned();
+    let token = link.fragment().unwrap();
+    let route = format!("{path}/join");
+    let (status, response) = post(app, &route, token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        post(app, &route, token, json!({})).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    (path, string(&response, "credential").to_owned())
+}
+
+async fn register(app: &Router, path: &str, member_token: &str, name: &str) -> (String, String) {
+    let (status, json) = member(app, path, member_token, "space.agentInvite", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let link = invite(&json["result"]);
+    assert_eq!(link.path(), format!("{path}/agent-accept"));
+    let params = json!({"name": name, "runtime": "fake"});
+    let token = link.fragment().unwrap();
+    let (status, json) = post(app, link.path(), token, params.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(
+        post(app, link.path(), token, params).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    (
+        string(&json, "agentId").to_owned(),
+        string(&json, "credential").to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn spaces_http_isolates_credentials_private_todos_and_other_spaces() {
+    let state = fixture().await;
+    let app = crate::ws::router(state.clone());
+    let private = agenta_protocol::Todo::new("Private data");
+    state.store.save_todo(&private).await.unwrap();
+    let a = owner(&app, "space.create", json!({"name": "Design"})).await;
+    let b = owner(&app, "space.create", json!({"name": "Build"})).await;
+    assert_eq!(owner(&app, "space.list", json!({})).await, json!([a, b]));
+    let a = string(&a, "id");
+    let b = string(&b, "id");
+    let (path, guest) = join(&app, a, "Alex").await;
+    let (status, result) = member(&app, &path, &guest, "space.get", json!({"spaceId": a})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["result"]["role"], "member");
+    assert_eq!(result["result"]["todos"], json!([]));
+    assert!(!result.to_string().contains(&guest));
+    let owner_view = owner(&app, "space.get", json!({"spaceId": a})).await;
+    assert_ne!(owner_view["actorId"], result["result"]["actorId"]);
+    assert_eq!(owner_view["role"], "owner");
+
+    let (status, refused) = member(&app, &path, &guest, "space.get", json!({"spaceId": b})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(string(&refused["error"], "message").contains("spaceId"));
+    let (status, refused) = member(
+        &app,
+        &format!("/spaces/{b}"),
+        &guest,
+        "space.get",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(refused["error"]["message"].is_string());
+    let foreign_todo = owner(
+        &app,
+        "space.todoCreate",
+        json!({
+            "spaceId": b, "title": "Foreign", "description": "", "doneWhen": "Verified",
+        }),
+    )
+    .await;
+    for todo_id in [private.id.clone(), string(&foreign_todo, "id").to_owned()] {
+        let (status, result) = member(
+            &app,
+            &path,
+            &guest,
+            "space.todoUpdate",
+            json!({
+                "todoId": todo_id, "version": 1, "title": "Invalid",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{result}");
+        assert!(result.get("result").is_none());
+    }
+    assert_eq!(
+        member(
+            &app,
+            &path,
+            &guest,
+            "space.groupCreate",
+            json!({"name": "Forbidden"})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(
+        member(&app, &path, &guest, "todo.list", json!({})).await.0,
+        StatusCode::BAD_REQUEST,
+    );
+    assert_eq!(
+        post(
+            &app,
+            "/rpc",
+            &guest,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "space.list"})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED,
+    );
+    let (_, legacy_rpc) = post(&app, "/rpc", "test-token", json!({
+        "jsonrpc": "2.0", "id": 1, "method": "todo.shareInvite", "params": {"todoId": private.id},
+    })).await;
+    assert_eq!(legacy_rpc["error"]["code"], -32601);
+
+    for (route, expected) in [
+        (path, StatusCode::OK),
+        ("/spaces/page.js".into(), StatusCode::OK),
+        ("/spaces/page.css".into(), StatusCode::OK),
+        (format!("/collaboration/{a}"), StatusCode::NOT_FOUND),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(route)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+            assert!(response
+                .headers()
+                .contains_key(header::CONTENT_SECURITY_POLICY));
+        }
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn spaces_member_updates_and_reviews_require_current_versions_and_distinct_actors() {
+    let state = fixture().await;
+    let app = crate::ws::router(state.clone());
+    let space = owner(&app, "space.create", json!({"name": "Shared"})).await;
+    let space = string(&space, "id");
+    let (path, alex) = join(&app, space, "Alex").await;
+    let (_, jo) = join(&app, space, "Jo").await;
+    let (status, todo) = member(
+        &app,
+        &path,
+        &alex,
+        "space.todoCreate",
+        json!({
+            "title": "Review", "description": "The objective", "doneWhen": "Tests pass",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{todo}");
+    let todo = &todo["result"];
+    let id = string(todo, "id");
+    let update = |token, description| {
+        member(
+            &app,
+            &path,
+            token,
+            "space.todoUpdate",
+            json!({
+                "todoId": id, "version": todo["version"], "description": description,
+            }),
+        )
+    };
+    let (one, two) = tokio::join!(update(&alex, "Alex edit"), update(&jo, "Jo edit"));
+    let ((good, saved), (bad, conflict)) = if one.0 == StatusCode::OK {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    assert_eq!(good, StatusCode::OK);
+    assert_eq!(bad, StatusCode::CONFLICT);
+    assert!(string(&conflict["error"], "message").contains("版本冲突"));
+    assert_eq!(saved["result"]["version"], 2);
+    assert_eq!(
+        member(
+            &app,
+            &path,
+            &alex,
+            "space.todoUpdate",
+            json!({
+                "todoId": id, "version": 2, "status": "done",
+            })
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT,
+    );
+
+    let (_, alex_view) = member(&app, &path, &alex, "space.get", json!({})).await;
+    let (_, jo_view) = member(&app, &path, &jo, "space.get", json!({})).await;
+    let submit = |version| {
+        member(
+            &app,
+            &path,
+            &alex,
+            "space.todoUpdate",
+            json!({
+                "todoId": id, "version": version, "status": "in_review", "result": "Tests passed",
+            }),
+        )
+    };
+    let review = |token, version, decision| {
+        member(
+            &app,
+            &path,
+            token,
+            "space.todoReview",
+            json!({
+                "todoId": id, "version": version, "decision": decision, "feedback": "Check edge cases",
+            }),
+        )
+    };
+    let (status, submission) = submit(2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        submission["result"]["submittedBy"],
+        alex_view["result"]["actorId"]
+    );
+    assert_eq!(review(&alex, 3, "approve").await.0, StatusCode::CONFLICT);
+    assert_eq!(review(&jo, 2, "approve").await.0, StatusCode::CONFLICT);
+    let (status, changes) = review(&jo, 3, "changes").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changes["result"]["status"], "in_progress");
+    assert_eq!(
+        changes["result"]["review"]["actorId"],
+        jo_view["result"]["actorId"]
+    );
+    assert_eq!(changes["result"]["review"]["feedback"], "Check edge cases");
+    assert_eq!(submit(4).await.0, StatusCode::OK);
+    let (status, approved) = review(&jo, 5, "approve").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(approved["result"]["status"], "done");
+    assert_eq!(approved["result"]["review"]["version"], 5);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn spaces_workers_run_only_their_leases_and_keep_obsolete_results_in_history() {
+    let state = fixture().await;
+    let app = crate::ws::router(state.clone());
+    let space = owner(&app, "space.create", json!({"name": "Workers"})).await;
+    let space = string(&space, "id");
+    let other = owner(&app, "space.create", json!({"name": "Other"})).await;
+    let (path, alex) = join(&app, space, "Alex").await;
+    let (_, jo) = join(&app, space, "Jo").await;
+    let (_, view) = member(&app, &path, &alex, "space.get", json!({})).await;
+    let alex_id = string(&view["result"], "actorId");
+    let group = owner(
+        &app,
+        "space.groupCreate",
+        json!({"spaceId": space, "name": "Group"}),
+    )
+    .await;
+    let group = string(&group, "id");
+    let (agent, token) = register(&app, &path, &alex, "Alex Worker").await;
+    let (replacement, replacement_token) = register(&app, &path, &jo, "Jo Worker").await;
+    owner(
+        &app,
+        "space.groupSetAgents",
+        json!({
+            "spaceId": space, "groupId": group, "agentIds": [agent, replacement],
+        }),
+    )
+    .await;
+
+    let todo = owner(&app, "space.todoCreate", json!({
+        "spaceId": space, "title": "First", "description": "Old goal", "doneWhen": "Old criteria",
+    })).await;
+    let todo_id = string(&todo, "id");
+    let dispatch = |todo_id, version, agent_id| {
+        owner(
+            &app,
+            "space.todoDispatch",
+            json!({
+                "spaceId": space, "todoId": todo_id, "version": version, "groupId": group, "agentId": agent_id,
+            }),
+        )
+    };
+    let worker_path = format!("{path}/worker");
+    let run = dispatch(todo_id, 1, &agent).await;
+
+    assert_eq!(
+        member(&app, &path, &token, "space.get", json!({})).await.0,
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        post(&app, &worker_path, &alex, json!({"operation": "claim"}))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        post(
+            &app,
+            &format!("/spaces/{}/worker", string(&other, "id")),
+            &token,
+            json!({"operation": "claim"}),
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(
+            &app,
+            &worker_path,
+            &replacement_token,
+            json!({"operation":"claim"})
+        )
+        .await,
+        (StatusCode::OK, json!({"result": null}))
+    );
+    let (status, claimed) = post(&app, &worker_path, &token, json!({"operation":"claim"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let claimed = &claimed["result"];
+    assert_eq!(claimed["runId"], run["runId"]);
+    assert_eq!(claimed["doneWhen"], "Old criteria");
+    assert_eq!(claimed["description"], "Old goal");
+
+    let result = |claim: &Value, text| {
+        json!({
+            "operation": "result", "runId": claim["runId"], "leaseId": claim["leaseId"],
+            "status": "in_review", "result": text,
+        })
+    };
+    assert_eq!(
+        post(
+            &app,
+            &worker_path,
+            &replacement_token,
+            result(claimed, "Stolen")
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT,
+    );
+    let mut wrong_lease = result(claimed, "Invalid");
+    wrong_lease["leaseId"] = json!("wrong");
+    assert_eq!(
+        post(&app, &worker_path, &token, wrong_lease).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(
+            &app,
+            &worker_path,
+            &token,
+            json!({
+                "operation": "heartbeat", "runId": claimed["runId"], "leaseId": claimed["leaseId"],
+            })
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let (status, revised) = member(
+        &app,
+        &path,
+        &jo,
+        "space.todoUpdate",
+        json!({
+            "todoId": todo_id, "version": 2, "doneWhen": "New criteria", "description": "New goal",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revised}");
+    assert_eq!(revised["result"]["version"], 3);
+    assert_eq!(
+        post(
+            &app,
+            &worker_path,
+            &token,
+            result(claimed, "Obsolete evidence")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(
+            &app,
+            &worker_path,
+            &token,
+            result(claimed, "Obsolete evidence")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(
+            &app,
+            &worker_path,
+            &token,
+            result(claimed, "Different evidence")
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let snapshot = owner(&app, "space.get", json!({"spaceId": space})).await;
+    assert_eq!(snapshot["todos"][0]["status"], "in_progress");
+    assert_eq!(snapshot["todos"][0]["version"], 3);
+    assert_eq!(snapshot["todos"][0]["doneWhen"], "New criteria");
+    assert!(snapshot["todos"][0].get("result").is_none());
+    assert_eq!(snapshot["runs"][0]["todoVersion"], 2);
+    assert_eq!(snapshot["runs"][0]["result"], "Obsolete evidence");
+
+    let next = dispatch(todo_id, 3, &agent).await;
+    let (_, claim) = post(&app, &worker_path, &token, json!({"operation":"claim"})).await;
+    let replaced = &claim["result"];
+    assert_eq!(replaced["runId"], next["runId"]);
+    let new_run = dispatch(todo_id, 4, &replacement).await;
+    assert_eq!(
+        post(
+            &app,
+            &worker_path,
+            &token,
+            result(replaced, "Superseded run")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let snapshot = owner(&app, "space.get", json!({"spaceId": space})).await;
+    assert_eq!(snapshot["todos"][0]["status"], "in_progress");
+    assert_eq!(snapshot["todos"][0]["version"], 5);
+    assert_eq!(snapshot["runs"][1]["result"], "Superseded run");
+    assert_eq!(snapshot["runs"][2]["status"], "queued");
+
+    let (_, claim) = post(
+        &app,
+        &worker_path,
+        &replacement_token,
+        json!({"operation":"claim"}),
+    )
+    .await;
+    let claim = &claim["result"];
+    assert_eq!(claim["runId"], new_run["runId"]);
+    assert_eq!(claim["doneWhen"], "New criteria");
+    assert_eq!(
+        post(
+            &app,
+            &worker_path,
+            &replacement_token,
+            result(claim, "Fresh evidence")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let retry = result(claim, "Fresh evidence");
+    assert_eq!(
+        post(&app, &worker_path, &replacement_token, retry.clone()).await,
+        (StatusCode::OK, json!({"result": null}))
+    );
+    let mut wrong_status = retry.clone();
+    wrong_status["status"] = json!("failed");
+    assert_eq!(
+        post(&app, &worker_path, &replacement_token, wrong_status)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let snapshot = owner(&app, "space.get", json!({"spaceId": space})).await;
+    assert_eq!(snapshot["todos"][0]["status"], "in_review");
+    assert_eq!(snapshot["todos"][0]["version"], 6);
+    assert_eq!(snapshot["todos"][0]["submittedBy"], replacement);
+    assert_eq!(snapshot["todos"][0]["updatedBy"], replacement);
+    let decision = json!({"todoId": todo_id, "version": 6, "decision": "approve"});
+    assert_eq!(
+        member(&app, &path, &jo, "space.todoReview", decision.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        member(&app, &path, &alex, "space.todoReview", decision)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&app, &worker_path, &replacement_token, retry).await.0,
+        StatusCode::OK
+    );
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM space_activity WHERE operation='space.workerResult'",
+    )
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(receipts, 3);
+
+    let queued = owner(
+        &app,
+        "space.todoCreate",
+        json!({
+            "spaceId": space, "title": "Queued", "description": "", "doneWhen": "Verified",
+        }),
+    )
+    .await;
+    dispatch(string(&queued, "id"), 1, &agent).await;
+    let pending_invite = member(&app, &path, &alex, "space.agentInvite", json!({}))
+        .await
+        .1;
+    owner(
+        &app,
+        "space.memberRevoke",
+        json!({"spaceId": space, "memberId": alex_id}),
+    )
+    .await;
+    assert_eq!(
+        member(&app, &path, &alex, "space.get", json!({})).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(&app, &worker_path, &token, json!({"operation":"claim"}))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let link = invite(&pending_invite["result"]);
+    assert_eq!(
+        post(
+            &app,
+            link.path(),
+            link.fragment().unwrap(),
+            json!({
+                "name": "Revoked member", "runtime": "fake",
+            })
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let snapshot = owner(&app, "space.get", json!({"spaceId": space})).await;
+    assert_eq!(snapshot["runs"][3]["status"], "failed");
+    assert_eq!(snapshot["groups"][0]["agentIds"], json!([replacement]));
+    assert_eq!(snapshot["agents"][0]["active"], false);
+    assert_eq!(snapshot["agents"][0]["online"], false);
+    cleanup(state).await;
+}

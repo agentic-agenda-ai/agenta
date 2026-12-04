@@ -20,7 +20,7 @@ pub fn router(state: AppState) -> Router {
             post(rpc_http).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route("/ws", get(ws_handler))
-        .merge(crate::collaboration::router())
+        .merge(crate::spaces::router())
         .with_state(state)
 }
 

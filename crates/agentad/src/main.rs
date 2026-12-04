@@ -1,6 +1,5 @@
 mod agent_tools;
 mod attachments;
-mod collaboration;
 mod conversation_artifacts;
 mod conversation_changes;
 mod conversation_checkpoints;
@@ -16,6 +15,7 @@ mod feishu;
 mod pr_watch;
 mod rpc;
 mod sources;
+mod spaces;
 mod scheduler;
 mod space_worker;
 mod state;
