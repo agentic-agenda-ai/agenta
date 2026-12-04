@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createCaptureDraftStore, submitCapture } from "../src/lib/quickCaptureDraft.ts";
+import { createCaptureDraftStore, sharedCaptureRejection, submitCapture } from "../src/lib/quickCaptureDraft.ts";
 import {
-  captureCommandToken, captureDueAt, completeCaptureCommand, firstCaptureLine, hasCaptureContent, suggestedCaptureDate,
-  suggestedCaptureStart,
+  captureCommandToken, captureDueAt, capturePlannedStartAt, completeCaptureCommand, firstCaptureLine, hasCaptureContent,
+  suggestedCaptureDate, suggestedCaptureStart,
 } from "../src/lib/quickCaptureInput.ts";
 
 function memoryStorage() {
@@ -56,6 +56,21 @@ test("the selected day is serialized at 18:00 local time and can be cleared", ()
   assert.equal(captureDueAt("2026-03-08"), new Date(2026, 2, 8, 18).toISOString());
 });
 
+test("CAP relative deadlines beyond tomorrow carry through to the next year", () => {
+  const now = new Date(2026, 11, 31, 22);
+  assert.equal(suggestedCaptureDate("后天截止", now), "2027-01-02");
+  assert.equal(suggestedCaptureDate("截止：大后天", now), "2027-01-03");
+  assert.equal(suggestedCaptureDate("Send by the day after tomorrow", now), "2027-01-02");
+  assert.equal(suggestedCaptureDate("Read the day after tomorrow's agenda", now), "");
+});
+
+test("CAP invalid planned starts never serialize as a different calendar day or time", () => {
+  assert.equal(capturePlannedStartAt("2026-02-30T09:00"), null);
+  assert.equal(capturePlannedStartAt("2026-04-04T24:00"), null);
+  assert.equal(capturePlannedStartAt("bad-start"), null);
+  assert.equal(capturePlannedStartAt("2026-04-04T08:09"), new Date(2026, 3, 4, 8, 9).toISOString());
+});
+
 test("a Chinese relative day and explicit clock yield a local planned start", () => {
   const now = new Date(2026, 11, 31, 10);
   assert.equal(suggestedCaptureStart("明天下午3点 复盘飞书开发任务", now), "2027-01-01T15:00");
@@ -105,6 +120,29 @@ test("a legacy unconfirmed draft still requires a manual check", () => {
   reloaded.release();
   assert.equal(reloaded.getSnapshot().draft.unconfirmed, false);
   assert.equal(reloaded.getSnapshot().draft.text, "");
+});
+
+test("CAP restoring defaults persists even when the entry has a scoped directory and group", () => {
+  const storage = memoryStorage();
+  const store = createCaptureDraftStore("capture", "repo", "former-group", storage);
+  store.edit({ text: "Draft", workspaceChoice: null, groupChoice: null });
+  const reloaded = createCaptureDraftStore("capture", "repo", "former-group", storage);
+  assert.equal(reloaded.getSnapshot().draft.groupChoice, null);
+  assert.equal(reloaded.getSnapshot().draft.workspaceChoice, null);
+});
+
+test("CAP an in-flight shared create persists its review destination before the first reply", () => {
+  const storage = memoryStorage();
+  const store = createCaptureDraftStore("capture", "", undefined, storage);
+  const target = { spaceId: "space", projectId: "project", spaceName: "Team", projectName: "Backlog" };
+  store.edit({ text: "Draft" });
+  assert.equal(store.beginSharedSubmission(target), true);
+  assert.equal(store.beginSharedSubmission(target), false);
+  const reloaded = createCaptureDraftStore("capture", "", undefined, storage);
+  assert.deepEqual(reloaded.getSnapshot().draft.sharedReview, target);
+  assert.equal(reloaded.beginSharedSubmission(target), false);
+  assert.equal(sharedCaptureRejection(new Error("项目已归档")), "项目已归档");
+  assert.equal(sharedCaptureRejection(new Error("无法连接协作空间服务器")), null);
 });
 
 test("lost Todo and session responses keep the same submission until a confirmed result", async () => {

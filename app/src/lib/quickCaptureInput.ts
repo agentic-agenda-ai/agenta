@@ -28,7 +28,7 @@ export function completeCaptureCommand(
   };
 }
 
-const chineseDay = "(今天|明天|(?:本|这|下)?(?:周|星期)[一二三四五六日天])";
+const chineseDay = "(今天|明天|大后天|后天|(?:本|这|下)?(?:周|星期)[一二三四五六日天])";
 const chineseDeadline = new RegExp(
   `(?:截止(?:日期|时间)?|截至)\\s*[:：]?\\s*${chineseDay}`
     + `|${chineseDay}\\s*(?:截止|到期|之前|前(?=$|[\\s\\p{P}]|完成|提交|交付))`
@@ -36,7 +36,7 @@ const chineseDeadline = new RegExp(
   "u",
 );
 const englishWeekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-const englishDay = `(today|tomorrow|(?:next\\s+)?(?:${englishWeekdays.join("|")}))`;
+const englishDay = `(today|tomorrow|(?:the\\s+)?day\\s+after\\s+tomorrow|(?:next\\s+)?(?:${englishWeekdays.join("|")}))`;
 const englishDeadline = new RegExp(`\\bby\\s+${englishDay}\\b|^\\s*${englishDay}\\s*:`, "i");
 
 function localDate(date: Date): string {
@@ -54,8 +54,10 @@ export function suggestedCaptureDate(text: string, now = new Date()): string {
   if (day === "今天" || day === "today") return localDate(now);
 
   const date = new Date(now);
-  if (day === "明天" || day === "tomorrow") {
-    date.setDate(date.getDate() + 1);
+  const offset = day === "明天" || day === "tomorrow" ? 1
+    : day === "后天" || /day\s+after\s+tomorrow/u.test(day) ? 2 : day === "大后天" ? 3 : 0;
+  if (offset) {
+    date.setDate(date.getDate() + offset);
     return localDate(date);
   }
 
@@ -101,13 +103,25 @@ export function suggestedCaptureStart(text: string, now = new Date()): string {
   date.setDate(date.getDate() + (day === "后天" ? 2 : day === "明天" ? 1 : 0));
   const hours = amPm ? hour % 12 + (amPm === "pm" ? 12 : 0) : hour;
   const local = localDate(date) + "T" + String(hours).padStart(2, "0") + ":" + String(minute).padStart(2, "0");
-  // Date normalizes nonexistent local times across DST changes.
-  const parsed = new Date(local);
-  return parsed.getHours() === hours && parsed.getMinutes() === minute ? local : "";
+  return capturePlannedStartAt(local) ? local : "";
 }
 
 export function captureDueAt(date: string): string | null {
   if (!date) return null;
   const time = new Date(`${date}T18:00:00`);
   return Number.isFinite(time.getTime()) && localDate(time) === date ? time.toISOString() : null;
+}
+
+export function capturePlannedStartAt(value: string): string | null {
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})$/u.exec(value);
+  if (!match) return null;
+  const [, day, hour, minute] = match;
+  const time = new Date(value);
+  // Date can normalize invalid calendar dates and nonexistent local times.
+  return Number.isFinite(time.getTime()) && localDate(time) === day &&
+    time.getHours() === Number(hour) && time.getMinutes() === Number(minute) ? time.toISOString() : null;
+}
+
+export function captureIsComposing(event: { isComposing: boolean; keyCode: number }): boolean {
+  return event.isComposing || event.keyCode === 229;
 }

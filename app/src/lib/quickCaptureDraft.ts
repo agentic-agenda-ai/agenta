@@ -14,6 +14,7 @@ function submissionPayload(submission: CaptureSubmission) {
 export async function submitCapture(
   submission: CaptureSubmission,
   rpc: <T>(method: string, params: unknown) => Promise<T>,
+  onTodoSaved?: () => void,
 ) {
   if (submission.method === "inbox.capture") {
     await rpc(submission.method, submission.params);
@@ -24,10 +25,35 @@ export async function submitCapture(
     return { kind: "chat", session } as const;
   }
   const todo = await rpc<Todo>(submission.method, submission.params);
+  if (!todo?.id) throw new Error("Missing Todo ID");
+  onTodoSaved?.();
   const session = submission.start
     ? await rpc<Session>("session.create", { todoId: todo.id, requestId: submission.params.requestId })
     : null;
   return { kind: "todo", todo, session } as const;
+}
+
+export type SharedCaptureTarget = {
+  spaceId: string;
+  projectId: string;
+  spaceName: string;
+  projectName: string;
+};
+
+function savedSharedTarget(value?: SharedCaptureTarget | null): SharedCaptureTarget | null {
+  return value && typeof value.spaceId === "string" && typeof value.projectId === "string" &&
+    typeof value.spaceName === "string" && typeof value.projectName === "string" ? value : null;
+}
+
+// The desktop RPC client only exposes an Error message. These server replies
+// reject shared creation before the operation can write a Todo.
+export function sharedCaptureRejection(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  return [
+    "项目已归档", "项目不属于此协作空间", "Todo 标题不能为空",
+    "协作空间不存在或尚未加入", "协作空间成员权限已失效，请向空间所有者索取新邀请。",
+    "协作空间服务器拒绝了此操作，请刷新并核对权限或 Todo 版本。",
+  ].includes(error.message) ? error.message : null;
 }
 
 type CaptureDraft = {
@@ -38,8 +64,10 @@ type CaptureDraft = {
   workspaceChoice: string | null;
   groupChoice: string | null;
   unconfirmed: boolean;
+  sharedReview: SharedCaptureTarget | null;
   pending: CaptureSubmission | null;
   editingPending: boolean;
+  todoSaved: boolean;
 };
 
 type Operation = "submit" | "workspace";
@@ -54,7 +82,8 @@ export function createCaptureDraftStore(
 ) {
   const initial: CaptureDraft = {
     text: "", doneWhen: null, dueDate: null, plannedStart: "", workspaceChoice: workspaceId || null,
-    groupChoice: groupId ?? null, unconfirmed: false, pending: null, editingPending: false,
+    groupChoice: groupId ?? null, unconfirmed: false, sharedReview: null,
+    pending: null, editingPending: false, todoSaved: false,
   };
   let snapshot: Snapshot = { draft: initial, operation: null };
   try {
@@ -67,14 +96,18 @@ export function createCaptureDraftStore(
           doneWhen: typeof saved.doneWhen === "string" ? saved.doneWhen : null,
           dueDate: typeof saved.dueDate === "string" ? saved.dueDate : null,
           plannedStart: typeof saved.plannedStart === "string" ? saved.plannedStart : "",
-          workspaceChoice: typeof saved.workspaceChoice === "string" ? saved.workspaceChoice : initial.workspaceChoice,
-          groupChoice: typeof saved.groupChoice === "string" ? saved.groupChoice : initial.groupChoice,
+          workspaceChoice: saved.workspaceChoice === null || typeof saved.workspaceChoice === "string"
+            ? saved.workspaceChoice : initial.workspaceChoice,
+          groupChoice: saved.groupChoice === null || typeof saved.groupChoice === "string"
+            ? saved.groupChoice : initial.groupChoice,
           unconfirmed: saved.unconfirmed === true,
+          sharedReview: savedSharedTarget(saved.sharedReview),
           pending: typeof saved.pending?.params?.requestId === "string" && (
             saved.pending.method === "todo.create" || saved.pending.method === "session.create" ||
             saved.pending.method === "inbox.capture"
           ) ? saved.pending : null,
-          editingPending: saved.editingPending === true,
+          editingPending: saved.editingPending === true && saved.todoSaved !== true,
+          todoSaved: saved.todoSaved === true,
         },
       };
     }
@@ -110,16 +143,17 @@ export function createCaptureDraftStore(
       publish(snapshot.draft, "workspace");
       return true;
     },
-    beginSharedSubmission() {
+    beginSharedSubmission(target: SharedCaptureTarget) {
       if (snapshot.operation || snapshot.draft.pending || snapshot.draft.unconfirmed) return false;
-      publish(snapshot.draft, "submit");
+      // There is no shared creation replay key, including after a renderer reload.
+      publish({ ...snapshot.draft, unconfirmed: true, sharedReview: target }, "submit");
       return true;
     },
     beginSubmission(submission?: CaptureSubmission) {
       const { draft } = snapshot;
       let pending = draft.pending ?? submission;
       if (snapshot.operation || draft.unconfirmed || !pending) return null;
-      if (draft.editingPending && submission && submissionPayload(pending) !== submissionPayload(submission)) {
+      if (!draft.todoSaved && draft.editingPending && submission && submissionPayload(pending) !== submissionPayload(submission)) {
         pending = submission;
       }
       // Persist the resolved parameters before sending so a reload retries them verbatim.
