@@ -5,20 +5,27 @@ import { t } from "./i18n";
 import { todoStepLabel, type TodoNextStep } from "./todoLifecycle";
 
 function handoffLink(value: string | null, kind: "github" | "lark"): string | undefined {
-  const href = value && externalConversationUrl(value);
+  const target = value?.trim();
+  // URL normalization can discard an explicitly empty userinfo component.
+  if (!target || /^https?:\/+[^/?#]*@/i.test(target)) return;
+  const href = externalConversationUrl(target);
   if (!href) return;
   const url = new URL(href);
   const allowedHost = kind === "github" ? url.hostname === "github.com"
     : /(?:^|\.)(?:feishu\.cn|larksuite\.com)$/.test(url.hostname);
-  if (!allowedHost || [...url.searchParams.keys()].some((key) =>
-    /(?:token|secret|password|credential|signature|api[-_]?key|authorization)/i.test(key))) return;
+  if (!allowedHost) return;
+  // Only the Feishu message locator and standard GitHub discussion anchors are shareable.
+  const query = [...url.searchParams];
+  if (url.search && !(kind === "lark" && url.pathname === "/client/message/open" &&
+    query.length === 1 && query[0][0] === "message_id" && /^om_[a-z0-9]+$/i.test(query[0][1]))) return;
+  if (url.hash && !(kind === "github" && /^#(?:issuecomment-|pullrequestreview-|discussion_r)\d+$/.test(url.hash))) return;
   return href;
 }
 
 function handoffNextStep(step: TodoNextStep | undefined): string[] {
   if (!step) return [];
   if (step.kind === "followup") {
-    return [t("下次跟进 · {0}", dateTime(step.at, step.timezone)), step.prompt];
+    return [t("下次跟进 · {0}", dateTime(step.at, step.timezone))];
   }
   const label = t(todoStepLabel[step.kind]);
   if (step.kind === "attention") return [label, step.reason ?? ""];

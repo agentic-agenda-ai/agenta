@@ -24,6 +24,10 @@ function installFixture() {
   archived.doneWhen = "";
   const completed = todo("completed", "Completed fixture", "done");
   const followupTodo = todo("today", "Today follow-up fixture", "in_progress");
+  followupTodo.source = {
+    kind: "lark", label: "Private Feishu fixture",
+    url: "https://applink.feishu.cn/client/message/open?message_id=om_fixture#access%5Ftoken=fixture-hidden",
+  };
   const lead = todo("lead", "Delegation fixture", "in_progress");
   const members = [
     ["no-session", "No session yet"],
@@ -57,9 +61,12 @@ function installFixture() {
     kind: "lark", label: "Feishu fixture", url: "https://applink.feishu.cn/client/message/open?message_id=om_fixture",
   };
   reviewTodo.pullRequests = [
-    { repo: "example/repo", number: 42, state: "open", review: "none", url: "https://github.com/example/repo/pull/42" },
+    { repo: "example/repo", number: 42, state: "open", review: "none", url: "https://github.com/example/repo/pull/42#discussion_r123" },
     { repo: "example/repo", number: 43, state: "open", review: "none", url: "file:///fixture/private-pr" },
     { repo: "example/repo", number: 44, state: "open", review: "none", url: "https://github.com/example/repo/pull/44?access_token=fixture-secret" },
+    { repo: "example/repo", number: 45, state: "open", review: "none", url: "https://fixture:private@github.com/example/repo/pull/45" },
+    { repo: "example/repo", number: 46, state: "open", review: "none", url: "https://github.com/example/repo/pull/46#access_token=fixture-secret" },
+    { repo: "example/repo", number: 47, state: "open", review: "none", url: "https://@github.com/example/repo/pull/47" },
   ];
   const archivedSession = session("archived-session", "archive", "Archived Todo transcript", "waiting_input");
   archivedSession.worktreePath = "/fixture/worktree";
@@ -87,7 +94,7 @@ function installFixture() {
     sessions: [origin, archivedSession, ...childSessions], pendingActions: [submission, childSubmission],
     appVersion: "test", home: "/fixture",
   };
-  const fixture = { calls: [], error: "", clipboard: "", clipboardBlocked: false };
+  const fixture = { calls: [], error: "", clipboard: "", clipboardBlocked: false, scheduledAt };
   window.todoDetailFixture = fixture;
   Object.defineProperty(navigator, "clipboard", { value: {
     async writeText(text) {
@@ -227,7 +234,7 @@ async function run() {
       "## 下一步\n\n待验收\n\nReview the result",
       "## 完成标准\n\nVerify the checks",
       "## 外部链接\n\n- [飞书](<https://applink.feishu.cn/client/message/open?message_id=om_fixture>)\n" +
-        "- [PR #42](<https://github.com/example/repo/pull/42>)",
+        "- [PR #42](<https://github.com/example/repo/pull/42#discussion_r123>)",
     ].join("\n\n"));
     await until(() => [...document.querySelectorAll(".todo-workflow-actions button")]
       .some((button) => button.textContent === "标记完成" && button.disabled));
@@ -298,6 +305,21 @@ async function run() {
       "# Completed fixture\n\n- **状态** — 已完成\n\n## 完成标准\n\nVerify the checks");
     await click(".side-item", "今日");
     await click(".todo-row", "Today follow-up fixture");
+    await tab("概览");
+    await click(".todo-heading-actions button", "复制交接摘要");
+    await until(() => window.todoDetailFixture.clipboard.startsWith("# Today follow-up fixture"));
+    const { clipboard: followupCopy, scheduledAt } = await page(() => ({
+      clipboard: window.todoDetailFixture.clipboard,
+      scheduledAt: window.todoDetailFixture.scheduledAt,
+    }));
+    const followupTime = new Date(scheduledAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+    assert.equal(followupCopy, [
+      "# Today follow-up fixture",
+      "- **状态** — 进行中",
+      `## 下一步\n\n下次跟进 · ${followupTime}`,
+      "## 完成标准\n\nVerify the checks",
+    ].join("\n\n"));
+    await tab("定时跟进");
     await click(".detail-pane summary", "Check fixture");
     await click(".detail-pane details[open] button", "暂停任务");
     await shows(".list-pane", "今天没有安排、到期或跟进事项");
