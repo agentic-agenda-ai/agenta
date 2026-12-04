@@ -14,7 +14,9 @@ type StatusListener = (status: ConnectionStatus) => void;
 
 export class RpcClient {
   private ws: WebSocket | null = null;
-  private port = 4719;
+  private readonly remote = Boolean(window.agenta?.remoteId);
+  private port = this.remote ? 0 : 4719;
+  private offEnvironment?: () => void;
   private token = "";
   private nextId = 1;
   private pending = new Map<number, Pending>();
@@ -33,13 +35,23 @@ export class RpcClient {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
-    await this.refreshEndpoint();
-    this.connect();
+    if (this.remote) {
+      this.offEnvironment = window.agenta?.onEnvironmentChanged((status) => {
+        if (status?.phase === "ready") {
+          this.scheduleReconnect(0);
+        } else {
+          this.port = 0;
+          this.setStatus("offline");
+          this.ws?.close();
+        }
+      });
+    }
+    await this.reconnect();
   }
 
   private async refreshEndpoint(): Promise<void> {
-    if (window.agenta?.remotePort) {
-      this.port = window.agenta.remotePort;
+    if (this.remote) {
+      this.port = await window.agenta?.getPort().catch(() => null) ?? 0;
       // Electron supplies remote authorization in the handshake.
       this.token = "";
       return;
@@ -84,7 +96,7 @@ export class RpcClient {
   }
 
   private connect() {
-    if (this.closed) return;
+    if (this.closed || !this.port) return;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -156,20 +168,24 @@ export class RpcClient {
         pending.reject(new Error(t("与 agentad 的连接已断开")));
         this.pending.delete(id);
       }
-      if (!this.closed) this.scheduleReconnect();
+      if (!this.remote || this.port) this.scheduleReconnect();
     };
   }
 
-  private scheduleReconnect() {
+  private scheduleReconnect(delay = 1200) {
     if (this.reconnectTimer || this.closed) return;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       void this.reconnect();
-    }, 1200);
+    }, delay);
   }
 
   private async reconnect(): Promise<void> {
-    if (this.closed || this.reconnecting) return;
+    if (this.closed || this.ws?.readyState === WebSocket.OPEN) return;
+    if (this.reconnecting) {
+      this.scheduleReconnect();
+      return;
+    }
     this.reconnecting = true;
     try {
       // agentad rotates auth.token on every start. Re-read it so a daemon
@@ -178,7 +194,8 @@ export class RpcClient {
     } finally {
       this.reconnecting = false;
     }
-    if (!this.closed) this.connect();
+    if (this.port) this.connect();
+    else if (!this.closed) this.setStatus("offline");
   }
 
   private ensureOpen(): Promise<void> {
@@ -201,7 +218,12 @@ export class RpcClient {
   }
 
   async rpc<T>(method: string, params?: unknown): Promise<T> {
-    await this.ensureOpen();
+    // Remote mutations must fail immediately offline instead of waiting to send
+    // on whichever socket opens next. Bootstrap is a read, including at startup.
+    if (this.remote && method !== "app.bootstrap" && this.ws?.readyState !== WebSocket.OPEN) {
+      throw new Error(t("agentad 未连接"));
+    }
+    if (this.ws?.readyState !== WebSocket.OPEN) await this.ensureOpen();
     const id = this.nextId++;
     const socket = this.ws;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
@@ -241,6 +263,9 @@ export class RpcClient {
 
   close() {
     this.closed = true;
+    this.offEnvironment?.();
+    if (this.openTimer) window.clearTimeout(this.openTimer);
+    this.openReject?.(new Error(t("与 agentad 的连接已断开")));
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.ws?.close();

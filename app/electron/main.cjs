@@ -25,7 +25,13 @@ const appRoot = path.join(__dirname, "..");
 const isDev = Boolean(process.env.AGENTA_DEV_URL);
 const devUrl = process.env.AGENTA_DEV_URL || "";
 const DEFAULT_PORT = Number(process.env.AGENTA_PORT || 4719);
-const environment = createEnvironment();
+const environment = createEnvironment(undefined, () => {
+  for (const window of [mainWindow, captureWindow]) {
+    if (window && !window.isDestroyed() && window.webContents.session === environment.remote?.session) {
+      window.webContents.send("agenta:environment-changed", environment.status);
+    }
+  }
+});
 
 let mainWindow = null;
 let captureWindow = null;
@@ -33,6 +39,7 @@ let agentad = null;
 let agentPort = DEFAULT_PORT;
 let agentHome = process.env.AGENTA_HOME || "";
 let quitting = false;
+let replacingWindows = false;
 let tray = null;
 let openViewReady = false;
 let pendingOpenTarget = null;
@@ -216,7 +223,7 @@ function rendererPreferences() {
     sandbox: false,
     ...(remote && {
       session: remote.session,
-      additionalArguments: [`--agenta-remote-port=${remote.port}`],
+      additionalArguments: [`--agenta-remote-id=${remote.id}`],
       devTools: false,
     }),
   };
@@ -449,55 +456,94 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-ipcMain.handle("agenta:port", (event) => fromAppWindow(event) ? environment.remote?.port ?? agentPort : null);
-ipcMain.handle("agenta:token", (event) => fromAppWindow(event) && !environment.remote ? readAuthToken() : "");
-ipcMain.handle("agenta:environment", (event) => {
-  return fromAppWindow(event) ? environment.remote?.target ?? null : null;
+function currentEnvironmentWindow(event) {
+  return fromAppWindow(event) && event.sender.session === (environment.remote?.session ?? session.defaultSession);
+}
+
+function flushDrafts(window) {
+  if (!window || window.isDestroyed()) return Promise.reject(new Error("draftSaveFailed"));
+  const contents = window.webContents;
+  const requestId = randomUUID();
+  return new Promise((resolve, reject) => {
+    function finish(ok) {
+      clearTimeout(timer);
+      ipcMain.removeListener("agenta:drafts-flushed", acknowledge);
+      if (ok) resolve();
+      else reject(new Error("draftSaveFailed"));
+    }
+    function acknowledge(event, id, ok) {
+      if (fromWindow(event, window) && id === requestId) finish(ok === true);
+    }
+    const timer = setTimeout(() => finish(false), 5000);
+    ipcMain.on("agenta:drafts-flushed", acknowledge);
+    contents.send("agenta:flush-drafts", requestId);
+  });
+}
+
+ipcMain.handle("agenta:port", (event) => {
+  if (!currentEnvironmentWindow(event)) return null;
+  const remote = environment.remote;
+  return remote ? remote.tunnel?.port ?? null : agentPort;
+});
+ipcMain.handle("agenta:token", (event) => currentEnvironmentWindow(event) && !environment.remote ? readAuthToken() : "");
+ipcMain.handle("agenta:environment", (event) => currentEnvironmentWindow(event) ? environment.status : null);
+ipcMain.handle("agenta:retry-environment", (event) => {
+  if (currentEnvironmentWindow(event)) environment.retry();
 });
 
 ipcMain.handle("agenta:switch-environment", async (event, target) => {
   if (!fromWindow(event, mainWindow)) return "sshFailed";
   const previous = environment.remote;
+  const sourceWindow = mainWindow;
   try {
-    await environment.switchTo(target === null ? null : sshTarget(target?.host, target?.port), async (candidate) => {
+    const selected = await environment.switchTo(target === null ? null : sshTarget(target?.host, target?.port), async (candidate) => {
       if (!candidate) {
         const ready = await authenticatedHealth(agentPort, readAuthToken()).catch(() => false);
         if (!ready) throw new Error("localHealthFailed");
-        return;
+      } else {
+        const isolated = session.fromPartition(`persist:agenta-ssh-${candidate.id}`);
+        await isolated.setProxy({ mode: "direct" });
+        candidate.session = isolated;
       }
-      const isolated = session.fromPartition(`agenta-ssh-${randomUUID()}`);
-      await isolated.setProxy({ mode: "direct" });
-      const endpoint = `ws://127.0.0.1:${candidate.port}/ws`;
-      isolated.webRequest.onBeforeSendHeaders({ urls: ["ws://127.0.0.1/*"] }, (details, callback) => {
-        if (details.url !== endpoint) return callback({});
-        const allowed = () => environment.remote === candidate && candidate.alive() &&
-          details.resourceType === "webSocket" && details.webContentsId !== undefined &&
-          (details.webContentsId === mainWindow?.webContents.id || details.webContentsId === captureWindow?.webContents.id);
-        if (!allowed()) return callback({ cancel: true });
-        candidate.readToken().then(
-          (token) => callback(allowed()
-            ? { requestHeaders: { ...details.requestHeaders, Authorization: `Bearer ${token}` } }
-            : { cancel: true }),
-          () => callback({ cancel: true }),
-        );
-      });
-      candidate.session = isolated;
+      await flushDrafts(sourceWindow);
     });
-  } catch (error) {
-    return ["invalidHost", "invalidPort", "sshFailed", "healthFailed", "localHealthFailed", "switchBusy"]
-      .includes(error.message) ? error.message : "sshFailed";
-  }
+    if (selected && selected === previous) return null;
 
-  // The current renderer and its forms must never be reused with a new daemon.
-  const bounds = mainWindow?.getBounds();
-  captureWindow?.destroy();
-  mainWindow?.destroy();
-  previous?.session.webRequest.onBeforeSendHeaders(null);
-  pendingOpenTarget = null;
-  openViewReady = false;
-  updateTray({ needsMe: 0, inbox: 0, running: 0, approvals: [] });
-  createMainWindow(bounds);
-  return null;
+    // A renderer and its forms are bound to their environment for their lifetime.
+    const bounds = mainWindow?.getBounds();
+    replacingWindows = true;
+    try {
+      captureWindow?.destroy();
+      mainWindow?.destroy();
+      previous?.session.webRequest.onBeforeSendHeaders(null);
+      pendingOpenTarget = null;
+      openViewReady = false;
+      updateTray({ needsMe: 0, inbox: 0, running: 0, approvals: [] });
+      if (selected) {
+        selected.session.webRequest.onBeforeSendHeaders({ urls: ["ws://127.0.0.1/*"] }, (details, callback) => {
+          const tunnel = selected.tunnel;
+          const allowed = () => environment.remote === selected && selected.tunnel === tunnel && tunnel?.alive() &&
+            details.url === `ws://127.0.0.1:${tunnel.port}/ws` && details.resourceType === "webSocket" &&
+            details.webContentsId !== undefined &&
+            (details.webContentsId === mainWindow?.webContents.id || details.webContentsId === captureWindow?.webContents.id);
+          if (!allowed()) return callback({ cancel: true });
+          environment.authenticate(selected, tunnel).then(
+            (token) => callback(allowed()
+              ? { requestHeaders: { ...details.requestHeaders, Authorization: `Bearer ${token}` } }
+              : { cancel: true }),
+            () => callback({ cancel: true }),
+          );
+        });
+      }
+      createMainWindow(bounds);
+    } finally {
+      replacingWindows = false;
+    }
+    return null;
+  } catch (error) {
+    return ["invalidHost", "invalidPort", "sshFailed", "healthFailed", "environmentIdMissing", "environmentMismatch",
+      "localHealthFailed", "switchBusy", "draftSaveFailed"].includes(error.message) ? error.message : "sshFailed";
+  }
 });
 ipcMain.on("agenta:interface-preferences", (event, theme, language) => {
   if (event.sender !== mainWindow?.webContents && event.sender !== captureWindow?.webContents) return;
@@ -708,5 +754,5 @@ app.on("will-quit", () => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
+  if (process.platform !== "darwin" && !replacingWindows) app.quit();
 });

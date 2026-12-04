@@ -1,4 +1,5 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
+import { flushConversationDrafts } from "../lib/conversation-drafts";
 import { t } from "../lib/i18n";
 import { useApp } from "../state";
 import { Modal } from "./ui";
@@ -9,12 +10,15 @@ const connectionErrors: Record<string, string> = {
   sshFailed: "无法建立 SSH 连接。请检查 SSH 配置、已知主机、密钥，以及远端用户的默认 Agenta 目录。",
   healthFailed: "远端 agentad 鉴权检查失败。请确认它已在指定端口的回环地址上运行。",
   localHealthFailed: "本机 agentad 鉴权检查失败。",
+  environmentIdMissing: "远端 agentad 未提供环境标识，请先更新远端 agentad。",
+  environmentMismatch: "远端环境标识已变化。已停止重连并保留当前会话。",
+  draftSaveFailed: "草稿保存失败。当前窗口仍可编辑，请保存后重试。",
   switchBusy: "已有连接切换正在进行。",
 };
 
 export function EnvironmentFrame({ children, capture }: { children: ReactNode; capture: boolean }) {
   const { connection, loading } = useApp();
-  const [remote, setRemote] = useState<AgentaSshTarget | null>(null);
+  const [remote, setRemote] = useState<AgentaRemoteStatus | null>(null);
   const [editing, setEditing] = useState(false);
   const [host, setHost] = useState("");
   const [port, setPort] = useState("4719");
@@ -22,11 +26,26 @@ export function EnvironmentFrame({ children, capture }: { children: ReactNode; c
   const [error, setError] = useState("");
   const formId = useId();
   const bridge = window.agenta;
-  const isRemote = Boolean(bridge?.remotePort);
+  const isRemote = Boolean(bridge?.remoteId);
 
   useEffect(() => {
-    if (isRemote) void bridge?.getEnvironment().then(setRemote).catch(() => {});
+    if (!isRemote || !bridge) return;
+    let active = true;
+    let receivedUpdate = false;
+    const off = bridge.onEnvironmentChanged((status) => {
+      receivedUpdate = true;
+      setRemote(status);
+    });
+    void bridge.getEnvironment().then((status) => {
+      if (active && !receivedUpdate) setRemote(status);
+    }).catch(() => {});
+    return () => {
+      active = false;
+      off();
+    };
   }, [bridge, isRemote]);
+
+  useEffect(() => bridge?.onFlushDrafts?.(flushConversationDrafts), [bridge]);
 
   if (!bridge?.switchEnvironment || (capture && !isRemote)) return children;
 
@@ -37,6 +56,7 @@ export function EnvironmentFrame({ children, capture }: { children: ReactNode; c
     try {
       const failure = await bridge.switchEnvironment(target);
       if (failure) setError(connectionErrors[failure] ?? connectionErrors.sshFailed);
+      else setEditing(false);
     } catch {
       setError(connectionErrors.sshFailed);
     } finally {
@@ -44,14 +64,25 @@ export function EnvironmentFrame({ children, capture }: { children: ReactNode; c
     }
   }
 
+  const remoteMessage = remote?.phase === "failed"
+    ? t(connectionErrors[remote.error] ?? connectionErrors.sshFailed)
+    : remote?.phase === "backoff"
+      ? t("SSH 重连将在约 {0} 秒后重试", Math.max(1, Math.ceil((remote.retryAt - Date.now()) / 1000)))
+      : isRemote && connection !== "online"
+        ? t(loading && !remote ? "正在连接…" : "正在重连 SSH 远端…")
+        : null;
+
   return (
     <div className="environment-frame">
       <div className={`environment-bar${capture ? " capture-environment-bar" : ""}`}>
         <span className="environment-status" data-connection={connection} role="status">
           <strong>{isRemote ? t("SSH 远端") : t("本机")}</strong>
           {remote && <span title={remote.host}>{remote.host} · {remote.port}</span>}
-          {isRemote && connection !== "online" && <span>{t(loading && connection === "connecting" ? "正在连接…" : "已断开")}</span>}
+          {remoteMessage && <span>{remoteMessage}</span>}
         </span>
+        {isRemote && connection !== "online" && remote?.phase !== "connecting" && (
+          <button className="ghost-button" disabled={busy} onClick={() => void bridge.retryEnvironment()}>{t("立即重试")}</button>
+        )}
         {!capture && (
           <>
             {error && !editing && <span className="environment-error" role="alert">{t(error)}</span>}
@@ -65,7 +96,7 @@ export function EnvironmentFrame({ children, capture }: { children: ReactNode; c
           </>
         )}
       </div>
-      <div className="environment-content">{children}</div>
+      <div className="environment-content" inert={busy}>{children}</div>
       {editing && (
         <Modal title={t("连接 SSH 远端")} onClose={() => { if (!busy) setEditing(false); }} width={460} footer={
           <button type="submit" form={formId} className="primary-button" disabled={busy}>

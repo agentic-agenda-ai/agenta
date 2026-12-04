@@ -120,7 +120,7 @@ class DraftEntry {
   private listeners = new Set<() => void>();
   private updates: DraftUpdate[] = [];
   private failures = new Map<DraftSection, Error>();
-  private loading = false;
+  private loading?: Promise<void>;
   private hydrated = false;
   private writes: Promise<unknown> = Promise.resolve();
 
@@ -164,20 +164,28 @@ class DraftEntry {
     this.listeners.forEach((listener) => listener());
   }
 
+  async flush() {
+    if (this.updates.length) await this.hydrate();
+    await this.writes;
+    if (this.updates.length || this.failures.size) {
+      throw this.snapshot.error ?? new Error("Conversation draft storage is unavailable");
+    }
+  }
+
   private hydrate() {
-    if (this.loading || this.hydrated) return;
-    this.loading = true;
-    void database().then((db) => readDraft(db, this.key)).then((stored) => {
+    if (this.loading || this.hydrated) return this.loading;
+    this.loading = database().then((db) => readDraft(db, this.key)).then((stored) => {
       const draft = this.updates.reduce(applyUpdate, stored);
       this.updates = [];
-      this.loading = false;
+      this.loading = undefined;
       this.hydrated = true;
       this.save(stored, draft);
       this.publish({ draft, ready: true, error: null });
     }).catch((error) => {
-      this.loading = false;
+      this.loading = undefined;
       this.publish({ ...this.snapshot, ready: true, error: storageError(error) });
     });
+    return this.loading;
   }
 
   private save(previous: ConversationDraft, draft: ConversationDraft) {
@@ -216,4 +224,8 @@ export function useConversationDraft(key: string) {
   }
   const snapshot = useSyncExternalStore(entry.subscribe, entry.getSnapshot, () => initialSnapshot);
   return { ...snapshot, setDraft: entry.setDraft, clearDraft: entry.clearDraft };
+}
+
+export async function flushConversationDrafts() {
+  await Promise.all(Array.from(entries.values(), (entry) => entry.flush()));
 }

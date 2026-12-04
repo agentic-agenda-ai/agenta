@@ -44,6 +44,7 @@ impl AppState {
             .await
             .with_context(|| format!("create AGENTA_HOME {}", home.display()))?;
         let store = Store::open(&home.join("agenta.db")).await?;
+        load_environment_id(&store).await?;
         let auth_token = write_auth_token(&home).await?;
         let codex_source_home = std::env::var("CODEX_HOME")
             .map(PathBuf::from)
@@ -249,6 +250,10 @@ impl AppState {
         })
     }
 
+    pub async fn environment_id(&self) -> Result<String> {
+        load_environment_id(&self.store).await
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -269,6 +274,22 @@ pub fn find_cli(env: &str, name: &str) -> Option<PathBuf> {
     }
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+async fn load_environment_id(store: &Store) -> Result<String> {
+    // Keep the identity with the database, independently of the listener and token.
+    const SELECT_ID: &str = "SELECT value FROM meta WHERE key = 'environment_id'";
+    if let Some(id) = sqlx::query_scalar(SELECT_ID)
+        .fetch_optional(store.pool())
+        .await?
+    {
+        return Ok(id);
+    }
+    sqlx::query("INSERT OR IGNORE INTO meta (key, value) VALUES ('environment_id', ?)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(store.pool())
+        .await?;
+    Ok(sqlx::query_scalar(SELECT_ID).fetch_one(store.pool()).await?)
 }
 
 pub fn find_lark_cli() -> Option<PathBuf> {
@@ -321,4 +342,26 @@ pub fn agenta_home() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".agenta")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn environment_id_survives_reopening_and_is_database_scoped() {
+        let root = std::env::temp_dir().join(format!("agenta-environment-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let path = root.join("a.db");
+        let store = Store::open(&path).await.unwrap();
+        let id = load_environment_id(&store).await.unwrap();
+        store.pool().close().await;
+        let reopened = Store::open(&path).await.unwrap();
+        let other = Store::open(&root.join("b.db")).await.unwrap();
+        assert_eq!(load_environment_id(&reopened).await.unwrap(), id);
+        assert_ne!(load_environment_id(&other).await.unwrap(), id);
+        reopened.pool().close().await;
+        other.pool().close().await;
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
 }
