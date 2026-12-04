@@ -19,6 +19,9 @@ function actionLabel(action: PendingAction): string {
 }
 
 function outcomeLabel(action: PendingAction): string {
+  if (action.autoAuthorized) {
+    return t(action.status === "failed" ? "自动回复失败" : "群策略已自动授权");
+  }
   if (action.status === "failed") return t("执行失败");
   if (action.action.kind === "askUser") return t("已回答");
   if (action.action.kind === "todoComplete") {

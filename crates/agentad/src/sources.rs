@@ -286,6 +286,16 @@ async fn ingest_into(store: &Store, home: &Path, mut event: SourceEvent) -> Resu
         )?;
         Store::save_todo_on(&mut tx, &todo).await?;
         if start {
+            if let Some((agent, bot)) = owner_bot.filter(|_| group_trigger.is_some()) {
+                agenta_core::lark_results::record_start_on(
+                    &mut tx,
+                    &todo.id,
+                    &agent.id,
+                    bot,
+                    &event.external_id,
+                )
+                .await?;
+            }
             let target = format!("todo:{}", todo.id);
             automation::enqueue_on(
                 &mut tx,
@@ -598,6 +608,7 @@ mod tests {
             chat_id: "oc_1".into(),
             bot_open_id: "ou_bot".into(),
             allow_owner_mention,
+            auto_reply_result: false,
         });
         store.save_agent(&agent).await.unwrap();
     }

@@ -289,6 +289,12 @@ impl Bridge {
             }),
         )?;
         let id = pending.get("id").and_then(Value::as_str).unwrap_or("");
+        if pending["autoAuthorized"] == true {
+            let outcome = pending["result"].as_str().unwrap_or("已进入发件箱");
+            return Ok(format!(
+                "飞书群触发策略已自动授权结果（{id}）。当前投递记录：{outcome}。"
+            ));
+        }
         Ok(format!(
             "已提交审批「{title}」（{id}）。用户批准前不会执行；批准或拒绝后你会收到结果。"
         ))
@@ -690,7 +696,7 @@ fn tools() -> Value {
         },
         {
             "name": "request_approval",
-            "description": "提交 Todo 验收，或请求批准回复飞书、评论 GitHub PR。提交验收时，在 detail 中按 Todo 的完成标准写出实际结果、验证证据和仍有的限制。用户批准后才会完成 Todo 或发送内容。仍需等待外部结果时，安排跟进。",
+            "description": "提交 Todo 验收、回复飞书或评论 GitHub PR。提交验收时，在 detail 中按完成标准写出实际结果、验证证据和限制。飞书群触发 Todo 只在工作结束后用 larkReply 提交最终结果，群策略可能直接授权投递。其他动作由用户批准。仍需等待外部结果时，安排跟进。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

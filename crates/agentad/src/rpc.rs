@@ -98,6 +98,15 @@ async fn dispatch_inner(
         | "group.delete" => Some(state.session_updates.lock().await),
         _ => None,
     };
+    // Agent edits and legacy owner discovery also write the binding. Keep an
+    // older Agent snapshot from restoring a policy the user just disabled.
+    let _lark_binding = match method {
+        "agent.updateBot" | "agent.update" | "agent.delete" | "workspace.add"
+        | "workspace.remove" | "app.reset" | "app.completeOnboarding" => {
+            Some(state.lark_bindings.lock().await)
+        }
+        _ => None,
+    };
     match method {
         "app.health" => Ok(json!({
             "ok": true,
@@ -1548,7 +1557,6 @@ async fn dispatch_inner(
         }
         "agent.updateBot" => {
             let params: UpdateAgentBotParams = parse(params)?;
-            let _binding = state.lark_bindings.lock().await;
             let mut agent = state
                 .store
                 .get_agent(&params.agent_id)

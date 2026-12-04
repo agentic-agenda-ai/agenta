@@ -212,6 +212,8 @@ pub struct LarkGroupTrigger {
     pub bot_open_id: String,
     #[serde(default)]
     pub allow_owner_mention: bool,
+    #[serde(default)]
+    pub auto_reply_result: bool,
 }
 
 #[cfg(test)]
@@ -223,7 +225,9 @@ fn lark_group_trigger_is_opt_in_for_existing_bindings() {
     let mut updated = old;
     updated["groupTrigger"] = serde_json::json!({"chatId": "oc_test", "botOpenId": "ou_bot"});
     let binding: BotBinding = serde_json::from_value(updated).unwrap();
-    assert!(!binding.group_trigger.unwrap().allow_owner_mention);
+    let trigger = binding.group_trigger.unwrap();
+    assert!(!trigger.allow_owner_mention);
+    assert!(!trigger.auto_reply_result);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1280,6 +1284,8 @@ pub struct PendingAction {
     #[ts(optional = nullable)]
     pub completion_snapshot: Option<TodoCompletionSnapshot>,
     pub status: PendingActionStatus,
+    #[serde(default)]
+    pub auto_authorized: bool,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub result: Option<String>,

@@ -62,7 +62,9 @@ export function EditBotModal({
   const lastAutoUrl = useRef<string | null>(null);
 
   const profileName = profile.trim();
-  const groupTrigger = groupTriggers.get(profileName) ?? { chatId: "", botOpenId: "", allowOwnerMention: false };
+  const groupTrigger = groupTriggers.get(profileName) ?? {
+    chatId: "", botOpenId: "", allowOwnerMention: false, autoReplyResult: false,
+  };
   const chatId = groupTrigger.chatId.trim();
   const botOpenId = groupTrigger.botOpenId.trim();
   const hasGroupTrigger = !!(chatId || botOpenId);
@@ -490,6 +492,19 @@ export function EditBotModal({
           />
           {t("允许接收人在触发群 @ 自己")}
         </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={hasGroupTrigger && (groupTrigger.autoReplyResult ?? false)}
+            disabled={!profileName || !chatId || !botOpenId || setupBusy || saving}
+            aria-describedby="bot-auto-reply-result-help"
+            onChange={(event) => changeGroupTrigger({ autoReplyResult: event.currentTarget.checked })}
+          />
+          {t("完成后自动回结果")}
+        </label>
+        <div id="bot-auto-reply-result-help" className="step-sub">
+          {t("开启后，绑定接收人在此群新发起的任务可自动向原话题回复一次最终结果。关闭或重绑后，新提交的结果需要审批。已有审批仍需手动处理。")}
+        </div>
       </details>
     </Modal>
   );
