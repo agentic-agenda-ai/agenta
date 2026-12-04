@@ -346,6 +346,7 @@ export function TodoDetail({
       showCurrentConversation(nextStep.sessionId);
     } else if (nextStep.kind === "attention") {
       setTab("overview");
+      if (nextStep.actionId) focusEvidence(todoActionCardId(nextStep.actionId));
     } else {
       showCurrentConversation(undefined, nextStep.kind === "continue");
     }

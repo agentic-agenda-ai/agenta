@@ -197,6 +197,8 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     // The durable trigger key identifies approval outcomes independently of
     // their address. Only an approval can call back after its Todo closes.
     let approval_outcome = event.key.starts_with("approval:");
+    let question_outcome = event.key.starts_with("question:");
+    let user_response = approval_outcome || question_outcome;
     if !todo.status.is_open() && !approval_outcome {
         return finish(state, event, None, false).await;
     }
@@ -227,6 +229,8 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     };
     let callback = if approval_outcome {
         "审批结果"
+    } else if question_outcome {
+        "问题答复"
     } else if event.key.starts_with("pr:") {
         "PR 状态更新"
     } else {
@@ -238,7 +242,7 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
             && addressed_session.as_ref().is_none_or(|id| s.id == *id)
     });
     if (addressed_session.is_some() && previous.is_none())
-        || (approval_outcome && addressed_session.is_none())
+        || (user_response && addressed_session.is_none())
     {
         return finish(
             state,
@@ -306,7 +310,7 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
         // still receive it (the runtime resumes or restarts). A scheduled
         // follow-up needs the original turn to be intact.
         let deliverable = s.status == SessionStatus::WaitingInput
-            || (approval_outcome && s.status == SessionStatus::Interrupted);
+            || (user_response && s.status == SessionStatus::Interrupted);
         if !deliverable {
             return finish(
                 state,

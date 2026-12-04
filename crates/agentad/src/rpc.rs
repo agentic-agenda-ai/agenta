@@ -53,6 +53,8 @@ pub async fn dispatch(
         | "session.reportProgress"
         | "session.followup"
         | "session.followupCancel"
+        | "session.getTodoContext"
+        | "session.askUser"
         | "delegation.create"
         | "delegation.accept"
         | "pullRequest.link"
@@ -175,6 +177,10 @@ pub async fn dispatch(
             state.broadcast(ServerEvent::RoutineRemoved { id: params.id });
             Ok(json!({"ok":true}))
         }
+        "session.getTodoContext" => {
+            to_value(crate::agent_tools::get_todo_context(state, parse(params)?).await?)
+        }
+        "session.askUser" => to_value(crate::agent_tools::ask_user(state, parse(params)?).await?),
         "session.followup" => {
             let routine =
                 crate::agent_tools::schedule_followup(state, parse(params)?).await?;
@@ -293,6 +299,14 @@ pub async fn dispatch(
         }
         "session.reportProgress" => {
             to_value(crate::agent_tools::report_progress(state, parse(params)?).await?)
+        }
+        "approval.listForTodo" => {
+            let params: ListTodoActionsParams = parse(params)?;
+            to_value(
+                agenta_core::actions::list_for_todo(&state.store, &params.todo_id)
+                    .await
+                    .map_err(internal)?,
+            )
         }
         "approval.request" => {
             let action = crate::agent_tools::request_approval(state, parse(params)?).await?;

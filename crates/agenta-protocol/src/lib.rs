@@ -1104,16 +1104,23 @@ pub struct CancelFollowupParams {
     pub session_id: Id,
 }
 
-/// An external or irreversible write an Agent may not perform alone. The
-/// daemon keeps the pending action in SQLite, so approval survives restarts.
+/// A durable request for user input or approval. The daemon keeps it in
+/// SQLite so the user can process it after a restart.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub enum ApprovalAction {
+    /// A durable question answered through Agenta's UI.
+    AskUser,
     TodoComplete,
-    LarkReply { text: String },
+    LarkReply {
+        text: String,
+    },
     /// The PR is identified by URL so the Agent can copy what it just saw.
-    GithubComment { url: String, body: String },
+    GithubComment {
+        url: String,
+        body: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1198,12 +1205,55 @@ pub struct RequestApprovalParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct ResolveActionParams {
     pub id: Id,
-    /// `approve` or `reject`.
+    /// `approve`, `reject`, or `answer` for an AskUser action.
     pub decision: String,
-    // Only used when rejecting Todo completion.
+    // Todo rejection feedback or an AskUser answer.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub feedback: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct GetTodoContextParams {
+    pub session_id: Id,
+}
+
+/// Only the current task and the session's already-authorized execution address.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TodoContext {
+    pub session_id: Id,
+    pub todo_id: Id,
+    pub title: String,
+    pub description: String,
+    pub done_when: String,
+    pub status: TodoStatus,
+    pub needs_me_reason: Option<String>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub progress: i32,
+    pub updated_at: DateTime<Utc>,
+    pub agent_id: Id,
+    pub group_id: Option<Id>,
+    pub workspace_id: Option<Id>,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct AskUserParams {
+    pub session_id: Id,
+    pub question: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ListTodoActionsParams {
+    pub todo_id: Id,
 }
 
 // ---------------------------------------------------------------------------

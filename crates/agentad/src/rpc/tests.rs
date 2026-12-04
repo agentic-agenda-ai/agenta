@@ -5,6 +5,7 @@ use agenta_runtime::RuntimeManager;
 use tokio::sync::{broadcast, mpsc};
 
 mod always_on;
+mod handoff;
 mod delegation;
 mod delivery;
 mod pr;

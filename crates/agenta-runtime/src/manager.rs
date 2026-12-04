@@ -549,6 +549,8 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
 pub fn agent_tools_hint(is_lead: bool) -> String {
     let mut hint = String::from(
         "Agenta 工具（MCP，服务名 agenta）：\n\
+         - get_todo_context：每次接手或续跑时，读取当前 Todo 的最新目标、完成标准和状态，用户编辑后以工具返回的新值为准。\n\
+         - ask_user：需要用户补充信息或决定时，把明确问题持久保存到「需要我」；用户作答后答案回到原会话。\n\
          - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前 Todo 安排一次自动跟进；到点会唤醒这段对话。同一 Todo 只保留一个跟进，再次调用会替换。\n\
          - cancel_followup：不再需要跟进时取消。\n\
          - remember / recall：把已验证的结论写进长期记忆，或检索此前会话写下的结论。接手 Todo 前先 recall。\n\

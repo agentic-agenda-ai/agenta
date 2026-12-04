@@ -10,13 +10,14 @@ use crate::{
 use agenta_core::actions::APPROVAL_REASON;
 use agenta_core::{actions, automation, memory, routines, service};
 use agenta_protocol::{
-    AcceptDelegationParams, Agent, ApprovalAction, CancelFollowupParams, CheckDelegationsParams,
-    CreateTodoFromSessionParams, CreateTodoParams, DelegateParams, Delegation, DeleteMemoryParams,
-    DeliveryDestination, Group, LinkPullRequestParams, ListMemoriesParams, Memory, MemoryScope,
-    PendingAction, PendingActionStatus, PullRequestLink, PullRequestReview, PullRequestState,
-    RecallParams, RememberParams, ReportProgressParams, RequestApprovalParams, ResolveActionParams,
-    Routine, RpcError, ScheduleFollowupParams, ServerEvent, Session, SourceKind, SourceRef,
-    SteerDelegationParams, Todo, TodoStatus, UpdateTodoParams,
+    AcceptDelegationParams, Agent, ApprovalAction, AskUserParams, CancelFollowupParams,
+    CheckDelegationsParams, CreateTodoFromSessionParams, CreateTodoParams, DelegateParams,
+    Delegation, DeleteMemoryParams, DeliveryDestination, GetTodoContextParams, Group,
+    LinkPullRequestParams, ListMemoriesParams, Memory, MemoryScope, PendingAction,
+    PendingActionStatus, PullRequestLink, PullRequestReview, PullRequestState, RecallParams,
+    RememberParams, ReportProgressParams, RequestApprovalParams, ResolveActionParams, Routine, RpcError,
+    ScheduleFollowupParams, ServerEvent, Session, SourceKind, SourceRef, SteerDelegationParams,
+    Todo, TodoContext, TodoStatus, UpdateTodoParams,
 };
 use chrono::{Duration, Utc};
 use serde_json::json;
@@ -58,6 +59,106 @@ pub(crate) async fn report_progress(
         state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
     }
     Ok(todo)
+}
+
+async fn handoff_scope(state: &AppState, session_id: &str) -> Result<SessionScope, RpcError> {
+    let scope = load_scope(state, session_id).await?;
+    let todo = require_todo(&scope)?;
+    let session = &scope.session;
+    if matches!(
+        session.status,
+        agenta_protocol::SessionStatus::Archived | agenta_protocol::SessionStatus::Completed
+    ) || session.group_id != todo.group_id
+        || (todo.assignee_is_explicit && todo.assignee_agent_id.as_ref() != Some(&session.agent_id))
+        || (!todo.workspace_ids.is_empty()
+            && !session
+                .workspace_id
+                .as_ref()
+                .is_some_and(|id| todo.workspace_ids.contains(id)))
+        || (todo.temporary_workspace && session.workspace_id.is_some())
+    {
+        return Err(conflict("当前会话的任务授权已变更"));
+    }
+    if let Some(group_id) = &session.group_id {
+        let group = state
+            .store
+            .get_group(group_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| conflict("会话小组已移除"))?;
+        if session
+            .workspace_id
+            .as_ref()
+            .is_some_and(|id| !group.allows_workspace(id))
+        {
+            return Err(conflict("小组无权访问会话工作区"));
+        }
+        if let Some(membership_id) = &session.membership_id {
+            let memberships = state.store.list_memberships().await.map_err(internal)?;
+            if !memberships.iter().any(|member| {
+                member.id == *membership_id
+                    && member.agent_id == session.agent_id
+                    && member.group_id == *group_id
+            }) {
+                return Err(conflict("会话成员授权已移除"));
+            }
+        }
+    }
+    Ok(scope)
+}
+
+pub(crate) async fn get_todo_context(
+    state: &AppState,
+    params: GetTodoContextParams,
+) -> Result<TodoContext, RpcError> {
+    let scope = handoff_scope(state, &params.session_id).await?;
+    let todo = require_todo(&scope)?;
+    Ok(TodoContext {
+        session_id: scope.session.id.clone(),
+        todo_id: todo.id.clone(),
+        title: todo.title.clone(),
+        description: todo.description.clone(),
+        done_when: todo.done_when.clone(),
+        status: todo.status,
+        needs_me_reason: todo.needs_me_reason.clone(),
+        due_at: todo.due_at,
+        progress: todo.progress,
+        updated_at: todo.updated_at,
+        agent_id: scope.session.agent_id.clone(),
+        group_id: scope.session.group_id.clone(),
+        workspace_id: scope.session.workspace_id.clone(),
+        cwd: scope.session.worktree_path.clone(),
+    })
+}
+
+pub(crate) async fn ask_user(
+    state: &AppState,
+    params: AskUserParams,
+) -> Result<PendingAction, RpcError> {
+    let scope = handoff_scope(state, &params.session_id).await?;
+    let todo = require_todo(&scope)?;
+    let question = params.question.trim();
+    if question.is_empty() || question.chars().count() > 4000 {
+        return Err(invalid_params("请填写 1 到 4000 个字符的明确问题"));
+    }
+    let action = actions::request(
+        &state.store,
+        &scope.session.id,
+        Some(&todo.id),
+        "Agent 提问",
+        question,
+        &ApprovalAction::AskUser,
+        Utc::now(),
+    )
+    .await
+    .map_err(invalid_params)?;
+    if let Some(todo) = state.store.get_todo(&todo.id).await.map_err(internal)? {
+        state.broadcast(ServerEvent::TodoUpserted { todo });
+    }
+    state.broadcast(ServerEvent::PendingActionUpserted {
+        action: action.clone(),
+    });
+    Ok(action)
 }
 
 pub(crate) async fn schedule_followup(
@@ -203,6 +304,7 @@ pub(crate) async fn delete_memory(
 
 fn validate_action(todo: &Todo, action: &ApprovalAction) -> Result<(), RpcError> {
     match action {
+        ApprovalAction::AskUser => return Err(invalid_params("请使用 ask_user 提问")),
         ApprovalAction::TodoComplete => {
             if !todo.status.is_open() {
                 return Err(conflict("Todo 已经完成或归档"));
@@ -531,7 +633,7 @@ pub(crate) async fn resolve_action(
             }
         })?;
     match action.action.clone() {
-        ApprovalAction::TodoComplete => {
+        ApprovalAction::TodoComplete | ApprovalAction::AskUser => {
             if let Some(todo) = todo {
                 state.broadcast(ServerEvent::TodoUpserted { todo });
             }
@@ -561,11 +663,16 @@ async fn clear_approval_reason(state: &AppState, todo_id: &str, title: &str) {
     if todo.needs_me_reason.as_deref() != Some(expected.as_str()) {
         return;
     }
+    let Ok(pending) = actions::pending_for_todo(&state.store, todo_id).await else {
+        return;
+    };
+    let reason = pending.last().map(actions::pending_reason);
     let Ok(updated) = service::update_todo(
         &state.store,
         UpdateTodoParams {
             id: todo_id.to_string(),
-            clear_needs_me: Some(true),
+            clear_needs_me: Some(reason.is_none()),
+            needs_me_reason: reason,
             ..Default::default()
         },
     )

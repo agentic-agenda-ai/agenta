@@ -132,6 +132,26 @@ impl Bridge {
             .cloned()
             .unwrap_or_else(|| json!({}));
         let text = match name {
+            "get_todo_context" => {
+                check_handoff_args(&args, &[])?;
+                let context = self.rpc(
+                    "session.getTodoContext",
+                    json!({"sessionId": self.session_id}),
+                )?;
+                serde_json::to_string_pretty(&context).unwrap_or_else(|_| context.to_string())
+            }
+            "ask_user" => {
+                check_handoff_args(&args, &["question"])?;
+                let question = string_arg(&args, "question")?;
+                let action = self.rpc(
+                    "session.askUser",
+                    json!({"sessionId": self.session_id, "question": question}),
+                )?;
+                format!(
+                    "问题已保存（{}），用户可在「需要我」作答，答案将回到这段会话。",
+                    action["id"].as_str().unwrap_or_default()
+                )
+            }
             "schedule_followup" => self.schedule_followup(&args)?,
             "cancel_followup" => self.cancel_followup()?,
             "remember" => self.remember(&args)?,
@@ -474,6 +494,19 @@ fn string_arg(args: &Value, key: &str) -> Result<String, RpcFailure> {
         .ok_or_else(|| RpcFailure::Protocol(-32602, format!("missing {key}")))
 }
 
+fn check_handoff_args(args: &Value, allowed: &[&str]) -> Result<(), RpcFailure> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| RpcFailure::Protocol(-32602, "arguments must be an object".into()))?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(RpcFailure::Protocol(
+            -32602,
+            "unexpected argument for session-bound tool".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn read_http(stream: &mut TcpStream) -> io::Result<(u16, Vec<u8>)> {
     parse_http(stream)
 }
@@ -587,6 +620,20 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn tools() -> Value {
     json!([
+        {
+            "name": "get_todo_context",
+            "description": "读取当前会话绑定 Todo 的最新目标、完成标准、状态和已授权执行地址。用户编辑任务后，下个回合调用即可取得新值。",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        },
+        {
+            "name": "ask_user",
+            "description": "向用户提出一个明确问题并持久保存到「需要我」。用户在 UI 作答后，答案回到原会话，重启后仍可处理。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 4000}},
+                "required": ["question"], "additionalProperties": false
+            }
+        },
         {
             "name": "schedule_followup",
             "description": "为当前 Todo 安排一次自动跟进：到点后 Agenta 会唤醒这段对话，让你继续推进。同一会话同一 Todo 只保留一个跟进，再次调用会替换它。适合等待 CI、等对方回复、隔一段时间再检查的场景。",
@@ -748,7 +795,7 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
         for tool in tools {
             assert!(tool.get("name").and_then(Value::as_str).is_some());
             assert!(tool
@@ -783,5 +830,70 @@ mod tests {
             string_arg(&Value::Object(args), "content"),
             Err(RpcFailure::Protocol(-32602, _))
         ));
+    }
+
+    #[test]
+    fn handoff_tools_reject_address_overrides_and_use_the_injected_session() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge {
+            session_id: "bound-session".into(),
+            token: "test".into(),
+            addr: listener.local_addr().unwrap(),
+        };
+        for name in ["get_todo_context", "ask_user"] {
+            for key in ["todo_id", "todoId", "session_id", "sessionId"] {
+                let mut arguments = json!({"question": "Which release?"});
+                if name == "get_todo_context" {
+                    arguments = json!({});
+                }
+                arguments[key] = json!("another-task");
+                assert!(matches!(
+                    bridge.call_tool(json!({"name": name, "arguments": arguments})),
+                    Err(RpcFailure::Protocol(-32602, _))
+                ));
+            }
+        }
+        let server = std::thread::spawn(move || {
+            for method in ["session.getTodoContext", "session.askUser"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(CONNECT_TIMEOUT)).unwrap();
+                let mut reader = Reader::new(&mut stream);
+                let header = String::from_utf8(reader.until(b"\r\n\r\n").unwrap()).unwrap();
+                let length: usize = header
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&reader.exact(length).unwrap()).unwrap();
+                assert_eq!(body["method"], method);
+                assert_eq!(body["params"]["sessionId"], "bound-session");
+                assert!(body["params"].get("todoId").is_none());
+                let result =
+                    json!({"result": {"id": "question-id", "title": "Edited goal"}, "error": null})
+                        .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    result.len(),
+                    result
+                )
+                .unwrap();
+            }
+        });
+        let context = bridge
+            .call_tool(json!({"name": "get_todo_context"}))
+            .ok()
+            .unwrap();
+        assert!(context["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Edited goal"));
+        bridge
+            .call_tool(json!({"name": "ask_user", "arguments": {"question": "Which release?"}}))
+            .ok()
+            .unwrap();
+        server.join().unwrap();
     }
 }
