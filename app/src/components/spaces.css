@@ -117,3 +117,7 @@
   border-top: 1px solid var(--border);
   padding-top: 14px;
 }
+
+.space-followups { border-top: 1px solid var(--border); padding: 10px 0; }
+.space-followups summary { cursor: pointer; font-weight: 600; }
+.space-followups > .space-fields { padding-top: 10px; }
