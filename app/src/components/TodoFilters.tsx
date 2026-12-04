@@ -11,6 +11,7 @@ export function TodoFilters({
   filters,
   scope,
   candidates,
+  resultCount,
   showStatus = true,
   showDue = true,
   sort,
@@ -21,14 +22,17 @@ export function TodoFilters({
   filters: Filters;
   scope: TodoShortcut | null;
   candidates: Todo[];
+  resultCount: number;
   showStatus?: boolean;
   showDue?: boolean;
   sort?: TodoSort;
   onChange: (filters: Filters) => void;
   onSort?: (sort: TodoSort) => void;
 }) {
-  const tags = [...new Set(candidates.flatMap((todo) => todo.tags).filter(Boolean))]
+  const tags = [...new Set([...candidates.flatMap((todo) => todo.tags), filters.tag].filter(Boolean))]
     .sort((a, b) => a.localeCompare(b));
+  const statuses = candidates.some((todo) => todo.status === "archived")
+    ? [...todoStages, "archived" as const] : todoStages;
   const projectNavigation = bootstrap?.projects !== undefined;
   const scopes = [
     {
@@ -49,7 +53,7 @@ export function TodoFilters({
         value={filters.status}
         options={[
           { value: "", label: t("全部阶段") },
-          ...todoStages.map((status) => ({ value: status, label: t(todoStatusLabel[status]) })),
+          ...statuses.map((status) => ({ value: status, label: t(todoStatusLabel[status]) })),
         ]}
         onChange={(status) => onChange({ ...filters, status })}
       /> : null}
@@ -112,6 +116,7 @@ export function TodoFilters({
           <span aria-hidden="true">×</span>
         </button>
       ) : null}
+      <output className="todo-filter-results">{t("个人 Todo：{0} 条", resultCount)}</output>
     </div>
   );
 }

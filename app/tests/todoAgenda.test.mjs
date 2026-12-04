@@ -51,17 +51,45 @@ test("All Todos search finds the ID copied from a group receipt", () => {
   assert(matchesTodoSearch(item, todoSearchTerms(item.id)));
 });
 
+test("PLAN-01 Chinese separators work with full-width words and preserve PR syntax", () => {
+  const item = todo("发布 ＳＤＫ", { tags: ["移动端"], source: { url: "https://example.test/pull/8#checks" } });
+  assert(matchesTodoSearch(item, todoSearchTerms("发布、sdk；移动端，pull/8#checks。")));
+  assert(!matchesTodoSearch(item, todoSearchTerms("发布、桌面端")));
+  assert.deepEqual(todoSearchTerms("、；，。　"), []);
+});
+
+test("PLAN-02 search finds a plan step across existing terms", () => {
+  const item = todo("发布客户端", { plan: [{ title: "收集签名回执" }] });
+  assert(matchesTodoSearch(item, todoSearchTerms("客户端 签名回执")));
+  assert(!matchesTodoSearch(item, todoSearchTerms("客户端 审计回执")));
+});
+
 test("Today includes planned starts on the local day without treating them as deadlines", () => {
   const entries = todayTodos([
-    todo("start", { plannedStartAt: early, dueAt: tomorrow }),
+    todo("start", { plannedStartAt: later, dueAt: tomorrow }),
     todo("future", { plannedStartAt: tomorrow }),
     todo("previous", { status: "in_progress", plannedStartAt: new Date(2026, 11, 3).toISOString() }),
     todo("complete", { status: "done", plannedStartAt: early }),
-    todo("both", { plannedStartAt: early, dueAt: later }),
+    todo("both", { plannedStartAt: later, dueAt: later }),
   ], [], now);
   assert.deepEqual([...entries], [
-    ["start", { bucket: "planned", at: Date.parse(early) }],
+    ["start", { bucket: "planned", at: Date.parse(later) }],
     ["both", { bucket: "today", at: Date.parse(later) }],
+  ]);
+});
+
+test("PLAN-10 a start missed earlier today differs from one due now or already running", () => {
+  const at = now.getTime();
+  assert.deepEqual([...todayTodos([
+    todo("elapsed", { plannedStartAt: early }),
+    todo("exact", { plannedStartAt: now.toISOString() }),
+    todo("started", { status: "in_progress", plannedStartAt: early }),
+    todo("deadline", { plannedStartAt: early, dueAt: now.toISOString() }),
+  ], [], now)], [
+    ["elapsed", { bucket: "missed_start", at: Date.parse(early) }],
+    ["exact", { bucket: "planned", at }],
+    ["started", { bucket: "planned", at: Date.parse(early) }],
+    ["deadline", { bucket: "overdue", at, missedStart: true }],
   ]);
 });
 

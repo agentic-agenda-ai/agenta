@@ -26,6 +26,7 @@ import { AppearanceSettings } from "./InterfaceSettings";
 import StandaloneChat from "./StandaloneChat";
 import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
+import { SearchField } from "./SearchField";
 import { CreateSpaceDialog, SpacesView } from "./SpacesView";
 import type { WorkerResultDraft } from "./SpaceWorkerSettings";
 import type { SpaceSnapshot } from "../protocol/SpaceSnapshot";
@@ -833,7 +834,7 @@ export function MainWindow() {
   }
 
   const detailOpen = Boolean(detailTodo || detailKey);
-  const filtered = search.trim() !== "" || Object.values(filters).some(Boolean);
+  const filtered = todoSearchTerms(search).length > 0 || Object.values(filters).some(Boolean);
   const firstTodo = view === "needs_me" && !filtered && bootstrap.todos.length === 0 && bootstrap.inbox.length === 0;
   const empty = <EmptyState icon="🗂" title={t(filtered ? "没有匹配的 Todo" :
     archiveView ? "还没有归档的 Todo" : todayView ? "今天没有安排、到期或跟进事项" :
@@ -1019,34 +1020,25 @@ export function MainWindow() {
                 {todoView ? (
                   <>
                     <div className="list-toolbar todo-search-row">
-                      <div className="list-search agenda-list-search">
+                      <SearchField className="list-search agenda-list-search" inputRef={searchField}
+                        label={t("搜索 Todo")} clearLabel={t("清除 Todo 搜索")} value={search}
+                        clearOnEscape keyShortcuts="Meta+F Control+F ArrowDown"
+                        onChange={(value) => {
+                          setRetainedApprovalTodo(null);
+                          setSearch(value);
+                        }}
+                        onInputKeyDown={(event) => {
+                          if (event.key !== "ArrowDown" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                          const row = event.currentTarget.closest(".list-pane")
+                            ?.querySelector<HTMLButtonElement>("button.todo-row[data-todo-id]");
+                          if (row) {
+                            event.preventDefault();
+                            row.focus();
+                          }
+                        }}
+                      >
                         <span className="list-search-icon" aria-hidden="true" />
-                        <input
-                          ref={searchField}
-                          value={search}
-                          onChange={(event) => {
-                            setRetainedApprovalTodo(null);
-                            setSearch(event.target.value);
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Escape" && search && !event.nativeEvent.isComposing) {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              setSearch("");
-                              setRetainedApprovalTodo(null);
-                            }
-                          }}
-                          placeholder={t("搜索 Todo")}
-                          aria-label={t("搜索 Todo")}
-                          aria-keyshortcuts="Meta+F Control+F"
-                        />
-                        {search ? <button type="button" aria-label={t("清除 Todo 搜索")}
-                          title={t("清除 Todo 搜索")} onClick={() => {
-                            setSearch("");
-                            setRetainedApprovalTodo(null);
-                            searchField.current?.focus();
-                          }}>×</button> : null}
-                      </div>
+                      </SearchField>
                       {view === "all" ? <TodoLayoutSwitch layout={layout} onChange={setLayout} /> : null}
                     </div>
                     <TodoFilters
@@ -1054,6 +1046,7 @@ export function MainWindow() {
                       filters={filters}
                       scope={scope}
                       candidates={scopedCandidates}
+                      resultCount={todos.length}
                       showStatus={!archiveView}
                       showDue={!agendaView && !archiveView}
                       sort={view === "all" ? sort : undefined}

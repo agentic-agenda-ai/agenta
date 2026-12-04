@@ -795,6 +795,8 @@
   "清理 worktree": "Clean up worktree",
   "清理中…": "Cleaning up…",
   "清除筛选": "Clear filters",
+  "个人 Todo：{0} 条": "Personal Todos: {0}",
+  "其他标签 · {0}": "More tags · {0}",
   "清除搜索": "Clear search",
   "演示数据已载入": "Demo data loaded",
   "点击「新会话」开始对话。": "Choose New session to start a conversation.",
