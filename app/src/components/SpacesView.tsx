@@ -133,7 +133,7 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
   const [tab, setTab] = useState<"todos" | "manage">("todos");
   const [todoId, setTodoId] = useState("");
   const [creating, setCreating] = useState(false);
-  const [invitation, setInvitation] = useState("");
+  const [invitation, setInvitation] = useState<{ url: string; method: string; local: boolean }>();
   const todo = space?.todos.find((item) => item.id === todoId);
   const locked = busy || !online;
 
@@ -187,7 +187,8 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
   function invite(method: "space.invite" | "space.agentInvite", params?: object, onSuccess?: () => void) {
     void run(async () => {
       const { url } = await rpc<{ url: string }>(method, { ...params, spaceId });
-      setInvitation(url);
+      const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname);
+      setInvitation({ url, method, local });
       onSuccess?.();
       await copyTextWithFeedback(url, toast, "邀请链接已复制");
       await read();
@@ -202,6 +203,12 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
             <button className="tab" aria-pressed={tab === "todos"} onClick={() => setTab("todos")}>{t("全部 Todo")}</button>
             <button className="tab" aria-pressed={tab === "manage"} onClick={() => setTab("manage")}>{t("成员、小组和 Agent")}</button>
           </>
+        ) : null}
+        {tab === "manage" && invitation ? (
+          <button className="ghost-button" type="button" disabled={locked}
+            onClick={() => void copyTextWithFeedback(invitation.url, toast, "邀请链接已复制")}>
+            {t("再次复制上次邀请")}
+          </button>
         ) : null}
         <button className="ghost-button space-refresh" disabled={locked} onClick={() => void run(read)}>{t("刷新")}</button>
       </div>
@@ -252,6 +259,7 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
             <h2>{t("成员")}</h2>
             {space.role === "owner" ? <NameForm label="成员显示名" action="邀请并复制链接"
               onCreate={(name, reset) => invite("space.invite", { name }, reset)} /> : null}
+            {invitation?.local && invitation.method === "space.invite" ? <LocalInvitationNote /> : null}
             {space.members.map((member) => (
               <SpaceRow key={member.id} title={member.name}
                 meta={t(member.role === "owner" ? "空间所有者" : "成员") + (member.active ? "" : ` · ${t("已撤销")}`)}>
@@ -265,12 +273,9 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
             <h2>{t("接入的 Agent")}</h2>
             <div className="space-actions">
               <button className="ghost-button" type="button" onClick={() => invite("space.agentInvite")}>{t("复制 Agent 接入邀请")}</button>
-              {invitation ? (
-                <button className="ghost-button" type="button" onClick={() => void copyTextWithFeedback(invitation, toast, "邀请链接已复制")}>
-                  {t("再次复制上次邀请")}
-                </button>
-              ) : null}
+
             </div>
+            {invitation?.local && invitation.method === "space.agentInvite" ? <LocalInvitationNote /> : null}
             {space.agents.map((agent) => (
               <SpaceRow key={agent.id} title={agent.name}
                 meta={[space.members.find((member) => member.id === agent.memberId)?.name, t(runtimeLabel[agent.runtime]),
@@ -293,6 +298,10 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
       ) : null}
     </>
   );
+}
+
+function LocalInvitationNote() {
+  return <p className="settings-row-meta" role="status">{t("此邀请仅在当前设备有效。跨设备邀请需要配置专用 HTTPS 地址。")}</p>;
 }
 
 function SpaceRow({ title, meta, children }: { title: string; meta: string; children?: ReactNode }) {
@@ -339,6 +348,7 @@ function SpaceTodoDetail({ todo, space, disabled, mutate }: {
 }) {
   const [feedback, setFeedback] = useState("");
   const [result, setResult] = useState("");
+  const [criteriaMissing, setCriteriaMissing] = useState(false);
   const [groupId, setGroupId] = useState("");
   const [agentId, setAgentId] = useState("");
   const scope = { todoId: todo.id, version: todo.version };
@@ -371,9 +381,11 @@ function SpaceTodoDetail({ todo, space, disabled, mutate }: {
             const status = action === "in_progress" || action === "in_review" ? action : undefined;
             if (!fields.title) return;
             if (status === "in_review" && !fields.doneWhen) {
+              setCriteriaMissing(true);
               (form.elements.namedItem("doneWhen") as HTMLTextAreaElement).focus();
               return;
             }
+            setCriteriaMissing(false);
             const assigneeId = new FormData(form).get("assignee") || null;
             mutate("space.todoUpdate", {
               ...scope, ...fields, status,
@@ -382,6 +394,7 @@ function SpaceTodoDetail({ todo, space, disabled, mutate }: {
             });
           }}>
             <TodoFields todo={todo} />
+            {criteriaMissing ? <p className="todo-inline-error" role="alert">{t("请填写完成标准")}</p> : null}
             <label>{t("负责人")}
               <select name="assignee" defaultValue={todo.assigneeId ?? ""}>
                 <option value="">{t("未指派")}</option>

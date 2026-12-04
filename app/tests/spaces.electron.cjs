@@ -144,7 +144,8 @@ async function run() {
   await manage();
   await input(owner, "input[aria-label='成员显示名']", "Alex");
   await ownerButton("邀请并复制链接");
-  await find(owner, "[role=status], .toast", "邀请链接已复制");
+  await find(owner, ".toast", "邀请链接已复制");
+  await find(owner, ".space-management [role=status]", "此邀请仅在当前设备有效");
   const invitation = new URL(await page(owner, () => navigator.clipboard.readText()));
   assert.equal(invitation.origin, origin);
   assert.equal(invitation.pathname, "/spaces/" + space.id);
@@ -233,6 +234,7 @@ async function run() {
   await find(owner, ".space-group strong", "Design team");
   await click(owner, ".space-group input[type=checkbox]");
   await ownerButton("保存小组成员");
+  await find(owner, ".space-refresh", "刷新", "input");
   await ownerTodos();
   await ownerTodo("Agent work");
   const group = (await ownerState()).groups.find((entry) => entry.name === "Design team");
@@ -278,7 +280,7 @@ async function finish(code) {
     daemon.kill("SIGTERM");
     await exited;
   }
-  rmSync(profile, { recursive: true, force: true });
+  rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   app.exit(code);
 }
 
