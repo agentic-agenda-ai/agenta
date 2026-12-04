@@ -110,6 +110,11 @@ export function createCaptureDraftStore(
       publish(snapshot.draft, "workspace");
       return true;
     },
+    beginSharedSubmission() {
+      if (snapshot.operation || snapshot.draft.pending || snapshot.draft.unconfirmed) return false;
+      publish(snapshot.draft, "submit");
+      return true;
+    },
     beginSubmission(submission?: CaptureSubmission) {
       const { draft } = snapshot;
       let pending = draft.pending ?? submission;

@@ -8,8 +8,11 @@ function memberInvite(raw: string): URL | undefined {
   const url = new URL(value);
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return;
-  if (url.username || url.password || url.search || !url.hash.slice(1)) return;
-  if (!/^\/spaces\/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(url.pathname)) return;
+  const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+  if (url.username || url.password || !url.hash.slice(1) || !url.pathname.startsWith("/spaces/")) return;
+  if (!uuid.test(url.pathname.slice("/spaces/".length))) return;
+  const query = [...url.searchParams.entries()];
+  if (query.length && (query.length !== 1 || query[0][0] !== "project" || !uuid.test(query[0][1]))) return;
   return url;
 }
 

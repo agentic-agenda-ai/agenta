@@ -1,3 +1,4 @@
+import { SharedQuickCapture, type SharedCaptureTarget } from "./SharedQuickCapture";
 import { projectName } from "../lib/personalProjects";
 import { t } from "../lib/i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -39,6 +40,7 @@ export function QuickCapture({
   onClose,
   onCreated,
   onOpenSessions,
+  onOpenSharedTodo,
 }: {
   standalone?: boolean;
   mode?: "todo" | "capture";
@@ -48,6 +50,7 @@ export function QuickCapture({
   onClose?: () => void;
   onCreated?: (todo: Todo) => void;
   onOpenSessions?: (sessionId?: string) => void;
+  onOpenSharedTodo?: (target: AgentaSharedTodoTarget) => void;
 }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const groups = bootstrap?.groups ?? [];
@@ -61,6 +64,7 @@ export function QuickCapture({
   const busy = operation !== null;
   const awaitingRetry = draft.pending !== null && !draft.editingPending;
   const locked = busy || draft.unconfirmed || awaitingRetry;
+  const [sharing, setSharing] = useState(false);
   const [askedToStart, setAskedToStart] = useState(false);
   const [triage, setTriage] = useState<{ text: string; workspaceId: string | null; suggestion: TriageSuggestion } | null>(null);
   const [showCommands, setShowCommands] = useState(false);
@@ -151,12 +155,19 @@ export function QuickCapture({
       input.setSelectionRange(end, end);
       input.focus();
     }
-    const off = standalone ? window.agenta?.onCaptureFocus?.(() => textarea.current?.focus()) : undefined;
+    const off = standalone ? window.agenta?.onCaptureFocus?.(() => {
+      setSharing(false);
+      textarea.current?.focus();
+    }) : undefined;
     return () => {
       mountedStore.current = null;
       off?.();
     };
   }, [standalone, store]);
+
+  useLayoutEffect(() => {
+    if (!sharing) textarea.current?.focus();
+  }, [sharing]);
 
   useLayoutEffect(() => {
     const position = caretAfterCommand.current;
@@ -170,7 +181,7 @@ export function QuickCapture({
   }, [activeCommandId, text]);
 
   useEffect(() => {
-    if (!title || choosingCommand || triageText.trim().length < 2 || chat || sendToInbox) return;
+    if (sharing || !title || choosingCommand || triageText.trim().length < 2 || chat || sendToInbox) return;
     let cancelled = false;
     const handle = window.setTimeout(async () => {
       try {
@@ -184,7 +195,7 @@ export function QuickCapture({
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [triageText, rpc, chat, sendToInbox, workspaceId, title, choosingCommand]);
+  }, [triageText, rpc, chat, sendToInbox, workspaceId, title, choosingCommand, sharing]);
 
   function close() {
     if (standalone) window.agenta?.closeCapture();
@@ -302,6 +313,31 @@ export function QuickCapture({
     }
   }
 
+  async function saveShared({ spaceId, projectId, spaceName, projectName }: SharedCaptureTarget,
+    fields: { title: string; description: string; doneWhen: string }) {
+    if (!store.beginSharedSubmission()) return;
+    try {
+      const todo = await rpc<{ id: string }>("space.todoCreate", { spaceId, projectId, ...fields });
+      store.clear();
+      const target = { spaceId, projectId, todoId: todo.id, spaceName, projectName };
+      if (standalone) window.agenta?.openSharedTodo?.(target);
+      else if (mountedStore.current === store) onOpenSharedTodo?.(target);
+      if (mountedStore.current === store) {
+        setSharing(false);
+        close();
+      }
+    } catch {
+      // Shared creation has no replay key. Keep the content locked until the user checks the space.
+      store.edit({ unconfirmed: true });
+      if (mountedStore.current === store) {
+        setSharing(false);
+        toast(t("请先在「{0} / {1}」核对是否已保存。", spaceName, projectName), "warning");
+      }
+    } finally {
+      store.release();
+    }
+  }
+
   function updateCaret(input: HTMLTextAreaElement) {
     setCaret(input.selectionStart === input.selectionEnd ? input.selectionEnd : -1);
   }
@@ -346,6 +382,12 @@ export function QuickCapture({
       event.preventDefault();
       if (!event.repeat) void submit(event.metaKey || event.ctrlKey);
     }
+  }
+
+  if (sharing) {
+    return <SharedQuickCapture text={text} doneWhen={draft.doneWhen ?? ""} busy={busy}
+      onText={(text) => store.edit({ text })} onDoneWhen={(doneWhen) => store.edit({ doneWhen })}
+      onBack={() => setSharing(false)} onSave={saveShared} />;
   }
 
   return (
@@ -589,6 +631,10 @@ export function QuickCapture({
           </button>
         )}
         <div className="capture-actions">
+          {!manualTodo && projects && (standalone ? window.agenta?.openSharedTodo : onOpenSharedTodo) ? (
+            <button type="button" className="ghost-button" disabled={locked || !!draft.pending}
+              onClick={() => setSharing(true)}>{t("选择共享项目")}</button>
+          ) : null}
           {!command && !chat && canStart ? (
             <button type="button" className="ghost-button" disabled={!canSubmit} onClick={() => void submit(true)}>
               {t("创建并开始")}
