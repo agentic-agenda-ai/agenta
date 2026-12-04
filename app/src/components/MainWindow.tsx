@@ -629,16 +629,19 @@ export function MainWindow() {
 
   const detailOpen = Boolean(detailTodo || detailKey);
   const filtered = search.trim() !== "" || Object.values(filters).some(Boolean);
+  const firstTodo = view === "needs_me" && !filtered && bootstrap.todos.length === 0 && bootstrap.inbox.length === 0;
   const empty = <EmptyState icon="🗂" title={t(filtered ? "没有匹配的 Todo" :
     archiveView ? "还没有归档的 Todo" : todayView ? "今天没有安排、到期或跟进事项" :
     upcomingView ? "接下来没有安排、到期或跟进事项" :
-      view === "needs_me" ? "暂时没有需要处理的事项" : "还没有 Todo")}
+      view === "needs_me" && !firstTodo ? "暂时没有需要处理的事项" : "还没有 Todo")}
     action={filtered ? <button type="button" className="ghost-button" onClick={() => {
       setFilters(emptyTodoFilters);
       setSearch("");
       setRetainedApprovalTodo(null);
       searchField.current?.focus();
-    }}>{t("清除搜索和筛选")}</button> : undefined} />;
+    }}>{t("清除搜索和筛选")}</button> : firstTodo ? (
+      <button type="button" className="primary-button" onClick={openCapture}>{t("记一条待办")}</button>
+    ) : undefined} />;
 
   const todoRows = layout === "list" || view !== "all" ? (
     <TodoList
