@@ -461,6 +461,346 @@ async fn redirects_changed_scope_and_revoked_leases_cannot_start_local_sessions(
 }
 
 #[tokio::test]
+async fn scoped_followup_reuses_only_the_authorized_project_worker_and_workspace() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut hub, _) = rpc::tests::fixture_with_events().await;
+    hub.port = listener.local_addr().unwrap().port();
+    let router = crate::ws::router(hub.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (worker, runtime_events) = rpc::tests::fixture_with_events().await;
+    let events = tokio::spawn(crate::events::consume(worker.clone(), runtime_events));
+    let mut stream = worker.broadcast_tx.subscribe();
+    let agent = add_agent(&worker).await;
+    let space = call(&hub, "space.create", json!({"name": "Collaboration"})).await;
+    let space_id = &space["id"];
+    let mut jobs = vec![];
+    for name in ["Release", "Maintenance"] {
+        let project = call(
+            &hub,
+            "space.projectCreate",
+            json!({
+                "spaceId": space_id, "name": name,
+            }),
+        )
+        .await;
+        let project_id = project["id"].as_str().unwrap();
+        let todo = call(
+            &hub,
+            "space.todoCreate",
+            json!({
+                "spaceId": space_id, "projectId": project_id, "title": name,
+                "description": "", "doneWhen": "Verified on this project",
+            }),
+        )
+        .await;
+
+        let directory = worker.home.join(name);
+        std::fs::create_dir(&directory).unwrap();
+        let workspace = service::workspace_from_path(directory.to_str().unwrap(), &worker.store)
+            .await
+            .unwrap();
+        worker.store.save_workspace(&workspace).await.unwrap();
+        let invite = call(
+            &hub,
+            "space.agentInvite",
+            json!({
+                "spaceId": space_id, "projectId": project_id,
+            }),
+        )
+        .await;
+        let invitation = transport::invite(invite["url"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            transport::post::<Value>(
+                &invitation.source,
+                "agent-accept",
+                &invitation.token,
+                &json!({"name": "Legacy client", "runtime": "fake"})
+            )
+            .await
+            .unwrap_err(),
+            HubError::Authorization,
+        );
+        let params = json!({
+            "inviteUrl": invite["url"], "projectId": project_id,
+            "agentId": agent.id, "workspaceId": workspace.id,
+        });
+        call(&worker, "spaceWorker.connect", params.clone()).await;
+        assert!(rpc::dispatch(&worker, "spaceWorker.connect", Some(params))
+            .await
+            .is_err());
+        jobs.push((project, todo, workspace));
+    }
+
+    recover(&worker).unwrap();
+    tick(&worker).await.unwrap();
+    let peers = load(&worker).unwrap();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers[0].agent_id, peers[1].agent_id);
+    assert_ne!(peers[0].remote_agent_id, peers[1].remote_agent_id);
+    assert_ne!(peers[0].credential, peers[1].credential);
+    let snapshot = call(&hub, "space.get", json!({"spaceId": space_id})).await;
+    let public = call(&worker, "spaceWorker.list", json!({})).await;
+    for (index, peer) in peers.iter().enumerate() {
+        let project_id = &jobs[index].0["id"];
+        assert_eq!(public[index]["projectId"], *project_id);
+        assert_eq!(public[index]["workspacePath"], jobs[index].2.path);
+        assert_eq!(
+            snapshot["projects"][index + 1]["agentIds"],
+            json!([peer.remote_agent_id])
+        );
+        assert_eq!(snapshot["agents"][index]["projectId"], *project_id);
+        assert_eq!(snapshot["agents"][index]["name"], agent.name);
+        assert_eq!(snapshot["agents"][index]["memberId"], snapshot["actorId"]);
+        assert_eq!(snapshot["agents"][index]["runtime"], "fake");
+    }
+    for (index, (_, todo, _)) in jobs.iter().enumerate() {
+        assert!(rpc::dispatch(
+            &hub,
+            "space.todoScheduleFollowup",
+            Some(json!({
+                "spaceId": space_id, "todoId": todo["id"], "version": 1,
+                "agentId": peers[1 - index].remote_agent_id,
+                "at": Utc::now() + chrono::Duration::minutes(1), "note": "Cross-project",
+            }))
+        )
+        .await
+        .is_err());
+
+        let wrong = json!({
+            "spaceId": space_id, "todoId": todo["id"], "version": 1,
+            "agentId": peers[1 - index].remote_agent_id,
+        });
+        assert!(rpc::dispatch(&hub, "space.todoDispatch", Some(wrong))
+            .await
+            .is_err());
+        call(
+            &hub,
+            "space.todoDispatch",
+            json!({
+                "spaceId": space_id, "todoId": todo["id"], "version": 1,
+                "agentId": peers[index].remote_agent_id,
+            }),
+        )
+        .await;
+    }
+
+    let legacy = call(&hub, "space.agentInvite", json!({"spaceId": space_id})).await;
+    let legacy = transport::invite(legacy["url"].as_str().unwrap()).unwrap();
+    let registration: Accepted = transport::post(
+        &legacy.source,
+        "agent-accept",
+        &legacy.token,
+        &json!({"name": "Legacy", "runtime": "fake"}),
+    )
+    .await
+    .unwrap();
+    let reply: Reply<Option<Claim>> = transport::post(
+        &legacy.source,
+        "worker",
+        &registration.credential,
+        &json!({"operation": "claim"}),
+    )
+    .await
+    .unwrap();
+    assert!(reply.result.is_none());
+    assert_eq!(
+        peers[0]
+            .request::<Value>(json!({"operation": "claim"}))
+            .await
+            .unwrap_err(),
+        HubError::Authorization,
+    );
+
+    tick(&worker).await.unwrap();
+    let peers = load(&worker).unwrap();
+    let (release, maintenance) = (&peers[0], &peers[1]);
+    assert_eq!(release.active().unwrap().view.title, "Release");
+    assert_eq!(maintenance.active().unwrap().view.title, "Maintenance");
+    let forged = Claim {
+        run_id: "foreign-run".into(),
+        lease_id: "foreign-lease".into(),
+        project_id: release.project_id.clone(),
+        todo_id: None,
+        followup_note: None,
+        resume_run_id: None,
+        title: "Wrong project".into(),
+        description: String::new(),
+        done_when: String::new(),
+    };
+    let mut candidate = load(&worker).unwrap().remove(1);
+    assert!(receive_claim(&mut candidate, forged, true).is_err());
+    assert_eq!(candidate.active().unwrap().view.title, "Maintenance");
+
+    call(
+        &hub,
+        "space.agentRevoke",
+        json!({
+            "spaceId": space_id, "agentId": release.remote_agent_id,
+        }),
+    )
+    .await;
+    let release_run = release.active().unwrap();
+    assert!(rpc::dispatch(
+        &worker,
+        "spaceWorker.respond",
+        Some(json!({
+            "connectionId": release.id, "runId": release_run.view.run_id, "accept": true,
+        }))
+    )
+    .await
+    .is_err());
+    let run_id = &maintenance.active().unwrap().view.run_id;
+    let started = call(
+        &worker,
+        "spaceWorker.respond",
+        json!({
+            "connectionId": maintenance.id, "runId": run_id, "accept": true,
+        }),
+    )
+    .await;
+    let session_id = started["sessionId"].as_str().unwrap();
+    let session = worker.store.get_session(session_id).await.unwrap().unwrap();
+    assert_eq!(session.workspace_id.as_ref(), Some(&jobs[1].2.id));
+    let expected_cwd = std::fs::canonicalize(&jobs[1].2.path).unwrap();
+    assert_eq!(
+        session.worktree_path.as_deref().map(Path::new),
+        Some(expected_cwd.as_path())
+    );
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let ServerEvent::SessionEvent { event } = stream.recv().await.unwrap() {
+                if event.session_id == session_id && event.kind == SessionEventKind::TurnCompleted {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    tick(&worker).await.unwrap();
+    call(
+        &worker,
+        "spaceWorker.publish",
+        json!({
+            "connectionId": maintenance.id, "runId": run_id, "result": "Verified on Maintenance",
+        }),
+    )
+    .await;
+    tick(&worker).await.unwrap();
+    let snapshot = call(&hub, "space.get", json!({"spaceId": space_id})).await;
+    assert_eq!(snapshot["projects"][1]["agentIds"], json!([]));
+    assert_eq!(
+        snapshot["projects"][2]["agentIds"],
+        json!([maintenance.remote_agent_id])
+    );
+    assert_eq!(snapshot["runs"][0]["status"], "failed");
+    assert_eq!(snapshot["todos"][1]["submittedReviewPolicy"], "assignee");
+    let at = Utc::now() + chrono::Duration::seconds(5);
+    let mut plan = json!({
+        "spaceId": space_id, "todoId": jobs[1].1["id"], "version": snapshot["todos"][1]["version"],
+        "agentId": release.remote_agent_id, "at": at, "note": "Review one more CI case",
+    });
+    assert!(
+        rpc::dispatch(&hub, "space.todoScheduleFollowup", Some(plan.clone()))
+            .await
+            .is_err()
+    );
+    plan["agentId"] = json!(maintenance.remote_agent_id);
+    let plan = call(&hub, "space.todoScheduleFollowup", plan).await;
+    assert_eq!(plan["projectId"], jobs[1].0["id"]);
+    assert!(!plan.to_string().contains(&jobs[1].2.path));
+
+    use agenta_core::{automation, spaces::deliver_followup};
+    let event = automation::claim(&hub.store, at).await.unwrap().unwrap();
+    deliver_followup(&hub.store, &event, at).await.unwrap();
+    let waiting = call(&hub, "space.get", json!({"spaceId": space_id})).await;
+    assert_eq!(waiting["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(waiting["followups"][0]["status"], "waiting");
+    assert!(waiting["followups"][0]["problem"]
+        .as_str()
+        .unwrap()
+        .contains("验收"));
+    call(&hub, "space.todoReview", json!({
+        "spaceId": space_id, "todoId": jobs[1].1["id"], "version": snapshot["todos"][1]["version"],
+        "decision": "changes", "feedback": "Review one more case",
+    })).await;
+    let retry_at = at + chrono::Duration::seconds(15);
+    let event = automation::claim(&hub.store, retry_at)
+        .await
+        .unwrap()
+        .unwrap();
+    deliver_followup(&hub.store, &event, retry_at)
+        .await
+        .unwrap();
+    deliver_followup(&hub.store, &event, retry_at)
+        .await
+        .unwrap();
+    let dispatched = call(&hub, "space.get", json!({"spaceId": space_id})).await;
+    let resumed_run = &dispatched["runs"][2]["id"];
+    assert_eq!(dispatched["runs"].as_array().unwrap().len(), 3);
+    assert!(dispatched["runs"][2].get("groupId").is_none());
+    assert_eq!(dispatched["followups"][0]["runId"], *resumed_run);
+    tick(&worker).await.unwrap();
+    let public = call(&worker, "spaceWorker.list", json!({})).await;
+    assert_eq!(public[0]["status"], "revoked");
+    assert_eq!(public[0]["run"]["status"], "lease_lost");
+    assert_eq!(public[1]["run"]["status"], "pending");
+    assert_eq!(public[1]["run"]["runId"], *resumed_run);
+    assert_eq!(public[1]["run"]["followupNote"], "Review one more CI case");
+    assert!(public[1]["run"]["sessionId"].is_null());
+    assert_eq!(
+        load(&worker).unwrap()[1]
+            .active()
+            .unwrap()
+            .resume_run_id
+            .as_ref(),
+        Some(run_id)
+    );
+
+    let resumed = call(
+        &worker,
+        "spaceWorker.respond",
+        json!({
+            "connectionId": maintenance.id, "runId": resumed_run, "accept": true,
+        }),
+    )
+    .await;
+    assert_eq!(resumed["sessionId"], session_id);
+    completed(&mut stream, session_id).await;
+    tick(&worker).await.unwrap();
+    let ready = call(&worker, "spaceWorker.list", json!({})).await;
+    assert_eq!(ready[1]["run"]["status"], "ready");
+    assert!(ready[1]["run"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("Review one more CI case"));
+    let snapshot = call(&hub, "space.get", json!({"spaceId": space_id})).await;
+    assert_eq!(snapshot["todos"][1]["status"], "in_progress");
+    call(
+        &worker,
+        "spaceWorker.publish",
+        json!({
+            "connectionId": maintenance.id, "runId": resumed_run, "result": "New CI case verified",
+        }),
+    )
+    .await;
+    tick(&worker).await.unwrap();
+    let snapshot = call(&hub, "space.get", json!({"spaceId": space_id})).await;
+    assert_eq!(snapshot["todos"][1]["status"], "in_review");
+    assert_eq!(snapshot["todos"][1]["result"], "New CI case verified");
+    assert_eq!(worker.store.list_sessions().await.unwrap().len(), 1);
+
+    events.abort();
+    server.abort();
+    worker.runtime_manager.stop_all().await;
+    for state in [hub, worker] {
+        state.store.pool().close().await;
+        std::fs::remove_dir_all(&state.home).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn followup_requires_confirmation_and_only_offers_the_new_turn_for_publication() {
     let (base, hub, server) = mock_hub().await;
     let (state, runtime_events) = rpc::tests::fixture_with_events().await;

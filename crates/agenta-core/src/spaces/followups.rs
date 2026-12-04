@@ -11,12 +11,14 @@ const MAX_LATE: TimeDelta = TimeDelta::days(7);
 pub(super) struct Plan {
     public: SpaceFollowup,
     actor_id: Id,
-    scope: Scope,
+    legacy_group_id: Option<Id>,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
 struct Scope {
-    group_id: Id,
+    project_id: Id,
+    agent_id: Id,
+    legacy_group_id: Option<Id>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,22 +55,26 @@ impl Space {
             .collect()
     }
 
-    fn followup_scope(&self, _todo: &SpaceTodo, agent: &str) -> Result<Scope> {
-        ensure!(
-            self.agents.iter().any(|entry| {
-                entry.public.id == agent
-                    && entry.public.active
-                    && self.active_member(&entry.public.member_id)
-            }),
-            "Agent 已撤销或不属于此空间"
-        );
-        let group = self
-            .groups
+    fn followup_scope(&self, todo: &SpaceTodo, agent_id: &str) -> Result<Scope> {
+        let project = self.project(self.todo_project_id(todo))?;
+        let agent = self
+            .agents
             .iter()
-            .find(|group| group.agent_ids.iter().any(|id| id == agent))
-            .context("Agent 未获执行授权")?;
+            .find(|entry| entry.public.id == agent_id)
+            .context("Agent 不属于此空间")?;
+        self.check_dispatch_scope(project, &agent.public, None)?;
+        let legacy_group_id = if agent.public.project_id.is_none() {
+            self.groups
+                .iter()
+                .find(|group| group.agent_ids.contains(&agent.public.id))
+                .map(|group| group.id.clone())
+        } else {
+            None
+        };
         Ok(Scope {
-            group_id: group.id.clone(),
+            project_id: project.id.clone(),
+            agent_id: agent.public.id.clone(),
+            legacy_group_id,
         })
     }
 
@@ -98,7 +104,8 @@ impl Space {
         let plan = SpaceFollowup {
             id: new_id(),
             todo_id: todo.id.clone(),
-            agent_id,
+            agent_id: scope.agent_id,
+            project_id: scope.project_id,
             at,
             note,
             status: Scheduled,
@@ -112,7 +119,10 @@ impl Space {
         automation::enqueue_at_on(
             conn,
             &event_key(&plan.id),
-            &format!("space:{}:todo:{}", self.summary.id, plan.todo_id),
+            &format!(
+                "space:{}:project:{}:todo:{}",
+                self.summary.id, plan.project_id, plan.todo_id
+            ),
             FOLLOWUP_EVENT,
             &json!(Trigger {
                 space_id: self.summary.id.clone(),
@@ -126,7 +136,7 @@ impl Space {
         self.followups.push(Plan {
             public: plan.clone(),
             actor_id: actor.into(),
-            scope,
+            legacy_group_id: scope.legacy_group_id,
         });
         Ok(Reply::Value(json!(plan)))
     }
@@ -210,7 +220,12 @@ impl Space {
         let todo = &self.todos[index];
         ensure!(todo.status != Done, "原 Todo 已完成");
         ensure!(
-            self.followup_scope(todo, &plan.public.agent_id)? == plan.scope,
+            self.followup_scope(todo, &plan.public.agent_id)?
+                == (Scope {
+                    project_id: plan.public.project_id.clone(),
+                    agent_id: plan.public.agent_id.clone(),
+                    legacy_group_id: plan.legacy_group_id.clone(),
+                }),
             "原执行授权已变更"
         );
         ensure!(!todo.done_when.trim().is_empty(), "原 Todo 缺少完成标准");
@@ -297,16 +312,16 @@ pub async fn deliver_followup(store: &Store, event: &Event, now: DateTime<Utc>) 
                 return Ok(());
             }
             debug_assert!(matches!(space.todos[todo_index].status, Open | InProgress));
-            let run = space.dispatch_followup(
-                todo_index,
-                &actor,
-                plan.scope.group_id.clone(),
-                plan.public.agent_id.clone(),
-                plan.public.note.clone(),
-                now,
-            )?;
-            space
-                .record(&mut tx, &actor, "space.todoDispatch", &run, now)
+            let run = space
+                .dispatch_followup(
+                    &mut tx,
+                    &actor,
+                    todo_index,
+                    plan.legacy_group_id.clone(),
+                    plan.public.agent_id.clone(),
+                    plan.public.note.clone(),
+                    now,
+                )
                 .await?;
             (Dispatched, None, Some(run.id))
         }
@@ -335,7 +350,7 @@ mod tests {
 
     async fn fixture() -> (Store, std::path::PathBuf, Id, Id, Id, Id, String) {
         let (store, path, space) = setup().await;
-        let invite = owner(&store, &space, AgentInvite {}).await;
+        let invite = owner(&store, &space, AgentInvite { project_id: None }).await;
         let registration = redeem(
             &store,
             &space,
@@ -343,6 +358,7 @@ mod tests {
             Redemption::Agent(SpaceAgentAccept {
                 name: "worker".into(),
                 runtime: RuntimeKind::Fake,
+                project_id: None,
             }),
         )
         .await
@@ -373,6 +389,7 @@ mod tests {
                 title: "Follow up".into(),
                 description: "Inspect".into(),
                 done_when: "Record observations".into(),
+                project_id: None,
             },
         )
         .await;
@@ -439,6 +456,7 @@ mod tests {
             &token,
             SpaceWorkerOperation::Claim {
                 deferred_start: Some(true),
+                project_id: None,
                 followups: Some(true),
             },
         )
@@ -467,6 +485,7 @@ mod tests {
             &token,
             SpaceWorkerOperation::Claim {
                 deferred_start: Some(true),
+                project_id: None,
                 followups: None,
             }
         )
@@ -479,6 +498,7 @@ mod tests {
             &token,
             SpaceWorkerOperation::Claim {
                 deferred_start: Some(true),
+                project_id: None,
                 followups: Some(true),
             },
         )
@@ -582,6 +602,119 @@ mod tests {
         assert_eq!(view["followups"][1]["status"], "cancelled");
         assert_eq!(view["followups"][2]["status"], "failed");
         assert_eq!(view["runs"], json!([]));
+        store.pool().close().await;
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[tokio::test]
+    async fn completion_and_revoked_initiator_invalidate_their_followups() {
+        let (store, path, space, todo, _, agent, token) = fixture().await;
+        let at = Utc::now() + TimeDelta::seconds(5);
+        owner(&store, &space, schedule(&todo, &agent, at)).await;
+        owner(
+            &store,
+            &space,
+            TodoUpdate {
+                todo_id: todo.clone(),
+                version: 1,
+                title: None,
+                description: None,
+                done_when: None,
+                status: Some(Done),
+                assignee_id: None,
+                result: None,
+            },
+        )
+        .await;
+        let view = owner(&store, &space, Get {}).await;
+        assert_eq!(view["followups"][0]["status"], "cancelled");
+        assert!(automation::claim(&store, at).await.unwrap().is_none());
+
+        let invite = owner(
+            &store,
+            &space,
+            SpaceOperation::Invite {
+                name: "planner".into(),
+                project_id: None,
+            },
+        )
+        .await;
+        let member = redeem(&store, &space, invite.as_str().unwrap(), Redemption::Member)
+            .await
+            .unwrap();
+        let member_access = || Access::Member(&member.credential);
+        let Reply::Value(view) = operate(&store, &space, member_access(), Get {})
+            .await
+            .unwrap()
+        else {
+            panic!("expected snapshot");
+        };
+        let member_id = view["actorId"].as_str().unwrap().to_owned();
+        let todo = owner(
+            &store,
+            &space,
+            TodoCreate {
+                title: "Member's plan".into(),
+                description: String::new(),
+                done_when: "Verified".into(),
+                project_id: None,
+            },
+        )
+        .await;
+        operate(
+            &store,
+            &space,
+            member_access(),
+            schedule(todo["id"].as_str().unwrap(), &agent, at),
+        )
+        .await
+        .unwrap();
+        worker(
+            &store,
+            &space,
+            &token,
+            SpaceWorkerOperation::Claim {
+                deferred_start: Some(true),
+                project_id: None,
+                followups: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        let event = automation::claim(&store, at).await.unwrap().unwrap();
+        deliver_followup(&store, &event, at).await.unwrap();
+        let claim = worker(
+            &store,
+            &space,
+            &token,
+            SpaceWorkerOperation::Claim {
+                deferred_start: Some(true),
+                project_id: None,
+                followups: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(claim["runId"].is_string());
+        owner(&store, &space, MemberRevoke { member_id }).await;
+        assert!(worker(
+            &store,
+            &space,
+            &token,
+            SpaceWorkerOperation::Heartbeat {
+                run_id: claim["runId"].as_str().map(str::to_owned),
+                lease_id: claim["leaseId"].as_str().map(str::to_owned),
+                started: Some(true),
+            }
+        )
+        .await
+        .is_err());
+        let view = owner(&store, &space, Get {}).await;
+        assert_eq!(view["followups"][1]["status"], "failed");
+        assert!(view["followups"][1]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("发起人"));
+        assert_eq!(view["agents"][0]["active"], true);
         store.pool().close().await;
         std::fs::remove_dir_all(path).unwrap();
     }

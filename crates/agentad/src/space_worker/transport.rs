@@ -9,6 +9,7 @@ const RESPONSE_LIMIT: u64 = 128 * 1024;
 pub(super) struct Invite {
     pub source: Url,
     pub token: String,
+    pub project_id: Option<String>,
 }
 
 pub(super) fn bearer(value: &str) -> bool {
@@ -38,7 +39,6 @@ pub(super) fn invite(value: &str) -> Option<Invite> {
     if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.query().is_some()
     {
         return None;
     }
@@ -65,9 +65,20 @@ pub(super) fn invite(value: &str) -> Option<Invite> {
         return None;
     }
     let path = format!("/spaces/{space}");
+    let project_id = if let Some(query) = url.query() {
+        let project = query.strip_prefix("project=")?;
+        Some(uuid::Uuid::parse_str(project).ok()?.to_string())
+    } else {
+        None
+    };
     url.set_path(&path);
+    url.set_query(None);
     url.set_fragment(None);
-    Some(Invite { source: url, token })
+    Some(Invite {
+        source: url,
+        token,
+        project_id,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

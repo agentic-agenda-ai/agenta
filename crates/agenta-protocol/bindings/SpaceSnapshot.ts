@@ -3,8 +3,9 @@ import type { SpaceAgent } from "./SpaceAgent";
 import type { SpaceFollowup } from "./SpaceFollowup";
 import type { SpaceGroup } from "./SpaceGroup";
 import type { SpaceMember } from "./SpaceMember";
+import type { SpaceProject } from "./SpaceProject";
 import type { SpaceRole } from "./SpaceRole";
 import type { SpaceRun } from "./SpaceRun";
 import type { SpaceTodo } from "./SpaceTodo";
 
-export type SpaceSnapshot = { id: string, name: string, role: SpaceRole, actorId: string, members: Array<SpaceMember>, todos: Array<SpaceTodo>, groups: Array<SpaceGroup>, agents: Array<SpaceAgent>, runs: Array<SpaceRun>, followups: Array<SpaceFollowup>, };
+export type SpaceSnapshot = { id: string, name: string, role: SpaceRole, actorId: string, defaultProjectId: string, projects: Array<SpaceProject>, members: Array<SpaceMember>, todos: Array<SpaceTodo>, groups: Array<SpaceGroup>, agents: Array<SpaceAgent>, runs: Array<SpaceRun>, followups: Array<SpaceFollowup>, };

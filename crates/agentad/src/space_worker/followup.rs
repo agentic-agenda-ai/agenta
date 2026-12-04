@@ -6,11 +6,15 @@ pub(super) struct Published {
     session_id: String,
     todo_id: String,
     scope: Option<Scope>,
+    project_id: Option<String>,
+    grant_id: Option<String>,
 }
 
 pub(super) fn remember_published(
     published: &mut HashMap<String, Published>,
     scope: &Option<Scope>,
+    project_id: &Option<String>,
+    grant_id: &str,
     run: &Assignment,
 ) {
     if let (Some(session_id), Some(todo_id)) = (&run.view.session_id, &run.todo_id) {
@@ -22,6 +26,8 @@ pub(super) fn remember_published(
                 session_id: session_id.clone(),
                 todo_id: todo_id.clone(),
                 scope: scope.clone(),
+                project_id: project_id.clone(),
+                grant_id: Some(grant_id.into()),
             },
         );
     }
@@ -45,6 +51,8 @@ pub(super) async fn original_session(
             run.view.followup_note.is_some()
                 && run.todo_id.as_ref() == Some(&receipt.todo_id)
                 && receipt.scope == peer.scope
+                && receipt.project_id == peer.project_id
+                && receipt.grant_id.as_deref() == Some(peer.remote_agent_id.as_str())
                 && is_shared_session(&receipt.session_id)
         })
         .ok_or_else(unavailable)?;

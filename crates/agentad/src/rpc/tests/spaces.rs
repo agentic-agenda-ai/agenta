@@ -99,6 +99,13 @@ async fn register(app: &Router, path: &str, member_token: &str, name: &str) -> (
     )
 }
 
+async fn require_two_person_review(app: &Router, space: &str) {
+    let snapshot = owner(app, "space.get", json!({"spaceId": space})).await;
+    owner(app, "space.projectUpdate", json!({
+        "spaceId": space, "projectId": snapshot["defaultProjectId"], "reviewPolicy": "two_person",
+    })).await;
+}
+
 #[tokio::test]
 async fn spaces_http_isolates_credentials_private_todos_and_other_spaces() {
     let state = fixture().await;
@@ -222,6 +229,7 @@ async fn spaces_member_updates_and_reviews_require_current_versions_and_distinct
     let app = crate::ws::router(state.clone());
     let space = owner(&app, "space.create", json!({"name": "Shared"})).await;
     let space = string(&space, "id");
+    require_two_person_review(&app, space).await;
     let (path, alex) = join(&app, space, "Alex").await;
     let (_, jo) = join(&app, space, "Jo").await;
     let (status, todo) = member(
@@ -327,6 +335,7 @@ async fn spaces_workers_run_only_their_leases_and_keep_obsolete_results_in_histo
     let app = crate::ws::router(state.clone());
     let space = owner(&app, "space.create", json!({"name": "Workers"})).await;
     let space = string(&space, "id");
+    require_two_person_review(&app, space).await;
     let other = owner(&app, "space.create", json!({"name": "Other"})).await;
     let (path, alex) = join(&app, space, "Alex").await;
     let (_, jo) = join(&app, space, "Jo").await;
@@ -731,5 +740,189 @@ async fn spaces_workers_run_only_their_leases_and_keep_obsolete_results_in_histo
     assert_eq!(snapshot["groups"][0]["agentIds"], json!([replacement]));
     assert_eq!(snapshot["agents"][0]["active"], false);
     assert_eq!(snapshot["agents"][0]["online"], false);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn project_invites_preserve_space_membership_and_review_recovers_revoked_assignee() {
+    let state = fixture().await;
+    let app = crate::ws::router(state.clone());
+    let space = owner(&app, "space.create", json!({"name": "Shared"})).await;
+    let space = string(&space, "id");
+    let view = owner(&app, "space.get", json!({"spaceId": space})).await;
+    assert_eq!(
+        view["projects"],
+        json!([{
+            "id": view["defaultProjectId"], "name": "共享待办",
+            "reviewPolicy": "assignee", "agentIds": [],
+        }])
+    );
+    let default_todo = owner(
+        &app,
+        "space.todoCreate",
+        json!({
+            "spaceId": space, "title": "Manual", "description": "", "doneWhen": "Checked",
+        }),
+    )
+    .await;
+    assert_eq!(default_todo["projectId"], view["defaultProjectId"]);
+    assert_eq!(default_todo["assigneeId"], view["actorId"]);
+    let done = owner(
+        &app,
+        "space.todoUpdate",
+        json!({
+            "spaceId": space, "todoId": default_todo["id"], "version": 1,
+            "status": "done", "result": "Checked",
+        }),
+    )
+    .await;
+    assert_eq!(done["status"], "done");
+
+    let project = owner(
+        &app,
+        "space.projectCreate",
+        json!({"spaceId": space, "name": "Release"}),
+    )
+    .await;
+    let project_id = string(&project, "id");
+    let link = invite(
+        &owner(
+            &app,
+            "space.invite",
+            json!({
+                "spaceId": space, "name": "Invited", "projectId": project_id,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(link.query(), Some(format!("project={project_id}").as_str()));
+    let path = link.path();
+    let (status, joined) = post(
+        &app,
+        &format!("{path}/join"),
+        link.fragment().unwrap(),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let invited = string(&joined, "credential");
+    let (_, member_view) = member(&app, path, invited, "space.get", json!({})).await;
+    assert_eq!(
+        member_view["result"]["projects"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(member_view["result"]["todos"][0]["id"], default_todo["id"]);
+    assert_eq!(
+        member(
+            &app,
+            path,
+            invited,
+            "space.projectUpdate",
+            json!({
+                "projectId": project_id, "name": "Forbidden",
+            })
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    for method in ["space.todoCreate", "space.agentInvite"] {
+        let params = if method == "space.todoCreate" {
+            json!({"projectId": "foreign", "title": "X", "description": "", "doneWhen": ""})
+        } else {
+            json!({"projectId": "foreign"})
+        };
+        assert_eq!(
+            member(&app, path, invited, method, params).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    let (status, created) = member(
+        &app,
+        path,
+        invited,
+        "space.todoCreate",
+        json!({
+            "projectId": project_id, "title": "Pending", "description": "", "doneWhen": "Checked",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let todo = &created["result"];
+    assert_eq!(todo["assigneeId"], member_view["result"]["actorId"]);
+    let id = &todo["id"];
+    let (status, submitted) = member(
+        &app,
+        path,
+        invited,
+        "space.todoUpdate",
+        json!({
+            "todoId": id, "version": 1, "status": "in_review", "result": "Review evidence",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(submitted["result"]["submittedReviewPolicy"], "assignee");
+
+    let updated = owner(&app, "space.projectUpdate", json!({
+        "spaceId": space, "projectId": project_id, "name": "Renamed", "reviewPolicy": "two_person",
+    })).await;
+    assert_eq!(updated["name"], "Renamed");
+    let (path, other) = join(&app, space, "Reviewer").await;
+    let (_, other_view) = member(&app, &path, &other, "space.get", json!({})).await;
+    let other_id = &other_view["result"]["actorId"];
+    let review = json!({"todoId": id, "version": 2, "decision": "approve"});
+    assert_eq!(
+        member(&app, &path, &other, "space.todoReview", review.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    owner(
+        &app,
+        "space.memberRevoke",
+        json!({
+            "spaceId": space, "memberId": member_view["result"]["actorId"],
+        }),
+    )
+    .await;
+    assert_eq!(
+        member(&app, &path, invited, "space.todoReview", review.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        member(&app, &path, &other, "space.todoReview", review)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let (status, recovered) = member(
+        &app,
+        &path,
+        &other,
+        "space.todoUpdate",
+        json!({
+            "todoId": id, "version": 2, "assigneeId": other_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["result"]["status"], "in_review");
+    assert_eq!(recovered["result"]["result"], "Review evidence");
+    assert_eq!(recovered["result"]["submittedReviewPolicy"], "assignee");
+    let (status, approved) = member(
+        &app,
+        &path,
+        &other,
+        "space.todoReview",
+        json!({
+            "todoId": id, "version": 3, "decision": "approve",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["result"]["status"], "done");
     cleanup(state).await;
 }
