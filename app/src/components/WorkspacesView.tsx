@@ -11,6 +11,7 @@ function workspaceKind(workspace: Workspace) {
 
 export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: string }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
+  const projectNavigation = bootstrap?.projects !== undefined;
   const workspaces = bootstrap?.workspaces ?? [];
   const [selectedId, setSelectedId] = useState(initialWorkspaceId);
   const [saving, setSaving] = useState(false);
@@ -57,15 +58,15 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
 
   return (
     <SettingsPage
-      title={t("工作区")}
+      title={t(projectNavigation ? "执行目录" : "工作区")}
       subtitle={t("管理 Git 仓库和普通目录。")}
       action={window.agenta?.pickDirectory && (
-        <button className="primary-button" type="button" disabled={saving} onClick={() => void addWorkspace()}>{t("＋ 添加工作区")}</button>
+        <button className="primary-button" type="button" disabled={saving} onClick={() => void addWorkspace()}>{t(projectNavigation ? "添加执行目录" : "＋ 添加工作区")}</button>
       )}
     >
       {selected ? (
         <SettingsEntityPanel
-          listLabel={t("工作区列表")}
+          listLabel={t(projectNavigation ? "执行目录列表" : "工作区列表")}
           items={workspaces.map((workspace) => ({
             id: workspace.id,
             name: workspace.name,
@@ -79,7 +80,7 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
           action={window.agenta?.openPath ? (
             <button className="ghost-button" type="button" onClick={() => void window.agenta?.openPath?.(selected.path)}>{t("打开目录")}</button>
           ) : null}
-          footer={<button className="settings-entity-delete" type="button" disabled={saving} onClick={() => void removeWorkspace(selected)}>{t("移除工作区")}</button>}
+          footer={<button className="settings-entity-delete" type="button" disabled={saving} onClick={() => void removeWorkspace(selected)}>{t(projectNavigation ? "移除执行目录" : "移除工作区")}</button>}
         >
           <div className="settings-entity-block">
             <dl className="settings-data">
@@ -89,7 +90,7 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
               {selected.gitRemote ? <><dt>{t("Git 远端")}</dt><dd>{selected.gitRemote}</dd></> : null}
             </dl>
           </div>
-          <div className="settings-entity-block setting-choice-row">
+          {!projectNavigation ? <div className="settings-entity-block setting-choice-row">
             <div className="setting-copy">
               <label htmlFor="workspace-default-group">{t("默认小组")}</label>
               <p id="workspace-default-group-help">{t("在这个工作区新建 Todo 时，会预选这个小组。")}</p>
@@ -108,11 +109,12 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
               ]}
               onChange={(nextGroupId) => void setDefaultGroup(selected.id, nextGroupId)}
             />
-          </div>
+          </div> : null}
         </SettingsEntityPanel>
       ) : (
         <div className="settings-panel">
-          <p className="settings-empty">{t("还没有工作区。添加 Git 仓库或普通目录后，即可把 Todo 关联到该工作区。")}</p>
+          <p className="settings-empty">{t(projectNavigation ? "还没有执行目录。添加 Git 仓库或普通目录后，即可在项目设置中使用。"
+            : "还没有工作区。添加 Git 仓库或普通目录后，即可把 Todo 关联到该工作区。")}</p>
         </div>
       )}
     </SettingsPage>

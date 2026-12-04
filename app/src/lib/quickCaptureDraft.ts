@@ -128,8 +128,11 @@ export function createCaptureDraftStore(
 // A modal can reopen while its previous request is still running.
 const stores = new Map<string, ReturnType<typeof createCaptureDraftStore>>();
 
-export function captureDraftStore(mode: "todo" | "capture" | "standalone", workspaceId: string, groupId?: string) {
-  const key = `agenta.capture-draft.${JSON.stringify([mode, workspaceId, groupId])}`;
+export function captureDraftStore(
+  mode: "todo" | "capture" | "standalone", workspaceId: string, groupId?: string, projectId?: string,
+) {
+  const scope = projectId ? [mode, "project", projectId] : [mode, workspaceId, groupId];
+  const key = `agenta.capture-draft.${JSON.stringify(scope)}`;
   let store = stores.get(key);
   if (!store) {
     let storage: Storage | undefined;

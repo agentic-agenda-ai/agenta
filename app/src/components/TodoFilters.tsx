@@ -29,9 +29,11 @@ export function TodoFilters({
 }) {
   const tags = [...new Set(candidates.flatMap((todo) => todo.tags).filter(Boolean))]
     .sort((a, b) => a.localeCompare(b));
+  const projectNavigation = bootstrap?.projects !== undefined;
   const scopes = [
     {
-      kind: "workspace", field: "workspaceId", label: t("工作区"), allLabel: t("所有工作区"),
+      kind: "workspace", field: "workspaceId", label: t(projectNavigation ? "执行目录" : "工作区"),
+      allLabel: t(projectNavigation ? "所有执行目录" : "所有工作区"),
       entries: [{ id: temporaryWorkspaceId, name: t("临时工作区") }, ...bootstrap.workspaces],
     },
     { kind: "group", field: "groupId", label: t("小组"), allLabel: t("所有小组"), entries: bootstrap.groups },
