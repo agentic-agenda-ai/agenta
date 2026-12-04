@@ -72,6 +72,10 @@ async fn a_lost_lease_fails_the_run_and_requires_explicit_redispatch() {
         group_id: group_id.clone(),
         agent_id: agent_id.clone(),
     };
+    assert!(worker(&store, &space_id, &credential, Claim {})
+        .await
+        .unwrap()
+        .is_null());
     let first = owner(&store, &space_id, dispatch(1)).await;
     let claim: SpaceWorkerClaim = serde_json::from_value(
         worker(&store, &space_id, &credential, Claim {})

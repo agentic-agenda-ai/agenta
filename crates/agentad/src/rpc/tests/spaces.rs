@@ -345,7 +345,7 @@ async fn spaces_workers_run_only_their_leases_and_keep_obsolete_results_in_histo
         &app,
         "space.groupSetAgents",
         json!({
-            "spaceId": space, "groupId": group, "agentIds": [agent, replacement],
+            "spaceId": space, "groupId": group, "agentIds": [agent],
         }),
     )
     .await;
@@ -364,7 +364,65 @@ async fn spaces_workers_run_only_their_leases_and_keep_obsolete_results_in_histo
         )
     };
     let worker_path = format!("{path}/worker");
-    let run = dispatch(todo_id, 1, &agent).await;
+    let member_dispatch = |path, group_id, agent_id| {
+        member(
+            &app,
+            path,
+            &jo,
+            "space.todoDispatch",
+            json!({"todoId": todo_id, "version": 1, "groupId": group_id, "agentId": agent_id}),
+        )
+    };
+    let (status, offline) = member_dispatch(&path, group, &agent).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(string(&offline["error"], "message").contains("离线"));
+
+    for credential in [&token, &replacement_token] {
+        assert_eq!(
+            post(
+                &app,
+                &worker_path,
+                credential,
+                json!({"operation": "heartbeat"})
+            )
+            .await,
+            (StatusCode::OK, json!({"result": null})),
+        );
+    }
+    let other_path = format!("/spaces/{}", string(&other, "id"));
+    let other_group = owner(
+        &app,
+        "space.groupCreate",
+        json!({
+            "spaceId": other["id"], "name": "Other group",
+        }),
+    )
+    .await;
+    assert_eq!(
+        member_dispatch(&other_path, group, &agent).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for (group_id, agent_id) in [(string(&other_group, "id"), &agent), (group, &replacement)] {
+        let (status, refused) = member_dispatch(&path, group_id, agent_id).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(string(&refused["error"], "message").contains("未加入"));
+    }
+    let (status, run) = member_dispatch(&path, group, &agent).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let run = &run["result"];
+    let (_, jo_view) = member(&app, &path, &jo, "space.get", json!({})).await;
+    assert_eq!(
+        jo_view["result"]["runs"][0]["dispatchedBy"],
+        jo_view["result"]["actorId"]
+    );
+    owner(
+        &app,
+        "space.groupSetAgents",
+        json!({
+            "spaceId": space, "groupId": group, "agentIds": [agent, replacement],
+        }),
+    )
+    .await;
 
     assert_eq!(
         member(&app, &path, &token, "space.get", json!({})).await.0,
