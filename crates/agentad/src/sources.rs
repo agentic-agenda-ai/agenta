@@ -43,8 +43,10 @@ pub(crate) async fn enqueue_event(store: &Store, event: &SourceEvent) -> Result<
             Some(id) => store.get_agent(id).await?,
             None => None,
         };
-        payload["projectScope"] =
-            project_scope(agent.as_ref().and_then(|agent| agent.bot.as_ref()));
+        let scope = project_scope(agent.as_ref().and_then(|agent| agent.bot.as_ref()));
+        if !scope.is_null() {
+            payload["projectScope"] = scope;
+        }
     }
     automation::enqueue(store, &key, &target, "source", &payload).await
 }
