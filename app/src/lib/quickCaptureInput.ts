@@ -68,6 +68,44 @@ export function suggestedCaptureDate(text: string, now = new Date()): string {
   return localDate(date);
 }
 
+const startClock = /(今天|明天|(?<!大)后天)[ \t]*(凌晨|早上|上午|下午|晚上)?[ \t]*(\d{1,2}|[二三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九])(?:[:：](\d{2})|点(?:(\d{1,2})分|(半)|整|钟)?)?(?:[ \t]*(am|pm)\b)?(?![\d:：点分半零一二两三四五六七八九十])/giu;
+const deadlineBeforeClock = /(?:截止(?:日期|时间)?|截至)\s*[:：]?\s*$/u;
+const inexactAfterClock = /^\s*(?:之前|以前|截止|到期|前|以后|之后|左右)/u;
+
+function clockHour(value: string): number {
+  if (/^\d+$/.test(value)) return Number(value);
+  const digit = (text: string) => "零一二三四五六七八九".indexOf(text.replace("两", "二"));
+  if (!value.includes("十")) return digit(value);
+  const [tens, ones] = value.split("十");
+  return (tens ? digit(tens) : 1) * 10 + (ones ? digit(ones) : 0);
+}
+
+export function suggestedCaptureStart(text: string, now = new Date()): string {
+  if (suggestedCaptureDate(text, now)) return "";
+  const matches = [...text.matchAll(startClock)].filter(([clock, , , , colonMinutes, pointMinutes, half, meridiem]) =>
+    colonMinutes || pointMinutes || half || meridiem || clock.includes("点"));
+  if (matches.length !== 1) return "";
+
+  const match = matches[0];
+  const [clock, day, period, rawHour, colonMinutes, pointMinutes, half, meridiem] = match;
+  if (deadlineBeforeClock.test(text.slice(0, match.index)) ||
+    inexactAfterClock.test(text.slice(match.index + clock.length))) return "";
+
+  const hour = clockHour(rawHour);
+  const minute = Number(colonMinutes ?? pointMinutes ?? (half ? "30" : "0"));
+  const amPm = meridiem?.toLowerCase() ?? (period === "下午" || period === "晚上" ? "pm" : period ? "am" : "");
+  if ((period && meridiem) || !Number.isInteger(hour) || hour < 0 || hour > 23 || minute > 59 ||
+    (amPm && (hour < 1 || hour > 12))) return "";
+
+  const date = new Date(now);
+  date.setDate(date.getDate() + (day === "后天" ? 2 : day === "明天" ? 1 : 0));
+  const hours = amPm ? hour % 12 + (amPm === "pm" ? 12 : 0) : hour;
+  const local = localDate(date) + "T" + String(hours).padStart(2, "0") + ":" + String(minute).padStart(2, "0");
+  // Date normalizes nonexistent local times across DST changes.
+  const parsed = new Date(local);
+  return parsed.getHours() === hours && parsed.getMinutes() === minute ? local : "";
+}
+
 export function captureDueAt(date: string): string | null {
   if (!date) return null;
   const time = new Date(`${date}T18:00:00`);

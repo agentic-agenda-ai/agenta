@@ -7,6 +7,7 @@ import { matchInputCommand, suggestInputCommands } from "../lib/inputCommands";
 import { captureDraftStore, submitCapture, type CaptureSubmission } from "../lib/quickCaptureDraft";
 import {
   captureCommandToken, captureDueAt, completeCaptureCommand, firstCaptureLine, hasCaptureContent, suggestedCaptureDate,
+  suggestedCaptureStart,
 } from "../lib/quickCaptureInput";
 import { summarizeTodoTitle, temporaryWorkspaceId } from "../lib/todos";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -65,6 +66,7 @@ export function QuickCapture({
   const criteriaId = useId();
   const textarea = useRef<HTMLTextAreaElement | null>(null);
   const dateInput = useRef<HTMLInputElement | null>(null);
+  const plannedStartInput = useRef<HTMLInputElement | null>(null);
   const caretAfterCommand = useRef<number | null>(null);
   const mountedStore = useRef<typeof store | null>(null);
 
@@ -118,6 +120,8 @@ export function QuickCapture({
   const suggestedDoneWhen = title ? draftDoneWhen(content, title) : "";
   const doneWhen = draft.doneWhen ?? suggestedDoneWhen;
   const date = draft.dueDate ?? suggestedCaptureDate(content);
+  const startSuggestion = !manualTodo && !chat && !sendToInbox && !saveOnly && !locked && !draft.plannedStart
+    ? suggestedCaptureStart(content) : "";
   const choosingCommand = (!command && commandOptions.length > 0) || (commands.length > 0 && trimmedText === "/");
   const canStart = !!groupId && !invalidGroup && !saveOnly;
   const needsGroup = !invalidGroup && !canStart && !!title && (startCommand || (!command && !chat && askedToStart));
@@ -477,12 +481,19 @@ export function QuickCapture({
               <label htmlFor={`${dateId}-planned`} className="field-label">{t("计划开始")}</label>
               <input
                 id={`${dateId}-planned`}
+                ref={plannedStartInput}
                 className="text-input"
                 type="datetime-local"
                 value={draft.plannedStart}
                 disabled={locked}
                 onChange={(event) => store.edit({ plannedStart: event.currentTarget.value })}
               />
+              {startSuggestion ? (
+                <button type="button" className="ghost-button" onClick={() => {
+                  store.edit({ plannedStart: startSuggestion });
+                  plannedStartInput.current?.focus();
+                }}>{t("采用计划开始建议 {0}", startSuggestion.replace("T", " "))}</button>
+              ) : null}
             </div>
             <div className="capture-criteria">
               <div className="capture-criteria-header">

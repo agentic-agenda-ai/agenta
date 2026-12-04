@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createCaptureDraftStore, submitCapture } from "../src/lib/quickCaptureDraft.ts";
 import {
   captureCommandToken, captureDueAt, completeCaptureCommand, firstCaptureLine, hasCaptureContent, suggestedCaptureDate,
+  suggestedCaptureStart,
 } from "../src/lib/quickCaptureInput.ts";
 
 function memoryStorage() {
@@ -53,6 +54,27 @@ test("the selected day is serialized at 18:00 local time and can be cleared", ()
   assert.equal(captureDueAt(""), null);
   assert.equal(captureDueAt("2026-02-31"), null);
   assert.equal(captureDueAt("2026-03-08"), new Date(2026, 2, 8, 18).toISOString());
+});
+
+test("a Chinese relative day and explicit clock yield a local planned start", () => {
+  const now = new Date(2026, 11, 31, 10);
+  assert.equal(suggestedCaptureStart("明天下午3点 复盘飞书开发任务", now), "2027-01-01T15:00");
+  assert.equal(suggestedCaptureStart("今天上午九点半开会", now), "2026-12-31T09:30");
+  assert.equal(suggestedCaptureStart("后天 18：05 复盘", now), "2027-01-02T18:05");
+  assert.equal(suggestedCaptureStart("明天 12 AM 开会", now), "2027-01-01T00:00");
+  assert.equal(suggestedCaptureStart("明天 12:35 pm 开会", now), "2027-01-01T12:35");
+  assert.equal(suggestedCaptureStart("复盘安排在明天 3 PM", now), "2027-01-01T15:00");
+});
+
+test("vague, invalid, conflicting, and deadline times yield no planned start", () => {
+  const now = new Date(2026, 11, 4);
+  for (const text of [
+    "复盘明天的工作", "明天下午复盘", "明天 3 个任务", "3 PM 开会", "Tomorrow at 3 PM",
+    "明天 24:00 复盘", "明天 15:65 复盘", "明天 15:6 复盘", "明天下午13点复盘",
+    "明天 0 PM 复盘", "明天上午 3 PM 复盘", "明天 15:30:45 复盘", "明天3点或后天4点复盘",
+    "截止时间：明天下午3点", "明天下午3点前复盘", "截至后天下午3点", "明天3点准备，周五截止",
+    "明天3点钟前复盘", "明天3点左右复盘", "大后天3点开会", "明天零十点开会",
+  ]) assert.equal(suggestedCaptureStart(text, now), "", text);
 });
 
 test("draft scope, custom blank criteria, and an explicit no-date survive reopening", () => {
