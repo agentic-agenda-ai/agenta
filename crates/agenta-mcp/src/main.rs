@@ -466,6 +466,18 @@ fn describe(delegation: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("未分配");
     let mut text = format!("- [{status} {progress}%] {title} · {agent}");
+    if let Some(todo_id) = delegation.pointer("/todo/id").and_then(Value::as_str) {
+        text.push_str(&format!(" · Todo ID: {todo_id}"));
+    }
+    if let Some(session_id) = delegation.get("sessionId").and_then(Value::as_str) {
+        let session_status = delegation
+            .get("sessionStatus")
+            .and_then(Value::as_str)
+            .unwrap_or("未知");
+        text.push_str(&format!("\n  会话：{session_status} · ID: {session_id}"));
+    } else {
+        text.push_str("\n  暂无可用会话");
+    }
     if let Some(message) = delegation.get("lastMessage").and_then(Value::as_str) {
         text.push_str(&format!("\n  最近结论：{message}"));
     }
@@ -790,6 +802,33 @@ fn tools() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegation_summary_shows_session_state_and_ids_separately_from_todo_progress() {
+        let mut delegation = json!({
+            "todo": {"id": "child-id", "title": "Review", "status": "in_progress", "progress": 0},
+            "agentName": "DSH",
+        });
+        assert!(describe(&delegation).contains("Todo ID: child-id\n  暂无可用会话"));
+
+        delegation["sessionId"] = json!("dsh-session");
+        for status in ["running", "waiting_approval", "failed", "interrupted"] {
+            delegation["sessionStatus"] = json!(status);
+            let summary = describe(&delegation);
+            assert!(summary.contains("[进行中 0%]"));
+            assert!(summary.contains(&format!("会话：{status} · ID: dsh-session")));
+        }
+
+        delegation["sessionStatus"] = json!("waiting_input");
+        delegation["pendingApproval"] = json!("Review the result");
+        assert!(describe(&delegation).contains("等待批准：Review the result"));
+        delegation["todo"]["status"] = json!("done");
+        delegation["todo"]["progress"] = json!(100);
+        delegation["pendingApproval"] = Value::Null;
+        let summary = describe(&delegation);
+        assert!(summary.contains("[已完成 100%]"));
+        assert!(summary.contains("会话：waiting_input · ID: dsh-session"));
+    }
 
     #[test]
     fn tools_are_well_formed() {

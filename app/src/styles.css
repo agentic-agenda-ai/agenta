@@ -4776,17 +4776,20 @@ label.field-label {
   color: var(--muted);
   text-decoration: line-through;
 }
-.delegation-title {
+.delegation-content {
+  display: grid;
   flex: 1;
   min-width: 0;
+}
+.delegation-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .delegation-meta {
-  flex: none;
   color: var(--muted);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 /* Pull requests linked to a Todo. */
