@@ -70,6 +70,8 @@ struct Assignment {
     view: SpaceWorkerRun,
     lease_id: String,
     outcome: Option<Outcome>,
+    #[serde(default)]
+    report_start: bool,
 }
 
 impl Assignment {
@@ -140,15 +142,13 @@ impl Connection {
         transport::post(&source, "worker", token, &body).await
     }
 
-    async fn heartbeat(&self) -> std::result::Result<(), HubError> {
-        let body = match self.active() {
-            Some(run) => {
-                json!({"operation": "heartbeat", "runId": run.view.run_id, "leaseId": run.lease_id})
-            }
-            None => json!({"operation": "heartbeat"}),
-        };
-        let reply: Reply<Value> = self.request(body).await?;
-        let _ = reply.result;
+    async fn renew(&self, run: &Assignment, started: bool) -> std::result::Result<(), HubError> {
+        let mut body =
+            json!({"operation": "heartbeat", "runId": run.view.run_id, "leaseId": run.lease_id});
+        if started {
+            body["started"] = json!(true);
+        }
+        let _: Reply<Value> = self.request(body).await?;
         Ok(())
     }
 }
@@ -366,7 +366,9 @@ async fn stop_session(state: &AppState, run: &Assignment) -> Result<()> {
 }
 
 async fn hub_failure(state: &AppState, peer: &mut Connection, error: HubError) -> Result<()> {
-    if error == HubError::Authorization || (error == HubError::Stale && peer.active().is_some()) {
+    if error == HubError::Authorization
+        || (matches!(error, HubError::Stale | HubError::InvalidRequest) && peer.active().is_some())
+    {
         if let Some(run) = peer.active_mut() {
             stop_session(state, run).await?;
             run.view.status = RunStatus::LeaseLost;
@@ -473,7 +475,7 @@ fn connected(peer: &mut Connection) {
     peer.retry_at = None;
 }
 
-fn receive_claim(peer: &mut Connection, claim: Claim) -> Result<()> {
+fn receive_claim(peer: &mut Connection, claim: Claim, report_start: bool) -> Result<()> {
     if claim.run_id.is_empty()
         || claim.lease_id.is_empty()
         || claim.run_id.len() > 128
@@ -498,6 +500,7 @@ fn receive_claim(peer: &mut Connection, claim: Claim) -> Result<()> {
         },
         lease_id: claim.lease_id,
         outcome: None,
+        report_start,
     };
     if !peer.seen.insert(run.view.run_id.clone()) {
         run.reject("本机已有该执行记录，请在空间重新指派");
@@ -533,9 +536,21 @@ async fn tick_peer(state: &AppState, peer: &mut Connection) -> Result<()> {
             Err(error) => hub_failure(state, peer, error).await,
         };
     }
-    if peer.active().is_some() {
-        return match peer.heartbeat().await {
+    if let Some(run) = peer.active() {
+        // A fast first turn can reach Ready between polls. In either case the
+        // runtime has started, and the same lease can retry an unacknowledged report.
+        let started =
+            run.report_start && matches!(run.view.status, RunStatus::Running | RunStatus::Ready);
+        let mut renewal = peer.renew(run, started).await;
+        if started && renewal == Err(HubError::InvalidRequest) {
+            // A rolled-back Hub rejects the added field before touching the lease.
+            renewal = peer.renew(run, false).await;
+        }
+        return match renewal {
             Ok(()) => {
+                if started {
+                    peer.active_mut().expect("active run").report_start = false;
+                }
                 connected(peer);
                 Ok(())
             }
@@ -548,16 +563,29 @@ async fn tick_peer(state: &AppState, peer: &mut Connection) -> Result<()> {
         tracing::warn!(%error, "shared Agent scope unavailable");
         return Ok(());
     }
-    if let Err(error) = peer.heartbeat().await {
-        return hub_failure(state, peer, error).await;
-    }
-    match peer
-        .request::<Reply<Option<Claim>>>(json!({"operation": "claim"}))
+    let capability = match peer
+        .request::<Reply<Value>>(json!({"operation": "heartbeat"}))
         .await
     {
+        Ok(reply) => reply.result["deferredStart"] == true,
+        Err(error) => return hub_failure(state, peer, error).await,
+    };
+    let mut deferred_start = capability;
+    let body = if deferred_start {
+        json!({"operation": "claim", "deferredStart": true})
+    } else {
+        json!({"operation": "claim"})
+    };
+    let mut reply = peer.request::<Reply<Option<Claim>>>(body).await;
+    if deferred_start && matches!(reply, Err(HubError::InvalidRequest)) {
+        // JSON rejection is pre-mutation. A lost or invalid reply might have granted a lease.
+        deferred_start = false;
+        reply = peer.request(json!({"operation": "claim"})).await;
+    }
+    match reply {
         Ok(reply) => {
             if let Some(claim) = reply.result {
-                if receive_claim(peer, claim).is_err() {
+                if receive_claim(peer, claim, deferred_start).is_err() {
                     return hub_failure(state, peer, HubError::InvalidReply).await;
                 }
             }
@@ -764,7 +792,7 @@ async fn start(
         return Err(rpc::conflict("该 Agent 已在处理另一条协作空间任务"));
     }
     let peer = find_peer(connections, &params.connection_id)?;
-    if let Err(error) = peer.heartbeat().await {
+    if let Err(error) = peer.renew(peer.active().expect("pending run"), false).await {
         hub_failure(state, peer, error)
             .await
             .map_err(rpc::internal)?;

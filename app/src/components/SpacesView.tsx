@@ -341,7 +341,7 @@ function SpaceBoard({ spaceId, name, online, onDraftChange, onOpenSession }: {
                     {runs.map((run) => (
                       <div key={run.id} className="space-group">
                         <SpaceRow title={space.agents.find((agent) => agent.id === run.agentId)?.name ?? t("Agent")}
-                          meta={t(runStages[run.status])} />
+                          meta={t(run.awaitingStart ? "待接单" : runStages[run.status])} />
                         {run.result ? <p className="space-text">{run.result}</p> : null}
                         {run.id === latestRun.id ? (
                           <SpaceLocalRun key={run.id} spaceId={spaceId} runId={run.id}

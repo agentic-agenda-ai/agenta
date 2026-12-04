@@ -344,6 +344,16 @@ async function run() {
   await spaceLink("Other");
   await ownerTodo("Other space fixture");
 
+  const reviewerInvite = await rpc("space.invite", { spaceId: other.id, name: "Reviewer" });
+  await guest.loadURL(reviewerInvite.url);
+  await click(guest, "#join");
+  await click(guest, "#todos button", "Other space fixture");
+  async function assertRunStage(stage) {
+    await find(owner, ".space-detail .space-row", stage);
+    await click(guest, "#refresh");
+    await find(guest, "#runs li", stage);
+  }
+
   await ownerButton("接入 Agent");
   await ownerButton("接入我的 Agent");
   await find(owner, ".modal h2", "接入我的 Agent");
@@ -363,9 +373,14 @@ async function run() {
   await find(owner, '.space-dispatch select[aria-label="Agent"] option:checked', "Fake");
   await ownerButton("指派执行");
   await find(owner, ".space-detail .space-group button", "确认在本机开工", "input");
+  await assertRunStage("待接单");
   await ownerButton("拒绝任务");
-  await find(owner, ".space-detail .space-group", "执行失败");
-  console.log("PASS: local reconnect preserves the space draft; local Agent connects in the selected space and receives its run inline");
+  await assertRunStage("执行失败");
+  await ownerButton("指派执行");
+  await assertRunStage("待接单");
+  await ownerButton("确认在本机开工");
+  await assertRunStage("运行中");
+  console.log("PASS: local reconnect preserves the draft; desktop and member page agree on pending acceptance, rejection, and runtime start");
 
 }
 

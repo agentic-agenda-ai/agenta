@@ -40,7 +40,7 @@ pub async fn worker(
     let agent_id = space.agents[agent].public.id.clone();
     space.expire_runs(&mut tx, now).await?;
     let reply = match operation {
-        SpaceWorkerOperation::Claim {} => {
+        SpaceWorkerOperation::Claim { deferred_start } => {
             if space
                 .runs
                 .iter()
@@ -54,6 +54,7 @@ pub async fn worker(
             {
                 let lease_id = new_id();
                 run.public.status = Running;
+                run.public.awaiting_start = deferred_start.filter(|enabled| *enabled);
                 run.public.updated_at = now;
                 run.lease = Some(Lease {
                     id: lease_id.clone(),
@@ -76,19 +77,29 @@ pub async fn worker(
                 Value::Null
             }
         }
-        SpaceWorkerOperation::Heartbeat { run_id, lease_id } => {
-            match (run_id, lease_id) {
-                (Some(run_id), Some(lease_id)) => {
-                    let index = space.leased_run(&agent_id, &run_id, &lease_id, now)?;
-                    if let Some(lease) = &mut space.runs[index].lease {
-                        lease.expires_at = now + LEASE;
-                    }
+        SpaceWorkerOperation::Heartbeat {
+            run_id,
+            lease_id,
+            started,
+        } => match (run_id, lease_id) {
+            (Some(run_id), Some(lease_id)) => {
+                let index = space.leased_run(&agent_id, &run_id, &lease_id, now)?;
+                let run = &mut space.runs[index];
+                if let Some(lease) = &mut run.lease {
+                    lease.expires_at = now + LEASE;
                 }
-                (None, None) => {}
-                _ => anyhow::bail!("续租须同时提供 runId 和 leaseId"),
+                if started == Some(true) && run.public.awaiting_start.take().is_some() {
+                    run.public.updated_at = now;
+                    let event = run.public.clone();
+                    space
+                        .record(&mut tx, &agent_id, "space.workerStart", &event, now)
+                        .await?;
+                }
+                Value::Null
             }
-            Value::Null
-        }
+            (None, None) if started.is_none() => json!({"deferredStart": true}),
+            _ => anyhow::bail!("续租须同时提供 runId 和 leaseId"),
+        },
         SpaceWorkerOperation::Result {
             run_id,
             lease_id,
@@ -117,6 +128,7 @@ pub async fn worker(
                 run.completed_lease_id = Some(lease_id);
                 run.public.updated_at = now;
                 run.public.status = status;
+                run.public.awaiting_start = None;
                 run.public.result = Some(result.clone());
                 let run = run.public.clone();
                 let mut projection = None;
@@ -207,6 +219,7 @@ impl Space {
             todo_id: todo.id.clone(),
             agent_id,
             status: Queued,
+            awaiting_start: None,
             result: None,
             group_id,
             dispatched_by: actor.into(),
@@ -341,6 +354,7 @@ impl Space {
             if matches!(run.public.status, Queued | Running) && condition(run) {
                 run.lease = None;
                 run.public.status = Failed;
+                run.public.awaiting_start = None;
                 run.public.result = Some(reason.into());
                 run.public.updated_at = now;
                 failed.push(run.public.clone());

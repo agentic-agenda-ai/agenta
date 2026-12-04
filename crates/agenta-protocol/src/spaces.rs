@@ -122,6 +122,10 @@ pub struct SpaceRun {
     pub todo_id: Id,
     pub agent_id: Id,
     pub status: SpaceRunStatus,
+    // A claimed run whose Worker has opted in to reporting the local start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub awaiting_start: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub result: Option<String>,
@@ -241,7 +245,11 @@ pub enum SpaceWorkerResultStatus {
 )]
 #[ts(export)]
 pub enum SpaceWorkerOperation {
-    Claim {},
+    Claim {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        deferred_start: Option<bool>,
+    },
     Heartbeat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -249,6 +257,9 @@ pub enum SpaceWorkerOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         lease_id: Option<Id>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        started: Option<bool>,
     },
     Result {
         run_id: Id,

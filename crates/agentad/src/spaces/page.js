@@ -48,6 +48,7 @@ const copy = {
   "choose-agent": ["选择在线 Agent", "Select online Agent"],
   dispatch: ["指派执行", "Dispatch"],
   queued: ["排队中", "Queued"],
+  awaiting_start: ["待接单", "Awaiting acceptance"],
   running: ["运行中", "Running"],
   failed: ["执行失败", "Failed"],
   "agent-invite": ["复制 Agent 接入邀请", "Copy Agent connection invite"],
@@ -129,11 +130,15 @@ function canReview(todo, snapshot) {
 
 function rowStatus(todo) {
   const run = space.runs.find((run) => run.todoId === todo.id && ["queued", "running"].includes(run.status));
-  if (run) return message(run.status);
+  if (run) return runStatus(run);
   if (todo.status === "in_review") {
     return message(canReview(todo, space) ? "can-review" : "waiting-review");
   }
   return message(todo.status);
+}
+
+function runStatus(run) {
+  return message(run.awaitingStart ? "awaiting_start" : run.status);
 }
 
 function renderList() {
@@ -267,7 +272,7 @@ function render() {
   show("dispatch", !creating && editable && !!detailSpace.groups.length);
   const runLabels = runs.map((run) => {
     const agent = space.agents.find((entry) => entry.id === run.agentId);
-    return `${agent?.name ?? "Agent"} · ${message(run.status)}`;
+    return `${agent?.name ?? "Agent"} · ${runStatus(run)}`;
   });
   const runList = byId("runs");
   if (fingerprint(runLabels) !== fingerprint(Array.from(runList.children, (item) => item.textContent))) {

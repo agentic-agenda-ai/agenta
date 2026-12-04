@@ -72,22 +72,17 @@ async fn a_lost_lease_fails_the_run_and_requires_explicit_redispatch() {
         group_id: group_id.clone(),
         agent_id: agent_id.clone(),
     };
-    assert!(worker(&store, &space_id, &credential, Claim {})
-        .await
-        .unwrap()
-        .is_null());
+    let claim_work =
+        |deferred_start| worker(&store, &space_id, &credential, Claim { deferred_start });
+    assert!(claim_work(None).await.unwrap().is_null());
     let first = owner(&store, &space_id, dispatch(1)).await;
-    let claim: SpaceWorkerClaim = serde_json::from_value(
-        worker(&store, &space_id, &credential, Claim {})
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let claim: SpaceWorkerClaim =
+        serde_json::from_value(claim_work(Some(true)).await.unwrap()).unwrap();
     assert_eq!(claim.run_id, first["runId"]);
-    assert!(worker(&store, &space_id, &credential, Claim {})
-        .await
-        .unwrap()
-        .is_null());
+    let waiting = owner(&store, &space_id, Get {}).await;
+    assert_eq!(waiting["runs"][0]["awaitingStart"], true);
+    assert_eq!(waiting["todos"][0]["version"], 2);
+    assert!(claim_work(None).await.unwrap().is_null());
 
     // Advance the expiry sweep without waiting for a real lease to time out.
     let (mut tx, mut space, now) = load(&store, &space_id).await.unwrap();
@@ -103,20 +98,19 @@ async fn a_lost_lease_fails_the_run_and_requires_explicit_redispatch() {
     assert!(worker(&store, &space_id, &credential, expired)
         .await
         .is_err());
-    assert!(worker(&store, &space_id, &credential, Claim {})
-        .await
-        .unwrap()
-        .is_null());
+    assert!(claim_work(None).await.unwrap().is_null());
     let after = owner(&store, &space_id, Get {}).await;
     assert_eq!(after["runs"][0]["status"], "failed");
+    assert!(after["runs"][0].get("awaitingStart").is_none());
     assert_eq!(after["todos"][0]["status"], "in_progress");
 
     let retry = owner(&store, &space_id, dispatch(2)).await;
     assert_ne!(retry["runId"], first["runId"]);
-    let claim = worker(&store, &space_id, &credential, Claim {})
-        .await
-        .unwrap();
+    let claim = claim_work(None).await.unwrap();
     assert_eq!(claim["runId"], retry["runId"]);
+    let legacy = owner(&store, &space_id, Get {}).await;
+    assert_eq!(legacy["runs"][1]["status"], "running");
+    assert!(legacy["runs"][1].get("awaitingStart").is_none());
 
     store.pool().close().await;
     std::fs::remove_dir_all(path).unwrap();

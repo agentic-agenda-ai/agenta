@@ -74,6 +74,7 @@ pub(super) fn invite(value: &str) -> Option<Invite> {
 pub(super) enum Error {
     Authorization,
     Stale,
+    InvalidRequest,
     Unavailable,
     InvalidReply,
 }
@@ -82,7 +83,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Authorization => "协作空间服务器拒绝了授权，邀请可能已使用或共享已被撤销",
-            Self::Stale => "协作空间服务器已拒绝当前请求或租约",
+            Self::Stale | Self::InvalidRequest => "协作空间服务器已拒绝当前请求或租约",
             Self::Unavailable => "无法连接协作空间服务器",
             Self::InvalidReply => "协作空间服务器 返回了无效响应",
         })
@@ -192,7 +193,8 @@ pub(super) async fn post<T: DeserializeOwned>(
             serde_json::from_slice(&output[..index]).map_err(|_| Error::InvalidReply)
         }
         b"401" | b"403" => Err(Error::Authorization),
-        b"400" | b"404" | b"409" | b"410" | b"422" => Err(Error::Stale),
+        b"400" | b"404" | b"409" | b"410" => Err(Error::Stale),
+        b"422" => Err(Error::InvalidRequest),
         [b'5', ..] | b"429" => Err(Error::Unavailable),
         _ => Err(Error::InvalidReply),
     }

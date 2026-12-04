@@ -13,6 +13,8 @@ use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle, time::timeout};
 #[derive(Default)]
 struct Hub {
     claim: Option<Value>,
+    deferred_start: bool,
+    claim_rejection: Option<StatusCode>,
     operations: Vec<Value>,
     failure: Option<StatusCode>,
     redirects: usize,
@@ -38,7 +40,12 @@ async fn mock_hub() -> (String, std::sync::Arc<Mutex<Hub>>, JoinHandle<()>) {
                     assert_eq!(headers["authorization"], "Bearer worker-secret");
                     let mut hub = hub.lock().await;
                     hub.operations.push(body.clone());
-                    if let Some(status) = hub.failure {
+                    let failure = if body["deferredStart"] == true {
+                        hub.claim_rejection.take().or(hub.failure)
+                    } else {
+                        hub.failure
+                    };
+                    if let Some(status) = failure {
                         return (
                             status,
                             Json(json!({"error": {"message": "untrusted error"}})),
@@ -47,7 +54,13 @@ async fn mock_hub() -> (String, std::sync::Arc<Mutex<Hub>>, JoinHandle<()>) {
                     }
                     let result = match body["operation"].as_str().unwrap() {
                         "claim" => hub.claim.take().unwrap_or(Value::Null),
-                        "heartbeat" if body.get("runId").is_none() => json!({}),
+                        "heartbeat" if body.get("runId").is_none() => {
+                            if hub.deferred_start {
+                                json!({"deferredStart": true})
+                            } else {
+                                Value::Null
+                            }
+                        }
                         "heartbeat" | "result" => {
                             assert_eq!(body["runId"], "run-stable");
                             assert_eq!(body["leaseId"], "lease-stable");
@@ -143,12 +156,29 @@ async fn claim_confirm_run_and_publish_once_through_mock_hub() {
         0o700
     );
     let connection_id = list[0]["id"].as_str().unwrap();
-    hub.lock().await.claim = Some(claim());
+    {
+        let mut hub = hub.lock().await;
+        hub.deferred_start = true;
+        hub.claim = Some(claim());
+    }
 
     tick(&state).await.unwrap();
     assert!(state.store.list_sessions().await.unwrap().is_empty());
     let waiting = call(&state, "spaceWorker.list", json!({})).await;
     assert_eq!(waiting[0]["run"]["status"], "pending");
+    assert_eq!(
+        hub.lock().await.operations.last().unwrap(),
+        &json!({"operation": "claim", "deferredStart": true})
+    );
+    tick(&state).await.unwrap();
+    assert!(hub
+        .lock()
+        .await
+        .operations
+        .last()
+        .unwrap()
+        .get("started")
+        .is_none());
     assert_eq!(
         waiting[0]["run"]["description"],
         "goal with \n and \"quotes\""
@@ -194,7 +224,19 @@ async fn claim_confirm_run_and_publish_once_through_mock_hub() {
     })
     .await
     .unwrap();
+    hub.lock().await.failure = Some(StatusCode::SERVICE_UNAVAILABLE);
     tick(&state).await.unwrap();
+    let report = hub.lock().await.operations.last().unwrap().clone();
+    assert_eq!(report["started"], true);
+    let mut connections = load(&state).unwrap();
+    assert!(connections[0].run.as_ref().unwrap().report_start);
+    connections[0].retry_at = None;
+    save(&state, &connections).unwrap();
+    hub.lock().await.failure = None;
+    tick(&state).await.unwrap();
+    assert_eq!(hub.lock().await.operations.last().unwrap(), &report);
+    assert!(!load(&state).unwrap()[0].run.as_ref().unwrap().report_start);
+    assert_eq!(state.store.list_sessions().await.unwrap().len(), 1);
     let ready = call(&state, "spaceWorker.list", json!({})).await;
     assert_eq!(ready[0]["run"]["status"], "ready");
     let summary = ready[0]["run"]["summary"].as_str().unwrap();
@@ -278,6 +320,66 @@ async fn claim_confirm_run_and_publish_once_through_mock_hub() {
     assert!(load(&restarted).unwrap()[0].credential.is_none());
     restarted.store.pool().close().await;
     server.abort();
+    tokio::fs::remove_dir_all(&state.home).await.unwrap();
+}
+
+#[tokio::test]
+async fn claim_uses_the_legacy_shape_only_without_capability_or_after_schema_rejection() {
+    let (base, hub, server) = mock_hub().await;
+    let (state, _events) = rpc::tests::fixture_with_events().await;
+    let agent = add_agent(&state).await;
+    call(
+        &state,
+        "spaceWorker.connect",
+        json!({
+            "inviteUrl": format!("{base}/spaces/test/agent-accept#invite-secret"),
+            "agentId": agent.id, "workspaceId": null,
+        }),
+    )
+    .await;
+    tick(&state).await.unwrap();
+    assert_eq!(
+        hub.lock().await.operations.last().unwrap(),
+        &json!({"operation": "claim"})
+    );
+
+    {
+        let mut hub = hub.lock().await;
+        hub.operations.clear();
+        hub.deferred_start = true;
+        hub.claim_rejection = Some(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    tick(&state).await.unwrap();
+    assert_eq!(
+        hub.lock().await.operations,
+        vec![
+            json!({"operation": "heartbeat"}),
+            json!({"operation": "claim", "deferredStart": true})
+        ]
+    );
+
+    {
+        let mut hub = hub.lock().await;
+        hub.operations.clear();
+        hub.claim = Some(claim());
+        hub.claim_rejection = Some(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let mut connections = load(&state).unwrap();
+    let peer = &mut connections[0];
+    tick_peer(&state, peer).await.unwrap();
+    let run = peer.active().unwrap();
+    assert_eq!(run.view.status, RunStatus::Pending);
+    assert!(!run.report_start);
+    assert_eq!(
+        hub.lock().await.operations,
+        vec![
+            json!({"operation": "heartbeat"}),
+            json!({"operation": "claim", "deferredStart": true}),
+            json!({"operation": "claim"}),
+        ]
+    );
+    server.abort();
+    state.store.pool().close().await;
     tokio::fs::remove_dir_all(&state.home).await.unwrap();
 }
 
