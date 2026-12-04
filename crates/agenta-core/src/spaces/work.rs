@@ -169,12 +169,16 @@ impl Space {
                 .any(|group| group.id == group_id && group.agent_ids.contains(&agent_id)),
             "Agent 未加入此协作空间的小组"
         );
-        ensure!(
-            self.agents
-                .iter()
-                .any(|agent| agent.public.id == agent_id && agent.public.active),
-            "Agent 已撤销"
-        );
+        let agent = self
+            .agents
+            .iter()
+            .find(|agent| {
+                agent.public.id == agent_id
+                    && agent.public.active
+                    && self.active_member(&agent.public.member_id)
+            })
+            .context("Agent 已撤销")?;
+        ensure!(agent.is_online(now), "Agent 当前离线");
         let todo = &mut self.todos[index];
         ensure!(
             matches!(

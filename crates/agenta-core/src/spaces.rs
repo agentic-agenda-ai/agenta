@@ -52,6 +52,12 @@ struct RegisteredAgent {
     last_seen: Option<DateTime<Utc>>,
 }
 
+impl RegisteredAgent {
+    fn is_online(&self, now: DateTime<Utc>) -> bool {
+        self.public.active && self.last_seen.is_some_and(|seen| seen + work::LEASE > now)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Invite {
     hash: Vec<u8>,
@@ -314,8 +320,7 @@ impl Space {
                 .iter()
                 .map(|agent| {
                     let mut public = agent.public.clone();
-                    public.online = public.active
-                        && agent.last_seen.is_some_and(|seen| seen + work::LEASE > now);
+                    public.online = agent.is_online(now);
                     public
                 })
                 .collect(),
@@ -574,7 +579,6 @@ impl Space {
                 group_id,
                 agent_id,
             } => {
-                require_owner(owner)?;
                 let index = self.todo_index(&todo_id, version)?;
                 let run = self.dispatch(index, &actor.id, group_id, agent_id, now)?;
                 self.fail_obsolete_queued_runs(conn, &actor.id, &todo_id, run.todo_version, now)
