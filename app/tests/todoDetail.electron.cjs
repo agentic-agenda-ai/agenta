@@ -21,8 +21,25 @@ function installFixture() {
   });
   const reviewTodo = todo("review", "Review fixture", "needs_me");
   const archived = todo("archive", "Archived fixture", "archived");
+  archived.doneWhen = "";
+  const completed = todo("completed", "Completed fixture", "done");
   const followupTodo = todo("today", "Today follow-up fixture", "in_progress");
   const origin = session("origin", "review", "Submitting conversation", "archived");
+  origin.agentId = "executor";
+  origin.worktreePath = "/fixture/private-review-worktree";
+  reviewTodo.assigneeAgentId = "default-agent";
+  reviewTodo.groupId = "engineering";
+  reviewTodo.progressReport = {
+    percent: 80, summary: "Checks passed", agentId: origin.agentId, sessionId: origin.id, reportedAt: at,
+  };
+  reviewTodo.source = {
+    kind: "lark", label: "Feishu fixture", url: "https://applink.feishu.cn/client/message/open?message_id=om_fixture",
+  };
+  reviewTodo.pullRequests = [
+    { repo: "example/repo", number: 42, state: "open", review: "none", url: "https://github.com/example/repo/pull/42" },
+    { repo: "example/repo", number: 43, state: "open", review: "none", url: "file:///fixture/private-pr" },
+    { repo: "example/repo", number: 44, state: "open", review: "none", url: "https://github.com/example/repo/pull/44?access_token=fixture-secret" },
+  ];
   const archivedSession = session("archived-session", "archive", "Archived Todo transcript", "waiting_input");
   archivedSession.worktreePath = "/fixture/worktree";
   const submission = {
@@ -36,13 +53,24 @@ function installFixture() {
     createdAt: at, updatedAt: at,
   };
   const snapshot = {
-    settings: { onboarded: true, theme: "dark", inputCommands: [] }, agents: [], groups: [],
+    settings: { onboarded: true, theme: "dark", inputCommands: [] },
+    agents: [
+      { id: origin.agentId, name: "Actual executor", runtime: "fake" },
+      { id: reviewTodo.assigneeAgentId, name: "Default executor", runtime: "fake" },
+    ],
+    groups: [{ id: reviewTodo.groupId, name: "Engineering", emoji: "⚙️" }],
     memberships: [], workspaces: [], inbox: [], routines: [routine], memories: [], runtimes: [], machines: [], sources: [],
-    todos: [reviewTodo, archived, followupTodo], sessions: [origin, archivedSession], pendingActions: [submission],
+    todos: [reviewTodo, archived, completed, followupTodo], sessions: [origin, archivedSession], pendingActions: [submission],
     appVersion: "test", home: "/fixture",
   };
-  const fixture = { calls: [], error: "" };
+  const fixture = { calls: [], error: "", clipboard: "", clipboardBlocked: false };
   window.todoDetailFixture = fixture;
+  Object.defineProperty(navigator, "clipboard", { value: {
+    async writeText(text) {
+      if (fixture.clipboardBlocked) throw new Error("Clipboard unavailable");
+      fixture.clipboard = text;
+    },
+  } });
 
   // Exercise the app's normal RPC client without connecting to a daemon.
   window.WebSocket = class {
@@ -161,6 +189,18 @@ async function run() {
     await click(".todo-row", "Review fixture");
     await shows(".todo-detail-nav [aria-pressed=true]", "概览");
     await shows(action, "Verify the checks");
+    await click(".todo-heading-actions button", "复制交接摘要");
+    await shows(".toast.success", "已复制交接摘要");
+    const copied = await page(() => window.todoDetailFixture.clipboard);
+    assert.equal(copied, [
+      "# Review fixture",
+      "- **状态** — 需要我\n- **负责人** — Actual executor\n- **小组** — Engineering",
+      "## 最近进展\n\n80% · Checks passed",
+      "## 下一步\n\n待验收\n\nReview the result",
+      "## 完成标准\n\nVerify the checks",
+      "## 外部链接\n\n- [飞书](<https://applink.feishu.cn/client/message/open?message_id=om_fixture>)\n" +
+        "- [PR #42](<https://github.com/example/repo/pull/42>)",
+    ].join("\n\n"));
     await until(() => [...document.querySelectorAll(".todo-workflow-actions button")]
       .some((button) => button.textContent === "标记完成" && button.disabled));
     await click(`${action} button`, "退回修改");
@@ -185,10 +225,20 @@ async function run() {
       return history.open;
     });
     await shows(action, feedback);
+    await click(".todo-heading-actions button", "复制交接摘要");
+    await until(() => window.todoDetailFixture.clipboard.includes("进行中")
+      && !window.todoDetailFixture.clipboard.includes("待验收"));
 
     await click(".side-item", "已归档 Todo");
     await click(".todo-row", "Archived fixture");
     await shows("#todo-restore-hint", "恢复后进入待开始");
+    await click(".todo-heading-actions button", "复制交接摘要");
+    const archivedCopy = "# Archived fixture\n\n- **状态** — 已归档";
+    await until((expected) => window.todoDetailFixture.clipboard === expected, archivedCopy);
+    await page(() => { window.todoDetailFixture.clipboardBlocked = true; });
+    await click(".todo-heading-actions button", "复制交接摘要");
+    await until(() => [...document.querySelectorAll(".toast.error")].some((notice) => notice.textContent.includes("复制失败")));
+    assert.equal(await page(() => window.todoDetailFixture.clipboard), archivedCopy);
     await tab("对话");
     await shows(".todo-workflow-body", "Archived Todo transcript");
     assert.equal(await page(() => Boolean(document.querySelector(".todo-detail-edit, .todo-new-session, .todo-session-body textarea"))), false);
@@ -212,6 +262,12 @@ async function run() {
     assert.deepEqual(await page(() => window.todoDetailFixture.calls.find((call) => call.method === "session.finish").params),
       { sessionId: "archived-session", localOnly: true });
     await click(".modal button", "关闭");
+    await page(() => { window.todoDetailFixture.clipboardBlocked = false; });
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Completed fixture");
+    await click(".todo-heading-actions button", "复制交接摘要");
+    await until(() => window.todoDetailFixture.clipboard ===
+      "# Completed fixture\n\n- **状态** — 已完成\n\n## 完成标准\n\nVerify the checks");
     await click(".side-item", "今日");
     await click(".todo-row", "Today follow-up fixture");
     await click(".detail-pane summary", "Check fixture");
@@ -225,7 +281,7 @@ async function run() {
     ]);
     assert.equal(calls.some(({ method }) => method === "session.create" || method === "session.send"), false);
     assert.deepEqual(errors, []);
-    console.log("PASS: Todo return feedback, evidence navigation, archive restore, and Today follow-up retention");
+    console.log("PASS: Todo handoff, return feedback, evidence navigation, archive restore, and Today follow-up retention");
   } finally {
     window.destroy();
   }

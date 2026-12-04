@@ -26,6 +26,8 @@ import {
 } from "../lib/format";
 import { localDateTimeInput } from "../lib/schedule";
 import { summarizeTodoTitle } from "../lib/todos";
+import { copyTextWithFeedback } from "../lib/clipboard";
+import { todoHandoffMarkdown } from "../lib/todoHandoff";
 import { todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
 import { ConversationArtifactWorkspace } from "./ConversationArtifacts";
 import { ConversationOverview } from "./ConversationOverview";
@@ -501,6 +503,21 @@ export function TodoDetail({
     }
   }
 
+  function copyHandoff() {
+    const request = nextStep && "actionId" in nextStep
+      ? pendingRequests.find((action) => action.id === nextStep.actionId) : undefined;
+    const executorId = nextStep && "sessionId" in nextStep ? nextStep.sessionId : request?.sessionId;
+    const executor = sessions.find((session) => session.id === executorId)
+      ?? currentSessions[0] ?? sessions[0];
+    const owner = bootstrap?.agents.find((agent) => agent.id === executor?.agentId) ?? progressAgent ?? assignee;
+    return copyTextWithFeedback(todoHandoffMarkdown(todo, {
+      owner: owner?.name,
+      group: group?.name,
+      nextStep,
+      prerequisite: startBlock,
+    }), toast, "已复制交接摘要");
+  }
+
   function openLink(value: string) {
     const url = externalConversationUrl(value);
     if (!url) return;
@@ -534,6 +551,11 @@ export function TodoDetail({
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={title}>{title}</h1>
           <div className="todo-heading-actions">
+            {tab === "overview" ? (
+              <button type="button" className="ghost-button" onClick={() => void copyHandoff()}>
+                {t("复制交接摘要")}
+              </button>
+            ) : null}
             {archived ? (
               <button type="button" className="primary-button" disabled={!online || detailBusy}
                 aria-describedby="todo-restore-hint" onClick={() => void updateStatus("ready")}>
