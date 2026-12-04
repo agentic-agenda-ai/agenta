@@ -16,6 +16,7 @@ mod pr_watch;
 mod rpc;
 mod sources;
 mod spaces;
+mod todo_copies;
 mod scheduler;
 mod space_worker;
 mod state;

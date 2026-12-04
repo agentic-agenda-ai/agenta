@@ -1108,6 +1108,7 @@ export function MainWindow() {
                 messageTarget={messageTarget}
                 onForkedConversation={openForkedConversation}
                 onOpenTodo={openLinkedTodo}
+                onOpenSharedCopy={openSpace}
               />
             ) : detailKey ? (
               <StandaloneChat

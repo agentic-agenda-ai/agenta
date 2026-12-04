@@ -1520,5 +1520,16 @@
   "跟进说明": "Follow-up note",
   "跟进时间须在未来 30 天内": "Choose a follow-up time within the next 30 days.",
   "请填写完成标准后再安排跟进": "Add acceptance criteria before scheduling a follow-up.",
-  "添加此项目的 Agent 后可安排跟进。": "Add an Agent to this project to schedule a follow-up."
+  "添加此项目的 Agent 后可安排跟进。": "Add an Agent to this project to schedule a follow-up.",
+  "发布副本": "Publish a copy",
+  "已发布共享副本": "Shared copy published",
+  "打开共享副本 · {0} / {1}": "Open shared copy · {0} / {1}",
+  "重试发布 · {0} / {1}": "Retry publishing · {0} / {1}",
+  "打开共享副本": "Open shared copy",
+  "重试发布": "Retry publishing",
+  "确认发布": "Publish copy",
+  "包含正文": "Include description",
+  "包含完成标准": "Include acceptance criteria",
+  "可共享的证据链接（每行一条）": "Shareable evidence links (one per line)",
+  "发布失败，请重试。": "Publishing failed. Try again."
 }

@@ -13,6 +13,15 @@ use serde_json::{json, Value};
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 
 const KIND: &str = "collaboration_space";
+const COPY_RECEIPT: &str = "space_copy_receipt";
+
+#[derive(Serialize, Deserialize)]
+struct CopyReceipt {
+    actor: Id,
+    fingerprint: String,
+    todo: Id,
+}
+
 const INVITE_LIFETIME: TimeDelta = TimeDelta::days(7);
 
 #[derive(Debug, thiserror::Error)]
@@ -213,6 +222,49 @@ pub async fn operate(
 ) -> Result<Reply> {
     let (mut tx, mut space, now) = load(store, id).await?;
     let actor = space.authenticate(access)?;
+    let (operation, receipt) = match operation {
+        SpaceOperation::TodoCreateCopy {
+            request_id,
+            title,
+            description,
+            done_when,
+            project_id,
+        } => {
+            use sha2::{Digest, Sha256};
+
+            let request_id = uuid::Uuid::parse_str(&request_id).context("发布请求 ID 无效")?;
+            let receipt_id = format!("{id}/{request_id}");
+            let payload = serde_json::to_vec(&(&title, &description, &done_when, &project_id))?;
+            let fingerprint = format!("{:x}", Sha256::digest(payload));
+            if let Some(receipt) =
+                Store::get_on::<CopyReceipt>(&mut *tx, COPY_RECEIPT, &receipt_id).await?
+            {
+                ensure!(
+                    receipt.actor == actor.id && receipt.fingerprint == fingerprint,
+                    "发布请求内容或成员已变更"
+                );
+                let todo = space
+                    .todos
+                    .iter()
+                    .find(|todo| todo.id == receipt.todo)
+                    .context("共享副本不存在")?;
+                let reply = Reply::Value(json!(todo));
+                tx.commit().await?;
+                return Ok(reply);
+            }
+            (
+                SpaceOperation::TodoCreate {
+                    title,
+                    description,
+                    done_when,
+                    project_id: Some(project_id),
+                    parent_id: None,
+                },
+                Some((receipt_id, fingerprint)),
+            )
+        }
+        operation => (operation, None),
+    };
     let expired = space.expire_runs(&mut tx, now).await?;
     let read = matches!(operation, SpaceOperation::Get {});
     let invalidates_followups = matches!(
@@ -227,6 +279,18 @@ pub async fn operate(
             }
     );
     let reply = space.apply(&mut tx, &actor, operation, now).await?;
+    if let Some((receipt_id, fingerprint)) = receipt {
+        let Reply::Value(value) = &reply else {
+            anyhow::bail!("无法读取共享副本");
+        };
+        let todo = value["id"].as_str().context("共享副本缺少 ID")?;
+        let receipt = CopyReceipt {
+            actor: actor.id.clone(),
+            fingerprint,
+            todo: todo.into(),
+        };
+        Store::put_on(&mut *tx, COPY_RECEIPT, &receipt_id, &receipt).await?;
+    }
     if invalidates_followups {
         space.invalidate_followups(&mut tx, &actor.id, now).await?;
     }
@@ -624,6 +688,7 @@ impl Space {
                 self.revoke_agent(conn, &actor.id, &agent_id, now).await?;
                 ("space.agentRevoke", json!({ "id": agent_id }))
             }
+            TodoCreateCopy { .. } => anyhow::bail!("发布请求未经过幂等检查"),
             TodoCreate {
                 title,
                 description,
