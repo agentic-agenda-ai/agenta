@@ -139,6 +139,10 @@ pub struct RuntimeManager {
     sessions: Arc<RwLock<HashMap<String, SessionHandle>>>,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     codex_home_root: PathBuf,
+    /// Tests inject a fixture ACP launch so process-exit paths never touch the
+    /// user's real DSH/Antigravity installation.
+    #[cfg(test)]
+    acp_launch: Option<acp::AcpLaunch>,
 }
 
 impl RuntimeManager {
@@ -147,7 +151,15 @@ impl RuntimeManager {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
             codex_home_root,
+            #[cfg(test)]
+            acp_launch: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_acp_launch(mut self, launch: acp::AcpLaunch) -> Self {
+        self.acp_launch = Some(launch);
+        self
     }
 
     pub fn codex_home_root(&self) -> &PathBuf {
@@ -185,6 +197,8 @@ impl RuntimeManager {
         );
         let event_tx = events.clone();
         let session_id = ctx.session_id.clone();
+        #[cfg(test)]
+        let test_acp_launch = self.acp_launch.clone();
         let join = tokio::spawn(async move {
             // Every runtime uses the same transcript for the user's first message.
             let prompt = ctx.initial_prompt.as_deref().unwrap_or_default();
@@ -198,6 +212,10 @@ impl RuntimeManager {
                 ));
             }
             let run = async {
+                #[cfg(test)]
+                if let Some(launch) = test_acp_launch {
+                    return acp::run(ctx.clone(), cmd_rx, event_tx.clone(), launch).await;
+                }
                 match ctx.agent.runtime {
                     agenta_protocol::RuntimeKind::Fake => {
                         fake::run(ctx.clone(), cmd_rx, event_tx.clone()).await
@@ -791,6 +809,133 @@ mod tests {
                 "{kind:?}: {detail}"
             );
             assert!(!prompt.contains("larkReply"), "{kind:?}: {detail}");
+        }
+    }
+
+    fn acp_context(session_id: &str, prompt: Option<&str>) -> RuntimeContext {
+        let now = chrono::Utc::now();
+        RuntimeContext {
+            session_id: session_id.into(),
+            agent: Agent {
+                id: "agent".into(),
+                name: "Agent".into(),
+                title: String::new(),
+                description: String::new(),
+                avatar: String::new(),
+                color: String::new(),
+                runtime: agenta_protocol::RuntimeKind::Dsh,
+                model: String::new(),
+                effort: agenta_protocol::Effort::Medium,
+                approval_reviewer: Default::default(),
+                system_prompt: String::new(),
+                skills: Vec::new(),
+                skill_isolation: false,
+                permissions: Default::default(),
+                bot: None,
+                created_at: now,
+                updated_at: now,
+            },
+            todo: None,
+            workspace: None,
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            approval_reviewer: Default::default(),
+            codex_source_home: std::env::temp_dir(),
+            agenta_home: std::env::temp_dir(),
+            mcp: None,
+            resume_session_id: None,
+            send_initial_prompt: prompt.is_some(),
+            initial_prompt: prompt.map(str::to_owned),
+            initial_attachments: Vec::new(),
+            require_acp_model: false,
+            acp_options: Vec::new(),
+            effort_override: None,
+            history_context: None,
+            context_notes: None,
+            permission_mode: None,
+            codex_options: None,
+        }
+    }
+
+    fn eof_launch(close_after: &str) -> acp::AcpLaunch {
+        acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"id":%s,"result":{"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"id":%s,"result":{"sessionId":"fresh"}}\n' "$id"
+            if [ "$CLOSE_AFTER" = "new" ]; then
+                exec 1>&-
+                exec sleep 10
+            fi
+            ;;
+        *'"method":"session/prompt"'*)
+            if [ "$CLOSE_AFTER" = "prompt" ]; then
+                exec 1>&-
+                exec sleep 10
+            fi
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: vec![("CLOSE_AFTER".into(), close_after.into())],
+            label: "EOF ACP fixture".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_stdout_eof_emits_exactly_one_terminal_failure() {
+        for (mode, prompt) in [("new", None), ("prompt", Some("hello"))] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let manager = RuntimeManager::new(tx, std::env::temp_dir())
+                .with_acp_launch(eof_launch(mode));
+            manager
+                .start(acp_context("session", prompt))
+                .await
+                .unwrap();
+
+            let mut errors = 0;
+            let mut failed = 0;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while let Some(delivery) = rx.recv().await {
+                    match (delivery.event.kind, delivery.event.status.as_deref()) {
+                        (SessionEventKind::Error, _) => errors += 1,
+                        (SessionEventKind::Status, Some("failed")) => {
+                            failed += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("ACP stdout EOF should produce a terminal failure");
+
+            assert_eq!(errors, 1, "{mode}");
+            assert_eq!(failed, 1, "{mode}");
+            // The failed status is terminal; a later duplicate would leave the
+            // UI and queue reacting to the same crash twice.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            while let Ok(delivery) = rx.try_recv() {
+                assert_ne!(delivery.event.status.as_deref(), Some("failed"), "{mode}");
+                assert_ne!(
+                    delivery.event.status.as_deref(),
+                    Some("interrupted"),
+                    "{mode}"
+                );
+            }
+            manager.stop("session").await.unwrap();
         }
     }
 }

@@ -75,6 +75,33 @@ async fn hibernation_requires_the_live_native_capability_and_matching_id() {
 }
 
 #[tokio::test]
+async fn user_stop_emits_interrupted_not_failed() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let ctx = composer_context(std::env::temp_dir());
+        let (commands, rx) = mpsc::channel(4);
+        let (sink, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, rx, sink, provider("{}", "")));
+        while events.recv().await.unwrap().status.as_deref() != Some("waiting_input") {}
+        commands.send(RuntimeCommand::Stop).await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let mut interrupted = 0;
+        let mut failed = 0;
+        while let Some(event) = events.recv().await {
+            match event.status.as_deref() {
+                Some("interrupted") => interrupted += 1,
+                Some("failed") => failed += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(interrupted, 1);
+        assert_eq!(failed, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn failed_cold_load_never_creates_a_replacement_or_sends_the_prompt() {
     for (caps, response, expected) in [
         ("{}", "", "未声明恢复能力"),
