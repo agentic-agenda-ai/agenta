@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PendingAction, ResolveActionParams, Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoFilters as TodoFilterValues, TodoShortcut, View } from "../types";
@@ -53,6 +53,32 @@ type ConversationSelection = { draft: number } | {
   standalone: boolean;
   started?: Session;
 } | null;
+
+// Remote windows use a persistent Electron partition keyed by the daemon ID.
+const remoteViewKey = "agenta.remote-view";
+type RemoteView = {
+  view: View;
+  scope: TodoShortcut | null;
+  filters: TodoFilterValues;
+  search: string;
+  todoId: string | null;
+  sessionId: string | null;
+  linkedSessionId: string | null;
+  approvalId: string | null;
+  conversation: Omit<Extract<ConversationSelection, { sessionId: string }>, "started"> | null;
+  workspaceTab: WorkspaceTab;
+  sessionMode: "standalone" | "running";
+  narrowDetail: boolean;
+};
+
+function readRemoteView(): RemoteView | null {
+  if (!window.agenta?.remoteId) return null;
+  try {
+    return JSON.parse(localStorage.getItem(remoteViewKey) ?? "null");
+  } catch {
+    return null;
+  }
+}
 
 function isRunning(session: Session): boolean {
   return ["starting", "running", "waiting_approval"].includes(session.status);
@@ -133,32 +159,50 @@ function ConversationList({
 
 export function MainWindow() {
   const { bootstrap, connection, eventsBySession, rpc, refresh, toast } = useApp();
-  const [view, setView] = useState<View>("needs_me");
+  const [savedView] = useState(readRemoteView);
+  const [view, setView] = useState<View>(savedView?.view ?? "needs_me");
   const viewBeforeSettings = useRef<View>("needs_me");
   const [layout, setLayout] = useState<Layout>(() => readChoice(layoutStorageKey, ["list", "quadrant", "board"], "list"));
   const [sort, setSort] = useState<TodoSort>(() => readChoice(sortStorageKey, ["priority", "due", "recent"], "priority"));
-  const [selectedScope, setSelectedScope] = useState<TodoShortcut | null>(null);
-  const [filters, setFilters] = useState(emptyTodoFilters);
+  const [selectedScope, setSelectedScope] = useState<TodoShortcut | null>(savedView?.scope ?? null);
+  const [filters, setFilters] = useState(savedView?.filters ?? emptyTodoFilters);
   const [pins, setPins] = useState(readPins);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(savedView?.search ?? "");
   const searchField = useRef<HTMLInputElement>(null);
   const bookmarks = useRef(new Map<string, ListBookmark>());
   const [agendaNow, setAgendaNow] = useState(() => new Date());
-  const [showNarrowDetail, setShowNarrowDetail] = useState(false);
-  const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null);
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [selectedLinkedSessionId, setSelectedLinkedSessionId] = useState<string | null>(null);
-  const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(null);
-  const [conversationSelection, setConversationSelection] = useState<ConversationSelection>(null);
+  const [showNarrowDetail, setShowNarrowDetail] = useState(savedView?.narrowDetail ?? false);
+  const [selectedTodoId, setSelectedTodoId] = useState<string | null>(savedView?.todoId ?? null);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(savedView?.sessionId ?? null);
+  const [selectedLinkedSessionId, setSelectedLinkedSessionId] = useState<string | null>(savedView?.linkedSessionId ?? null);
+  const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(savedView?.approvalId ?? null);
+  const [conversationSelection, setConversationSelection] = useState<ConversationSelection>(savedView?.conversation ?? null);
   const draftRequest = useRef(0);
   const [conversationRequest, setConversationRequest] = useState(0);
   const [retainedApprovalTodo, setRetainedApprovalTodo] = useState<{ id: string } | null>(null);
-  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("todo");
-  const [sessionMode, setSessionMode] = useState<"standalone" | "running">("standalone");
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>(savedView?.workspaceTab ?? "todo");
+  const [sessionMode, setSessionMode] = useState<"standalone" | "running">(savedView?.sessionMode ?? "standalone");
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
   const [captureMode, setCaptureMode] = useState<"todo" | "capture" | null>(null);
   const [conversationSearch, setConversationSearch] = useState(false);
   const [messageTarget, setMessageTarget] = useState<MessageTarget & { request: number }>();
+
+  useLayoutEffect(() => {
+    if (!window.agenta?.remoteId || view === "settings") return;
+    const selection = conversationSelection && "sessionId" in conversationSelection ? conversationSelection : null;
+    const saved: RemoteView = {
+      view, scope: selectedScope, filters, search, todoId: selectedTodoId, sessionId: selectedSessionId,
+      linkedSessionId: selectedLinkedSessionId, approvalId: selectedApprovalId, workspaceTab, sessionMode,
+      narrowDetail: showNarrowDetail,
+      conversation: selection && { sessionId: selection.sessionId, scopeId: selection.scopeId, standalone: selection.standalone },
+    };
+    try {
+      localStorage.setItem(remoteViewKey, JSON.stringify(saved));
+    } catch {
+      // The current view remains mounted during reconnect.
+    }
+  }, [view, selectedScope, filters, search, selectedTodoId, selectedSessionId, selectedLinkedSessionId,
+    selectedApprovalId, workspaceTab, sessionMode, showNarrowDetail, conversationSelection]);
 
   const { allTodos, archivedTodos, needsMeTodos, nextSteps, closureBlocks, activeSessions, standaloneApprovals, inboxCount } = useMemo(() => {
     const activeSessions = (bootstrap?.sessions ?? [])
@@ -226,8 +270,14 @@ export function MainWindow() {
   const previousAgendaTodo = agendaView && selectedTodoId && !agendaBuckets.has(selectedTodoId)
     ? allTodos.find((todo) => todo.id === selectedTodoId)
     : undefined;
+  // A daemon restart can move a Todo out of its status-based list while its conversation is open.
+  const remoteConversationTodo = window.agenta?.remoteId && todoView && selectedSessionId
+    ? allTodos.find((todo) => todo.id === selectedTodoId && activeSessions.some((session) =>
+      session.id === selectedSessionId && session.todoId === todo.id))
+    : undefined;
   const selectedTodo = todos.find((todo) => todo.id === selectedTodoId) ?? retainedTodo ??
-    (previousAgendaTodo ? filterTodos([previousAgendaTodo], scopedFilters, search, agendaNow)[0] : undefined);
+    (previousAgendaTodo ? filterTodos([previousAgendaTodo], scopedFilters, search, agendaNow)[0] : undefined) ??
+    remoteConversationTodo;
   useEffect(() => {
     try {
       localStorage.setItem(pinStorageKey, JSON.stringify(pins));

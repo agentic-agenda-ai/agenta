@@ -404,7 +404,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
             <QuietHoursSetting />
             <RuntimeSettings runtimes={bootstrap?.runtimes ?? []} detecting={detecting} onDetect={() => void detectRuntimes()} />
             <div className="settings-panel">
-              <SettingsDisclosure label={<strong>{t(window.agenta?.remotePort ? "远端数据" : "本地数据")}</strong>} summary={bootstrap?.appVersion}>
+              <SettingsDisclosure label={<strong>{t(window.agenta?.remoteId ? "远端数据" : "本地数据")}</strong>} summary={bootstrap?.appVersion}>
                 <dl className="settings-data">
                   <dt>{t("数据目录")}</dt>
                   <dd className="settings-data-path">
@@ -418,7 +418,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                   <dt>{t("版本")}</dt>
                   <dd>{bootstrap?.appVersion}</dd>
                   <dt>{t("连接")}</dt>
-                  <dd>{window.agenta?.remotePort ? "agentad · SSH" : "agentad · 127.0.0.1"}</dd>
+                  <dd>{window.agenta?.remoteId ? "agentad · SSH" : "agentad · 127.0.0.1"}</dd>
                 </dl>
                 <div className="settings-actions">
                   <button className="ghost-button" onClick={() => void seedDemo()}>{t("载入演示数据")}</button>

@@ -1,8 +1,29 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
-const remotePort = Number(process.argv.find((arg) => arg.startsWith("--agenta-remote-port="))?.split("=")[1]);
+const remoteId = process.argv.find((arg) => arg.startsWith("--agenta-remote-id="))?.split("=")[1];
 
 contextBridge.exposeInMainWorld("agenta", {
-  ...(remotePort && { remotePort }),
+  ...(remoteId && { remoteId }),
+  onEnvironmentChanged: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on("agenta:environment-changed", listener);
+    return () => ipcRenderer.removeListener("agenta:environment-changed", listener);
+  },
+  retryEnvironment: () => ipcRenderer.invoke("agenta:retry-environment"),
+  onFlushDrafts: (flush) => {
+    const listener = async (_event, id) => {
+      let ok = false;
+      try {
+        await flush();
+        ok = true;
+      } catch {
+        // The main process leaves the editor open if persistence fails.
+      } finally {
+        ipcRenderer.send("agenta:drafts-flushed", id, ok);
+      }
+    };
+    ipcRenderer.on("agenta:flush-drafts", listener);
+    return () => ipcRenderer.removeListener("agenta:flush-drafts", listener);
+  },
   getEnvironment: () => ipcRenderer.invoke("agenta:environment"),
   switchEnvironment: (target) => ipcRenderer.invoke("agenta:switch-environment", target),
   getPort: () => ipcRenderer.invoke("agenta:port"),
@@ -31,7 +52,7 @@ contextBridge.exposeInMainWorld("agenta", {
   openExternal: (url) => ipcRenderer.invoke("agenta:open-external", url),
   listSessionFiles: (sessionId, directory) => ipcRenderer.invoke("agenta:list-session-files", sessionId, directory),
   openSessionFile: (sessionId, target) => ipcRenderer.invoke("agenta:open-session-file", sessionId, target),
-  ...(!remotePort && {
+  ...(!remoteId && {
     openPath: (target) => ipcRenderer.invoke("agenta:open-path", target),
     getPathForFile: (file) => (typeof webUtils?.getPathForFile === "function" ? webUtils.getPathForFile(file) : ""),
     inspectLocalPath: (target) => ipcRenderer.invoke("agenta:inspect-local-path", target),

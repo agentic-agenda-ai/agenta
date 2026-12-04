@@ -16,11 +16,20 @@ type AgentaOpenTarget = {
 
 type AgentaSshTarget = { host: string; port: number };
 
+type AgentaRemoteStatus = AgentaSshTarget & (
+  | { phase: "ready" | "connecting" }
+  | { phase: "backoff"; retryAt: number }
+  | { phase: "failed"; error: string }
+);
+
 interface AgentaBridge {
-  remotePort?: number;
-  getEnvironment(): Promise<AgentaSshTarget | null>;
+  remoteId?: string;
+  getEnvironment(): Promise<AgentaRemoteStatus | null>;
+  onEnvironmentChanged(callback: (status: AgentaRemoteStatus | null) => void): () => void;
+  retryEnvironment(): Promise<void>;
+  onFlushDrafts(flush: () => Promise<void>): () => void;
   switchEnvironment(target: AgentaSshTarget | null): Promise<string | null>;
-  getPort(): Promise<number>;
+  getPort(): Promise<number | null>;
   getToken(): Promise<string>;
   isCapture(): Promise<boolean>;
   closeCapture(): void;

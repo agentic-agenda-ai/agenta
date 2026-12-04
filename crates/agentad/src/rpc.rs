@@ -113,6 +113,7 @@ async fn dispatch_inner(
             "version": env!("CARGO_PKG_VERSION"),
             "home": state.home.to_string_lossy(),
             "uptimeSecs": state.uptime_secs(),
+            "environmentId": state.environment_id().await.map_err(internal)?,
         })),
         "app.bootstrap" => {
             let bootstrap = state.bootstrap().await.map_err(internal)?;

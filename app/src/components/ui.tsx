@@ -160,7 +160,7 @@ export function Splash({ error }: { error?: string | null }) {
         <div className="error">
           <p>{t("无法连接 agentad：")}{error}</p>
           <p style={{ color: "var(--muted)" }}>
-            {t(window.agenta?.remotePort
+            {t(window.agenta?.remoteId
               ? "请检查远端 Agenta 连接，或通过连接设置重新连接。"
               : "请确认后端已启动，或在项目根目录运行 `cargo build -p agentad`。")}
           </p>

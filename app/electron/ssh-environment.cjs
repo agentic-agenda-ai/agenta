@@ -86,7 +86,8 @@ function authenticatedHealth(port, token) {
       response.on("end", () => {
         try {
           const reply = JSON.parse(body);
-          resolve(reply.jsonrpc === "2.0" && reply.id === 1 && reply.result?.ok === true);
+          resolve(reply.jsonrpc === "2.0" && reply.id === 1 && reply.result?.ok === true
+            ? reply.result : false);
         } catch {
           resolve(false);
         }
@@ -163,6 +164,7 @@ async function connectSsh(target, signal, {
   let child;
   let channel;
   let closed = false;
+  let onDisconnect;
   function close() {
     if (closed) return;
     closed = true;
@@ -170,6 +172,7 @@ async function connectSsh(target, signal, {
     channel?.close();
     child?.kill();
     if (!child) void cleanup();
+    onDisconnect?.();
   }
   async function cleanup() {
     await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
@@ -194,37 +197,149 @@ async function connectSsh(target, signal, {
     // the port between allocation and the OpenSSH control request.
     await forward(forwardingArgs(target.host, socket, port, target.port), signal);
     error = "healthFailed";
-    if (closed || !await health(port, token) || closed) throw new Error(error);
+    async function verify(token, expectedId) {
+      const result = !closed && await health(port, token);
+      if (!result || closed) throw new Error("healthFailed");
+      const id = result.environmentId;
+      if (expectedId && id !== expectedId) throw new Error("environmentMismatch");
+      if (typeof id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) {
+        throw new Error("environmentIdMissing");
+      }
+      return id;
+    }
+    const id = await verify(token);
 
-    return { target, port, alive: () => !closed, readToken: () => channel.read(), close };
-  } catch {
+    return {
+      id, port, close,
+      alive: () => !closed,
+      onDisconnect: (listener) => { onDisconnect = listener; },
+      async authenticate() {
+        const currentToken = await channel.read();
+        await verify(currentToken, id);
+        return currentToken;
+      },
+    };
+  } catch (cause) {
     close();
-    throw new Error(error);
+    throw new Error(cause.message === "environmentIdMissing" ? cause.message : error);
   }
 }
 
-function createEnvironment(connect = connectSsh) {
+const retryDelays = [1000, 2000, 4000, 8000, 16000, 30000];
+
+function createEnvironment(connect = connectSsh, publish = () => {}, delays = retryDelays) {
   let remote = null;
   let pending = null;
   let disposed = false;
 
+  function update(selected, status) {
+    selected.status = status;
+    publish();
+  }
+
+  function attach(selected, tunnel) {
+    selected.tunnel = tunnel;
+    tunnel.onDisconnect(() => {
+      if (selected === remote && selected.tunnel === tunnel) lost(selected, tunnel);
+    });
+    update(selected, { phase: "ready" });
+  }
+
+  function stop(selected) {
+    if (!selected) return;
+    clearTimeout(selected.timer);
+    selected.attempt?.abort();
+    const tunnel = selected.tunnel;
+    selected.tunnel = null;
+    tunnel?.close();
+  }
+
+  function retry(selected, error, delay) {
+    if (disposed || remote !== selected) return;
+    if (error === "environmentMismatch" || error === "environmentIdMissing" || delay === undefined) {
+      update(selected, { phase: "failed", error });
+      return;
+    }
+    update(selected, { phase: "backoff", retryAt: Date.now() + delay });
+    selected.timer = setTimeout(() => void reconnect(selected), delay);
+  }
+
+  function lost(selected, tunnel, error = "sshFailed") {
+    if (disposed || remote !== selected || selected.tunnel !== tunnel) return;
+    selected.tunnel = null;
+    tunnel.close();
+    selected.failures = 0;
+    retry(selected, error, delays[0]);
+  }
+
+  async function reconnect(selected) {
+    if (disposed || remote !== selected || selected.attempt || selected.tunnel) return;
+    clearTimeout(selected.timer);
+    const controller = new AbortController();
+    selected.attempt = controller;
+    update(selected, { phase: "connecting" });
+    let tunnel;
+    try {
+      tunnel = await connect(selected.target, controller.signal);
+      controller.signal.throwIfAborted();
+      if (tunnel.id !== selected.id) throw new Error("environmentMismatch");
+      if (!tunnel.alive()) throw new Error("sshFailed");
+      attach(selected, tunnel);
+    } catch (error) {
+      tunnel?.close();
+      if (!controller.signal.aborted) retry(selected, error.message, delays[++selected.failures]);
+    } finally {
+      selected.attempt = null;
+    }
+  }
+
   return {
     get remote() { return remote; },
+    get status() { return remote && { ...remote.target, ...remote.status }; },
+    async authenticate(selected, tunnel) {
+      try {
+        return await tunnel.authenticate();
+      } catch (error) {
+        lost(selected, tunnel, error.message);
+        throw error;
+      }
+    },
+    retry() {
+      if (!remote) return;
+      if (remote.tunnel) {
+        publish();
+      } else {
+        remote.failures = 0;
+        void reconnect(remote);
+      }
+    },
     async switchTo(target, prepare) {
       if (pending || disposed) throw new Error("switchBusy");
       const controller = new AbortController();
       pending = controller;
-      let candidate;
+      let tunnel;
       try {
-        candidate = target && await connect(target, controller.signal);
+        tunnel = target && await connect(target, controller.signal);
+        const candidate = tunnel && { target, id: tunnel.id, tunnel, failures: 0 };
+        if (candidate && target.host === remote?.target.host &&
+            target.port === remote.target.port && candidate.id !== remote.id) {
+          throw new Error("environmentMismatch");
+        }
+        if (candidate && remote && candidate.id === remote.id && tunnel.alive() && !controller.signal.aborted) {
+          stop(remote);
+          remote.target = target;
+          attach(remote, tunnel);
+          return remote;
+        }
         await prepare(candidate);
-        if (controller.signal.aborted || (candidate && !candidate.alive())) throw new Error("sshFailed");
-        const previous = remote;
+        if (controller.signal.aborted || (tunnel && !tunnel.alive())) throw new Error("sshFailed");
+        stop(remote);
         remote = candidate;
-        previous?.close();
+        if (candidate) attach(candidate, tunnel);
+        else publish();
         return remote;
       } catch (error) {
-        candidate?.close();
+        tunnel?.close();
         throw error;
       } finally {
         pending = null;
@@ -233,7 +348,7 @@ function createEnvironment(connect = connectSsh) {
     close() {
       disposed = true;
       pending?.abort();
-      remote?.close();
+      stop(remote);
     },
   };
 }

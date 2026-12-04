@@ -9,6 +9,7 @@ const { test } = require("node:test");
 const { authenticatedHealth, connectSsh, createEnvironment, sshTarget } = require("../electron/ssh-environment.cjs");
 
 const target = sshTarget("dev.user@mac-mini", 4719);
+const fixtureId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const fixtureToken = "a".repeat(32);
 
 test("accepts explicit aliases and destinations and rejects options, shell text and invalid ports", () => {
@@ -49,7 +50,7 @@ async function fixture(t, options = {}) {
     },
     health: async (port, token) => {
       data.calls.push(["health", port, token]);
-      return options.healthy ?? true;
+      return options.healthy === false ? false : { ok: true, environmentId: fixtureId };
     },
   });
   t.after(async () => {
@@ -72,12 +73,12 @@ test("uses one strict SSH login, loopback-only forwarding and a fresh login-user
     "-O", "forward", "-o", "ExitOnForwardFailure=yes", "-L", "127.0.0.1:15389:127.0.0.1:4719", "--", target.host]);
   assert.deepEqual(f.calls[1], ["health", 15389, fixtureToken]);
   await fs.writeFile(f.tokenPath, "b".repeat(32));
-  assert.deepEqual(await Promise.all([remote.readToken(), remote.readToken()]), ["b".repeat(32), "b".repeat(32)]);
+  assert.deepEqual(await Promise.all([remote.authenticate(), remote.authenticate()]), ["b".repeat(32), "b".repeat(32)]);
   remote.close();
   remote.close();
   await Promise.all(f.exits);
   assert.equal(remote.alive(), false);
-  await assert.rejects(remote.readToken(), { message: "sshFailed" });
+  await assert.rejects(remote.authenticate(), { message: "sshFailed" });
 });
 
 test("rejects symlinked, missing and malformed tokens before forwarding", async (t) => {
@@ -99,13 +100,13 @@ test("failed forwarding or failed authentication leaves the active environment i
     await t.test(JSON.stringify(options), async (t) => {
       const f = await fixture(t, options);
       let activeClosed = false;
-      const active = { alive: () => true, close: () => { activeClosed = true; } };
+      const active = { id: "current", onDisconnect() {}, alive: () => true, close: () => { activeClosed = true; } };
       const state = createEnvironment((destination, signal) =>
         destination === target ? f.connect(signal) : Promise.resolve(active));
       await state.switchTo({ host: "current", port: 4719 }, () => {});
       await assert.rejects(state.switchTo(target, () => assert.fail("unverified candidate")),
         { message: options.forwardFails ? "sshFailed" : "healthFailed" });
-      assert.equal(state.remote, active);
+      assert.equal(state.remote.tunnel, active);
       assert.equal(activeClosed, false);
       await Promise.all(f.exits);
       await state.switchTo(null, () => {});
@@ -132,14 +133,15 @@ test("closing the client aborts an in-flight switch and closes the active tunnel
   assert.equal(state.remote, null);
 });
 
-test("an exited active tunnel stays selected until an explicit switch", async (t) => {
+test("an exited active tunnel stays selected in backoff and quit cancels the timer", async (t) => {
   const f = await fixture(t);
   const state = createEnvironment((_target, signal) => f.connect(signal));
   await state.switchTo(target, () => {});
   f.child.kill();
   await Promise.all(f.exits);
   assert.equal(state.remote.target, target);
-  assert.equal(state.remote.alive(), false);
+  assert.equal(state.remote.tunnel, null);
+  assert.equal(state.status.phase, "backoff");
   state.close();
 });
 
@@ -162,7 +164,7 @@ test("health requires a successful authenticated JSON-RPC reply and disallows re
     };
     return request;
   });
-  assert.equal(await authenticatedHealth(15389, fixtureToken), true);
+  assert.deepEqual(await authenticatedHealth(15389, fixtureToken), { ok: true });
   status = 401;
   assert.equal(await authenticatedHealth(15389, fixtureToken), false);
   status = 302;
@@ -170,4 +172,36 @@ test("health requires a successful authenticated JSON-RPC reply and disallows re
   status = 200;
   reply = { ok: true };
   assert.equal(await authenticatedHealth(15389, fixtureToken), false);
+});
+
+test("backs off, blocks a different environment, and retries the original environment on request", async (t) => {
+  const states = new EventEmitter();
+  const a = await fixture(t);
+  let id = fixtureId;
+  let attempt = 0;
+  const state = createEnvironment(async (_target, signal) => {
+    if (++attempt === 2) throw new Error("sshFailed");
+    const tunnel = await a.connect(signal);
+    return { ...tunnel, id };
+  }, () => states.emit(state.status.phase), [1, 1, 1]);
+  t.after(() => state.close());
+
+  await state.switchTo(target, () => {});
+  const selected = state.remote;
+  const waiting = once(states, "backoff");
+  const failed = once(states, "failed");
+  id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  a.child.kill();
+  await waiting;
+  await failed;
+  assert.equal(attempt, 3);
+  assert.equal(state.remote, selected);
+  assert.equal(state.remote.tunnel, null);
+  assert.equal(state.status.error, "environmentMismatch");
+  id = fixtureId;
+  const ready = once(states, "ready");
+  state.retry();
+  await ready;
+  assert.equal(state.remote, selected);
+  assert.equal(state.remote.tunnel.id, fixtureId);
 });
