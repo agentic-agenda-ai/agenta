@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { PendingAction, ResolveActionParams, Session, Todo, TodoShareStatus } from "../protocol";
+import type { PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
@@ -152,13 +152,12 @@ function ReviewDecision({ id, disabled, approveBlock, busy, ownerSubmission, onD
   );
 }
 
-export function TodoApprovals({ todo, visible, sessions, actions: recentActions, acceptBlock, sharing, mutationsPaused, onOpenSession, onResolve }: {
+export function TodoApprovals({ todo, visible, sessions, actions: recentActions, acceptBlock, mutationsPaused, onOpenSession, onResolve }: {
   todo: Todo;
   visible: boolean;
   sessions: Session[];
   actions: PendingAction[];
   acceptBlock?: string;
-  sharing?: TodoShareStatus;
   mutationsPaused: boolean;
   onOpenSession: (session: Session, focusId: string) => void;
   onResolve: (action: PendingAction, params: ResolveActionParams) => Promise<PendingAction>;
@@ -195,25 +194,14 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
   const history = resolved.filter((action) => action !== accepted);
   if (!pending.length && !accepted && !history.length && !historyError) return null;
 
-  function sharedReview(action: PendingAction) {
-    return action.id === sharing?.latestActionId ? sharing.share?.review : undefined;
-  }
-
-  function jointBlock(action: PendingAction) {
-    if (sharing?.reviewRequired && (!sharing.share?.active || sharedReview(action)?.state !== "approved")) {
-      return t("请先发布当前版本并取得协作者同意");
-    }
-  }
-
   async function decide(action: PendingAction, decision: Decision, feedback?: string): Promise<boolean> {
     if (deciding.current || connection !== "online" || closed || mutationsPaused || action.status !== "pending"
-        || (action.action.kind === "todoComplete" && decision === "approve" && (acceptBlock || reviewBlock(todo, action) || jointBlock(action)))) return false;
+        || (action.action.kind === "todoComplete" && decision === "approve" && (acceptBlock || reviewBlock(todo, action)))) return false;
     deciding.current = true;
     setBusy({ id: action.id, decision });
     setFailure(undefined);
     try {
-      const reviewVersion = action.action.kind === "todoComplete" ? sharedReview(action)?.version : undefined;
-      const result = await onResolve(action, { id: action.id, decision, feedback, reviewVersion });
+      const result = await onResolve(action, { id: action.id, decision, feedback });
       if (result.status === "failed") {
         setFailure({ id: action.id, message: result.result ? t(result.result) : t("执行失败") });
         return false;
@@ -272,7 +260,6 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
       {pending.map((action) => {
         const review = action.action.kind === "todoComplete";
         const criteriaBlock = review ? reviewBlock(todo, action) : undefined;
-        const joint = review ? sharedReview(action) : undefined;
         const decision = busy?.id === action.id ? busy.decision : undefined;
         const disabled = Boolean(busy) || mutationsPaused || connection !== "online";
         return (
@@ -284,13 +271,6 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
             {review ? (
               <ReviewEvidence action={action} currentCriteria={criteriaBlock ? todo.doneWhen : undefined} />
             ) : <p className="approval-detail">{action.detail}</p>}
-            {joint?.evidence ? (
-              <dl className="todo-review-evidence">
-                <dt>{t("可分享的验收证据")}</dt>
-                <dd>{joint.evidence}</dd>
-                {joint.feedback ? <><dt>{t("协作者的验收意见")}</dt><dd>{joint.feedback}</dd></> : null}
-              </dl>
-            ) : null}
             {action.action.kind === "larkReply" ? (
               <blockquote className="approval-payload">{action.action.text}</blockquote>
             ) : null}
@@ -310,7 +290,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
                 onAnswer={(answer) => decide(action, "answer", answer)} />
             ) : review ? (
               <ReviewDecision id={action.id} busy={decision} disabled={disabled} ownerSubmission={!action.sessionId}
-                approveBlock={criteriaBlock ?? jointBlock(action) ?? acceptBlock}
+                approveBlock={criteriaBlock ?? acceptBlock}
                 onDecide={(choice, feedback) => decide(action, choice, feedback)} />
             ) : (
               <div className="approval-actions">

@@ -44,7 +44,6 @@ import { RoutinesView } from "./RoutinesView";
 import { TodoBackgroundRuns } from "./TodoBackgroundRuns";
 import { TodoMemory } from "./TodoMemory";
 import { TodoApprovals, todoActionCardId } from "./TodoApprovals";
-import { TodoSharing, useTodoShare } from "./TodoSharing";
 import { TodoDelegations } from "./TodoDelegations";
 import { TodoPullRequests } from "./TodoPullRequests";
 import { externalConversationUrl } from "../lib/conversation-links";
@@ -118,7 +117,6 @@ export function TodoDetail({
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>(() => openingTab(todo, nextStep, selectedSessionId));
-  const sharing = useTodoShare(todo, tab === "overview");
   const [newConversation, setNewConversation] = useState<number>();
   const [draftAgentChoice, setDraftAgentChoice] = useState("");
   const [historySessionId, setHistorySessionId] = useState<string | null>(null);
@@ -179,8 +177,7 @@ export function TodoDetail({
   const runningBlock = running ? t("当前回合结束后可用") : undefined;
   const approvalBlock = runtimeApproval || pendingRequests.some((action) => action.action.kind !== "todoComplete")
     ? t("处理审批后可用") : runningBlock;
-  const closureBlock = !closed && sharing.status?.reviewRequired ? t("此 Todo 启用了共同验收，请通过验收卡完成")
-    : pendingRequests.length > 0 || runtimeApproval
+  const closureBlock = pendingRequests.length > 0 || runtimeApproval
     ? t("请先处理待审批或待验收的请求。") : runningBlock;
   const activeSession = currentSessions.find((session) => session.id === selectedSessionId) ??
     runtimeApproval ??
@@ -704,7 +701,6 @@ export function TodoDetail({
       <div className={tab === "sessions" ? "detail-body todo-session-body todo-workflow-body" : "detail-body todo-workflow-body"}>
         <TodoApprovals
           todo={todo}
-          sharing={sharing.status}
           visible={tab === "overview"}
           sessions={sessions}
           actions={todoRequests}
@@ -822,7 +818,6 @@ export function TodoDetail({
                 <span>{dateTime(todo.createdAt)}</span>
               </div>
             </div>
-            <TodoSharing key={todo.id} todo={todo} sharing={sharing} />
             <TodoPullRequests todo={todo} onOpenLink={openLink} />
             <TodoDelegations todo={todo} onOpenTodo={onOpenTodo} />
             {!archived ? (

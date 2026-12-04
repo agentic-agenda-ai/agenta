@@ -208,6 +208,8 @@ export function Sidebar({
             onClick={() => onView("all")} />
           <SideLink label={t("已归档 Todo")} icon="archive" active={view === "archive"}
             onClick={() => onView("archive")} />
+          <SideLink label={t("协作空间")} icon="team" active={view === "spaces"}
+            onClick={() => onView("spaces")} />
         </div>
         {sections.map(({ kind, label, icon, entries }) => {
           const fixed = new Set(pins.filter((pin) => pin.kind === kind).map((pin) => pin.id));

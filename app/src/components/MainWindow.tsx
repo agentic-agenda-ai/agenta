@@ -24,6 +24,7 @@ import { AppearanceSettings } from "./InterfaceSettings";
 import StandaloneChat from "./StandaloneChat";
 import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
+import { SpacesView } from "./SpacesView";
 import { WorkspacesView } from "./WorkspacesView";
 import { ComposeIcon, EmptyState, ResizableDialog } from "./ui";
 import { ConversationSearch, type MessageTarget } from "./ConversationSearch";
@@ -764,6 +765,7 @@ export function MainWindow() {
         />
 
         {view === "inbox" ? <InboxView onOpenTodo={openCreatedTodo} /> : null}
+        {view === "spaces" ? <SpacesView /> : null}
         {view === "settings" ? (
           settingsTab === "agents" ? <AgentsView onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />
