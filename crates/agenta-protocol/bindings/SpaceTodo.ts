@@ -3,4 +3,4 @@ import type { SpaceReview } from "./SpaceReview";
 import type { SpaceReviewPolicy } from "./SpaceReviewPolicy";
 import type { SpaceTodoStatus } from "./SpaceTodoStatus";
 
-export type SpaceTodo = { id: string, projectId?: string, title: string, description: string, doneWhen: string, status: SpaceTodoStatus, version: number, assigneeId?: string, result?: string, updatedAt: string, updatedBy: string, submittedBy?: string, submittedReviewPolicy?: SpaceReviewPolicy, review?: SpaceReview, };
+export type SpaceTodo = { id: string, projectId?: string, parentId?: string, title: string, description: string, doneWhen: string, status: SpaceTodoStatus, version: number, assigneeId?: string, result?: string, updatedAt: string, updatedBy: string, submittedBy?: string, submittedReviewPolicy?: SpaceReviewPolicy, review?: SpaceReview, };

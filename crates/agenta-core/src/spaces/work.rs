@@ -247,6 +247,7 @@ impl Space {
         agent: &SpaceAgent,
         group_id: Option<&str>,
     ) -> Result<()> {
+        project.ensure_active()?;
         ensure!(
             agent
                 .project_id
@@ -426,8 +427,32 @@ impl Space {
             |run| {
                 run.public.todo_id == todo
                     && run.public.todo_version != version
-                    && (run.public.status == Queued || run.public.awaiting_start == Some(true))
+                    && run.is_unstarted()
             },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn fail_archived_project_runs(
+        &mut self,
+        conn: &mut SqliteConnection,
+        actor: &str,
+        project_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let todo_ids: std::collections::HashSet<_> = self
+            .todos
+            .iter()
+            .filter(|todo| self.todo_project_id(todo) == project_id)
+            .map(|todo| todo.id.clone())
+            .collect();
+        self.fail_runs(
+            conn,
+            Some(actor),
+            now,
+            "项目已归档，需要人工重新派工",
+            |run| run.is_unstarted() && todo_ids.contains(&run.public.todo_id),
         )
         .await?;
         Ok(())
@@ -561,5 +586,11 @@ impl Space {
                 .await?;
         }
         Ok(!failed.is_empty())
+    }
+}
+
+impl Run {
+    fn is_unstarted(&self) -> bool {
+        self.public.status == Queued || self.public.awaiting_start == Some(true)
     }
 }

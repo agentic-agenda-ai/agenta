@@ -52,6 +52,8 @@ pub struct SpaceProject {
     pub id: Id,
     pub name: String,
     pub review_policy: SpaceReviewPolicy,
+    #[serde(default)]
+    pub archived: bool,
     pub agent_ids: Vec<Id>,
 }
 
@@ -63,6 +65,9 @@ pub struct SpaceTodo {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub project_id: Option<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_id: Option<Id>,
     pub title: String,
     pub description: String,
     pub done_when: String,
@@ -234,6 +239,7 @@ pub enum SpaceOperation {
         project_id: Id,
         name: Option<String>,
         review_policy: Option<SpaceReviewPolicy>,
+        archived: Option<bool>,
     },
     #[serde(rename = "space.memberRevoke")]
     MemberRevoke { member_id: Id },
@@ -243,6 +249,7 @@ pub enum SpaceOperation {
         description: String,
         done_when: String,
         project_id: Option<Id>,
+        parent_id: Option<Id>,
     },
     #[serde(rename = "space.todoUpdate")]
     TodoUpdate {
