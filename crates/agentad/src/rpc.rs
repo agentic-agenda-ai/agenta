@@ -165,6 +165,7 @@ async fn dispatch_inner(
             }
             state.runtime_manager.stop_all().await;
             crate::space_worker::clear(state).await.map_err(internal)?;
+            crate::spaces::memberships::clear(state).await.map_err(internal)?;
             state.store.clear_all().await.map_err(internal)?;
             state.refresh_sources().await.map_err(internal)?;
             let bootstrap = state.bootstrap().await.map_err(internal)?;
@@ -380,13 +381,13 @@ async fn dispatch_inner(
             let params: CreateTodoFromSessionParams = parse(params)?;
             to_value(crate::agent_tools::create_todo(state, params).await?)
         }
-        "space.list" | "space.create" | "space.get" | "space.invite"
+        "space.list" | "space.create" | "space.join" | "space.get" | "space.invite"
         | "space.projectCreate" | "space.projectUpdate"
         | "space.memberRevoke" | "space.todoCreate" | "space.todoUpdate" | "space.todoReview"
         | "space.groupCreate" | "space.groupSetAgents" | "space.agentInvite"
         | "space.agentRevoke" | "space.todoDispatch" | "space.todoScheduleFollowup"
         | "space.todoCancelFollowup" => {
-            crate::spaces::owner(state, method, params).await
+            crate::spaces::desktop(state, method, params).await
         }
         "todo.update" => {
             let params: UpdateTodoParams = parse(params)?;

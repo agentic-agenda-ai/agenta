@@ -1,64 +1,47 @@
 import { useRef, useState, type FormEvent, type RefObject } from "react";
 import { t } from "../lib/i18n";
+import type { JoinSpaceResult } from "../protocol/JoinSpaceResult";
 import { Modal } from "./ui";
 
-function memberInvite(raw: string): URL | undefined {
-  const value = raw.trim();
-  if (!URL.canParse(value)) return;
-  const url = new URL(value);
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return;
-  const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
-  if (url.username || url.password || !url.hash.slice(1) || !url.pathname.startsWith("/spaces/")) return;
-  if (!uuid.test(url.pathname.slice("/spaces/".length))) return;
-  const query = [...url.searchParams.entries()];
-  if (query.length && (query.length !== 1 || query[0][0] !== "project" || !uuid.test(query[0][1]))) return;
-  return url;
-}
-
-export function JoinSpaceDialog({ onClose, returnFocus }: {
+export function JoinSpaceDialog({ onClose, onJoined, join, returnFocus }: {
   onClose: () => void;
+  onJoined: (result: JoinSpaceResult) => void;
+  join: (inviteUrl: string) => Promise<JoinSpaceResult>;
   returnFocus: RefObject<HTMLButtonElement | null>;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [error, setError] = useState("");
-  const [opening, setOpening] = useState(false);
+  const [joining, setJoining] = useState(false);
   const formId = "join-space-form";
 
-  async function openInvite(event: FormEvent<HTMLFormElement>) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const field = input.current;
-    if (!field || opening || !window.agenta?.openExternal) return;
-    const invite = memberInvite(field.value);
-    if (!invite) {
-      setError(t("请输入有效的协作空间成员邀请链接。"));
-      field.focus();
-      return;
-    }
-    field.value = "";
-    setOpening(true);
+    if (!field || joining) return;
+    setJoining(true);
     setError("");
     try {
-      await window.agenta.openExternal(invite.href);
-      onClose();
-    } catch {
-      setError(t("打开邀请失败，请重新粘贴链接。"));
+      const result = await join(field.value.trim());
+      field.value = "";
+      onJoined(result);
+    } catch (error) {
+      setError(error instanceof Error ? t(error.message) : t("加入失败，请检查邀请链接后重试。"));
     } finally {
-      setOpening(false);
+      setJoining(false);
     }
   }
 
   return (
     <Modal title={t("加入空间")} width={440} initialFocus="input" returnFocus={returnFocus}
-      onClose={() => { if (!opening) onClose(); }}
+      onClose={() => { if (!joining) onClose(); }}
       footer={<>
-        <button className="ghost-button" type="button" disabled={opening} onClick={onClose}>{t("取消")}</button>
-        <button className="primary-button" type="submit" form={formId} disabled={opening}>{t("打开邀请")}</button>
+        <button className="ghost-button" type="button" disabled={joining} onClick={onClose}>{t("取消")}</button>
+        <button className="primary-button" type="submit" form={formId} disabled={joining}>{joining ? t("正在加入…") : t("加入")}</button>
       </>}>
-      <form id={formId} onSubmit={(event) => void openInvite(event)}>
+      <form id={formId} onSubmit={(event) => void submit(event)}>
         <label htmlFor="join-space-invite" className="field-label">{t("成员邀请链接")}</label>
         <input id="join-space-invite" ref={input} className="text-input" type="password" autoComplete="off"
-          spellCheck={false} required disabled={opening} onChange={() => setError("")} />
+          spellCheck={false} required disabled={joining} onChange={() => setError("")} />
         {error ? <p className="todo-inline-error" role="alert">{error}</p> : null}
       </form>
     </Modal>

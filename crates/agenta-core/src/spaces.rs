@@ -42,6 +42,7 @@ pub enum Redemption {
 }
 
 pub struct Redeemed {
+    pub space: SpaceSummary,
     pub credential: String,
     pub agent_id: Option<Id>,
     pub project_id: Option<Id>,
@@ -140,6 +141,16 @@ pub async fn list(store: &Store) -> Result<Vec<SpaceSummary>> {
         .into_iter()
         .map(|(id, name)| SpaceSummary { id, name })
         .collect())
+}
+
+pub async fn is_local(store: &Store, id: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM entities WHERE kind=? AND id=?)")
+            .bind(KIND)
+            .bind(id)
+            .fetch_one(store.pool())
+            .await?,
+    )
 }
 
 pub async fn create(store: &Store, name: &str) -> Result<SpaceSummary> {
@@ -314,6 +325,7 @@ pub async fn redeem(
     space.save(&mut tx).await?;
     tx.commit().await?;
     Ok(Redeemed {
+        space: space.summary,
         credential,
         agent_id,
         project_id,

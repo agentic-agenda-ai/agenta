@@ -31,6 +31,7 @@ import type { SpaceSnapshot } from "../protocol/SpaceSnapshot";
 import { projectName, todoProject } from "../lib/personalProjects";
 import { JoinSpaceDialog } from "./JoinSpaceDialog";
 import { PersonalProjectDialog } from "./PersonalProjectDialog";
+import type { JoinSpaceResult } from "../protocol/JoinSpaceResult";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { WorkspacesView } from "./WorkspacesView";
 import { ComposeIcon, EmptyState, ResizableDialog } from "./ui";
@@ -895,6 +896,7 @@ export function MainWindow() {
           onSpace={(id) => openSpace(id)}
           onSpaceProject={openSpace}
           onJoinSpace={(trigger) => {
+            if (!canLeaveSpace()) return;
             joinSpaceTrigger.current = trigger;
             setJoiningSpace(true);
           }}
@@ -1145,7 +1147,17 @@ export function MainWindow() {
           if (projectDialog === "new") openScope({ kind: "project", id: project.id });
         }}
       /> : null}
-      {joiningSpace ? <JoinSpaceDialog returnFocus={joinSpaceTrigger} onClose={() => setJoiningSpace(false)} /> : null}
+      {joiningSpace ? <JoinSpaceDialog
+        returnFocus={joinSpaceTrigger} onClose={() => setJoiningSpace(false)}
+        join={(inviteUrl) => rpc<JoinSpaceResult>("space.join", { inviteUrl })}
+        onJoined={({ space, projectId }) => {
+          spaceDraft.current = false;
+          setJoiningSpace(false);
+          setSpaces((current) => [...current.filter((entry) => entry.id !== space.id), space]);
+          setSpaceListRequest((current) => current + 1);
+          openSpace(space.id, projectId);
+        }}
+      /> : null}
       {creatingSpace ? <CreateSpaceDialog returnFocus={createSpaceTrigger} onClose={() => setCreatingSpace(false)} onCreated={(summary) => {
         createSpaceTrigger.current = null;
         setSpaces((current) => [...current.filter((space) => space.id !== summary.id), summary]);
