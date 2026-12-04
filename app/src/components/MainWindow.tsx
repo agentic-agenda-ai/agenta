@@ -12,6 +12,7 @@ import { conversationRunningLabel } from "../lib/conversationRecovery";
 import { sortTodos, todayTodos, upcomingTodos, todoSearchTerms, type TodoSort } from "../lib/todoAgenda";
 import { Sidebar } from "./Sidebar";
 import { SpaceAttention } from "./SpaceAttention";
+import { SpaceAgenda } from "./SpaceAgenda";
 import { TodoFilters } from "./TodoFilters";
 import { TodoList } from "./TodoList";
 import { TodoBoard } from "./TodoBoard";
@@ -1087,6 +1088,13 @@ export function MainWindow() {
                   />
                   {todos.length > 0 || pendingStandalone.length === 0 ? todoRows : null}
                   <SpaceAttention spaces={spaces} onOpenTodo={openSpace} onOpenWorker={openAttentionWorker} />
+                </div>
+              ) : agendaView ? (
+                <div className="list-scroll">
+                  <SpaceAgenda key={view} spaces={spaces} spaceListStatus={spaceListStatus} now={agendaNow}
+                    upcoming={upcomingView} onOpenTodo={openSpace}
+                    onReloadSpaces={() => setSpaceListRequest((current) => current + 1)} />
+                  {todoRows}
                 </div>
               ) : todoRows}
             </section>

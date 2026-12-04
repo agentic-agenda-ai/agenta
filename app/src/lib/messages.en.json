@@ -1,4 +1,9 @@
 {
+  "我负责的协作 Todo": "Shared Todos I own",
+  "已安排跟进": "Scheduled follow-ups",
+  "未安排跟进": "Without a scheduled follow-up",
+  "待安排": "Unscheduled",
+  "此视图没有我负责的协作 Todo": "No shared Todos assigned to me in this view",
   "需要我处理的协作事项": "Collaboration items that need me",
   "暂时没有需要处理的个人事项": "No personal items need attention",
   "选择协作空间": "Choose a collaboration space",

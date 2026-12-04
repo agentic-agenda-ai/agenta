@@ -9,6 +9,8 @@ app.setPath("userData", profile);
 
 function installFixture() {
   const at = "2026-12-04T08:00:00Z";
+  const now = new Date();
+  const dayAt = (offset) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 12).toISOString();
   const workspace = { id: "repo", name: "Agenta repo", path: "/fixture/agenta", kind: "repo", defaultGroupId: "maintenance" };
   const groups = [
     { id: "release", name: "开发小组", allowedWorkspaceIds: ["repo"] },
@@ -18,7 +20,7 @@ function installFixture() {
   const todos = [{
     id: "attention-personal", projectId: "personal", title: "个人待处理事项", status: "needs_me",
     needsMeReason: "核对记录", description: "", doneWhen: "", priority: "medium", quadrant: "not_urgent_important",
-    tags: [], workspaceIds: [], plan: [], pullRequests: [], createdAt: at, updatedAt: at,
+    tags: [], workspaceIds: [], plan: [], pullRequests: [], createdAt: at, updatedAt: at, dueAt: dayAt(0),
   }];
   const space = { id: "team", name: "客户端团队", role: "owner" };
   const snapshot = {
@@ -42,7 +44,22 @@ function installFixture() {
       submittedBy: "member", submittedReviewPolicy: "two_person" },
     { id: "inactive-submission", projectId: "feishu", title: "已失效的提交者", status: "in_review",
       submittedBy: "inactive", submittedReviewPolicy: "two_person" },
+    { id: "agenda-today", projectId: "feishu", title: "今天跟进接入", assigneeId: "member", status: "in_progress" },
+    { id: "agenda-future", projectId: "shared", title: "明天跟进客户", assigneeId: "member" },
+    { id: "agenda-waiting", projectId: "shared", title: "昨日跟进仍在等待", assigneeId: "member" },
+    { id: "agenda-undated", projectId: "feishu", title: "撤销跟进的事项", assigneeId: "member" },
+    { id: "agenda-archived", projectId: "archived", title: "归档项目里的本人事项", assigneeId: "member" },
+    { id: "agenda-done", projectId: "feishu", title: "已完成的本人事项", assigneeId: "member", status: "done" },
+    { id: "agenda-other", projectId: "feishu", title: "同事今天跟进", assigneeId: "partner" },
+    { id: "agenda-orphan", projectId: "missing", title: "缺少项目的本人事项", assigneeId: "member" },
   ].map((todo) => ({ description: "", doneWhen: "", status: "open", version: 1, updatedAt: at, ...todo }));
+  const followups = [
+    ["agenda-today", "feishu", 0, "scheduled"],
+    ["agenda-future", "shared", 1, "scheduled"],
+    ["agenda-waiting", "shared", -1, "waiting"],
+    ["agenda-undated", "feishu", 0, "cancelled"],
+    ["agenda-other", "feishu", 0, "scheduled"],
+  ].map(([todoId, projectId, day, status]) => ({ id: "follow-" + todoId, todoId, projectId, at: dayAt(day), status }));
   const runs = [{ id: "pending-run", todoId: "feishu-todo", agentId: "own-agent",
     status: "running", awaitingStart: true, updatedAt: at, todoVersion: 1 }];
   const worker = { id: "worker", agentId: "own-agent", status: "online", source: "http://localhost/spaces/team",
@@ -64,7 +81,13 @@ function installFixture() {
     readyState = 0;
 
     constructor() {
+      window.projectFixture.goOffline = () => {
+        window.projectFixture.offline = true;
+        this.close();
+        this.onclose?.();
+      };
       queueMicrotask(() => {
+        if (window.projectFixture.offline) return;
         this.readyState = 1;
         this.onopen?.();
       });
@@ -83,20 +106,24 @@ function installFixture() {
         case "delivery.due":
         case "approval.listForTodo": return reply([]);
         case "space.list": return reply([space]);
-        case "space.get": return reply({
-          ...space, actorId: "member", groups: [], runs,
-          members: [
-            { id: "member", name: "我", active: true },
-            { id: "partner", name: "同事", active: true },
-            { id: "inactive", name: "已移除成员", active: false },
-          ],
-          agents: [{ id: "partner-agent", name: "同事的 Agent", memberId: "partner", active: true }],
-          todos: sharedTodos,
-          projects: [{ id: "shared", name: "共享待办" }, { id: "feishu", name: "飞书接入" },
-            { id: "archived", name: "已归档项目", archived: true }]
-            .map((project) => ({ ...project, agentIds: [], reviewPolicy: "assignee" })),
-          defaultProjectId: "shared",
-        });
+        case "space.get":
+          if (window.projectFixture.spaceDenied) {
+            return emit({ jsonrpc: "2.0", id, error: { code: -32000, message: "Access denied" } });
+          }
+          return reply({
+            ...space, actorId: "member", groups: [], runs, followups,
+            members: [
+              { id: "member", name: "我", active: !window.projectFixture.actorInactive },
+              { id: "partner", name: "同事", active: true },
+              { id: "inactive", name: "已移除成员", active: false },
+            ],
+            agents: [{ id: "partner-agent", name: "同事的 Agent", memberId: "partner", active: true }],
+            todos: sharedTodos,
+            projects: [{ id: "shared", name: "共享待办" }, { id: "feishu", name: "飞书接入" },
+              { id: "archived", name: "已归档项目", archived: true }]
+              .map((project) => ({ ...project, agentIds: [], reviewPolicy: "assignee" })),
+            defaultProjectId: "shared",
+          });
         case "spaceWorker.list": return reply([worker]);
         case "space.todoCreate": {
           const todo = { ...params, id: "shared-captured", status: "open", version: 1 };
@@ -359,7 +386,54 @@ async function run() {
       activeWindow = window;
       captureWindow.destroy();
     }
-    console.log("Personal projects, collaboration invites and explicit shared capture passed");
+    const agenda = ".space-agenda";
+    const todayLink = '.side-item[title="今日"]';
+    const upcomingLink = '.side-item[title="接下来"]';
+    const agendaTitles = () => page(() => [...document.querySelectorAll(".space-agenda .todo-title")].map((row) => row.textContent));
+    await click(todayLink);
+    await find(".todo-row", "个人待处理事项");
+    await find(`${agenda} summary`, "我负责的协作 Todo");
+    const reads = (await calls("space.get")).length;
+    assert.deepEqual(await agendaTitles(), []);
+    assert.equal(await page(() => document.querySelector(".list-count").textContent), "1 项");
+    await click(`${agenda} summary`);
+    await find(`${agenda} [aria-label="已安排跟进"] .todo-row`, "今天跟进接入");
+    await find(`${agenda} [aria-label="已安排跟进"] .todo-row`, "昨日跟进仍在等待");
+    await find(`${agenda} [aria-label="未安排跟进"] .todo-row`, "撤销跟进的事项");
+    assert.deepEqual((await agendaTitles()).sort(), ["今天跟进接入", "撤销跟进的事项", "昨日跟进仍在等待", "负责人验收"].sort());
+    assert.equal((await calls("space.get")).length, reads + 1);
+    assert.equal(await page(() => document.querySelector(".list-count").textContent), "1 项");
+
+    await click(upcomingLink);
+    await listTitle("接下来");
+    assert.deepEqual(await agendaTitles(), []);
+    await page(() => { window.projectFixture.spaceDenied = true; });
+    await click(`${agenda} summary`);
+    await find(`${agenda} button`, "加载失败，重试");
+    assert.deepEqual(await agendaTitles(), []);
+    await page(() => { window.projectFixture.spaceDenied = false; window.projectFixture.actorInactive = true; });
+    await click(`${agenda} button`, "加载失败，重试");
+    await find(`${agenda} [role=status]`, "此视图没有我负责的协作 Todo");
+    await click(`${agenda}[open] summary`);
+    await find(`${agenda}:not([open]) summary`);
+    await page(() => { window.projectFixture.actorInactive = false; });
+    await click(`${agenda} summary`);
+    await find(`${agenda} [aria-label="已安排跟进"] .todo-row`, "明天跟进客户");
+    assert.deepEqual((await agendaTitles()).sort(), ["明天跟进客户", "撤销跟进的事项", "负责人验收"].sort());
+    await click(`${agenda} .todo-row`, "明天跟进客户");
+    await find(".space-list .todo-row[aria-current=true]", "明天跟进客户");
+    await find(".space-heading h1", "客户端团队 / 共享待办");
+
+    await page(() => window.projectFixture.goOffline());
+    await click(todayLink);
+    await find(".todo-row", "个人待处理事项");
+    const offlineReads = (await calls("space.get")).length;
+    await click(`${agenda} summary`);
+    await find(`${agenda} [role=status]`, "连接恢复后可用");
+    assert.equal((await calls("space.get")).length, offlineReads);
+    assert.deepEqual(await agendaTitles(), []);
+
+    console.log("Personal projects, shared capture and the Today/Upcoming collaboration agenda passed");
   } finally {
     window.destroy();
   }
