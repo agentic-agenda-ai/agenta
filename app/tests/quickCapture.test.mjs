@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createCaptureDraftStore } from "../src/lib/quickCaptureDraft.ts";
+import { createCaptureDraftStore, submitCapture } from "../src/lib/quickCaptureDraft.ts";
 import {
   captureCommandToken, captureDueAt, completeCaptureCommand, firstCaptureLine, hasCaptureContent, suggestedCaptureDate,
 } from "../src/lib/quickCaptureInput.ts";
@@ -69,22 +69,75 @@ test("draft scope, custom blank criteria, and an explicit no-date survive reopen
   assert.equal(reopened.getSnapshot().draft.groupChoice, "team");
 });
 
-test("the pending mutation is shared and a reload keeps the unconfirmed save gated", () => {
+test("a legacy unconfirmed draft still requires a manual check", () => {
   const storage = memoryStorage();
-  const store = createCaptureDraftStore("capture", "", undefined, storage);
-  store.edit({ text: "Submit once" });
-  assert.equal(store.acquire("submit"), true);
-  assert.equal(store.acquire("submit"), false);
-  assert.equal(store.acquire("workspace"), false);
-
+  storage.setItem("capture", JSON.stringify({ text: "Submit once", unconfirmed: true }));
+  const submission = { method: "inbox.capture", params: { requestId: "inbox", text: "Submit once", kind: "capture" } };
   const reloaded = createCaptureDraftStore("capture", "", undefined, storage);
   assert.equal(reloaded.getSnapshot().operation, null);
   assert.equal(reloaded.getSnapshot().draft.text, "Submit once");
-  assert.equal(reloaded.acquire("submit"), false);
+  assert.equal(reloaded.beginSubmission(submission), null);
   reloaded.edit({ unconfirmed: false });
-  assert.equal(reloaded.acquire("submit"), true);
+  assert.deepEqual(reloaded.beginSubmission(submission), submission);
   reloaded.clear();
   reloaded.release();
   assert.equal(reloaded.getSnapshot().draft.unconfirmed, false);
   assert.equal(reloaded.getSnapshot().draft.text, "");
+});
+
+test("lost Todo and session responses keep the same submission until a confirmed result", async () => {
+  const storage = memoryStorage();
+  const store = createCaptureDraftStore("capture", "", undefined, storage);
+  store.edit({ text: "/do Submit once" });
+  const submission = {
+    method: "todo.create",
+    params: { requestId: "capture", title: "Submit once", plannedStartAt: "2026-12-05T08:00:00Z", workspaceIds: ["original-workspace"] },
+    start: true,
+  };
+  const calls = [];
+  const lostReplies = new Set(["todo.create", "session.create"]);
+  async function rpc(method, params) {
+    calls.push([method, params]);
+    if (lostReplies.delete(method)) throw new Error("Reply lost");
+    return { id: method === "todo.create" ? "todo" : "session" };
+  }
+  assert.deepEqual(store.beginSubmission(submission), submission);
+  assert.equal(store.beginSubmission(), null);
+  assert.equal(store.acquireWorkspace(), false);
+  await assert.rejects(submitCapture(submission, rpc), /Reply lost/);
+  store.release();
+
+  const reloaded = createCaptureDraftStore("capture", "", undefined, storage);
+  assert.equal(reloaded.getSnapshot().draft.text, "/do Submit once");
+  await assert.rejects(submitCapture(reloaded.beginSubmission(), rpc), /Reply lost/);
+  reloaded.release();
+  assert.deepEqual(await submitCapture(reloaded.beginSubmission(), rpc), {
+    kind: "todo", todo: { id: "todo" }, session: { id: "session" },
+  });
+  reloaded.clear();
+  reloaded.release();
+  assert.equal(reloaded.beginSubmission(), null);
+  assert.equal(storage.getItem("capture"), null);
+  assert.deepEqual(calls, [
+    ["todo.create", submission.params],
+    ["todo.create", submission.params],
+    ["session.create", { todoId: "todo", requestId: "capture" }],
+    ["todo.create", submission.params],
+    ["session.create", { todoId: "todo", requestId: "capture" }],
+  ]);
+});
+
+test("editing after a manual check changes the request only when the payload changes", () => {
+  const store = createCaptureDraftStore("capture", "");
+  const original = { method: "inbox.capture", params: { requestId: "original", text: "Draft", kind: "capture" } };
+  store.beginSubmission(original);
+  store.release();
+  store.edit({ editingPending: true });
+  assert.deepEqual(store.beginSubmission({
+    ...original, params: { ...original.params, requestId: "unused" },
+  }), original);
+  store.release();
+  store.edit({ editingPending: true, text: "Revised draft" });
+  const revised = { ...original, params: { ...original.params, requestId: "new", text: "Revised draft" } };
+  assert.deepEqual(store.beginSubmission(revised), revised);
 });

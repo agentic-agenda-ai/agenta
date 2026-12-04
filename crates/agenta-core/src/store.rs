@@ -23,6 +23,28 @@ pub struct Store {
     pool: SqlitePool,
 }
 
+pub struct CreateRequest {
+    pub id: Id,
+    pub fingerprint: String,
+}
+
+#[derive(Debug)]
+pub enum CreateReplayError {
+    Conflict,
+    Missing,
+}
+
+impl std::fmt::Display for CreateReplayError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Conflict => "同一请求 ID 已用于不同的创建参数",
+            Self::Missing => "原创建记录已不可用，请核对创建结果",
+        })
+    }
+}
+
+impl std::error::Error for CreateReplayError {}
+
 // Older Todo rows used the default Agent as a prefill, so the stored id alone
 // cannot tell us whether a nonmember was selected deliberately.
 #[derive(Deserialize, Serialize)]
@@ -79,6 +101,13 @@ impl Store {
                 PRIMARY KEY (kind, id)
             )",
             "CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities(kind, updated_at DESC)",
+            "CREATE TABLE IF NOT EXISTS create_requests (
+                kind TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                PRIMARY KEY (kind, request_id)
+            )",
             "CREATE INDEX IF NOT EXISTS idx_entities_source_external ON entities(json_extract(data,'$.source.externalId'))
                 WHERE kind IN ('inbox','todo') AND json_extract(data,'$.source.externalId') IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_session_todo ON entities(json_extract(data,'$.todoId'),updated_at DESC)
@@ -233,6 +262,46 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn replay_create<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        request: &CreateRequest,
+    ) -> Result<Option<T>> {
+        // Keep the request after deletion so a late retry cannot resurrect the object.
+        let receipt: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT r.fingerprint, e.data FROM create_requests r
+             LEFT JOIN entities e ON e.kind = r.kind AND e.id = r.entity_id
+             WHERE r.kind = ? AND r.request_id = ?",
+        )
+        .bind(kind)
+        .bind(&request.id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((fingerprint, data)) = receipt else {
+            return Ok(None);
+        };
+        ensure!(fingerprint == request.fingerprint, CreateReplayError::Conflict);
+        let data = data.ok_or(CreateReplayError::Missing)?;
+        Ok(Some(serde_json::from_str(&data)?))
+    }
+
+    /// True only for the writer that committed both the request and the entity.
+    pub async fn save_created<T: Serialize>(
+        &self,
+        kind: &str,
+        request: &CreateRequest,
+        id: &str,
+        value: &T,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let inserted = Self::reserve_creation(&mut tx, kind, request, id).await?;
+        if inserted {
+            Self::put_on(&mut *tx, kind, id, value).await?;
+        }
+        tx.commit().await?;
+        Ok(inserted)
     }
 
     // -- settings & kv ---------------------------------------------------------
@@ -450,6 +519,34 @@ impl Store {
     pub async fn save_todo_on(conn: &mut SqliteConnection, todo: &Todo) -> Result<()> {
         let stored = StoredTodo { todo, assignee_is_explicit: todo.assignee_is_explicit };
         Self::put_on(conn, "todo", &todo.id, &stored).await
+    }
+
+    async fn reserve_creation(conn: &mut SqliteConnection, kind: &str, request: &CreateRequest, id: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO create_requests (kind, request_id, fingerprint, entity_id)
+             VALUES (?, ?, ?, ?) ON CONFLICT(kind, request_id) DO NOTHING",
+        )
+        .bind(kind)
+        .bind(&request.id)
+        .bind(&request.fingerprint)
+        .bind(id)
+        .execute(conn)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn save_created_todo(&self, request: Option<&CreateRequest>, todo: &Todo) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(request) = request {
+            if !Self::reserve_creation(&mut tx, "todo", request, &todo.id).await? {
+                tx.commit().await?;
+                return Ok(false);
+            }
+        }
+        crate::service::validate_prerequisites(&mut tx, todo, &[]).await?;
+        Self::save_todo_on(&mut tx, todo).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn mark_todo_started(&self, id: &str) -> Result<Option<Todo>> {

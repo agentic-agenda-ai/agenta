@@ -289,17 +289,18 @@ fn set_todo_workspace(
 }
 
 pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo> {
+    let todo = prepare_todo(store, params).await?;
+    store.save_created_todo(None, &todo).await?;
+    Ok(todo)
+}
+
+pub async fn prepare_todo(store: &Store, params: CreateTodoParams) -> Result<Todo> {
     let settings = store.settings("").await?;
-    let todo = build_todo(
+    build_todo(
         params,
         settings.default_group_id.as_deref(),
         settings.default_agent_id.as_deref(),
-    )?;
-    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    validate_prerequisites(&mut tx, &todo, &[]).await?;
-    Store::save_todo_on(&mut tx, &todo).await?;
-    tx.commit().await?;
-    Ok(todo)
+    )
 }
 
 pub fn build_todo(
@@ -435,6 +436,7 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
     let todo = create_todo(
         store,
         CreateTodoParams {
+            request_id: None,
             title,
             description: Some(description),
             done_when: None,
@@ -521,7 +523,7 @@ pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo
     Ok(todo)
 }
 
-async fn validate_prerequisites(
+pub(crate) async fn validate_prerequisites(
     conn: &mut SqliteConnection,
     todo: &Todo,
     original: &[String],

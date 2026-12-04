@@ -1579,6 +1579,9 @@ pub struct CompleteOnboardingParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct CreateTodoParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub request_id: Option<Id>,
     pub title: String,
     pub description: Option<String>,
     pub done_when: Option<String>,
@@ -1676,6 +1679,9 @@ pub struct CreateSessionParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub acp_options: Option<Vec<AcpOptionSelection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub request_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2089,6 +2095,9 @@ pub struct UpdateSettingsParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct CaptureInboxParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub request_id: Option<Id>,
     pub text: String,
     pub workspace_id: Option<Id>,
     pub kind: SourceKind,

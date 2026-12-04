@@ -9,4 +9,4 @@ export type CreateSessionParams = { todoId: string | null, agentId: string | nul
  * First user message. When present it replaces the generated Todo prompt,
  * so creating a session from the composer starts exactly one turn.
  */
-initialPrompt: string | null, attachments?: Array<UploadAttachment> | null, runtimeOverride?: RuntimeKind | null, modelOverride?: string | null, effortOverride?: string | null, codexOptions?: CodexTurnOptions | null, acpOptions?: Array<AcpOptionSelection> | null, };
+initialPrompt: string | null, attachments?: Array<UploadAttachment> | null, runtimeOverride?: RuntimeKind | null, modelOverride?: string | null, effortOverride?: string | null, codexOptions?: CodexTurnOptions | null, acpOptions?: Array<AcpOptionSelection> | null, requestId?: string | null, };

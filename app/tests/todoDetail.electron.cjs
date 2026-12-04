@@ -197,7 +197,7 @@ async function run() {
     await click(".todo-row", "Today follow-up fixture");
     await click(".detail-pane summary", "Check fixture");
     await click(".detail-pane details[open] button", "暂停任务");
-    await shows(".list-pane", "今天没有到期或跟进事项");
+    await shows(".list-pane", "今天没有安排、到期或跟进事项");
     await shows(".detail-pane h1", "Today follow-up fixture");
     await shows(".detail-pane details[open]", "Keep the result");
     const calls = await page(() => window.todoDetailFixture.calls);
