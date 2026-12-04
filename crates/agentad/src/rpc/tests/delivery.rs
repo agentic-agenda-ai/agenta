@@ -71,7 +71,6 @@ async fn approving_a_group_reply_queues_it_for_the_original_message() {
         "mentions": ["Test Bot"], "labels": [], "receivedAt": Utc::now(),
         "raw": {
             "sender_type": "user", "message_type": "text",
-            "root_id": "om_topic_root", "thread_id": "omt_topic",
             "mentions": [{"key": "@_user_1", "id": "ou_bot", "name": "Test Bot"}],
         },
     }))
@@ -119,6 +118,7 @@ async fn approving_a_group_reply_queues_it_for_the_original_message() {
     assert_eq!(rows[0]["payload"]["text"], "已经在修了");
     assert_eq!(rows[0]["payload"]["profile"], "bot-a");
     assert_eq!(rows[0]["payload"]["messageId"], "om_1");
+    assert_eq!(rows[0]["payload"]["replyInThread"], true);
 
     // Approving the same action again cannot enqueue a second message.
     let again = dispatch(
@@ -166,6 +166,7 @@ async fn a_send_that_outlives_its_lease_is_reported_not_retried() {
         .unwrap()
         .unwrap();
     assert_eq!(claimed.state, DeliveryState::Sending);
+    assert_eq!(claimed.payload["replyInThread"], false);
     crate::delivery::tick(&state, now + chrono::Duration::minutes(5))
         .await
         .unwrap();

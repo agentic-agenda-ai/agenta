@@ -526,20 +526,30 @@ pub async fn whoami_open_id(cli: &Path, profile: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub async fn reply(cli: &Path, profile: &str, message_id: &str, text: &str) -> Result<String> {
-    let output = Command::new(cli)
-        .args([
-            "--profile",
-            profile,
-            "im",
-            "+messages-reply",
-            "--message-id",
-            message_id,
-            "--text",
-            text,
-            "--as",
-            "bot",
-        ])
+pub async fn reply(
+    cli: &Path,
+    profile: &str,
+    message_id: &str,
+    text: &str,
+    reply_in_thread: bool,
+) -> Result<String> {
+    let mut command = Command::new(cli);
+    command.args([
+        "--profile",
+        profile,
+        "im",
+        "+messages-reply",
+        "--message-id",
+        message_id,
+        "--text",
+        text,
+        "--as",
+        "bot",
+    ]);
+    if reply_in_thread {
+        command.arg("--reply-in-thread");
+    }
+    let output = command
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output()
@@ -555,6 +565,21 @@ pub async fn reply(cli: &Path, profile: &str, message_id: &str, text: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reply_passes_the_thread_flag_only_when_requested() {
+        let cli = Path::new("/bin/echo");
+        let expected = "--profile bot-a im +messages-reply --message-id om_1 --text 已处理 --as bot";
+        assert_eq!(
+            reply(cli, "bot-a", "om_1", "已处理", false).await.unwrap(),
+            expected
+        );
+        assert_eq!(
+            reply(cli, "bot-a", "om_1", "已处理", true).await.unwrap(),
+            format!("{expected} --reply-in-thread")
+        );
+    }
 
     fn bot() -> LarkBotConfig {
         LarkBotConfig {

@@ -452,6 +452,7 @@ pub(crate) async fn request_approval(
 struct LarkTarget {
     profile: String,
     message_id: String,
+    reply_in_thread: bool,
 }
 
 /// The Todo's飞书 source carries the bot profile and the message to reply to.
@@ -482,6 +483,8 @@ async fn lark_target(state: &AppState, action: &PendingAction) -> Result<LarkTar
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| "缺少飞书 Bot profile".to_string())?
             .to_string(),
+        // Ask Feishu to open a thread even if the group message has none yet.
+        reply_in_thread: detail["chatType"] == "group",
     })
 }
 
@@ -507,6 +510,7 @@ async fn queue_lark_reply(
             payload: json!({
                 "profile": target.profile,
                 "messageId": target.message_id,
+                "replyInThread": target.reply_in_thread,
                 "text": text,
                 "actionId": action.id,
             }),

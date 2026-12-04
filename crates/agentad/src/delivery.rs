@@ -63,8 +63,9 @@ async fn send(delivery: &Delivery) -> Result<String> {
             let profile = text(&delivery.payload, "profile")?;
             let message_id = text(&delivery.payload, "messageId")?;
             let body = text(&delivery.payload, "text")?;
+            let reply_in_thread = delivery.payload["replyInThread"].as_bool().unwrap_or_default();
             let cli = crate::state::find_lark_cli().ok_or_else(|| anyhow!("没有找到 lark-cli"))?;
-            agenta_source::lark::reply(&cli, &profile, &message_id, &body).await?;
+            agenta_source::lark::reply(&cli, &profile, &message_id, &body, reply_in_thread).await?;
             Ok("已回复飞书消息".to_string())
         }
         "github_comment" => {

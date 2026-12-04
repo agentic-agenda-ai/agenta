@@ -499,7 +499,7 @@ pub async fn reply_to_inbox(item: &InboxItem, text: &str) -> Result<()> {
         .and_then(Value::as_str)
         .context("这条收件箱消息没有 Bot profile")?;
     let cli = find_lark_cli().context("没有找到 lark-cli，无法回复飞书")?;
-    lark::reply(&cli, profile, message_id, text).await?;
+    lark::reply(&cli, profile, message_id, text, false).await?;
     Ok(())
 }
 
