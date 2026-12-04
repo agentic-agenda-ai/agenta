@@ -3,4 +3,4 @@ import type { RuntimeKind } from "./RuntimeKind";
 import type { SpaceWorkerConnectionStatus } from "./SpaceWorkerConnectionStatus";
 import type { SpaceWorkerRun } from "./SpaceWorkerRun";
 
-export type SpaceWorkerConnection = { id: string, source: string, agentId: string, runtime: RuntimeKind, workspacePath: string | null, status: SpaceWorkerConnectionStatus, run: SpaceWorkerRun | null, };
+export type SpaceWorkerConnection = { id: string, source: string, projectId?: string, agentId: string, runtime: RuntimeKind, workspacePath: string | null, status: SpaceWorkerConnectionStatus, run: SpaceWorkerRun | null, };

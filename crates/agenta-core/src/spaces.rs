@@ -26,7 +26,11 @@ pub enum Access<'a> {
 
 pub enum Reply {
     Value(Value),
-    Invite { secret: String, agent: bool },
+    Invite {
+        secret: String,
+        agent: bool,
+        project_id: Option<Id>,
+    },
 }
 
 pub enum Redemption {
@@ -37,6 +41,7 @@ pub enum Redemption {
 pub struct Redeemed {
     pub credential: String,
     pub agent_id: Option<Id>,
+    pub project_id: Option<Id>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,6 +69,8 @@ struct Invite {
     issuer: Id,
     expires_at: DateTime<Utc>,
     kind: InviteKind,
+    #[serde(default)]
+    project_id: Option<Id>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,9 +80,18 @@ enum InviteKind {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Project {
+    id: Id,
+    name: String,
+    review_policy: SpaceReviewPolicy,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Space {
     summary: SpaceSummary,
     members: Vec<Member>,
+    #[serde(default)]
+    projects: Vec<Project>,
     todos: Vec<SpaceTodo>,
     groups: Vec<SpaceGroup>,
     agents: Vec<RegisteredAgent>,
@@ -117,6 +133,7 @@ pub async fn create(store: &Store, name: &str) -> Result<SpaceSummary> {
     };
     let space = Space {
         summary: summary.clone(),
+        projects: vec![default_project(&summary.id, SpaceReviewPolicy::Assignee)],
         members: vec![Member {
             public: SpaceMember {
                 id: new_id(),
@@ -153,9 +170,21 @@ async fn load(
 ) -> Result<(Transaction<'static, Sqlite>, Space, DateTime<Utc>)> {
     // Check identity, mutate and append history under the same write lock.
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    let space = Store::get_on(&mut *tx, KIND, id)
+    let mut space: Space = Store::get_on(&mut *tx, KIND, id)
         .await?
         .context(AccessDenied)?;
+    if space.projects.is_empty() {
+        space
+            .projects
+            .push(default_project(id, SpaceReviewPolicy::TwoPerson));
+        for todo in &mut space.todos {
+            todo.project_id = Some(id.into());
+            if todo.submitted_by.is_some() {
+                todo.submitted_review_policy = Some(SpaceReviewPolicy::TwoPerson);
+            }
+        }
+        space.save(&mut tx).await?;
+    }
     Ok((tx, space, Utc::now()))
 }
 
@@ -197,9 +226,14 @@ pub async fn redeem(
                     (InviteKind::Member(_), Redemption::Member)
                         | (InviteKind::Agent, Redemption::Agent(_))
                 )
+                && match &redemption {
+                    Redemption::Agent(params) => params.project_id == entry.project_id,
+                    Redemption::Member => true,
+                }
         })
         .context(AccessDenied)?;
     let invite = space.invites.remove(index);
+    let project_id = invite.project_id;
     let credential = collaboration::secret();
     let hash = collaboration::digest(&credential);
     let agent_id = match (invite.kind, redemption) {
@@ -222,6 +256,7 @@ pub async fn redeem(
         (InviteKind::Agent, Redemption::Agent(params)) => {
             let agent = SpaceAgent {
                 id: new_id(),
+                project_id: project_id.clone(),
                 name: required_text(&params.name, "Agent 名称不能为空")?,
                 member_id: invite.issuer,
                 runtime: params.runtime,
@@ -246,6 +281,7 @@ pub async fn redeem(
     Ok(Redeemed {
         credential,
         agent_id,
+        project_id,
     })
 }
 
@@ -302,12 +338,64 @@ impl Space {
             .any(|member| member.public.id == id && member.public.active)
     }
 
+    fn project(&self, id: &str) -> Result<&Project> {
+        self.projects
+            .iter()
+            .find(|project| project.id == id)
+            .context("项目不属于此协作空间")
+    }
+
+    fn default_project_id(&self) -> &str {
+        &self.summary.id
+    }
+
+    fn todo_project_id<'a>(&'a self, todo: &'a SpaceTodo) -> &'a str {
+        todo.project_id
+            .as_deref()
+            .unwrap_or(self.default_project_id())
+    }
+
+    fn project_view(&self, project: &Project) -> SpaceProject {
+        SpaceProject {
+            id: project.id.clone(),
+            name: project.name.clone(),
+            review_policy: project.review_policy,
+            agent_ids: self
+                .agents
+                .iter()
+                .filter(|agent| self.project_authorizes(project, &agent.public))
+                .map(|agent| agent.public.id.clone())
+                .collect(),
+        }
+    }
+
+    fn in_legacy_group(&self, agent_id: &str) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.agent_ids.iter().any(|id| id == agent_id))
+    }
+
+    fn project_authorizes(&self, project: &Project, agent: &SpaceAgent) -> bool {
+        agent.active
+            && self.active_member(&agent.member_id)
+            && match agent.project_id.as_deref() {
+                Some(id) => id == project.id,
+                None => project.id == self.default_project_id() && self.in_legacy_group(&agent.id),
+            }
+    }
+
     fn snapshot(&self, actor: &SpaceMember, now: DateTime<Utc>) -> SpaceSnapshot {
         SpaceSnapshot {
             id: self.summary.id.clone(),
             name: self.summary.name.clone(),
             role: actor.role,
             actor_id: actor.id.clone(),
+            default_project_id: self.default_project_id().into(),
+            projects: self
+                .projects
+                .iter()
+                .map(|project| self.project_view(project))
+                .collect(),
             members: self
                 .members
                 .iter()
@@ -341,7 +429,13 @@ impl Space {
         Ok(index)
     }
 
-    fn issue(&mut self, issuer: &str, kind: InviteKind, now: DateTime<Utc>) -> Reply {
+    fn issue(
+        &mut self,
+        issuer: &str,
+        kind: InviteKind,
+        project_id: Option<Id>,
+        now: DateTime<Utc>,
+    ) -> Reply {
         self.invites.retain(|invite| invite.expires_at > now);
         let secret = collaboration::secret();
         let agent = matches!(kind, InviteKind::Agent);
@@ -350,8 +444,13 @@ impl Space {
             issuer: issuer.into(),
             expires_at: now + INVITE_LIFETIME,
             kind,
+            project_id: project_id.clone(),
         });
-        Reply::Invite { secret, agent }
+        Reply::Invite {
+            secret,
+            agent,
+            project_id,
+        }
     }
 
     async fn apply(
@@ -366,17 +465,72 @@ impl Space {
         let owner = actor.role == SpaceRole::Owner;
         let (event, data) = match operation {
             Get {} => return Ok(Reply::Value(json!(self.snapshot(actor, now)))),
-            Invite { name } => {
+            Invite { name, project_id } => {
                 require_owner(owner)?;
                 let name = required_text(&name, "成员名称不能为空")?;
-                self.record(conn, &actor.id, "space.invite", &name, now)
-                    .await?;
-                return Ok(self.issue(&actor.id, InviteKind::Member(name), now));
+                if let Some(id) = &project_id {
+                    self.project(id)?;
+                }
+                self.record(
+                    conn,
+                    &actor.id,
+                    "space.invite",
+                    &json!({"name": name, "projectId": project_id}),
+                    now,
+                )
+                .await?;
+                return Ok(self.issue(&actor.id, InviteKind::Member(name), project_id, now));
             }
-            AgentInvite {} => {
-                self.record(conn, &actor.id, "space.agentInvite", &(), now)
-                    .await?;
-                return Ok(self.issue(&actor.id, InviteKind::Agent, now));
+            AgentInvite { project_id } => {
+                if let Some(id) = &project_id {
+                    self.project(id)?;
+                }
+                self.record(
+                    conn,
+                    &actor.id,
+                    "space.agentInvite",
+                    &json!({"projectId": project_id}),
+                    now,
+                )
+                .await?;
+                return Ok(self.issue(&actor.id, InviteKind::Agent, project_id, now));
+            }
+            ProjectCreate { name } => {
+                require_owner(owner)?;
+                let project = Project {
+                    id: new_id(),
+                    name: required_text(&name, "项目名称不能为空")?,
+                    review_policy: SpaceReviewPolicy::Assignee,
+                };
+                let data = json!(self.project_view(&project));
+                self.projects.push(project);
+                ("space.projectCreate", data)
+            }
+            ProjectUpdate {
+                project_id,
+                name,
+                review_policy,
+            } => {
+                require_owner(owner)?;
+                ensure!(
+                    name.is_some() || review_policy.is_some(),
+                    "请提供要更新的项目字段"
+                );
+                let project = self
+                    .projects
+                    .iter_mut()
+                    .find(|project| project.id == project_id)
+                    .context("项目不属于此协作空间")?;
+                if let Some(name) = name {
+                    project.name = required_text(&name, "项目名称不能为空")?;
+                }
+                if let Some(policy) = review_policy {
+                    project.review_policy = policy;
+                }
+                (
+                    "space.projectUpdate",
+                    json!(self.project_view(self.project(&project_id)?)),
+                )
             }
             MemberRevoke { member_id } => {
                 require_owner(owner)?;
@@ -417,19 +571,26 @@ impl Space {
                 title,
                 description,
                 done_when,
+                project_id,
             } => {
+                let project_id = self
+                    .project(project_id.as_deref().unwrap_or(self.default_project_id()))?
+                    .id
+                    .clone();
                 let todo = SpaceTodo {
                     id: new_id(),
+                    project_id: Some(project_id),
                     title: required_text(&title, "Todo 标题不能为空")?,
                     description,
                     done_when,
                     status: Open,
                     version: 1,
-                    assignee_id: None,
+                    assignee_id: Some(actor.id.clone()),
                     result: None,
                     updated_at: now,
                     updated_by: actor.id.clone(),
                     submitted_by: None,
+                    submitted_review_policy: None,
                     review: None,
                 };
                 let data = json!(todo);
@@ -447,6 +608,8 @@ impl Space {
                 result,
             } => {
                 let index = self.todo_index(&todo_id, version)?;
+                let current = &self.todos[index];
+                let policy = self.project(self.todo_project_id(current))?.review_policy;
                 if let Some(Some(id)) = &assignee_id {
                     ensure!(self.active_member(id), "负责人须为此协作空间的有效成员");
                 }
@@ -458,8 +621,43 @@ impl Space {
                         || assignee_id.is_some(),
                     "请提供要更新的 Todo 字段",
                 );
+                let has_assignee = current
+                    .assignee_id
+                    .as_deref()
+                    .is_some_and(|id| self.active_member(id));
+                if current.status == InReview
+                    && current.submitted_review_policy == Some(SpaceReviewPolicy::Assignee)
+                    && !has_assignee
+                    && title.is_none()
+                    && description.is_none()
+                    && done_when.is_none()
+                    && status.is_none()
+                    && result.is_none()
+                {
+                    let replacement = assignee_id.flatten().context("请指定有效负责人")?;
+                    ensure!(
+                        owner || replacement == actor.id,
+                        "请领取负责人，或由空间所有者指定"
+                    );
+                    let todo = &mut self.todos[index];
+                    todo.assignee_id = Some(replacement);
+                    touch(todo, &actor.id, now)?;
+                    let data = json!(todo);
+                    self.record(conn, &actor.id, "space.todoUpdate", &data, now)
+                        .await?;
+                    return Ok(Reply::Value(data));
+                }
+                if status == Some(Done) {
+                    ensure!(
+                        policy == SpaceReviewPolicy::Assignee
+                            && matches!(current.status, Open | InProgress)
+                            && current.assignee_id.as_deref() == Some(&actor.id)
+                            && assignee_id.is_none()
+                            && !self.has_current_run(current),
+                        "请由有效负责人完成手动 Todo，待验收结果须通过验收操作"
+                    );
+                }
                 let todo = &mut self.todos[index];
-                ensure!(status != Some(Done), "完成 Todo 须由第二位成员验收");
                 ensure!(
                     todo.status != Done || matches!(status, Some(Open | InProgress)),
                     "请先重开已完成的 Todo"
@@ -485,24 +683,36 @@ impl Space {
                 } else {
                     todo.status
                 });
-                if todo.status == InReview {
+                if matches!(todo.status, InReview | Done) {
                     ensure!(
                         !todo.done_when.trim().is_empty(),
                         "请填写完成标准后再提交验收"
                     );
                     todo.result = result;
                     todo.submitted_by = Some(actor.id.clone());
-                    todo.review = None;
+                    todo.submitted_review_policy = Some(policy);
+                    todo.review = (todo.status == Done).then(|| SpaceReview {
+                        actor_id: actor.id.clone(),
+                        version,
+                        decision: SpaceReviewDecision::Approve,
+                        feedback: None,
+                    });
                 } else {
                     ensure!(result.is_none(), "请在提交验收时附上结果");
                     todo.result = None;
                     todo.submitted_by = None;
+                    todo.submitted_review_policy = None;
                 }
                 touch(todo, &actor.id, now)?;
                 let version = todo.version;
                 let data = json!(todo);
-                self.fail_obsolete_queued_runs(conn, &actor.id, &todo_id, version, now)
-                    .await?;
+                if status == Some(Open) {
+                    self.cancel_todo_runs(conn, &actor.id, &todo_id, None, now)
+                        .await?;
+                } else {
+                    self.fail_obsolete_unstarted_runs(conn, &actor.id, &todo_id, version, now)
+                        .await?;
+                }
                 ("space.todoUpdate", data)
             }
             TodoReview {
@@ -512,16 +722,31 @@ impl Space {
                 feedback,
             } => {
                 let index = self.todo_index(&todo_id, version)?;
-                let todo = &mut self.todos[index];
+                let todo = &self.todos[index];
                 ensure!(todo.status == InReview, "Todo 当前未提交验收");
                 let submitted_by = todo.submitted_by.as_deref().context("Todo 缺少提交者")?;
-                let contributor = self
-                    .agents
-                    .iter()
-                    .find(|agent| agent.public.id == submitted_by)
-                    .map(|agent| agent.public.member_id.as_str())
-                    .unwrap_or(submitted_by);
-                ensure!(contributor != actor.id, "验收须由提交者之外的成员完成");
+                match todo
+                    .submitted_review_policy
+                    .unwrap_or(SpaceReviewPolicy::TwoPerson)
+                {
+                    SpaceReviewPolicy::Assignee => ensure!(
+                        todo.assignee_id.as_deref() == Some(&actor.id),
+                        "验收须由有效负责人完成"
+                    ),
+                    SpaceReviewPolicy::TwoPerson => {
+                        let contributor = self
+                            .agents
+                            .iter()
+                            .find(|agent| agent.public.id == submitted_by)
+                            .map(|agent| agent.public.member_id.as_str())
+                            .unwrap_or(submitted_by);
+                        ensure!(
+                            contributor != actor.id && self.active_member(contributor),
+                            "验收须由提交者之外的有效成员完成，提交者也须为有效成员"
+                        );
+                    }
+                }
+                let todo = &mut self.todos[index];
                 todo.status = match decision {
                     SpaceReviewDecision::Approve => Done,
                     SpaceReviewDecision::Changes => InProgress,
@@ -553,9 +778,13 @@ impl Space {
                 require_owner(owner)?;
                 for id in &agent_ids {
                     ensure!(
-                        self.agents
-                            .iter()
-                            .any(|agent| &agent.public.id == id && agent.public.active),
+                        self.agents.iter().any(|agent| &agent.public.id == id
+                            && agent.public.active
+                            && agent
+                                .public
+                                .project_id
+                                .as_deref()
+                                .is_none_or(|id| id == self.default_project_id())),
                         "Agent 须为此协作空间的有效注册 Agent"
                     );
                 }
@@ -579,17 +808,23 @@ impl Space {
                 group_id,
                 agent_id,
             } => {
-                let index = self.todo_index(&todo_id, version)?;
-                let run = self.dispatch(index, &actor.id, group_id, agent_id, now)?;
-                self.fail_obsolete_queued_runs(conn, &actor.id, &todo_id, run.todo_version, now)
-                    .await?;
-                self.record(conn, &actor.id, "space.todoDispatch", &run, now)
+                let run = self
+                    .enqueue(conn, &actor.id, &todo_id, version, group_id, agent_id, now)
                     .await?;
                 return Ok(Reply::Value(json!({ "runId": run.id })));
             }
         };
         self.record(conn, &actor.id, event, &data, now).await?;
         Ok(Reply::Value(data))
+    }
+}
+
+fn default_project(id: &str, review_policy: SpaceReviewPolicy) -> Project {
+    // The space ID also names its compatibility project, including on old local Workers.
+    Project {
+        id: id.into(),
+        name: "共享待办".into(),
+        review_policy,
     }
 }
 

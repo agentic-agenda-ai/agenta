@@ -157,17 +157,24 @@ async fn call(
 ) -> Result<Value> {
     let origin = matches!(
         operation,
-        SpaceOperation::Invite { .. } | SpaceOperation::AgentInvite {}
+        SpaceOperation::Invite { .. } | SpaceOperation::AgentInvite { .. }
     )
     .then(|| base(state.port))
     .transpose()?;
     match spaces::operate(&state.store, &id.to_string(), access, operation).await? {
         Reply::Value(value) => Ok(value),
-        Reply::Invite { secret, agent } => {
+        Reply::Invite {
+            secret,
+            agent,
+            project_id,
+        } => {
             let suffix = if agent { "/agent-accept" } else { "" };
             let mut url = origin
                 .expect("only invitation operations return a secret")
                 .join(&format!("spaces/{id}{suffix}"))?;
+            if let Some(project) = project_id {
+                url.query_pairs_mut().append_pair("project", &project);
+            }
             url.set_fragment(Some(&secret));
             Ok(json!({ "url": url.as_str() }))
         }
@@ -283,6 +290,7 @@ async fn agent_accept(
             .await?;
             Ok(json!(SpaceAgentRegistration {
                 credential: registration.credential,
+                project_id: registration.project_id,
                 agent_id: registration
                     .agent_id
                     .expect("Agent redemption returns an Agent id"),

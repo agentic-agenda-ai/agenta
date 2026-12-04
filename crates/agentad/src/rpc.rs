@@ -378,6 +378,7 @@ async fn dispatch_inner(
             to_value(crate::agent_tools::create_todo(state, params).await?)
         }
         "space.list" | "space.create" | "space.get" | "space.invite"
+        | "space.projectCreate" | "space.projectUpdate"
         | "space.memberRevoke" | "space.todoCreate" | "space.todoUpdate" | "space.todoReview"
         | "space.groupCreate" | "space.groupSetAgents" | "space.agentInvite"
         | "space.agentRevoke" | "space.todoDispatch" => {
