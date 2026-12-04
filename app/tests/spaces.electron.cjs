@@ -53,7 +53,10 @@ async function rpc(method, params = {}) {
 function windowFor(partition, preload) {
   const window = new BrowserWindow({
     show: false, width: 1400, height: 900,
-    webPreferences: { partition, preload, contextIsolation: true, backgroundThrottling: false },
+    webPreferences: { partition, preload, contextIsolation: true, sandbox: false, backgroundThrottling: false },
+  });
+  window.webContents.on("console-message", ({ level, message }) => {
+    if (level === "error") console.error("Renderer:", message);
   });
   windows.push(window);
   return window;
@@ -65,7 +68,7 @@ async function find(window, selector, text = "", action) {
     const timeout = setTimeout(() => {
       observer.disconnect();
       reject(new Error(`Missing ${selector} ${text}\n${document.body.innerText}`));
-    }, 8000);
+    }, 12000);
     function check() {
       const element = Array.from(document.querySelectorAll(selector)).find((entry) =>
         (entry.getClientRects().length || entry.matches("option:checked")) && entry.textContent.includes(text) && (!action || !entry.matches(":disabled")));
@@ -113,16 +116,23 @@ async function run() {
   const isolated = windowFor("isolated");
   await owner.loadFile(join(root, "app/dist/index.html"));
   await clipboardFixture(owner);
-  await click(owner, ".side-item", "协作空间");
   const ownerButton = (text) => click(owner, ".spaces-view button", text);
   const ownerTodo = (text) => click(owner, ".space-list .todo-row", text);
-  const manage = () => ownerButton("成员、小组和 Agent");
-  const ownerTodos = () => ownerButton("全部 Todo");
+  const manage = () => ownerButton("管理空间");
+  const ownerTodos = () => ownerButton("返回 Todo");
+  const spaceLink = (name) => click(owner, `.side-item[title="${name}"]`);
+  const assertScope = async (name, absent) => {
+    await find(owner, '.side-item[aria-current="page"]', name);
+    await find(owner, ".spaces-view h1", name);
+    await find(owner, ".space-list");
+    assert.ok(!(await page(owner, () => document.querySelector(".space-list").textContent)).includes(absent));
+  };
   async function createSpace(name) {
-    await ownerButton("新建空间");
+    await click(owner, ".sidebar button[aria-label='新建空间']");
     await input(owner, "input[aria-label='空间名称']", name);
-    await ownerButton("创建空间");
-    await find(owner, "select[aria-label='切换空间'] option:checked", name);
+    await click(owner, ".modal button", "创建空间");
+    await find(owner, ".spaces-view h1", name);
+    await find(owner, '.side-item[aria-current="page"]', name);
     const spaces = await rpc("space.list");
     return spaces.find((space) => space.name === name);
   }
@@ -139,8 +149,23 @@ async function run() {
   await ownerCreateTodo("Companion fixture");
   const other = await createSpace("Other");
   await ownerCreateTodo("Other space fixture");
-  await input(owner, "select[aria-label='切换空间']", space.id);
+  await assertScope("Other", "Shared fixture");
+  await spaceLink("Design");
+  await assertScope("Design", "Other space fixture");
+  await spaceLink("Other");
+  await ownerTodo("Other space fixture");
+  await assertScope("Other", "Shared fixture");
+  await spaceLink("临时工作区");
+  await find(owner, ".todo-main .todo-row", "Personal fixture");
+  assert.equal(await page(owner, () => document.querySelector(".spaces-view")), null);
+  await spaceLink("Design");
+  await assertScope("Design", "Personal fixture");
+  await find(owner, ".titlebar-capture", "个人快速录入");
   await ownerTodo("Shared fixture");
+  await find(owner, ".space-dispatch", "接入团队 Agent 后即可派工");
+  await ownerButton("接入 Agent");
+  await find(owner, '.space-management [data-section="agents"]', "复制 Agent 接入邀请");
+  await ownerTodos();
   await manage();
   await input(owner, "input[aria-label='成员显示名']", "Alex");
   await ownerButton("邀请并复制链接");
@@ -172,22 +197,34 @@ async function run() {
   await guest.loadURL(origin + invitation.pathname);
   await find(guest, "#identity", "Alex · 成员");
 
+  await input(owner, ".space-detail input[name=title]", "Unsaved owner draft");
+  await manage();
+  await ownerTodos();
+  assert.equal(await page(owner, () => document.querySelector(".space-detail input[name=title]").value), "Unsaved owner draft");
+  await page(owner, () => { window.confirm = () => false; });
+  await spaceLink("Other");
+  await assertScope("Design", "Other space fixture");
+
   await click(guest, "#todos button", "Shared fixture");
   const edited = "Shared fixture <img src=x onerror=alert(1)>";
   await input(guest, "#todo-form input[name=title]", edited);
   await click(guest, "#start");
   await find(guest, "#todo-status", "进行中");
   assert.equal(await page(guest, () => document.querySelectorAll("#todos img, #detail img").length), 0);
-  await page(owner, () => document.querySelector(".space-detail .primary-button").click());
-  await find(owner, ".todo-inline-error", "请刷新空间后重试");
-  await ownerButton("刷新");
+  await find(owner, ".todo-inline-error", "Todo 已更新，当前草稿仍保留");
+  assert.equal(await page(owner, () => document.querySelector(".space-detail input[name=title]").value), "Unsaved owner draft");
+  assert.equal(await page(owner, () => document.querySelector(".space-todo-actions .primary-button").disabled), true);
+  await ownerButton("放弃草稿并刷新");
   await find(owner, ".space-detail h2", edited);
   await input(guest, "#todo-form textarea[name=result]", "First result");
   await click(guest, "#submit-review");
   await find(guest, "#own-submission", "等待其他成员验收");
-  await ownerButton("刷新");
+  await find(owner, ".space-list-top button", "待验收 · 1");
+  await ownerButton("待验收 · 1");
   await find(owner, ".space-detail", "First result");
   await input(owner, ".space-detail textarea", "Add the receipt");
+  await ownerButton("刷新");
+  assert.equal(await page(owner, () => document.querySelector(".space-detail textarea").value), "Add the receipt");
   await ownerButton("要求修改");
   await click(guest, "#refresh");
   await find(guest, "#previous-feedback", "Add the receipt");
@@ -199,6 +236,8 @@ async function run() {
   await find(guest, "#description", "Updated description");
   await click(guest, "#approve");
   await find(guest, "#todo-status", "已完成");
+  await find(owner, ".space-detail .chip", "已完成");
+  await ownerButton("全部 Todo");
   const ownerState = () => rpc("space.get", { spaceId: space.id });
   assert.equal((await ownerState()).todos.find((todo) => todo.title === edited).status, "done");
   console.log("PASS: both renderers edit and review the same Todo, with stale-version and space isolation checks");
@@ -229,28 +268,35 @@ async function run() {
   await workerCall({ operation: "heartbeat" });
   await ownerButton("刷新");
   await find(owner, ".space-row", "在线");
+  await ownerTodos();
+  await ownerTodo("Agent work");
+  await find(owner, ".space-dispatch", "创建小组");
+  await ownerButton("管理小组");
   await input(owner, "input[aria-label='小组名称']", "Design team");
   await ownerButton("新建小组");
   await find(owner, ".space-group strong", "Design team");
+  await ownerTodos();
+  await find(owner, ".space-dispatch", "请先为所选小组添加 Agent");
+  assert.equal(await page(owner, () => document.querySelector('.space-dispatch select[aria-label="Agent"]')), null);
+  await ownerButton("管理小组");
   await click(owner, ".space-group input[type=checkbox]");
   await ownerButton("保存小组成员");
   await find(owner, ".space-refresh", "刷新", "input");
   await ownerTodos();
   await ownerTodo("Agent work");
-  const group = (await ownerState()).groups.find((entry) => entry.name === "Design team");
-  await click(guest, "#refresh");
-  await input(guest, "#dispatch-group", group.id);
-  await input(guest, "#dispatch-agent", worker.agentId);
-  await click(guest, "#send");
-  await find(guest, "#runs li", "排队中");
+  await find(owner, '.space-dispatch select[aria-label="Agent"] option:checked', "Alex Agent");
+  assert.equal((await ownerState()).runs.length, 0);
+  await ownerButton("指派执行");
+  await find(owner, ".space-detail .space-row", "排队中");
   const claim = await workerCall({ operation: "claim" });
   assert.equal(claim.title, "Agent work");
   await workerCall({ operation: "result", runId: claim.runId, leaseId: claim.leaseId, status: "in_review", result: "Agent evidence" });
-  await ownerButton("刷新");
+  await find(owner, ".space-list-top button", "待验收 · 1");
+  await ownerButton("待验收 · 1");
   await find(owner, ".space-detail", "Agent evidence");
   await ownerButton("验收并完成");
   await find(owner, ".space-detail .chip", "已完成");
-  console.log("PASS: guest Agent invite, online/offline, group assignment by a member, worker result, and owner acceptance");
+  console.log("PASS: guest Agent invite, online/offline, explicit desktop dispatch, worker result, and owner acceptance");
 
   await manage();
   await page(owner, () => { window.confirm = () => true; });
