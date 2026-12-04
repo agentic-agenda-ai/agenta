@@ -3,4 +3,4 @@ import type { ApprovalAction } from "./ApprovalAction";
 import type { PendingActionStatus } from "./PendingActionStatus";
 import type { TodoCompletionSnapshot } from "./TodoCompletionSnapshot";
 
-export type PendingAction = { id: string, sessionId: string, todoId: string | null, title: string, detail: string, action: ApprovalAction, completionSnapshot?: TodoCompletionSnapshot | null, status: PendingActionStatus, result?: string | null, createdAt: string, resolvedAt?: string | null, };
+export type PendingAction = { id: string, sessionId: string, todoId: string | null, title: string, detail: string, action: ApprovalAction, completionSnapshot?: TodoCompletionSnapshot | null, status: PendingActionStatus, autoAuthorized: boolean, result?: string | null, createdAt: string, resolvedAt?: string | null, };

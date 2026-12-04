@@ -1906,8 +1906,7 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         .join(", ");
     let command = serde_json::to_string(&mcp.command.to_string_lossy())
         .unwrap_or_else(|_| "\"\"".to_string());
-    // These local workflow calls are already scoped by agentad. In particular,
-    // request_approval only creates a card. Approval of the action happens in Agenta.
+    // agentad scopes these workflow calls and applies the configured approval policy.
     let tools = [
         "get_todo_context",
         "ask_user",

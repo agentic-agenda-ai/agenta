@@ -556,7 +556,7 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
         }
     }
     if lark_group {
-        prompt.push_str("\n完成后，请为飞书原触发话题草拟简短结果，通过 Agenta MCP 的 request_approval 提交 larkReply。批准后，Agenta 会回复原消息。用户明确要求不回帖时，跳过回帖草稿和审批。\n");
+        prompt.push_str("\n完成 Todo 工作后，请将简短的最终结果通过 Agenta MCP 的 request_approval 提交 larkReply。Agenta 根据群触发设置自动授权或请用户批准，再回复原话题。进度、告警和等待中的事项请留在 Todo 对话里。用户明确要求不回帖时，跳过这一步。\n");
     }
     prompt.push_str("\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。");
     prompt
@@ -574,7 +574,7 @@ pub fn agent_tools_hint(is_lead: bool) -> String {
          - cancel_followup：不再需要跟进时取消。\n\
          - remember / recall：把已验证的结论写进长期记忆，或检索此前会话写下的结论。接手 Todo 前先 recall。\n\
          - report_progress：达成阶段结果或遇到阻塞时，更新当前 Todo 的进度百分比和简短说明，供用户在列表和详情查看。\n\
-         - request_approval：回复飞书、评论 GitHub PR、把 Todo 标记完成这类外部写入，必须先请求用户批准；批准后由 Agenta 执行，并把结果告诉你。\n\
+         - request_approval：通过 Agenta 提交飞书最终结果、GitHub PR 评论或 Todo 验收。符合群触发策略的飞书结果可自动投递，其余动作需要用户批准。\n\
          - link_pull_request：用 gh 建好 PR 后，把 PR 记在当前 Todo 上；CI 失败、review 要求修改或合并时会回到这段对话。\n\
          - create_todo：发现不属于当前 Todo 的事，记成一个新 Todo 并归到同一个组；它不会自动开始，由用户安排。",
     );
@@ -728,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn lark_group_prompt_starts_clear_work_and_offers_an_approved_thread_reply() {
+    fn lark_group_prompt_requests_a_final_reply_after_work() {
         let mut todo = Todo::new("计算 6 × 7");
         todo.description = "计算 6 × 7，给出结果。".into();
         todo.done_when = " \n ".into();
@@ -750,9 +750,10 @@ mod tests {
         assert!(prompt.contains("按原消息中明确、可执行的要求直接开始"));
         assert!(prompt.contains("仅在缺少会阻碍执行或验收的关键条件时提问"));
         assert!(!prompt.contains("请先向我确认"));
-        assert!(prompt.contains("为飞书原触发话题草拟简短结果"));
-        assert!(prompt.contains("request_approval 提交 larkReply。批准后"));
-        assert!(prompt.contains("用户明确要求不回帖时，跳过回帖草稿和审批"));
+        assert!(prompt.contains("完成 Todo 工作后，请将简短的最终结果"));
+        assert!(prompt.contains("request_approval 提交 larkReply"));
+        assert!(prompt.contains("进度、告警和等待中的事项请留在 Todo 对话里"));
+        assert!(prompt.contains("用户明确要求不回帖时，跳过这一步"));
 
         todo.done_when = "给出算式并验证结果".into();
         let prompt = todo_prompt(&todo, "/tmp/agenta");

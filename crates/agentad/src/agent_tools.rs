@@ -419,6 +419,12 @@ pub(crate) async fn request_approval(
     )
     .await
     .map_err(invalid_params)?;
+    if action.auto_authorized {
+        state.broadcast(ServerEvent::PendingActionUpserted {
+            action: action.clone(),
+        });
+        return Ok(action);
+    }
     let reason = format!("{APPROVAL_REASON}{}", action.title);
     // Keep an unrelated "needs me" reason: the person still owes that answer,
     // and the outcome message waits until the Todo can run again.
@@ -503,21 +509,14 @@ async fn queue_lark_reply(
     };
     agenta_core::outbox::enqueue(
         &state.store,
-        agenta_core::outbox::NewDelivery {
-            destination: DeliveryDestination::Lark,
-            target: target.message_id.clone(),
-            kind: "lark_reply".to_string(),
-            payload: json!({
-                "profile": target.profile,
-                "messageId": target.message_id,
-                "replyInThread": target.reply_in_thread,
-                "text": text,
-                "actionId": action.id,
-            }),
-            idempotency_key: format!("action:{}", action.id),
-            // A reply the person just approved is not held by quiet hours.
-            next_at: None,
-        },
+        agenta_core::outbox::NewDelivery::lark_reply(
+            &target.profile,
+            &target.message_id,
+            target.reply_in_thread,
+            text,
+            &action.id,
+            format!("action:{}", action.id),
+        ),
     )
     .await
     .map_err(internal)?;
@@ -575,7 +574,9 @@ pub(crate) async fn settle_action(
         action: action.clone(),
     });
     if let Some(todo_id) = action.todo_id.clone() {
-        clear_approval_reason(state, &todo_id, &action.title).await;
+        if !action.auto_authorized {
+            clear_approval_reason(state, &todo_id, &action.title).await;
+        }
         let closed = state
             .store
             .get_todo(&todo_id)
@@ -584,6 +585,10 @@ pub(crate) async fn settle_action(
             .flatten()
             .is_some_and(|todo| !todo.status.is_open());
         let prompt = match action.status {
+            _ if action.auto_authorized => format!(
+                "飞书群触发策略已自动授权原话题结果「{}」。投递回执：{}。",
+                action.title, result
+            ),
             PendingActionStatus::Rejected => format!(
                 "你请求批准的动作「{}」被用户拒绝了。不要重复执行；如果仍有其他做法，说明取舍后再继续。",
                 action.title

@@ -3,7 +3,7 @@
 //! The runtime approval stream dies with its provider process. A pending
 //! action lives in SQLite instead: the user can approve it after a restart,
 //! and the daemon executes it with credentials the Agent never sees.
-use crate::{automation, new_id, service, Store};
+use crate::{automation, lark_results, new_id, outbox, service, Store};
 use agenta_protocol::{
     ApprovalAction, PendingAction, PendingActionStatus, ResolveActionParams, Session, Todo,
     TodoCompletionSnapshot, TodoStatus, UpdateTodoParams,
@@ -51,6 +51,7 @@ fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PendingAction> {
         action: serde_json::from_str(&action)?,
         completion_snapshot: snapshot.as_deref().map(serde_json::from_str).transpose()?,
         status: PendingActionStatus::parse(&status).context("未知的待批准动作状态")?,
+        auto_authorized: row.try_get("auto_authorized")?,
         result: row.try_get("result")?,
         created_at: DateTime::from_timestamp_millis(row.try_get("created_at")?)
             .unwrap_or_default(),
@@ -74,16 +75,49 @@ pub async fn request(
     ensure!(!title.is_empty(), "请填写待批准动作的标题");
     ensure!(!detail.is_empty(), "请说明为什么需要批准");
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pending_actions WHERE session_id=? AND status='pending'",
-    )
-    .bind(session_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    ensure!(
-        pending < MAX_PENDING_PER_SESSION,
-        "这段会话已有 {MAX_PENDING_PER_SESSION} 个待批准动作，请先处理"
-    );
+    let auto_delivery = match (todo_id, action) {
+        (Some(todo_id), ApprovalAction::LarkReply { text }) => {
+            if let Some((profile, message_id)) =
+                lark_results::authorized_target_on(&mut tx, todo_id).await?
+            {
+                let session: Session = Store::get_on(&mut *tx, "session", session_id)
+                    .await?
+                    .context("会话不存在")?;
+                ensure!(
+                    session.todo_id.as_deref() == Some(todo_id),
+                    "会话与 Todo 不匹配"
+                );
+                todo_on(&mut tx, todo_id).await?;
+                let key = format!("lark-result:{todo_id}");
+                if let Some(delivery) = outbox::get_by_key_on(&mut tx, &key).await? {
+                    let action_id = delivery.payload["actionId"]
+                        .as_str()
+                        .context("自动投递缺少审批记录 ID")?;
+                    let previous = get_on(&mut tx, action_id)
+                        .await?
+                        .context("自动投递缺少审批记录")?;
+                    tx.commit().await?;
+                    return Ok((previous, None));
+                }
+                Some((profile, message_id, key, text))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if auto_delivery.is_none() {
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pending_actions WHERE session_id=? AND status='pending'",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(
+            pending < MAX_PENDING_PER_SESSION,
+            "这段会话已有 {MAX_PENDING_PER_SESSION} 个待批准动作，请先处理"
+        );
+    }
     let (snapshot, mut updated_todo) = if matches!(action, ApprovalAction::TodoComplete) {
         let todo_id = todo_id.context("待批准动作缺少 Todo")?;
         let mut todo = Store::get_todo_on(&mut *tx, todo_id)
@@ -125,9 +159,10 @@ pub async fn request(
         (None, None)
     };
     let id = new_id();
+    let auto_authorized = auto_delivery.is_some();
     sqlx::query(
-        "INSERT INTO pending_actions(id,session_id,todo_id,title,detail,action,status,created_at,completion_snapshot)
-         VALUES(?,?,?,?,?,?,'pending',?,?)",
+        "INSERT INTO pending_actions(id,session_id,todo_id,title,detail,action,status,created_at,completion_snapshot,auto_authorized,resolved_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(session_id)
@@ -135,10 +170,20 @@ pub async fn request(
     .bind(truncate(title, 200))
     .bind(truncate(detail, 4000))
     .bind(serde_json::to_string(action)?)
+    .bind(if auto_authorized { "approved" } else { "pending" })
     .bind(now.timestamp_millis())
     .bind(snapshot)
+    .bind(auto_authorized)
+    .bind(auto_authorized.then(|| now.timestamp_millis()))
     .execute(&mut *tx)
     .await?;
+    if let Some((profile, message_id, key, text)) = auto_delivery {
+        outbox::enqueue_on(
+            &mut tx,
+            outbox::NewDelivery::lark_reply(&profile, &message_id, true, text, &id, key),
+        )
+        .await?;
+    }
     let action = get_on(&mut tx, &id).await?.context("待批准动作写入失败")?;
     if matches!(action.action, ApprovalAction::AskUser) {
         let mut todo = todo_on(&mut tx, todo_id.context("问题缺少 Todo")?).await?;
@@ -168,7 +213,7 @@ fn truncate(value: &str, limit: usize) -> String {
 
 async fn get_on(conn: &mut SqliteConnection, id: &str) -> Result<Option<PendingAction>> {
     let row = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized
          FROM pending_actions WHERE id=?",
     )
     .bind(id)
@@ -185,7 +230,7 @@ pub async fn get(store: &Store, id: &str) -> Result<Option<PendingAction>> {
 /// Keep review history with the Todo even when newer actions fill the feed.
 pub async fn list(store: &Store) -> Result<Vec<PendingAction>> {
     let rows = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized
          FROM pending_actions
          WHERE status='pending' OR json_extract(action,'$.kind')='todoComplete'
             OR id IN (
@@ -202,7 +247,7 @@ pub async fn list(store: &Store) -> Result<Vec<PendingAction>> {
 
 pub async fn pending_for_todo(store: &Store, todo_id: &str) -> Result<Vec<PendingAction>> {
     let rows = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized
          FROM pending_actions WHERE todo_id=? AND status='pending' ORDER BY created_at",
     )
     .bind(todo_id)
@@ -213,7 +258,7 @@ pub async fn pending_for_todo(store: &Store, todo_id: &str) -> Result<Vec<Pendin
 
 pub async fn list_for_todo(store: &Store, todo_id: &str) -> Result<Vec<PendingAction>> {
     let rows = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized
          FROM pending_actions WHERE todo_id=? ORDER BY created_at DESC, rowid DESC",
     )
     .bind(todo_id)
