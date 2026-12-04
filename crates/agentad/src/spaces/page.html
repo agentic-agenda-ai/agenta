@@ -19,7 +19,9 @@
     <p id="error" role="alert" hidden></p>
     <section id="invitation" hidden>
       <p data-text="join-note"></p>
+      <p id="replace-identity" data-text="replace-identity" hidden></p>
       <button class="primary" id="join" type="button" data-text="join"></button>
+      <button id="keep-identity" type="button" data-text="keep-identity" hidden></button>
     </section>
     <button id="retry" type="button" data-text="refresh" hidden></button>
     <section id="board" hidden>
@@ -42,7 +44,7 @@
       <div class="board">
         <nav id="todo-nav" aria-labelledby="todo-list-heading">
           <div class="actions list-heading">
-            <h2 id="todo-list-heading" data-text="all"></h2>
+            <h2 id="todo-list-heading" tabindex="-1" data-text="all"></h2>
             <button id="new" type="button" data-text="new"></button>
           </div>
           <div id="views" class="actions" role="group">
@@ -54,6 +56,7 @@
           <ul id="todos"></ul>
         </nav>
         <section id="detail" aria-labelledby="todo-title" hidden>
+          <button class="quiet" id="back-to-list" type="button" data-text="back-to-list"></button>
           <div class="detail-heading">
             <h2 id="todo-title" tabindex="-1"></h2>
             <span id="todo-status" class="chip"></span>
@@ -65,7 +68,7 @@
             <ul id="child-todos" hidden></ul>
           </div>
           <div id="version-notice" class="version-notice" hidden>
-            <span role="status" data-text="new-version"></span>
+            <span id="version-message" role="status"></span>
             <button id="load-version" type="button" data-text="load-version"></button>
           </div>
           <ul id="runs" aria-label="Agent"></ul>
@@ -78,7 +81,7 @@
               <label id="assignee-field"><span data-text="assignee"></span><select name="assignee"></select></label>
               <label id="submission-result" hidden><span data-text="result"></span><textarea name="result" rows="2"></textarea></label>
               <div class="actions">
-                <button class="primary" id="save"></button>
+                <button class="primary" id="save" type="submit"></button>
                 <button id="cancel" type="button" data-text="cancel"></button>
                 <button id="start" type="button" data-text="start" hidden></button>
                 <button id="submit-review" type="button" data-text="submit-review" hidden></button>
@@ -108,7 +111,7 @@
           </dl>
           <p id="own-submission" hidden></p>
           <form id="reviewer-recovery" class="actions" hidden>
-            <select id="reviewer-picker" aria-label="负责人"></select>
+            <select id="reviewer-picker"></select>
             <button type="submit" id="recover-reviewer"></button>
           </form>
           <form id="review" hidden>

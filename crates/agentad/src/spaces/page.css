@@ -80,6 +80,7 @@ dd { margin: .18em 0 .75em; white-space: pre-wrap; }
 .row-title { grid-column: 1 / -1; font-weight: 620; }
 .row-owner { align-self: center; color: var(--muted); font-size: .86rem; }
 #detail { padding-inline-start: 22px; }
+#back-to-list { display: none; }
 .detail-heading { display: flex; align-items: start; gap: 8px 12px; flex-wrap: wrap; }
 #todo-title { font-size: 1.35rem; }
 .chip {
@@ -118,9 +119,12 @@ dd { margin: .18em 0 .75em; white-space: pre-wrap; }
   #todo-nav { border-inline-end: 0; padding-inline-end: 0; padding-bottom: 14px; }
   #detail { border-top: 1px solid var(--border); padding-inline-start: 0; }
   #identity { flex-basis: 100%; }
+  #todos { max-block-size: 40dvh; overflow-y: auto; }
+  #todos button:focus-visible { outline-offset: -2px; }
+  #back-to-list { display: inline-block; margin-bottom: 8px; }
 }
 
-#project-field { display: flex; align-items: center; gap: 8px; }
+#project-field { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
 #member-invite-form { margin: 0 0 12px; }
 #member-invite-scope, #dispatch-help { color: var(--muted); }
 #child-todos { padding: 0; margin: 0; display: flex; flex-wrap: wrap; list-style: none; }
