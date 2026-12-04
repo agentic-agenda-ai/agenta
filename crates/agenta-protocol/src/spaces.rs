@@ -1,0 +1,271 @@
+use crate::{Id, RuntimeKind};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SpaceSummary {
+    pub id: Id,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SpaceRole {
+    Owner,
+    Member,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SpaceMember {
+    pub id: Id,
+    pub name: String,
+    pub role: SpaceRole,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SpaceTodoStatus {
+    Open,
+    InProgress,
+    InReview,
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceTodo {
+    pub id: Id,
+    pub title: String,
+    pub description: String,
+    pub done_when: String,
+    pub status: SpaceTodoStatus,
+    pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub assignee_id: Option<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub result: Option<String>,
+    pub updated_at: DateTime<Utc>,
+    pub updated_by: Id,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub submitted_by: Option<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub review: Option<SpaceReview>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SpaceReviewDecision {
+    Approve,
+    Changes,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceReview {
+    pub actor_id: Id,
+    pub version: u32,
+    pub decision: SpaceReviewDecision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub feedback: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceGroup {
+    pub id: Id,
+    pub name: String,
+    pub agent_ids: Vec<Id>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceAgent {
+    pub id: Id,
+    pub name: String,
+    pub member_id: Id,
+    pub runtime: RuntimeKind,
+    pub active: bool,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SpaceRunStatus {
+    Queued,
+    Running,
+    InReview,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceRun {
+    pub id: Id,
+    pub todo_id: Id,
+    pub agent_id: Id,
+    pub status: SpaceRunStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub result: Option<String>,
+    pub group_id: Id,
+    pub dispatched_by: Id,
+    pub todo_version: u32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceSnapshot {
+    pub id: Id,
+    pub name: String,
+    pub role: SpaceRole,
+    pub actor_id: Id,
+    pub members: Vec<SpaceMember>,
+    pub todos: Vec<SpaceTodo>,
+    pub groups: Vec<SpaceGroup>,
+    pub agents: Vec<SpaceAgent>,
+    pub runs: Vec<SpaceRun>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "method",
+    content = "params",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SpaceOperation {
+    #[serde(rename = "space.get")]
+    Get {},
+    #[serde(rename = "space.invite")]
+    Invite { name: String },
+    #[serde(rename = "space.memberRevoke")]
+    MemberRevoke { member_id: Id },
+    #[serde(rename = "space.todoCreate")]
+    TodoCreate {
+        title: String,
+        description: String,
+        done_when: String,
+    },
+    #[serde(rename = "space.todoUpdate")]
+    TodoUpdate {
+        todo_id: Id,
+        version: u32,
+        title: Option<String>,
+        description: Option<String>,
+        done_when: Option<String>,
+        status: Option<SpaceTodoStatus>,
+        #[serde(default, deserialize_with = "nullable_patch")]
+        assignee_id: Option<Option<Id>>,
+        result: Option<String>,
+    },
+    #[serde(rename = "space.todoReview")]
+    TodoReview {
+        todo_id: Id,
+        version: u32,
+        decision: SpaceReviewDecision,
+        feedback: Option<String>,
+    },
+    #[serde(rename = "space.groupCreate")]
+    GroupCreate { name: String },
+    #[serde(rename = "space.groupSetAgents")]
+    GroupSetAgents { group_id: Id, agent_ids: Vec<Id> },
+    #[serde(rename = "space.agentInvite")]
+    AgentInvite {},
+    #[serde(rename = "space.agentRevoke")]
+    AgentRevoke { agent_id: Id },
+    #[serde(rename = "space.todoDispatch")]
+    TodoDispatch {
+        todo_id: Id,
+        version: u32,
+        group_id: Id,
+        agent_id: Id,
+    },
+}
+
+fn nullable_patch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Id>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct SpaceAgentAccept {
+    pub name: String,
+    pub runtime: RuntimeKind,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceAgentRegistration {
+    pub credential: String,
+    pub agent_id: Id,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SpaceWorkerResultStatus {
+    InReview,
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "operation",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[ts(export)]
+pub enum SpaceWorkerOperation {
+    Claim {},
+    Heartbeat {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        run_id: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        lease_id: Option<Id>,
+    },
+    Result {
+        run_id: Id,
+        lease_id: Id,
+        status: SpaceWorkerResultStatus,
+        result: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceWorkerClaim {
+    pub run_id: Id,
+    pub lease_id: Id,
+    pub todo_id: Id,
+    pub title: String,
+    pub description: String,
+    pub done_when: String,
+}

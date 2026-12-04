@@ -12,6 +12,7 @@ mod pr;
 mod queue;
 mod reviewer;
 mod router;
+mod spaces;
 mod todo;
 mod watchdog;
 mod weekly;

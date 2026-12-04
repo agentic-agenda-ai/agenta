@@ -204,6 +204,7 @@ impl Store {
         tx.commit().await?;
         crate::automation::migrate(self).await?;
         crate::collaboration::migrate(self).await?;
+        crate::spaces::migrate(self).await?;
         Ok(())
     }
 
@@ -541,25 +542,6 @@ impl Store {
     }
 
     pub async fn save_todo_on(conn: &mut SqliteConnection, todo: &Todo) -> Result<()> {
-        if todo.status == agenta_protocol::TodoStatus::Done
-            && crate::collaboration::required_on(conn, &todo.id).await?
-        {
-            // Saving metadata on an already completed Todo is still allowed.
-            let previous = Self::get_todo_on(&mut *conn, &todo.id).await?;
-            ensure!(
-                previous.is_some_and(|previous| previous.status == todo.status
-                    && previous.completed_at == todo.completed_at),
-                crate::collaboration::COMPLETION_REQUIRED
-            );
-        }
-        if todo.status == agenta_protocol::TodoStatus::Archived {
-            crate::collaboration::revoke_on(conn, &todo.id, None, Utc::now()).await?;
-        }
-        Self::save_accepted_todo_on(conn, todo).await
-    }
-
-    // Approval resolution calls this only after recording both decisions in the same transaction.
-    pub(crate) async fn save_accepted_todo_on(conn: &mut SqliteConnection, todo: &Todo) -> Result<()> {
         let stored = StoredTodo { todo, assignee_is_explicit: todo.assignee_is_explicit };
         Self::put_on(conn, "todo", &todo.id, &stored).await
     }
