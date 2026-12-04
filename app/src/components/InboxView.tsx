@@ -1,9 +1,12 @@
 import { t } from "../lib/i18n";
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 import type { InboxItem, InboxStatus, Todo } from "../protocol";
 import { useApp } from "../state";
 import { dateTime, relativeTime, sourceClass, sourceKindLabel, sourceLabel } from "../lib/format";
-import { compareInboxItems, hasConvertedTodo, inboxPreview, inboxSection, type InboxFilter } from "../lib/inbox";
+import {
+  compareInboxItems, hasConvertedTodo, inboxPreview, inboxSearchTerms, inboxSection,
+  inboxSource, matchesInboxSearch, type InboxFilter, type InboxSource,
+} from "../lib/inbox";
 import { futureInstant, inOneHour, localDateTimeInput } from "../lib/schedule";
 import { ScheduleTimeField } from "./ScheduleTimeField";
 import { SearchField } from "./SearchField";
@@ -37,6 +40,15 @@ const filters = [
   { id: "processed", label: "已处理", empty: "没有已处理的消息" },
   { id: "archive", label: "归档", empty: "没有归档的消息" },
 ] as const;
+
+const sourceFilters: Record<InboxSource, string> = {
+  all: "全部来源",
+  local: "本地通知",
+  lark: "飞书",
+  github: "GitHub",
+  schedule: "任务提醒",
+  agent: "Agent",
+};
 
 type InboxAction = "read" | "unread" | "archive" | "restore" | "snooze" | "unsnooze" | "todo" | "reply";
 type InboxControl = InboxAction | "openTodo";
@@ -76,6 +88,20 @@ const replacementActions: Partial<Record<string, InboxControl>> = {
   unsnooze: "snooze",
   todo: "openTodo",
 };
+
+function actionApplied(item: InboxItem, action: InboxAction, snoozeUntil?: string): boolean {
+  const section = inboxSection(item);
+  switch (action) {
+    case "archive": return section === "archive";
+    case "restore": return section !== "archive";
+    case "snooze": return section === "snoozed" && Date.parse(item.snoozeUntil ?? "") === Date.parse(snoozeUntil ?? "");
+    case "unsnooze": return item.status === "unread" && section === "pending" && !item.snoozeUntil;
+    case "todo": return !!item.todoId;
+    case "reply": return item.status === "replied";
+    case "read":
+    case "unread": return item.status === action;
+  }
+}
 
 function InboxActions({
   item,
@@ -136,9 +162,24 @@ function SnoozeDialog({ item, busy, error, onClose, onSave }: {
   onSave: (snoozeUntil: string) => void;
 }) {
   const { toast } = useApp();
-  const [time, setTime] = useState(() => item.snoozeUntil && Date.parse(item.snoozeUntil) > Date.now()
-    ? localDateTimeInput(new Date(item.snoozeUntil)) : inOneHour());
-  const valid = Boolean(futureInstant(time));
+  const original = item.snoozeUntil;
+  const originalLocal = original ? localDateTimeInput(new Date(original)) : "";
+  const [time, setTime] = useState(() => original && Date.parse(original) > Date.now() ? originalLocal : inOneHour());
+  const [expiredDeadline, setExpiredDeadline] = useState<number | null>(null);
+  const instant = original && time === originalLocal ? original : futureInstant(time);
+  const deadline = Date.parse(instant ?? "");
+  const valid = deadline !== expiredDeadline && deadline > Date.now();
+  useEffect(() => {
+    if (!Number.isFinite(deadline)) return;
+    let timer: number;
+    function checkTime() {
+      const remaining = deadline - Date.now();
+      if (remaining > 0) timer = window.setTimeout(checkTime, Math.min(remaining, 2_147_483_647));
+      else setExpiredDeadline(deadline);
+    }
+    checkTime();
+    return () => window.clearTimeout(timer);
+  }, [deadline]);
   const formId = useId();
   const saveButton = useRef<HTMLButtonElement>(null);
   return (
@@ -154,8 +195,7 @@ function SnoozeDialog({ item, busy, error, onClose, onSave }: {
       <form id={formId} onSubmit={(event) => {
         event.preventDefault();
         if (busy) return;
-        const instant = futureInstant(time);
-        if (instant) {
+        if (instant && deadline > Date.now()) {
           saveButton.current?.focus();
           onSave(instant);
         } else {
@@ -222,8 +262,9 @@ function containDialogTab(event: KeyboardEvent<HTMLDivElement>) {
 }
 
 export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) {
-  const { bootstrap, rpc, toast } = useApp();
+  const { bootstrap, rpc, toast, onEvent } = useApp();
   const [filter, setFilter] = useState<InboxFilter>("messages");
+  const [sourceFilter, setSourceFilter] = useState<InboxSource>("all");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [undoId, setUndoId] = useState<string | null>(null);
@@ -246,16 +287,14 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
   const undoItem = inbox.find((item) =>
     item.id === undoId && (inboxSection(item) === "archive" || busyIds.has(item.id))
   );
-  const openTodos = new Map((bootstrap?.todos ?? []).filter((todo) => todo.status !== "archived")
-    .map((todo) => [todo.id, todo]));
+  const openTodos = new Map((bootstrap?.todos ?? []).map((todo) => [todo.id, todo]));
   const linkedTodo = selected?.todoId ? openTodos.get(selected.todoId) : undefined;
   const counts = { pending: 0, processed: 0, snoozed: 0, archive: 0 };
-  const query = search.trim().toLocaleLowerCase();
+  const terms = inboxSearchTerms(search);
   const items: InboxItem[] = [];
   for (const item of inbox) {
-    if (query && ![item.title, item.body, item.sender, sourceLabel(item.source)].some(
-      (value) => value?.toLocaleLowerCase().includes(query)
-    )) continue;
+    if (sourceFilter !== "all" && inboxSource(item) !== sourceFilter) continue;
+    if (!matchesInboxSearch(item, terms)) continue;
     const section = inboxSection(item);
     counts[section] += 1;
     if (filter === "messages" ? section === "archive" : section !== filter) continue;
@@ -263,8 +302,19 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
   }
   items.sort((a, b) => compareInboxItems(a, b, filter));
   const archiveOnly = filter === "messages" && items.length === 0 && counts.archive > 0;
-  const emptyTitle = query ? "没有匹配的消息" : archiveOnly ? "没有未归档的消息"
+  const emptyTitle = terms.length || sourceFilter !== "all" ? "没有匹配的消息" : archiveOnly ? "没有未归档的消息"
     : filters.find((entry) => entry.id === filter)?.empty ?? "收件箱是空的";
+
+  useEffect(() => onEvent((event) => {
+    // The action response and the Inbox broadcast can reach the renderer in either order.
+    if (event.type === "inboxUpserted" && inboxSection(event.item) !== "archive") {
+      setUndoId((id) => id === event.item.id ? null : id);
+    } else if (event.type === "bootstrap") {
+      setUndoId((id) => id && event.bootstrap.inbox.some(
+        (item) => item.id === id && inboxSection(item) === "archive"
+      ) ? id : null);
+    }
+  }), [onEvent]);
 
   function messageButtons() {
     return Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("[data-message-id]") ?? []);
@@ -318,7 +368,8 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
   }
 
   function moveBetweenMessages(event: KeyboardEvent<HTMLButtonElement>) {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        event.nativeEvent.isComposing || event.keyCode === 229) return;
     const rows = messageButtons();
     const current = rows.indexOf(event.currentTarget);
     let next: number;
@@ -365,7 +416,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
     inFlight.current.add(item.id);
     setBusyIds(new Set(inFlight.current));
     try {
-      await rpc("inbox.act", {
+      const result = await rpc<InboxItem>("inbox.act", {
         id: item.id,
         action,
         ...(action === "todo" ? {
@@ -376,6 +427,11 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
         reply: extra?.reply,
         snoozeUntil: extra?.snoozeUntil,
       });
+      if (result?.id !== item.id || !actionApplied(result, action, extra?.snoozeUntil)) {
+        const message = t("消息状态已变化，未能确认操作已生效。");
+        if (action !== "reply" && action !== "snooze") toast(message, "warning");
+        throw new Error(message);
+      }
       if (action === "archive") {
         if (item.status === "snoozed") {
           toast(t("已归档，原提醒已清除"), "success");
@@ -385,6 +441,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
         setSelectedId((id) => id === item.id ? null : id);
       } else {
         if (action === "restore") setUndoId((id) => id === item.id ? null : id);
+        if (action === "unread") setSelectedId((id) => id === item.id ? null : id);
         if (!extra?.quiet) toast(t(actionFeedback[action]), "success");
       }
       return true;
@@ -400,10 +457,10 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
     }
   }
 
-  const archiveShortcut = useEffectEvent((event: globalThis.KeyboardEvent) => {
+  function archiveShortcut(event: KeyboardEvent<HTMLDivElement>) {
     const key = event.key.toLowerCase();
     if (key !== "e" && key !== "z") return;
-    if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
+    if (event.defaultPrevented || event.repeat || event.nativeEvent.isComposing || event.keyCode === 229 ||
         event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || dialog ||
         document.querySelector('[aria-modal="true"], dialog:modal')) return;
     const target = event.target;
@@ -421,13 +478,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
       event.preventDefault();
       void act(item, "archive").catch(() => undefined);
     }
-  });
-
-  useEffect(() => {
-    const onKeyDown = (event: globalThis.KeyboardEvent) => archiveShortcut(event);
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }
 
   function closeDialog() {
     if (dialog && !inFlight.current.has(dialog.item.id)) setDialog(null);
@@ -456,26 +507,28 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
     if (listRef.current) listRef.current.scrollTop = 0;
   }
 
-  const emptyAction = query ? (
-    <button type="button" className="ghost-button" onClick={() => {
-      updateSearch("");
-      searchRef.current?.focus();
-    }}>{t("清除搜索")}</button>
-  ) : archiveOnly ? (
+  const emptyAction = archiveOnly ? (
     <button type="button" className="ghost-button" onClick={() => {
       updateFilter("archive");
       pageRef.current?.querySelector<HTMLButtonElement>('[data-inbox-filter="archive"]')?.focus();
     }}>{t("查看归档")}</button>
+  ) : terms.length ? (
+    <button type="button" className="ghost-button" onClick={() => {
+      updateSearch("");
+      searchRef.current?.focus();
+    }}>{t("清除搜索")}</button>
   ) : null;
 
   return (
     <>
       <div className="page inbox-page" ref={pageRef} inert={!!dialog} onFocus={rememberItemFocus}
         onKeyDown={(event) => {
-          if (selected && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+          if (selected && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing &&
+              event.keyCode !== 229 && !document.querySelector('[aria-modal="true"], dialog:modal')) {
             event.preventDefault();
             setSelectedId(null);
           }
+          archiveShortcut(event);
         }}>
         {selected ? (
           <>
@@ -535,6 +588,13 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
                 >
                   <span className="list-search-icon" aria-hidden="true" />
                 </SearchField>
+                <select className="inbox-source-filter" aria-label={t("消息来源")} value={sourceFilter}
+                  onChange={(event) => {
+                    setSourceFilter(event.currentTarget.value as InboxSource);
+                    if (listRef.current) listRef.current.scrollTop = 0;
+                  }}>
+                  {Object.entries(sourceFilters).map(([id, label]) => <option key={id} value={id}>{t(label)}</option>)}
+                </select>
               </div>
               <div className="inbox-filters" role="group" aria-label={t("收件箱筛选")}>
                 {filters.map(({ id, label }) => (
@@ -547,7 +607,9 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
                     onClick={() => updateFilter(id)}
                   >
                     {t(label)}
-                    {id !== "messages" ? <span className="inbox-filter-count">{counts[id]}</span> : null}
+                    <span className="inbox-filter-count">
+                      {id === "messages" ? counts.pending + counts.snoozed + counts.processed : counts[id]}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -555,7 +617,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
             <div className="page-body inbox-list" ref={listRef}>
               {items.length === 0 ? (
                 <EmptyState icon="📥" title={t(emptyTitle)} action={emptyAction}>
-                  {!query && filter === "messages" && inbox.length === 0
+                  {!terms.length && sourceFilter === "all" && filter === "messages" && inbox.length === 0
                     ? t("接上飞书或 GitHub 后，新消息会先出现在这里；也可以先用「快速录入」记一条。")
                     : null}
                 </EmptyState>
