@@ -1722,6 +1722,7 @@ pub enum ServerEvent {
     Runtimes { runtimes: Vec<RuntimeInfo> },
     Sources { sources: Vec<SourceInfo> },
     LarkSetupChanged { id: Id },
+    SpaceWorkerChanged,
     SettingsUpdated { settings: AppSettings },
     Toast { level: String, message: String },
 }
@@ -1729,6 +1730,94 @@ pub enum ServerEvent {
 // ---------------------------------------------------------------------------
 // Params
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum SpaceWorkerRunStatus {
+    Pending,
+    Starting,
+    Running,
+    Ready,
+    Sending,
+    Published,
+    Failed,
+    LeaseLost,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SpaceWorkerRun {
+    pub run_id: Id,
+    pub title: String,
+    pub description: String,
+    pub done_when: String,
+    pub status: SpaceWorkerRunStatus,
+    pub session_id: Option<Id>,
+    pub problem: Option<String>,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum SpaceWorkerConnectionStatus {
+    Online,
+    Reconnecting,
+    Paused,
+    Revoked,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SpaceWorkerConnection {
+    pub id: Id,
+    pub source: String,
+    pub agent_id: Id,
+    pub runtime: RuntimeKind,
+    pub workspace_path: Option<String>,
+    pub status: SpaceWorkerConnectionStatus,
+    pub run: Option<SpaceWorkerRun>,
+}
+
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct SpaceWorkerConnectParams {
+    pub invite_url: String,
+    pub agent_id: Id,
+    // An explicit null chooses an isolated scratch directory.
+    pub workspace_id: Option<Id>,
+}
+
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct SpaceWorkerRespondParams {
+    pub connection_id: Id,
+    pub run_id: Id,
+    pub accept: bool,
+}
+
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct SpaceWorkerPublishParams {
+    pub connection_id: Id,
+    pub run_id: Id,
+    // The exact text reviewed locally, including when copied from the summary.
+    pub result: String,
+}
+
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct SpaceWorkerConnectionParams {
+    pub connection_id: Id,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

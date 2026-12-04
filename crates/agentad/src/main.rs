@@ -17,6 +17,7 @@ mod pr_watch;
 mod rpc;
 mod sources;
 mod scheduler;
+mod space_worker;
 mod state;
 mod watchdog;
 mod weekly;
@@ -87,8 +88,12 @@ async fn main() -> Result<()> {
     fs2::FileExt::try_lock_exclusive(&home_lock).context("此 Agenta 数据目录已有守护进程在运行")?;
     let state = AppState::new(listener.local_addr()?.port()).await?;
     scheduler::recover(&state).await?;
+    if let Err(error) = space_worker::recover(&state) {
+        tracing::warn!(%error, "could not recover space worker connections");
+    }
     let app = ws::router(state.clone());
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let space_worker = tokio::spawn(space_worker::run(state.clone(), stop_rx.clone()));
     let worker = tokio::spawn(scheduler::run(state.clone(), stop_rx));
     let address = listener.local_addr()?;
     println!("agentad listening on http://{address}");
@@ -102,6 +107,7 @@ async fn main() -> Result<()> {
         .await?;
     let _ = stop.send(true);
     worker.await?;
+    space_worker.await?;
     state.lark_setup.stop().await;
     state.runtime_manager.stop_all().await;
     if let Some(manager) = state.source_manager.lock().await.take() {

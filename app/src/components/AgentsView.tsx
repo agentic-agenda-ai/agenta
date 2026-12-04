@@ -9,8 +9,9 @@ import { EditBotModal } from "./EditBotModal";
 import { GroupFormModal } from "./GroupsView";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { SettingsDisclosure, SettingsEntityPanel, SettingsPage } from "./SettingsPage";
+import { SpaceWorkerSettings } from "./SpaceWorkerSettings";
 
-export function AgentsView() {
+export function AgentsView({ onOpenSession }: { onOpenSession: (sessionId: string) => void }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const agents = bootstrap?.agents ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -73,6 +74,9 @@ export function AgentsView() {
               editBot={() => setEditingBotId(selected.id)}
               editGroups={(creating) => setGroupSetup({ agent: selected, creating })}
             />
+            {!window.agenta?.remoteId ? (
+              <SpaceWorkerSettings key={selected.id} agent={selected} onOpenSession={onOpenSession} />
+            ) : null}
           </SettingsEntityPanel>
         ) : (
           <div className="settings-panel"><EmptyState icon="🤖" title={t("还没有 Agent")} /></div>
