@@ -200,6 +200,30 @@ pub struct BotBinding {
     /// Overrides for this Bot. All other commands are inherited from settings.
     #[ts(optional = nullable)]
     pub disabled_command_ids: Option<Vec<Id>>,
+    #[ts(optional = nullable)]
+    pub group_trigger: Option<LarkGroupTrigger>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LarkGroupTrigger {
+    pub chat_id: String,
+    pub bot_open_id: String,
+    #[serde(default)]
+    pub allow_owner_mention: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn lark_group_trigger_is_opt_in_for_existing_bindings() {
+    let old = serde_json::json!({"larkProfile": "test", "routeTo": "router", "groupId": null});
+    let binding: BotBinding = serde_json::from_value(old.clone()).unwrap();
+    assert!(binding.group_trigger.is_none());
+    let mut updated = old;
+    updated["groupTrigger"] = serde_json::json!({"chatId": "oc_test", "botOpenId": "ou_bot"});
+    let binding: BotBinding = serde_json::from_value(updated).unwrap();
+    assert!(!binding.group_trigger.unwrap().allow_owner_mention);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

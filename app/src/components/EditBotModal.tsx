@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { t } from "../lib/i18n";
-import type { Agent, BotBinding, BotRoute, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
+import type { Agent, BotBinding, BotRoute, LarkGroupTrigger, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { MultiChoicePicker } from "./MultiChoicePicker";
@@ -44,6 +44,9 @@ export function EditBotModal({
   const [route, setRoute] = useState<BotRoute>(agent.bot?.routeTo ?? "router");
   const [groupId, setGroupId] = useState(agent.bot?.groupId ?? "");
   const [disabledByProfile, setDisabledByProfile] = useState(() => new Map<string, string[]>());
+  const [groupTriggers, setGroupTriggers] = useState(() => new Map<string, LarkGroupTrigger>(
+    agent.bot?.groupTrigger ? [[agent.bot.larkProfile, agent.bot.groupTrigger]] : [],
+  ));
   const [list, setList] = useState<LarkProfiles>();
   const [loading, setLoading] = useState(true);
   const [listFailed, setListFailed] = useState(false);
@@ -59,6 +62,10 @@ export function EditBotModal({
   const lastAutoUrl = useRef<string | null>(null);
 
   const profileName = profile.trim();
+  const groupTrigger = groupTriggers.get(profileName) ?? { chatId: "", botOpenId: "", allowOwnerMention: false };
+  const chatId = groupTrigger.chatId.trim();
+  const botOpenId = groupTrigger.botOpenId.trim();
+  const hasGroupTrigger = !!(chatId || botOpenId);
   const commands = bootstrap?.settings.inputCommands ?? [];
   const boundDisabledIds = agent.bot?.larkProfile === profileName ? agent.bot.disabledCommandIds ?? [] : [];
   const disabledCommandIds = disabledByProfile.get(profileName) ?? boundDisabledIds;
@@ -70,7 +77,12 @@ export function EditBotModal({
   const setupId = setupBusy ? setup?.id : undefined;
   const configuringBot = setup?.phase === "configuringBot";
   const canSave = !saving && !setupBusy && !loading && !!profileName &&
+    (!hasGroupTrigger || (/^oc_[a-zA-Z0-9]+$/.test(chatId) && /^ou_[a-zA-Z0-9]+$/.test(botOpenId))) &&
     !(selected && boundElsewhere(selected)) && (!selected || selected.authorized || !!recipient.trim());
+
+  function changeGroupTrigger(change: Partial<LarkGroupTrigger>) {
+    setGroupTriggers((current) => new Map(current).set(profileName, { ...groupTrigger, ...change }));
+  }
 
   function changeProfile(value: string) {
     if (value.trim() !== profileName) {
@@ -242,6 +254,7 @@ export function EditBotModal({
       // For an authorized profile, updateBot resolves the logged-in user's Open ID.
       ownerOpenId: recipient.trim() || null,
       disabledCommandIds,
+      groupTrigger: hasGroupTrigger ? { ...groupTrigger, chatId, botOpenId } : null,
     });
   }
 
@@ -445,6 +458,38 @@ export function EditBotModal({
           />
           <div className="step-sub">{t("留空时使用所选 Bot 已登录的飞书账号。")}</div>
         </div>
+        <div>
+          <label className="field-label" htmlFor="bot-chat-id">{t("触发群 ID")}</label>
+          <input
+            id="bot-chat-id"
+            className="text-input"
+            value={groupTrigger.chatId}
+            placeholder="oc_xxxxxxxxxxxxxxxx"
+            disabled={!profileName || setupBusy || saving}
+            onChange={(event) => changeGroupTrigger({ chatId: event.currentTarget.value })}
+          />
+        </div>
+        <div>
+          <label className="field-label" htmlFor="bot-open-id">{t("Bot Open ID")}</label>
+          <input
+            id="bot-open-id"
+            className="text-input"
+            value={groupTrigger.botOpenId}
+            placeholder="ou_xxxxxxxxxxxxxxxx"
+            disabled={!profileName || setupBusy || saving}
+            onChange={(event) => changeGroupTrigger({ botOpenId: event.currentTarget.value })}
+          />
+          <div className="step-sub">{t("填写同一个 Bot 的 Open ID 和唯一的触发群 ID。两项留空时关闭群触发。")}</div>
+        </div>
+        <label>
+          <input
+            type="checkbox"
+            checked={hasGroupTrigger && (groupTrigger.allowOwnerMention ?? false)}
+            disabled={!profileName || !chatId || !botOpenId || setupBusy || saving}
+            onChange={(event) => changeGroupTrigger({ allowOwnerMention: event.currentTarget.checked })}
+          />
+          {t("允许接收人在触发群 @ 自己")}
+        </label>
       </details>
     </Modal>
   );

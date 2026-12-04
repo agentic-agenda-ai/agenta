@@ -43,10 +43,44 @@ async fn pending_reply(state: &AppState, todo: &Todo, session: &Session) -> Pend
 }
 
 #[tokio::test]
-async fn approving_a_reply_queues_it_instead_of_blocking() {
+async fn approving_a_group_reply_queues_it_for_the_original_message() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
-    let todo = todo_with_lark_source(&state).await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let mut agent = state
+        .store
+        .get_agent(&group.lead_agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    agent.bot = Some(
+        serde_json::from_value(json!({
+            "larkProfile": "bot-a",
+            "routeTo": "self_",
+            "ownerOpenId": "ou_owner",
+            "groupTrigger": {"chatId": "oc_1", "botOpenId": "ou_bot"},
+        }))
+        .unwrap(),
+    );
+    state.store.save_agent(&agent).await.unwrap();
+    let event = serde_json::from_value(json!({
+        "source": "lark", "externalId": "om_1",
+        "title": "@Test Bot /todo 回复飞书", "body": "@Test Bot /todo 回复飞书",
+        "sender": "ou_owner", "chatId": "oc_1", "chatType": "group",
+        "botAgentId": agent.id, "profile": "bot-a",
+        "mentions": ["Test Bot"], "labels": [], "receivedAt": Utc::now(),
+        "raw": {
+            "sender_type": "user", "message_type": "text",
+            "root_id": "om_topic_root", "thread_id": "omt_topic",
+            "mentions": [{"key": "@_user_1", "id": "ou_bot", "name": "Test Bot"}],
+        },
+    }))
+    .unwrap();
+    crate::sources::deliver(&state, event).await.unwrap();
+    let todo = state.store.list_todos().await.unwrap().pop().unwrap();
+    assert_eq!(todo.title, "回复飞书");
+    assert!(agenta_runtime::manager::todo_prompt(&todo, "/tmp")
+        .contains("request_approval 提交 larkReply"));
     let session = launch(
         &state,
         json!({
@@ -58,6 +92,10 @@ async fn approving_a_reply_queues_it_instead_of_blocking() {
     .await
     .unwrap();
     let action = pending_reply(&state, &todo, &session).await;
+    assert!(agenta_core::outbox::list(&state.store, 10)
+        .await
+        .unwrap()
+        .is_empty());
 
     let resolved = dispatch(
         &state,
@@ -79,6 +117,8 @@ async fn approving_a_reply_queues_it_instead_of_blocking() {
     assert_eq!(rows[0]["state"], "pending");
     assert_eq!(rows[0]["idempotencyKey"], format!("action:{}", action.id));
     assert_eq!(rows[0]["payload"]["text"], "已经在修了");
+    assert_eq!(rows[0]["payload"]["profile"], "bot-a");
+    assert_eq!(rows[0]["payload"]["messageId"], "om_1");
 
     // Approving the same action again cannot enqueue a second message.
     let again = dispatch(

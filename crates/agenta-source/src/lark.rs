@@ -288,10 +288,16 @@ fn truncate(text: &str, limit: usize) -> String {
     trimmed.chars().take(limit).collect::<String>() + "…"
 }
 
+fn message_parts(value: &Value) -> (&Value, &Value) {
+    let event = value.get("event").unwrap_or(value);
+    let payload = event.get("message").unwrap_or(event);
+    let sender = event.get("sender").or_else(|| payload.get("sender"));
+    (payload, sender.unwrap_or(payload))
+}
+
 fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
     let value: Value = serde_json::from_str(line).ok()?;
-    let event = value.get("event").unwrap_or(&value);
-    let payload = event.get("message").unwrap_or(event);
+    let (payload, sender_info) = message_parts(&value);
 
     let message_id = payload
         .get("message_id")
@@ -306,8 +312,8 @@ fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .or_else(|| {
-            event.get("sender").or_else(|| payload.get("sender"))
-                .and_then(|sender| sender.get("sender_id"))
+            sender_info
+                .get("sender_id")
                 .and_then(|sender_id| {
                     sender_id
                         .get("open_id")
@@ -398,6 +404,73 @@ fn parse_event(line: &str, bot: &LarkBotConfig) -> Option<SourceEvent> {
         received_at,
         raw: value,
     })
+}
+
+/// Recover a leading mention from the native placeholder or CLI-rendered text.
+/// The rendered name locates the prefix only after the mention's ID is checked.
+pub fn group_command_text<'a>(
+    event: &'a SourceEvent,
+    group: &agenta_protocol::LarkGroupTrigger,
+    owner: &str,
+) -> Option<&'a str> {
+    let (message, sender) = message_parts(&event.raw);
+    if event.chat_id.as_deref() != Some(group.chat_id.as_str())
+        || event.sender.as_deref() != Some(owner)
+        || owner == group.bot_open_id
+        || sender["sender_type"]
+            .as_str()
+            .is_some_and(|kind| kind != "user")
+        || message["message_type"]
+            .as_str()
+            .is_some_and(|kind| kind != "text")
+    {
+        return None;
+    }
+
+    let body = event.body.trim_start();
+    let uses_key = event.raw["event"]["message"].is_object() || body.starts_with("@_");
+    let mentions = message["mentions"].as_array()?;
+    let mut matched = None;
+    for mention in mentions {
+        let key = mention["key"].as_str().filter(|key| key.starts_with("@_"));
+        let name = mention["name"].as_str().filter(|name| !name.is_empty());
+        let rendered = name.map(|name| format!("@{name}"));
+        let prefix = if uses_key { key } else { rendered.as_deref() };
+        let Some(tail) = prefix.and_then(|prefix| body.strip_prefix(prefix)) else {
+            continue;
+        };
+        if !tail.starts_with(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '：' | '/'))
+            && !tail.is_empty()
+        {
+            continue;
+        }
+        let id = mention["id"]
+            .as_str()
+            .or_else(|| mention["id"]["open_id"].as_str());
+        if matched.is_some()
+            || !(id == Some(group.bot_open_id.as_str())
+                || (group.allow_owner_mention && id == Some(owner)))
+        {
+            return None;
+        }
+        // CLI rendering erases the placeholder position. A second occurrence
+        // makes it impossible to tell whether the leading spelling was literal.
+        if !uses_key && rendered.as_deref().is_some_and(|name| tail.contains(name)) {
+            return None;
+        }
+        matched = Some(
+            tail.trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '：'))
+                .trim_end(),
+        );
+    }
+    matched
+}
+
+pub fn thread_id(event: &SourceEvent) -> Option<&str> {
+    let (message, _) = message_parts(&event.raw);
+    message["thread_id"]
+        .as_str()
+        .or_else(|| message["threadId"].as_str())
 }
 
 fn value_to_text(value: &Value) -> String {
@@ -552,6 +625,38 @@ mod tests {
         assert_eq!(event.external_id, "om_native");
         assert_eq!(event.body, "hello");
         assert_eq!(event.sender.as_deref(), Some("ou_1"));
+    }
+
+    #[test]
+    fn group_mentions_use_structured_ids_and_preserve_topic_context() {
+        let group = agenta_protocol::LarkGroupTrigger {
+            chat_id: "oc_1".into(),
+            bot_open_id: "ou_bot".into(),
+            allow_owner_mention: false,
+        };
+        let compact = r#"{"message_id":"om_reply","chat_type":"group","chat_id":"oc_1","thread_id":"omt_topic","root_id":"om_root","reply_to":"om_parent","sender_type":"user","sender_id":"ou_1","message_type":"text","content":" @Test Bot /do 检查\n保留正文 @同事","mentions":[{"key":"@_user_1","id":"ou_bot","name":"Test Bot"},{"key":"@_user_2","id":"ou_other","name":"同事"}]}"#;
+        let native = r#"{"schema":"2.0","event":{"sender":{"sender_type":"user","sender_id":{"open_id":"ou_1"}},"message":{"message_id":"om_reply","chat_type":"group","chat_id":"oc_1","thread_id":"omt_topic","root_id":"om_root","parent_id":"om_parent","message_type":"text","content":"{\"text\":\"@_user_1 /todo 检查 @_user_2\"}","mentions":[{"key":"@_user_1","id":{"open_id":"ou_bot","user_id":"unrelated"},"name":"Test Bot"},{"key":"@_user_2","id":{"open_id":"ou_other"},"name":"同事"}]}}}"#;
+        for (line, expected) in [
+            (compact, "/do 检查\n保留正文 @同事"),
+            (native, "/todo 检查 @_user_2"),
+        ] {
+            let event = parse_event(line, &bot()).unwrap();
+            assert_eq!(group_command_text(&event, &group, "ou_1"), Some(expected));
+            assert_eq!(thread_id(&event), Some("omt_topic"));
+            assert_eq!(event.external_id, "om_reply");
+        }
+
+        for forged in [
+            compact.replace("\"id\":\"ou_bot\"", "\"id\":\"ou_other\""),
+            compact.replace("\"id\":\"ou_bot\"", "\"id\":{\"user_id\":\"ou_bot\"}"),
+            compact.replace(" @Test Bot /do", " /do mention later @Test Bot"),
+            compact.replace(" @Test Bot /do", " @Test Bot /do text @Test Bot"),
+            compact.replace("\"name\":\"同事\"", "\"name\":\"Test Bot\""),
+            native.replace("@_user_1 /todo", "@_user_2 /todo"),
+        ] {
+            let event = parse_event(&forged, &bot()).unwrap();
+            assert_eq!(group_command_text(&event, &group, "ou_1"), None, "{forged}");
+        }
     }
 
     #[test]

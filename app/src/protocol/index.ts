@@ -50,6 +50,7 @@ export type { ApprovalReviewer } from "./ApprovalReviewer";
 export type { ApproveParams } from "./ApproveParams";
 export type { Bootstrap } from "./Bootstrap";
 export type { BotBinding } from "./BotBinding";
+export type { LarkGroupTrigger } from "./LarkGroupTrigger";
 export type { BotRoute } from "./BotRoute";
 export type { CaptureInboxParams } from "./CaptureInboxParams";
 export type { Cadence } from "./Cadence";

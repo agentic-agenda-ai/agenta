@@ -1560,6 +1560,19 @@ async fn dispatch_inner(
                 if bot.lark_profile.is_empty() {
                     return Err(invalid_params("请选择飞书 Bot"));
                 }
+                if let Some(group) = &mut bot.group_trigger {
+                    group.chat_id = group.chat_id.trim().to_string();
+                    group.bot_open_id = group.bot_open_id.trim().to_string();
+                    let valid_id = |id: &str, prefix: &str| {
+                        id.strip_prefix(prefix).is_some_and(|suffix| {
+                            !suffix.is_empty()
+                                && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                        })
+                    };
+                    if !valid_id(&group.chat_id, "oc_") || !valid_id(&group.bot_open_id, "ou_") {
+                        return Err(invalid_params("群触发需要有效的飞书群 ID 和 Bot Open ID"));
+                    }
+                }
                 if bot.disabled_command_ids.is_none() {
                     bot.disabled_command_ids = agent
                         .bot
@@ -1601,6 +1614,11 @@ async fn dispatch_inner(
                         ));
                     };
                     bot.owner_open_id = Some(owner);
+                }
+                if bot.group_trigger.as_ref().is_some_and(|group| {
+                    bot.owner_open_id.as_deref().map(str::trim) == Some(group.bot_open_id.as_str())
+                }) {
+                    return Err(invalid_params("Bot Open ID 必须与接收人 ID 不同"));
                 }
                 agent.bot = Some(bot);
             } else {

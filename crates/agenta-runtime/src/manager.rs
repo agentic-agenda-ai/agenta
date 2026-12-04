@@ -538,6 +538,22 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
         if let Some(url) = source.url.as_deref().filter(|url| !url.trim().is_empty()) {
             prompt.push_str(&format!("来源：{url}\n"));
         }
+        if source.kind == agenta_protocol::SourceKind::Lark
+            && source
+                .detail
+                .as_deref()
+                .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
+                .is_some_and(|detail| {
+                    detail["chatType"] == "group"
+                        && ["messageId", "profile"].iter().all(|key| {
+                            detail[*key]
+                                .as_str()
+                                .is_some_and(|value| !value.trim().is_empty())
+                        })
+                })
+        {
+            prompt.push_str("\n需要在飞书原话题回应时，请通过 Agenta MCP 的 request_approval 提交 larkReply。批准后，Agenta 会回复触发这条 Todo 的原消息。\n");
+        }
     }
     prompt.push_str("\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。");
     prompt
