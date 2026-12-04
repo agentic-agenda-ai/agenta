@@ -141,7 +141,7 @@ pub(crate) async fn ask_user(
     if question.is_empty() || question.chars().count() > 4000 {
         return Err(invalid_params("请填写 1 到 4000 个字符的明确问题"));
     }
-    let action = actions::request(
+    let (action, updated_todo) = actions::request(
         &state.store,
         &scope.session.id,
         Some(&todo.id),
@@ -152,7 +152,7 @@ pub(crate) async fn ask_user(
     )
     .await
     .map_err(invalid_params)?;
-    if let Some(todo) = state.store.get_todo(&todo.id).await.map_err(internal)? {
+    if let Some(todo) = updated_todo {
         state.broadcast(ServerEvent::TodoUpserted { todo });
     }
     state.broadcast(ServerEvent::PendingActionUpserted {
@@ -611,6 +611,9 @@ pub(crate) async fn settle_action(
         )
         .await
         .map_err(internal)?;
+        state.broadcast(ServerEvent::BackgroundChanged {
+            todo_id: todo_id.to_owned(),
+        });
     }
     Ok(action)
 }

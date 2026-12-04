@@ -973,6 +973,80 @@ pub struct DeleteRoutineParams {
     pub id: Id,
 }
 
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TodoBackgroundParams {
+    pub todo_id: Id,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SetTodoBackgroundPausedParams {
+    pub todo_id: Id,
+    pub paused: bool,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RetryBackgroundRunParams {
+    pub todo_id: Id,
+    pub key: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum BackgroundRunStatus {
+    Queued,
+    Delivered,
+    Failed,
+    Unconfirmed,
+    Skipped,
+    Cancelled,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum BackgroundTrigger {
+    Routine,
+    Followup,
+    AgentFollowup,
+    Approval,
+    PullRequest,
+    Weekly,
+    Lark,
+    Github,
+    Other,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct BackgroundRun {
+    pub key: String,
+    pub source: BackgroundTrigger,
+    pub status: BackgroundRunStatus,
+    pub reason: Option<String>,
+    pub session_id: Option<Id>,
+    pub queued_at: Option<DateTime<Utc>>,
+    pub dispatched_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub retry_of: Option<String>,
+    pub can_retry: bool,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TodoBackground {
+    pub paused: bool,
+    pub runs: Vec<BackgroundRun>,
+}
+
 // ---------------------------------------------------------------------------
 // Memory
 // ---------------------------------------------------------------------------
@@ -1597,6 +1671,11 @@ pub enum ServerEvent {
     InboxUpserted { item: InboxItem },
     RoutineUpserted { routine: Routine },
     RoutineRemoved { id: Id },
+    BackgroundChanged {
+        #[serde(rename = "todoId")]
+        #[ts(rename = "todoId")]
+        todo_id: Id,
+    },
     MemoryUpserted { memory: Memory },
     MemoryRemoved { id: Id },
     PendingActionUpserted { action: PendingAction },

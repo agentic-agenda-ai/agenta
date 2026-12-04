@@ -575,3 +575,251 @@ async fn prerequisites_hold_background_followups_and_new_turns_until_completed()
     consumer.abort();
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn paused_todo_does_not_dispatch_an_existing_automatic_followup() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let session = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let (_, followup) = queue_timer(&state, &session, "Pause regression").await;
+    state
+        .store
+        .kv_set(&format!("background.paused:todo:{}", todo.id), "true")
+        .await
+        .unwrap();
+
+    assert!(
+        !scheduler::deliver_next_for_test(&state).await.unwrap(),
+        "paused Todo dispatched its queued follow-up"
+    );
+    assert_eq!(delivery(&state, &followup).await.0, "ready");
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+async fn background(state: &AppState, todo: &Todo) -> Value {
+    Box::pin(dispatch(
+        state,
+        "background.inspect",
+        Some(json!({"todoId": todo.id})),
+    ))
+    .await
+    .unwrap()
+}
+
+async fn pause(state: &AppState, todo: &Todo, paused: bool) -> Result<Value, RpcError> {
+    Box::pin(dispatch(
+        state,
+        "background.setPaused",
+        Some(json!({"todoId": todo.id, "paused": paused})),
+    ))
+    .await
+}
+
+async fn retry_run(state: &AppState, todo: &Todo, key: &str) -> Result<Value, RpcError> {
+    Box::pin(dispatch(
+        state,
+        "background.retry",
+        Some(json!({"todoId": todo.id, "key": key})),
+    ))
+    .await
+}
+
+fn run<'a>(history: &'a Value, key: &str) -> &'a Value {
+    history["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["key"] == key)
+        .unwrap()
+}
+
+async fn reopen_background(
+    state: &mut AppState,
+    consumer: tokio::task::JoinHandle<()>,
+) -> tokio::task::JoinHandle<()> {
+    consumer.abort();
+    let _ = consumer.await;
+    state.runtime_manager.stop_all().await;
+    state.store.pool().close().await;
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let (sender, events) = mpsc::unbounded_channel();
+    state.runtime_manager = RuntimeManager::new(sender, state.home.join("runtimes/codex"));
+    service::recover_active_sessions(&state.store)
+        .await
+        .unwrap();
+    scheduler::recover(state).await.unwrap();
+    tokio::spawn(crate::events::consume(state.clone(), events))
+}
+
+#[tokio::test]
+async fn todo_pause_serializes_with_dispatch_and_survives_reopening() {
+    let (mut state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let origin = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let (_, followup) = queue_timer(&state, &origin, "Queued before pause").await;
+
+    // Put the pause RPC ahead of the scheduler in the existing lock's FIFO.
+    let lock = state.session_updates.lock().await;
+    let (paused, dispatched, ()) = tokio::join!(
+        biased;
+        pause(&state, &todo, true),
+        Box::pin(scheduler::deliver_next_for_test(&state)),
+        async { drop(lock) },
+    );
+    assert_eq!(paused.unwrap()["paused"], true);
+    assert!(!dispatched.unwrap());
+
+    let consumer = reopen_background(&mut state, consumer).await;
+    assert_eq!(background(&state, &todo).await["paused"], true);
+    let (_, later) = queue_timer(&state, &origin, "Queued after restart").await;
+    let other = start_todo(&state).await;
+    let other_session = idle_session(&state, &mut updates, &other, "Other Todo").await;
+    let (_, other_key) = queue_timer(&state, &other_session, "Independent queued follow-up").await;
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    wait_for_callback(&mut updates, &other_session, "Independent queued follow-up").await;
+    assert_eq!(delivery(&state, &other_key).await.0, "done");
+    assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
+    let history = background(&state, &todo).await;
+    for key in [&followup, &later] {
+        let entry = run(&history, key);
+        assert_eq!(entry["status"], "queued");
+        assert_eq!(entry["source"], "agent_followup");
+        assert_eq!(entry["sessionId"], origin.id);
+        assert!(entry["queuedAt"].is_string());
+        assert_eq!(entry["reason"], "后台已暂停，继续后处理");
+    }
+    Box::pin(dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": origin.id, "text": "Manual while paused"})),
+    ))
+    .await
+    .unwrap();
+    wait_for_callback(&mut updates, &origin, "Manual while paused").await;
+    assert_eq!(pause(&state, &todo, false).await.unwrap()["paused"], false);
+    for (key, prompt) in [
+        (&followup, "Queued before pause"),
+        (&later, "Queued after restart"),
+    ] {
+        assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+        wait_for_callback(&mut updates, &origin, prompt).await;
+        let history = background(&state, &todo).await;
+        let entry = run(&history, key);
+        assert_eq!(entry["status"], "delivered");
+        assert_eq!(entry["sessionId"], origin.id);
+        assert!(entry["dispatchedAt"].is_string());
+        assert!(entry["finishedAt"].is_string());
+        assert_eq!(entry["canRetry"], false);
+    }
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn retry_requeues_only_the_confirmed_failure_once_and_never_replays_a_handoff() {
+    let (mut state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let mut origin = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let (_, failed) = queue_timer(&state, &origin, "Retry exactly once").await;
+    let (_, uncertain) = queue_timer(&state, &origin, "Do not replay this").await;
+
+    // The scheduler rejects delivery before reserving a handoff when the
+    // addressed conversation is interrupted.
+    origin.status = SessionStatus::Interrupted;
+    state.store.save_session(&origin).await.unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    let history = background(&state, &todo).await;
+    let entry = run(&history, &failed);
+    assert_eq!(entry["status"], "failed");
+    assert_eq!(entry["canRetry"], true);
+    assert_eq!(entry["sessionId"], origin.id);
+    assert!(entry["dispatchedAt"].is_null());
+    assert!(entry["reason"].as_str().unwrap().contains("原会话已中断"));
+
+    let other = start_todo(&state).await;
+    assert!(retry_run(&state, &other, &failed).await.is_err());
+
+    // Reserve a different event and simulate a crash in the handoff window.
+    let handoff = automation::claim(&state.store, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(handoff.key, uncertain);
+    automation::reserve_dispatch(&state.store, &handoff, &origin.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        run(&background(&state, &todo).await, &uncertain)["status"],
+        "unconfirmed"
+    );
+    assert!(retry_run(&state, &todo, &uncertain).await.is_err());
+
+    let consumer = reopen_background(&mut state, consumer).await;
+    let history = background(&state, &todo).await;
+    let entry = run(&history, &uncertain);
+    assert_eq!(entry["status"], "unconfirmed");
+    assert_eq!(entry["sessionId"], origin.id);
+    assert_eq!(entry["canRetry"], false);
+    assert!(retry_run(&state, &todo, &uncertain).await.is_err());
+
+    let (first, second) = tokio::join!(
+        retry_run(&state, &todo, &failed),
+        retry_run(&state, &todo, &failed)
+    );
+    assert_ne!(first.is_ok(), second.is_ok());
+    assert_eq!(
+        saved_todo(&state, &todo).await.status,
+        TodoStatus::InProgress
+    );
+    let retry = format!("retry:{failed}");
+    let history = background(&state, &todo).await;
+    assert_eq!(history["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(run(&history, &failed)["canRetry"], false);
+    let attempt = run(&history, &retry);
+    assert_eq!(attempt["retryOf"], failed);
+    assert_eq!(attempt["status"], "queued");
+    assert_eq!(attempt["sessionId"], origin.id);
+
+    let consumer = reopen_background(&mut state, consumer).await;
+    assert!(retry_run(&state, &todo, &failed).await.is_err());
+    assert!(retry_run(&state, &todo, &uncertain).await.is_err());
+    Box::pin(dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": origin.id, "text": "Manually restore origin"})),
+    ))
+    .await
+    .unwrap();
+    wait_for_callback(&mut updates, &origin, "Manually restore origin").await;
+
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    wait_for_callback(&mut updates, &origin, "Retry exactly once").await;
+    assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
+    let history = background(&state, &todo).await;
+    assert_eq!(run(&history, &retry)["status"], "delivered");
+    assert_eq!(history["runs"].as_array().unwrap().len(), 3);
+    let timeline = state.store.list_events(&origin.id, None).await.unwrap();
+    assert_eq!(
+        timeline
+            .iter()
+            .filter(|event| {
+                event.kind == SessionEventKind::UserMessage
+                    && event.text.as_deref() == Some("Retry exactly once")
+            })
+            .count(),
+        1
+    );
+    assert!(!received(&state, &origin, "Do not replay this").await);
+
+    consumer.abort();
+    cleanup(state).await;
+}

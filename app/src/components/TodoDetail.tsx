@@ -39,6 +39,7 @@ import { useConversationActions } from "./useConversationActions";
 import type { MessageTarget } from "./ConversationSearch";
 import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
 import { RoutinesView } from "./RoutinesView";
+import { TodoBackgroundRuns } from "./TodoBackgroundRuns";
 import { TodoMemory } from "./TodoMemory";
 import { TodoApprovals, todoActionCardId } from "./TodoApprovals";
 import { TodoDelegations } from "./TodoDelegations";
@@ -729,11 +730,17 @@ export function TodoDetail({
           <ConversationApproval session={displayedSession} busy={!online || detailBusy} onApprove={onApprove} />
         ) : null}
 
-        {tab === "followups" ? archived ? (
-          <fieldset disabled className="todo-archived-followups">
-            <RoutinesView todo={todo} />
-          </fieldset>
-        ) : <RoutinesView todo={todo} /> : null}
+        {tab === "followups" ? (
+          <>
+            {archived ? (
+              <fieldset disabled className="todo-archived-followups">
+                <RoutinesView todo={todo} />
+              </fieldset>
+            ) : <RoutinesView todo={todo} />}
+            <TodoBackgroundRuns key={todo.id} todoId={todo.id} sessions={sessions}
+              onOpenSession={(session) => selectConversation(session, false)} />
+          </>
+        ) : null}
         {tab === "memory" ? (
           <TodoMemory todo={todo} onOpenSession={(session, focusId) => openEvidence(session, "memory", focusId)} />
         ) : null}

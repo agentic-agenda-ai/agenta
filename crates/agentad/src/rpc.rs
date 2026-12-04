@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
 
+mod background;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +48,8 @@ pub async fn dispatch(
         "app.reset"
         | "app.completeOnboarding"
         | "todo.update"
+        | "background.setPaused"
+        | "background.retry"
         | "routine.save"
         | "routine.setEnabled"
         | "routine.delete"
@@ -145,6 +148,9 @@ pub async fn dispatch(
                 .map_err(internal)?;
             to_value(routines)
         }
+        "background.inspect" => background::inspect(state, parse(params)?).await,
+        "background.setPaused" => background::set_paused(state, parse(params)?).await,
+        "background.retry" => background::retry(state, parse(params)?).await,
         "routine.save" => {
             let routine = agenta_core::routines::save(&state.store, parse(params)?, Utc::now())
                 .await

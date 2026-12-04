@@ -76,8 +76,9 @@ pub async fn find(store: &Store, id: &str) -> Result<Option<Routine>> {
 }
 
 async fn cancel_pending(conn: &mut SqliteConnection, routine_id: &str) -> Result<()> {
-    sqlx::query("UPDATE event_queue SET state='cancelled',lease=NULL,lease_until=NULL
+    sqlx::query("UPDATE event_queue SET state='cancelled',lease=NULL,lease_until=NULL,finished_at=?
         WHERE kind='start' AND state IN ('ready','leased') AND json_extract(payload,'$.routineId')=?")
+        .bind(Utc::now().timestamp_millis())
         .bind(routine_id).execute(conn).await?;
     Ok(())
 }
@@ -536,6 +537,12 @@ pub async fn finish(
     }
     if let Some(id) = event.target.strip_prefix("todo:") {
         // JSON patch preserves the stored explicit-assignee bit and any existing approval reason.
+        let previous_status: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(data,'$.status') FROM entities WHERE kind='todo' AND id=?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let timestamp = Utc::now().to_rfc3339();
         let data: Option<String> = sqlx::query_scalar(
             "UPDATE entities SET data=json_set(data,'$.status','needs_me',
@@ -554,10 +561,11 @@ pub async fn finish(
             // Tie this NeedsMe state to the dispatch that set it. A later
             // Todo edit invalidates the receipt even if the reason is reused.
             sqlx::query(
-                "UPDATE event_queue SET payload=json_set(payload,'$.needsMeAt',?)
-                 WHERE key=? AND dispatched_at IS NOT NULL",
+                "UPDATE event_queue SET payload=json_set(payload,'$.needsMeAt',?,'$.previousTodoStatus',?)
+                 WHERE key=?",
             )
             .bind(&timestamp)
+            .bind(previous_status)
             .bind(&event.key)
             .execute(&mut *tx)
             .await?;

@@ -189,6 +189,7 @@ impl Store {
                 .await?;
         }
         tx.commit().await?;
+        crate::automation::migrate(self).await?;
         Ok(())
     }
 

@@ -84,7 +84,7 @@ pub async fn request(
         pending < MAX_PENDING_PER_SESSION,
         "这段会话已有 {MAX_PENDING_PER_SESSION} 个待批准动作，请先处理"
     );
-    let (snapshot, todo) = if matches!(action, ApprovalAction::TodoComplete) {
+    let (snapshot, mut updated_todo) = if matches!(action, ApprovalAction::TodoComplete) {
         let todo_id = todo_id.context("待批准动作缺少 Todo")?;
         let mut todo = Store::get_todo_on(&mut *tx, todo_id)
             .await?
@@ -153,9 +153,10 @@ pub async fn request(
             service::apply_todo_update(&mut todo, update)?;
             Store::save_todo_on(&mut tx, &todo).await?;
         }
+        updated_todo = Some(todo);
     }
     tx.commit().await?;
-    Ok((action, todo))
+    Ok((action, updated_todo))
 }
 
 fn truncate(value: &str, limit: usize) -> String {
