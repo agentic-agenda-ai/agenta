@@ -4585,6 +4585,23 @@ label.field-label {
   margin-top: 10px;
 }
 
+.bot-dispatch-example {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.bot-dispatch-example pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font: 0.85rem/1.5 var(--mono);
+}
+
 /* Durable approvals and cross-session memory. */
 .todo-approvals {
   flex: none;

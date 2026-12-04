@@ -673,6 +673,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_dispatch_example_starts_with_or_without_a_named_workspace() {
+        let (store, root) = fixture().await;
+        configure_group_trigger(&store, false).await;
+        let mut workspace = service::workspace_from_path(root.to_str().unwrap(), &store)
+            .await
+            .unwrap();
+        workspace.name = "示例项目".into();
+        store.save_workspace(&workspace).await.unwrap();
+
+        for (id, body, expected_workspaces) in [
+            ("without-workspace", "@Bot /do 检查构建结果", vec![]),
+            (
+                "with-workspace",
+                "@Bot /do 检查构建结果\n工作区：示例项目",
+                vec![workspace.id.clone()],
+            ),
+        ] {
+            let IngestOutcome::Todo(todo) = ingest_into(&store, &root, group_event(id, body))
+                .await
+                .unwrap()
+            else {
+                panic!("expected the dispatch example to create a Todo");
+            };
+            assert_start(&store, &todo, true).await;
+            assert_eq!(todo.title, "检查构建结果");
+            assert_eq!(todo.workspace_ids, expected_workspaces);
+        }
+        tokio::fs::remove_dir_all(root).await.ok();
+    }
+
+    #[tokio::test]
     async fn configured_group_checks_chat_sender_profile_and_owner_mention_opt_in() {
         let (store, root) = fixture().await;
         configure_group_trigger(&store, false).await;

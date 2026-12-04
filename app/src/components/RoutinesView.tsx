@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Group, Routine, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
+import { copyText } from "../lib/clipboard";
 import { dateTime, todoStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { cadenceLabel, routinePhase, routineScopeError } from "../lib/schedule";
@@ -96,15 +97,6 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
     }
   }
 
-  async function copyPrompt() {
-    try {
-      await navigator.clipboard.writeText(routine.prompt);
-      toast(t("已复制"), "success");
-    } catch {
-      toast(t("复制失败"), "error");
-    }
-  }
-
   return (
     <SettingsDisclosure
       label={<span className="routine-row-copy">
@@ -155,7 +147,7 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
             {t(routine.todoId ? "查看 Todo" : "查看上次创建的 Todo")}
           </button>
         ) : null}
-        {manualFollowup ? <button type="button" className="ghost-button" onClick={() => void copyPrompt()}>
+        {manualFollowup ? <button type="button" className="ghost-button" onClick={() => void copyText(routine.prompt, toast)}>
           {t("复制复查要求")}
         </button> : null}
         {canEdit ? <button type="button" className="ghost-button" disabled={Boolean(busy)} onClick={() => onEdit()}>{t("编辑")}</button> : null}
