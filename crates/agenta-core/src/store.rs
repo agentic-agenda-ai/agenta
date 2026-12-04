@@ -161,6 +161,12 @@ impl Store {
             )",
             "CREATE INDEX IF NOT EXISTS idx_actions_pending ON pending_actions(status, created_at)",
             "CREATE INDEX IF NOT EXISTS idx_actions_todo ON pending_actions(todo_id, status)",
+            "CREATE TABLE IF NOT EXISTS lark_result_starts (
+                todo_id TEXT PRIMARY KEY, bot_agent_id TEXT NOT NULL, binding TEXT NOT NULL,
+                message_id TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_lark_result_bot ON lark_result_starts(bot_agent_id)
+                WHERE revoked=0",
             "CREATE TABLE IF NOT EXISTS deliveries (
                 id TEXT PRIMARY KEY, destination TEXT NOT NULL, target TEXT NOT NULL,
                 kind TEXT NOT NULL, payload TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE,
@@ -177,16 +183,23 @@ impl Store {
                 .with_context(|| format!("migration failed: {statement}"))?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let has_snapshot: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_actions')
-              WHERE name='completion_snapshot')",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if !has_snapshot {
-            sqlx::query("ALTER TABLE pending_actions ADD COLUMN completion_snapshot TEXT")
+        for (name, definition) in [
+            ("completion_snapshot", "TEXT"),
+            ("auto_authorized", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_actions') WHERE name=?)",
+            )
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !exists {
+                sqlx::query(&format!(
+                    "ALTER TABLE pending_actions ADD COLUMN {name} {definition}"
+                ))
                 .execute(&mut *tx)
                 .await?;
+            }
         }
         tx.commit().await?;
         crate::automation::migrate(self).await?;
@@ -369,11 +382,21 @@ impl Store {
     }
 
     pub async fn save_agent(&self, agent: &Agent) -> Result<()> {
-        self.put("agent", &agent.id, agent).await
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::put_on(&mut *tx, "agent", &agent.id, agent).await?;
+        crate::lark_results::revoke_changed_on(&mut tx, &agent.id, agent.bot.as_ref()).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn delete_agent(&self, id: &str) -> Result<()> {
-        self.delete("agent", id).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM entities WHERE kind='agent' AND id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        crate::lark_results::revoke_changed_on(&mut tx, id, None).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -875,6 +898,7 @@ impl Store {
             "DELETE FROM routines",
             "DELETE FROM memories",
             "DELETE FROM pending_actions",
+            "DELETE FROM lark_result_starts",
             "DELETE FROM session_events",
             "DELETE FROM entities",
             "DELETE FROM kv",

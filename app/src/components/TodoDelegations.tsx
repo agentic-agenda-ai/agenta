@@ -1,7 +1,7 @@
 import type { Todo } from "../protocol";
 import { useApp } from "../state";
 import { t } from "../lib/i18n";
-import { todoStatusLabel } from "../lib/format";
+import { sessionStatusLabel, todoStatusLabel } from "../lib/format";
 
 /**
  * A lead splits a Todo into child Todos. They live in the same list, so the
@@ -23,8 +23,20 @@ export function TodoDelegations({
 
   if (children.length === 0 && !parent) return null;
 
-  const row = (item: Todo, showOwner: boolean) => {
+  const row = (item: Todo, isChild: boolean) => {
     const assignee = agents.find((agent) => agent.id === item.assigneeAgentId);
+    // Match delegation.list's choice of the newest non-archived session.
+    const session = isChild ? bootstrap?.sessions
+      .filter((entry) => entry.todoId === item.id && entry.status !== "archived")
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0] : undefined;
+    const pendingAction = isChild ? bootstrap?.pendingActions?.find(
+      (action) => action.todoId === item.id && action.status === "pending",
+    ) : undefined;
+    const sessionLabel = session
+      ? t("会话 · {0}", t(sessionStatusLabel[session.status]))
+      : t("暂无可用会话");
+    const actionLabel = pendingAction?.action.kind === "todoComplete" ? t("待验收")
+      : pendingAction && session?.status !== "waiting_approval" ? t("待审批") : undefined;
     return (
       <button
         type="button"
@@ -34,14 +46,16 @@ export function TodoDelegations({
         disabled={!onOpenTodo}
       >
         <span className={`delegation-status ${item.status}`}>{t(todoStatusLabel[item.status])}</span>
-        <span className="delegation-title" title={item.title}>{item.title}</span>
-        {showOwner ? (
-          <span className="delegation-meta">
-            {[assignee?.name, item.progress > 0 ? `${item.progress}%` : null]
-              .filter(Boolean)
-              .join(" · ")}
-          </span>
-        ) : null}
+        <span className="delegation-content">
+          <span className="delegation-title" title={item.title}>{item.title}</span>
+          {isChild ? (
+            <span className="delegation-meta" title={session?.id}>
+              {[assignee?.name, item.progress > 0 ? `${item.progress}%` : null, sessionLabel, actionLabel]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+          ) : null}
+        </span>
         {onOpenTodo ? <span className="delegation-arrow" aria-hidden="true">→</span> : null}
       </button>
     );

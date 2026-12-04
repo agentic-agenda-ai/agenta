@@ -30,6 +30,32 @@ pub struct NewDelivery {
     pub next_at: Option<DateTime<Utc>>,
 }
 
+impl NewDelivery {
+    pub fn lark_reply(
+        profile: &str,
+        message_id: &str,
+        reply_in_thread: bool,
+        text: &str,
+        action_id: &str,
+        idempotency_key: String,
+    ) -> Self {
+        Self {
+            destination: DeliveryDestination::Lark,
+            target: message_id.to_owned(),
+            kind: "lark_reply".to_owned(),
+            payload: json!({
+                "profile": profile,
+                "messageId": message_id,
+                "replyInThread": reply_in_thread,
+                "text": text,
+                "actionId": action_id,
+            }),
+            idempotency_key,
+            next_at: None,
+        }
+    }
+}
+
 fn parse_clock(value: &str) -> Result<NaiveTime> {
     NaiveTime::parse_from_str(value.trim(), "%H:%M")
         .with_context(|| format!("时间要写成 HH:MM，收到 {value}"))
@@ -104,7 +130,13 @@ fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Delivery> {
 /// Enqueue once per idempotency key: approving the same action twice, or
 /// replaying a recovery, must not send twice.
 pub async fn enqueue(store: &Store, new: NewDelivery) -> Result<Delivery> {
-    let mut conn = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let delivery = enqueue_on(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(delivery)
+}
+
+pub(crate) async fn enqueue_on(conn: &mut SqliteConnection, new: NewDelivery) -> Result<Delivery> {
     sqlx::query(
         "INSERT INTO deliveries(id,destination,target,kind,payload,idempotency_key,state,attempts,next_at,created_at)
          VALUES(?,?,?,?,?,?,'pending',0,?,?)
@@ -120,11 +152,9 @@ pub async fn enqueue(store: &Store, new: NewDelivery) -> Result<Delivery> {
     .bind(Utc::now().timestamp_millis())
     .execute(&mut *conn)
     .await?;
-    let delivery = get_by_key_on(&mut conn, &new.idempotency_key)
+    get_by_key_on(conn, &new.idempotency_key)
         .await?
-        .context("投递记录写入失败")?;
-    conn.commit().await?;
-    Ok(delivery)
+        .context("投递记录写入失败")
 }
 
 fn destination_str(destination: DeliveryDestination) -> &'static str {
@@ -135,7 +165,10 @@ fn destination_str(destination: DeliveryDestination) -> &'static str {
     }
 }
 
-async fn get_by_key_on(conn: &mut SqliteConnection, key: &str) -> Result<Option<Delivery>> {
+pub(crate) async fn get_by_key_on(
+    conn: &mut SqliteConnection,
+    key: &str,
+) -> Result<Option<Delivery>> {
     let row = sqlx::query("SELECT * FROM deliveries WHERE idempotency_key=?")
         .bind(key)
         .fetch_optional(&mut *conn)

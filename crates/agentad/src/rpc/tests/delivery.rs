@@ -1,5 +1,8 @@
 use super::*;
-use agenta_protocol::{DeliveryDestination, DeliveryState, SourceKind, SourceRef};
+use agenta_protocol::{
+    Agent, DeliveryDestination, DeliveryState, RequestApprovalParams, SourceKind, SourceRef,
+};
+use agenta_source::SourceEvent;
 
 async fn todo_with_lark_source(state: &AppState) -> Todo {
     let (group, _) = team(state, "personal", Vec::new()).await;
@@ -42,11 +45,8 @@ async fn pending_reply(state: &AppState, todo: &Todo, session: &Session) -> Pend
     .unwrap()
 }
 
-#[tokio::test]
-async fn approving_a_group_reply_queues_it_for_the_original_message() {
-    let (state, events) = fixture_with_events().await;
-    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
-    let (group, _) = team(&state, "personal", Vec::new()).await;
+async fn bound_group_bot(state: &AppState) -> Agent {
+    let (group, _) = team(state, "personal", Vec::new()).await;
     let mut agent = state
         .store
         .get_agent(&group.lead_agent_id)
@@ -63,9 +63,13 @@ async fn approving_a_group_reply_queues_it_for_the_original_message() {
         .unwrap(),
     );
     state.store.save_agent(&agent).await.unwrap();
-    let event = serde_json::from_value(json!({
-        "source": "lark", "externalId": "om_1",
-        "title": "@Test Bot /todo 回复飞书", "body": "@Test Bot /todo 回复飞书",
+    agent
+}
+
+fn group_event(agent: &Agent, message_id: &str, body: &str) -> SourceEvent {
+    serde_json::from_value(json!({
+        "source": "lark", "externalId": message_id,
+        "title": body, "body": body,
         "sender": "ou_owner", "chatId": "oc_1", "chatType": "group",
         "botAgentId": agent.id, "profile": "bot-a",
         "mentions": ["Test Bot"], "labels": [], "receivedAt": Utc::now(),
@@ -74,7 +78,72 @@ async fn approving_a_group_reply_queues_it_for_the_original_message() {
             "mentions": [{"key": "@_user_1", "id": "ou_bot", "name": "Test Bot"}],
         },
     }))
-    .unwrap();
+    .unwrap()
+}
+
+async fn ingest_todo(state: &AppState, event: SourceEvent) -> Todo {
+    let message_id = event.external_id.clone();
+    crate::sources::deliver(state, event).await.unwrap();
+    state
+        .store
+        .list_todos()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|todo| {
+            todo.source
+                .as_ref()
+                .and_then(|source| source.external_id.as_deref())
+                == Some(&message_id)
+        })
+        .unwrap()
+}
+
+async fn launch_for_reply(state: &AppState, agent: &Agent, todo: &Todo) -> Session {
+    launch(
+        state,
+        json!({
+            "todoId": todo.id, "agentId": agent.id, "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+fn reply_params(session: &Session, text: &str) -> RequestApprovalParams {
+    RequestApprovalParams {
+        session_id: session.id.clone(),
+        title: text.into(),
+        detail: "最终结果".into(),
+        action: ApprovalAction::LarkReply { text: text.into() },
+    }
+}
+
+async fn request_reply(
+    state: &AppState,
+    session: &Session,
+    text: &str,
+) -> Result<PendingAction, RpcError> {
+    crate::agent_tools::request_approval(state, reply_params(session, text)).await
+}
+
+fn enable_auto_result(agent: &mut Agent, enabled: bool) {
+    agent
+        .bot
+        .as_mut()
+        .unwrap()
+        .group_trigger
+        .as_mut()
+        .unwrap()
+        .auto_reply_result = enabled;
+}
+
+#[tokio::test]
+async fn approving_a_group_reply_queues_it_for_the_original_message() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let agent = bound_group_bot(&state).await;
+    let event = group_event(&agent, "om_1", "@Test Bot /todo 回复飞书");
     crate::sources::deliver(&state, event).await.unwrap();
     let todo = state.store.list_todos().await.unwrap().pop().unwrap();
     assert_eq!(todo.title, "回复飞书");
@@ -131,6 +200,274 @@ async fn approving_a_group_reply_queues_it_for_the_original_message() {
     assert!(again.message.contains("已经处理"), "{}", again.message);
 
     drop(consumer);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn group_result_authorizes_once_and_uses_the_persisted_target() {
+    let (mut state, _events) = fixture_with_events().await;
+    let mut agent = bound_group_bot(&state).await;
+    enable_auto_result(&mut agent, true);
+    let (group, _) = team(&state, "execution group", Vec::new()).await;
+    let bot = agent.bot.as_mut().unwrap();
+    bot.route_to = BotRoute::Group;
+    bot.group_id = Some(group.id.clone());
+    state.store.save_agent(&agent).await.unwrap();
+    let event = group_event(&agent, "om_original", "@Test Bot /do 原任务");
+    let mut todo = ingest_todo(&state, event.clone()).await;
+    crate::sources::deliver(&state, event).await.unwrap();
+    assert_eq!(state.store.count("todo").await.unwrap(), 1);
+    assert_eq!(todo.group_id.as_ref(), Some(&group.id));
+    let executor = state
+        .store
+        .get_agent(&group.lead_agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let session = launch_for_reply(&state, &executor, &todo).await;
+    todo = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    let mut changed_source = todo.source.clone().unwrap();
+    changed_source.detail = Some(
+        json!({
+            "messageId": "om_forged", "profile": "other-bot", "chatType": "p2p",
+        })
+        .to_string(),
+    );
+    todo.source = Some(changed_source);
+    state.store.save_todo(&todo).await.unwrap();
+
+    assert!(agenta_core::outbox::list(&state.store, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    sqlx::query(
+        "CREATE TRIGGER fail_reply BEFORE INSERT ON deliveries
+                 BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
+    )
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert!(request_reply(&state, &session, "第一次提交").await.is_err());
+    assert!(agenta_core::actions::list_for_todo(&state.store, &todo.id)
+        .await
+        .unwrap()
+        .is_empty());
+    sqlx::query("DROP TRIGGER fail_reply")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+    let (first, second) = tokio::join!(
+        request_reply(&state, &session, "已完成"),
+        request_reply(&state, &session, "重试的结果")
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first.id, second.id);
+    assert!(first.auto_authorized);
+    assert_eq!(first.status, PendingActionStatus::Approved);
+    assert_eq!(
+        state
+            .store
+            .get_todo(&todo.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        todo.status
+    );
+    let deliveries = agenta_core::outbox::list(&state.store, 10).await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    let delivery = &deliveries[0];
+    assert_eq!(delivery.destination, DeliveryDestination::Lark);
+    assert_eq!(delivery.target, "om_original");
+    assert_eq!(delivery.payload["profile"], "bot-a");
+    assert_eq!(delivery.payload["messageId"], "om_original");
+    assert_eq!(delivery.payload["replyInThread"], true);
+    assert_eq!(delivery.payload["actionId"], first.id);
+    let ApprovalAction::LarkReply { text } = first.action else {
+        panic!("expected a reply")
+    };
+    assert_eq!(delivery.payload["text"], text);
+
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    assert_eq!(
+        request_reply(&state, &session, "重启后再提交")
+            .await
+            .unwrap()
+            .id,
+        first.id
+    );
+    let review = crate::agent_tools::request_approval(
+        &state,
+        RequestApprovalParams {
+            action: ApprovalAction::TodoComplete,
+            ..reply_params(&session, "请求验收")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(review.status, PendingActionStatus::Pending);
+    assert!(!review.auto_authorized);
+    let comment = crate::agent_tools::request_approval(
+        &state,
+        RequestApprovalParams {
+            action: ApprovalAction::GithubComment {
+                url: "https://github.com/acme/agenta/pull/42".into(),
+                body: "结果".into(),
+            },
+            ..reply_params(&session, "提交评论")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(comment.status, PendingActionStatus::Pending);
+    assert!(!comment.auto_authorized);
+
+    // Simulate an expired send lease. The worker settles the existing action
+    // through its receipt path without contacting Lark.
+    let now = Utc::now();
+    let claimed = agenta_core::outbox::claim(&state.store, DeliveryDestination::Lark, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, delivery.id);
+    crate::delivery::tick(&state, now + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    let settled = request_reply(&state, &session, "投递失败后再提交")
+        .await
+        .unwrap();
+    assert_eq!(settled.id, first.id);
+    assert!(settled.auto_authorized);
+    assert_eq!(settled.status, PendingActionStatus::Failed);
+    assert!(settled.result.unwrap().contains("结果未知"));
+    assert_eq!(
+        agenta_core::outbox::list(&state.store, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        agenta_core::actions::pending_for_todo(&state.store, &todo.id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn auto_result_requires_an_enabled_group_start_and_current_binding() {
+    let (state, _events) = fixture_with_events().await;
+    let mut agent = bound_group_bot(&state).await;
+    let start = "@Test Bot /do 任务";
+    let off = ingest_todo(&state, group_event(&agent, "om_off", start)).await;
+    enable_auto_result(&mut agent, true);
+    state.store.save_agent(&agent).await.unwrap();
+    let record = ingest_todo(
+        &state,
+        group_event(&agent, "om_record", "@Test Bot /todo 任务"),
+    )
+    .await;
+    let mut dm = group_event(&agent, "om_dm", "/do 任务");
+    dm.chat_type = Some("p2p".into());
+    let dm = ingest_todo(&state, dm).await;
+    crate::sources::deliver(
+        &state,
+        group_event(&agent, "om_inbox", "@Test Bot /inbox 任务"),
+    )
+    .await
+    .unwrap();
+    let inbox = state.store.list_inbox().await.unwrap().pop().unwrap();
+    let converted = dispatch(
+        &state,
+        "inbox.act",
+        Some(json!({"id": inbox.id, "action": "todo"})),
+    )
+    .await
+    .unwrap();
+    let converted = state
+        .store
+        .get_todo(converted["todoId"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut wrong_chat = group_event(&agent, "om_other", start);
+    wrong_chat.chat_id = Some("oc_other".into());
+    crate::sources::deliver(&state, wrong_chat).await.unwrap();
+    assert_eq!(state.store.count("todo").await.unwrap(), 4);
+
+    let eligible = ingest_todo(&state, group_event(&agent, "om_eligible", start)).await;
+    let forged = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "伪造来源".into(),
+            source: eligible.source.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for todo in [off, record, dm, converted, forged] {
+        let session = launch_for_reply(&state, &agent, &todo).await;
+        let params = reply_params(&session, "最终结果");
+        let action = crate::agent_tools::request_approval(&state, params.clone())
+            .await
+            .unwrap();
+        assert_eq!(action.status, PendingActionStatus::Pending);
+        assert!(!action.auto_authorized);
+        assert!(agenta_core::actions::request(
+            &state.store,
+            &session.id,
+            Some(&eligible.id),
+            &params.title,
+            &params.detail,
+            &params.action,
+            Utc::now(),
+        )
+        .await
+        .is_err());
+    }
+
+    let rebound = ingest_todo(&state, group_event(&agent, "om_rebound", start)).await;
+    let closed = ingest_todo(&state, group_event(&agent, "om_closed", start)).await;
+    let original = agent.clone();
+    enable_auto_result(&mut agent, false);
+    state.store.save_agent(&agent).await.unwrap();
+    let session = launch_for_reply(&state, &agent, &closed).await;
+    let pending = crate::agent_tools::request_approval(&state, reply_params(&session, "关闭后"))
+        .await
+        .unwrap();
+    assert_eq!(pending.status, PendingActionStatus::Pending);
+    state.store.save_agent(&original).await.unwrap();
+    let after_enable = ingest_todo(&state, group_event(&original, "om_after_enable", start)).await;
+    let bot = agent.bot.as_mut().unwrap();
+    *bot = original.bot.clone().unwrap();
+    bot.owner_open_id = Some("ou_newowner".into());
+    state.store.save_agent(&agent).await.unwrap();
+    let session = launch_for_reply(&state, &agent, &after_enable).await;
+    let pending = crate::agent_tools::request_approval(&state, reply_params(&session, "重绑后"))
+        .await
+        .unwrap();
+    assert_eq!(pending.status, PendingActionStatus::Pending);
+    state.store.save_agent(&original).await.unwrap();
+    for todo in [eligible, rebound, after_enable] {
+        let session = launch_for_reply(&state, &agent, &todo).await;
+        let action =
+            crate::agent_tools::request_approval(&state, reply_params(&session, "恢复配置后"))
+                .await
+                .unwrap();
+        assert_eq!(action.status, PendingActionStatus::Pending);
+        assert!(!action.auto_authorized);
+    }
+    assert!(agenta_core::outbox::list(&state.store, 10)
+        .await
+        .unwrap()
+        .is_empty());
     cleanup(state).await;
 }
 

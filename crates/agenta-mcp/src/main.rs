@@ -289,6 +289,12 @@ impl Bridge {
             }),
         )?;
         let id = pending.get("id").and_then(Value::as_str).unwrap_or("");
+        if pending["autoAuthorized"] == true {
+            let outcome = pending["result"].as_str().unwrap_or("已进入发件箱");
+            return Ok(format!(
+                "飞书群触发策略已自动授权结果（{id}）。当前投递记录：{outcome}。"
+            ));
+        }
         Ok(format!(
             "已提交审批「{title}」（{id}）。用户批准前不会执行；批准或拒绝后你会收到结果。"
         ))
@@ -466,6 +472,18 @@ fn describe(delegation: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("未分配");
     let mut text = format!("- [{status} {progress}%] {title} · {agent}");
+    if let Some(todo_id) = delegation.pointer("/todo/id").and_then(Value::as_str) {
+        text.push_str(&format!(" · Todo ID: {todo_id}"));
+    }
+    if let Some(session_id) = delegation.get("sessionId").and_then(Value::as_str) {
+        let session_status = delegation
+            .get("sessionStatus")
+            .and_then(Value::as_str)
+            .unwrap_or("未知");
+        text.push_str(&format!("\n  会话：{session_status} · ID: {session_id}"));
+    } else {
+        text.push_str("\n  暂无可用会话");
+    }
     if let Some(message) = delegation.get("lastMessage").and_then(Value::as_str) {
         text.push_str(&format!("\n  最近结论：{message}"));
     }
@@ -690,7 +708,7 @@ fn tools() -> Value {
         },
         {
             "name": "request_approval",
-            "description": "提交 Todo 验收，或请求批准回复飞书、评论 GitHub PR。提交验收时，在 detail 中按 Todo 的完成标准写出实际结果、验证证据和仍有的限制。用户批准后才会完成 Todo 或发送内容。仍需等待外部结果时，安排跟进。",
+            "description": "提交 Todo 验收、回复飞书或评论 GitHub PR。提交验收时，在 detail 中按完成标准写出实际结果、验证证据和限制。飞书群触发 Todo 只在工作结束后用 larkReply 提交最终结果，群策略可能直接授权投递。其他动作由用户批准。仍需等待外部结果时，安排跟进。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -790,6 +808,33 @@ fn tools() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegation_summary_shows_session_state_and_ids_separately_from_todo_progress() {
+        let mut delegation = json!({
+            "todo": {"id": "child-id", "title": "Review", "status": "in_progress", "progress": 0},
+            "agentName": "DSH",
+        });
+        assert!(describe(&delegation).contains("Todo ID: child-id\n  暂无可用会话"));
+
+        delegation["sessionId"] = json!("dsh-session");
+        for status in ["running", "waiting_approval", "failed", "interrupted"] {
+            delegation["sessionStatus"] = json!(status);
+            let summary = describe(&delegation);
+            assert!(summary.contains("[进行中 0%]"));
+            assert!(summary.contains(&format!("会话：{status} · ID: dsh-session")));
+        }
+
+        delegation["sessionStatus"] = json!("waiting_input");
+        delegation["pendingApproval"] = json!("Review the result");
+        assert!(describe(&delegation).contains("等待批准：Review the result"));
+        delegation["todo"]["status"] = json!("done");
+        delegation["todo"]["progress"] = json!(100);
+        delegation["pendingApproval"] = Value::Null;
+        let summary = describe(&delegation);
+        assert!(summary.contains("[已完成 100%]"));
+        assert!(summary.contains("会话：waiting_input · ID: dsh-session"));
+    }
 
     #[test]
     fn tools_are_well_formed() {
