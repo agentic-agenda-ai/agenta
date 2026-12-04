@@ -17,18 +17,20 @@ function belongsToSpace(share: SpaceWorkerConnection, spaceId: string) {
 
 type ConnectProps = {
   spaceId: string;
+  projectId?: string;
+  projectName?: string;
   disabled?: boolean;
   onConnected?: () => void | Promise<void>;
 };
 
 export function ConnectSpaceAgentButton(props: ConnectProps) {
   if (!isLocalDesktop() || !props.spaceId) return null;
-  return <LocalAgentConnect key={props.spaceId} {...props} />;
+  return <LocalAgentConnect key={JSON.stringify([props.spaceId, props.projectId])} {...props} />;
 }
 
 const connecting = new Set<string>();
 
-function LocalAgentConnect({ spaceId, disabled = false, onConnected }: ConnectProps) {
+function LocalAgentConnect({ spaceId, projectId, projectName, disabled = false, onConnected }: ConnectProps) {
   const { bootstrap, connection, rpc, toast } = useApp();
   const [open, setOpen] = useState(false);
   const [agentId, setAgentId] = useState("");
@@ -56,7 +58,7 @@ function LocalAgentConnect({ spaceId, disabled = false, onConnected }: ConnectPr
   async function connect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (locked || inFlight.current || !agent || (!workspace && scope !== "scratch")) return;
-    const key = `${spaceId}/${agent.id}`;
+    const key = JSON.stringify([spaceId, projectId, agent.id]);
     if (connecting.has(key)) {
       setError("接入中…");
       return;
@@ -68,18 +70,21 @@ function LocalAgentConnect({ spaceId, disabled = false, onConnected }: ConnectPr
     try {
       const shares = await rpc<SpaceWorkerConnection[]>("spaceWorker.list");
       if (shares.some((share) => belongsToSpace(share, spaceId) && share.agentId === agent.id
+        && ("projectId" in share ? share.projectId ?? undefined : undefined) === projectId
         && share.status !== "disconnected" && share.status !== "revoked")) {
-        setError("该 Agent 已接入此协作空间");
+        setError(projectId ? "该 Agent 已接入此项目" : "该 Agent 已接入此协作空间");
         return;
       }
       // Pass the invitation directly to the daemon. It redeems the fragment as a bearer.
-      const { url } = await rpc<{ url: string }>("space.agentInvite", { spaceId });
-      if (!URL.canParse(url) || new URL(url).pathname !== `/spaces/${spaceId}/agent-accept`) {
+      const { url } = await rpc<{ url: string }>("space.agentInvite", { spaceId, projectId });
+      const invite = new URL(url);
+      if (invite.pathname !== `/spaces/${spaceId}/agent-accept` ||
+        (invite.search && (invite.searchParams.get("project") !== projectId || [...invite.searchParams].length !== 1))) {
         setError("接入协作空间失败");
         return;
       }
-      const params: SpaceWorkerConnectParams = { inviteUrl: url, agentId: agent.id, workspaceId: workspace?.id ?? null };
-      await rpc("spaceWorker.connect", params);
+      const params = { inviteUrl: invite.href, agentId: agent.id, workspaceId: workspace?.id ?? null } satisfies SpaceWorkerConnectParams;
+      await rpc("spaceWorker.connect", { ...params, projectId });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "接入协作空间失败");
       return;
@@ -92,22 +97,24 @@ function LocalAgentConnect({ spaceId, disabled = false, onConnected }: ConnectPr
     await Promise.resolve().then(onConnected).catch(() => toast(t("请刷新空间后重试。"), "error"));
   }
 
+  const label = t(projectId ? "添加我的 Agent" : "接入我的 Agent");
   return (
     <>
       <button ref={trigger} className="ghost-button" type="button" disabled={locked} onClick={() => setOpen(true)}>
-        {t("接入我的 Agent")}
+        {label}
       </button>
       {open ? createPortal(
-        <Modal title={t("接入我的 Agent")} onClose={close} initialFocus="select" returnFocus={trigger} footer={
+        <Modal title={label} onClose={close} initialFocus="select" returnFocus={trigger} footer={
           <>
             <button className="ghost-button" type="button" disabled={busy} onClick={close}>{t("取消")}</button>
             <button className="primary-button" type="submit" form={formId}
               disabled={locked || !agent || (!workspace && scope !== "scratch")}>
-              {t(busy ? "接入中…" : "接入协作空间")}
+              {t(busy ? "接入中…" : projectId ? "授权给项目" : "接入协作空间")}
             </button>
           </>
         }>
           <form id={formId} className="space-worker-fields" onSubmit={(event) => void connect(event)} aria-busy={busy}>
+            {projectName ? <p className="settings-row-meta">{t("授权给「{0}」，任务开工和结果回传均由你确认。", projectName)}</p> : null}
             <label className="field-label" htmlFor={agentField}>{t("Agent")}</label>
             <ChoiceSelect id={agentField} disabled={locked || !agents.length} value={agent?.id ?? ""}
               options={[
