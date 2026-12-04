@@ -11,6 +11,7 @@ pub mod reminders;
 pub mod routines;
 pub mod service;
 pub mod store;
+pub mod source_projects;
 
 pub use service::*;
 pub use store::Store;

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
-import type { Agent, BotBinding, BotRoute, LarkGroupTrigger, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
+import type { Agent, BotBinding, BotRoute, LarkGroupTrigger, LarkProjectOption, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { MultiChoicePicker } from "./MultiChoicePicker";
@@ -29,6 +29,10 @@ function botDisplayName(name: string) {
   return /^agenta-[a-f0-9]{32}$/.test(name) ? `Agenta Bot · ${name.slice(7, 15)}` : name;
 }
 
+function projectKey(project: { spaceId?: string | null; projectId: string }) {
+  return JSON.stringify([project.spaceId ?? null, project.projectId]);
+}
+
 export function EditBotModal({
   agent,
   onClose,
@@ -40,7 +44,6 @@ export function EditBotModal({
 }) {
   const { bootstrap, connection, onEvent, rpc, toast } = useApp();
   const groups = bootstrap?.groups ?? [];
-  const dispatchExample = `/do ${t("检查构建结果")}\n工作区：${t("名称")}`;
   const [profile, setProfile] = useState(agent.bot?.larkProfile ?? "");
   const [recipient, setRecipient] = useState(agent.bot?.ownerOpenId ?? "");
   const [route, setRoute] = useState<BotRoute>(agent.bot?.routeTo ?? "router");
@@ -49,6 +52,8 @@ export function EditBotModal({
   const [groupTriggers, setGroupTriggers] = useState(() => new Map<string, LarkGroupTrigger>(
     agent.bot?.groupTrigger ? [[agent.bot.larkProfile, agent.bot.groupTrigger]] : [],
   ));
+  const [projects, setProjects] = useState<LarkProjectOption[]>([]);
+  const [projectsFailed, setProjectsFailed] = useState(false);
   const [list, setList] = useState<LarkProfiles>();
   const [loading, setLoading] = useState(true);
   const [listFailed, setListFailed] = useState(false);
@@ -70,6 +75,11 @@ export function EditBotModal({
   const chatId = groupTrigger.chatId.trim();
   const botOpenId = groupTrigger.botOpenId.trim();
   const hasGroupTrigger = !!(chatId || botOpenId);
+  const project = groupTrigger.project;
+  const selectedProjectKey = project ? projectKey(project) : "";
+  const selectedProject = projects.find((option) => projectKey(option) === selectedProjectKey);
+  const topicId = project?.topicId?.trim() || null;
+  const dispatchExample = `/do ${t("检查构建结果")}${project ? "" : `\n工作区：${t("名称")}`}`;
   const commands = bootstrap?.settings.inputCommands ?? [];
   const boundDisabledIds = agent.bot?.larkProfile === profileName ? agent.bot.disabledCommandIds ?? [] : [];
   const disabledCommandIds = disabledByProfile.get(profileName) ?? boundDisabledIds;
@@ -82,6 +92,7 @@ export function EditBotModal({
   const configuringBot = setup?.phase === "configuringBot";
   const canSave = !saving && !setupBusy && !loading && !!profileName &&
     (!hasGroupTrigger || (/^oc_[a-zA-Z0-9]+$/.test(chatId) && /^ou_[a-zA-Z0-9]+$/.test(botOpenId))) &&
+    (!topicId || /^(omt|om)_[a-zA-Z0-9]+$/.test(topicId)) &&
     !(selected && boundElsewhere(selected)) && (!selected || selected.authorized || !!recipient.trim());
 
   function changeGroupTrigger(change: Partial<LarkGroupTrigger>) {
@@ -110,6 +121,23 @@ export function EditBotModal({
       if (request === listRequest.current) setLoading(false);
     }
   }, [rpc]);
+
+  useEffect(() => {
+    if (!hasGroupTrigger || connection !== "online") return;
+    let active = true;
+    setProjects([]);
+    setProjectsFailed(false);
+    void rpc<LarkProjectOption[]>("lark.projectOptions", {
+      agentId: agent.id,
+      routeTo: route,
+      groupId: route === "group" ? groupId || null : null,
+    }).then((options) => {
+      if (active) setProjects(options);
+    }).catch(() => {
+      if (active) setProjectsFailed(true);
+    });
+    return () => { active = false; };
+  }, [agent.id, connection, groupId, hasGroupTrigger, route, rpc]);
 
   const cancelOnClose = useCallback(() => {
     const run = active.current;
@@ -258,7 +286,9 @@ export function EditBotModal({
       // For an authorized profile, updateBot resolves the logged-in user's Open ID.
       ownerOpenId: recipient.trim() || null,
       disabledCommandIds,
-      groupTrigger: hasGroupTrigger ? { ...groupTrigger, chatId, botOpenId } : null,
+      groupTrigger: hasGroupTrigger ? {
+        ...groupTrigger, chatId, botOpenId, project: project ? { ...project, topicId } : null,
+      } : null,
     });
   }
 
@@ -485,6 +515,62 @@ export function EditBotModal({
           />
           <div className="step-sub">{t("填写同一个 Bot 的 Open ID 和唯一的触发群 ID。两项留空时关闭群触发。")}</div>
         </div>
+        {hasGroupTrigger ? (
+          <>
+            <div>
+              <label className="field-label" htmlFor="bot-project">{t("群消息目标项目")}</label>
+              <ChoiceSelect
+                id="bot-project"
+                value={selectedProjectKey}
+                options={[
+                  { value: "", label: t("沿用消息路由") },
+                  ...(project && !selectedProject
+                    ? [{ value: selectedProjectKey, label: t("当前绑定项目不可用"), disabled: true }]
+                    : []),
+                  ...projects.map((option) => ({
+                    value: projectKey(option),
+                    label: option.spaceId ? option.name : `${t("个人空间")} / ${option.name}`,
+                  })),
+                ]}
+                onChange={(value) => {
+                  const option = projects.find((item) => projectKey(item) === value);
+                  changeGroupTrigger({ project: option ? { projectId: option.projectId, spaceId: option.spaceId } : null });
+                }}
+                disabled={!chatId || !botOpenId || setupBusy || saving}
+              />
+              {projectsFailed && <p className="step-sub" role="status">{t("无法读取可绑定项目。")}</p>}
+            </div>
+            {project ? (
+              <>
+                <div>
+                  <label className="field-label" htmlFor="bot-project-topic">{t("飞书话题限定（选填）")}</label>
+                  <input id="bot-project-topic" className="text-input"
+                    value={project.topicId ?? ""}
+                    placeholder="omt_… / om_…"
+                    disabled={setupBusy || saving}
+                    onChange={(event) => changeGroupTrigger({ project: { ...project, topicId: event.currentTarget.value } })}
+                  />
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="bot-project-agent">{t("/do 执行 Agent")}</label>
+                  <ChoiceSelect
+                    id="bot-project-agent"
+                    value={project.agentId ?? ""}
+                    options={[
+                      { value: "", label: t(project.spaceId ? "保存为待安排" : "使用绑定或项目默认 Agent") },
+                      ...(project.agentId && !selectedProject?.agents.some((candidate) => candidate.id === project.agentId)
+                        ? [{ value: project.agentId, label: t("当前 Agent 不可用"), disabled: true }]
+                        : []),
+                      ...(selectedProject?.agents.map(({ id, name }) => ({ value: id, label: name })) ?? []),
+                    ]}
+                    onChange={(value) => changeGroupTrigger({ project: { ...project, agentId: value || null } })}
+                    disabled={setupBusy || saving}
+                  />
+                </div>
+              </>
+            ) : null}
+          </>
+        ) : null}
         <div>
           <h3 className="field-label">{t("群派工示例（默认指令）")}</h3>
           <div className="bot-dispatch-example">
@@ -494,7 +580,9 @@ export function EditBotModal({
             </button>
           </div>
           <p className="step-sub">
-            {t("在触发群先 @ Bot，再粘贴示例。将「名称」换成实际工作区名称，或省略第二行。")}
+            {t(project
+              ? "在绑定的群或话题先 @ Bot，再使用 /todo 记录任务或 /do 请求开工。"
+              : "在触发群先 @ Bot，再粘贴示例。将「名称」换成实际工作区名称，或省略第二行。")}
           </p>
         </div>
         <label>
@@ -509,15 +597,17 @@ export function EditBotModal({
         <label>
           <input
             type="checkbox"
-            checked={hasGroupTrigger && (groupTrigger.autoReplyResult ?? false)}
-            disabled={!profileName || !chatId || !botOpenId || setupBusy || saving}
+            checked={hasGroupTrigger && !project?.spaceId && (groupTrigger.autoReplyResult ?? false)}
+            disabled={!profileName || !chatId || !botOpenId || !!project?.spaceId || setupBusy || saving}
             aria-describedby="bot-auto-reply-result-help"
             onChange={(event) => changeGroupTrigger({ autoReplyResult: event.currentTarget.checked })}
           />
           {t("完成后自动回结果")}
         </label>
         <div id="bot-auto-reply-result-help" className="step-sub">
-          {t("开启后，绑定接收人在此群新发起的任务可自动向原话题回复一次最终结果。关闭或重绑后，新提交的结果需要审批。已有审批仍需手动处理。")}
+          {t(project?.spaceId
+            ? "协作项目的执行结果在原协作 Todo 回传，飞书话题会收到录入和派工回执。"
+            : "开启后，绑定接收人在此群新发起的任务可自动向原话题回复一次最终结果。关闭或重绑后，新提交的结果需要审批。已有审批仍需手动处理。")}
         </div>
       </details>
     </Modal>

@@ -1,8 +1,8 @@
 use crate::{conversation_queue, rpc, state::AppState};
 use agenta_core::{automation::background, outbox, Store};
 use agenta_protocol::{
-    Agent, BackgroundRunStatus, DeliveryDestination, InputCommandAction, ServerEvent, Session,
-    SessionStatus, Todo, TodoStatus,
+    Agent, BackgroundRunStatus, DeliveryDestination, InputCommandAction, LarkProjectTarget,
+    ServerEvent, Session, SessionStatus, Todo, TodoStatus,
 };
 use agenta_runtime::RuntimeManager;
 use agenta_source::{lark::Topic, SourceEvent};
@@ -12,12 +12,14 @@ use serde_json::{json, Value};
 use sqlx::SqliteConnection;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Binding {
+pub(crate) struct Binding {
     agent_id: String,
     profile: String,
     owner: String,
     chat_id: String,
     bot_open_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) project: Option<LarkProjectTarget>,
 }
 
 impl Binding {
@@ -31,7 +33,53 @@ impl Binding {
             owner: owner.into(),
             chat_id: trigger.chat_id.clone(),
             bot_open_id: trigger.bot_open_id.clone(),
+            project: trigger.project.clone(),
         })
+    }
+
+    pub(crate) async fn permits_start(store: &Store, todo: &Todo, payload: &Value) -> Result<bool> {
+        let binding: Self = serde_json::from_value(payload["larkProjectBinding"].clone())?;
+        let Some(target) = binding
+            .project
+            .as_ref()
+            .filter(|target| target.space_id.is_none())
+        else {
+            return Ok(false);
+        };
+        let mut conn = store.pool().acquire().await?;
+        let agent: Option<String> =
+            sqlx::query_scalar("SELECT data FROM entities WHERE kind='agent' AND id=?")
+                .bind(&binding.agent_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some(agent) = agent else { return Ok(false) };
+        let agent: Agent = serde_json::from_str(&agent)?;
+        if Self::from_agent(&agent).as_ref() != Some(&binding)
+            || (payload["ownerMention"] == true && !allows_owner_mention(&agent))
+        {
+            return Ok(false);
+        }
+        let Some(bot) = &agent.bot else {
+            return Ok(false);
+        };
+        let destination = agenta_core::source_projects::resolve_personal(
+            &mut conn,
+            target,
+            &agent.id,
+            bot.route_to,
+            bot.group_id.as_deref(),
+            true,
+        )
+        .await?;
+        Ok(destination.is_some_and(|destination| {
+            todo.assignee_agent_id == destination.agent_id
+                && todo.group_id == destination.group_id
+                && todo
+                    .workspace_ids
+                    .iter()
+                    .eq(destination.workspace_id.iter())
+                && todo.temporary_workspace == destination.workspace_id.is_none()
+        }) && serde_json::to_value(todo)?["projectId"].as_str() == Some(&target.project_id))
     }
 
     fn topic_prefix(&self) -> Result<String> {
@@ -81,22 +129,38 @@ impl Anchor {
 }
 
 impl Message<'_> {
-    pub(super) async fn still_bound(&self, conn: &mut SqliteConnection) -> Result<bool> {
+    pub(super) fn in_scope(&self) -> bool {
+        self.binding
+            .project
+            .as_ref()
+            .and_then(|project| project.topic_id.as_deref())
+            .is_none_or(|id| {
+                if id.starts_with("omt_") {
+                    self.topic.thread.as_deref() == Some(id)
+                } else {
+                    self.topic.root.as_deref() == Some(id)
+                        || (!self.topic.is_reply() && self.id == id)
+                }
+            })
+    }
+
+    pub(super) async fn current_agent(&self, conn: &mut SqliteConnection) -> Result<Option<Agent>> {
         let agent: Option<String> =
             sqlx::query_scalar("SELECT data FROM entities WHERE kind='agent' AND id=?")
                 .bind(&self.binding.agent_id)
                 .fetch_optional(conn)
                 .await?;
-        let Some(agent) = agent else { return Ok(false) };
+        let Some(agent) = agent else { return Ok(None) };
         let agent: Agent = serde_json::from_str(&agent)?;
-        Ok(Binding::from_agent(&agent).as_ref() == Some(&self.binding)
+        Ok((Binding::from_agent(&agent).as_ref() == Some(&self.binding)
             && (self.bot_mention || allows_owner_mention(&agent)))
+        .then_some(agent))
     }
 
     pub(super) async fn bind_todo(
         &self,
         conn: &mut SqliteConnection,
-        todo: &Todo,
+        todo_id: &str,
         start: bool,
     ) -> Result<()> {
         let root = self
@@ -112,7 +176,7 @@ impl Message<'_> {
             start,
         };
         sqlx::query("INSERT INTO kv (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)")
-            .bind(format!("{}{}", self.binding.topic_prefix()?, todo.id))
+            .bind(format!("{}{todo_id}", self.binding.topic_prefix()?))
             .bind(serde_json::to_string(&anchor)?)
             .execute(conn)
             .await?;
@@ -250,6 +314,18 @@ impl Message<'_> {
             match candidates.as_slice() {
                 [] if start && !self.has_legacy_topic(store, target).await? => return Ok(None),
                 [] => "此话题没有可安全定位的 Todo。旧 Todo 可在 Agenta → 全部 Todo 查找；如需新开工，请在新话题发 /do。".into(),
+                [id] if self.binding.project.as_ref().is_some_and(|project| project.space_id.is_some()) => {
+                    let project = self.binding.project.as_ref().expect("shared project binding");
+                    if let Some(status) = agenta_core::source_projects::shared_topic_status(conn, project, id).await? {
+                        if control == Some("/status") {
+                            status
+                        } else {
+                            format!("{status}\n请在原协作 Todo 查看或操作；新任务请在群主流单独发送 @Bot /do。")
+                        }
+                    } else {
+                        "原协作 Todo 或项目已不可用。请在 Agenta 检查绑定。".into()
+                    }
+                }
                 [id] => match store.get_todo(id).await? {
                     None => "此话题关联的 Todo 已删除。如需新开工，请在新话题发 /do。".into(),
                     Some(todo) if start => format!(

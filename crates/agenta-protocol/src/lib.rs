@@ -219,6 +219,40 @@ pub struct LarkGroupTrigger {
     pub allow_owner_mention: bool,
     #[serde(default)]
     pub auto_reply_result: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project: Option<LarkProjectTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LarkProjectTarget {
+    pub project_id: Id,
+    #[ts(optional = nullable)]
+    pub space_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub topic_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub agent_id: Option<Id>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LarkProjectOption {
+    pub project_id: Id,
+    pub space_id: Option<Id>,
+    pub name: String,
+    pub agents: Vec<LarkProjectAgentOption>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LarkProjectAgentOption {
+    pub id: Id,
+    pub name: String,
 }
 
 #[cfg(test)]

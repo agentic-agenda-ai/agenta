@@ -359,3 +359,322 @@ async fn controls_and_followups_require_a_scoped_topic_and_structured_bot_mentio
     assert_eq!(state.store.count("todo").await.unwrap(), 1);
     cleanup(state).await;
 }
+
+async fn set_project(state: &AppState, agent: &mut Agent, target: Option<LarkProjectTarget>) {
+    agent
+        .bot
+        .as_mut()
+        .unwrap()
+        .group_trigger
+        .as_mut()
+        .unwrap()
+        .project = target;
+    state.store.save_agent(agent).await.unwrap();
+}
+
+#[tokio::test]
+async fn project_topic_rejects_other_groups_senders_and_unverified_topic_anchors() {
+    let (mut state, _) = fixture_with_events().await;
+    let mut agent = bound_group_bot(&state).await;
+    let target = LarkProjectTarget {
+        project_id: "missing-project".into(),
+        space_id: None,
+        topic_id: Some("om_expected".into()),
+        agent_id: None,
+    };
+    let mut invalid = agent.bot.clone().unwrap();
+    invalid.group_trigger.as_mut().unwrap().project = Some(target.clone());
+    let error = dispatch(
+        &state,
+        "agent.updateBot",
+        Some(json!({"agentId": agent.id, "bot": invalid})),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("项目不可用"));
+    set_project(&state, &mut agent, Some(target)).await;
+
+    let event = reply_event(
+        &agent,
+        "om_candidate",
+        "om_expected",
+        "@Test Bot /do 绑定目标已失效",
+    );
+    let mut other_sender = event.clone();
+    other_sender.sender = Some("ou_other".into());
+    let mut other_group = event.clone();
+    other_group.chat_id = Some("oc_other".into());
+    let mut other_topic = event.clone();
+    other_topic.raw["root_id"] = json!("om_other");
+    let mut parent_only = event.clone();
+    parent_only.raw["root_id"] = Value::Null;
+    for ignored in [other_sender, other_group, other_topic, parent_only] {
+        feed(&state, ignored).await;
+    }
+    assert_eq!(state.store.count("inbox").await.unwrap(), 0);
+    assert!(outbox::list(&state.store, 100).await.unwrap().is_empty());
+
+    feed(&state, event.clone()).await;
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    feed(&state, event).await;
+    assert_eq!(state.store.count("todo").await.unwrap(), 0);
+    assert_eq!(state.store.count("inbox").await.unwrap(), 1);
+    assert_reply(&state, "om_candidate", "绑定的项目或执行目标不可用").await;
+    assert!(!crate::scheduler::deliver_next_for_test(&state)
+        .await
+        .unwrap());
+
+    let queued = reply_event(
+        &agent,
+        "om_queued_before_rebind",
+        "om_expected",
+        "@Test Bot /do 不应转入旧路由",
+    );
+    crate::sources::enqueue_event(&state.store, &queued)
+        .await
+        .unwrap();
+    set_project(&state, &mut agent, None).await;
+    assert!(crate::scheduler::deliver_next_for_test(&state)
+        .await
+        .unwrap());
+    assert_eq!(state.store.count("todo").await.unwrap(), 0);
+    assert_reply(&state, "om_queued_before_rebind", "项目绑定已变更").await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn project_topic_personal_todos_keep_scope_and_auto_reply_is_revoked_on_rebind() {
+    let (state, _) = fixture_with_events().await;
+    let mut agent = bound_group_bot(&state).await;
+    let workspace = workspace(&state, "project-workspace").await;
+    let project = match dispatch(
+        &state,
+        "project.create",
+        Some(json!({
+            "name": "Personal", "workspaceId": workspace.id,
+        })),
+    )
+    .await
+    {
+        Ok(project) => project,
+        Err(error) if error.code == -32601 => {
+            cleanup(state).await; // Standalone branch; project contract is tested in the integrated tree.
+            return;
+        }
+        Err(error) => panic!("{error:?}"),
+    };
+    let project_id = project["id"].as_str().unwrap();
+    let target = LarkProjectTarget {
+        project_id: project_id.into(),
+        space_id: None,
+        topic_id: None,
+        agent_id: Some(agent.id.clone()),
+    };
+    enable_auto_result(&mut agent, true);
+    set_project(&state, &mut agent, Some(target.clone())).await;
+    let record = ingest_todo(
+        &state,
+        group_event(&agent, "om_record", "@Test Bot /todo 记下来"),
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(&record).unwrap()["projectId"],
+        project_id
+    );
+    assert_eq!(record.status, TodoStatus::Unscheduled);
+    assert_eq!(record.workspace_ids, [workspace.id.clone()]);
+    let start = group_event(&agent, "om_start", "@Test Bot /do 检查构建");
+    let todo = ingest_todo(&state, start.clone()).await;
+    feed(&state, start).await;
+    assert_eq!(state.store.count("todo").await.unwrap(), 2);
+    assert_eq!(
+        serde_json::to_value(&todo).unwrap()["projectId"],
+        project_id
+    );
+    assert_eq!(todo.assignee_agent_id.as_deref(), Some(agent.id.as_str()));
+    assert!(crate::scheduler::deliver_next_for_test(&state)
+        .await
+        .unwrap());
+    let session = state
+        .store
+        .sessions_for_todo(&todo.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let approved = request_reply(&state, &session, "本次结果").await.unwrap();
+    assert!(approved.auto_authorized);
+    assert_eq!(result_deliveries(&state).await[0].target, "om_start");
+
+    let revoked = ingest_todo(
+        &state,
+        group_event(&agent, "om_revoked", "@Test Bot /do 第二条"),
+    )
+    .await;
+    let revocable = ingest_todo(
+        &state,
+        group_event(&agent, "om_queue", "@Test Bot /do 第三条"),
+    )
+    .await;
+    let session = launch_for_reply(&state, &agent, &revoked).await;
+    set_project(
+        &state,
+        &mut agent,
+        Some(LarkProjectTarget {
+            topic_id: Some("omt_changed".into()),
+            ..target
+        }),
+    )
+    .await;
+    let pending = request_reply(&state, &session, "需人工批准").await.unwrap();
+    assert_eq!(pending.status, PendingActionStatus::Pending);
+    assert_eq!(result_deliveries(&state).await.len(), 1);
+    while crate::scheduler::deliver_next_for_test(&state)
+        .await
+        .unwrap()
+    {}
+    assert!(state
+        .store
+        .sessions_for_todo(&revocable.id)
+        .await
+        .unwrap()
+        .is_empty());
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn project_topic_shared_capture_is_atomic_and_dispatches_only_to_the_project_worker() {
+    use agenta_core::spaces;
+    let (state, _) = fixture_with_events().await;
+    let mut agent = bound_group_bot(&state).await;
+    let space = spaces::create(&state.store, "Team").await.unwrap();
+    let space_id = space.id;
+    let get = || dispatch(&state, "space.get", Some(json!({"spaceId": space_id})));
+    let initial = get().await.unwrap();
+    if initial["defaultProjectId"].is_null() {
+        set_project(
+            &state,
+            &mut agent,
+            Some(LarkProjectTarget {
+                project_id: "missing-project".into(),
+                space_id: Some(space_id.clone()),
+                topic_id: None,
+                agent_id: None,
+            }),
+        )
+        .await;
+        feed(
+            &state,
+            group_event(&agent, "om_unsupported", "@Test Bot /todo 共享任务"),
+        )
+        .await;
+        assert!(get().await.unwrap()["todos"].as_array().unwrap().is_empty());
+        assert_reply(&state, "om_unsupported", "绑定的项目或执行目标不可用").await;
+        cleanup(state).await;
+        return;
+    }
+    let project = dispatch(&state, "space.projectCreate", Some(json!({
+        "spaceId": space_id, "name": "Bound project",
+    }))).await.unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let invitation = serde_json::from_value(json!({
+        "method": "space.agentInvite", "params": {"projectId": project_id},
+    }))
+    .unwrap();
+    let spaces::Reply::Invite { secret, .. } =
+        spaces::operate(&state.store, &space_id, spaces::Access::Owner, invitation)
+            .await
+            .unwrap()
+    else {
+        panic!("expected an Agent invitation")
+    };
+    let accepted = spaces::redeem(
+        &state.store,
+        &space_id,
+        &secret,
+        spaces::Redemption::Agent(
+            serde_json::from_value(json!({
+                "name": "Fixture Worker", "runtime": "fake", "projectId": project_id,
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let agent_id = accepted.agent_id.unwrap();
+    let worker =
+        |operation| spaces::worker(&state.store, &space_id, &accepted.credential, operation);
+    worker(serde_json::from_value(json!({"operation": "heartbeat"})).unwrap())
+        .await
+        .unwrap();
+
+    let target = LarkProjectTarget {
+        project_id: project_id.clone(),
+        space_id: Some(space_id.clone()),
+        topic_id: None,
+        agent_id: None,
+    };
+    set_project(&state, &mut agent, Some(target.clone())).await;
+    let record = group_event(&agent, "om_record", "@Test Bot /todo 记录共享问题");
+    sqlx::query("CREATE TRIGGER fail_receipt BEFORE INSERT ON deliveries BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        .execute(state.store.pool()).await.unwrap();
+    assert!(crate::sources::deliver(&state, record.clone())
+        .await
+        .is_err());
+    assert!(get().await.unwrap()["todos"].as_array().unwrap().is_empty());
+    sqlx::query("DROP TRIGGER fail_receipt")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    feed(&state, record.clone()).await;
+    feed(&state, record).await;
+    let unassigned = group_event(&agent, "om_unassigned", "@Test Bot /do 暂无选定 Agent");
+    feed(&state, unassigned).await;
+    assert_reply(&state, "om_unassigned", "待安排").await;
+    set_project(&state, &mut agent, Some(LarkProjectTarget {
+        project_id: initial["defaultProjectId"].as_str().unwrap().into(),
+        agent_id: Some(agent_id.clone()),
+        ..target.clone()
+    })).await;
+    feed(&state, group_event(&agent, "om_other_project", "@Test Bot /do 不能跨项目派工")).await;
+    assert_reply(&state, "om_other_project", "待安排").await;
+    let snapshot = get().await.unwrap();
+    assert_eq!(snapshot["todos"].as_array().unwrap().len(), 3);
+    assert!(snapshot["runs"].as_array().unwrap().is_empty());
+
+    set_project(
+        &state,
+        &mut agent,
+        Some(LarkProjectTarget {
+            agent_id: Some(agent_id.clone()),
+            ..target
+        }),
+    )
+    .await;
+    feed(
+        &state,
+        group_event(&agent, "om_dispatch", "@Test Bot /do 交给项目 Agent"),
+    )
+    .await;
+    assert_reply(&state, "om_dispatch", "待接单").await;
+    let snapshot = get().await.unwrap();
+    let todos = snapshot["todos"].as_array().unwrap();
+    assert_eq!(todos.len(), 4);
+    assert_eq!(todos.iter().filter(|todo| todo["projectId"] == project_id).count(), 3);
+    assert_eq!(snapshot["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["runs"][0]["agentId"], agent_id);
+    assert_eq!(snapshot["runs"][0]["status"], "queued");
+    let claimed = worker(
+        serde_json::from_value(json!({
+            "operation": "claim", "projectId": project_id, "deferredStart": true,
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed["todoId"], snapshot["runs"][0]["todoId"]);
+    assert_eq!(get().await.unwrap()["runs"][0]["awaitingStart"], true);
+    assert_eq!(state.store.count("todo").await.unwrap(), 0);
+    assert_eq!(state.store.count("session").await.unwrap(), 0);
+    cleanup(state).await;
+}

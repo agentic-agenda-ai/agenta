@@ -149,8 +149,7 @@ async fn next_event(state: &AppState, limits: &Limits) -> Result<bool> {
     let result = match event.kind.as_str() {
         "source" => {
             async {
-                crate::sources::deliver(state, serde_json::from_value(event.payload.clone())?)
-                    .await?;
+                crate::sources::deliver_persisted(state, event.payload.clone()).await?;
                 finish(state, &event, None, false).await
             }
             .await
@@ -399,6 +398,18 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     }
     if counts.active >= limits.concurrent {
         return defer(state, event, "等待其他后台运行释放名额").await;
+    }
+    if event.payload.get("larkProjectBinding").is_some()
+        && !crate::sources::lark_topics::Binding::permits_start(&state.store, &todo, &event.payload)
+            .await?
+    {
+        return finish(
+            state,
+            event,
+            Some("飞书项目绑定或执行授权已变更，请核对后重新安排"),
+            true,
+        )
+        .await;
     }
     let session_id = previous
         .map(|s| s.id.clone())

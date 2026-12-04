@@ -1,5 +1,6 @@
 //! Hub state for collaboration spaces. Public projections contain only space
 //! data. Credentials and lease state are persisted separately from the views.
+pub(crate) mod source_project;
 mod work;
 
 use crate::{collaboration, new_id, Store};
