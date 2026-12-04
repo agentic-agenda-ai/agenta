@@ -11,6 +11,8 @@ use ts_rs::TS;
 
 mod collaboration;
 pub use collaboration::*;
+mod spaces;
+pub use spaces::*;
 
 pub type Id = String;
 

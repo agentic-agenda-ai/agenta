@@ -368,8 +368,11 @@ async fn dispatch_inner(
             let params: CreateTodoFromSessionParams = parse(params)?;
             to_value(crate::agent_tools::create_todo(state, params).await?)
         }
-        "todo.shareStatus" | "todo.shareInvite" | "todo.sharePublish" | "todo.shareRevoke" => {
-            crate::collaboration::owner(state, method, params).await
+        "space.list" | "space.create" | "space.get" | "space.invite"
+        | "space.memberRevoke" | "space.todoCreate" | "space.todoUpdate" | "space.todoReview"
+        | "space.groupCreate" | "space.groupSetAgents" | "space.agentInvite"
+        | "space.agentRevoke" | "space.todoDispatch" => {
+            crate::spaces::owner(state, method, params).await
         }
         "todo.update" => {
             let params: UpdateTodoParams = parse(params)?;
