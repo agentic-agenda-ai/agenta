@@ -3,6 +3,7 @@ import {
   type ReactNode, type Ref, type UIEventHandler,
 } from "react";
 import type { SessionEvent } from "../protocol";
+import { copyTextWithFeedback } from "../lib/clipboard";
 import { clockTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
@@ -182,15 +183,6 @@ function MessageRow({
     sessionId, seq: entry.seq, text: entry.text, role, createdAt: entry.at,
   };
 
-  async function copy(text: string, confirmation: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast(t(confirmation), "success");
-    } catch {
-      toast(t("复制失败"), "error");
-    }
-  }
-
   function quote() {
     const selection = window.getSelection();
     const selected = selection && body.current?.contains(selection.anchorNode) &&
@@ -210,12 +202,12 @@ function MessageRow({
         <span className="event-time">{clockTime(entry.at)}</span>
         <div className="transcript-actions" role="group" aria-label={t("消息操作")}>
           {copyText ? (
-            <MessageAction glyph="⧉" label={t("复制消息全文")} onClick={() => void copy(copyText, "已复制")} />
+            <MessageAction glyph="⧉" label={t("复制消息全文")} onClick={() => void copyTextWithFeedback(copyText, toast)} />
           ) : null}
           <MessageAction
             glyph="↗"
             label={t("复制消息链接")}
-            onClick={() => void copy(`agenta://session/${encodedSessionId}?seq=${entry.seq}`, "已复制消息链接")}
+            onClick={() => void copyTextWithFeedback(`agenta://session/${encodedSessionId}?seq=${entry.seq}`, toast, "已复制消息链接")}
           />
           {onQuote && copyText ? <MessageAction glyph="❞" label={t("引用消息")} onClick={quote} preserveSelection /> : null}
           {onEditMessage && role === "user" ? (
