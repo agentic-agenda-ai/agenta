@@ -6,6 +6,7 @@ import { todoAttention, todoStepLabel, type TodoNextStep } from "../lib/todoLife
 import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
+import { navigateRows, TodoTagChips } from "./TodoList";
 import { EmptyState } from "./ui";
 
 const quadrantOrder: Quadrant[] = [
@@ -69,9 +70,7 @@ function Card({
           <span className={`chip ${todo.priority === "urgent" || todo.priority === "high" ? "orange" : "dim"}`}>
             {t(priorityLabel[todo.priority])}
           </span>
-          {todo.tags.slice(0, 1).map((tag) => (
-            <span className="chip" key={tag}>{tag}</span>
-          ))}
+          <TodoTagChips tags={todo.tags} limit={1} />
           {todo.dueAt ? <span title={dateTime(todo.dueAt)}>{dueLabel(todo.dueAt)}</span> : null}
         </div>
         {nextLabel ? <span className={decision ? "need-line" : "todo-next-line"}>{nextLabel}</span> : null}
@@ -140,7 +139,7 @@ export function TodoBoard({
 
   if (layout === "quadrant") {
     return (
-      <div className="list-scroll">
+      <div className="list-scroll" onKeyDown={navigateRows}>
         {quadrantOrder.map((quadrant) => {
           const items = todos.filter((todo) => todo.quadrant === quadrant);
           return (
@@ -162,9 +161,9 @@ export function TodoBoard({
   }
 
   return (
-    <div className="list-scroll agenda-board-scroll">
+    <div className="list-scroll agenda-board-scroll" onKeyDown={navigateRows}>
       <div className="agenda-board-lanes">
-        {todoStages.map((status) => {
+        {boardStatuses.map((status) => {
           const items = todos.filter((todo) => todo.status === status);
           if (items.length === 0) return null;
           return (

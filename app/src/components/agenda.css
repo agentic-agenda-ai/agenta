@@ -1,17 +1,17 @@
-.agenda-list-search > button {
-  width: 21px;
-  height: 21px;
-  flex: none;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
+.agenda-list-search:has(.search-clear) input {
+  padding-inline-end: 20px;
 }
 
-.agenda-list-search > button:is(:hover, :focus-visible) {
-  background: var(--panel-3);
-  color: var(--text);
+.todo-filter-results {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 0.84rem;
+  padding: 2px 4px;
+}
+
+.board-card > .todo-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .side-icon[data-icon="archive"]::before {

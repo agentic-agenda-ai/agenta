@@ -45,7 +45,7 @@ function agendaEntries(todos: Todo[], routines: Routine[], now: Date, upcoming: 
       if (first) result.set(todo.id, first);
       continue;
     }
-    const missedStart = planned < start && (todo.status === "ready" || todo.status === "unscheduled");
+    const missedStart = planned < now.getTime() && (todo.status === "ready" || todo.status === "unscheduled");
     let entry: TodayEntry;
     if (deadline <= now.getTime()) entry = { bucket: "overdue", at: deadline };
     else if (deadline < end) entry = { bucket: "today", at: deadline };
@@ -74,7 +74,7 @@ export function sortTodos(todos: Todo[], sort: TodoSort, attention = false): Tod
 }
 
 export function todoSearchTerms(search: string): string[] {
-  return search.normalize("NFKC").toLowerCase().trim().split(/\s+/).filter(Boolean);
+  return search.replace(/[、，；。]/g, " ").normalize("NFKC").toLowerCase().split(/\s+/).filter(Boolean);
 }
 
 export function matchesTodoSearch(todo: Todo, terms: string[]): boolean {
@@ -82,6 +82,7 @@ export function matchesTodoSearch(todo: Todo, terms: string[]): boolean {
   const text = [
     todo.id, todo.title, todo.description, todo.doneWhen, todo.needsMeReason,
     todo.source?.label, todo.source?.url, ...todo.tags,
+    ...(todo.plan ?? []).map((step) => step.title),
   ].join(" ").normalize("NFKC").toLowerCase();
   return terms.every((term) => text.includes(term));
 }
