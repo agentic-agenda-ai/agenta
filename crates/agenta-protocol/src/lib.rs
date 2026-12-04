@@ -1768,6 +1768,9 @@ pub struct SpaceWorkerRun {
     pub session_id: Option<Id>,
     pub problem: Option<String>,
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub followup_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1817,6 +1820,9 @@ pub struct SpaceWorkerRespondParams {
     pub connection_id: Id,
     pub run_id: Id,
     pub accept: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start_fresh: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, TS)]

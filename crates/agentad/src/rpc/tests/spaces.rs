@@ -395,7 +395,7 @@ async fn spaces_workers_run_only_their_leases_and_keep_obsolete_results_in_histo
                 json!({"operation": "heartbeat"})
             )
             .await,
-            (StatusCode::OK, json!({"result": {"deferredStart": true}})),
+            (StatusCode::OK, json!({"result": {"deferredStart": true, "followups": true}})),
         );
     }
     let other_path = format!("/spaces/{}", string(&other, "id"));

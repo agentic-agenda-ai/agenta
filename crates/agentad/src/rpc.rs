@@ -383,7 +383,8 @@ async fn dispatch_inner(
         | "space.projectCreate" | "space.projectUpdate"
         | "space.memberRevoke" | "space.todoCreate" | "space.todoUpdate" | "space.todoReview"
         | "space.groupCreate" | "space.groupSetAgents" | "space.agentInvite"
-        | "space.agentRevoke" | "space.todoDispatch" => {
+        | "space.agentRevoke" | "space.todoDispatch" | "space.todoScheduleFollowup"
+        | "space.todoCancelFollowup" => {
             crate::spaces::owner(state, method, params).await
         }
         "todo.update" => {

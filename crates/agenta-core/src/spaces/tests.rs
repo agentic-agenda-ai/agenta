@@ -2,14 +2,14 @@ use super::*;
 use SpaceOperation::*;
 use SpaceWorkerOperation::Claim;
 
-async fn setup() -> (Store, std::path::PathBuf, Id) {
+pub(super) async fn setup() -> (Store, std::path::PathBuf, Id) {
     let path = std::env::temp_dir().join(format!("agenta-space-{}", new_id()));
     let store = Store::open(&path.join("agenta.db")).await.unwrap();
     let space = create(&store, "Test").await.unwrap().id;
     (store, path, space)
 }
 
-async fn owner(store: &Store, space: &str, operation: SpaceOperation) -> Value {
+pub(super) async fn owner(store: &Store, space: &str, operation: SpaceOperation) -> Value {
     match operate(store, space, Access::Owner, operation)
         .await
         .unwrap()
@@ -81,6 +81,7 @@ async fn a_lost_lease_fails_the_run_and_requires_explicit_redispatch() {
             &credential,
             Claim {
                 deferred_start,
+                followups: None,
                 project_id: None,
             },
         )
@@ -182,6 +183,7 @@ async fn legacy_space_migration_keeps_review_and_default_worker_authorization() 
         Claim {
             deferred_start: None,
             project_id: None,
+            followups: None,
         }
     )
     .await

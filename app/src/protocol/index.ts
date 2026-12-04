@@ -163,6 +163,8 @@ export type { TodoSharedReview } from "./TodoSharedReview";
 export type { SpaceAgent } from "./SpaceAgent";
 export type { SpaceAgentAccept } from "./SpaceAgentAccept";
 export type { SpaceAgentRegistration } from "./SpaceAgentRegistration";
+export type { SpaceFollowup } from "./SpaceFollowup";
+export type { SpaceFollowupStatus } from "./SpaceFollowupStatus";
 export type { SpaceGroup } from "./SpaceGroup";
 export type { SpaceMember } from "./SpaceMember";
 export type { SpaceProject } from "./SpaceProject";

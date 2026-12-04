@@ -20,6 +20,10 @@ pub(super) struct Run {
     title: String,
     description: String,
     done_when: String,
+    #[serde(default)]
+    followup_note: Option<String>,
+    #[serde(default)]
+    resume_run_id: Option<Id>,
 }
 
 pub async fn worker(
@@ -46,20 +50,23 @@ pub async fn worker(
     let reply = match operation {
         SpaceWorkerOperation::Claim {
             deferred_start,
+            followups,
             project_id,
         } => {
             ensure!(project_id == scope, AccessDenied);
+            let supports_followups = deferred_start == Some(true) && followups == Some(true);
+            space.agents[agent].supports_followups = supports_followups;
             if space
                 .runs
                 .iter()
                 .any(|run| run.public.agent_id == agent_id && run.public.status == Running)
             {
                 Value::Null
-            } else if let Some(index) = space
-                .runs
-                .iter_mut()
-                .position(|run| run.public.agent_id == agent_id && run.public.status == Queued)
-            {
+            } else if let Some(index) = space.runs.iter().position(|run| {
+                run.public.agent_id == agent_id
+                    && run.public.status == Queued
+                    && (run.followup_note.is_none() || supports_followups)
+            }) {
                 let queued = &space.runs[index].public;
                 let todo = &space.todos[space.todo_index(&queued.todo_id, queued.todo_version)?];
                 let project = space.project(space.todo_project_id(todo))?;
@@ -67,6 +74,10 @@ pub async fn worker(
                     todo.status == SpaceTodoStatus::InProgress,
                     "Todo 已不在执行队列"
                 );
+                if space.runs[index].followup_note.is_some() {
+                    ensure!(space.active_member(&queued.dispatched_by), AccessDenied);
+                    space.check_dispatch_scope(project, &registration, None)?;
+                }
                 space.check_dispatch_scope(project, &registration, queued.group_id.as_deref())?;
                 let lease_id = new_id();
                 let run = &mut space.runs[index];
@@ -85,6 +96,8 @@ pub async fn worker(
                     title: run.title.clone(),
                     description: run.description.clone(),
                     done_when: run.done_when.clone(),
+                    followup_note: run.followup_note.clone(),
+                    resume_run_id: run.resume_run_id.clone(),
                 };
                 let event = run.public.clone();
                 space
@@ -115,7 +128,7 @@ pub async fn worker(
                 }
                 Value::Null
             }
-            (None, None) if started.is_none() => json!({"deferredStart": true}),
+            (None, None) if started.is_none() => json!({"deferredStart": true, "followups": true}),
             _ => anyhow::bail!("续租须同时提供 runId 和 leaseId"),
         },
         SpaceWorkerOperation::Result {
@@ -150,7 +163,9 @@ pub async fn worker(
                 let policy = space.project(space.todo_project_id(todo))?.review_policy;
                 let run = &mut space.runs[index];
                 ensure!(
-                    scope.is_none() || status != InReview || run.public.awaiting_start.is_none(),
+                    status != InReview
+                        || (scope.is_none() && run.followup_note.is_none())
+                        || run.public.awaiting_start.is_none(),
                     "请确认本机开工后再提交结果"
                 );
                 run.lease = None;
@@ -226,7 +241,7 @@ impl Space {
         Ok(run)
     }
 
-    fn check_dispatch_scope(
+    pub(super) fn check_dispatch_scope(
         &self,
         project: &Project,
         agent: &SpaceAgent,
@@ -322,8 +337,43 @@ impl Space {
             title: todo.title.clone(),
             description: todo.description.clone(),
             done_when: todo.done_when.clone(),
+            followup_note: None,
+            resume_run_id: None,
         });
         Ok(public)
+    }
+
+    pub(super) async fn dispatch_followup(
+        &mut self,
+        conn: &mut SqliteConnection,
+        actor: &str,
+        index: usize,
+        group_id: Option<Id>,
+        agent_id: Id,
+        note: String,
+        now: DateTime<Utc>,
+    ) -> Result<SpaceRun> {
+        let todo = &self.todos[index];
+        let todo_id = todo.id.clone();
+        let version = todo.version;
+        let resume_run_id = self
+            .runs
+            .iter()
+            .rev()
+            .find(|run| {
+                run.public.todo_id == todo_id
+                    && run.completed_lease_id.is_some()
+                    && run.public.status == InReview
+            })
+            .filter(|run| run.public.agent_id == agent_id)
+            .map(|run| run.public.id.clone());
+        let run = self
+            .enqueue(conn, actor, &todo_id, version, group_id, agent_id, now)
+            .await?;
+        let entry = self.runs.last_mut().expect("just dispatched");
+        entry.followup_note = Some(note);
+        entry.resume_run_id = resume_run_id;
+        Ok(run)
     }
 
     fn leased_run(&self, agent: &str, run: &str, lease: &str, now: DateTime<Utc>) -> Result<usize> {
@@ -463,6 +513,24 @@ impl Space {
             now,
             "执行 Agent 的权限已撤销",
             |run| run.public.agent_id == id,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn revoke_followup_dispatches(
+        &mut self,
+        conn: &mut SqliteConnection,
+        actor: &str,
+        revoked_member: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.fail_runs(
+            conn,
+            Some(actor),
+            now,
+            "跟进发起人的空间成员资格已撤销",
+            |run| run.followup_note.is_some() && run.public.dispatched_by == revoked_member,
         )
         .await?;
         Ok(())
