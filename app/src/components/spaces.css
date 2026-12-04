@@ -57,9 +57,12 @@
   border-bottom: 1px solid var(--border);
 }
 .space-list-top .tab[aria-pressed="true"] { color: var(--accent); }
+.space-list-filters { width: 100%; }
+.space-list-filters input { flex: 1; }
+.space-list-filters select { max-width: 46%; }
 .space-list .todo-row { width: 100%; }
 .space-detail, .space-management { overflow: auto; padding: 0 22px 18px; }
-.space-detail > fieldset, .space-detail > p { padding-top: 15px; }
+.space-detail > form, .space-detail > p { padding-top: 15px; }
 .space-todo-heading {
   position: sticky;
   z-index: 1;
@@ -113,7 +116,7 @@
   border-bottom: 1px solid var(--border);
 }
 .space-project-actions .ghost-button { color: var(--muted); }
-.space-management-fields > [data-section="project"] + section {
+.space-management-fields [data-section="project"] + section {
   border-top: 1px solid var(--border);
   padding-top: 14px;
 }
