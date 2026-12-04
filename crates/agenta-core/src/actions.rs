@@ -211,7 +211,7 @@ async fn get_on(conn: &mut SqliteConnection, id: &str) -> Result<Option<PendingA
     row.as_ref().map(from_row).transpose()
 }
 
-pub(crate) fn completion_pull_requests(todo: &Todo) -> Vec<String> {
+fn completion_pull_requests(todo: &Todo) -> Vec<String> {
     todo.pull_requests.iter().map(|pr| format!("{}#{}", pr.repo, pr.number)).collect()
 }
 
@@ -228,50 +228,6 @@ fn completion_snapshot(todo: &Todo, session: Option<Session>) -> TodoCompletionS
         turn_id,
         pull_requests: completion_pull_requests(todo),
     }
-}
-
-pub(crate) async fn latest_completion_on(
-    conn: &mut SqliteConnection, todo_id: &str,
-) -> Result<Option<PendingAction>> {
-    let id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM pending_actions WHERE todo_id=? AND json_extract(action,'$.kind')='todoComplete'
-         ORDER BY rowid DESC LIMIT 1",
-    )
-    .bind(todo_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    match id {
-        Some(id) => get_on(conn, &id).await,
-        None => Ok(None),
-    }
-}
-
-pub(crate) async fn request_owner_completion_on(
-    conn: &mut SqliteConnection, todo: &mut Todo, evidence: &str, now: DateTime<Utc>,
-) -> Result<PendingAction> {
-    let id = new_id();
-    let title = "共同验收提交";
-    // A local owner submission uses the same pending action but has no originating session.
-    sqlx::query(
-        "INSERT INTO pending_actions(id,session_id,todo_id,title,detail,action,status,created_at,completion_snapshot)
-         VALUES(?,'',?,?,?,?,'pending',?,?)",
-    )
-    .bind(&id)
-    .bind(&todo.id)
-    .bind(title)
-    .bind(evidence)
-    .bind(serde_json::to_string(&ApprovalAction::TodoComplete)?)
-    .bind(now.timestamp_millis())
-    .bind(serde_json::to_string(&completion_snapshot(todo, None))?)
-    .execute(&mut *conn)
-    .await?;
-    if !matches!(todo.status, TodoStatus::Blocked | TodoStatus::NeedsMe) {
-        todo.status = TodoStatus::NeedsMe;
-        todo.needs_me_reason = Some(format!("{APPROVAL_REASON}{title}"));
-        todo.updated_at = now;
-        Store::save_todo_on(conn, todo).await?;
-    }
-    get_on(conn, &id).await?.context("待批准动作写入失败")
 }
 
 pub async fn get(store: &Store, id: &str) -> Result<Option<PendingAction>> {
@@ -353,7 +309,7 @@ pub async fn resolve(
         resolve_question_on(&mut tx, action, params.feedback.as_deref()).await?
     } else if matches!(action.action, ApprovalAction::TodoComplete) {
         resolve_todo_completion_on(
-            &mut tx, action, params.feedback.as_deref(), params.review_version.as_deref(), now,
+            &mut tx, action, params.feedback.as_deref(), now,
         ).await?
     } else {
         ActionResolution {
@@ -461,7 +417,6 @@ async fn resolve_todo_completion_on(
     conn: &mut SqliteConnection,
     action: PendingAction,
     feedback: Option<&str>,
-    review_version: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<ActionResolution> {
     let todo_id = action.todo_id.as_deref().context("待批准动作缺少 Todo")?;
@@ -536,16 +491,9 @@ async fn resolve_todo_completion_on(
         }
     };
 
-    let joint_approval = crate::collaboration::resolve_on(
-        conn, &todo, &action, review_version, Utc::now(),
-    ).await?;
     let todo = if let Some(update) = update {
         service::apply_todo_update(&mut todo, update)?;
-        if joint_approval {
-            Store::save_accepted_todo_on(conn, &todo).await?;
-        } else {
-            Store::save_todo_on(conn, &todo).await?;
-        }
+        Store::save_todo_on(conn, &todo).await?;
         Some(todo)
     } else {
         None
