@@ -26,7 +26,7 @@ const sectionHeaders = {
 
 function WeeklyReviewSetting() {
   const { bootstrap, rpc, refresh, toast } = useApp();
-  const enabled = bootstrap?.settings.weeklyReview ?? true;
+  const enabled = bootstrap?.settings.weeklyReview ?? false;
   const [saving, setSaving] = useState(false);
 
   async function save(next: boolean) {
