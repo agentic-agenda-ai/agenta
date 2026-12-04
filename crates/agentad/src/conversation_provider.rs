@@ -60,6 +60,14 @@ pub(crate) async fn resolve_session_scope(
     state: &AppState,
     params: SessionScopeParams<'_>,
 ) -> Result<SessionScope, RpcError> {
+    resolve_session_scope_with_default_group(state, params, true).await
+}
+
+pub(crate) async fn resolve_session_scope_with_default_group(
+    state: &AppState,
+    params: SessionScopeParams<'_>,
+    inherit_default_group: bool,
+) -> Result<SessionScope, RpcError> {
     let settings = state
         .store
         .settings(&state.home.to_string_lossy())
@@ -78,7 +86,8 @@ pub(crate) async fn resolve_session_scope(
     };
     let group_id = params.group_id.map(str::to_owned).or_else(|| match &todo {
         Some(todo) => todo.group_id.clone(),
-        None => settings.default_group_id,
+        None if inherit_default_group => settings.default_group_id,
+        None => None,
     });
     let group = match group_id.as_deref() {
         Some(id) => Some(

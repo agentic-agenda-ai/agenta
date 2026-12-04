@@ -4945,3 +4945,13 @@ label.field-label {
 .environment-form { display: grid; gap: 12px; }
 .environment-form label { display: grid; gap: 4px; }
 .environment-form p { margin: 0; }
+
+.space-worker-fields {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.space-worker-fields > :is(input, textarea) {
+  width: 100%;
+}

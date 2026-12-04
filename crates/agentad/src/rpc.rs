@@ -20,7 +20,7 @@ use std::path::Path;
 
 mod background;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +51,14 @@ async fn dispatch_inner(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
+    if method.starts_with("spaceWorker.") {
+        return crate::space_worker::dispatch(state, method, params).await;
+    }
+    let _worker_reset = if method == "app.reset" {
+        Some(state.space_worker_updates.lock().await)
+    } else {
+        None
+    };
     // Serialize session/Todo rewrites and group membership mutations with
     // each other, including cleanup when a group or Agent is deleted.
     let _session_update = match method {
@@ -153,6 +161,7 @@ async fn dispatch_inner(
                 return Err(invalid_params("reset 需要 confirm: true"));
             }
             state.runtime_manager.stop_all().await;
+            crate::space_worker::clear(state).await.map_err(internal)?;
             state.store.clear_all().await.map_err(internal)?;
             state.refresh_sources().await.map_err(internal)?;
             let bootstrap = state.bootstrap().await.map_err(internal)?;
@@ -2258,6 +2267,7 @@ pub(crate) async fn create_session_locked(
     mut params: CreateSessionParams,
     session_id: Id,
 ) -> Result<Session, RpcError> {
+    let shared = crate::space_worker::is_shared_session(&session_id);
     let request = create_request(params.request_id.take(), &params)?;
     if let Some(request) = &request {
         if let Some(session) = replay_create(state, "session", request).await? {
@@ -2265,7 +2275,12 @@ pub(crate) async fn create_session_locked(
         }
     }
     let SessionScope { mut agent, todo, group_id, membership_id, workspace, cwd_override } =
-        resolve_session_scope(state, (&params).into()).await?;
+        crate::conversation_provider::resolve_session_scope_with_default_group(
+            state, (&params).into(), !shared,
+        ).await?;
+    if shared {
+        agent.approval_reviewer = ApprovalReviewer::User;
+    }
     if let Some(todo) = &todo {
         if let Some(reason) = service::todo_dependency_block(&state.store, todo)
             .await
@@ -2389,7 +2404,7 @@ pub(crate) async fn create_session_locked(
             }
         }
     }
-    let worktree = if cwd_override.is_none() && todo.is_some() {
+    let worktree = if cwd_override.is_none() && (todo.is_some() || shared) {
         state
             .worktrees
             .ensure(workspace.as_ref(), todo.as_ref(), &session_id)
@@ -2447,7 +2462,7 @@ pub(crate) async fn create_session_locked(
         default_approval_reviewer: agent.approval_reviewer,
     };
     let mut notes = Vec::new();
-    if state.mcp_bin.is_some() {
+    if !shared && state.mcp_bin.is_some() {
         // Only a lead can delegate, so only a lead is told about it.
         let is_lead = match session.group_id.as_deref() {
             Some(group_id) => state
@@ -2460,16 +2475,18 @@ pub(crate) async fn create_session_locked(
         };
         notes.push(agenta_runtime::agent_tools_hint(is_lead));
     }
-    if let Some(memory) = agenta_core::memory::context(
-        &state.store,
-        todo.as_ref().map(|todo| todo.id.as_str()),
-        todo.as_ref().and_then(|todo| todo.group_id.as_deref()),
-        Some(agent.id.as_str()),
-    )
-    .await
-    .map_err(internal)?
-    {
-        notes.push(memory);
+    if !shared {
+        if let Some(memory) = agenta_core::memory::context(
+            &state.store,
+            todo.as_ref().map(|todo| todo.id.as_str()),
+            todo.as_ref().and_then(|todo| todo.group_id.as_deref()),
+            Some(agent.id.as_str()),
+        )
+        .await
+        .map_err(internal)?
+        {
+            notes.push(memory);
+        }
     }
     let context_notes = (!notes.is_empty()).then(|| notes.join("\n\n"));
     let approval_reviewer = state
@@ -2512,7 +2529,7 @@ pub(crate) async fn create_session_locked(
         approval_reviewer,
         codex_source_home: state.codex_source_home.clone(),
         agenta_home: state.home.clone(),
-        mcp: state.mcp_bridge(),
+        mcp: if shared { None } else { state.mcp_bridge() },
         resume_session_id: None,
         send_initial_prompt: true,
         initial_prompt: params.initial_prompt,
@@ -2748,7 +2765,11 @@ pub(crate) async fn ensure_runtime_started_with_resume(
                     .map_err(internal)?,
                 codex_source_home: state.codex_source_home.clone(),
                 agenta_home: state.home.clone(),
-                mcp: state.mcp_bridge(),
+                mcp: if crate::space_worker::is_shared_session(&session.id) {
+                    None
+                } else {
+                    state.mcp_bridge()
+                },
                 resume_session_id: session.native_session_id.clone(),
                 send_initial_prompt: false,
                 initial_prompt: None,

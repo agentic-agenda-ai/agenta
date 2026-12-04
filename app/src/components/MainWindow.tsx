@@ -765,7 +765,7 @@ export function MainWindow() {
 
         {view === "inbox" ? <InboxView onOpenTodo={openCreatedTodo} /> : null}
         {view === "settings" ? (
-          settingsTab === "agents" ? <AgentsView />
+          settingsTab === "agents" ? <AgentsView onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />
             : settingsTab === "workspaces" ? <WorkspacesView initialWorkspaceId={workspaceScope?.id} />
             : settingsTab === "routines" ? <RoutinesView onOpenTodo={openCreatedTodo} />

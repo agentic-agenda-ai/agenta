@@ -21,7 +21,7 @@ async fn fixture() -> AppState {
     fixture_with_events().await.0
 }
 
-async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<agenta_runtime::RuntimeEvent>) {
+pub(crate) async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<agenta_runtime::RuntimeEvent>) {
     let home = std::env::temp_dir().join(format!("agenta-rpc-{}", new_id()));
     let store = Store::open(&home.join("agenta.db")).await.unwrap();
     let (events, runtime_events) = mpsc::unbounded_channel();
@@ -38,6 +38,7 @@ async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<agenta_runt
         runtime_manager: RuntimeManager::new(events, home.join("runtimes/codex")),
         worktrees: WorktreeManager::new(&home),
         session_updates: Default::default(),
+        space_worker_updates: Default::default(),
         acp_model_updates: Default::default(),
         broadcast_tx: broadcast::channel(32).0,
         sources: Default::default(),

@@ -335,6 +335,7 @@ mod tests {
             runtime_manager: agenta_runtime::RuntimeManager::new(events, home.join("runtimes/codex")),
             worktrees: agenta_node::WorktreeManager::new(&home),
             session_updates: Default::default(),
+            space_worker_updates: Default::default(),
             acp_model_updates: Default::default(),
             broadcast_tx: tokio::sync::broadcast::channel(16).0,
             sources: Default::default(),
