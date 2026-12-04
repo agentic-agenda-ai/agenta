@@ -273,7 +273,6 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
             <h2>{t("接入的 Agent")}</h2>
             <div className="space-actions">
               <button className="ghost-button" type="button" onClick={() => invite("space.agentInvite")}>{t("复制 Agent 接入邀请")}</button>
-
             </div>
             {invitation?.local && invitation.method === "space.agentInvite" ? <LocalInvitationNote /> : null}
             {space.agents.map((agent) => (
@@ -394,7 +393,7 @@ function SpaceTodoDetail({ todo, space, disabled, mutate }: {
             });
           }}>
             <TodoFields todo={todo} />
-            {criteriaMissing ? <p className="todo-inline-error" role="alert">{t("请填写完成标准")}</p> : null}
+            {criteriaMissing ? <p className="todo-inline-error" role="alert">{t("请先填写完成标准")}</p> : null}
             <label>{t("负责人")}
               <select name="assignee" defaultValue={todo.assigneeId ?? ""}>
                 <option value="">{t("未指派")}</option>
