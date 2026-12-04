@@ -222,6 +222,10 @@ async function run() {
     await find(".space-attention .todo-row", "确认项目运行");
     const attention = await page(() => [...document.querySelectorAll(".space-attention .todo-title")].map((entry) => entry.textContent));
     assert.deepEqual(attention, ["负责人验收", "同伴双人验收", "确认项目运行"]);
+    await page(() => {
+      window.projectFixture.sharedTodos.find((todo) => todo.id === "mine").title = "Hub 已更新验收";
+    });
+    await find(".space-attention .todo-row", "Hub 已更新验收");
     assert.equal(await page(() => document.querySelector('.side-item[aria-label="需要我 · 1"] .side-count')?.textContent), "1");
     await input(".agenda-list-search input", "无匹配任务");
     assert.doesNotMatch(await listText(), /个人待处理事项/);

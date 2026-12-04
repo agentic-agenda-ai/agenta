@@ -38,27 +38,33 @@ export function SpaceAttention({ spaces, onOpenTodo, onOpenWorker }: {
 
   useEffect(() => {
     if (connection !== "online" || !local) return;
-    let revision = 0;
-    const refresh = () => {
-      const current = ++revision;
-      void Promise.allSettled(spaces.map(({ id }) => rpc<AttentionSpace>("space.get", { spaceId: id })))
-        .then((results) => {
-          if (current === revision) setSnapshots(results.flatMap((result) =>
-            result.status === "fulfilled" ? [result.value] : []));
-        });
-      void rpc<SpaceWorkerConnection[]>("spaceWorker.list").then((result) => {
-        if (current === revision) setWorkers(result ?? []);
-      }).catch(() => {
-        if (current === revision) setWorkers([]);
-      });
+    let active = true;
+    let refreshing = false;
+    const refresh = async () => {
+      if (!active || refreshing) return;
+      refreshing = true;
+      try {
+        const [results, workerResult] = await Promise.all([
+          Promise.allSettled(spaces.map(({ id }) => rpc<AttentionSpace>("space.get", { spaceId: id }))),
+          rpc<SpaceWorkerConnection[]>("spaceWorker.list").catch(() => []),
+        ]);
+        if (active) {
+          setSnapshots(results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []));
+          setWorkers(workerResult ?? []);
+        }
+      } finally {
+        refreshing = false;
+      }
     };
-    refresh();
+    void refresh();
+    const timer = window.setInterval(refresh, 5000);
     const unsubscribe = onEvent((event) => {
-      if (event.type === "spaceWorkerChanged") refresh();
+      if (event.type === "spaceWorkerChanged") void refresh();
     });
     window.addEventListener("focus", refresh);
     return () => {
-      revision++;
+      active = false;
+      window.clearInterval(timer);
       unsubscribe();
       window.removeEventListener("focus", refresh);
     };
