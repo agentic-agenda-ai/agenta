@@ -1572,8 +1572,7 @@ pub struct AppSettings {
     pub input_commands: Vec<InputCommand>,
     #[serde(default)]
     pub quiet_hours: Option<QuietHours>,
-    /// The Monday review is on by default: it is the one always-on run that
-    /// makes the rest of the week visible.
+    /// New profiles opt in. Older saved settings without this field retain the previous default.
     #[serde(default = "default_true")]
     pub weekly_review: bool,
     pub theme: String,
@@ -1592,7 +1591,7 @@ impl Default for AppSettings {
             default_workspace_id: None,
             input_commands: default_input_commands(),
             quiet_hours: None,
-            weekly_review: true,
+            weekly_review: false,
             theme: "dark".to_string(),
             capture_shortcut: "Alt+Space".to_string(),
             agenta_home: String::new(),

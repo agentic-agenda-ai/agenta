@@ -4,7 +4,6 @@ import type { QuietHours } from "./QuietHours";
 
 export type AppSettings = { onboarded: boolean, defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, inputCommands: Array<InputCommand>, quietHours: QuietHours | null, 
 /**
- * The Monday review is on by default: it is the one always-on run that
- * makes the rest of the week visible.
+ * New profiles opt in. Older saved settings without this field retain the previous default.
  */
 weeklyReview: boolean, theme: string, captureShortcut: string, agentaHome: string, createdAt: string, };
