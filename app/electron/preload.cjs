@@ -1,6 +1,10 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
+const remotePort = Number(process.argv.find((arg) => arg.startsWith("--agenta-remote-port="))?.split("=")[1]);
 
 contextBridge.exposeInMainWorld("agenta", {
+  ...(remotePort && { remotePort }),
+  getEnvironment: () => ipcRenderer.invoke("agenta:environment"),
+  switchEnvironment: (target) => ipcRenderer.invoke("agenta:switch-environment", target),
   getPort: () => ipcRenderer.invoke("agenta:port"),
   getToken: () => ipcRenderer.invoke("agenta:token"),
   isCapture: () => ipcRenderer.invoke("agenta:is-capture"),
@@ -25,12 +29,14 @@ contextBridge.exposeInMainWorld("agenta", {
     return () => ipcRenderer.removeListener("agenta:open-view", listener);
   },
   openExternal: (url) => ipcRenderer.invoke("agenta:open-external", url),
-  openPath: (target) => ipcRenderer.invoke("agenta:open-path", target),
   listSessionFiles: (sessionId, directory) => ipcRenderer.invoke("agenta:list-session-files", sessionId, directory),
   openSessionFile: (sessionId, target) => ipcRenderer.invoke("agenta:open-session-file", sessionId, target),
-  getPathForFile: (file) => (typeof webUtils?.getPathForFile === "function" ? webUtils.getPathForFile(file) : ""),
-  inspectLocalPath: (target) => ipcRenderer.invoke("agenta:inspect-local-path", target),
-  pickDirectory: () => ipcRenderer.invoke("agenta:pick-directory"),
+  ...(!remotePort && {
+    openPath: (target) => ipcRenderer.invoke("agenta:open-path", target),
+    getPathForFile: (file) => (typeof webUtils?.getPathForFile === "function" ? webUtils.getPathForFile(file) : ""),
+    inspectLocalPath: (target) => ipcRenderer.invoke("agenta:inspect-local-path", target),
+    pickDirectory: () => ipcRenderer.invoke("agenta:pick-directory"),
+  }),
   onCaptureFocus: (callback) => {
     const listener = () => callback();
     ipcRenderer.on("agenta:capture-focus", listener);

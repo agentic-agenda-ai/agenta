@@ -1106,7 +1106,7 @@ function SessionComposer(props: ConversationComposerProps) {
     } else if ((reference.kind === "path" || reference.kind === "review") && reference.sessionId) {
       void window.agenta?.openSessionFile(reference.sessionId, reference.path).catch(() => toast(t("文件不可用"), "error"));
     } else if (reference.kind === "project" && reference.path) {
-      void window.agenta?.openPath(reference.path).catch(() => toast(t("文件不可用"), "error"));
+      void window.agenta?.openPath?.(reference.path).catch(() => toast(t("文件不可用"), "error"));
     } else if (reference.kind === "pr") {
       const href = externalConversationUrl(reference.url);
       if (href && window.agenta) void window.agenta.openExternal(href).catch(() => {});

@@ -14,7 +14,12 @@ type AgentaOpenTarget = {
   sessionMode?: "standalone" | "running";
 };
 
+type AgentaSshTarget = { host: string; port: number };
+
 interface AgentaBridge {
+  remotePort?: number;
+  getEnvironment(): Promise<AgentaSshTarget | null>;
+  switchEnvironment(target: AgentaSshTarget | null): Promise<string | null>;
   getPort(): Promise<number>;
   getToken(): Promise<string>;
   isCapture(): Promise<boolean>;
@@ -30,12 +35,12 @@ interface AgentaBridge {
   updateInterfacePreferences(theme: "system" | "light" | "dark", language: "en" | "zh-CN"): void;
   onOpenView(callback: (target: AgentaOpenTarget) => void): () => void;
   openExternal(url: string): Promise<void>;
-  openPath(target: string): Promise<void>;
+  openPath?(target: string): Promise<void>;
   listSessionFiles(sessionId: string, directory: string): Promise<Array<{ name: string; directory: boolean }>>;
   openSessionFile(sessionId: string, target: string): Promise<void>;
   getPathForFile?(file: File): string;
   inspectLocalPath?(target: string): Promise<{ exists: boolean; isDirectory: boolean; isFile: boolean; name: string; path: string } | null>;
-  pickDirectory(): Promise<string | null>;
+  pickDirectory?(): Promise<string | null>;
   onCaptureFocus(callback: () => void): () => void;
 }
 
