@@ -47,11 +47,14 @@ export function SpaceWorkerSettings({ agent, onOpenSession }: {
   const local = agent.permissions.allowedMachines.includes("local");
   const workspace = workspaces.find((item) => item.id === scope);
   let source = "";
+  let projectId: string | undefined;
   try {
     const url = new URL(invite.trim());
     if ((url.protocol === "https:" || url.protocol === "http:")
       && /^\/spaces\/[\w-]+\/agent-accept$/.test(url.pathname)
-      && url.hash && !url.username && !url.password && !url.search) {
+      && url.hash && !url.username && !url.password
+      && (!url.search || /^\?project=[\w-]+$/.test(url.search))) {
+      projectId = url.searchParams.get("project") ?? undefined;
       source = url.origin + url.pathname.slice(0, -"/agent-accept".length);
     }
   } catch {
@@ -60,15 +63,15 @@ export function SpaceWorkerSettings({ agent, onOpenSession }: {
 
   async function connect(event: React.FormEvent) {
     event.preventDefault();
-    if (!local || !source || (!workspace && scope !== "scratch")) return;
+    if (!local || !source || submitting || connection !== "online" || (!workspace && scope !== "scratch")) return;
     setSubmitting(true);
     try {
-      const params: SpaceWorkerConnectParams = {
+      const params = {
         inviteUrl: invite.trim(),
         agentId: agent.id,
         workspaceId: workspace?.id ?? null,
-      };
-      await rpc("spaceWorker.connect", params);
+      } satisfies SpaceWorkerConnectParams;
+      await rpc("spaceWorker.connect", { ...params, projectId });
       setInvite("");
       setScope("");
     } catch {
@@ -250,6 +253,9 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, resultDraft,
             </SettingsStatus>
           </div>
           <dl className="settings-data">
+            {"projectId" in share && typeof share.projectId === "string" ? (
+              <><dt>{t("协作项目")}</dt><dd>{share.projectId}</dd></>
+            ) : null}
             <dt>{t("本机执行范围")}</dt>
             <dd>{share.workspacePath ?? t("独立临时目录")}</dd>
             <dt>{t("运行时")}</dt>
@@ -268,9 +274,12 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, resultDraft,
           {!runOnly && run.doneWhen ? <section><div className="field-label">{t("完成标准")}</div><div className="settings-detail-text">{run.doneWhen}</div></section> : null}
           {run.problem ? <div className="settings-row-meta" role="status">{t(run.problem)}</div> : null}
           {run.status === "pending" ? (
-            <div className="agent-setting-action">
-              <button className="primary-button" type="button" disabled={!canSubmitRun || share.status !== "online"} onClick={() => respond(true)}>{t("确认在本机开工")}</button>
-              <button className="ghost-button" type="button" disabled={!canSubmitRun} onClick={() => respond(false)}>{t("拒绝任务")}</button>
+            <div className="space-worker-fields">
+              {runOnly ? <p className="settings-row-meta">{t("本机执行范围")} · {share.workspacePath ?? t("独立临时目录")}</p> : null}
+              <div className="agent-setting-action">
+                <button className="primary-button" type="button" disabled={!canSubmitRun || share.status !== "online"} onClick={() => respond(true)}>{t("确认在本机开工")}</button>
+                <button className="ghost-button" type="button" disabled={!canSubmitRun} onClick={() => respond(false)}>{t("拒绝任务")}</button>
+              </div>
             </div>
           ) : null}
           {session ? (

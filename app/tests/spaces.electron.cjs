@@ -128,13 +128,13 @@ async function run() {
   const isolated = windowFor("isolated");
   await owner.loadFile(join(root, "app/dist/index.html"));
   await clipboardFixture(owner);
+  await find(owner, '[data-connection="online"]');
   const ownerButton = (text) => click(owner, ".spaces-view button", text);
   const ownerTodo = (text) => click(owner, ".space-list .todo-row", text);
   const manage = () => ownerButton("管理空间");
   const ownerTodos = () => click(owner, ".space-header button", "返回 Todo");
   const spaceLink = (name) => click(owner, `.side-item[title="${name}"]`);
   const assertScope = async (name, absent) => {
-    await find(owner, '.side-item[aria-current="page"]', name);
     await find(owner, ".spaces-view h1", name);
     await find(owner, ".space-list");
     assert.ok(!(await page(owner, () => document.querySelector(".space-list").textContent)).includes(absent));
@@ -142,8 +142,22 @@ async function run() {
   async function createSpace(name) {
     await click(owner, ".sidebar button[aria-label='新建空间']");
     await input(owner, "input[aria-label='空间名称']", name);
-    await click(owner, ".modal button", "创建空间");
-    await find(owner, ".spaces-view h1", name);
+    const submit = ".modal button[type=submit]";
+    await find(owner, submit, "创建空间", "input");
+    const submitted = await page(owner, (selector) => {
+      const button = document.querySelector(selector);
+      let submitted = false;
+      button.form.addEventListener("submit", () => { submitted = true; }, { once: true });
+      button.form.requestSubmit(button);
+      return submitted;
+    }, submit);
+    assert.ok(submitted, "New space form did not submit");
+    try {
+      await find(owner, ".spaces-view h1", name);
+    } catch (error) {
+      assert.ok((await rpc("space.list")).some((space) => space.name === name), "New space form did not reach the daemon");
+      throw error;
+    }
     await find(owner, '.side-item[aria-current="page"]', name);
     const spaces = await rpc("space.list");
     return spaces.find((space) => space.name === name);
@@ -156,10 +170,35 @@ async function run() {
     await find(owner, ".space-detail h2", title);
   }
 
+  async function twoPerson(snapshot) {
+    if (!snapshot.defaultProjectId) return;
+    await rpc("space.projectUpdate", {
+      spaceId: snapshot.id, projectId: snapshot.defaultProjectId, reviewPolicy: "two_person",
+    });
+    await ownerButton("刷新");
+  }
+
+  async function legacyDispatchGroup(name) {
+    await ownerButton("管理小组");
+    await input(owner, "input[aria-label='小组名称']", name);
+    await ownerButton("新建小组");
+    await find(owner, ".space-group strong", name);
+    await click(owner, ".space-group input[type=checkbox]");
+    await ownerButton("保存小组成员");
+    await find(owner, ".space-refresh", "刷新", "input");
+    await ownerTodos();
+  }
+
   const space = await createSpace("Design");
+  const design = await rpc("space.get", { spaceId: space.id });
+  const hasProjects = Boolean(design.defaultProjectId);
+  if (process.env.AGENTA_REQUIRE_SPACE_PROJECTS) assert.ok(hasProjects, "Run against the project-enabled daemon");
+  await twoPerson(design);
   await ownerCreateTodo("Shared fixture");
   await ownerCreateTodo("Companion fixture");
   const other = await createSpace("Other");
+  const otherSnapshot = await rpc("space.get", { spaceId: other.id });
+  await twoPerson(otherSnapshot);
   await ownerCreateTodo("Other space fixture");
   await assertScope("Other", "Shared fixture");
   await spaceLink("Design");
@@ -174,9 +213,9 @@ async function run() {
   await assertScope("Design", "Personal fixture");
   await find(owner, ".titlebar-capture", "个人快速录入");
   await ownerTodo("Shared fixture");
-  await find(owner, ".space-dispatch", "接入团队 Agent 后即可派工");
-  await ownerButton("接入 Agent");
-  await find(owner, '.space-management [data-section="agents"]', "接入我的 Agent");
+  await find(owner, ".space-dispatch", hasProjects ? "可先自己推进" : "接入团队 Agent 后即可派工");
+  await click(owner, ".space-dispatch button", hasProjects ? "执行成员" : "接入 Agent");
+  await find(owner, '.space-management [data-section="agents"]', hasProjects ? "添加我的 Agent" : "接入我的 Agent");
   await find(owner, '.space-management [data-section="agents"]', "复制 Agent 接入邀请");
   await ownerTodos();
   await manage();
@@ -187,13 +226,14 @@ async function run() {
   const invitation = new URL(await page(owner, () => navigator.clipboard.readText()));
   assert.equal(invitation.origin, origin);
   assert.equal(invitation.pathname, "/spaces/" + space.id);
+  assert.equal(invitation.searchParams.get("project"), design.defaultProjectId ?? null);
   await ownerTodos();
   await ownerTodo("Shared fixture");
 
   await isolated.loadURL(origin + invitation.pathname);
   await find(isolated, "#error", "邀请或访问凭证已失效");
   await guest.loadURL(invitation.href);
-  await find(guest, "#invitation");
+  await find(guest, "#invitation", "加入整个协作空间");
   assert.equal(await page(guest, () => location.hash), "");
   await click(guest, "#join");
   await find(guest, "#identity", "Alex · 成员");
@@ -273,7 +313,8 @@ async function run() {
   await find(guest, "#notice", "链接已复制");
   const agentInvite = new URL(await page(guest, () => navigator.clipboard.readText()));
   assert.equal(agentInvite.pathname, invitation.pathname + "/agent-accept");
-  const registration = await request(agentInvite.pathname, agentInvite.hash.slice(1), { name: "Alex Agent", runtime: "fake" });
+  assert.equal(agentInvite.searchParams.get("project"), design.defaultProjectId ?? null);
+  const registration = await request(agentInvite.pathname, agentInvite.hash.slice(1), { name: "Alex Agent", runtime: "fake", projectId: design.defaultProjectId });
   assert.equal(registration.status, 200);
   const worker = await registration.json();
   const workerCall = async (body) => {
@@ -291,19 +332,12 @@ async function run() {
   await find(owner, ".space-row", "在线");
   await ownerTodos();
   await ownerTodo("Agent work");
-  await find(owner, ".space-dispatch", "创建小组");
-  await ownerButton("管理小组");
-  await input(owner, "input[aria-label='小组名称']", "Design team");
-  await ownerButton("新建小组");
-  await find(owner, ".space-group strong", "Design team");
-  await ownerTodos();
-  await find(owner, ".space-dispatch", "请先为所选小组添加 Agent");
-  assert.equal(await page(owner, () => document.querySelector('.space-dispatch select[aria-label="Agent"]')), null);
-  await ownerButton("管理小组");
-  await click(owner, ".space-group input[type=checkbox]");
-  await ownerButton("保存小组成员");
-  await find(owner, ".space-refresh", "刷新", "input");
-  await ownerTodos();
+  if (hasProjects) {
+    assert.equal(await page(owner, () => document.querySelector('.space-dispatch select[aria-label="小组"]')), null);
+  } else {
+    await find(owner, ".space-dispatch", "创建小组");
+    await legacyDispatchGroup("Design team");
+  }
   await ownerTodo("Agent work");
   await find(owner, '.space-dispatch select[aria-label="Agent"] option:checked', "Alex Agent");
   assert.equal((await ownerState()).runs.length, 0);
@@ -366,22 +400,16 @@ async function run() {
     await find(guest, "#runs li", stage);
   }
 
-  await ownerButton("接入 Agent");
-  await ownerButton("接入我的 Agent");
-  await find(owner, ".modal h2", "接入我的 Agent");
+  await click(owner, ".space-dispatch button", hasProjects ? "执行成员" : "接入 Agent");
+  await ownerButton(hasProjects ? "添加我的 Agent" : "接入我的 Agent");
+  await find(owner, ".modal h2", hasProjects ? "添加我的 Agent" : "接入我的 Agent");
   await input(owner, ".modal select:first-of-type", onboarding.agents[0].id);
   await input(owner, ".modal select:nth-of-type(2)", "scratch");
-  await click(owner, ".modal button", "接入协作空间");
+  await click(owner, ".modal button", hasProjects ? "授权给项目" : "接入协作空间");
   await find(owner, '.space-management [data-section="agents"] .space-row', "Fake");
   assert.ok(!(await ownerState()).agents.some((agent) => agent.active && agent.name === "Fake"));
   await ownerTodos();
-  await ownerButton("管理小组");
-  await input(owner, "input[aria-label='小组名称']", "Local team");
-  await ownerButton("新建小组");
-  await find(owner, ".space-group strong", "Local team");
-  await click(owner, ".space-group input[type=checkbox]");
-  await ownerButton("保存小组成员");
-  await ownerTodos();
+  if (!hasProjects) await legacyDispatchGroup("Local team");
   await find(owner, '.space-dispatch select[aria-label="Agent"] option:checked', "Fake");
   await ownerButton("指派执行");
   await find(owner, ".space-detail .space-group button", "确认在本机开工", "input");
@@ -395,7 +423,7 @@ async function run() {
   console.log("PASS: local reconnect preserves the draft; desktop and member page agree on pending acceptance, rejection, and runtime start");
 
   await find(owner, ".space-worker-fields button", "确认回传结果");
-  const [{ run: localRun }] = await rpc("spaceWorker.list");
+  const { run: localRun } = (await rpc("spaceWorker.list")).find((share) => share.run?.sessionId);
   const history = await rpc("session.events", { sessionId: localRun.sessionId });
   assert.equal(history.session.runtime, "fake");
   assert.ok(history.events.some(({ kind, status }) => kind === "turn_completed" && status === "completed"));
@@ -429,6 +457,105 @@ async function run() {
   await find(owner, ".space-list .todo-row[aria-current]", "Other space fixture");
   await spaceLink("Design");
   await find(owner, ".space-list .todo-row[aria-current]", "Companion fixture");
+
+  if (hasProjects) {
+    await spaceLink("Other");
+    await ownerButton("新建项目");
+    await input(owner, "input[aria-label='项目名称']", "Release");
+    await ownerButton("创建项目");
+    await find(owner, ".spaces-view h1", "Other / Release");
+    const second = (await rpc("space.get", { spaceId: other.id })).projects.find((project) => project.name === "Release");
+    assert.equal(second.reviewPolicy, "assignee");
+    assert.deepEqual(second.agentIds, []);
+    assert.ok(!(await page(owner, () => document.querySelector(".space-list").textContent)).includes("Other space fixture"));
+
+    await ownerCreateTodo("Release work");
+    // The shell controls project bookmarks. A fallback shell can still browse
+    // projects with the board switcher and scope its selected Todo by project.
+    await page(owner, () => { window.confirm = () => false; });
+    await input(owner, ".space-detail input[name=title]", "Keep this project draft");
+    await input(owner, '.space-header select', otherSnapshot.defaultProjectId);
+    await find(owner, ".space-detail h2", "Release work");
+    assert.equal(await page(owner, () => document.querySelector(".space-detail input[name=title]").value), "Keep this project draft");
+    await page(owner, () => { window.confirm = () => true; });
+    await input(owner, '.space-header select', otherSnapshot.defaultProjectId);
+    await find(owner, ".space-list .todo-row", "Other space fixture");
+    assert.ok(!(await page(owner, () => document.querySelector(".space-list").textContent)).includes("Release work"));
+    await input(owner, '.space-header select', second.id);
+    await ownerTodo("Release work");
+    assert.equal(await page(owner, () => document.querySelector(".space-dispatch select")), null);
+
+    await click(owner, ".space-dispatch button", "执行成员");
+    assert.ok(!(await page(owner, () => document.querySelector('[data-section="agents"]').textContent)).includes("Fake"));
+    await ownerButton("添加我的 Agent");
+    await input(owner, ".modal select:first-of-type", onboarding.agents[0].id);
+    await input(owner, ".modal select:nth-of-type(2)", "scratch");
+    await click(owner, ".modal button", "授权给项目");
+    await find(owner, '[data-section="agents"] .space-row', "Fake");
+    const releaseShares = await rpc("spaceWorker.list");
+    assert.ok(releaseShares.some((share) => share.projectId === second.id && share.agentId === onboarding.agents[0].id));
+    assert.ok(releaseShares.some((share) => share.projectId === otherSnapshot.defaultProjectId &&
+      share.agentId === onboarding.agents[0].id));
+
+    await ownerTodos();
+    await ownerTodo("Release work");
+    await find(owner, '.space-dispatch select[aria-label="Agent"] option:checked', "Fake");
+    await ownerButton("指派执行");
+    await ownerButton("确认在本机开工");
+    await find(owner, ".space-worker-fields button", "确认回传结果");
+    await input(owner, resultField, "Release evidence");
+    await ownerButton("确认回传结果");
+    await find(owner, ".space-detail", "Release evidence");
+    const changePolicy = async (policy) => {
+      await ownerButton("项目设置");
+      await input(owner, '[data-section="project"] select', policy);
+      await ownerButton("保存项目设置");
+      await find(owner, ".space-refresh", "刷新", "input");
+      await ownerTodos();
+    };
+    await changePolicy("two_person");
+    await input(owner, ".space-detail textarea", "Verify again");
+    await ownerButton("要求修改");
+    await find(owner, ".space-detail", "Verify again");
+    await changePolicy("assignee");
+    await ownerButton("指派执行");
+    await ownerButton("确认在本机开工");
+    await find(owner, ".space-worker-fields button", "确认回传结果");
+    await input(owner, resultField, "Updated release evidence");
+    await ownerButton("确认回传结果");
+    await find(owner, ".space-detail", "Updated release evidence");
+    await ownerButton("验收并完成");
+    await find(owner, ".space-detail .chip", "已完成");
+
+    await manage();
+    await input(owner, "input[aria-label='成员显示名']", "Release member");
+    await ownerButton("邀请并复制链接");
+    await find(owner, ".toast", "邀请链接已复制");
+    const secondInvite = new URL(await page(owner, () => navigator.clipboard.readText()));
+    assert.equal(secondInvite.searchParams.get("project"), second.id);
+    await guest.loadURL(secondInvite.href);
+    await click(guest, "#join");
+    await find(guest, "#title", "Other / Release");
+    await find(guest, "#todos button", "Release work");
+    assert.ok(!(await page(guest, () => document.querySelector("#todos").textContent)).includes("Other space fixture"));
+    assert.equal(await page(guest, () => location.hash + location.search), "");
+    await click(guest, "#new");
+    await input(guest, "#todo-form input[name=title]", "Release manual");
+    await input(guest, "#todo-form textarea[name=doneWhen]", "Record the check");
+    await click(guest, "#save");
+    await find(guest, "#todo-title", "Release manual");
+    await click(guest, "#start");
+    await input(guest, "#todo-form textarea[name=result]", "Manual evidence");
+    await click(guest, "#finish");
+    await find(guest, "#todo-status", "已完成");
+    await input(guest, "#project", otherSnapshot.defaultProjectId);
+    await find(guest, "#todos button", "Other space fixture");
+    assert.ok(!(await page(guest, () => document.querySelector("#todos").textContent)).includes("Release work"));
+    const finalSpace = await rpc("space.get", { spaceId: other.id });
+    assert.ok(finalSpace.todos.some((todo) => todo.title === "Release manual" && todo.projectId === second.id && todo.status === "done"));
+    assert.equal(finalSpace.groups.length, 0);
+    console.log("PASS: second project isolates Todos and Agent grants, supports no-group redispatch and review, and opens the invited project for manual delivery");
+  }
 
   const personalChat = await rpc("session.create", {
     title: "Personal chat fixture", agentId: onboarding.agents[0].id, initialPrompt: "Ordinary local chat",

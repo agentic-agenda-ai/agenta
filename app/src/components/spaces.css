@@ -106,3 +106,14 @@
   .space-board .space-detail { overflow: visible; }
   .space-todo-heading { position: static; }
 }
+
+.space-project-actions, .spaces-view .space-create-project {
+  padding: 8px 18px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.space-project-actions .ghost-button { color: var(--muted); }
+.space-management-fields > [data-section="project"] + section {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
