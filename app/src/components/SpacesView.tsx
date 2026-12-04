@@ -10,6 +10,7 @@ import { t } from "../lib/i18n";
 import { useApp } from "../state";
 import { Modal } from "./ui";
 import { ConnectSpaceAgentButton, SpaceLocalRun } from "./SpaceLocalAgent";
+import type { WorkerResultDraft } from "./SpaceWorkerSettings";
 import "./spaces.css";
 
 const stages = { open: "待开始", in_progress: "进行中", in_review: "待验收", done: "已完成" } as const;
@@ -22,6 +23,7 @@ type SpaceBoardNavigation = {
   onSelectTodo: (spaceId: string, todoId: string) => void;
   onDraftChange: (dirty: boolean) => void;
   onOpenSession: (id: string, origin: { spaceId: string; todoId: string }) => void;
+  resultDraftForRun: (spaceId: string, runId: string) => WorkerResultDraft;
 };
 
 function NameForm({ label, action, onCreate, primary = false }: {
@@ -95,7 +97,7 @@ export function CreateSpaceDialog({ onClose, onCreated, returnFocus }: {
   );
 }
 
-export function SpacesView({ summary, listStatus, spaceId, todoId, onSelectTodo, onDraftChange, onOpenSession }: {
+export function SpacesView({ summary, listStatus, spaceId, ...navigation }: {
   summary?: SpaceSummary;
   listStatus: "loading" | "ready" | "error";
   spaceId?: string;
@@ -105,8 +107,7 @@ export function SpacesView({ summary, listStatus, spaceId, todoId, onSelectTodo,
   return (
     <main className="spaces-view" aria-label={summary?.name ?? t("协作空间")}>
       {summary ? <SpaceBoard key={summary.id} spaceId={summary.id} name={summary.name} online={online}
-        todoId={todoId} onSelectTodo={onSelectTodo}
-        onDraftChange={onDraftChange} onOpenSession={onOpenSession} /> : (
+        {...navigation} /> : (
         <p className="space-note" role="status">{t(!online ? "连接恢复后可用"
           : listStatus === "loading" ? "正在加载…"
           : listStatus === "error" ? "请在侧栏重试加载空间列表"
@@ -118,7 +119,7 @@ export function SpacesView({ summary, listStatus, spaceId, todoId, onSelectTodo,
 
 type ManagementSection = "members" | "agents" | "groups";
 
-function SpaceBoard({ spaceId, name, online, todoId, onSelectTodo, onDraftChange, onOpenSession }: {
+function SpaceBoard({ spaceId, name, online, todoId, onSelectTodo, onDraftChange, onOpenSession, resultDraftForRun }: {
   spaceId: string;
   name: string;
   online: boolean;
@@ -352,6 +353,7 @@ function SpaceBoard({ spaceId, name, online, todoId, onSelectTodo, onDraftChange
                           <SpaceLocalRun key={run.id} spaceId={spaceId} runId={run.id}
                             disabled={locked || needsRefresh || staleDraft}
                             onOpenSession={(id) => onOpenSession(id, { spaceId, todoId: run.todoId })}
+                            resultDraft={resultDraftForRun(spaceId, run.id)}
                             onUpdated={runRefresh} />
                         ) : null}
                       </div>

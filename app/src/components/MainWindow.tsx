@@ -25,6 +25,7 @@ import StandaloneChat from "./StandaloneChat";
 import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
 import { CreateSpaceDialog, SpacesView } from "./SpacesView";
+import type { WorkerResultDraft } from "./SpaceWorkerSettings";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { WorkspacesView } from "./WorkspacesView";
 import { ComposeIcon, EmptyState, ResizableDialog } from "./ui";
@@ -174,6 +175,7 @@ export function MainWindow() {
   const spaceDraft = useRef(false);
   const [spaceTodoBookmarks, setSpaceTodoBookmarks] = useState<Record<string, string>>({});
   const [sessionSpaceOrigins, setSessionSpaceOrigins] = useState<Record<string, SpaceTodoLocation>>({});
+  const spaceResultDrafts = useRef(new Map<string, string>());
   const activeSpace = view === "spaces" && (spaceId
     ? spaces.find((space) => space.id === spaceId)
     : spaces[0]);
@@ -549,6 +551,17 @@ export function MainWindow() {
     }
   }
 
+  function spaceResultDraft(spaceId: string, runId: string): WorkerResultDraft {
+    const key = `${spaceId}/${runId}`;
+    return {
+      read: () => spaceResultDrafts.current.get(key),
+      write: (value) => {
+        if (value) spaceResultDrafts.current.set(key, value);
+        else spaceResultDrafts.current.delete(key);
+      },
+    };
+  }
+
   function openSettings(tab?: typeof settingsTab) {
     if (!canLeaveSpace()) return;
     if (view !== "settings") viewBeforeSettings.current = view;
@@ -841,6 +854,7 @@ export function MainWindow() {
           summary={activeSpace || undefined} listStatus={spaceListStatus} spaceId={spaceId}
           todoId={activeSpace ? spaceTodoBookmarks[activeSpace.id] ?? "" : ""}
           onSelectTodo={selectSpaceTodo}
+          resultDraftForRun={spaceResultDraft}
           onDraftChange={setSpaceDraft} onOpenSession={openSpaceSession} /> : null}
         {view === "settings" ? (
           settingsTab === "agents" ? <AgentsView onOpenSession={openStandaloneSessions} />

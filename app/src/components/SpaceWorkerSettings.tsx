@@ -165,10 +165,16 @@ export function useSpaceWorkerConnections() {
   return shares;
 }
 
-export function WorkerConnection({ share, onOpenSession, onUpdated, runOnly = false, disabled = false }: {
+export type WorkerResultDraft = {
+  read: () => string | undefined;
+  write: (value: string) => void;
+};
+
+export function WorkerConnection({ share, onOpenSession, onUpdated, resultDraft, runOnly = false, disabled = false }: {
   share: SpaceWorkerConnection;
   onOpenSession: (sessionId: string) => void;
   onUpdated?: () => void | Promise<void>;
+  resultDraft?: WorkerResultDraft;
   runOnly?: boolean;
   disabled?: boolean;
 }) {
@@ -177,7 +183,7 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, runOnly = fa
   const [busy, setBusy] = useState(false);
   const [submitted, setSubmitted] = useState<SpaceWorkerRunStatus>();
   const [error, setError] = useState("");
-  const [result, setResult] = useState("");
+  const [result, setResult] = useState(() => resultDraft?.read() ?? "");
   const resultId = useId();
   const run = share.run;
   const status = run?.status;
@@ -189,10 +195,17 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, runOnly = fa
   useEffect(() => {
     const prior = previousStatus.current;
     previousStatus.current = status;
-    if (prior === status || (status !== "published" && status !== "failed" && status !== "lease_lost")) return;
+    if (status !== "published" && status !== "failed" && status !== "lease_lost") return;
+    resultDraft?.write("");
+    if (prior === status) return;
     // The daemon sends results to the Hub after the local confirmation RPC returns.
     void Promise.resolve().then(onUpdated).catch(() => toast(t("请刷新空间后重试。"), "error"));
-  }, [onUpdated, status, toast]);
+  }, [onUpdated, resultDraft, status, toast]);
+
+  function updateResult(value: string) {
+    setResult(value);
+    resultDraft?.write(value);
+  }
 
   async function action(method: string, params: unknown, confirmStatus?: SpaceWorkerRunStatus) {
     if (!enabled || inFlight.current || (confirmStatus !== undefined && !canSubmitRun)) return;
@@ -272,10 +285,10 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, runOnly = fa
                 value={result}
                 maxLength={4000}
                 disabled={disabled || busy || submitted === status}
-                onChange={(event) => setResult(event.target.value)}
+                onChange={(event) => updateResult(event.target.value)}
               />
               <div className="agent-setting-action">
-                {run.summary ? <button className="ghost-button" type="button" disabled={!canSubmitRun} onClick={() => setResult(run.summary ?? "")}>{t("使用会话摘要")}</button> : null}
+                {run.summary ? <button className="ghost-button" type="button" disabled={!canSubmitRun} onClick={() => updateResult(run.summary ?? "")}>{t("使用会话摘要")}</button> : null}
                 <button className="primary-button" type="button" disabled={!canSubmitRun || !result.trim() || share.status === "paused"} onClick={publish}>{t("确认回传结果")}</button>
               </div>
             </div>

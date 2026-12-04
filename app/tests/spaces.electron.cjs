@@ -386,6 +386,10 @@ async function run() {
   const history = await rpc("session.events", { sessionId: localRun.sessionId });
   assert.equal(history.session.runtime, "fake");
   assert.ok(history.events.some(({ kind, status }) => kind === "turn_completed" && status === "completed"));
+  const resultField = ".space-worker-fields textarea";
+  const resultDraft = "Result from the original Todo";
+  await ownerButton("使用会话摘要");
+  await input(owner, resultField, resultDraft);
   await ownerButton("打开本机会话");
   await find(owner, ".detail-header h1", "Other space fixture");
   const returnButton = ".detail-header button";
@@ -396,14 +400,14 @@ async function run() {
   await click(owner, returnButton, "返回协作 Todo");
   await assertScope("Other", "Shared fixture");
   await find(owner, ".space-list .todo-row[aria-current]", "Other space fixture");
-  await ownerButton("使用会话摘要");
-  await input(owner, ".space-worker-fields textarea", "Result from the original Todo");
+  await find(owner, resultField, "", "input");
+  assert.equal(await page(owner, (selector) => document.querySelector(selector).value, resultField), resultDraft);
   await ownerButton("确认回传结果");
-  await find(owner, ".space-detail .space-text", "Result from the original Todo");
+  await find(owner, ".space-detail .space-text", resultDraft);
 
   const sharedTodo = (await rpc("space.get", { spaceId: other.id })).todos
     .find(({ title }) => title === "Other space fixture");
-  assert.equal(sharedTodo.result, "Result from the original Todo");
+  assert.equal(sharedTodo.result, resultDraft);
 
   await spaceLink("Design");
   await find(owner, ".space-list .todo-row[aria-current]", "Agent work");
@@ -420,7 +424,7 @@ async function run() {
   await find(owner, ".detail-header h1", "Personal chat fixture");
   assert.ok(await page(owner, () => [...document.querySelectorAll(".detail-header button")]
     .every((button) => button.textContent !== "返回协作 Todo")));
-  console.log("PASS: local conversation returns to its original Todo after reconnect and can publish there; space selections and personal chats stay separate");
+  console.log("PASS: return to the original Todo keeps the result draft across reconnect and publishes it there; space selections and personal chats stay separate");
 }
 
 async function stop() {
