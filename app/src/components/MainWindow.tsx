@@ -169,6 +169,7 @@ export function MainWindow() {
   const [spaceListStatus, setSpaceListStatus] = useState<"loading" | "ready" | "error">("loading");
   const [spaceListRequest, setSpaceListRequest] = useState(0);
   const [creatingSpace, setCreatingSpace] = useState(false);
+  const createSpaceTrigger = useRef<HTMLButtonElement>(null);
   const spaceDraft = useRef(false);
   const activeSpace = view === "spaces" && (spaceId
     ? spaces.find((space) => space.id === spaceId)
@@ -781,7 +782,11 @@ export function MainWindow() {
           activeSpaceId={activeSpace ? activeSpace.id : undefined}
           spaceListStatus={spaceListStatus}
           onSpace={openSpace}
-          onNewSpace={() => { if (canLeaveSpace()) setCreatingSpace(true); }}
+          onNewSpace={(trigger) => {
+            if (!canLeaveSpace()) return;
+            createSpaceTrigger.current = trigger;
+            setCreatingSpace(true);
+          }}
           onRefreshSpaces={() => setSpaceListRequest((current) => current + 1)}
           inboxCount={inboxCount}
           needsMeCount={needsMeCount}
@@ -1005,7 +1010,8 @@ export function MainWindow() {
       {conversationSearch ? (
         <ConversationSearch sessions={activeSessions} close={() => setConversationSearch(false)} open={showMessage} />
       ) : null}
-      {creatingSpace ? <CreateSpaceDialog onClose={() => setCreatingSpace(false)} onCreated={(summary) => {
+      {creatingSpace ? <CreateSpaceDialog returnFocus={createSpaceTrigger} onClose={() => setCreatingSpace(false)} onCreated={(summary) => {
+        createSpaceTrigger.current = null;
         setSpaces((current) => [...current.filter((space) => space.id !== summary.id), summary]);
         setSpaceDraft(false);
         openSpace(summary.id);

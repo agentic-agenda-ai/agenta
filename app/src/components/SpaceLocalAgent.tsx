@@ -36,6 +36,7 @@ function LocalAgentConnect({ spaceId, disabled = false, onConnected }: ConnectPr
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const inFlight = useRef(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   const agentField = useId();
   const formId = useId();
   const agents = (bootstrap?.agents ?? []).filter((agent) => agent.permissions.allowedMachines.includes("local"));
@@ -93,11 +94,11 @@ function LocalAgentConnect({ spaceId, disabled = false, onConnected }: ConnectPr
 
   return (
     <>
-      <button className="ghost-button" type="button" disabled={locked} onClick={() => setOpen(true)}>
+      <button ref={trigger} className="ghost-button" type="button" disabled={locked} onClick={() => setOpen(true)}>
         {t("接入我的 Agent")}
       </button>
       {open ? createPortal(
-        <Modal title={t("接入我的 Agent")} onClose={close} footer={
+        <Modal title={t("接入我的 Agent")} onClose={close} initialFocus="select" returnFocus={trigger} footer={
           <>
             <button className="ghost-button" type="button" disabled={busy} onClick={close}>{t("取消")}</button>
             <button className="primary-button" type="submit" form={formId}
