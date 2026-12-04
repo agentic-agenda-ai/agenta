@@ -51,7 +51,7 @@ pub async fn deliver(state: &AppState, event: SourceEvent) -> Result<()> {
     match ingest_into(&state.store, &state.home, event).await? {
         IngestOutcome::Todo(todo) => state.broadcast(ServerEvent::TodoUpserted { todo }),
         IngestOutcome::Inbox(item) => state.broadcast(ServerEvent::InboxUpserted { item }),
-        IngestOutcome::Duplicate => {}
+        IngestOutcome::Duplicate | IngestOutcome::Ignored => {}
     }
     Ok(())
 }
@@ -60,6 +60,7 @@ enum IngestOutcome {
     Todo(Todo),
     Inbox(InboxItem),
     Duplicate,
+    Ignored,
 }
 
 pub async fn consume_status(state: AppState, mut rx: mpsc::UnboundedReceiver<SourceInfo>) {
@@ -77,21 +78,12 @@ pub async fn consume_status(state: AppState, mut rx: mpsc::UnboundedReceiver<Sou
     }
 }
 
-async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<IngestOutcome> {
+async fn ingest_into(store: &Store, home: &Path, mut event: SourceEvent) -> Result<IngestOutcome> {
     let agents = store.list_agents().await?;
     let groups = store.list_groups().await?;
     let workspaces = store.list_workspaces().await?;
     let settings = store.settings(&home.to_string_lossy()).await?;
     let role = store.router().await?;
-
-    let (key, target) = source_address(&event);
-    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    // The receipt survives edits or deletion of the Todo between commit and
-    // queue acknowledgement. All effects below roll back with this receipt.
-    if !insert_receipt(&mut tx, &key).await? || already_ingested(&mut tx, &event, &target).await? {
-        tx.commit().await?;
-        return Ok(IngestOutcome::Duplicate);
-    }
 
     let bot_agent = event
         .bot_agent_id
@@ -105,8 +97,43 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
             && event.profile.as_deref() == Some(bot.lark_profile.trim()))
         .then_some((agent, bot))
     });
+    let group_trigger = bot_agent
+        .and_then(|agent| agent.bot.as_ref())
+        .and_then(|bot| bot.group_trigger.as_ref())
+        .filter(|_| {
+            event.source == SourceKind::Lark && event.chat_type.as_deref() == Some("group")
+        });
+    if let Some(group) = group_trigger {
+        let Some(body) = owner_bot
+            .and_then(|(_, bot)| bot.owner_open_id.as_deref())
+            .and_then(|owner| lark::group_command_text(&event, group, owner.trim()))
+        else {
+            return Ok(IngestOutcome::Ignored);
+        };
+        event.body = body.to_string();
+        event.title = event
+            .body
+            .lines()
+            .next()
+            .filter(|line| !line.is_empty())
+            .map(|line| line.chars().take(80).collect())
+            .unwrap_or_else(|| "飞书消息".to_string());
+    }
+    let (key, target) = source_address(&event);
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    // The receipt survives edits or deletion of the Todo between commit and
+    // queue acknowledgement. All effects below roll back with this receipt.
+    if !insert_receipt(&mut tx, &key).await? || already_ingested(&mut tx, &event, &target).await? {
+        tx.commit().await?;
+        return Ok(IngestOutcome::Duplicate);
+    }
+
+    let unknown_group_command = group_trigger.is_some() && event.body.starts_with('/');
     let invocation = owner_bot
-        .filter(|_| event.source == SourceKind::Lark && event.chat_type.as_deref() == Some("p2p"))
+        .filter(|_| {
+            event.source == SourceKind::Lark
+                && (group_trigger.is_some() || event.chat_type.as_deref() == Some("p2p"))
+        })
         .and_then(|(_, bot)| {
             let (command, content) = input_commands::parse(&settings.input_commands, &event.body)?;
             let disabled = bot
@@ -114,11 +141,19 @@ async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<I
                 .as_ref()
                 .is_some_and(|ids| ids.contains(&command.id));
             Some((command.action, content, disabled))
+        })
+        .or_else(|| {
+            (group_trigger.is_some() && !unknown_group_command).then_some((
+                InputCommandAction::Start,
+                event.body.as_str(),
+                false,
+            ))
         });
     let command_inbox_reason = match invocation {
         Some((_, _, true)) => Some("此 Bot 已关闭这条指令"),
         Some((_, "", false)) => Some("指令缺少任务内容"),
         Some((InputCommandAction::Inbox, _, false)) => Some("按指令放入收件箱"),
+        None if unknown_group_command => Some("无法识别这条指令"),
         _ => None,
     };
     let task = invocation.filter(|_| command_inbox_reason.is_none());
@@ -435,6 +470,8 @@ fn source_ref(event: &SourceEvent, target: &str) -> SourceRef {
     let detail = json!({
         "binding": target,
         "chatId": event.chat_id,
+        "chatType": event.chat_type,
+        "threadId": (event.source == SourceKind::Lark).then(|| lark::thread_id(event)).flatten(),
         "messageId": event.external_id,
         "profile": event.profile,
         "labels": event.labels,
@@ -462,14 +499,16 @@ pub async fn reply_to_inbox(item: &InboxItem, text: &str) -> Result<()> {
         .and_then(Value::as_str)
         .context("这条收件箱消息没有 Bot profile")?;
     let cli = find_lark_cli().context("没有找到 lark-cli，无法回复飞书")?;
-    lark::reply(&cli, profile, message_id, text).await?;
+    lark::reply(&cli, profile, message_id, text, false).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenta_protocol::{Agent, AgentPermissions, AppSettings, BotBinding, Effort, RuntimeKind};
+    use agenta_protocol::{
+        Agent, AgentPermissions, AppSettings, BotBinding, Effort, LarkGroupTrigger, RuntimeKind,
+    };
     use chrono::Utc;
 
     async fn fixture() -> (Store, std::path::PathBuf) {
@@ -498,6 +537,7 @@ mod tests {
                 group_id: None,
                 owner_open_id: Some("sender".to_string()),
                 disabled_command_ids: None,
+                group_trigger: None,
             }),
             created_at: now,
             updated_at: now,
@@ -548,6 +588,128 @@ mod tests {
                 json!({"todoId": todo.id})
             );
         }
+    }
+
+    async fn configure_group_trigger(store: &Store, allow_owner_mention: bool) {
+        let mut agent = store.get_agent("agent-1").await.unwrap().unwrap();
+        let bot = agent.bot.as_mut().unwrap();
+        bot.owner_open_id = Some("ou_owner".into());
+        bot.group_trigger = Some(LarkGroupTrigger {
+            chat_id: "oc_1".into(),
+            bot_open_id: "ou_bot".into(),
+            allow_owner_mention,
+        });
+        store.save_agent(&agent).await.unwrap();
+    }
+
+    fn group_event(id: &str, body: &str) -> SourceEvent {
+        let mut request = event(SourceKind::Lark, id, vec![]);
+        request.chat_type = Some("group".into());
+        request.sender = Some("ou_owner".into());
+        request.body = body.into();
+        request.raw = json!({
+            "sender_type": "user",
+            "message_type": "text",
+            "thread_id": "omt_topic",
+            "root_id": "om_topic",
+            "mentions": [{"key": "@_user_1", "id": "ou_bot", "name": "Bot"}],
+        });
+        request
+    }
+
+    #[tokio::test]
+    async fn configured_group_commands_use_existing_todo_and_inbox_paths() {
+        let (store, root) = fixture().await;
+        configure_group_trigger(&store, false).await;
+        for (id, body, start) in [
+            ("plain", "@Bot 检查\n保留正文", true),
+            ("start", "@Bot /do 检查\n保留正文", true),
+            ("record", "@Bot /todo 检查\n保留正文", false),
+        ] {
+            let IngestOutcome::Todo(todo) = ingest_into(&store, &root, group_event(id, body))
+                .await
+                .unwrap()
+            else {
+                panic!("expected Todo for {body}");
+            };
+            assert_eq!(todo.title, "检查");
+            assert_eq!(todo.description, "检查\n保留正文");
+            assert_start(&store, &todo, start).await;
+            let source = todo.source.unwrap();
+            let detail: Value = serde_json::from_str(&source.detail.unwrap()).unwrap();
+            assert_eq!(detail["chatId"], "oc_1");
+            assert_eq!(detail["chatType"], "group");
+            assert_eq!(detail["threadId"], "omt_topic");
+            assert_eq!(detail["messageId"], id);
+            assert_eq!(detail["profile"], "cli_test");
+        }
+        for (body, expected) in [
+            ("@Bot /inbox 保存", "保存"),
+            ("@Bot /do", "/do"),
+            ("@Bot", ""),
+            ("@Bot /unknown 检查", "/unknown 检查"),
+        ] {
+            let IngestOutcome::Inbox(item) = ingest_into(&store, &root, group_event(body, body))
+                .await
+                .unwrap()
+            else {
+                panic!("expected inbox for {body}");
+            };
+            assert_eq!(item.body, expected);
+        }
+        assert_eq!(store.count("todo").await.unwrap(), 3);
+        tokio::fs::remove_dir_all(root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn configured_group_checks_chat_sender_profile_and_owner_mention_opt_in() {
+        let (store, root) = fixture().await;
+        configure_group_trigger(&store, false).await;
+        let mut wrong_chat = group_event("wrong-chat", "@Bot /do 检查");
+        wrong_chat.chat_id = Some("oc_other".into());
+        let mut wrong_profile = group_event("wrong-profile", "@Bot /do 检查");
+        wrong_profile.profile = Some("different-profile".into());
+        let mut other_sender = group_event("other-sender", "@Bot /do 检查");
+        other_sender.sender = Some("ou_other".into());
+        let mut bot_sender = group_event("bot", "@Bot /do 检查");
+        bot_sender.sender = Some("ou_bot".into());
+        let mut impersonated_sender = group_event("sender-type", "@Bot /do 检查");
+        impersonated_sender.raw["sender_type"] = json!("bot");
+        let mut unstructured = group_event("literal", "@Bot /do 检查");
+        unstructured.raw["mentions"] = json!([]);
+        let mut self_mention = group_event("self-mention", "@Owner /todo 检查");
+        self_mention.raw["mentions"] =
+            json!([{"key": "@_user_1", "id": "ou_owner", "name": "Owner"}]);
+        for request in [
+            wrong_chat,
+            wrong_profile,
+            other_sender,
+            bot_sender,
+            impersonated_sender,
+            unstructured,
+            self_mention.clone(),
+        ] {
+            assert!(matches!(
+                ingest_into(&store, &root, request).await.unwrap(),
+                IngestOutcome::Ignored
+            ));
+        }
+        assert_eq!(store.count("todo").await.unwrap(), 0);
+        assert_eq!(store.count("inbox").await.unwrap(), 0);
+        configure_group_trigger(&store, true).await;
+        let IngestOutcome::Todo(todo) = ingest_into(&store, &root, self_mention).await.unwrap()
+        else {
+            panic!("the owner opted in to self-mentions");
+        };
+        assert_start(&store, &todo, false).await;
+
+        let mut direct = group_event("direct", "/do 私聊检查");
+        direct.chat_type = Some("p2p".into());
+        let IngestOutcome::Todo(todo) = ingest_into(&store, &root, direct).await.unwrap() else {
+            panic!("group settings must not affect private commands");
+        };
+        assert_start(&store, &todo, true).await;
+        tokio::fs::remove_dir_all(root).await.ok();
     }
 
     #[tokio::test]
@@ -769,8 +931,8 @@ mod tests {
     #[tokio::test]
     async fn replay_after_failed_or_unacknowledged_delivery_preserves_one_start() {
         let (store, root) = fixture().await;
-        let mut request = event(SourceKind::Lark, "om-replay", vec![]);
-        request.body = "/do 修复回放".into();
+        configure_group_trigger(&store, false).await;
+        let request = group_event("om-replay", "@Bot /do 修复回放");
         sqlx::query(
             "CREATE TRIGGER reject_source BEFORE INSERT ON event_queue WHEN NEW.kind='source'
                      BEGIN SELECT RAISE(ABORT, 'simulated queue failure'); END",
