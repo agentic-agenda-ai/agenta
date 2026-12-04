@@ -117,3 +117,26 @@
     font-size: 0.58rem;
   }
 }
+
+.side-space-projects {
+  margin-inline-start: 14px;
+}
+
+.side-archived-projects > summary {
+  color: var(--muted);
+  cursor: pointer;
+  padding: 4px 8px;
+}
+
+.personal-project-form {
+  display: grid;
+  gap: 12px;
+}
+
+.personal-project-form .choice-select {
+  width: 100%;
+}
+
+.personal-project-form .choice-select + button {
+  margin-top: 6px;
+}

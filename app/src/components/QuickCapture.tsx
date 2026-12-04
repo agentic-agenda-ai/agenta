@@ -1,3 +1,4 @@
+import { projectName } from "../lib/personalProjects";
 import { t } from "../lib/i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Todo, TriageSuggestion, Workspace } from "../protocol";
@@ -34,6 +35,7 @@ export function QuickCapture({
   mode = "capture",
   workspaceId: initialWorkspaceId = "",
   groupId: initialGroupId,
+  projectId: initialProjectId,
   onClose,
   onCreated,
   onOpenSessions,
@@ -42,6 +44,7 @@ export function QuickCapture({
   mode?: "todo" | "capture";
   workspaceId?: string;
   groupId?: string;
+  projectId?: string;
   onClose?: () => void;
   onCreated?: (todo: Todo) => void;
   onOpenSessions?: (sessionId?: string) => void;
@@ -50,7 +53,9 @@ export function QuickCapture({
   const groups = bootstrap?.groups ?? [];
   const workspaces = bootstrap?.workspaces ?? [];
   const commands = bootstrap?.settings.inputCommands ?? [];
-  const store = captureDraftStore(standalone ? "standalone" : mode, initialWorkspaceId, initialGroupId);
+  const projects = bootstrap?.projects;
+  const project = projects?.find((entry) => initialProjectId ? entry.id === initialProjectId : entry.isDefault);
+  const store = captureDraftStore(standalone ? "standalone" : mode, initialWorkspaceId, initialGroupId, initialProjectId);
   const { draft, operation } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const { text, workspaceChoice, groupChoice } = draft;
   const busy = operation !== null;
@@ -90,13 +95,15 @@ export function QuickCapture({
     group.allowedWorkspaceIds.length === 0 || group.allowedWorkspaceIds.includes(id);
   const chosenGroup = command && groupChoice === "chat" ? null : groupChoice;
   const chosenGroupInfo = groups.find((group) => group.id === chosenGroup);
-  const inferredWorkspace = !manualTodo && !sendToInbox
+  const wantsChat = !command && mode === "capture" && /^只开个会话/.test(trimmedText);
+  const projectTodo = project && !sendToInbox && !(chosenGroup === "chat" || (chosenGroup === null && wantsChat));
+  const inferredWorkspace = !manualTodo && !sendToInbox && !projectTodo
     ? workspaces.find((entry) => entry.name.trim() && triageText.includes(entry.name))
     : undefined;
   const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
-  const inheritedWorkspace = !sendToInbox && defaultDirectory &&
+  const inheritedWorkspace = !sendToInbox && !projectTodo && defaultDirectory &&
     (!chosenGroupInfo || allowsWorkspace(chosenGroupInfo, defaultDirectory.id)) ? defaultDirectory : undefined;
-  const selectedWorkspaceId = workspaceChoice ?? inferredWorkspace?.id ?? inheritedWorkspace?.id ?? temporaryWorkspaceId;
+  const selectedWorkspaceId = workspaceChoice ?? (projectTodo ? project.workspaceId : undefined) ?? inferredWorkspace?.id ?? inheritedWorkspace?.id ?? temporaryWorkspaceId;
   const temporaryWorkspace = selectedWorkspaceId === temporaryWorkspaceId;
   const workspaceId = temporaryWorkspace ? null : selectedWorkspaceId;
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
@@ -105,9 +112,15 @@ export function QuickCapture({
     !workspaceId || allowsWorkspace(group, workspaceId);
   const eligible = (id?: string | null) => groups.find((group) => group.id === id && canUseWorkspace(group))?.id;
   const suggestion = triage?.text === triageText && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
-  const suggestedGroupId = (manualTodo || saveOnly ? undefined : eligible(suggestion?.groupId)) ??
-    eligible(workspace?.defaultGroupId) ?? eligible(bootstrap?.settings.defaultGroupId);
-  const wantsChat = !command && mode === "capture" && /^只开个会话/.test(trimmedText);
+  const routedGroupId = manualTodo || saveOnly ? undefined : eligible(suggestion?.groupId);
+  // The router still includes legacy directory defaults and wildcard rules in its suggestion.
+  const explicitRule = routedGroupId && bootstrap?.router?.rules.some((rule) =>
+    rule.enabled && rule.groupId === routedGroupId && suggestion?.reason === `命中路由规则「${rule.name}」` &&
+    !(rule.matchKind === "keyword" && rule.matchValue.trim() === "*"));
+  const suggestedGroupId = projectTodo
+    ? (explicitRule ? routedGroupId : undefined) ?? eligible(project.defaultGroupId) ??
+      (!project.defaultGroupId && project.isDefault && !initialProjectId ? routedGroupId : undefined)
+    : routedGroupId ?? eligible(workspace?.defaultGroupId) ?? eligible(bootstrap?.settings.defaultGroupId);
   const target = chosenGroup ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
   const chat = target === "chat";
   const groupId = chat || !target ? null : target;
@@ -227,6 +240,7 @@ export function QuickCapture({
         quadrant: suggestion?.quadrant ?? "not_urgent_important",
         dueAt: captureDueAt(date),
         plannedStartAt: draft.plannedStart ? new Date(draft.plannedStart).toISOString() : null,
+        ...(project ? { projectId: project.id } : {}),
         groupId,
         assigneeAgentId: null,
         workspaceIds: workspaceId ? [workspaceId] : [],
@@ -391,9 +405,15 @@ export function QuickCapture({
         </div>
       </div>
       <div className="capture-body">
+        {projectTodo ? (
+          <div className="capture-project">
+            <span>{t("所属项目")}</span>
+            <strong>{projectName(project, t("个人待办"))}</strong>
+          </div>
+        ) : null}
         <div className={sendToInbox ? "capture-context capture-context-inbox" : "capture-context"}>
           <div>
-            <label htmlFor="capture-workspace" className="field-label">{t("工作区")}</label>
+            <label htmlFor="capture-workspace" className="field-label">{t(projectTodo ? "执行目录" : "工作区")}</label>
             <ChoiceSelect
               id="capture-workspace"
               value={selectedWorkspaceId}
@@ -420,7 +440,9 @@ export function QuickCapture({
                 ...(groupId && !targetGroup ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
                 ...groups.map((group) => ({
                   value: group.id,
-                  label: group.name + (workspace?.defaultGroupId === group.id ? t(" · 工作区默认") : ""),
+                  label: group.name + (projectTodo
+                    ? project.defaultGroupId === group.id ? t(" · 项目默认") : ""
+                    : workspace?.defaultGroupId === group.id ? t(" · 工作区默认") : ""),
                   disabled: !canUseWorkspace(group),
                 })),
                 ...(!command && mode === "capture" ? [{ value: "chat", label: t("只开个会话") }] : []),
@@ -430,7 +452,7 @@ export function QuickCapture({
           </div> : null}
           {window.agenta?.pickDirectory ? (
             <button type="button" className="ghost-button" disabled={locked} onClick={() => void addWorkspace()}>
-              {t("＋ 添加工作区")}
+              {t(projectTodo ? "添加执行目录" : "＋ 添加工作区")}
             </button>
           ) : null}
           {invalidWorkspace ? (
