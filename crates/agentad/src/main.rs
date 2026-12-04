@@ -1,5 +1,6 @@
 mod agent_tools;
 mod attachments;
+mod collaboration;
 mod conversation_artifacts;
 mod conversation_changes;
 mod conversation_checkpoints;

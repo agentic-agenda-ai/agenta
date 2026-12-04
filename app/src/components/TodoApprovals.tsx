@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
+import type { PendingAction, ResolveActionParams, Session, Todo, TodoShareStatus } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
@@ -97,10 +97,11 @@ function QuestionAnswer({ id, disabled, busy, onAnswer }: {
   );
 }
 
-function ReviewDecision({ id, disabled, approveBlock, busy, onDecide }: {
+function ReviewDecision({ id, disabled, approveBlock, busy, ownerSubmission, onDecide }: {
   id: string;
   disabled: boolean;
   approveBlock?: string;
+  ownerSubmission: boolean;
   busy?: Decision;
   onDecide: (decision: Decision, feedback?: string) => Promise<boolean>;
 }) {
@@ -132,7 +133,7 @@ function ReviewDecision({ id, disabled, approveBlock, busy, onDecide }: {
           clearDraft(draft);
         }}>{t("取消")}</button>
         <button type="submit" className="primary primary-button" disabled={!draft.text.trim() || disabled}>
-          {t(busy === "reject" ? "处理中…" : "退回给 Agent")}
+          {t(busy === "reject" ? "处理中…" : ownerSubmission ? "退回本次验收" : "退回给 Agent")}
         </button>
       </div>
     </form>
@@ -151,12 +152,13 @@ function ReviewDecision({ id, disabled, approveBlock, busy, onDecide }: {
   );
 }
 
-export function TodoApprovals({ todo, visible, sessions, actions: recentActions, acceptBlock, mutationsPaused, onOpenSession, onResolve }: {
+export function TodoApprovals({ todo, visible, sessions, actions: recentActions, acceptBlock, sharing, mutationsPaused, onOpenSession, onResolve }: {
   todo: Todo;
   visible: boolean;
   sessions: Session[];
   actions: PendingAction[];
   acceptBlock?: string;
+  sharing?: TodoShareStatus;
   mutationsPaused: boolean;
   onOpenSession: (session: Session, focusId: string) => void;
   onResolve: (action: PendingAction, params: ResolveActionParams) => Promise<PendingAction>;
@@ -193,14 +195,25 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
   const history = resolved.filter((action) => action !== accepted);
   if (!pending.length && !accepted && !history.length && !historyError) return null;
 
+  function sharedReview(action: PendingAction) {
+    return action.id === sharing?.latestActionId ? sharing.share?.review : undefined;
+  }
+
+  function jointBlock(action: PendingAction) {
+    if (sharing?.reviewRequired && (!sharing.share?.active || sharedReview(action)?.state !== "approved")) {
+      return t("请先发布当前版本并取得协作者同意");
+    }
+  }
+
   async function decide(action: PendingAction, decision: Decision, feedback?: string): Promise<boolean> {
     if (deciding.current || connection !== "online" || closed || mutationsPaused || action.status !== "pending"
-        || (action.action.kind === "todoComplete" && decision === "approve" && (acceptBlock || reviewBlock(todo, action)))) return false;
+        || (action.action.kind === "todoComplete" && decision === "approve" && (acceptBlock || reviewBlock(todo, action) || jointBlock(action)))) return false;
     deciding.current = true;
     setBusy({ id: action.id, decision });
     setFailure(undefined);
     try {
-      const result = await onResolve(action, { id: action.id, decision, feedback });
+      const reviewVersion = action.action.kind === "todoComplete" ? sharedReview(action)?.version : undefined;
+      const result = await onResolve(action, { id: action.id, decision, feedback, reviewVersion });
       if (result.status === "failed") {
         setFailure({ id: action.id, message: result.result ? t(result.result) : t("执行失败") });
         return false;
@@ -220,6 +233,9 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
   }
 
   function sourceLink(action: PendingAction) {
+    if (action.action.kind === "todoComplete" && !action.sessionId) {
+      return <span className="settings-row-meta">{t("owner 手动提交")}</span>;
+    }
     const session = sessions.find((entry) => entry.id === action.sessionId);
     return session ? (
       <button type="button" className="ghost-button" onClick={() => onOpenSession(session, todoActionCardId(action.id))}>
@@ -256,6 +272,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
       {pending.map((action) => {
         const review = action.action.kind === "todoComplete";
         const criteriaBlock = review ? reviewBlock(todo, action) : undefined;
+        const joint = review ? sharedReview(action) : undefined;
         const decision = busy?.id === action.id ? busy.decision : undefined;
         const disabled = Boolean(busy) || mutationsPaused || connection !== "online";
         return (
@@ -267,6 +284,13 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
             {review ? (
               <ReviewEvidence action={action} currentCriteria={criteriaBlock ? todo.doneWhen : undefined} />
             ) : <p className="approval-detail">{action.detail}</p>}
+            {joint?.evidence ? (
+              <dl className="todo-review-evidence">
+                <dt>{t("可分享的验收证据")}</dt>
+                <dd>{joint.evidence}</dd>
+                {joint.feedback ? <><dt>{t("协作者的验收意见")}</dt><dd>{joint.feedback}</dd></> : null}
+              </dl>
+            ) : null}
             {action.action.kind === "larkReply" ? (
               <blockquote className="approval-payload">{action.action.text}</blockquote>
             ) : null}
@@ -285,7 +309,8 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
               <QuestionAnswer id={action.id} disabled={disabled} busy={Boolean(busy)}
                 onAnswer={(answer) => decide(action, "answer", answer)} />
             ) : review ? (
-              <ReviewDecision id={action.id} busy={decision} disabled={disabled} approveBlock={criteriaBlock ?? acceptBlock}
+              <ReviewDecision id={action.id} busy={decision} disabled={disabled} ownerSubmission={!action.sessionId}
+                approveBlock={criteriaBlock ?? jointBlock(action) ?? acceptBlock}
                 onDecide={(choice, feedback) => decide(action, choice, feedback)} />
             ) : (
               <div className="approval-actions">
