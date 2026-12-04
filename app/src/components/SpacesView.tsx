@@ -9,6 +9,7 @@ import { dateTime, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { useApp } from "../state";
 import { Modal } from "./ui";
+import { ConnectSpaceAgentButton, SpaceLocalRun } from "./SpaceLocalAgent";
 import "./spaces.css";
 
 const stages = { open: "待开始", in_progress: "进行中", in_review: "待验收", done: "已完成" } as const;
@@ -85,17 +86,18 @@ export function CreateSpaceDialog({ onClose, onCreated }: {
   );
 }
 
-export function SpacesView({ summary, listStatus, onDraftChange }: {
+export function SpacesView({ summary, listStatus, onDraftChange, onOpenSession }: {
   summary?: SpaceSummary;
   listStatus: "loading" | "ready" | "error";
   onDraftChange: (dirty: boolean) => void;
+  onOpenSession: (id: string) => void;
 }) {
   const { connection } = useApp();
   const online = connection === "online";
   return (
     <main className="spaces-view" aria-label={summary?.name ?? t("协作空间")}>
       {summary ? <SpaceBoard key={summary.id} spaceId={summary.id} name={summary.name} online={online}
-        onDraftChange={onDraftChange} /> : (
+        onDraftChange={onDraftChange} onOpenSession={onOpenSession} /> : (
         <p className="space-note" role="status">{t(!online ? "连接恢复后可用"
           : listStatus === "loading" ? "正在加载…"
           : listStatus === "error" ? "请在侧栏重试加载空间列表" : "请在侧栏选择或新建空间")}</p>
@@ -106,11 +108,12 @@ export function SpacesView({ summary, listStatus, onDraftChange }: {
 
 type ManagementSection = "members" | "agents" | "groups";
 
-function SpaceBoard({ spaceId, name, online, onDraftChange }: {
+function SpaceBoard({ spaceId, name, online, onDraftChange, onOpenSession }: {
   spaceId: string;
   name: string;
   online: boolean;
   onDraftChange: (dirty: boolean) => void;
+  onOpenSession: (id: string) => void;
 }) {
   const { rpc, toast } = useApp();
   const [space, setSpace] = useState<SpaceSnapshot>();
@@ -123,12 +126,15 @@ function SpaceBoard({ spaceId, name, online, onDraftChange }: {
   const [invitation, setInvitation] = useState<{ url: string; method: string; local: boolean }>();
   const [staleDraft, setStaleDraft] = useState(false);
   const [hasDraft, setHasDraft] = useState(false);
-  const [editorKey, setEditorKey] = useState(0);
+  const [draftTodo, setDraftTodo] = useState<SpaceTodo>();
   const dirty = useRef(false);
   const operation = useRef(false);
   const revision = useRef(0);
   const managementPanel = useRef<HTMLDivElement>(null);
-  const todo = space?.todos.find((item) => item.id === todoId);
+  const todo = draftTodo ?? space?.todos.find((item) => item.id === todoId);
+  const runs = space?.runs.filter((run) => run.todoId === todoId).reverse() ?? [];
+  const latestRun = runs[0];
+  const running = runs.some((run) => run.status === "queued" || run.status === "running");
   const reviewCount = space?.todos.filter((item) => item.status === "in_review").length ?? 0;
   const visibleTodos = space?.todos.filter((item) => !reviewOnly || item.status === "in_review") ?? [];
   const locked = busy || !online;
@@ -136,6 +142,7 @@ function SpaceBoard({ spaceId, name, online, onDraftChange }: {
   function markDraft(value: boolean) {
     dirty.current = value;
     setHasDraft(value);
+    setDraftTodo(value && !creating ? todo : undefined);
     onDraftChange(value);
   }
 
@@ -150,12 +157,9 @@ function SpaceBoard({ spaceId, name, online, onDraftChange }: {
 
   function applySnapshot(snapshot: SpaceSnapshot, discardDraft = false) {
     setNeedsRefresh(false);
-    if (!discardDraft && dirty.current && todo && !creating) {
-      setStaleDraft(snapshot.todos.find((item) => item.id === todo.id)?.version !== todo.version);
-      return;
-    }
     setSpace(snapshot);
-    setStaleDraft(false);
+    const version = snapshot.todos.find((item) => item.id === todoId)?.version;
+    setStaleDraft(!discardDraft && dirty.current && !!todo && !creating && version !== todo.version);
   }
 
   const shouldSync = useEffectEvent((initial: boolean) =>
@@ -197,10 +201,7 @@ function SpaceBoard({ spaceId, name, online, onDraftChange }: {
 
   async function read(discardDraft = false) {
     const snapshot = await rpc<SpaceSnapshot>("space.get", { spaceId });
-    if (discardDraft) {
-      markDraft(false);
-      setEditorKey((key) => key + 1);
-    }
+    if (discardDraft) markDraft(false);
     applySnapshot(snapshot, discardDraft);
   }
 
@@ -220,11 +221,15 @@ function SpaceBoard({ spaceId, name, online, onDraftChange }: {
     }
   }
 
+  function runRefresh() {
+    return run(read);
+  }
+
   const mutate: Mutation = (method, params, onSuccess) => {
-    if (needsRefresh || staleDraft) return;
+    const todoMutation = method.startsWith("space.todo");
+    if (needsRefresh || (staleDraft && todoMutation)) return;
     void run(async () => {
       const result = await rpc<SpaceTodo | undefined>(method, { ...params, spaceId });
-      const todoMutation = method.startsWith("space.todo");
       if (todoMutation) markDraft(false);
       onSuccess?.();
       if (method === "space.todoCreate") {
@@ -323,12 +328,30 @@ function SpaceBoard({ spaceId, name, online, onDraftChange }: {
                   </div>
                 </form>
               </fieldset>
-            ) : null}
-            {todo ? (
-              !creating ? <SpaceTodoDetail key={`${todo.id}:${todo.version}:${editorKey}`} todo={todo} space={space}
-                  disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
-                  onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate} /> : null
-            ) : !creating ? <p>{t(visibleTodos.length ? "选择一条空间 Todo" : "在此空间新建共享 Todo")}</p> : null}
+            ) : todo ? (
+              <div className="space-fields">
+                <SpaceTodoDetail key={`${todo.id}:${todo.version}`} todo={todo} space={space}
+                  running={running && !hasDraft} disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
+                  onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate} />
+                {latestRun ? (
+                  <section className="space-fields" aria-label={t("执行记录")}>
+                    <h3>{t("执行记录")}</h3>
+                    {runs.map((run) => (
+                      <div key={run.id} className="space-group">
+                        <SpaceRow title={space.agents.find((agent) => agent.id === run.agentId)?.name ?? t("Agent")}
+                          meta={t(runStages[run.status])} />
+                        {run.result ? <p className="space-text">{run.result}</p> : null}
+                        {run.id === latestRun.id ? (
+                          <SpaceLocalRun key={run.id} spaceId={spaceId} runId={run.id}
+                            disabled={locked || needsRefresh || staleDraft} onOpenSession={onOpenSession}
+                            onUpdated={runRefresh} />
+                        ) : null}
+                      </div>
+                    ))}
+                  </section>
+                ) : null}
+              </div>
+            ) : <p>{t(visibleTodos.length ? "选择一条空间 Todo" : "在此空间新建共享 Todo")}</p>}
           </section>
         </div>
       ) : null}
@@ -355,8 +378,9 @@ function SpaceBoard({ spaceId, name, online, onDraftChange }: {
             </section>
             <section className="space-fields" data-section="agents">
               <h2>{t("团队 Agent")}</h2>
-              <div className="space-actions">
-                <button className="ghost-button" type="button" onClick={() => invite("space.agentInvite")}>{t("复制 Agent 接入邀请")}</button>
+              <div className="space-actions space-agent-actions">
+                <ConnectSpaceAgentButton spaceId={spaceId} disabled={locked || needsRefresh} onConnected={runRefresh} />
+                <button className="ghost-button space-agent-invite" type="button" onClick={() => invite("space.agentInvite")}>{t("复制 Agent 接入邀请")}</button>
               </div>
               {invitation?.local && invitation.method === "space.agentInvite" ? <LocalInvitationNote /> : null}
               {space.agents.map((agent) => (
@@ -424,9 +448,10 @@ function GroupAgents({ group, space, mutate }: { group: SpaceGroup; space: Space
   );
 }
 
-function SpaceTodoDetail({ todo, space, disabled, hasDraft, onDraft, onManage, mutate }: {
+function SpaceTodoDetail({ todo, space, running, disabled, hasDraft, onDraft, onManage, mutate }: {
   todo: SpaceTodo;
   space: SpaceSnapshot;
+  running: boolean;
   disabled: boolean;
   hasDraft: boolean;
   onDraft: () => void;
@@ -436,12 +461,11 @@ function SpaceTodoDetail({ todo, space, disabled, hasDraft, onDraft, onManage, m
   const formId = useId();
   const [feedback, setFeedback] = useState("");
   const [result, setResult] = useState("");
+  const [assigneeId, setAssigneeId] = useState(todo.assigneeId ?? "");
   const [criteriaMissing, setCriteriaMissing] = useState(false);
   const [groupId, setGroupId] = useState("");
   const [agentId, setAgentId] = useState("");
   const scope = { todoId: todo.id, version: todo.version };
-  const runs = space.runs.filter((run) => run.todoId === todo.id);
-  const running = runs.some((run) => run.status === "queued" || run.status === "running");
   const editable = todo.status === "open" || todo.status === "in_progress";
   const activeAgents = space.agents.filter((agent) => agent.active);
   const readyGroups = space.groups.filter((entry) =>
@@ -462,6 +486,8 @@ function SpaceTodoDetail({ todo, space, disabled, hasDraft, onDraft, onManage, m
   const manageDispatch: ManagementSection = !activeAgents.length || (groupAgents.length > 0 && !onlineAgents.length)
     ? "agents" : "groups";
   const assignee = space.members.find((member) => member.id === todo.assigneeId);
+  const inactiveAssignee = Boolean(assigneeId && assigneeId !== todo.assigneeId &&
+    !activeMembers.some((member) => member.id === assigneeId));
   const contributor = space.agents.find((agent) => agent.id === todo.submittedBy)?.memberId ?? todo.submittedBy;
   const ownSubmission = contributor === space.actorId;
   const review = (decision: SpaceReviewDecision) => mutate("space.todoReview", {
@@ -477,8 +503,8 @@ function SpaceTodoDetail({ todo, space, disabled, hasDraft, onDraft, onManage, m
           {assignee ? <span className="settings-row-meta">{assignee.name}</span> : null}
           {editable && !running ? (
             <div className="space-actions space-todo-actions">
-              <button type="submit" form={formId} className="ghost-button" disabled={disabled}>{t("保存")}</button>
-              <button type="submit" form={formId} className="primary-button" disabled={disabled}
+              <button type="submit" form={formId} className="ghost-button" disabled={disabled || inactiveAssignee}>{t("保存")}</button>
+              <button type="submit" form={formId} className="primary-button" disabled={disabled || inactiveAssignee}
                 value={todo.status === "open" ? "in_progress" : "in_review"}>
                 {t(todo.status === "open" ? "开始" : "提交验收")}
               </button>
@@ -493,28 +519,30 @@ function SpaceTodoDetail({ todo, space, disabled, hasDraft, onDraft, onManage, m
             const fields = todoFields(event);
             const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
             const status = action === "in_progress" || action === "in_review" ? action : undefined;
-            if (!fields.title) return;
+            if (!fields.title || inactiveAssignee) return;
             if (status === "in_review" && !fields.doneWhen) {
               setCriteriaMissing(true);
               (form.elements.namedItem("doneWhen") as HTMLTextAreaElement).focus();
               return;
             }
             setCriteriaMissing(false);
-            const assigneeId = new FormData(form).get("assignee") || null;
             mutate("space.todoUpdate", {
               ...scope, ...fields, status,
-              assigneeId: assigneeId === (todo.assigneeId ?? null) ? undefined : assigneeId,
+              assigneeId: assigneeId === (todo.assigneeId ?? "") ? undefined : assigneeId || null,
               result: status === "in_review" ? result.trim() || undefined : undefined,
             });
           }}>
             <label>{t("负责人")}
-              <select name="assignee" defaultValue={todo.assigneeId ?? ""}>
+              <select name="assignee" value={assigneeId} onChange={(event) => setAssigneeId(event.target.value)}>
                 <option value="">{t("未指派")}</option>
-                {space.members.filter((member) => member.active || member.id === todo.assigneeId).map((member) => (
-                  <option key={member.id} value={member.id}>{member.name}</option>
+                {space.members.filter((member) => member.active || member.id === assigneeId).map((member) => (
+                  <option key={member.id} value={member.id} disabled={!member.active}>
+                    {member.name}{!member.active ? ` · ${t("已撤销")}` : ""}
+                  </option>
                 ))}
               </select>
             </label>
+            {inactiveAssignee ? <p className="todo-inline-error" role="alert">{t("所选成员已撤销，请重新选择负责人。")}</p> : null}
             {activeMembers.length === 1 && space.role === "owner" ? (
               <button type="button" className="ghost-button" onClick={() => onManage("members")}>{t("邀请成员")}</button>
             ) : null}
@@ -579,18 +607,6 @@ function SpaceTodoDetail({ todo, space, disabled, hasDraft, onDraft, onManage, m
             </div>
           ) : hasDraft && selectedAgent ? <p className="settings-row-meta">{t("保存 Todo 修改后可指派执行。")}</p> : null}
         </fieldset>
-      ) : null}
-      {runs.length ? (
-        <section className="space-fields">
-          <h3>{t("执行记录")}</h3>
-          {runs.map((run) => (
-            <div key={run.id} className="space-group">
-              <SpaceRow title={space.agents.find((agent) => agent.id === run.agentId)?.name ?? t("Agent")}
-                meta={t(runStages[run.status])} />
-              {run.result ? <p className="space-text">{run.result}</p> : null}
-            </div>
-          ))}
-        </section>
       ) : null}
     </div>
   );

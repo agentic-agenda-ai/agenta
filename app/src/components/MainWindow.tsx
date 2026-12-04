@@ -818,7 +818,7 @@ export function MainWindow() {
         {view === "inbox" ? <InboxView onOpenTodo={openCreatedTodo} /> : null}
         {view === "spaces" ? <SpacesView key={activeSpace ? activeSpace.id : spaceId}
           summary={activeSpace || undefined} listStatus={spaceListStatus}
-          onDraftChange={setSpaceDraft} /> : null}
+          onDraftChange={setSpaceDraft} onOpenSession={openStandaloneSessions} /> : null}
         {view === "settings" ? (
           settingsTab === "agents" ? <AgentsView onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />

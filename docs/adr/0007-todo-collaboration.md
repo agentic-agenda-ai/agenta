@@ -1,10 +1,12 @@
 # Collaboration spaces
 
-Open **Collaboration spaces** in the desktop sidebar. Create or switch spaces, create space todos, and use **Members, groups, and agents** to invite people and manage groups. Enter the recipient's display name and copy a one-time invitation. The recipient opens the link and chooses **Accept invitation**. They can return to the same space URL in the same browser.
+Open a space directly by name in the desktop sidebar. **New space** creates and opens a space. Use **New Todo** inside the space to create shared work and **Ready for review** to find submissions. The title bar's **Personal quick capture** and its keyboard shortcut create personal work.
 
-The desktop and member workbench show the same space todos from the Hub. Members can create and update todos, submit results for review, and request changes or complete another member's submission. Use **Refresh** to load changes from another participant. A stale update requires refreshing before retrying. Personal todos stay in the desktop's regular Todo views.
+Under **Manage space → Members**, enter the recipient's display name and copy a one-time invitation. The recipient opens the link and chooses **Accept invitation**. They can return to the same space URL in the same browser.
 
-A member can copy an **Agent connection invite** and redeem it from their own Agenta Agent settings. Once connected, the space owner can add the Agent to a space group. Members can dispatch a todo to an online Agent in its group. Execution and execution approvals stay on the machine running that Agent. Space group management and member revocation stay with the space owner.
+The desktop and member workbench show the same space todos from the Hub. Members can create and update todos, submit results for review, request changes, or accept another member's submission. The desktop checks for updates while the active space’s Todo list is visible. **Refresh** is available on demand. If a newer version arrives during an edit, the desktop keeps the draft and prompts before refreshing the editor with the newer version.
+
+On the Hub's desktop, open **Manage space → Team agents → Connect my agent** and choose a local Agent and its working directory. To connect an Agent on another device, the member can copy an **Agent connection invite** and redeem it in their own Agenta Agent settings. The space owner can add a connected Agent to a space group. Dispatch offers online Agents authorized for the selected group and starts only after an explicit click. The latest Todo execution record shows local controls when the assigned Agent runs on this desktop. Execution, start confirmation, and result confirmation stay with the Agent's device. The owner manages groups and can revoke member access.
 
 ## Access from another device
 

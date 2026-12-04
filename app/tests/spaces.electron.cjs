@@ -14,25 +14,23 @@ app.setPath("userData", join(profile, "electron"));
 app.commandLine.appendSwitch("lang", "zh-CN");
 app.on("window-all-closed", () => {});
 
-let daemon, origin, token;
+let daemon, origin, port, token;
 const windows = [];
 const page = (window, fn, ...args) => window.webContents.executeJavaScript(
   `(${fn})(...${JSON.stringify(args)})`,
 );
 
 async function start() {
-  const env = { ...process.env, AGENTA_HOME: home, AGENTA_HOST: "127.0.0.1", AGENTA_PORT: "0" };
+  const env = { ...process.env, AGENTA_HOME: home, AGENTA_HOST: "127.0.0.1", AGENTA_PORT: String(port ?? 0) };
   delete env.AGENTA_COLLABORATION_BASE;
   daemon = spawn(process.env.AGENTA_AGENTAD_BIN || join(root, "target/debug/agentad"), { env });
   daemon.stderr.resume();
   const lines = createInterface({ input: daemon.stdout });
   for await (const line of lines) {
     if (!line.startsWith("AGENTAD_READY ")) continue;
-    const { port } = JSON.parse(line.slice("AGENTAD_READY ".length));
+    ({ port } = JSON.parse(line.slice("AGENTAD_READY ".length)));
     token = readFileSync(join(home, "auth.token"), "utf8").trim();
     origin = `http://127.0.0.1:${port}`;
-    ipcMain.handle("agenta:port", () => port);
-    ipcMain.handle("agenta:token", () => token);
     return;
   }
   throw new Error("Space Hub did not start");
@@ -106,8 +104,10 @@ async function clipboardFixture(window) {
 
 async function run() {
   app.dock?.hide();
+  ipcMain.handle("agenta:port", () => port);
+  ipcMain.handle("agenta:token", () => token);
   await start();
-  await rpc("app.completeOnboarding", { runtime: "fake", model: "fake-smart", effort: "medium", agentName: "Fake" });
+  const onboarding = await rpc("app.completeOnboarding", { runtime: "fake", model: "fake-smart", effort: "medium", agentName: "Fake" });
   const personal = await rpc("todo.create", { title: "Personal fixture", doneWhen: "Ordinary criteria", status: "ready" });
   const personalSession = await rpc("session.create", { todoId: personal.id, initialPrompt: "Do the fixture task" });
 
@@ -164,6 +164,7 @@ async function run() {
   await ownerTodo("Shared fixture");
   await find(owner, ".space-dispatch", "接入团队 Agent 后即可派工");
   await ownerButton("接入 Agent");
+  await find(owner, '.space-management [data-section="agents"]', "接入我的 Agent");
   await find(owner, '.space-management [data-section="agents"]', "复制 Agent 接入邀请");
   await ownerTodos();
   await manage();
@@ -196,6 +197,14 @@ async function run() {
   }
   await guest.loadURL(origin + invitation.pathname);
   await find(guest, "#identity", "Alex · 成员");
+
+  const invitedMember = (await rpc("space.get", { spaceId: space.id })).members.find((member) => member.name === "Alex");
+  await ownerButton("刷新");
+  await find(owner, ".space-detail select[name=assignee]", "Alex", "input");
+  await input(owner, ".space-detail select[name=assignee]", invitedMember.id);
+  await click(owner, ".space-todo-actions button", "保存");
+  await find(owner, ".space-todo-heading .settings-row-meta", "Alex");
+  await click(guest, "#refresh");
 
   await input(owner, ".space-detail input[name=title]", "Unsaved owner draft");
   await manage();
@@ -317,15 +326,60 @@ async function run() {
   await find(owner, ".toast", "已标记完成");
   assert.equal((await rpc("todo.list")).find((todo) => todo.id === personal.id).status, "done");
   console.log("PASS: member revocation clears browser access and regular personal Todo acceptance still works");
+
+  await spaceLink("Other");
+  await ownerTodo("Other space fixture");
+  await input(owner, ".space-detail input[name=title]", "Draft across reconnect");
+  await stop();
+  await find(owner, ".space-sidebar-status", "连接恢复后可用");
+  const previousToken = token;
+  await start();
+  assert.notEqual(token, previousToken);
+  await find(owner, "button[aria-label='刷新空间列表']", "", "input");
+  await assertScope("Other", "Shared fixture");
+  assert.equal(await page(owner, () => document.querySelector(".space-detail input[name=title]").value), "Draft across reconnect");
+  await click(owner, "button[aria-label='刷新空间列表']");
+  await find(owner, "button[aria-label='刷新空间列表']", "", "input");
+  await spaceLink("Design");
+  await spaceLink("Other");
+  await ownerTodo("Other space fixture");
+
+  await ownerButton("接入 Agent");
+  await ownerButton("接入我的 Agent");
+  await find(owner, ".modal h2", "接入我的 Agent");
+  await input(owner, ".modal select:first-of-type", onboarding.agents[0].id);
+  await input(owner, ".modal select:nth-of-type(2)", "scratch");
+  await click(owner, ".modal button", "接入协作空间");
+  await find(owner, '.space-management [data-section="agents"] .space-row', "Fake");
+  assert.ok(!(await ownerState()).agents.some((agent) => agent.active && agent.name === "Fake"));
+  await ownerTodos();
+  await ownerButton("管理小组");
+  await input(owner, "input[aria-label='小组名称']", "Local team");
+  await ownerButton("新建小组");
+  await find(owner, ".space-group strong", "Local team");
+  await click(owner, ".space-group input[type=checkbox]");
+  await ownerButton("保存小组成员");
+  await ownerTodos();
+  await find(owner, '.space-dispatch select[aria-label="Agent"] option:checked', "Fake");
+  await ownerButton("指派执行");
+  await find(owner, ".space-detail .space-group button", "确认在本机开工", "input");
+  await ownerButton("拒绝任务");
+  await find(owner, ".space-detail .space-group", "执行失败");
+  console.log("PASS: local reconnect preserves the space draft; local Agent connects in the selected space and receives its run inline");
+
 }
 
-async function finish(code) {
-  for (const window of windows) window.destroy();
+async function stop() {
   if (daemon && daemon.exitCode === null && daemon.signalCode === null) {
     const exited = once(daemon, "exit");
     daemon.kill("SIGTERM");
     await exited;
   }
+}
+
+async function finish(code) {
+  for (const window of windows) window.destroy();
+  await stop();
   rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   app.exit(code);
 }

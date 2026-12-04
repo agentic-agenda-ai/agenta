@@ -79,6 +79,10 @@
   padding-top: 16px;
 }
 .space-management-fields > button { justify-self: start; }
+.space-agent-actions > button:first-child:not(.space-agent-invite) {
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
 .space-management-fields section + section, .spaces-view .space-dispatch {
   border-top: 1px solid var(--border);
   padding-top: 14px;
