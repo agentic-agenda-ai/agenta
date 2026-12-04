@@ -1,4 +1,4 @@
-//! The weekly review: an always-on run the person did not ask for.
+//! The weekly review runs automatically when enabled in settings.
 //!
 //! Every Monday morning the daemon writes down what actually moved in the last
 //! week and opens a conversation about it. The facts are computed here, not by
