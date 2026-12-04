@@ -17,6 +17,10 @@ const transports = new Map();
 const hosts = new Map();
 const shells = new Set();
 const ssh = require("../electron/ssh-environment.cjs");
+const readFixtureToken = `while IFS= read -r request; do
+  /usr/bin/head -c 33 "$AGENTA_TEST_TOKEN_FILE" 2>/dev/null
+  printf '\\n'
+done`;
 
 // Substitute the OpenSSH process and its loopback forward. Production Electron
 // IPC, webRequest auth, preload, renderer, IndexedDB and agentad stay in the test.
@@ -27,9 +31,9 @@ ssh.createEnvironment = (_connect, publish) => createEnvironment((target, signal
   if (login.disconnected) throw new Error("sshFailed");
   let child;
   return ssh.connectSsh(target, signal, {
-    spawnSsh(args) {
-      child = spawn("/bin/sh", ["-c", args.at(-1)], {
-        env: { HOME: login.home, PATH: "/usr/bin:/bin" },
+    spawnSsh() {
+      child = spawn("/bin/sh", ["-c", readFixtureToken], {
+        env: { AGENTA_TEST_TOKEN_FILE: login.tokenFile },
         stdio: ["pipe", "pipe", "ignore"],
       });
       shells.add(child);
@@ -60,11 +64,13 @@ ssh.createEnvironment = (_connect, publish) => createEnvironment((target, signal
 }, publish, [800, 1600, 3200]);
 
 async function startDaemon(name, port = 0) {
-  const home = join(root, name);
-  const data = join(home, ".agenta");
-  const child = spawn(binary, [], {
+  const data = join(root, name);
+  const tokenFile = join(data, "auth.token");
+  const child = spawn(binary, ["--home", data, "--port", String(port)], {
     env: {
-      HOME: home, PATH: "/usr/bin:/bin", AGENTA_HOME: data, AGENTA_PORT: String(port),
+      PATH: "/usr/bin:/bin",
+      CODEX_HOME: join(data, "codex"),
+      AGENTA_DSH_HOME: join(data, "dsh"),
       AGENTA_CODEX_BIN: "/usr/bin/false", AGENTA_DSH_BIN: "/usr/bin/false",
       AGENTA_ANTIGRAVITY_ACP_CMD: "/usr/bin/false",
     },
@@ -82,7 +88,7 @@ async function startDaemon(name, port = 0) {
     });
   });
   const actualPort = await Promise.race([ready, exited.then((result) => { throw new Error(`agentad exited ${result}`); })]);
-  const token = fs.readFileSync(join(data, "auth.token"), "utf8").trim();
+  const token = fs.readFileSync(tokenFile, "utf8").trim();
   const rpc = async (method, params = {}) => {
     const response = await fetch(`http://127.0.0.1:${actualPort}/rpc`, {
       method: "POST",
@@ -94,7 +100,7 @@ async function startDaemon(name, port = 0) {
     return result.result;
   };
   return {
-    home, data, token, port: actualPort, rpc,
+    data, tokenFile, token, port: actualPort, rpc,
     async stop() { child.kill("SIGKILL"); await exited; },
   };
 }
@@ -193,8 +199,8 @@ async function scenario() {
   const local = await startDaemon("local");
   let a = await startDaemon("a");
   const b = await startDaemon("b");
-  hosts.set("fixture-a", { home: a.home });
-  hosts.set("fixture-b", { home: b.home });
+  hosts.set("fixture-a", { tokenFile: a.tokenFile });
+  hosts.set("fixture-b", { tokenFile: b.tokenFile });
   const { session, queued } = await seedConversation(a);
   await onboard(local, "Fixture local");
   await onboard(b, "Fixture B");
@@ -297,14 +303,14 @@ async function scenario() {
 
   await a.stop();
   const wrong = await startDaemon("wrong", port);
-  hosts.get("fixture-a").home = wrong.home;
+  hosts.get("fixture-a").tokenFile = wrong.tokenFile;
   transports.get("fixture-a").kill();
   await waitFor(window, "environment mismatch reported without switching",
     `document.querySelector(".environment-status")?.textContent.includes("环境标识已变化") && ${draftVisible}`);
   assert.equal(await page(window, () => window.agenta.remoteId), identity);
   await wrong.stop();
   a = await startDaemon("a", port);
-  hosts.get("fixture-a").home = a.home;
+  hosts.get("fixture-a").tokenFile = a.tokenFile;
   await page(window, () => [...document.querySelectorAll(".environment-bar button")]
     .find((button) => button.textContent.trim() === "立即重试").click());
   await waitFor(window, "one-click retry returns to A", `${online} && ${draftVisible}`);
