@@ -226,7 +226,16 @@ impl WorktreeManager {
         session: &Session,
         workspace: &Workspace,
         todo: Option<&Todo>,
+        local_only: bool,
     ) -> Result<SessionFinishResult> {
+        use agenta_protocol::SessionStatus;
+        if matches!(
+            session.status,
+            SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
+        ) || session.pending_approval.is_some()
+        {
+            return Err(anyhow!("当前回合结束后可用"));
+        }
         if workspace.kind != WorkspaceKind::Repo {
             return Err(anyhow!("只有 git 仓库支持合并"));
         }
@@ -265,7 +274,7 @@ impl WorktreeManager {
             Some(remote) => Some(remote),
             None => remote_url(repo).await,
         };
-        if let Some(remote) = remote.filter(|remote| is_github_remote(remote)) {
+        if let Some(remote) = remote.filter(|remote| !local_only && is_github_remote(remote)) {
             return finish_github(cwd, &remote, &base, &branch, todo, commit).await;
         }
 
@@ -1008,7 +1017,7 @@ mod tests {
         );
 
         let result = manager
-            .finish(&session, &workspace, Some(&todo))
+            .finish(&session, &workspace, Some(&todo), false)
             .await
             .unwrap();
         assert!(!result.merged);
@@ -1025,6 +1034,15 @@ mod tests {
 
     #[tokio::test]
     async fn diff_and_merge_roundtrip() {
+        verify_merge(false).await;
+    }
+
+    #[tokio::test]
+    async fn github_local_only_merge() {
+        verify_merge(true).await;
+    }
+
+    async fn verify_merge(local_only: bool) {
         use agenta_protocol::{Effort, RuntimeKind, SessionStatus, Workspace, WorkspaceKind};
         use chrono::Utc;
 
@@ -1057,6 +1075,31 @@ mod tests {
             assert!(output.status.success(), "git {args:?} failed");
         }
 
+        if local_only {
+            git_ok(
+                &repo,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/repo.git",
+                ],
+            )
+            .await
+            .unwrap();
+            git_ok(
+                &repo,
+                &[
+                    "remote",
+                    "set-url",
+                    "--push",
+                    "origin",
+                    "file:///missing.git",
+                ],
+            )
+            .await
+            .unwrap();
+        }
         let workspace = Workspace {
             id: "workspace".to_string(),
             name: "repo".to_string(),
@@ -1123,6 +1166,7 @@ mod tests {
         };
 
         let diff = manager.diff(&session, Some(&workspace)).await.unwrap();
+        assert_eq!(diff.github, local_only);
         assert!(!diff.clean);
         assert!(diff.has_changes);
         assert_eq!(diff.ahead_commits, 0);
@@ -1142,13 +1186,29 @@ mod tests {
         assert!(diff.diff.contains("fixture.txt"));
         assert!(diff.diff.contains("+new"));
 
+        let mut running = session.clone();
+        running.status = SessionStatus::Running;
+        assert!(manager
+            .finish(&running, &workspace, Some(&todo), local_only)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("当前回合结束后可用"));
+        assert!(
+            !manager
+                .diff(&session, Some(&workspace))
+                .await
+                .unwrap()
+                .clean
+        );
+
         // Finishing commits the session even when a dirty base blocks the merge.
         let local_draft = repo.join("local-draft.txt");
         tokio::fs::write(&local_draft, "base checkout only\n")
             .await
             .unwrap();
         let error = manager
-            .finish(&session, &workspace, Some(&todo))
+            .finish(&session, &workspace, Some(&todo), local_only)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("主仓库有未提交改动"));
@@ -1165,7 +1225,7 @@ mod tests {
         assert!(!committed.diff.contains("README.md"));
 
         let result = manager
-            .finish(&session, &workspace, Some(&todo))
+            .finish(&session, &workspace, Some(&todo), local_only)
             .await
             .unwrap();
         assert!(result.merged);

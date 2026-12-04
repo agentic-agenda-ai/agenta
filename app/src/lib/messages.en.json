@@ -248,6 +248,7 @@
   "刚刚": "Just now",
   "创建": "Create",
   "创建 GitHub PR": "Create GitHub PR",
+  "仅本地合并到 {0}": "Merge locally into {0}",
   "创建 PR": "Create PR",
   "创建 Todo": "Create Todo",
   "创建中…": "Creating…",

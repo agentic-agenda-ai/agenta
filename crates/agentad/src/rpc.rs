@@ -63,6 +63,8 @@ pub async fn dispatch(
         | "todo.complete"
         | "todo.delete"
         | "session.promote"
+        | "session.finish"
+        | "session.cleanup"
         | "session.archive"
         | "session.send"
         | "session.interrupt"
@@ -761,7 +763,7 @@ pub async fn dispatch(
             };
             let result = state
                 .worktrees
-                .finish(&session, &workspace, todo.as_ref())
+                .finish(&session, &workspace, todo.as_ref(), params.local_only.unwrap_or(false))
                 .await
                 .map_err(internal)?;
             if result.mode == "pr" {

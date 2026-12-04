@@ -2084,6 +2084,8 @@ pub struct SessionDiff {
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionFinishParams {
     pub session_id: Id,
+    #[ts(optional)]
+    pub local_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

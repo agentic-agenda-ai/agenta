@@ -6,6 +6,7 @@ import type {
   ResolveActionParams,
   Session,
   SessionDiff,
+  SessionFinishParams,
   SessionFinishResult,
   Todo,
   TodoStatus,
@@ -128,7 +129,7 @@ export function TodoDetail({
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [diffNonce, setDiffNonce] = useState(0);
-  const [confirmMerge, setConfirmMerge] = useState(false);
+  const [confirmMerge, setConfirmMerge] = useState<"local" | "remote" | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [worktreeError, setWorktreeError] = useState<string>();
@@ -275,7 +276,7 @@ export function TodoDetail({
   }, [tab, displayedSessionId, displayedSession?.worktreePath, online, diffNonce, rpc]);
 
   useEffect(() => {
-    setConfirmMerge(false);
+    setConfirmMerge(null);
     setWorktreeError(undefined);
   }, [displayedSessionId]);
 
@@ -463,9 +464,9 @@ export function TodoDetail({
     setWorktreeError(undefined);
     try {
       const result = await rpc<SessionFinishResult>("session.finish", {
-        sessionId: displayedSessionId,
-      });
-      setConfirmMerge(false);
+        sessionId: displayedSessionId, localOnly: confirmMerge === "local",
+      } satisfies SessionFinishParams);
+      setConfirmMerge(null);
       setFinishResult(result);
       toast(
         result.message,
@@ -912,12 +913,18 @@ export function TodoDetail({
                       aria-describedby={changesBusy || !online ? "todo-worktree-hint" : undefined}
                       onClick={() => {
                         setWorktreeError(undefined);
-                        setConfirmMerge(true);
+                        setConfirmMerge(diff.github ? "remote" : "local");
                       }}>
                       {finishing ? t("处理中…") : diff.github ? t(diff.ghAvailable ? "创建 PR" : "推送分支")
                         : t("合并到 {0}", diff.baseBranch ?? "主分支")}
                     </button>
                   ) : null}
+                  {!readOnly && diff.github && (
+                    <button type="button" className="ghost-button" disabled={!diff.hasChanges || !canChangeWorktree}
+                      onClick={() => { setWorktreeError(undefined); setConfirmMerge("local"); }}>
+                      {t("仅本地合并到 {0}", diff.baseBranch ?? t("主分支"))}
+                    </button>
+                  )}
                   <button type="button" className="ghost-button" disabled={!online || finishing || cleaning}
                     onClick={() => setDiffNonce((value) => value + 1)}>{t("刷新")}</button>
                   {!readOnly ? (
@@ -960,22 +967,22 @@ export function TodoDetail({
       {confirmMerge && diff && !readOnly ? (
         <Modal
           title={
-            diff.github
+            confirmMerge === "remote"
               ? diff.ghAvailable
                 ? t("创建 GitHub PR")
                 : t("推送分支")
-              : t("合并到 {0}", diff.baseBranch ?? "主分支")
+              : t("仅本地合并到 {0}", diff.baseBranch ?? "主分支")
           }
-          onClose={() => setConfirmMerge(false)}
+          onClose={() => setConfirmMerge(null)}
           footer={
             <>
-              <button className="ghost-button" onClick={() => setConfirmMerge(false)}>
+              <button className="ghost-button" onClick={() => setConfirmMerge(null)}>
                 {t("取消")}
               </button>
               <button className="primary-button" disabled={!canChangeWorktree || !diff.hasChanges} onClick={() => void merge()}>
                 {finishing
                   ? t("处理中…")
-                  : diff.github
+                  : confirmMerge === "remote"
                     ? diff.ghAvailable
                       ? t("确认创建")
                       : t("确认推送")
@@ -986,7 +993,7 @@ export function TodoDetail({
         >
           <div style={{ lineHeight: 1.65 }}>
             {worktreeError ? <p className="todo-inline-error" role="alert">{worktreeError}</p> : null}
-            {diff.github ? (
+            {confirmMerge === "remote" ? (
               <>
                 {t("会把会话 worktree 里的改动提交到") + " "} <code>{diff.branch}</code>{t("，推送到")}{" "}
                 <code>origin</code>

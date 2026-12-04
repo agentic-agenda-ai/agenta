@@ -24,6 +24,7 @@ function installFixture() {
   const followupTodo = todo("today", "Today follow-up fixture", "in_progress");
   const origin = session("origin", "review", "Submitting conversation", "archived");
   const archivedSession = session("archived-session", "archive", "Archived Todo transcript", "waiting_input");
+  archivedSession.worktreePath = "/fixture/worktree";
   const submission = {
     id: "submission", todoId: reviewTodo.id, sessionId: origin.id, title: "Review the result",
     detail: "Delivered the test evidence", action: { kind: "todoComplete" }, status: "pending", createdAt: at,
@@ -68,6 +69,11 @@ function installFixture() {
       switch (method) {
         case "app.bootstrap": return reply(snapshot);
         case "delivery.due": return reply([]);
+        case "session.changeSources": return reply(null);
+        case "session.diff": return reply({ sessionId: archivedSession.id, path: archivedSession.worktreePath,
+          branch: "agenta/fixture", baseBranch: "main", remote: "git@github.com:example/repo.git",
+          github: true, ghAvailable: false, clean: true, hasChanges: true, aheadCommits: 1 });
+        case "session.finish": return reply({ mode: "merge", merged: true, pushed: false, message: "已合并到 main" });
         case "session.queue": return reply({ messages: [], sendingId: null, paused: false, error: null });
         case "session.events": {
           const session = snapshot.sessions.find((entry) => entry.id === params.sessionId);
@@ -180,6 +186,13 @@ async function run() {
     assert.equal(await page(() => Boolean(document.querySelector(".todo-detail-edit, .todo-new-session, .todo-session-body textarea"))), false);
     await click(".todo-heading-actions button", "恢复 Todo");
     await shows(".todo-detail-meta", "待开始");
+    await tab("变更");
+    await click(".todo-workflow-actions button", "仅本地合并到 main");
+    await click(".modal button", "确认合并");
+    await until(() => window.todoDetailFixture.calls.some((call) => call.method === "session.finish"));
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls.find((call) => call.method === "session.finish").params),
+      { sessionId: "archived-session", localOnly: true });
+    await click(".modal button", "关闭");
     await click(".side-item", "今日");
     await click(".todo-row", "Today follow-up fixture");
     await click(".detail-pane summary", "Check fixture");
