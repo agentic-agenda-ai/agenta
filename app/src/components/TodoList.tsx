@@ -19,6 +19,7 @@ const todayTitles: Record<TodayBucket, string> = {
   overdue: "已逾期",
   today: "今日到期",
   followup: "今日跟进",
+  missed_start: "错过计划开始",
   planned: "今日计划开始",
 };
 
@@ -64,7 +65,7 @@ export function TodoList({
   if (upcomingView) {
     groups = [{ id: "upcoming", label: t("未来事项"), items: todos }];
   } else if (agendaBuckets) {
-    groups = (["overdue", "today", "followup", "planned"] as const).map((bucket) => ({
+    groups = (["overdue", "today", "followup", "missed_start", "planned"] as const).map((bucket) => ({
       id: bucket, label: t(todayTitles[bucket]),
       items: todos.filter((todo) => agendaBuckets.get(todo.id)?.bucket === bucket),
     }));
@@ -143,10 +144,13 @@ export function TodoList({
                     </span>
                   ))}
                   {upcomingView && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
+                    : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
                     : time && entry?.bucket !== "overdue" ? <span>{clockTime(time)}</span>
                     : todo.dueAt ? <span title={dateTime(todo.dueAt)}>{dueLabel(todo.dueAt)}</span> : null}
-                  {todo.plannedStartAt && entry?.bucket !== "planned"
-                    ? <span title={dateTime(todo.plannedStartAt)}>{t("计划开始")} {dateTime(todo.plannedStartAt)}</span>
+                  {todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
+                    ? <span className={entry?.missedStart ? "chip orange" : undefined} title={dateTime(todo.plannedStartAt)}>
+                        {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
+                      </span>
                     : null}
                   <span className="avatar-stack" style={{ marginLeft: "auto" }}>
                     {lead ? <Avatar name={lead.name} color={lead.color} /> : null}

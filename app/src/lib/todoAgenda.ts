@@ -1,7 +1,7 @@
 import type { Routine, Todo } from "../protocol";
 
-export type TodayBucket = "overdue" | "today" | "followup" | "planned";
-export type TodayEntry = { bucket: TodayBucket; at: number };
+export type TodayBucket = "overdue" | "today" | "followup" | "missed_start" | "planned";
+export type TodayEntry = { bucket: TodayBucket; at: number; missedStart?: true };
 export type TodoSort = "priority" | "due" | "recent";
 
 const priorities: Record<Todo["priority"], number> = { urgent: 0, high: 1, medium: 2, low: 3 };
@@ -43,10 +43,18 @@ function agendaEntries(todos: Todo[], routines: Routine[], now: Date, upcoming: 
       if (planned >= end) candidates.push({ bucket: "planned", at: planned });
       const first = candidates.sort((a, b) => a.at - b.at)[0];
       if (first) result.set(todo.id, first);
-    } else if (deadline <= now.getTime()) result.set(todo.id, { bucket: "overdue", at: deadline });
-    else if (deadline < end) result.set(todo.id, { bucket: "today", at: deadline });
-    else if (followup !== undefined) result.set(todo.id, { bucket: "followup", at: followup });
-    else if (planned >= start && planned < end) result.set(todo.id, { bucket: "planned", at: planned });
+      continue;
+    }
+    const missedStart = planned < start && (todo.status === "ready" || todo.status === "unscheduled");
+    let entry: TodayEntry;
+    if (deadline <= now.getTime()) entry = { bucket: "overdue", at: deadline };
+    else if (deadline < end) entry = { bucket: "today", at: deadline };
+    else if (followup !== undefined) entry = { bucket: "followup", at: followup };
+    else if (missedStart) entry = { bucket: "missed_start", at: planned };
+    else if (planned >= start && planned < end) entry = { bucket: "planned", at: planned };
+    else continue;
+    if (missedStart && entry.bucket !== "missed_start") entry.missedStart = true;
+    result.set(todo.id, entry);
   }
   return result;
 }

@@ -1170,6 +1170,7 @@
   "未来事项": "Upcoming items",
   "计划开始": "Planned start",
   "今日计划开始": "Planned for today",
+  "错过计划开始": "Missed planned start",
   "今天没有安排、到期或跟进事项": "Nothing planned, due, or scheduled for follow-up today",
   "接下来没有安排、到期或跟进事项": "No upcoming starts, deadlines, or follow-ups",
   "前置 Todo": "Prerequisites",

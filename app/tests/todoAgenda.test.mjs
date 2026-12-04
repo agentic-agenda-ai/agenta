@@ -50,13 +50,49 @@ test("Today includes planned starts on the local day without treating them as de
   const entries = todayTodos([
     todo("start", { plannedStartAt: early, dueAt: tomorrow }),
     todo("future", { plannedStartAt: tomorrow }),
-    todo("previous", { plannedStartAt: new Date(2026, 11, 3).toISOString() }),
+    todo("previous", { status: "in_progress", plannedStartAt: new Date(2026, 11, 3).toISOString() }),
     todo("complete", { status: "done", plannedStartAt: early }),
     todo("both", { plannedStartAt: early, dueAt: later }),
   ], [], now);
   assert.deepEqual([...entries], [
     ["start", { bucket: "planned", at: Date.parse(early) }],
     ["both", { bucket: "today", at: Date.parse(later) }],
+  ]);
+});
+
+test("Today carries forward missed starts for Todos still waiting to begin", () => {
+  const yesterday = new Date(2026, 11, 3, 9).toISOString();
+  const missed = Date.parse(yesterday);
+  const todos = [
+    todo("ready", { plannedStartAt: yesterday }),
+    todo("unscheduled", { status: "unscheduled", plannedStartAt: yesterday }),
+    ...["in_progress", "blocked", "needs_me", "done", "archived"].map((status) =>
+      todo(status, { status, plannedStartAt: yesterday })),
+  ];
+  const expected = [
+    ["ready", { bucket: "missed_start", at: missed }],
+    ["unscheduled", { bucket: "missed_start", at: missed }],
+  ];
+  assert.deepEqual([...todayTodos(todos, [], now)], expected);
+  assert.deepEqual([...todayTodos(todos, [], new Date(2026, 11, 7, 13))], expected);
+});
+
+test("Today shows a missed start once, with deadline and follow-up buckets taking priority", () => {
+  const yesterday = new Date(2026, 11, 3, 9).toISOString();
+  const entries = todayTodos([
+    todo("overdue", { plannedStartAt: yesterday, dueAt: early }),
+    todo("due", { plannedStartAt: yesterday, dueAt: later }),
+    todo("followup", { plannedStartAt: yesterday, dueAt: tomorrow }),
+  ], [
+    { todoId: "overdue", enabled: true, nextRunAt: later },
+    { todoId: "due", enabled: true, nextRunAt: early },
+    { todoId: "followup", enabled: true, nextRunAt: early },
+    { todoId: "followup", enabled: true, nextRunAt: later },
+  ], now);
+  assert.deepEqual([...entries], [
+    ["overdue", { bucket: "overdue", at: Date.parse(early), missedStart: true }],
+    ["due", { bucket: "today", at: Date.parse(later), missedStart: true }],
+    ["followup", { bucket: "followup", at: Date.parse(early), missedStart: true }],
   ]);
 });
 
