@@ -212,6 +212,7 @@ export function TodoDetail({
   const pending = readOnly ? undefined : displayedSession?.pendingApproval;
   const nextStepText = closed ? undefined
     : nextStep?.kind === "followup" ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
+    : nextStep?.kind === "running" ? t(nextStep.label ?? todoStepLabel.running)
     : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
   const nextStepHint = nextStep?.kind === "followup" ? nextStep.prompt
     : nextStep?.kind === "attention" ? nextStep.reason ?? undefined

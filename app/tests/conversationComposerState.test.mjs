@@ -41,3 +41,11 @@ test("transcripts without turn IDs still use the latest completion as a boundary
   assert.equal(findPendingQuestion([legacy, completed()], legacySession), undefined);
   assert.equal(findPendingQuestion([active, completed()], session), undefined);
 });
+
+test("after a stop, a fresh message can continue ahead of the explicitly paused queue", () => {
+  const paused = { ...queued, paused: true };
+  assert.equal(shouldQueueFollowup(false, paused, "interrupted"), false);
+  assert.equal(shouldQueueFollowup(true, paused, "interrupted"), true);
+  assert.equal(shouldQueueFollowup(false, { ...paused, sendingId: "queued" }, "interrupted"), true);
+  assert.equal(shouldQueueFollowup(false, paused, "waiting_input"), true);
+});

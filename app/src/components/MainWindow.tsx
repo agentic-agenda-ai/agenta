@@ -8,6 +8,7 @@ import { inboxSection } from "../lib/inbox";
 import { useDesktopNotifications } from "../lib/notifications";
 import { emptyTodoFilters, filterTodos, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
 import { todoAttention, todoNextSteps } from "../lib/todoLifecycle";
+import { conversationRunningLabel } from "../lib/conversationRecovery";
 import { sortTodos, todayTodos, upcomingTodos, todoSearchTerms, type TodoSort } from "../lib/todoAgenda";
 import { Sidebar } from "./Sidebar";
 import { TodoFilters } from "./TodoFilters";
@@ -131,7 +132,7 @@ function ConversationList({
 }
 
 export function MainWindow() {
-  const { bootstrap, connection, rpc, refresh, toast } = useApp();
+  const { bootstrap, connection, eventsBySession, rpc, refresh, toast } = useApp();
   const [view, setView] = useState<View>("needs_me");
   const viewBeforeSettings = useRef<View>("needs_me");
   const [layout, setLayout] = useState<Layout>(() => readChoice(layoutStorageKey, ["list", "quadrant", "board"], "list"));
@@ -169,7 +170,8 @@ export function MainWindow() {
     const allTodos = storedTodos.filter((todo) => todo.status !== "archived");
     const archivedTodos = storedTodos.filter((todo) => todo.status === "archived");
     const nextSteps = todoNextSteps(allTodos, activeSessions, pendingByTodo,
-      bootstrap?.pendingActions ?? [], bootstrap?.routines ?? []);
+      bootstrap?.pendingActions ?? [], bootstrap?.routines ?? [],
+      (session) => conversationRunningLabel(session, eventsBySession[session.id], connection === "online"));
     const closureBlocks = new Map<string, string>();
     for (const session of activeSessions) {
       if (session.todoId && isRunning(session)) closureBlocks.set(session.todoId, "当前回合结束后可用");
@@ -181,7 +183,7 @@ export function MainWindow() {
     const needsMeTodos = allTodos.filter((todo) => todoAttention(nextSteps.get(todo.id)));
     const inboxCount = (bootstrap?.inbox ?? []).filter((item) => inboxSection(item) === "pending").length;
     return { allTodos, archivedTodos, needsMeTodos, nextSteps, closureBlocks, activeSessions, standaloneApprovals, inboxCount };
-  }, [bootstrap]);
+  }, [bootstrap, eventsBySession, connection]);
   const workspaceShortcutId = selectedScope?.kind === "workspace" ? selectedScope.id : undefined;
   const workspaceScope = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceShortcutId);
   const workspaceScopeId = workspaceShortcutId === temporaryWorkspaceId ? temporaryWorkspaceId : workspaceScope?.id;

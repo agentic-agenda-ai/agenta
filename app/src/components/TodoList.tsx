@@ -104,7 +104,8 @@ export function TodoList({
               ? needsMeView ? step.title : t("{0} · {1}", t(todoStepLabel[step.kind]), step.title)
               : step?.kind === "attention" ? step.reason ?? t(todoStepLabel.attention)
               : step?.kind === "followup" && entry?.bucket !== "followup" ? t("下次跟进 · {0}", dateTime(step.at, step.timezone))
-              : step?.kind === "continue" || step?.kind === "running" ? t(todoStepLabel[step.kind])
+              : step?.kind === "running" ? t(step.label ?? todoStepLabel.running)
+              : step?.kind === "continue" ? t(todoStepLabel.continue)
               : undefined;
             const groupInfo = bootstrap.groups.find((entry) => entry.id === todo.groupId);
             const lead = bootstrap.agents.find((agent) => agent.id === groupInfo?.leadAgentId);

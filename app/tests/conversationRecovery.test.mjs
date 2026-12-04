@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { conversationRecovery, conversationRunningLabel } from "../src/lib/conversationRecovery.ts";
+import { todoNextSteps } from "../src/lib/todoLifecycle.ts";
+
+const session = { id: "session", todoId: "todo", status: "running", turnId: "active" };
+const event = (kind, data, text) => ({ sessionId: session.id, kind, data, text });
+const start = event("turn_started", { turn: { id: "active" } });
+const retry = event("error", { turnId: "active", willRetry: true, modelConnectionLost: true }, "Reconnecting... 1/5");
+const stop = event("notice", { turnId: "active", interruptRequested: true });
+const completion = event("turn_completed", { turn: { id: "active" } });
+const events = [start, retry];
+const interrupted = { ...session, status: "interrupted", turnId: null };
+
+test("the Todo reports model retry only while the daemon is connected", () => {
+  const todos = [{ id: "todo", status: "in_progress" }];
+  const step = (connected, history) => todoNextSteps(todos, [session], new Map(), [], [],
+    (entry) => conversationRunningLabel(entry, history, connected)).get("todo");
+  assert.equal(step(true, events).label, "模型正在重连…");
+  assert.equal(step(false, events).label, "与 Agenta 守护进程断开");
+  assert.equal(step(true, [...events, stop]).label, "正在停止…");
+  assert.equal(step(true, [start, event("error", null, retry.text)]).label, undefined);
+  const quotaRetry = event("error", { turnId: "active", willRetry: true }, "Rate limit");
+  assert.equal(step(true, [start, quotaRetry]).label, "模型请求正在重试…");
+});
+
+test("model output clears live reconnect status and a new turn ignores stale errors", () => {
+  assert.deepEqual(conversationRecovery(session, events), { kind: "reconnecting", detail: retry.text });
+  assert.equal(conversationRecovery(session, [...events, event("assistant_delta")]), undefined);
+  assert.equal(conversationRecovery(session, [...events, completion]), undefined);
+  const fresh = { ...session, turnId: "fresh" };
+  const freshStart = event("turn_started", { turn: { id: "fresh" } });
+  assert.equal(conversationRecovery(fresh, [...events, completion, freshStart, retry]), undefined);
+});
+
+test("stop waits for the turn outcome and retains that turn's reason after interruption", () => {
+  assert.equal(conversationRecovery(session, [...events, stop, completion]).kind, "stopping");
+  assert.deepEqual(conversationRecovery(interrupted, [...events, stop, completion]), {
+    kind: "stopped", detail: retry.text,
+  });
+  const refused = event("error", { turnId: "active", interruptRequested: false });
+  assert.equal(conversationRecovery(session, [...events, stop, refused]).kind, "reconnecting");
+  const restart = event("notice", { interruption: "daemonRestart", turnId: "active" });
+  assert.deepEqual(conversationRecovery(interrupted, [...events, stop, restart]), {
+    kind: "restart", detail: retry.text,
+  });
+  const freshStartupRestart = event("notice", { interruption: "daemonRestart", turnId: null });
+  assert.deepEqual(conversationRecovery(interrupted, [...events, completion, freshStartupRestart]), {
+    kind: "restart", detail: undefined,
+  });
+});

@@ -172,6 +172,19 @@ impl CodexClient {
             && self.pending_questions.is_empty()
     }
 
+    fn event_turn_id<'a>(&'a self, native_id: &'a str) -> &'a str {
+        if self.turn_id.as_deref() == Some(native_id) {
+            if let Some(review_id) = self
+                .native_turn
+                .as_ref()
+                .and_then(|turn| turn.review_turn_id.as_deref())
+            {
+                return review_id;
+            }
+        }
+        native_id
+    }
+
     fn new(stdin: tokio::process::ChildStdin) -> Self {
         Self {
             stdin,
@@ -440,10 +453,19 @@ impl CodexClient {
                 .as_ref()
                 .is_some_and(|(request_id, _)| *request_id == id)
             {
-                if message.get("error").is_none() {
-                    return Ok(());
+                if let Some(error) = message.get("error") {
+                    let (_, turn_id) = self.interrupting_turn.take().unwrap();
+                    let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
+                    event.text = Some(format!(
+                        "停止失败：{}",
+                        error.get("message").and_then(Value::as_str).unwrap_or("未知错误")
+                    ));
+                    event.data = Some(json!({"turnId": self.event_turn_id(&turn_id), "interruptRequested": false}));
+                    emit(tx, event);
                 }
-                self.interrupting_turn = None;
+                // A successful reply only acknowledges the request. The
+                // turn/completed notification supplies the actual outcome.
+                return Ok(());
             }
             if self.permission_requirements_read == Some(id) {
                 self.permission_requirements_read = None;
@@ -770,25 +792,33 @@ impl CodexClient {
                 emit(tx, event);
             }
             "error" => {
-                let text = params
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Codex 返回错误");
-                simple_event(tx, session_id, SessionEventKind::Error, text);
+                let error = &params["error"];
                 let turn_id = params.get("turnId").and_then(Value::as_str);
+                let will_retry = params.get("willRetry").and_then(Value::as_bool);
+                let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Error);
+                event.text = Some(
+                    error.get("message").and_then(Value::as_str)
+                        .unwrap_or("Codex 返回错误").to_owned(),
+                );
+                if let (Some(turn_id), Some(will_retry)) = (turn_id, will_retry) {
+                    let info = &error["codexErrorInfo"];
+                    let connection_lost = ["responseStreamDisconnected", "responseStreamConnectionFailed"]
+                        .iter()
+                        .any(|code| info.get(*code).is_some() || info.as_str() == Some(*code));
+                    event.data = Some(json!({
+                        "turnId": self.event_turn_id(turn_id),
+                        "willRetry": will_retry,
+                        "modelConnectionLost": connection_lost,
+                    }));
+                }
+                emit(tx, event);
                 if self
                     .turn_id
                     .as_deref()
                     .zip(turn_id)
                     .is_none_or(|(active, incoming)| active == incoming)
                 {
-                    if let Some(limit) = params.get("error").and_then(|error| {
-                        runtime_limit(
-                            error,
-                            turn_id,
-                            params.get("willRetry").and_then(Value::as_bool),
-                        )
-                    }) {
+                    if let Some(limit) = runtime_limit(error, turn_id, will_retry) {
                         self.publish_interaction_field(tx, session_id, "runtimeLimit", limit);
                     }
                 }
@@ -800,15 +830,9 @@ impl CodexClient {
                     .unwrap_or("警告");
                 simple_event(tx, session_id, SessionEventKind::Notice, text);
             }
-            "thread/status/changed" => {
-                let status = params
-                    .pointer("/status/type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if status == "active" {
-                    emit(tx, status_event(session_id, SessionStatus::Running));
-                }
-            }
+            // Thread activity includes wait states and can precede turn/started.
+            // Turn and approval events own the session status.
+            "thread/status/changed" => {}
             "serverRequest/resolved" => {
                 if let Some(request_id) = params.get("requestId") {
                     self.pending
@@ -1479,7 +1503,11 @@ impl CodexClient {
                         json!({"threadId": thread_id, "turnId": turn_id}),
                     )
                     .await?;
+                let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
+                event.text = Some("已请求停止当前回合".to_owned());
+                event.data = Some(json!({"turnId": self.event_turn_id(&turn_id), "interruptRequested": true}));
                 self.interrupting_turn = Some((request_id, turn_id));
+                emit(tx, event);
             }
             _ => {
                 simple_event(
@@ -2582,6 +2610,7 @@ mod composer_tests {
             )
             .await
             .unwrap();
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::Notice);
         let first = events.try_recv().unwrap();
         assert_eq!(first.kind, SessionEventKind::QuestionResolved);
         assert_eq!(
@@ -2698,6 +2727,48 @@ mod composer_tests {
             events.try_recv().unwrap().data.unwrap()["composer"],
             json!({"permissionMode": "never"})
         );
+    }
+
+    #[tokio::test]
+    async fn keeps_native_stream_disconnect_and_stop_scoped_to_the_turn() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".to_owned());
+        // Captured from Codex app-server against an SSE stream closed before response.completed.
+        client.handle_notification("error", json!({
+            "threadId": "thread", "turnId": "active", "willRetry": true,
+            "error": {
+                "message": "Reconnecting... 1/5",
+                "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": null}},
+                "additionalDetails": "stream disconnected before completion: stream closed before response.completed"
+            }
+        }), &tx, &ctx).await.unwrap();
+        let retry = events.try_recv().unwrap();
+        assert_eq!(retry.kind, SessionEventKind::Error);
+        assert_eq!(retry.text.as_deref(), Some("Reconnecting... 1/5"));
+        assert_eq!(retry.data.unwrap(), json!({
+            "turnId": "active", "willRetry": true, "modelConnectionLost": true
+        }));
+
+        client.interrupt(&tx, &ctx).await.unwrap();
+        assert_eq!(read_wire(&mut wire).await["method"], "turn/interrupt");
+        let stopping = events.try_recv().unwrap();
+        assert_eq!(stopping.kind, SessionEventKind::Notice);
+        assert_eq!(stopping.data.unwrap(), json!({"turnId": "active", "interruptRequested": true}));
+        client.handle_message(json!({"id": 1, "result": {}}), &tx, &ctx).await.unwrap();
+        assert!(!client.idle());
+        assert!(events.try_recv().is_err());
+        client.handle_notification("turn/completed", json!({
+            "threadId": "thread", "turn": {"id": "active", "status": "interrupted"}
+        }), &tx, &ctx).await.unwrap();
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::TurnCompleted);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("interrupted"));
+        assert!(client.idle());
+        client.handle_notification("thread/status/changed", json!({
+            "threadId": "thread", "status": {"type": "active", "activeFlags": []}
+        }), &tx, &ctx).await.unwrap();
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -3471,6 +3542,8 @@ mod composer_tests {
         let running = events.try_recv().unwrap();
         assert_eq!(running.status.as_deref(), Some("running"));
         assert_eq!(running.data.unwrap()["turnId"], Value::Null);
+        let stopping = events.try_recv().unwrap();
+        assert_eq!(stopping.data.unwrap()["turnId"], "review");
         let done = events.try_recv().unwrap();
         assert_eq!(done.status.as_deref(), Some("interrupted"));
         assert_eq!(done.data.unwrap()["turn"]["items"], json!([]));

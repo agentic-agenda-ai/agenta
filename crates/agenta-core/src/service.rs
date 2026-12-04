@@ -362,8 +362,11 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         let was_waiting_for_approval = session.status == SessionStatus::WaitingApproval;
         let lost_approval = session.pending_approval.take();
         session.status = SessionStatus::Interrupted;
-        session.turn_id = None;
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+        event.data = Some(serde_json::json!({
+            "turnId": session.turn_id.take(),
+            "interruption": "daemonRestart",
+        }));
         event.text = Some(
             "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。"
                 .to_string(),
@@ -1212,6 +1215,8 @@ mod tests {
         let events = store.list_events("active", None).await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, SessionEventKind::Notice);
+        assert_eq!(events[0].data.as_ref().unwrap()["turnId"], "active-turn");
+        assert_eq!(events[0].data.as_ref().unwrap()["interruption"], "daemonRestart");
         assert!(events[0].text.as_deref().unwrap().contains("不会重放"));
         let todo = store.get_todo("todo-1").await.unwrap().unwrap();
         assert_eq!(todo.status, TodoStatus::NeedsMe);

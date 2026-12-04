@@ -1,6 +1,7 @@
 import type { ConversationQueue, Session, SessionEvent } from "../protocol";
 
-export function shouldQueueFollowup(runtimeBusy: boolean, queue: ConversationQueue | undefined) {
+export function shouldQueueFollowup(runtimeBusy: boolean, queue: ConversationQueue | undefined, status?: Session["status"]) {
+  if (!runtimeBusy && status === "interrupted" && queue?.paused && !queue.sendingId) return false;
   return runtimeBusy || Boolean(queue?.sendingId || queue?.messages.length);
 }
 

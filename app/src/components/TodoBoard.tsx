@@ -41,6 +41,7 @@ function Card({
   const decision = todoAttention(nextStep);
   const nextLabel = nextStep?.kind === "followup"
     ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
+    : nextStep?.kind === "running" ? t(nextStep.label ?? todoStepLabel.running)
     : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
   const closeHint = layout === "board" && closureBlock ? t(closureBlock) : undefined;
 

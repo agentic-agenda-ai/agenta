@@ -4,7 +4,7 @@ export type TodoNextStep =
   | { kind: "approval"; title: string; sessionId?: string; actionId?: string }
   | { kind: "review"; title: string; actionId: string }
   | { kind: "attention"; reason: string | null }
-  | { kind: "running"; sessionId: string }
+  | { kind: "running"; sessionId: string; label?: string }
   | { kind: "followup"; at: string; timezone: string; prompt: string }
   | { kind: "continue" };
 
@@ -34,6 +34,7 @@ export function todoNextSteps(
   runtimeApprovals: ReadonlyMap<string, Session>,
   actions: PendingAction[],
   routines: Routine[],
+  runningLabel?: (session: Session) => string | undefined,
 ): Map<string, TodoNextStep> {
   const approvals = new Map<string, PendingAction>();
   const reviews = new Map<string, PendingAction>();
@@ -80,7 +81,8 @@ export function todoNextSteps(
     } else if (todo.status === "needs_me" || todo.status === "blocked") {
       steps.set(todo.id, { kind: "attention", reason: todo.needsMeReason });
     } else if (executing) {
-      steps.set(todo.id, { kind: "running", sessionId: executing.id });
+      const label = runningLabel?.(executing);
+      steps.set(todo.id, { kind: "running", sessionId: executing.id, ...(label ? { label } : {}) });
     } else if (scheduled) {
       steps.set(todo.id, { kind: "followup", at: scheduled.nextRunAt, timezone: scheduled.timezone, prompt: scheduled.prompt });
     } else if (todo.status === "in_progress") {
