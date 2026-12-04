@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import type { SetWorkspaceDefaultGroupParams, Workspace } from "../protocol";
 import { useApp } from "../state";
@@ -10,41 +10,56 @@ function workspaceKind(workspace: Workspace) {
 }
 
 export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: string }) {
-  const { bootstrap, rpc, refresh, toast } = useApp();
+  const { bootstrap, connection, rpc, refresh, toast } = useApp();
   const projectNavigation = bootstrap?.projects !== undefined;
   const workspaces = bootstrap?.workspaces ?? [];
   const [selectedId, setSelectedId] = useState(initialWorkspaceId);
   const [saving, setSaving] = useState(false);
+  const inFlight = useRef(false);
+  const online = connection === "online";
+  const canWrite = !saving && online;
   const selected = workspaces.find((workspace) => workspace.id === selectedId) ?? workspaces[0];
+  const linkedProjects = bootstrap?.projects?.filter((project) => project.workspaceId === selected?.id) ?? [];
   const groupId = selected?.defaultGroupId ?? "";
   const groups = (bootstrap?.groups ?? []).filter((group) =>
     group.allowedWorkspaceIds.length === 0 || (selected && group.allowedWorkspaceIds.includes(selected.id)),
   );
 
-  async function changeWorkspace<T>(method: string, params: unknown, message: string) {
+  async function changeWorkspace(action: () => Promise<void>) {
+    if (!canWrite || inFlight.current) return;
+    inFlight.current = true;
     setSaving(true);
     try {
-      const result = await rpc<T>(method, params);
-      await refresh();
-      toast(message, "success");
-      return result;
+      await action();
     } catch {
-      // The RPC surfaces the error.
+      // The RPC surfaces write errors.
     } finally {
+      inFlight.current = false;
       setSaving(false);
     }
   }
 
-  async function addWorkspace() {
-    const directory = await window.agenta?.pickDirectory?.();
-    if (!directory) return;
-    const workspace = await changeWorkspace<Workspace>("workspace.add", { path: directory, name: null }, t("工作区已添加"));
-    if (workspace) setSelectedId(workspace.id);
+  async function writeWorkspace<T>(method: string, params: unknown, message: string) {
+    const result = await rpc<T>(method, params);
+    toast(message, "success");
+    void refresh().catch(() => {});
+    return result;
+  }
+
+  function addWorkspace() {
+    return changeWorkspace(async () => {
+      const directory = await window.agenta?.pickDirectory?.();
+      if (!directory) return;
+      const workspace = await writeWorkspace<Workspace>("workspace.add", { path: directory, name: null }, t("工作区已添加"));
+      setSelectedId(workspace.id);
+    });
   }
 
   function setDefaultGroup(workspaceId: string, nextGroupId: string) {
     const params: SetWorkspaceDefaultGroupParams = { workspaceId, groupId: nextGroupId || null };
-    return changeWorkspace("workspace.setDefaultGroup", params, t("工作区默认小组已保存"));
+    return changeWorkspace(async () => {
+      await writeWorkspace("workspace.setDefaultGroup", params, t("工作区默认小组已保存"));
+    });
   }
 
   async function removeWorkspace(workspace: Workspace) {
@@ -52,8 +67,15 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
       toast(t("这个工作区还有未归档会话，先归档后再移除"), "error");
       return;
     }
-    if (!window.confirm(t("移除工作区「{0}」？归档会话的 worktree 会一并清理，未归档会话需要先归档。", workspace.name))) return;
-    await changeWorkspace("workspace.remove", { id: workspace.id }, t("工作区已移除"));
+    const warning = t("移除工作区「{0}」？归档会话的 worktree 会一并清理，未归档会话需要先归档。", workspace.name);
+    const impact = linkedProjects.length ? t("以下项目会失去此执行目录：{0}", linkedProjects.map((project) => project.name).join(", ")) : "";
+    if (!window.confirm(impact ? warning + "\n\n" + impact : warning)) return;
+    const index = workspaces.findIndex((entry) => entry.id === workspace.id);
+    await changeWorkspace(async () => {
+      await writeWorkspace("workspace.remove", { id: workspace.id }, t("工作区已移除"));
+      setSelectedId((current) => current && current !== workspace.id ? current
+        : (workspaces[index + 1] ?? workspaces[index - 1])?.id);
+    });
   }
 
   return (
@@ -61,16 +83,17 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
       title={t(projectNavigation ? "执行目录" : "工作区")}
       subtitle={t("管理 Git 仓库和普通目录。")}
       action={window.agenta?.pickDirectory && (
-        <button className="primary-button" type="button" disabled={saving} onClick={() => void addWorkspace()}>{t(projectNavigation ? "添加执行目录" : "＋ 添加工作区")}</button>
+        <button className="primary-button" type="button" disabled={!canWrite} onClick={() => void addWorkspace()}>{t(projectNavigation ? "添加执行目录" : "＋ 添加工作区")}</button>
       )}
     >
+      {!online ? <p className="settings-row-meta" role="status">{t("连接恢复后可修改执行目录。")}</p> : null}
       {selected ? (
         <SettingsEntityPanel
           listLabel={t(projectNavigation ? "执行目录列表" : "工作区列表")}
           items={workspaces.map((workspace) => ({
             id: workspace.id,
             name: workspace.name,
-            subtitle: workspaceKind(workspace),
+            subtitle: workspace.path,
             icon: <span className="side-icon" data-icon="folder" />,
           }))}
           selectedId={selected.id}
@@ -80,12 +103,16 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
           action={window.agenta?.openPath ? (
             <button className="ghost-button" type="button" onClick={() => void window.agenta?.openPath?.(selected.path)}>{t("打开目录")}</button>
           ) : null}
-          footer={<button className="settings-entity-delete" type="button" disabled={saving} onClick={() => void removeWorkspace(selected)}>{t(projectNavigation ? "移除执行目录" : "移除工作区")}</button>}
+          footer={<button className="settings-entity-delete" type="button" disabled={!canWrite} onClick={() => void removeWorkspace(selected)}>{t(projectNavigation ? "移除执行目录" : "移除工作区")}</button>}
         >
           <div className="settings-entity-block">
             <dl className="settings-data">
               <dt>{t("路径")}</dt>
               <dd><code>{selected.path}</code></dd>
+              {linkedProjects.length ? <>
+                <dt>{t("关联项目")}</dt>
+                <dd>{linkedProjects.map((project) => project.name).join(", ")}</dd>
+              </> : null}
               {selected.defaultBranch ? <><dt>{t("分支")}</dt><dd>{selected.defaultBranch}</dd></> : null}
               {selected.gitRemote ? <><dt>{t("Git 远端")}</dt><dd>{selected.gitRemote}</dd></> : null}
             </dl>
@@ -99,7 +126,7 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
               id="workspace-default-group"
               aria-describedby="workspace-default-group-help"
               value={groupId}
-              disabled={saving}
+              disabled={!canWrite}
               options={[
                 { value: "", label: t("未设置") },
                 ...(groupId && !groups.some((group) => group.id === groupId)

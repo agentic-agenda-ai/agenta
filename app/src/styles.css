@@ -673,6 +673,11 @@ select {
   margin-top: 3px;
 }
 
+.project-list-context {
+  align-items: baseline;
+  gap: 8px;
+}
+
 .list-context-link {
   min-width: 0;
   padding: 0;
@@ -682,7 +687,21 @@ select {
   white-space: nowrap;
 }
 
-.list-context-link:hover {
+.project-list-context > .list-context-link:first-child {
+  flex: none;
+}
+
+.project-directory-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.personal-project-form .settings-row-meta {
+  overflow-wrap: anywhere;
+}
+
+.list-context-link:is(:hover, :focus-visible) {
   color: var(--text-accent);
   text-decoration: underline;
 }
