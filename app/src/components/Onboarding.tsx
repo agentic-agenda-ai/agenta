@@ -61,7 +61,7 @@ export function Onboarding() {
   }
 
   async function pickDirectory() {
-    const directory = await window.agenta?.pickDirectory();
+    const directory = await window.agenta?.pickDirectory?.();
     if (directory) setWorkingDir(directory);
   }
 
@@ -152,9 +152,9 @@ export function Onboarding() {
                 onChange={(event) => setWorkingDir(event.target.value)}
                 placeholder="~/Documents/projects/..."
               />
-              <button className="ghost-button" onClick={pickDirectory} type="button">
-                {t("选择…")}
-              </button>
+              {window.agenta?.pickDirectory && (
+                <button className="ghost-button" onClick={pickDirectory} type="button">{t("选择…")}</button>
+              )}
             </div>
           </div>
 

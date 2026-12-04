@@ -183,7 +183,7 @@ export function QuickCapture({
   async function addWorkspace() {
     if (!store.acquireWorkspace()) return;
     try {
-      const path = await window.agenta?.pickDirectory();
+      const path = await window.agenta?.pickDirectory?.();
       if (!path) return;
       const added = await rpc<Workspace>("workspace.add", { path, name: null });
       await refresh();

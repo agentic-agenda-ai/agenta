@@ -4880,3 +4880,48 @@ label.field-label {
 .quiet-hours-times .text-input {
   width: 96px;
 }
+
+.environment-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.environment-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 4px 14px 4px 84px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag;
+}
+
+.environment-bar button { -webkit-app-region: no-drag; }
+.capture-environment-bar { padding-left: 14px; min-height: 36px; }
+.environment-content { flex: 1; min-height: 0; }
+.environment-content .titlebar { padding-left: 14px; }
+
+.environment-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.environment-status span {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.environment-status[data-connection="offline"] strong,
+.environment-error { color: var(--text-danger); }
+.environment-form { display: grid; gap: 12px; }
+.environment-form label { display: grid; gap: 4px; }
+.environment-form p { margin: 0; }

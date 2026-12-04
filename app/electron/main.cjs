@@ -10,18 +10,22 @@ const {
   Notification,
   nativeImage,
   nativeTheme,
+  session,
 } = require("electron");
+const { randomUUID } = require("node:crypto");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const { fileURLToPath } = require("url");
 const { spawn } = require("child_process");
 const english = require("../src/lib/messages.en.json");
+const { authenticatedHealth, createEnvironment, sshTarget } = require("./ssh-environment.cjs");
 
 const appRoot = path.join(__dirname, "..");
 const isDev = Boolean(process.env.AGENTA_DEV_URL);
 const devUrl = process.env.AGENTA_DEV_URL || "";
 const DEFAULT_PORT = Number(process.env.AGENTA_PORT || 4719);
+const environment = createEnvironment();
 
 let mainWindow = null;
 let captureWindow = null;
@@ -34,6 +38,14 @@ let openViewReady = false;
 let pendingOpenTarget = null;
 let lastBadges = { needsMe: 0, inbox: 0, running: 0, approvals: [] };
 let interfaceLanguage = "zh-CN";
+
+function fromWindow(event, window) {
+  return window && event.sender === window.webContents && event.senderFrame === event.sender.mainFrame;
+}
+
+function fromAppWindow(event) {
+  return fromWindow(event, mainWindow) || fromWindow(event, captureWindow);
+}
 
 function text(message, count) {
   const label = interfaceLanguage === "en" ? english[message] ?? message : message;
@@ -195,7 +207,31 @@ function loadRenderer(window, query = "") {
   });
 }
 
-function createMainWindow() {
+function rendererPreferences() {
+  const remote = environment.remote;
+  return {
+    preload: path.join(__dirname, "preload.cjs"),
+    contextIsolation: true,
+    nodeIntegration: false,
+    sandbox: false,
+    ...(remote && {
+      session: remote.session,
+      additionalArguments: [`--agenta-remote-port=${remote.port}`],
+      devTools: false,
+    }),
+  };
+}
+
+function protectNavigation(window) {
+  window.webContents.on("will-navigate", (event, url) => {
+    if (isDev && new URL(url).origin === new URL(devUrl).origin) return;
+    if (!isDev && url.startsWith("file:") &&
+        fileURLToPath(url) === path.join(appRoot, "dist", "index.html")) return;
+    event.preventDefault();
+  });
+}
+
+function createMainWindow(bounds) {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -205,12 +241,8 @@ function createMainWindow() {
     backgroundColor: backgroundColor(),
     titleBarStyle: "hiddenInset",
     trafficLightPosition: { x: 16, y: 16 },
-    webPreferences: {
-      preload: path.join(__dirname, "preload.cjs"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-    },
+    ...bounds,
+    webPreferences: rendererPreferences(),
   });
   mainWindow.once("ready-to-show", () => mainWindow.show());
   mainWindow.on("closed", () => {
@@ -227,11 +259,7 @@ function createMainWindow() {
     }
     return { action: "deny" };
   });
-  mainWindow.webContents.on("will-navigate", (event, url) => {
-    if (isDev && url.startsWith(devUrl)) return;
-    if (!isDev && url.startsWith("file://")) return;
-    event.preventDefault();
-  });
+  protectNavigation(mainWindow);
   loadRenderer(mainWindow);
 }
 
@@ -310,8 +338,11 @@ function showNotification(payload) {
   const body = String(payload?.body || "");
   const notification = new Notification({ title, body });
   const target = payload?.target;
+  const source = environment.remote;
   if (target && typeof target === "object") {
-    notification.on("click", () => openTarget(target));
+    notification.on("click", () => {
+      if (source === environment.remote) openTarget(target);
+    });
   }
   notification.show();
 }
@@ -319,7 +350,7 @@ function showNotification(payload) {
 function createCaptureWindow() {
   captureWindow = new BrowserWindow({
     width: 780,
-    height: 370,
+    height: environment.remote ? 406 : 370,
     minWidth: 500,
     minHeight: 340,
     show: false,
@@ -329,13 +360,10 @@ function createCaptureWindow() {
     alwaysOnTop: true,
     skipTaskbar: true,
     backgroundColor: backgroundColor(),
-    webPreferences: {
-      preload: path.join(__dirname, "preload.cjs"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-    },
+    webPreferences: rendererPreferences(),
   });
+  protectNavigation(captureWindow);
+  captureWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   captureWindow.on("blur", () => {
     if (captureWindow && !captureWindow.webContents.isDevToolsOpened()) {
       captureWindow.hide();
@@ -421,8 +449,56 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-ipcMain.handle("agenta:port", () => agentPort);
-ipcMain.handle("agenta:token", () => readAuthToken());
+ipcMain.handle("agenta:port", (event) => fromAppWindow(event) ? environment.remote?.port ?? agentPort : null);
+ipcMain.handle("agenta:token", (event) => fromAppWindow(event) && !environment.remote ? readAuthToken() : "");
+ipcMain.handle("agenta:environment", (event) => {
+  return fromAppWindow(event) ? environment.remote?.target ?? null : null;
+});
+
+ipcMain.handle("agenta:switch-environment", async (event, target) => {
+  if (!fromWindow(event, mainWindow)) return "sshFailed";
+  const previous = environment.remote;
+  try {
+    await environment.switchTo(target === null ? null : sshTarget(target?.host, target?.port), async (candidate) => {
+      if (!candidate) {
+        const ready = await authenticatedHealth(agentPort, readAuthToken()).catch(() => false);
+        if (!ready) throw new Error("localHealthFailed");
+        return;
+      }
+      const isolated = session.fromPartition(`agenta-ssh-${randomUUID()}`);
+      await isolated.setProxy({ mode: "direct" });
+      const endpoint = `ws://127.0.0.1:${candidate.port}/ws`;
+      isolated.webRequest.onBeforeSendHeaders({ urls: ["ws://127.0.0.1/*"] }, (details, callback) => {
+        if (details.url !== endpoint) return callback({});
+        const allowed = () => environment.remote === candidate && candidate.alive() &&
+          details.resourceType === "webSocket" && details.webContentsId !== undefined &&
+          (details.webContentsId === mainWindow?.webContents.id || details.webContentsId === captureWindow?.webContents.id);
+        if (!allowed()) return callback({ cancel: true });
+        candidate.readToken().then(
+          (token) => callback(allowed()
+            ? { requestHeaders: { ...details.requestHeaders, Authorization: `Bearer ${token}` } }
+            : { cancel: true }),
+          () => callback({ cancel: true }),
+        );
+      });
+      candidate.session = isolated;
+    });
+  } catch (error) {
+    return ["invalidHost", "invalidPort", "sshFailed", "healthFailed", "localHealthFailed", "switchBusy"]
+      .includes(error.message) ? error.message : "sshFailed";
+  }
+
+  // The current renderer and its forms must never be reused with a new daemon.
+  const bounds = mainWindow?.getBounds();
+  captureWindow?.destroy();
+  mainWindow?.destroy();
+  previous?.session.webRequest.onBeforeSendHeaders(null);
+  pendingOpenTarget = null;
+  openViewReady = false;
+  updateTray({ needsMe: 0, inbox: 0, running: 0, approvals: [] });
+  createMainWindow(bounds);
+  return null;
+});
 ipcMain.on("agenta:interface-preferences", (event, theme, language) => {
   if (event.sender !== mainWindow?.webContents && event.sender !== captureWindow?.webContents) return;
   if (["system", "light", "dark"].includes(theme) && theme !== nativeTheme.themeSource) {
@@ -504,8 +580,8 @@ ipcMain.handle("agenta:open-external", async (_event, url) => {
     await shell.openExternal(url);
   }
 });
-ipcMain.handle("agenta:open-path", async (_event, target) => {
-  if (typeof target === "string" && target) {
+ipcMain.handle("agenta:open-path", async (event, target) => {
+  if (fromAppWindow(event) && !environment.remote && typeof target === "string" && target) {
     await shell.openPath(target);
   }
 });
@@ -542,7 +618,8 @@ async function resolveSessionFile(sessionId, requestedPath) {
   return target;
 }
 
-ipcMain.handle("agenta:list-session-files", async (_event, sessionId, directory) => {
+ipcMain.handle("agenta:list-session-files", async (event, sessionId, directory) => {
+  if (!fromAppWindow(event) || environment.remote) throw new Error(text("文件不可用"));
   const target = await resolveSessionFile(sessionId, directory);
   const entries = await fs.promises.readdir(target, { withFileTypes: true });
   return entries
@@ -550,9 +627,11 @@ ipcMain.handle("agenta:list-session-files", async (_event, sessionId, directory)
     .map((entry) => ({ name: entry.name, directory: entry.isDirectory() }));
 });
 
-ipcMain.handle("agenta:open-session-file", async (_event, sessionId, requestedPath) => {
+ipcMain.handle("agenta:open-session-file", async (event, sessionId, requestedPath) => {
+  if (!fromAppWindow(event) || environment.remote) throw new Error(text("文件不可用"));
   const target = await resolveSessionFile(sessionId, requestedPath);
   const stat = await fs.promises.stat(target);
+  if (environment.remote) throw new Error(text("文件不可用"));
   if (!stat.isDirectory() && !stat.isFile()) throw new Error(text("文件不可用"));
   if ((stat.isFile() && (stat.mode & 0o111)) || /\.(app|command|workflow|pkg|dmg|webloc|inetloc|url)$/i.test(target)) {
     shell.showItemInFolder(target);
@@ -560,8 +639,8 @@ ipcMain.handle("agenta:open-session-file", async (_event, sessionId, requestedPa
   }
   if (await shell.openPath(target)) throw new Error(text("文件不可用"));
 });
-ipcMain.handle("agenta:inspect-local-path", async (_event, target) => {
-  if (typeof target !== "string" || !target.trim()) return null;
+ipcMain.handle("agenta:inspect-local-path", async (event, target) => {
+  if (!fromAppWindow(event) || environment.remote || typeof target !== "string" || !target.trim()) return null;
   try {
     const stat = await fs.promises.stat(target);
     return {
@@ -575,7 +654,8 @@ ipcMain.handle("agenta:inspect-local-path", async (_event, target) => {
     return null;
   }
 });
-ipcMain.handle("agenta:pick-directory", async () => {
+ipcMain.handle("agenta:pick-directory", async (event) => {
+  if (!fromAppWindow(event) || environment.remote) return null;
   const result = await dialog.showOpenDialog(mainWindow || captureWindow, {
     properties: ["openDirectory", "createDirectory"],
     title: text("选择默认工作目录"),
@@ -601,7 +681,7 @@ app.whenReady().then(async () => {
 });
 
 app.on("before-quit", (event) => {
-  if (quitting || lastBadges.running === 0) return;
+  if (quitting || environment.remote || lastBadges.running === 0) return;
   const choice = dialog.showMessageBoxSync({
     type: "warning",
     buttons: [text("取消"), text("仍然退出")],
@@ -615,6 +695,7 @@ app.on("before-quit", (event) => {
 
 app.on("will-quit", () => {
   quitting = true;
+  environment.close();
   globalShortcut.unregisterAll();
   if (tray) {
     tray.destroy();

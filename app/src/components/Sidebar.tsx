@@ -142,7 +142,7 @@ function SidebarEntry({
         {workspacePath && window.agenta?.openPath ? (
           <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
             closeMenu();
-            void window.agenta?.openPath(workspacePath);
+            void window.agenta?.openPath?.(workspacePath);
           }}>
             {t("在 Finder 中打开")}
           </button>
