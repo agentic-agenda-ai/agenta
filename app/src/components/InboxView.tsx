@@ -294,7 +294,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
   const items: InboxItem[] = [];
   for (const item of inbox) {
     if (sourceFilter !== "all" && inboxSource(item) !== sourceFilter) continue;
-    if (!matchesInboxSearch(item, terms)) continue;
+    if (terms.length && !matchesInboxSearch(item, terms, sourceLabel(item.source))) continue;
     const section = inboxSection(item);
     counts[section] += 1;
     if (filter === "messages" ? section === "archive" : section !== filter) continue;

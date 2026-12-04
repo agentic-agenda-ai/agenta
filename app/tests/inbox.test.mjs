@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compareInboxItems, inboxSection } from "../src/lib/inbox.ts";
+import { compareInboxItems, inboxSearchTerms, inboxSection, matchesInboxSearch } from "../src/lib/inbox.ts";
 
 const item = (status, extras = {}) => ({
   status, archived: false, todoId: null, source: { kind: "manual" }, ...extras,
@@ -30,4 +30,19 @@ test("message ordering compares instants across timestamp precision", () => {
   const first = item("read", { receivedAt: "2026-12-04T05:00:00Z" });
   const second = item("read", { receivedAt: "2026-12-04T05:00:00.050Z" });
   assert.deepEqual([first, second].sort((a, b) => compareInboxItems(a, b, "pending")), [second, first]);
+});
+
+test("search combines the supplied localized label with raw source fields and message text", () => {
+  const message = item("read", {
+    title: "华东ＡＰＩ１２告警",
+    body: "GPU 资源不足",
+    sender: "张三",
+    source: { kind: "lark", label: "飞书 · 值班群", detail: "切换记录" },
+  });
+  const displaySourceLabel = "Lark · Operations";
+  const query = " 张三　ＬＡＲＫ  切换记录 api12 飞书 GPU ";
+
+  assert.ok(matchesInboxSearch(message, inboxSearchTerms(query), displaySourceLabel));
+  assert.equal(matchesInboxSearch(message, inboxSearchTerms(query), ""), false);
+  assert.equal(matchesInboxSearch(message, inboxSearchTerms(query + " missing"), displaySourceLabel), false);
 });
