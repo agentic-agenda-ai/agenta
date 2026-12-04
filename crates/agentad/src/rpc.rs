@@ -102,6 +102,7 @@ async fn dispatch_inner(
         | "session.queueResume"
         | "workspace.remove"
         | "agent.delete"
+        | "agent.updateBot"
         | "group.create"
         | "group.update"
         | "group.addMember"
@@ -1583,6 +1584,35 @@ async fn dispatch_inner(
                 to_value(progress)
             }
         }
+        "lark.projectOptions" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Options {
+                agent_id: Id,
+                route_to: BotRoute,
+                group_id: Option<Id>,
+            }
+            let input: Options = parse(params)?;
+            if state
+                .store
+                .get_agent(&input.agent_id)
+                .await
+                .map_err(internal)?
+                .is_none()
+            {
+                return Err(not_found("Agent 不存在"));
+            }
+            to_value(
+                agenta_core::source_projects::options(
+                    &state.store,
+                    &input.agent_id,
+                    input.route_to,
+                    input.group_id.as_deref(),
+                )
+                .await
+                .map_err(internal)?,
+            )
+        }
         "agent.updateBot" => {
             let params: UpdateAgentBotParams = parse(params)?;
             let mut agent = state
@@ -1607,6 +1637,51 @@ async fn dispatch_inner(
                     };
                     if !valid_id(&group.chat_id, "oc_") || !valid_id(&group.bot_open_id, "ou_") {
                         return Err(invalid_params("群触发需要有效的飞书群 ID 和 Bot Open ID"));
+                    }
+                    if let Some(project) = &mut group.project {
+                        project.topic_id = project
+                            .topic_id
+                            .take()
+                            .map(|id| id.trim().to_owned())
+                            .filter(|id| !id.is_empty());
+                        if project
+                            .topic_id
+                            .as_deref()
+                            .is_some_and(|id| !valid_id(id, "omt_") && !valid_id(id, "om_"))
+                        {
+                            return Err(invalid_params("话题限定需要飞书话题 ID 或根消息 ID"));
+                        }
+                        let unchanged = agent.bot.as_ref().is_some_and(|previous| {
+                            previous.route_to == bot.route_to
+                                && previous.group_id == bot.group_id
+                                && previous.lark_profile == bot.lark_profile
+                                && previous.group_trigger.as_ref().is_some_and(|old| {
+                                    old.chat_id == group.chat_id
+                                        && old.bot_open_id == group.bot_open_id
+                                        && old.project.as_ref() == Some(project)
+                                })
+                        });
+                        if !unchanged {
+                            let options = agenta_core::source_projects::options(
+                                &state.store,
+                                &agent.id,
+                                bot.route_to,
+                                bot.group_id.as_deref(),
+                            )
+                            .await
+                            .map_err(internal)?;
+                            let Some(option) = options.iter().find(|option| {
+                                option.project_id == project.project_id
+                                    && option.space_id == project.space_id
+                            }) else {
+                                return Err(invalid_params("飞书绑定的项目不可用"));
+                            };
+                            if project.agent_id.as_ref().is_some_and(|id| {
+                                !option.agents.iter().any(|agent| &agent.id == id)
+                            }) {
+                                return Err(invalid_params("目标 Agent 当前不可用或缺少项目授权"));
+                            }
+                        }
                     }
                 }
                 if bot.disabled_command_ids.is_none() {

@@ -403,6 +403,7 @@ mod tests {
                 description: "Inspect".into(),
                 done_when: "Record observations".into(),
                 project_id: None,
+                parent_id: None,
             },
         )
         .await;
@@ -470,6 +471,7 @@ mod tests {
                 description: String::new(),
                 done_when: "Verified".into(),
                 project_id: Some(project_id.clone()),
+                parent_id: None,
             },
         )
         .await;
@@ -744,6 +746,7 @@ mod tests {
                 description: String::new(),
                 done_when: "Verified".into(),
                 project_id: None,
+                parent_id: None,
             },
         )
         .await;
