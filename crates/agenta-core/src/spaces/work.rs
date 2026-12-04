@@ -15,6 +15,8 @@ pub(super) struct Run {
     lease: Option<Lease>,
     #[serde(default)]
     completed_lease_id: Option<Id>,
+    #[serde(default)]
+    submitted_review_policy: Option<SpaceReviewPolicy>,
     title: String,
     description: String,
     done_when: String,
@@ -37,22 +39,37 @@ pub async fn worker(
                 && space.active_member(&agent.public.member_id)
         })
         .context(AccessDenied)?;
-    let agent_id = space.agents[agent].public.id.clone();
+    let registration = space.agents[agent].public.clone();
+    let agent_id = registration.id.clone();
+    let scope = registration.project_id.clone();
     space.expire_runs(&mut tx, now).await?;
     let reply = match operation {
-        SpaceWorkerOperation::Claim { deferred_start } => {
+        SpaceWorkerOperation::Claim {
+            deferred_start,
+            project_id,
+        } => {
+            ensure!(project_id == scope, AccessDenied);
             if space
                 .runs
                 .iter()
                 .any(|run| run.public.agent_id == agent_id && run.public.status == Running)
             {
                 Value::Null
-            } else if let Some(run) = space
+            } else if let Some(index) = space
                 .runs
                 .iter_mut()
-                .find(|run| run.public.agent_id == agent_id && run.public.status == Queued)
+                .position(|run| run.public.agent_id == agent_id && run.public.status == Queued)
             {
+                let queued = &space.runs[index].public;
+                let todo = &space.todos[space.todo_index(&queued.todo_id, queued.todo_version)?];
+                let project = space.project(space.todo_project_id(todo))?;
+                ensure!(
+                    todo.status == SpaceTodoStatus::InProgress,
+                    "Todo 已不在执行队列"
+                );
+                space.check_dispatch_scope(project, &registration, queued.group_id.as_deref())?;
                 let lease_id = new_id();
+                let run = &mut space.runs[index];
                 run.public.status = Running;
                 run.public.awaiting_start = deferred_start.filter(|enabled| *enabled);
                 run.public.updated_at = now;
@@ -64,6 +81,7 @@ pub async fn worker(
                     run_id: run.public.id.clone(),
                     lease_id,
                     todo_id: run.public.todo_id.clone(),
+                    project_id: scope,
                     title: run.title.clone(),
                     description: run.description.clone(),
                     done_when: run.done_when.clone(),
@@ -123,9 +141,21 @@ pub async fn worker(
                 );
             } else {
                 let index = space.leased_run(&agent_id, &run_id, &lease_id, now)?;
+                let todo_id = &space.runs[index].public.todo_id;
+                let todo = space
+                    .todos
+                    .iter()
+                    .find(|todo| &todo.id == todo_id)
+                    .context("Todo 不属于此协作空间")?;
+                let policy = space.project(space.todo_project_id(todo))?.review_policy;
                 let run = &mut space.runs[index];
+                ensure!(
+                    scope.is_none() || status != InReview || run.public.awaiting_start.is_none(),
+                    "请确认本机开工后再提交结果"
+                );
                 run.lease = None;
                 run.completed_lease_id = Some(lease_id);
+                run.submitted_review_policy = (status == InReview).then_some(policy);
                 run.public.updated_at = now;
                 run.public.status = status;
                 run.public.awaiting_start = None;
@@ -140,6 +170,8 @@ pub async fn worker(
                     if run.status == InReview {
                         todo.status = SpaceTodoStatus::InReview;
                         todo.submitted_by = Some(agent_id.clone());
+                        todo.submitted_review_policy = Some(policy);
+                        todo.review = None;
                     }
                     todo.result = Some(result);
                     touch(todo, &agent_id, now)?;
@@ -152,6 +184,7 @@ pub async fn worker(
                         "space.workerResult",
                         &json!({
                             "run": run, "todo": projection,
+                            "reviewPolicy": (status == InReview).then_some(policy),
                         }),
                         now,
                     )
@@ -167,20 +200,72 @@ pub async fn worker(
 }
 
 impl Space {
-    pub(super) fn dispatch(
+    // User dispatch and future scheduled dispatch share the versioned queue write.
+    // A scheduler must authenticate its actor before entering this transaction.
+    pub(super) async fn enqueue(
         &mut self,
-        index: usize,
+        conn: &mut SqliteConnection,
         actor: &str,
-        group_id: Id,
+        todo_id: &str,
+        version: u32,
+        group_id: Option<Id>,
         agent_id: Id,
         now: DateTime<Utc>,
     ) -> Result<SpaceRun> {
+        let index = self.todo_index(todo_id, version)?;
+        let run = self.dispatch(index, actor, group_id, agent_id, now)?;
+        if run.group_id.is_none() {
+            self.cancel_todo_runs(conn, actor, todo_id, Some(&run.id), now)
+                .await?;
+        } else {
+            self.fail_obsolete_unstarted_runs(conn, actor, todo_id, run.todo_version, now)
+                .await?;
+        }
+        self.record(conn, actor, "space.todoDispatch", &run, now)
+            .await?;
+        Ok(run)
+    }
+
+    fn check_dispatch_scope(
+        &self,
+        project: &Project,
+        agent: &SpaceAgent,
+        group_id: Option<&str>,
+    ) -> Result<()> {
         ensure!(
-            self.groups
-                .iter()
-                .any(|group| group.id == group_id && group.agent_ids.contains(&agent_id)),
-            "Agent 未加入此协作空间的小组"
+            agent
+                .project_id
+                .as_deref()
+                .unwrap_or(self.default_project_id())
+                == project.id,
+            "Agent 未获此项目授权"
         );
+        if let Some(group_id) = group_id {
+            ensure!(
+                project.id == self.default_project_id()
+                    && self
+                        .groups
+                        .iter()
+                        .any(|group| group.id == group_id && group.agent_ids.contains(&agent.id)),
+                "Agent 未加入此协作空间的小组"
+            );
+        } else {
+            ensure!(
+                self.project_authorizes(project, agent),
+                "Agent 未获此项目授权"
+            );
+        }
+        Ok(())
+    }
+
+    fn dispatch(
+        &mut self,
+        index: usize,
+        actor: &str,
+        group_id: Option<Id>,
+        agent_id: Id,
+        now: DateTime<Utc>,
+    ) -> Result<SpaceRun> {
         let agent = self
             .agents
             .iter()
@@ -190,6 +275,8 @@ impl Space {
                     && self.active_member(&agent.public.member_id)
             })
             .context("Agent 已撤销")?;
+        let project = self.project(self.todo_project_id(&self.todos[index]))?;
+        self.check_dispatch_scope(project, &agent.public, group_id.as_deref())?;
         ensure!(agent.is_online(now), "Agent 当前离线");
         let todo = &mut self.todos[index];
         ensure!(
@@ -213,6 +300,7 @@ impl Space {
         todo.status = SpaceTodoStatus::InProgress;
         todo.result = None;
         todo.submitted_by = None;
+        todo.submitted_review_policy = None;
         touch(todo, actor, now)?;
         let public = SpaceRun {
             id: new_id(),
@@ -230,6 +318,7 @@ impl Space {
             public: public.clone(),
             lease: None,
             completed_lease_id: None,
+            submitted_review_policy: None,
             title: todo.title.clone(),
             description: todo.description.clone(),
             done_when: todo.done_when.clone(),
@@ -271,7 +360,7 @@ impl Space {
         .await
     }
 
-    pub(super) async fn fail_obsolete_queued_runs(
+    pub(super) async fn fail_obsolete_unstarted_runs(
         &mut self,
         conn: &mut SqliteConnection,
         actor: &str,
@@ -287,8 +376,35 @@ impl Space {
             |run| {
                 run.public.todo_id == todo
                     && run.public.todo_version != version
-                    && run.public.status == Queued
+                    && (run.public.status == Queued || run.public.awaiting_start == Some(true))
             },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) fn has_current_run(&self, todo: &SpaceTodo) -> bool {
+        self.runs.iter().any(|run| {
+            run.public.todo_id == todo.id
+                && run.public.todo_version == todo.version
+                && matches!(run.public.status, Queued | Running)
+        })
+    }
+
+    pub(super) async fn cancel_todo_runs(
+        &mut self,
+        conn: &mut SqliteConnection,
+        actor: &str,
+        todo: &str,
+        keep_run: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.fail_runs(
+            conn,
+            Some(actor),
+            now,
+            "Todo 已撤回或重新派工",
+            |run| run.public.todo_id == todo && Some(run.public.id.as_str()) != keep_run,
         )
         .await?;
         Ok(())
@@ -302,12 +418,23 @@ impl Space {
         allowed: &[Id],
         now: DateTime<Utc>,
     ) -> Result<()> {
+        let unlisted: std::collections::HashSet<_> = self
+            .agents
+            .iter()
+            .filter(|agent| {
+                agent.public.project_id.is_none() && !self.in_legacy_group(&agent.public.id)
+            })
+            .map(|agent| agent.public.id.clone())
+            .collect();
         self.fail_runs(
             conn,
             Some(actor),
             now,
             "Agent 已移出执行小组",
-            |run| run.public.group_id == group && !allowed.contains(&run.public.agent_id),
+            |run| match run.public.group_id.as_deref() {
+                Some(id) => id == group && !allowed.contains(&run.public.agent_id),
+                None => unlisted.contains(&run.public.agent_id),
+            },
         )
         .await?;
         Ok(())
