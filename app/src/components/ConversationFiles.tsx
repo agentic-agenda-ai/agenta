@@ -20,23 +20,28 @@ export function ConversationFilesDialog({ session, close, onReference }: {
 }) {
   const { toast } = useApp();
   const [parts, setParts] = useState<string[]>([]);
-  const [entries, setEntries] = useState<Array<{ name: string; directory: boolean }> | null>(null);
-  const [error, setError] = useState(false);
+  const [listing, setListing] = useState<{
+    key: string; entries?: Array<{ name: string; directory: boolean }>;
+  }>();
+  const [retry, setRetry] = useState(0);
   const directory = parts.join("/");
+  const key = JSON.stringify([session.id, directory, retry]);
+  const bridge = window.agenta;
+  const current = listing?.key === key ? listing : undefined;
+  const entries = current?.entries;
+  const error = current !== undefined && !entries;
 
   useEffect(() => {
     let current = true;
-    setEntries(null);
-    setError(false);
-    void window.agenta?.listSessionFiles(session.id, directory)
+    void bridge?.listSessionFiles?.(session.id, directory)
       .then((result) => {
         if (!current) return;
-        setEntries(result.sort((a, b) => Number(b.directory) - Number(a.directory) ||
-          a.name.localeCompare(b.name, undefined, { numeric: true })));
+        setListing({ key, entries: result.sort((a, b) => Number(b.directory) - Number(a.directory) ||
+          a.name.localeCompare(b.name, undefined, { numeric: true })) });
       })
-      .catch(() => { if (current) setError(true); });
+      .catch(() => { if (current) setListing({ key }); });
     return () => { current = false; };
-  }, [session.id, directory]);
+  }, [bridge, session.id, directory, key]);
 
   function openPath(path: string) {
     void window.agenta?.openSessionFile(session.id, path).catch(() => toast(t("文件不可用"), "error"));
@@ -51,13 +56,13 @@ export function ConversationFilesDialog({ session, close, onReference }: {
           </button>
         ) : null}
         <span title={directory}>{directory || t("当前对话目录")}</span>
-        {!onReference ? <button type="button" className="ghost-button" onClick={() => openPath(directory)}>
+        {!onReference && bridge?.openSessionFile ? <button type="button" className="ghost-button" onClick={() => openPath(directory)}>
           {t("在 Finder 中打开")}
         </button> : null}
       </div>
-      <div className="conversation-file-list" aria-busy={!entries && !error}>
+      <div className="conversation-file-list" aria-busy={Boolean(bridge?.listSessionFiles && !current)}>
         {entries?.map(({ name, directory: folder }) => (
-          <button className="conversation-file-row" key={name} type="button" onClick={() => {
+          <button className="conversation-file-row" key={name} type="button" disabled={!folder && !onReference && !bridge?.openSessionFile} onClick={() => {
             if (folder) setParts([...parts, name]);
             else if (onReference) onReference([...parts, name].join("/"));
             else openPath([...parts, name].join("/"));
@@ -68,8 +73,10 @@ export function ConversationFilesDialog({ session, close, onReference }: {
           </button>
         ))}
         <div className="conversation-file-message" role="status">
-          {error ? t("无法读取文件夹") : !entries ? t("正在读取文件…") : entries.length === 0 ? t("这里还没有文件") : null}
+          {!bridge?.listSessionFiles ? t("当前不可用") : error ? t("无法读取文件夹")
+            : !entries ? t("正在读取文件…") : entries.length === 0 ? t("这里还没有文件") : null}
         </div>
+        {error ? <button type="button" className="ghost-button" onClick={() => setRetry((value) => value + 1)}>{t("重试")}</button> : null}
       </div>
     </Modal>
   );

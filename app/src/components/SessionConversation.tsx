@@ -63,7 +63,7 @@ export function SessionConversation(props: SessionConversationProps) {
 function ConversationLog({
   sessionId, events, logRef, onScroll, hasFiles, onEditMessage, onForkMessage, onQuote, targetSeq, targetRequest,
 }: SessionConversationProps) {
-  const { showExecution } = useConversationWorkspace();
+  const { showExecution, showMessages } = useConversationWorkspace();
   const [showJump, setShowJump] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
@@ -101,7 +101,8 @@ function ConversationLog({
 
   useLayoutEffect(() => {
     if (anchorSeq === undefined) return;
-    // Both existing callers can follow the latest message in a parent layout effect.
+    showMessages();
+    // Wait for the reader to reveal the transcript before focusing its row.
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
@@ -114,7 +115,7 @@ function ConversationLog({
       setShowJump(!isNearLatest(log));
     });
     return () => { cancelled = true; };
-  }, [anchorSeq, targetSeq, targetRequest]);
+  }, [anchorSeq, targetSeq, targetRequest, showMessages]);
 
   function jumpToLatest() {
     followLatest.current = true;
@@ -285,25 +286,8 @@ function ActivityRow({ entry, execution, onOpenFile }: {
   onOpenFile?: OpenFile;
 }) {
   switch (entry.kind) {
-    case "tool": {
-      let output = entry.output;
-      if (output.length > 1400) {
-        output = execution ? `${output.slice(0, 1400)}\n…` : `…\n${output.slice(-1400)}`;
-      }
-      const state = (
-        <span className="transcript-milestone-state" data-state={entry.status}>
-          {t(toolStatusLabels[entry.status])}
-        </span>
-      );
-      return (
-        <Milestone label={t(toolLabels.get(entry.name) ?? entry.name)} state={state} execution={execution}>
-          <div className="tool-event">
-            <span className="tool-name">{entry.name}</span> {entry.title} {execution ? state : null}
-            {output ? <pre className="transcript-tool-output">{output}</pre> : null}
-          </div>
-        </Milestone>
-      );
-    }
+    case "tool":
+      return <ToolActivity entry={entry} execution={execution} />;
     case "file":
       return (
         <Milestone label={t("文件变更（{0}）", entry.changes.length)} execution={execution}>
@@ -339,6 +323,29 @@ function ActivityRow({ entry, execution, onOpenFile }: {
       );
     }
   }
+}
+
+function ToolActivity({ entry, execution }: { entry: Extract<ActivityEntry, { kind: "tool" }>; execution: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const truncated = entry.output.length > 1400;
+  const output = !truncated || expanded ? entry.output
+    : execution ? `${entry.output.slice(0, 1400)}\n…` : `…\n${entry.output.slice(-1400)}`;
+  const state = (
+    <span className="transcript-milestone-state" data-state={entry.status}>
+      {t(toolStatusLabels[entry.status])}
+    </span>
+  );
+  return (
+    <Milestone label={t(toolLabels.get(entry.name) ?? entry.name)} state={state} execution={execution}>
+      <div className="tool-event">
+        <span className="tool-name">{entry.name}</span> {entry.title} {execution ? state : null}
+        {output ? <pre className="transcript-tool-output" tabIndex={expanded ? 0 : undefined}
+          aria-label={expanded ? t("完整工具输出") : undefined}>{output}</pre> : null}
+        {truncated ? <button type="button" className="ghost-button" aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}>{t(expanded ? "收起工具输出" : "查看完整输出")}</button> : null}
+      </div>
+    </Milestone>
+  );
 }
 
 function TimelineRow({ entry, execution, onOpenFile }: {

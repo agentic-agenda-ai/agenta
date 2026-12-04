@@ -63,7 +63,9 @@ export default function StandaloneChat({
     ? agents.filter((agent) => agent.id === explicitGroup.leadAgentId ||
         bootstrap?.memberships.some((entry) => entry.groupId === explicitGroup.id && entry.agentId === agent.id))
     : agents;
-  const agentId = session?.agentId ?? (agentChoice || explicitGroup?.leadAgentId || bootstrap?.settings.defaultAgentId || options[0]?.id);
+  const defaultAgentId = explicitGroup?.leadAgentId ?? bootstrap?.settings.defaultAgentId;
+  const agentId = session?.agentId ?? (options.find((entry) => entry.id === agentChoice)?.id ||
+    options.find((entry) => entry.id === defaultAgentId)?.id || options[0]?.id);
   const agent = agents.find((entry) => entry.id === agentId);
   const workspaceAllowed = !workspaceChoice || !group?.allowedWorkspaceIds.length || group.allowedWorkspaceIds.includes(workspaceChoice);
 
@@ -133,7 +135,8 @@ export default function StandaloneChat({
 
   async function approve(target: Session, approvalId: string, decision: string) {
     await rpc("session.approve", { sessionId: target.id, approvalId, decision });
-    await refresh().catch(() => {});
+    void refresh().catch(() => {});
+    return true;
   }
 
   async function createTodo(target: Session) {
@@ -160,13 +163,14 @@ export default function StandaloneChat({
         onSelect: () => setProjectDialog(true),
       });
     }
-    conversationTools.push({
+    if (!session.todoId) conversationTools.push({
       label: t("从对话创建 Todo"),
       disabled: busy || session.status === "archived",
       onSelect: () => void createTodo(session),
     });
   }
 
+  const linkedTodo = bootstrap?.todos.find((todo) => todo.id === session?.todoId && todo.status !== "archived");
   const historyFailed = Boolean(currentId && historyErrorId === currentId);
   const historyFeedback = historyFailed ? (
     <div className="conversation-feature-actions">
@@ -186,6 +190,10 @@ export default function StandaloneChat({
               {onReturnToSpaceTodo ? (
                 <button type="button" className="ghost-button" onClick={onReturnToSpaceTodo} disabled={!online}
                   title={!online ? t("连接恢复后可用") : undefined}>{t("返回协作 Todo")}</button>
+              ) : linkedTodo ? (
+                <button type="button" className="ghost-button" onClick={() => onOpenTodo(linkedTodo, session.id)}>
+                  {t("返回原 Todo")}
+                </button>
               ) : null}
               <ConversationOverview key={session.id} session={session} onOpenChanges={openChanges} actions={conversationTools} />
             </div>
@@ -235,7 +243,7 @@ export default function StandaloneChat({
         {!session && !workspaceAllowed ? <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p> : null}
         <ConversationComposer
           key={session ? undefined : agentChoice}
-          session={session} draftAgent={agent} availableAgents={agents} onSelectDraftAgent={setAgentChoice}
+          session={session} draftAgent={agent} availableAgents={session ? agents : options} onSelectDraftAgent={setAgentChoice}
           preferAgentPreset={Boolean(agentChoice)}
           events={events} connected={online} submitting={sending} stopping={stopping}
           draftKey={session ? conversationDraftKey("session", session.id) : conversationDraftKey("standalone", workspaceId ?? groupId)}
@@ -261,7 +269,7 @@ export default function StandaloneChat({
               <h3 id="chat-changes-label">{t("变更")}</h3>
               <button type="button" className="ghost-button" onClick={() => setChangesOpen(false)}>{t("关闭")}</button>
             </header>
-            <SessionChangesPanel session={session} events={events} onFeedback={(feedback) => {
+            <SessionChangesPanel session={session} events={events} preferReportedBase={Boolean(session.branch)} onFeedback={(feedback) => {
               actions.addReference(reviewReference(session.id, feedback));
               setChangesOpen(false);
             }} />
