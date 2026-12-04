@@ -140,3 +140,10 @@
 .personal-project-form .choice-select + button {
   margin-top: 6px;
 }
+
+.space-attention h3 {
+  margin: 8px 12px 4px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-weight: 600;
+}

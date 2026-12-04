@@ -11,6 +11,7 @@ import { todoAttention, todoNextSteps } from "../lib/todoLifecycle";
 import { conversationRunningLabel } from "../lib/conversationRecovery";
 import { sortTodos, todayTodos, upcomingTodos, todoSearchTerms, type TodoSort } from "../lib/todoAgenda";
 import { Sidebar } from "./Sidebar";
+import { SpaceAttention } from "./SpaceAttention";
 import { TodoFilters } from "./TodoFilters";
 import { TodoList } from "./TodoList";
 import { TodoBoard } from "./TodoBoard";
@@ -224,6 +225,7 @@ export function MainWindow() {
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>(savedView?.workspaceTab ?? "todo");
   const [sessionMode, setSessionMode] = useState<"standalone" | "running">(savedView?.sessionMode ?? "standalone");
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
+  const [workerAgentId, setWorkerAgentId] = useState<string>();
   const [captureMode, setCaptureMode] = useState<"todo" | "capture" | null>(null);
   const [conversationSearch, setConversationSearch] = useState(false);
   const [messageTarget, setMessageTarget] = useState<MessageTarget & { request: number }>();
@@ -631,7 +633,13 @@ export function MainWindow() {
     if (!canLeaveSpace()) return;
     if (view !== "settings") viewBeforeSettings.current = view;
     if (tab) setSettingsTab(tab);
+    setWorkerAgentId(undefined);
     setView("settings");
+  }
+
+  function openAttentionWorker(agentId: string) {
+    openSettings("agents");
+    setWorkerAgentId(agentId);
   }
 
   function manageScope(kind: TodoShortcut["kind"]) {
@@ -828,7 +836,7 @@ export function MainWindow() {
   const empty = <EmptyState icon="🗂" title={t(filtered ? "没有匹配的 Todo" :
     archiveView ? "还没有归档的 Todo" : todayView ? "今天没有安排、到期或跟进事项" :
     upcomingView ? "接下来没有安排、到期或跟进事项" :
-      view === "needs_me" && !firstTodo ? "暂时没有需要处理的事项" : "还没有 Todo")}
+      view === "needs_me" && !firstTodo ? "暂时没有需要处理的个人事项" : "还没有 Todo")}
     action={filtered ? <button type="button" className="ghost-button" onClick={() => {
       setFilters(emptyTodoFilters);
       setSearch("");
@@ -937,7 +945,7 @@ export function MainWindow() {
           resultDraftForRun={spaceResultDraft}
           onDraftChange={setSpaceDraft} onOpenSession={openSpaceSession} /> : null}
         {view === "settings" ? (
-          settingsTab === "agents" ? <AgentsView onOpenSession={openStandaloneSessions} />
+          settingsTab === "agents" ? <AgentsView initialWorkerAgentId={workerAgentId} onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />
             : settingsTab === "workspaces" ? <WorkspacesView initialWorkspaceId={workspaceScope?.id} />
             : settingsTab === "routines" ? <RoutinesView onOpenTodo={openCreatedTodo} />
@@ -1078,6 +1086,7 @@ export function MainWindow() {
                     heading={t("待批准的对话")}
                   />
                   {todos.length > 0 || pendingStandalone.length === 0 ? todoRows : null}
+                  <SpaceAttention spaces={spaces} onOpenTodo={openSpace} onOpenWorker={openAttentionWorker} />
                 </div>
               ) : todoRows}
             </section>

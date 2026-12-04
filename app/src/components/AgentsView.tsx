@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { AddGroupMemberParams, Agent, ApprovalReviewer, CreateAgentParams, Effort, Group, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { approvalReviewerLabel, effortLabel, runtimeLabel } from "../lib/format";
@@ -11,10 +11,17 @@ import { Avatar, EmptyState, Modal } from "./ui";
 import { SettingsDisclosure, SettingsEntityPanel, SettingsPage } from "./SettingsPage";
 import { SpaceWorkerSettings } from "./SpaceWorkerSettings";
 
-export function AgentsView({ onOpenSession }: { onOpenSession: (sessionId: string) => void }) {
+export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
+  initialWorkerAgentId?: string;
+  onOpenSession: (sessionId: string) => void;
+}) {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const agents = bootstrap?.agents ?? [];
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialWorkerAgentId ?? null);
+  const workerPanel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (initialWorkerAgentId) workerPanel.current?.scrollIntoView({ block: "start" });
+  }, [initialWorkerAgentId]);
   const [creating, setCreating] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [editingSkillsId, setEditingSkillsId] = useState<string | null>(null);
@@ -75,7 +82,9 @@ export function AgentsView({ onOpenSession }: { onOpenSession: (sessionId: strin
               editGroups={(creating) => setGroupSetup({ agent: selected, creating })}
             />
             {!window.agenta?.remoteId ? (
-              <SpaceWorkerSettings key={selected.id} agent={selected} onOpenSession={onOpenSession} />
+              <div ref={workerPanel}>
+                <SpaceWorkerSettings key={selected.id} agent={selected} onOpenSession={onOpenSession} />
+              </div>
             ) : null}
           </SettingsEntityPanel>
         ) : (
