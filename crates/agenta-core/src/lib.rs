@@ -7,6 +7,7 @@ pub mod input_commands;
 pub mod lark_results;
 pub mod memory;
 pub mod outbox;
+pub mod projects;
 pub mod reminders;
 pub mod routines;
 pub mod service;

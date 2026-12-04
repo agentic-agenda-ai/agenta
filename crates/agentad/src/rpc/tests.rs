@@ -9,6 +9,7 @@ mod handoff;
 mod delegation;
 mod delivery;
 mod pr;
+mod projects;
 mod queue;
 mod reviewer;
 mod router;

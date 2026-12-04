@@ -361,7 +361,7 @@ async fn ingest(
         } else {
             TodoStatus::Ready
         };
-        let todo = service::build_todo(
+        let mut todo = service::build_todo(
             CreateTodoParams {
                 title: if start || record {
                     content
@@ -396,6 +396,7 @@ async fn ingest(
             None,
             None,
         )?;
+        agenta_core::projects::assign_legacy_on(&mut tx, &mut todo).await?;
         Store::save_todo_on(&mut tx, &todo).await?;
         if let Some(message) = &topic {
             message.bind_todo(&mut tx, &todo.id, start).await?;
@@ -957,6 +958,8 @@ mod tests {
             assert_start(&store, &todo, true).await;
             assert_eq!(todo.title, "检查构建结果");
             assert_eq!(todo.workspace_ids, expected_workspaces);
+            let project_id = todo.project_id.as_deref().unwrap();
+            assert!(store.get_project(project_id).await.unwrap().is_some());
         }
         tokio::fs::remove_dir_all(root).await.ok();
     }

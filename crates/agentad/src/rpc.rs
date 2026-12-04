@@ -64,6 +64,8 @@ async fn dispatch_inner(
     let _session_update = match method {
         "app.reset"
         | "app.completeOnboarding"
+        | "project.create"
+        | "project.update"
         | "todo.update"
         | "background.setPaused"
         | "background.retry"
@@ -361,13 +363,13 @@ async fn dispatch_inner(
                 if let Some(todo) = replay_create::<Todo>(state, "todo", &request).await? {
                     return to_value(todo);
                 }
-                let todo = service::prepare_todo(&state.store, params)
+                match service::create_todo_once(&state.store, params, Some(&request))
                     .await
-                    .map_err(internal)?;
-                if !state.store.save_created_todo(Some(&request), &todo).await.map_err(internal)? {
-                    return to_value(created_object::<Todo>(state, "todo", &request).await?);
+                    .map_err(internal)?
+                {
+                    Some(todo) => todo,
+                    None => return to_value(created_object::<Todo>(state, "todo", &request).await?),
                 }
-                todo
             } else {
                 service::create_todo(&state.store, params).await.map_err(internal)?
             };
@@ -988,6 +990,19 @@ async fn dispatch_inner(
             )
             .await;
             to_value(session)
+        }
+        "project.list" => to_value(state.store.list_projects().await.map_err(internal)?),
+        "project.create" | "project.update" => {
+            let project = if method == "project.create" {
+                agenta_core::projects::create(&state.store, parse(params)?).await
+            } else {
+                agenta_core::projects::update(&state.store, parse(params)?).await
+            }
+            .map_err(invalid_params)?;
+            state.broadcast(ServerEvent::Bootstrap {
+                bootstrap: state.bootstrap().await.map_err(internal)?,
+            });
+            to_value(project)
         }
         "workspace.list" => {
             let workspaces = state.store.list_workspaces().await.map_err(internal)?;
@@ -2349,10 +2364,17 @@ pub(crate) async fn create_session_locked(
             return Ok(session);
         }
     }
-    let SessionScope { mut agent, todo, group_id, membership_id, workspace, cwd_override } =
-        crate::conversation_provider::resolve_session_scope_with_default_group(
-            state, (&params).into(), !shared,
-        ).await?;
+    let SessionScope {
+        mut agent,
+        mut todo,
+        group_id,
+        inherited_project_group,
+        membership_id,
+        workspace,
+        cwd_override,
+    } = crate::conversation_provider::resolve_session_scope_with_default_group(
+        state, (&params).into(), !shared,
+    ).await?;
     if shared {
         agent.approval_reviewer = ApprovalReviewer::User;
     }
@@ -2554,7 +2576,11 @@ pub(crate) async fn create_session_locked(
         if let Some(memory) = agenta_core::memory::context(
             &state.store,
             todo.as_ref().map(|todo| todo.id.as_str()),
-            todo.as_ref().and_then(|todo| todo.group_id.as_deref()),
+            if inherited_project_group {
+                session.group_id.as_deref()
+            } else {
+                todo.as_ref().and_then(|todo| todo.group_id.as_deref())
+            },
             Some(agent.id.as_str()),
         )
         .await
@@ -2574,13 +2600,29 @@ pub(crate) async fn create_session_locked(
         .map_err(internal)?;
     // Only the transaction winner can hand the initial prompt to the runtime.
     // If the daemon exits after committing, startup recovery exposes the interrupted session.
-    let saved = match &request {
-        Some(request) => state
+    let saved = if inherited_project_group {
+        state
             .store
-            .save_created("session", request, &session.id, &session)
+            .save_session_with_project_group(&session, request.as_ref())
             .await
-            .map(|inserted| (!inserted).then_some(request)),
-        None => state.store.save_session(&session).await.map(|()| None),
+            .map(|updated| {
+                if let Some(updated) = updated {
+                    state.broadcast(ServerEvent::TodoUpserted { todo: updated.clone() });
+                    todo = Some(updated);
+                    None
+                } else {
+                    request.as_ref()
+                }
+            })
+    } else {
+        match &request {
+            Some(request) => state
+                .store
+                .save_created("session", request, &session.id, &session)
+                .await
+                .map(|inserted| (!inserted).then_some(request)),
+            None => state.store.save_session(&session).await.map(|()| None),
+        }
     };
     match saved {
         Ok(None) => {}
