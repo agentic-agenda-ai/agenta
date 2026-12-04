@@ -270,7 +270,20 @@ async function run() {
   assert.equal(await page(guest, () => document.querySelectorAll("#todos img, #detail img").length), 0);
   await find(owner, ".todo-inline-error", "Todo 已更新，当前草稿仍保留");
   assert.equal(await page(owner, () => document.querySelector(".space-detail input[name=title]").value), "Unsaved owner draft");
-  assert.equal(await page(owner, () => document.querySelector(".space-todo-actions .primary-button").disabled), true);
+  const conflict = await page(owner, () => ({
+    boards: document.querySelectorAll(".spaces-view .space-board").length,
+    actions: [...document.querySelectorAll(".space-detail .space-todo-actions button")].map((button) => ({
+      value: button.value,
+      disabled: button.disabled,
+    })),
+  }));
+  assert.deepEqual(conflict, {
+    boards: 1,
+    actions: [
+      { value: "", disabled: true },
+      { value: "in_progress", disabled: true },
+    ],
+  });
   await ownerButton("放弃草稿并刷新");
   await find(owner, ".space-detail h2", edited);
   await input(guest, "#todo-form textarea[name=result]", "First result");
@@ -339,7 +352,7 @@ async function run() {
   assert.equal((await ownerState()).runs.length, 0);
   await ownerButton("指派执行");
   await find(owner, ".space-detail .space-row", "排队中");
-  const claim = await workerCall({ operation: "claim" });
+  const claim = await workerCall({ operation: "claim", projectId: worker.projectId });
   assert.equal(claim.title, "Agent work");
   await workerCall({ operation: "result", runId: claim.runId, leaseId: claim.leaseId, status: "in_review", result: "Agent evidence" });
   await find(owner, ".space-list-top button", "待验收 · 1");
@@ -456,6 +469,7 @@ async function run() {
 
   if (hasProjects) {
     await spaceLink("Other");
+    await find(owner, ".space-list .todo-row", "Other space fixture");
     await ownerButton("新建项目");
     await input(owner, "input[aria-label='项目名称']", "Release");
     await ownerButton("创建项目");
@@ -527,7 +541,11 @@ async function run() {
     await find(owner, ".space-worker-fields button", "确认回传结果");
     await input(owner, resultField, "Release evidence");
     await ownerButton("确认回传结果");
-    await find(owner, ".space-detail", "Release evidence");
+    await find(owner, ".space-detail .space-todo-heading .chip", "待验收");
+    await find(owner, ".space-detail .space-text", "Release evidence");
+    const published = (await rpc("space.get", { spaceId: other.id })).todos.find((todo) => todo.title === "Release work");
+    assert.equal(published.status, "in_review");
+    assert.equal(published.submittedReviewPolicy, "assignee");
     const changePolicy = async (policy) => {
       await ownerButton("项目设置");
       await input(owner, '[data-section="project"] select', policy);
@@ -536,7 +554,12 @@ async function run() {
       await ownerTodos();
     };
     await changePolicy("two_person");
-    await input(owner, ".space-detail textarea", "Verify again");
+    const afterPolicyChange = await rpc("space.get", { spaceId: other.id });
+    assert.equal(afterPolicyChange.projects.find((project) => project.id === second.id).reviewPolicy, "two_person");
+    const frozen = afterPolicyChange.todos.find((todo) => todo.id === published.id);
+    assert.equal(frozen.status, "in_review");
+    assert.equal(frozen.submittedReviewPolicy, "assignee");
+    await input(owner, ".space-detail fieldset:has(> h3) > label > textarea", "Verify again");
     await ownerButton("要求修改");
     await find(owner, ".space-detail", "Verify again");
     await changePolicy("assignee");
@@ -545,7 +568,8 @@ async function run() {
     await find(owner, ".space-worker-fields button", "确认回传结果");
     await input(owner, resultField, "Updated release evidence");
     await ownerButton("确认回传结果");
-    await find(owner, ".space-detail", "Updated release evidence");
+    await find(owner, ".space-detail .space-todo-heading .chip", "待验收");
+    await find(owner, ".space-detail .space-text", "Updated release evidence");
     await ownerButton("验收并完成");
     await find(owner, ".space-detail .chip", "已完成");
 
