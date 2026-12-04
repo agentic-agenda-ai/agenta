@@ -1,0 +1,58 @@
+.spaces-view {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.spaces-view :is(h1, h2, h3, p, dl) { margin: 0; }
+.spaces-view h1 { font-size: 19px; }
+.spaces-view h2 { font-size: 17px; }
+.spaces-view h3 { font-size: 14px; }
+.spaces-view fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.spaces-view :is(input:not([type="checkbox"]), textarea, select) {
+  padding: 6px 9px;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+}
+
+.space-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.space-toolbar { padding: 7px 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.space-toolbar .tab[aria-pressed="true"] { color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
+.space-refresh { margin-left: auto; }
+.spaces-view .space-create, .spaces-view .space-note { padding: 10px 16px; }
+.space-board {
+  display: grid;
+  grid-template-columns: minmax(190px, min(34%, var(--list-pane-width))) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.space-list { border-right: 1px solid var(--border); overflow: auto; }
+.space-list-top { padding: 12px 14px; }
+.space-detail, .spaces-view .space-management { overflow: auto; padding: 18px 22px; }
+.space-management { display: grid; align-content: start; gap: 24px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
+.space-fields, .space-fields label:not(.space-check) { display: grid; gap: 8px; min-width: 0; }
+.space-fields { align-content: start; gap: 12px; }
+.space-fields :is(textarea, input:not([type="checkbox"])) { width: 100%; box-sizing: border-box; }
+.space-fields textarea { resize: vertical; }
+.space-fields > button { justify-self: start; }
+.space-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.space-row > div, .space-text, .space-summary dd, .space-fields h2 { overflow-wrap: anywhere; }
+.space-group { border-top: 1px solid var(--border); padding-top: 9px; }
+.space-check { display: flex; align-items: center; gap: 6px; }
+.space-summary dt { font-weight: 600; }
+.space-summary dd { margin: 3px 0 12px; }
+.space-text, .space-summary dd { white-space: pre-wrap; }
+
+@media (max-width: 760px) {
+  .space-board { display: flex; flex-direction: column; overflow: auto; }
+  .space-list { flex: 0 0 auto; max-height: 38%; border-right: 0; border-bottom: 1px solid var(--border); }
+  .space-board .space-detail { overflow: visible; }
+}

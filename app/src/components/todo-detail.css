@@ -114,30 +114,3 @@
 .todo-prerequisites .todo-action-hint {
   margin: 0;
 }
-
-.todo-sharing > summary {
-  cursor: pointer;
-  font-weight: 600;
-}
-
-.todo-sharing-fields,
-.todo-sharing-fields label:not(.todo-sharing-checkbox) {
-  display: grid;
-  gap: 6px;
-}
-
-.todo-sharing-fields {
-  margin-block: 10px;
-  gap: 10px;
-}
-
-.todo-sharing-fields button,
-.todo-sharing-fields select {
-  justify-self: start;
-}
-
-.todo-sharing-checkbox {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}

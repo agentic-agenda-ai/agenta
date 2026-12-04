@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Agenta</title>
+  <link rel="stylesheet" href="/spaces/page.css">
+  <script src="/spaces/page.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="actions">
+      <span class="brand">Agenta</span>
+      <button id="language" type="button">English</button>
+    </header>
+    <h1 id="title" data-text="space"></h1>
+    <p id="notice" role="status" hidden></p>
+    <p id="error" role="alert" hidden></p>
+    <section id="invitation" hidden>
+      <p data-text="join-note"></p>
+      <button class="primary" id="join" type="button" data-text="join"></button>
+    </section>
+    <button id="retry" type="button" data-text="refresh" hidden></button>
+    <section id="board" hidden>
+      <div class="actions board-actions">
+        <span id="identity"></span>
+        <button id="refresh" type="button" data-text="refresh"></button>
+        <button id="agent-invite" type="button" data-text="agent-invite"></button>
+        <button id="agent-recopy" type="button" data-text="agent-recopy" hidden></button>
+      </div>
+      <div class="board">
+        <nav id="todo-nav" aria-labelledby="todo-list-heading">
+          <div class="actions">
+            <h2 id="todo-list-heading" data-text="all"></h2>
+            <button id="new" type="button" data-text="new"></button>
+          </div>
+          <p id="empty" data-text="empty" hidden></p>
+          <ul id="todos"></ul>
+        </nav>
+        <section id="detail" hidden>
+          <h2 id="todo-title"></h2>
+          <p id="todo-status" class="chip"></p>
+          <form id="todo-form" hidden>
+            <fieldset id="todo-fields">
+              <label><span data-text="title"></span><input name="title" required></label>
+              <label><span data-text="description"></span><textarea name="description" rows="3"></textarea></label>
+              <label><span data-text="criteria"></span><textarea name="doneWhen" rows="2"></textarea></label>
+              <label id="assignee-field"><span data-text="assignee"></span><select name="assignee"></select></label>
+              <label id="submission-result" hidden><span data-text="result"></span><textarea name="result" rows="2"></textarea></label>
+              <div class="actions">
+                <button class="primary" id="save" data-text="save"></button>
+                <button id="cancel" type="button" data-text="cancel"></button>
+                <button id="start" type="button" data-text="start" hidden></button>
+                <button id="submit-review" type="button" data-text="submit-review" hidden></button>
+              </div>
+            </fieldset>
+          </form>
+          <form id="dispatch" hidden>
+            <fieldset id="dispatch-fields">
+              <h3 data-text="dispatch-heading"></h3>
+              <div class="actions">
+                <label><span data-text="group"></span><select id="dispatch-group"></select></label>
+                <label><span>Agent</span><select id="dispatch-agent"></select></label>
+                <button id="send" type="submit" data-text="dispatch"></button>
+              </div>
+            </fieldset>
+          </form>
+          <ul id="runs" aria-label="Agent"></ul>
+          <dl id="todo-summary" hidden>
+            <dt data-text="description"></dt><dd id="description"></dd>
+            <dt data-text="criteria"></dt><dd id="criteria"></dd>
+            <dt data-text="assignee"></dt><dd id="assignee"></dd>
+          </dl>
+          <dl id="evidence" hidden>
+            <div id="result-area"><dt data-text="result"></dt><dd id="result"></dd></div>
+            <div id="feedback-area"><dt data-text="feedback"></dt><dd id="previous-feedback"></dd></div>
+          </dl>
+          <p id="own-submission" data-text="own-submission" hidden></p>
+          <form id="review" hidden>
+            <fieldset id="review-fields">
+              <label><span data-text="feedback"></span><textarea id="feedback" rows="2"></textarea></label>
+              <div class="actions">
+                <button class="primary" type="button" id="approve" data-text="approve"></button>
+                <button type="button" id="changes" data-text="changes"></button>
+              </div>
+            </fieldset>
+          </form>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

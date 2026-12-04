@@ -1,0 +1,288 @@
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const { mkdtempSync, readFileSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join, resolve } = require("node:path");
+const { createInterface } = require("node:readline");
+const { app, BrowserWindow, ipcMain } = require("electron");
+
+const root = resolve(__dirname, "../..");
+const profile = mkdtempSync(join(tmpdir(), "agenta-spaces-"));
+const home = join(profile, "daemon");
+app.setPath("userData", join(profile, "electron"));
+app.commandLine.appendSwitch("lang", "zh-CN");
+app.on("window-all-closed", () => {});
+
+let daemon, origin, token;
+const windows = [];
+const page = (window, fn, ...args) => window.webContents.executeJavaScript(
+  `(${fn})(...${JSON.stringify(args)})`,
+);
+
+async function start() {
+  const env = { ...process.env, AGENTA_HOME: home, AGENTA_HOST: "127.0.0.1", AGENTA_PORT: "0" };
+  delete env.AGENTA_COLLABORATION_BASE;
+  daemon = spawn(process.env.AGENTA_AGENTAD_BIN || join(root, "target/debug/agentad"), { env });
+  daemon.stderr.resume();
+  const lines = createInterface({ input: daemon.stdout });
+  for await (const line of lines) {
+    if (!line.startsWith("AGENTAD_READY ")) continue;
+    const { port } = JSON.parse(line.slice("AGENTAD_READY ".length));
+    token = readFileSync(join(home, "auth.token"), "utf8").trim();
+    origin = `http://127.0.0.1:${port}`;
+    ipcMain.handle("agenta:port", () => port);
+    ipcMain.handle("agenta:token", () => token);
+    return;
+  }
+  throw new Error("Space Hub did not start");
+}
+
+const request = (path, credential, body) => fetch(origin + path, {
+  method: "POST",
+  headers: { Authorization: "Bearer " + credential, "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+async function rpc(method, params = {}) {
+  const payload = await (await request("/rpc", token, { id: 1, jsonrpc: "2.0", method, params })).json();
+  assert.ifError(payload.error?.message);
+  return payload.result;
+}
+
+function windowFor(partition, preload) {
+  const window = new BrowserWindow({
+    show: false, width: 1400, height: 900,
+    webPreferences: { partition, preload, contextIsolation: true, backgroundThrottling: false },
+  });
+  windows.push(window);
+  return window;
+}
+
+async function find(window, selector, text = "", action) {
+  await page(window, (selector, text, action) => new Promise((resolve, reject) => {
+    const observer = new MutationObserver(check);
+    const timeout = setTimeout(() => {
+      observer.disconnect();
+      reject(new Error(`Missing ${selector} ${text}\n${document.body.innerText}`));
+    }, 8000);
+    function check() {
+      const element = Array.from(document.querySelectorAll(selector)).find((entry) =>
+        (entry.getClientRects().length || entry.matches("option:checked")) && entry.textContent.includes(text) && (!action || !entry.matches(":disabled")));
+      if (!element) return;
+      observer.disconnect();
+      clearTimeout(timeout);
+      if (action === "click") element.click();
+      resolve();
+    }
+    observer.observe(document.body, { subtree: true, attributes: true, childList: true, characterData: true });
+    check();
+  }), selector, text, action);
+}
+const click = (window, selector, label = "") => find(window, selector, label, "click");
+
+async function input(window, selector, value) {
+  await find(window, selector, "", "input");
+  await page(window, (selector, value) => {
+    const element = document.querySelector(selector);
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value").set.call(element, value);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+  }, selector, value);
+}
+
+async function clipboardFixture(window) {
+  await page(window, () => {
+    let copied = "";
+    Object.defineProperty(navigator, "clipboard", { value: {
+      async writeText(text) { copied = text; },
+      async readText() { return copied; },
+    } });
+  });
+}
+
+async function run() {
+  app.dock?.hide();
+  await start();
+  await rpc("app.completeOnboarding", { runtime: "fake", model: "fake-smart", effort: "medium", agentName: "Fake" });
+  const personal = await rpc("todo.create", { title: "Personal fixture", doneWhen: "Ordinary criteria", status: "ready" });
+  const personalSession = await rpc("session.create", { todoId: personal.id, initialPrompt: "Do the fixture task" });
+
+  const owner = windowFor("owner", join(root, "app/electron/preload.cjs"));
+  const guest = windowFor("guest");
+  const isolated = windowFor("isolated");
+  await owner.loadFile(join(root, "app/dist/index.html"));
+  await clipboardFixture(owner);
+  await click(owner, ".side-item", "协作空间");
+  const ownerButton = (text) => click(owner, ".spaces-view button", text);
+  const ownerTodo = (text) => click(owner, ".space-list .todo-row", text);
+  const manage = () => ownerButton("成员、小组和 Agent");
+  const ownerTodos = () => ownerButton("全部 Todo");
+  async function createSpace(name) {
+    await ownerButton("新建空间");
+    await input(owner, "input[aria-label='空间名称']", name);
+    await ownerButton("创建空间");
+    await find(owner, "select[aria-label='切换空间'] option:checked", name);
+    const spaces = await rpc("space.list");
+    return spaces.find((space) => space.name === name);
+  }
+  async function ownerCreateTodo(title) {
+    await ownerButton("新建 Todo");
+    await input(owner, "input[name=title]", title);
+    await input(owner, "textarea[name=doneWhen]", "Run the check");
+    await ownerButton("创建 Todo");
+    await find(owner, ".space-detail h2", title);
+  }
+
+  const space = await createSpace("Design");
+  await ownerCreateTodo("Shared fixture");
+  await ownerCreateTodo("Companion fixture");
+  const other = await createSpace("Other");
+  await ownerCreateTodo("Other space fixture");
+  await input(owner, "select[aria-label='切换空间']", space.id);
+  await ownerTodo("Shared fixture");
+  await manage();
+  await input(owner, "input[aria-label='成员显示名']", "Alex");
+  await ownerButton("邀请并复制链接");
+  await find(owner, "[role=status], .toast", "邀请链接已复制");
+  const invitation = new URL(await page(owner, () => navigator.clipboard.readText()));
+  assert.equal(invitation.origin, origin);
+  assert.equal(invitation.pathname, "/spaces/" + space.id);
+  await ownerTodos();
+  await ownerTodo("Shared fixture");
+
+  await isolated.loadURL(origin + invitation.pathname);
+  await find(isolated, "#error", "邀请或访问凭证已失效");
+  await guest.loadURL(invitation.href);
+  await find(guest, "#invitation");
+  assert.equal(await page(guest, () => location.hash), "");
+  await click(guest, "#join");
+  await find(guest, "#identity", "Alex · 成员");
+  await find(guest, "#todos button", "Companion fixture");
+  const credential = await page(guest, () => localStorage.getItem("agenta:space:member:" + location.pathname));
+  assert.ok(credential && credential !== token);
+  assert.equal((await request(invitation.pathname + "/join", invitation.hash.slice(1), {})).status, 401);
+  assert.equal((await request("/spaces/" + other.id + "/rpc", credential, { method: "space.get" })).status, 401);
+  assert.equal((await request("/rpc", credential, { id: 1, jsonrpc: "2.0", method: "todo.list" })).status, 401);
+  const guestText = await page(guest, () => document.body.innerText);
+  for (const absent of ["Personal fixture", "Other space fixture", invitation.hash.slice(1), credential, token]) {
+    assert.ok(!guestText.includes(absent), "Guest exposed data outside its workbench");
+  }
+  await guest.loadURL(origin + invitation.pathname);
+  await find(guest, "#identity", "Alex · 成员");
+
+  await click(guest, "#todos button", "Shared fixture");
+  const edited = "Shared fixture <img src=x onerror=alert(1)>";
+  await input(guest, "#todo-form input[name=title]", edited);
+  await click(guest, "#start");
+  await find(guest, "#todo-status", "进行中");
+  assert.equal(await page(guest, () => document.querySelectorAll("#todos img, #detail img").length), 0);
+  await page(owner, () => document.querySelector(".space-detail .primary-button").click());
+  await find(owner, ".todo-inline-error", "请刷新空间后重试");
+  await ownerButton("刷新");
+  await find(owner, ".space-detail h2", edited);
+  await input(guest, "#todo-form textarea[name=result]", "First result");
+  await click(guest, "#submit-review");
+  await find(guest, "#own-submission", "等待其他成员验收");
+  await ownerButton("刷新");
+  await find(owner, ".space-detail", "First result");
+  await input(owner, ".space-detail textarea", "Add the receipt");
+  await ownerButton("要求修改");
+  await click(guest, "#refresh");
+  await find(guest, "#previous-feedback", "Add the receipt");
+
+  await input(owner, ".space-detail textarea", "Updated description");
+  await ownerButton("提交验收");
+  await find(owner, ".space-detail", "等待其他成员验收");
+  await click(guest, "#refresh");
+  await find(guest, "#description", "Updated description");
+  await click(guest, "#approve");
+  await find(guest, "#todo-status", "已完成");
+  const ownerState = () => rpc("space.get", { spaceId: space.id });
+  assert.equal((await ownerState()).todos.find((todo) => todo.title === edited).status, "done");
+  console.log("PASS: both renderers edit and review the same Todo, with stale-version and space isolation checks");
+
+  await click(guest, "#new");
+  await input(guest, "#todo-form input[name=title]", "Agent work");
+  await input(guest, "#todo-form textarea[name=doneWhen]", "Return the result");
+  await click(guest, "#save");
+  await find(guest, "#todo-title", "Agent work");
+  await clipboardFixture(guest);
+  await click(guest, "#agent-invite");
+  await find(guest, "#notice", "链接已复制");
+  const agentInvite = new URL(await page(guest, () => navigator.clipboard.readText()));
+  assert.equal(agentInvite.pathname, invitation.pathname + "/agent-accept");
+  const registration = await request(agentInvite.pathname, agentInvite.hash.slice(1), { name: "Alex Agent", runtime: "fake" });
+  assert.equal(registration.status, 200);
+  const worker = await registration.json();
+  const workerCall = async (body) => {
+    const response = await request(invitation.pathname + "/worker", worker.credential, body);
+    assert.equal(response.status, 200);
+    return (await response.json()).result;
+  };
+  assert.equal((await request(invitation.pathname + "/rpc", worker.credential, { method: "space.get" })).status, 401);
+  await manage();
+  await ownerButton("刷新");
+  await find(owner, ".space-row", "Alex Agent");
+  await find(owner, ".space-row", "离线");
+  await workerCall({ operation: "heartbeat" });
+  await ownerButton("刷新");
+  await find(owner, ".space-row", "在线");
+  await input(owner, "input[aria-label='小组名称']", "Design team");
+  await ownerButton("新建小组");
+  await find(owner, ".space-group strong", "Design team");
+  await click(owner, ".space-group input[type=checkbox]");
+  await ownerButton("保存小组成员");
+  await ownerTodos();
+  await ownerTodo("Agent work");
+  const group = (await ownerState()).groups.find((entry) => entry.name === "Design team");
+  await click(guest, "#refresh");
+  await input(guest, "#dispatch-group", group.id);
+  await input(guest, "#dispatch-agent", worker.agentId);
+  await click(guest, "#send");
+  await find(guest, "#runs li", "排队中");
+  const claim = await workerCall({ operation: "claim" });
+  assert.equal(claim.title, "Agent work");
+  await workerCall({ operation: "result", runId: claim.runId, leaseId: claim.leaseId, status: "in_review", result: "Agent evidence" });
+  await ownerButton("刷新");
+  await find(owner, ".space-detail", "Agent evidence");
+  await ownerButton("验收并完成");
+  await find(owner, ".space-detail .chip", "已完成");
+  console.log("PASS: guest Agent invite, online/offline, group assignment by a member, worker result, and owner acceptance");
+
+  await manage();
+  await page(owner, () => { window.confirm = () => true; });
+  await click(owner, "button[aria-label='撤销 Alex 的访问权限']");
+  await find(owner, ".space-row", "成员 · 已撤销");
+  await click(guest, "#refresh");
+  await find(guest, "#error", "邀请或访问凭证已失效");
+  assert.equal(await page(guest, () => localStorage.getItem("agenta:space:member:" + location.pathname)), null);
+
+  await rpc("approval.request", {
+    sessionId: personalSession.id, title: "Ordinary review", detail: "Ordinary evidence", action: { kind: "todoComplete" },
+  });
+  await click(owner, ".side-item", "全部 Todo");
+  await click(owner, ".todo-main .todo-row", "Personal fixture");
+  await click(owner, ".todo-detail-nav .tab", "概览");
+  assert.equal(await page(owner, () => document.querySelector(".todo-sharing")), null);
+  await click(owner, ".todo-approvals button", "验收完成");
+  await find(owner, ".toast", "已标记完成");
+  assert.equal((await rpc("todo.list")).find((todo) => todo.id === personal.id).status, "done");
+  console.log("PASS: member revocation clears browser access and regular personal Todo acceptance still works");
+}
+
+async function finish(code) {
+  for (const window of windows) window.destroy();
+  if (daemon && daemon.exitCode === null && daemon.signalCode === null) {
+    const exited = once(daemon, "exit");
+    daemon.kill("SIGTERM");
+    await exited;
+  }
+  rmSync(profile, { recursive: true, force: true });
+  app.exit(code);
+}
+
+app.whenReady().then(run).then(() => finish(0), (error) => {
+  console.error(error);
+  return finish(1);
+});
