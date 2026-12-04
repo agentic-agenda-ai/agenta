@@ -40,12 +40,13 @@ const statusLabels: Record<BackgroundRunStatus, string> = {
 export function TodoBackgroundRuns({ todoId, sessions, onOpenSession }: {
   todoId: string;
   sessions: Session[];
-  onOpenSession: (session: Session) => void;
+  onOpenSession: (session: Session, focusId: string) => void;
 }) {
   const { connection, onEvent, rpc } = useApp();
   const online = connection === "online";
   const [background, setBackground] = useState<TodoBackground>();
   const [loadError, setLoadError] = useState<string>();
+  const [mutationError, setMutationError] = useState<string>();
   const [reload, setReload] = useState(0);
   const [busy, setBusy] = useState(false);
   const changing = useRef(false);
@@ -84,9 +85,10 @@ export function TodoBackgroundRuns({ todoId, sessions, onOpenSession }: {
   }, [online, onEvent, reload, rpc, todoId]);
 
   async function change(key?: string) {
-    if (!online || !background || changing.current) return;
+    if (!online || !background || loadError || changing.current) return;
     changing.current = true;
     setBusy(true);
+    setMutationError(undefined);
     try {
       if (key === undefined) {
         const params: SetTodoBackgroundPausedParams = { todoId, paused: !background.paused };
@@ -95,8 +97,8 @@ export function TodoBackgroundRuns({ todoId, sessions, onOpenSession }: {
         const params: RetryBackgroundRunParams = { todoId, key };
         await rpc("background.retry", params);
       }
-    } catch {
-      // The RPC client reports the error. Refresh in case another window changed the queue.
+    } catch (error) {
+      setMutationError(routineErrorText(error instanceof Error ? error.message : String(error)));
     } finally {
       setReload((value) => value + 1);
       setBusy(false);
@@ -109,7 +111,7 @@ export function TodoBackgroundRuns({ todoId, sessions, onOpenSession }: {
       <div className="settings-section-heading">
         <h2 className="settings-section-title">{t("后台运行")}</h2>
         <div className="settings-actions">
-          <button type="button" className="ghost-button" disabled={!online || !background || busy}
+          <button type="button" className="ghost-button" disabled={!online || !background || Boolean(loadError) || busy}
             onClick={() => void change()}>
             {t(background?.paused ? "继续后台运行" : "暂停后台运行")}
           </button>
@@ -124,10 +126,12 @@ export function TodoBackgroundRuns({ todoId, sessions, onOpenSession }: {
       </p> : null}
       {!online ? <p className="settings-row-meta">{t("连接恢复后可用")}</p> : null}
       {loadError ? <p className="todo-inline-error" role="alert">{loadError}</p> : null}
+      {mutationError ? <p className="todo-inline-error" role="alert">{mutationError}</p> : null}
       {background ? (
         <div className="settings-panel">
           {background.runs.length === 0 ? <p className="settings-empty">{t("还没有后台执行记录。")}</p> :
             background.runs.map((run) => {
+              const originId = `background-source-${run.key}`;
               const session = sessions.find((item) => item.id === run.sessionId);
               const times = [
                 run.queuedAt && t("入队 · {0}", dateTime(run.queuedAt)),
@@ -150,9 +154,9 @@ export function TodoBackgroundRuns({ todoId, sessions, onOpenSession }: {
                       <div className="settings-row-meta" title={run.sessionId}>{t("原会话不可用")}</div> : null}
                   </div>
                   <div className="settings-actions">
-                    {session ? <button type="button" className="ghost-button" onClick={() => onOpenSession(session)}
+                    {session ? <button type="button" className="ghost-button" id={originId} onClick={() => onOpenSession(session, originId)}
                       title={session.title}>{t("打开原会话")}</button> : null}
-                    {run.canRetry ? <button type="button" className="ghost-button" disabled={!online || busy}
+                    {run.canRetry ? <button type="button" className="ghost-button" disabled={!online || Boolean(loadError) || busy}
                       onClick={() => void change(run.key)}>{t("重试")}</button> : null}
                   </div>
                 </div>

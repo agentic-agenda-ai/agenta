@@ -19,7 +19,6 @@ import { useApp } from "../state";
 import {
   clockTime,
   dateTime,
-  dueLabel,
   priorityLabel,
   quadrantLabel,
   sessionStatusLabel,
@@ -30,7 +29,7 @@ import { localDateTimeInput } from "../lib/schedule";
 import { summarizeTodoTitle } from "../lib/todos";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { todoHandoffMarkdown } from "../lib/todoHandoff";
-import { todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
+import { todoDependentIds, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
 import { ConversationArtifactWorkspace } from "./ConversationArtifacts";
 import { ConversationOverview } from "./ConversationOverview";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, TodoConversationControls, type ComposerSendInput } from "./TodoConversation";
@@ -47,12 +46,12 @@ import { TodoBackgroundRuns } from "./TodoBackgroundRuns";
 import { TodoMemory } from "./TodoMemory";
 import { TodoApprovals, todoActionCardId } from "./TodoApprovals";
 import { TodoDelegations } from "./TodoDelegations";
-import { TodoPullRequests } from "./TodoPullRequests";
+import { TodoPullRequests, todoPullRequestUrl } from "./TodoPullRequests";
 import { externalConversationUrl } from "../lib/conversation-links";
 import "./todo-detail.css";
 
 type Tab = "overview" | "plan" | "sessions" | "diff" | "followups" | "memory";
-type EvidenceLocation = { sessionId: string; tab: "overview" | "memory"; focusId: string };
+type EvidenceLocation = { sessionId: string; tab: "overview" | "memory" | "followups"; focusId: string };
 
 const statusOptions: TodoStatus[] = [
   "unscheduled",
@@ -71,6 +70,7 @@ function openingTab(todo: Todo, nextStep: TodoNextStep | undefined, sessionId: s
   if (todo.status === "done" || todo.status === "archived" || nextStep?.kind === "review" ||
       nextStep?.kind === "attention" || (nextStep?.kind === "approval" && nextStep.actionId)) return "overview";
   if (nextStep?.kind === "followup") return "followups";
+  if (!nextStep && (todo.status === "unscheduled" || todo.status === "ready")) return "overview";
   return "sessions";
 }
 
@@ -144,6 +144,7 @@ export function TodoDetail({
   const [updating, setUpdating] = useState(false);
   const [updateError, setUpdateError] = useState<string>();
   const [actionInFlight, setActionInFlight] = useState(false);
+  const editButton = useRef<HTMLButtonElement>(null);
   const composeRef = useRef<HTMLTextAreaElement>(null);
   const returnFromHistory = useRef<HTMLButtonElement>(null);
   const updatingTodo = useRef(false);
@@ -514,7 +515,8 @@ export function TodoDetail({
     const executor = sessions.find((session) => session.id === executorId)
       ?? currentSessions[0] ?? sessions[0];
     const owner = bootstrap?.agents.find((agent) => agent.id === executor?.agentId) ?? progressAgent ?? assignee;
-    return copyTextWithFeedback(todoHandoffMarkdown(todo, {
+    const pullRequests = todo.pullRequests?.filter((link) => todoPullRequestUrl(link.url, link));
+    return copyTextWithFeedback(todoHandoffMarkdown({ ...todo, pullRequests }, {
       owner: owner?.name,
       group: group?.name,
       nextStep,
@@ -578,7 +580,7 @@ export function TodoDetail({
                 ) : (todo.status === "done" ? tab !== "overview" : showStageLink) && !(evidence && tab === "sessions") ? (
                   <button type="button" className="primary-button" title={nextStepHint} onClick={openNextStep}>{stageLinkLabel}</button>
                 ) : null}
-                <button type="button" className="ghost-button todo-detail-edit" onClick={() => setEditing(true)}>
+                <button type="button" className="ghost-button todo-detail-edit" ref={editButton} onClick={() => setEditing(true)}>
                   {t("编辑")}
                 </button>
               </>
@@ -606,7 +608,7 @@ export function TodoDetail({
             </span>
           ) : null}
           {todo.plannedStartAt ? <span className="todo-detail-fact">{t("计划开始")} {dateTime(todo.plannedStartAt)}</span> : null}
-          {todo.dueAt ? <span className="todo-detail-fact todo-detail-due">{t("截止") + " "} {dueLabel(todo.dueAt)}</span> : null}
+          {todo.dueAt ? <span className="todo-detail-fact todo-detail-due">{t("截止")} {dateTime(todo.dueAt)}</span> : null}
           {workspaces.map((workspace) => (
             <span className="todo-detail-fact" key={workspace.id}>
               {workspace.name}
@@ -664,7 +666,10 @@ export function TodoDetail({
           <button className={`tab${tab === "diff" ? " active" : ""}`} aria-pressed={tab === "diff"} onClick={() => setTab("diff")}>
             {t("变更") + " "} {diff?.hasChanges ? "·" : ""}
           </button>
-          <button className={`tab${tab === "followups" ? " active" : ""}`} aria-pressed={tab === "followups"} onClick={() => setTab("followups")}>
+          <button className={`tab${tab === "followups" ? " active" : ""}`} aria-pressed={tab === "followups"} onClick={() => {
+            if (evidence?.tab === "followups") backFromEvidence();
+            else setTab("followups");
+          }}>
             {t("定时跟进")}
           </button>
           <button className={`tab${tab === "memory" ? " active" : ""}`} aria-pressed={tab === "memory"} onClick={() => setTab("memory")}>
@@ -712,6 +717,7 @@ export function TodoDetail({
           acceptBlock={approvalBlock}
           mutationsPaused={updating || creating || sending}
           onOpenSession={(session, focusId) => openEvidence(session, "overview", focusId)}
+          onOpenLink={openLink}
           onResolve={resolveAction}
         />
         {tab === "sessions" ? (
@@ -723,7 +729,8 @@ export function TodoDetail({
                   else if (archived || !activeSession) setTab("overview");
                   else showCurrentConversation(undefined, true);
                 }}>
-                  {t(evidence ? evidence.tab === "memory" ? "返回记忆" : "返回审批与验收"
+                  {t(evidence ? evidence.tab === "memory" ? "返回记忆"
+                    : evidence.tab === "followups" ? "返回后台运行" : "返回审批与验收"
                     : archived || !activeSession ? "返回概览" : "返回当前对话")}
                 </button>
                 <span>{displayedSession.title || t("未命名会话")} · {t(sessionStatusLabel[displayedSession.status])}
@@ -757,16 +764,16 @@ export function TodoDetail({
           <ConversationApproval session={displayedSession} busy={!online || detailBusy} onApprove={onApprove} />
         ) : null}
 
-        {tab === "followups" ? (
-          <>
+        {tab === "followups" || evidence?.tab === "followups" ? (
+          <div hidden={tab !== "followups"}>
             {archived ? (
               <fieldset disabled className="todo-archived-followups">
                 <RoutinesView todo={todo} />
               </fieldset>
             ) : <RoutinesView todo={todo} />}
             <TodoBackgroundRuns key={todo.id} todoId={todo.id} sessions={sessions}
-              onOpenSession={(session) => selectConversation(session, false)} />
-          </>
+              onOpenSession={(session, focusId) => openEvidence(session, "followups", focusId)} />
+          </div>
         ) : null}
         {tab === "memory" ? (
           <TodoMemory todo={todo} onOpenSession={(session, focusId) => openEvidence(session, "memory", focusId)} />
@@ -1121,11 +1128,12 @@ export function TodoDetail({
           key={todo.id}
           todo={todo}
           closureBlock={closureBlock}
+          returnFocus={editButton}
           busy={detailBusy}
           onClose={() => setEditing(false)}
           onSaved={async () => {
             setEditing(false);
-            await refresh();
+            await refresh().catch(() => {});
           }}
         />
       ) : null}
@@ -1136,12 +1144,14 @@ export function TodoDetail({
 function EditTodoModal({
   todo,
   closureBlock,
+  returnFocus,
   busy,
   onClose,
   onSaved,
 }: {
   todo: Todo;
   closureBlock?: string;
+  returnFocus: React.RefObject<HTMLButtonElement | null>;
   busy: boolean;
   onClose: () => void;
   onSaved: () => Promise<void>;
@@ -1154,6 +1164,7 @@ function EditTodoModal({
   const [title, setTitle] = useState(original.title);
   const [description, setDescription] = useState(original.description);
   const [doneWhen, setDoneWhen] = useState(original.doneWhen);
+  const [criteriaBase, setCriteriaBase] = useState(original);
   const [status, setStatus] = useState<TodoStatus>(original.status);
   const [priority, setPriority] = useState<Priority>(original.priority);
   const originalDueAt = original.dueAt ? localDateTimeInput(new Date(original.dueAt)) : "";
@@ -1166,6 +1177,12 @@ function EditTodoModal({
   const [assigneeId, setAssigneeId] = useState(original.assigneeAgentId ?? "");
   const [workspaceIds, setWorkspaceIds] = useState(original.workspaceIds);
   const [saving, setSaving] = useState(false);
+  const savingRequest = useRef(false);
+  const [saveError, setSaveError] = useState<string>();
+  const todos = bootstrap?.todos ?? [];
+  const dependents = todoDependentIds(original.id, todos);
+  const prerequisitesChanged = prerequisiteIds.length !== originalPrerequisites.length ||
+    prerequisiteIds.some((id) => !originalPrerequisites.includes(id));
 
   const groups = bootstrap?.groups ?? [];
   const group = groups.find((entry) => entry.id === groupId);
@@ -1193,30 +1210,48 @@ function EditTodoModal({
   const workspaceConflict = group && !compatibleGroupIds.has(group.id);
   const invalidAssignment = workspaceConflict && (groupChanged || workspaceIdsChanged);
   const invalidStatus = Boolean(closureBlock && status !== original.status && (status === "done" || status === "archived"));
-  const saveDisabled = saving || busy || connection !== "online" || invalidStatus || invalidAssignment;
+  const criteriaChanged = doneWhen !== criteriaBase.doneWhen;
+  const criteriaConflict = criteriaChanged && (todo.doneWhen !== criteriaBase.doneWhen ||
+    (todo.doneWhenRevision ?? null) !== (criteriaBase.doneWhenRevision ?? null));
+  const dirty = title !== original.title || description !== original.description || criteriaChanged ||
+    status !== original.status || priority !== original.priority || projectId !== originalProjectId ||
+    plannedStart !== originalPlannedStart || dueAt !== originalDueAt || prerequisitesChanged ||
+    groupChanged || assigneeChanged || workspaceIdsChanged;
+  const saveDisabled = saving || busy || connection !== "online" || invalidStatus || invalidAssignment ||
+    criteriaConflict || !title.trim();
+
+  function close() {
+    if (savingRequest.current || (dirty && !window.confirm(t("放弃当前 Todo 草稿？")))) return;
+    onClose();
+  }
 
   function changeGroup(nextGroupId: string) {
     if (nextGroupId && !compatibleGroupIds.has(nextGroupId)) return;
-    setGroupId(nextGroupId);
-
+    if (nextGroupId === groupId) return;
     const nextGroup = groups.find((entry) => entry.id === nextGroupId);
-    if (!nextGroup || !assigneeId || nextGroup.leadAgentId === assigneeId) return;
     const isMember = bootstrap?.memberships.some(
-      (membership) => membership.groupId === nextGroup.id && membership.agentId === assigneeId,
+      (membership) => membership.groupId === nextGroupId && membership.agentId === assigneeId,
     );
-    if (!isMember) setAssigneeId("");
+    if (nextGroup && assigneeId && nextGroup.leadAgentId !== assigneeId && !isMember) {
+      const name = agents.find((agent) => agent.id === assigneeId)?.name ?? t("当前 Agent 不可用");
+      if (!window.confirm(t("切换小组会清除默认 Agent「{0}」。继续？", name))) return;
+      setAssigneeId("");
+    }
+    setGroupId(nextGroupId);
   }
 
   async function save() {
-    if (saveDisabled) return;
+    if (saveDisabled || savingRequest.current) return;
+    savingRequest.current = true;
     setSaving(true);
+    setSaveError(undefined);
     try {
       const params: UpdateTodoParams = {
         id: original.id,
         ...(projectId && projectId !== originalProjectId ? { projectId } : {}),
-        title: title !== original.title ? title.trim() || null : null,
+        title: title !== original.title ? title.trim() : null,
         description: description !== original.description ? description : null,
-        doneWhen: doneWhen !== original.doneWhen ? doneWhen : null,
+        doneWhen: criteriaChanged ? doneWhen : null,
         status: status !== original.status ? status : null,
         priority: priority !== original.priority ? priority : null,
         quadrant: null,
@@ -1224,7 +1259,7 @@ function EditTodoModal({
         clearDueAt: !dueAt && dueAt !== originalDueAt,
         plannedStartAt: plannedStart && plannedStart !== originalPlannedStart ? new Date(plannedStart).toISOString() : null,
         clearPlannedStartAt: !plannedStart && plannedStart !== originalPlannedStart,
-        prerequisiteIds: prerequisiteIds === originalPrerequisites ? null : prerequisiteIds,
+        prerequisiteIds: prerequisitesChanged ? prerequisiteIds : null,
         groupId: groupChanged ? groupId || null : null,
         clearGroup: groupChanged && !groupId,
         assigneeAgentId: assigneeChanged ? assigneeId || null : null,
@@ -1244,9 +1279,10 @@ function EditTodoModal({
       };
       await rpc("todo.update", params);
       await onSaved();
-    } catch {
-      // handled by rpc
+    } catch (error) {
+      setSaveError(error instanceof Error ? t(error.message) : t("保存失败"));
     } finally {
+      savingRequest.current = false;
       setSaving(false);
     }
   }
@@ -1254,10 +1290,12 @@ function EditTodoModal({
   return (
     <Modal
       title={t("编辑 Todo")}
-      onClose={onClose}
+      initialFocus="#edit-todo-title"
+      returnFocus={returnFocus}
+      onClose={close}
       footer={
         <>
-          <button className="ghost-button" onClick={onClose}>
+          <button className="ghost-button" disabled={saving} onClick={close}>
             {t("取消")}
           </button>
           <button className="primary-button" disabled={saveDisabled} onClick={() => void save()}>
@@ -1266,137 +1304,160 @@ function EditTodoModal({
         </>
       }
     >
-      {projects?.length && projectId ? (
-        <div>
-          <label htmlFor="edit-todo-project" className="field-label">{t("所属项目")}</label>
-          <ChoiceSelect id="edit-todo-project" value={projectId}
-            options={projects.filter((project) => !project.archived || project.id === originalProjectId)
-              .map((project) => ({ value: project.id, label: projectName(project, t("个人待办")) }))}
-            onChange={setProjectId} />
-        </div>
-      ) : null}
-      <div>
-        <div className="field-label">{t("标题")}</div>
-        <input className="text-input" value={title} onChange={(event) => setTitle(event.target.value)} />
-      </div>
-      <div>
-        <div className="field-label">{t("描述")}</div>
-        <textarea className="textarea" value={description} onChange={(event) => setDescription(event.target.value)} />
-      </div>
-      <div>
-        <div className="field-label">{t("完成标准")}</div>
-        <textarea className="textarea" value={doneWhen} onChange={(event) => setDoneWhen(event.target.value)} />
-      </div>
-      <div className="row-2">
-        <div>
-          <label className="field-label" htmlFor="edit-todo-status">{t("状态")}</label>
-          <ChoiceSelect
-            id="edit-todo-status"
-            value={status}
-            options={statusOptions.map((value) => ({
-              value, label: t(todoStatusLabel[value]),
-              disabled: Boolean(closureBlock && value !== original.status && (value === "done" || value === "archived")),
-            }))}
-            onChange={setStatus}
-          />
-          {closureBlock ? <p className="todo-action-hint">{closureBlock}</p> : null}
-        </div>
-        <div>
-          <label className="field-label" htmlFor="edit-todo-priority">{t("优先级")}</label>
-          <ChoiceSelect
-            id="edit-todo-priority"
-            value={priority}
-            options={priorityOptions.map((value) => ({ value, label: t(priorityLabel[value]) }))}
-            onChange={setPriority}
-          />
-        </div>
-      </div>
-      <div className="row-2">
-        <div>
-          <label className="field-label" htmlFor="edit-todo-planned">{t("计划开始")}</label>
-          <input className="text-input" id="edit-todo-planned" type="datetime-local"
-            value={plannedStart} onChange={(event) => setPlannedStart(event.target.value)} />
-        </div>
-        <div>
-          <label className="field-label" htmlFor="edit-todo-due">{t("截止时间")}</label>
-          <input
-            className="text-input"
-            id="edit-todo-due"
-            type="datetime-local"
-            value={dueAt}
-            onChange={(event) => setDueAt(event.target.value)}
-          />
-        </div>
-      </div>
-      <div className="row-2">
-        <div>
-          <div className="field-label" id="edit-todo-group-label">{t("小组")}</div>
-          <ChoiceSelect
-            aria-labelledby="edit-todo-group-label"
-            value={groupId}
-            options={[
-              { value: "", label: t("未分配") },
-              ...(groupId && !group ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
-              ...groups.map((entry) => ({
-                value: entry.id,
-                label: `${entry.emoji} ${entry.name}`,
-                disabled: !compatibleGroupIds.has(entry.id),
-              })),
-            ]}
-            onChange={changeGroup}
-          />
-        </div>
-        <div>
-          <div className="field-label" id="edit-todo-assignee-label">{t("Todo 默认 Agent")}</div>
-          <ChoiceSelect
-            aria-labelledby="edit-todo-assignee-label"
-            value={assigneeId}
-            options={[
-              { value: "", label: group ? t("由组长决定") : t("未指定") },
-              ...(assigneeId && !agents.some((agent) => agent.id === assigneeId)
-                ? [{ value: assigneeId, label: t("当前 Agent 不可用"), disabled: true }]
-                : []),
-              ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${agent.title}` })),
-            ]}
-            onChange={setAssigneeId}
-          />
-        </div>
-      </div>
-      <div>
-        <div className="field-label" id="edit-todo-workspaces">{t(projects ? "执行目录（可多选）" : "工作区（可多选）")}</div>
-        <MultiChoicePicker
-          variant="tags"
-          labelId="edit-todo-workspaces"
-          addLabel={t("选择工作区")}
-          searchLabel={t("搜索工作区")}
-          emptyLabel={t("临时工作区")}
-          values={workspaceIds}
-          options={workspaceOptions}
-          onChange={setWorkspaceIds}
-          disabled={saving}
-        />
-        {workspaceConflict ? (
-          <div className="step-sub">{t("当前小组的权限未覆盖全部已选工作区。")}</div>
+      {saveError ? <p className="todo-inline-error" role="alert">{saveError}</p> : null}
+      {connection !== "online" ? <p className="todo-action-hint" role="status">{t("连接恢复后可用")}</p> : null}
+      <fieldset disabled={saving} style={{ border: 0, margin: 0, padding: 0, minWidth: 0, display: "grid", gap: 12 }}>
+        {projects?.length && projectId ? (
+          <div>
+            <label htmlFor="edit-todo-project" className="field-label">{t("所属项目")}</label>
+            <ChoiceSelect id="edit-todo-project" value={projectId}
+              options={projects.filter((project) => !project.archived || project.id === originalProjectId)
+                .map((project) => ({ value: project.id, label: projectName(project, t("个人待办")) }))}
+              onChange={setProjectId} />
+          </div>
         ) : null}
-      </div>
-      <div>
-        <div className="field-label" id="edit-todo-prerequisites">{t("前置 Todo")}</div>
-        <MultiChoicePicker
-          variant="tags"
-          labelId="edit-todo-prerequisites"
-          addLabel={t("添加前置 Todo")}
-          searchLabel={t("搜索前置 Todo")}
-          unavailableLabel={t("前置 Todo 不可用")}
-          values={prerequisiteIds}
-          options={(bootstrap?.todos ?? []).filter((task) =>
-            task.id !== original.id && (task.status !== "archived" || prerequisiteIds.includes(task.id))
-          ).map((task) => ({
-            value: task.id, label: summarizeTodoTitle(task.title), description: t(todoStatusLabel[task.status]),
-          }))}
-          onChange={setPrerequisiteIds}
-          disabled={saving}
-        />
-      </div>
+        <div>
+          <label className="field-label" htmlFor="edit-todo-title">{t("标题")}</label>
+          <input id="edit-todo-title" className="text-input" required value={title}
+            aria-invalid={!title.trim()} aria-describedby={!title.trim() ? "edit-todo-title-error" : undefined}
+            onChange={(event) => setTitle(event.target.value)} />
+          {!title.trim() ? <p id="edit-todo-title-error" className="todo-inline-error">{t("Todo 标题不能为空")}</p> : null}
+        </div>
+        <div>
+          <label className="field-label" htmlFor="edit-todo-description">{t("描述")}</label>
+          <textarea id="edit-todo-description" className="textarea" value={description} onChange={(event) => setDescription(event.target.value)} />
+        </div>
+        <div>
+          <label className="field-label" htmlFor="edit-todo-criteria">{t("完成标准")}</label>
+          <textarea id="edit-todo-criteria" className="textarea" value={doneWhen} onChange={(event) => setDoneWhen(event.target.value)} />
+          {criteriaConflict ? (
+            <>
+              <p className="todo-inline-error" role="alert">{t("完成标准已更新。请核对当前版本后再保存。")}</p>
+              <p className="todo-field-content">{t("当前完成标准")} · {todo.doneWhen.trim() || t("未填写完成标准")}</p>
+              <button type="button" className="ghost-button" onClick={() => setCriteriaBase(todo)}>
+                {t("核对后保留我的完成标准")}
+              </button>
+              <button type="button" className="ghost-button" onClick={() => {
+                setCriteriaBase(todo);
+                setDoneWhen(todo.doneWhen);
+              }}>{t("使用当前完成标准")}</button>
+            </>
+          ) : null}
+        </div>
+        <div className="row-2">
+          <div>
+            <label className="field-label" htmlFor="edit-todo-status">{t("状态")}</label>
+            <ChoiceSelect
+              id="edit-todo-status"
+              value={status}
+              options={statusOptions.map((value) => ({
+                value, label: t(todoStatusLabel[value]),
+                disabled: Boolean(closureBlock && value !== original.status && (value === "done" || value === "archived")),
+              }))}
+              onChange={setStatus}
+            />
+            {closureBlock ? <p className="todo-action-hint">{closureBlock}</p> : null}
+          </div>
+          <div>
+            <label className="field-label" htmlFor="edit-todo-priority">{t("优先级")}</label>
+            <ChoiceSelect
+              id="edit-todo-priority"
+              value={priority}
+              options={priorityOptions.map((value) => ({ value, label: t(priorityLabel[value]) }))}
+              onChange={setPriority}
+            />
+          </div>
+        </div>
+        <div className="row-2">
+          <div>
+            <label className="field-label" htmlFor="edit-todo-planned">{t("计划开始")}</label>
+            <input className="text-input" id="edit-todo-planned" type="datetime-local"
+              value={plannedStart} onChange={(event) => setPlannedStart(event.target.value)} />
+          </div>
+          <div>
+            <label className="field-label" htmlFor="edit-todo-due">{t("截止时间")}</label>
+            <input
+              className="text-input"
+              id="edit-todo-due"
+              type="datetime-local"
+              value={dueAt}
+              onChange={(event) => setDueAt(event.target.value)}
+            />
+          </div>
+        </div>
+        <div className="row-2">
+          <div>
+            <div className="field-label" id="edit-todo-group-label">{t("小组")}</div>
+            <ChoiceSelect
+              aria-labelledby="edit-todo-group-label"
+              value={groupId}
+              options={[
+                { value: "", label: t("未分配") },
+                ...(groupId && !group ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
+                ...groups.map((entry) => ({
+                  value: entry.id,
+                  label: `${entry.emoji} ${entry.name}`,
+                  disabled: !compatibleGroupIds.has(entry.id),
+                })),
+              ]}
+              onChange={changeGroup}
+            />
+          </div>
+          <div>
+            <div className="field-label" id="edit-todo-assignee-label">{t("Todo 默认 Agent")}</div>
+            <ChoiceSelect
+              aria-labelledby="edit-todo-assignee-label"
+              value={assigneeId}
+              options={[
+                { value: "", label: group ? t("由组长决定") : t("未指定") },
+                ...(assigneeId && !agents.some((agent) => agent.id === assigneeId)
+                  ? [{ value: assigneeId, label: t("当前 Agent 不可用"), disabled: true }]
+                  : []),
+                ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${agent.title}` })),
+              ]}
+              onChange={setAssigneeId}
+            />
+          </div>
+        </div>
+        <div>
+          <div className="field-label" id="edit-todo-workspaces">{t(projects ? "执行目录（可多选）" : "工作区（可多选）")}</div>
+          <MultiChoicePicker
+            variant="tags"
+            labelId="edit-todo-workspaces"
+            addLabel={t("选择工作区")}
+            searchLabel={t("搜索工作区")}
+            emptyLabel={t("临时工作区")}
+            values={workspaceIds}
+            options={workspaceOptions}
+            onChange={setWorkspaceIds}
+            disabled={saving}
+          />
+          {workspaceConflict ? (
+            <div className="step-sub">{t("当前小组的权限未覆盖全部已选工作区。")}</div>
+          ) : null}
+        </div>
+        <div>
+          <div className="field-label" id="edit-todo-prerequisites">{t("前置 Todo")}</div>
+          <MultiChoicePicker
+            variant="tags"
+            labelId="edit-todo-prerequisites"
+            addLabel={t("添加前置 Todo")}
+            searchLabel={t("搜索前置 Todo")}
+            unavailableLabel={t("前置 Todo 不可用")}
+            values={prerequisiteIds}
+            options={todos.filter((task) => prerequisiteIds.includes(task.id) ||
+              (task.id !== original.id && task.status !== "archived")
+            ).map((task) => ({
+              value: task.id,
+              label: summarizeTodoTitle(task.title),
+              description: dependents.has(task.id) ? t("选择后会形成循环依赖") : t(todoStatusLabel[task.status]),
+              disabled: dependents.has(task.id),
+            }))}
+            onChange={setPrerequisiteIds}
+            disabled={saving}
+          />
+        </div>
+      </fieldset>
     </Modal>
   );
 }

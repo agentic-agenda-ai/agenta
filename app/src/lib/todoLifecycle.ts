@@ -95,3 +95,23 @@ export function todoNextSteps(
   }
   return steps;
 }
+
+/** Todos that already depend on this Todo, directly or indirectly. */
+export function todoDependentIds(todoId: string, todos: Pick<Todo, "id" | "prerequisiteIds">[]): Set<string> {
+  const dependents = new Map<string, string[]>();
+  for (const todo of todos) {
+    for (const id of todo.prerequisiteIds ?? []) {
+      const children = dependents.get(id) ?? [];
+      children.push(todo.id);
+      dependents.set(id, children);
+    }
+  }
+  const visited = new Set<string>();
+  const queue = [todoId];
+  for (const id of queue) {
+    if (visited.has(id)) continue;
+    visited.add(id);
+    for (const child of dependents.get(id) ?? []) queue.push(child);
+  }
+  return visited;
+}
