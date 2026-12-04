@@ -10,7 +10,7 @@
 </head>
 <body>
   <main>
-    <header class="actions">
+    <header class="actions masthead">
       <span class="brand">Agenta</span>
       <button id="language" type="button">English</button>
     </header>
@@ -25,22 +25,36 @@
     <section id="board" hidden>
       <div class="actions board-actions">
         <span id="identity"></span>
-        <button id="refresh" type="button" data-text="refresh"></button>
-        <button id="agent-invite" type="button" data-text="agent-invite"></button>
-        <button id="agent-recopy" type="button" data-text="agent-recopy" hidden></button>
+        <button class="quiet" id="agent-invite" type="button" data-text="agent-invite"></button>
+        <button class="quiet" id="agent-recopy" type="button" data-text="agent-recopy" hidden></button>
+        <button class="quiet" id="refresh" type="button" data-text="refresh"></button>
       </div>
+      <p id="my-agents" hidden></p>
       <div class="board">
         <nav id="todo-nav" aria-labelledby="todo-list-heading">
-          <div class="actions">
+          <div class="actions list-heading">
             <h2 id="todo-list-heading" data-text="all"></h2>
             <button id="new" type="button" data-text="new"></button>
           </div>
-          <p id="empty" data-text="empty" hidden></p>
+          <div id="views" class="actions" role="group">
+            <button type="button" data-view="all" data-text="all-view" aria-pressed="true"></button>
+            <button type="button" data-view="mine" data-text="mine" aria-pressed="false"></button>
+            <button type="button" data-view="review" id="review-view" aria-pressed="false"></button>
+          </div>
+          <p id="empty" hidden></p>
           <ul id="todos"></ul>
         </nav>
-        <section id="detail" hidden>
-          <h2 id="todo-title"></h2>
-          <p id="todo-status" class="chip"></p>
+        <section id="detail" aria-labelledby="todo-title" hidden>
+          <div class="detail-heading">
+            <h2 id="todo-title" tabindex="-1"></h2>
+            <span id="todo-status" class="chip"></span>
+          </div>
+          <p id="submitted-by" hidden></p>
+          <div id="version-notice" class="version-notice" hidden>
+            <span role="status" data-text="new-version"></span>
+            <button id="load-version" type="button" data-text="load-version"></button>
+          </div>
+          <ul id="runs" aria-label="Agent"></ul>
           <form id="todo-form" hidden>
             <fieldset id="todo-fields">
               <label><span data-text="title"></span><input name="title" required></label>
@@ -49,7 +63,7 @@
               <label id="assignee-field"><span data-text="assignee"></span><select name="assignee"></select></label>
               <label id="submission-result" hidden><span data-text="result"></span><textarea name="result" rows="2"></textarea></label>
               <div class="actions">
-                <button class="primary" id="save" data-text="save"></button>
+                <button class="primary" id="save"></button>
                 <button id="cancel" type="button" data-text="cancel"></button>
                 <button id="start" type="button" data-text="start" hidden></button>
                 <button id="submit-review" type="button" data-text="submit-review" hidden></button>
@@ -66,7 +80,6 @@
               </div>
             </fieldset>
           </form>
-          <ul id="runs" aria-label="Agent"></ul>
           <dl id="todo-summary" hidden>
             <dt data-text="description"></dt><dd id="description"></dd>
             <dt data-text="criteria"></dt><dd id="criteria"></dd>
