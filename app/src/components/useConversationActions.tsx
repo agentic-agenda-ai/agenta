@@ -1,7 +1,8 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import type { Session, SessionEvent, UploadAttachment } from "../protocol";
 import { useApp } from "../state";
+import { conversationDraftKey, hasConversationDraft, useConversationDraft } from "../lib/conversation-drafts";
 import type { ConversationContextRef } from "../lib/conversation-context";
 import type { ComposerDraftPatch } from "./TodoConversation";
 import type { SessionConversationMessage } from "./SessionConversation";
@@ -40,12 +41,23 @@ export function useConversationActions(
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const label = useId();
+  const activeSession = useRef(session?.id);
+  useLayoutEffect(() => {
+    activeSession.current = session?.id;
+    return () => { activeSession.current = undefined; };
+  }, [session?.id]);
   const visible = useMemo(() => visibleConversationEvents(events), [events]);
   const usable = session && session.status !== "archived" && connection === "online";
   const idle = usable && !["starting", "running", "waiting_approval"].includes(session.status);
   const editTarget = edit?.sessionId === session?.id ? edit : undefined;
-  const restoreAvailable = Boolean(session?.branch && editTarget &&
-    (visible?.find((entry) => entry.seq === editTarget.seq)?.data as { checkpointTurnId?: string } | undefined)?.checkpointTurnId);
+  const key = conversationDraftKey("session", session?.id);
+  const draft = useConversationDraft(key);
+  const stash = useConversationDraft(`${key}:stash`);
+  const draftFull = hasConversationDraft(draft.draft) && hasConversationDraft(stash.draft);
+  const original = visible?.find((entry) => entry.seq === editTarget?.seq && entry.kind === "user_message");
+  const canRewind = Boolean(idle && editable && original && draft.ready && stash.ready && !draftFull);
+  const restoreAvailable = Boolean(session?.branch &&
+    (original?.data as { checkpointTurnId?: string } | undefined)?.checkpointTurnId);
 
   function addReference(reference: ConversationContextRef) {
     if (session) setPatch({ sessionId: session.id, draft: { reference } });
@@ -56,14 +68,14 @@ export function useConversationActions(
     lock.current = true;
     try {
       const child = await rpc<Session>("session.fork", { sessionId: target.sessionId, seq: target.seq });
-      onForkedConversation?.(child);
+      if (activeSession.current === target.sessionId) onForkedConversation?.(child);
     } catch {
       // The shared RPC client shows the error.
     } finally { lock.current = false; }
   }
 
   async function rewind(restoreFiles: boolean) {
-    if (!editTarget || lock.current) return;
+    if (!editTarget || !canRewind || lock.current || (restoreFiles && !restoreAvailable)) return;
     lock.current = true;
     setBusy(true);
     try {
@@ -71,7 +83,7 @@ export function useConversationActions(
         session: Session; text: string; attachments: UploadAttachment[]; unavailableAttachments?: string[];
       }>("session.rewind", { sessionId: editTarget.sessionId, seq: editTarget.seq, restoreFiles });
       setPatch({ sessionId: result.session.id, draft: { text: result.text, files: result.attachments.map(makeFile) } });
-      setEdit(undefined);
+      setEdit((current) => current === editTarget ? undefined : current);
       if (result.unavailableAttachments?.length) {
         toast(t("无法恢复旧附件 {0}", result.unavailableAttachments.join(" · ")), "warning");
       }
@@ -101,11 +113,12 @@ export function useConversationActions(
           <h3 id={label}>{t("从这条消息重来")}</h3>
           <p>{t("这条消息会回到输入框。后续消息会从当前对话中收起，发送后从这里继续。")}</p>
           <blockquote>{editTarget.text || t("附件消息")}</blockquote>
+          {!canRewind ? <p role="status">{t(draftFull ? "请先腾出草稿或暂存位置，再恢复旧消息。" : "当前无法编辑这条历史消息。")}</p> : null}
           <div className="conversation-feature-actions">
-            <button type="button" className="ghost-button" disabled={busy} onClick={() => setEdit(undefined)}>{t("取消")}</button>
-            {restoreAvailable ? <button type="button" className="ghost-button" disabled={busy}
+            <button type="button" className="ghost-button" autoFocus disabled={busy} onClick={() => setEdit(undefined)}>{t("取消")}</button>
+            {restoreAvailable ? <button type="button" className="ghost-button" disabled={busy || !canRewind}
               onClick={() => void rewind(true)}>{t("同时恢复到当时的文件")}</button> : null}
-            <button type="button" className="primary" disabled={busy}
+            <button type="button" className="primary" disabled={busy || !canRewind}
               onClick={() => void rewind(false)}>{t("编辑消息，保留当前文件")}</button>
           </div>
         </ResizableDialog>

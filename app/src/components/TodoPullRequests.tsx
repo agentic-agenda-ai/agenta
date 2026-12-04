@@ -15,6 +15,19 @@ const reviewLabel: Record<string, string> = {
   changesRequested: "要求修改",
 };
 
+// The PR watcher links GitHub PRs. Keep standard evidence anchors and reject
+// credentials or arbitrary query strings before offering links to the browser.
+export function todoPullRequestUrl(value: string, link?: Pick<PullRequestLink, "repo" | "number">): string | undefined {
+  if (/^https?:\/+[^/?#]*@/i.test(value.trim())) return;
+  const href = externalConversationUrl(value);
+  if (!href) return;
+  const url = new URL(href);
+  const match = /^\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)\/?$/.exec(url.pathname);
+  if (url.origin !== "https://github.com" || !match || url.search ||
+      (url.hash && !/^#(?:issuecomment-|pullrequestreview-|discussion_r)\d+$/.test(url.hash))) return;
+  if (!link || (match[1].toLowerCase() === link.repo.toLowerCase() && match[2] === String(link.number))) return href;
+}
+
 /**
  * The PR is where the work actually lands; the Todo only needs the state that
  * decides whether the Agent still has something to do.
@@ -31,7 +44,7 @@ export function TodoPullRequests({
 
   const row = (link: PullRequestLink) => {
     const failing = link.failingChecks ?? [];
-    const url = externalConversationUrl(link.url);
+    const url = todoPullRequestUrl(link.url, link);
     const open = link.state === "open";
     const attention = open && (failing.length > 0 || link.review === "changesRequested");
     const key = `${link.repo}#${link.number}`;
@@ -46,7 +59,7 @@ export function TodoPullRequests({
           </span>
           {url ? <span aria-hidden="true">↗</span> : null}
         </span>
-        {open && (failing.length || reviewLabel[link.review]) ? (
+        {open && (failing.length > 0 || Boolean(reviewLabel[link.review])) ? (
           <span className="pr-meta">
             {failing.length > 0 ? <span>{t("CI 失败：{0}", failing.join(", "))}</span> : null}
             {reviewLabel[link.review] ? <span>{t(reviewLabel[link.review])}</span> : null}

@@ -23,18 +23,45 @@ const todayTitles: Record<TodayBucket, string> = {
   planned: "今日计划开始",
 };
 
-function navigateRows(event: KeyboardEvent<HTMLDivElement>) {
-  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) ||
-      event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+export function navigateRows(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const row = (event.target as HTMLElement).closest<HTMLButtonElement>("button.todo-row");
   if (!row) return;
-  const rows = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button.todo-row"));
+  const lane = row.closest(".agenda-board-lane");
+  const rows = Array.from((lane ?? event.currentTarget).querySelectorAll<HTMLButtonElement>("button.todo-row"));
   const index = rows.indexOf(row);
   if (index === -1) return;
-  const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 :
-    Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
+  let target: HTMLButtonElement | undefined;
+  switch (event.key) {
+    case "Home": target = rows[0]; break;
+    case "End": target = rows.at(-1); break;
+    case "ArrowUp": target = rows[index - 1]; break;
+    case "ArrowDown": target = rows[index + 1]; break;
+    case "ArrowLeft":
+    case "ArrowRight": {
+      if (!lane) return;
+      const adjacent = event.key === "ArrowLeft" ? lane.previousElementSibling : lane.nextElementSibling;
+      const cards = adjacent?.querySelectorAll<HTMLButtonElement>("button.todo-row");
+      if (cards?.length) target = cards[Math.min(index, cards.length - 1)];
+      break;
+    }
+    default: return;
+  }
   event.preventDefault();
-  rows[next]?.focus();
+  if (target) {
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+
+export function TodoTagChips({ tags, limit }: { tags: string[]; limit: number }) {
+  const hidden = tags.slice(limit);
+  return <>
+    {tags.slice(0, limit).map((tag) => <span className="chip" key={tag} title={tag}>{tag}</span>)}
+    {hidden.length > 0 ? <span className="chip dim" title={t("其他标签 · {0}", hidden.join(" · "))}>
+      +{hidden.length}
+    </span> : null}
+  </>;
 }
 
 export function TodoList({
@@ -77,7 +104,7 @@ export function TodoList({
   } else if (archiveView) {
     groups = [{ id: "archived", label: t(todoStatusLabel.archived), items: todos }];
   } else {
-    groups = todoStages.map((status) => ({
+    groups = [...todoStages, "archived" as const].map((status) => ({
       id: status, label: t(todoStatusLabel[status]),
       items: todos.filter((todo) => todo.status === status),
     }));
@@ -138,15 +165,13 @@ export function TodoList({
                   {todo.priority === "high" || todo.priority === "urgent" ? (
                     <span className="chip orange">{t(priorityLabel[todo.priority])}</span>
                   ) : null}
-                  {todo.tags.slice(0, 2).map((tag) => (
-                    <span className="chip" key={tag}>
-                      {tag}
-                    </span>
-                  ))}
+                  <TodoTagChips tags={todo.tags} limit={2} />
                   {upcomingView && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
                     : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
                     : time && entry?.bucket !== "overdue" ? <span>{clockTime(time)}</span>
                     : todo.dueAt ? <span title={dateTime(todo.dueAt)}>{dueLabel(todo.dueAt)}</span> : null}
+                  {upcomingView && entry && todo.dueAt && Date.parse(todo.dueAt) > entry.at
+                    ? <span>{t("截止")} {dateTime(todo.dueAt)}</span> : null}
                   {todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
                     ? <span className={entry?.missedStart ? "chip orange" : undefined} title={dateTime(todo.plannedStartAt)}>
                         {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}

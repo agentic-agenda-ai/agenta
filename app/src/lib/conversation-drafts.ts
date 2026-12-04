@@ -22,6 +22,10 @@ export function conversationDraftKey(scope: "session" | "todo" | "standalone", i
   return JSON.stringify([scope, id]);
 }
 
+export function hasConversationDraft({ text, files, context }: ConversationDraft) {
+  return Boolean(text.trim() || files.length || context.length);
+}
+
 function database(): Promise<IDBDatabase> {
   return databasePromise ??= new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open("agenta-conversation-drafts", 1);

@@ -1,3 +1,4 @@
+import type { KeyboardEvent } from "react";
 import { t } from "../lib/i18n";
 import type { Layout } from "../types";
 
@@ -8,12 +9,31 @@ const todoLayouts = [
 ] as const;
 
 export function TodoLayoutSwitch({ layout, onChange }: { layout: Layout; onChange: (layout: Layout) => void }) {
+  function navigate(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
+    const index = buttons.indexOf(event.target as HTMLButtonElement);
+    if (index === -1) return;
+    let next: number;
+    switch (event.key) {
+      case "Home": next = 0; break;
+      case "End": next = todoLayouts.length - 1; break;
+      case "ArrowLeft": next = (index + todoLayouts.length - 1) % todoLayouts.length; break;
+      case "ArrowRight": next = (index + 1) % todoLayouts.length; break;
+      default: return;
+    }
+    event.preventDefault();
+    onChange(todoLayouts[next].value);
+    buttons[next].focus();
+  }
+
   return (
-    <div className="todo-layout-switch" role="group" aria-label={t("Todo 视图")}>
+    <div className="todo-layout-switch" role="group" aria-label={t("Todo 视图")} onKeyDown={navigate}>
       {todoLayouts.map(({ value, label, hint }) => (
         <button
           key={value}
           type="button"
+          tabIndex={layout === value ? 0 : -1}
           aria-label={t(label)}
           aria-description={t(hint)}
           aria-pressed={layout === value}

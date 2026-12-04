@@ -28,6 +28,7 @@ export type ConversationChangesProps = {
   loadDiff: (sessionId: string, source: ConversationChangeSource) => Promise<ConversationChangeDiff | null>;
   taskBase?: string;
   preferTaskBase?: boolean;
+  preferReportedBase?: boolean;
   initialSource?: ConversationChangeSource;
   revision?: string | number;
   turnLabels?: Readonly<Record<string, string>>;
@@ -48,13 +49,14 @@ export function ConversationChanges(props: ConversationChangesProps) {
   return <SessionChanges key={JSON.stringify([props.sessionId, sourceKey(props.initialSource)])} {...props} />;
 }
 
-function SessionChanges({ sessionId, loadSources, loadDiff, initialSource, taskBase, preferTaskBase, revision, turnLabels, onFeedback }: ConversationChangesProps) {
+function SessionChanges({ sessionId, loadSources, loadDiff, initialSource, taskBase, preferTaskBase, preferReportedBase, revision, turnLabels, onFeedback }: ConversationChangesProps) {
   const [sources, setSources] = useState<ConversationChangeSources | null>();
   const [selection, setSelection] = useState(initialSource);
   const [refresh, setRefresh] = useState(0);
   const [sourceError, setSourceError] = useState(false);
-  const [patch, setPatch] = useState<{ key: string; value: ConversationChangeDiff | null }>();
-  const [patchError, setPatchError] = useState<string>();
+  const [patch, setPatch] = useState<{
+    request: object; value: ConversationChangeDiff | null; failed?: boolean;
+  }>();
   const english = interfaceLanguage() === "en";
 
   useEffect(() => {
@@ -81,25 +83,28 @@ function SessionChanges({ sessionId, loadSources, loadDiff, initialSource, taskB
   }, [sources, taskBase]);
   const git = sources?.git;
   const latestTurn = sources?.turns[0];
+  const base = preferTaskBase ? taskBase : preferReportedBase ? sources?.baseBranch : undefined;
+  const availableBase = base && sources?.branches.includes(base) ? base : undefined;
   const defaultSource = useMemo<ConversationChangeSource | undefined>(() => {
-    if (git && preferTaskBase && taskBase) return { kind: "base", branch: taskBase };
+    if (git && availableBase) return { kind: "base", branch: availableBase };
     if (git) return { kind: "uncommitted" };
     if (latestTurn) return { kind: "turn", turnId: latestTurn };
-  }, [git, latestTurn, taskBase, preferTaskBase]);
-  const source = selection ?? defaultSource;
+  }, [git, latestTurn, availableBase]);
+  const selectedKey = sourceKey(selection);
+  const source = selection && (selection === initialSource || options.has(selectedKey)) ? selection : defaultSource;
   const key = sourceKey(source);
+  const request = useMemo(() => ({ source }), [source, revision, refresh, loadDiff, sessionId]);
 
   useEffect(() => {
-    if (!source) return;
+    if (!request.source) return;
     let current = true;
-    setPatchError(undefined);
-    void loadDiff(sessionId, source).then((value) => {
-      if (current) setPatch({ key, value });
+    void loadDiff(sessionId, request.source).then((value) => {
+      if (current) setPatch({ request, value });
     }).catch(() => {
-      if (current) setPatchError(key);
+      if (current) setPatch({ request, value: null, failed: true });
     });
     return () => { current = false; };
-  }, [sessionId, loadDiff, source, key, revision, refresh]);
+  }, [sessionId, loadDiff, request]);
 
   const labelSource = (entry: ConversationChangeSource) => {
     switch (entry.kind) {
@@ -116,8 +121,9 @@ function SessionChanges({ sessionId, loadSources, loadDiff, initialSource, taskB
   };
   const groupLabels = { turn: english ? "Completed turns" : "已结束回合",
     base: english ? "Compare with base branch" : "与基准分支比较", commit: english ? "Commit" : "提交" };
-  const failed = sourceError || patchError === key;
-  const diff = !failed && patch?.key === key ? patch.value : undefined;
+  const currentPatch = patch?.request === request ? patch : undefined;
+  const failed = sourceError || currentPatch?.failed;
+  const diff = failed ? undefined : currentPatch?.value;
   const unavailable = source?.kind === "turn"
     ? (english ? "This turn has no saved workspace changes." : "此回合没有可用的工作区变更记录。")
     : t("当前不可用");
@@ -131,7 +137,7 @@ function SessionChanges({ sessionId, loadSources, loadDiff, initialSource, taskB
   return (
     <section className="conversation-changes" aria-label={t("变更")}>
       <div className="conversation-changes-controls">
-        {git && taskBase ? <button type="button" className="ghost-button" aria-pressed={key === `base:${taskBase}`}
+        {taskBase && options.has(`base:${taskBase}`) ? <button type="button" className="ghost-button" aria-pressed={key === `base:${taskBase}`}
           onClick={() => setSelection({ kind: "base", branch: taskBase })}>
           {english ? "Task branch diff" : "本任务分支差异"} · {taskBase}
         </button> : null}

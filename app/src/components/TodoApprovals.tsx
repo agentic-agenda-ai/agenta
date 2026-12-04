@@ -4,6 +4,7 @@ import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { todoPullRequestUrl } from "./TodoPullRequests";
 
 function actionLabel(action: PendingAction): string {
   switch (action.action.kind) {
@@ -23,7 +24,7 @@ function outcomeLabel(action: PendingAction): string {
     return t(action.status === "failed" ? "自动回复失败" : "群策略已自动授权");
   }
   if (action.status === "failed") return t("执行失败");
-  if (action.action.kind === "askUser") return t("已回答");
+  if (action.action.kind === "askUser") return t(action.status === "approved" ? "已回答" : "已关闭");
   if (action.action.kind === "todoComplete") {
     return t(action.status === "approved" ? "已验收" : "已退回");
   }
@@ -39,13 +40,16 @@ function reviewBlock(todo: Todo, action: PendingAction): string | undefined {
   }
 }
 
-function ReviewEvidence({ action, currentCriteria }: { action: PendingAction; currentCriteria?: string }) {
+function ReviewEvidence({ action, currentCriteria, onOpenLink }: {
+  action: PendingAction;
+  currentCriteria?: string;
+  onOpenLink: (url: string) => void;
+}) {
   const snapshot = action.completionSnapshot;
   const evidence = snapshot && [
     snapshot.branch && t("分支 {0}", snapshot.branch),
     snapshot.workspaceId && t("工作区 {0}", snapshot.workspaceId),
     snapshot.turnId && t("回合 {0}", snapshot.turnId),
-    ...snapshot.pullRequests,
   ].filter(Boolean);
   return (
     <dl className="todo-review-evidence">
@@ -57,9 +61,19 @@ function ReviewEvidence({ action, currentCriteria }: { action: PendingAction; cu
       </> : null}
       <dt>{t("交付说明")}</dt>
       <dd>{action.detail}</dd>
-      {evidence?.length ? <>
+      {evidence?.length || snapshot?.pullRequests.length ? <>
         <dt>{t("证据引用")}</dt>
-        <dd>{evidence.join(" · ")}</dd>
+        {evidence?.length ? <dd>{evidence.join(" · ")}</dd> : null}
+        {[...new Set(snapshot?.pullRequests)].map((value) => {
+          const url = todoPullRequestUrl(value);
+          return <dd key={value}>{url ? (
+            <a href={url} target="_blank" rel="noreferrer" onClick={(event) => {
+              if (!window.agenta?.openExternal) return;
+              event.preventDefault();
+              onOpenLink(url);
+            }}>{url}</a>
+          ) : t("链接不可用")}</dd>;
+        })}
       </> : null}
     </dl>
   );
@@ -152,7 +166,7 @@ function ReviewDecision({ id, disabled, approveBlock, busy, ownerSubmission, onD
   );
 }
 
-export function TodoApprovals({ todo, visible, sessions, actions: recentActions, acceptBlock, mutationsPaused, onOpenSession, onResolve }: {
+export function TodoApprovals({ todo, visible, sessions, actions: recentActions, acceptBlock, mutationsPaused, onOpenSession, onOpenLink, onResolve }: {
   todo: Todo;
   visible: boolean;
   sessions: Session[];
@@ -160,11 +174,13 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
   acceptBlock?: string;
   mutationsPaused: boolean;
   onOpenSession: (session: Session, focusId: string) => void;
+  onOpenLink: (url: string) => void;
   onResolve: (action: PendingAction, params: ResolveActionParams) => Promise<PendingAction>;
 }) {
   const { connection, rpc, toast } = useApp();
   const [stored, setStored] = useState<{ todoId: string; actions: PendingAction[] }>();
   const [historyError, setHistoryError] = useState<string>();
+  const [historyRetry, retryHistory] = useState(0);
   useEffect(() => {
     if (connection !== "online") return;
     let cancelled = false;
@@ -175,7 +191,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
       if (!cancelled) setHistoryError(error instanceof Error ? error.message : t("历史记录加载失败"));
     });
     return () => { cancelled = true; };
-  }, [connection, rpc, todo.id]);
+  }, [connection, historyRetry, rpc, todo.id]);
   const records = new Map((stored?.todoId === todo.id ? stored.actions : []).map((action) => [action.id, action]));
   for (const action of recentActions) records.set(action.id, action);
   const actions = [...records.values()];
@@ -240,7 +256,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
           <span className="settings-row-meta">{outcomeLabel(action)} · {action.resolvedAt
             ? dateTime(action.resolvedAt) : t("提交于 {0}", dateTime(action.createdAt))}</span>
         </div>
-        {action.action.kind === "todoComplete" ? <ReviewEvidence action={action} />
+        {action.action.kind === "todoComplete" ? <ReviewEvidence action={action} onOpenLink={onOpenLink} />
           : <p className="approval-detail">{action.detail}</p>}
         {action.result ? <p className="todo-action-result">{t(action.result)}</p> : null}
         {sourceLink(action)}
@@ -250,7 +266,13 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
 
   return (
     <section hidden={!visible} className="todo-approvals" aria-label={t("提问、审批与验收")}>
-      {historyError ? <p className="todo-inline-error" role="alert">{t(historyError)}</p> : null}
+      {historyError ? (
+        <div className="todo-action-source">
+          <p className="todo-inline-error" role="alert">{t(historyError)}</p>
+          <button type="button" className="ghost-button" disabled={connection !== "online"}
+            onClick={() => retryHistory((value) => value + 1)}>{t("重试")}</button>
+        </div>
+      ) : null}
       {pending.length > 0 && connection !== "online" ? (
         <p className="todo-action-hint" role="status">{t("连接恢复后可用")}</p>
       ) : null}
@@ -269,7 +291,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
               <span className="approval-kind">{actionLabel(action)}</span>
             </div>
             {review ? (
-              <ReviewEvidence action={action} currentCriteria={criteriaBlock ? todo.doneWhen : undefined} />
+              <ReviewEvidence action={action} currentCriteria={criteriaBlock ? todo.doneWhen : undefined} onOpenLink={onOpenLink} />
             ) : <p className="approval-detail">{action.detail}</p>}
             {action.action.kind === "larkReply" ? (
               <blockquote className="approval-payload">{action.action.text}</blockquote>

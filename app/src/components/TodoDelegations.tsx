@@ -36,6 +36,7 @@ export function TodoDelegations({
       ? t("会话 · {0}", t(sessionStatusLabel[session.status]))
       : t("暂无可用会话");
     const actionLabel = pendingAction?.action.kind === "todoComplete" ? t("待验收")
+      : pendingAction?.action.kind === "askUser" ? t("待回答")
       : pendingAction && session?.status !== "waiting_approval" ? t("待审批") : undefined;
     return (
       <button

@@ -15,7 +15,7 @@ import { readChoicePreferences, useAcpConversation, writeChoicePreferences } fro
 import { decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels } from "../lib/model-favorites";
 import { ConversationPrompt } from "./ConversationPrompt";
 import { ConversationContextStrip } from "./ConversationContextStrip";
-import { useConversationDraft } from "../lib/conversation-drafts";
+import { hasConversationDraft, useConversationDraft } from "../lib/conversation-drafts";
 import { appendConversationContext, conversationContextKey, type ConversationContextRef } from "../lib/conversation-context";
 import { externalConversationUrl } from "../lib/conversation-links";
 import { openMessage } from "./ConversationSearch";
@@ -661,6 +661,7 @@ function SessionComposer(props: ConversationComposerProps) {
 
   useEffect(() => {
     if (!draftPatch || !draftReady || !stash.ready || lastDraftPatch.current === draftPatch) return;
+    if (!draftPatch.reference && hasConversationDraft(draft) && hasConversationDraft(stash.draft)) return;
     lastDraftPatch.current = draftPatch;
     if (draftPatch.reference) addReference(draftPatch.reference);
     else {
@@ -669,7 +670,7 @@ function SessionComposer(props: ConversationComposerProps) {
     }
     onDraftPatchApplied?.(draftPatch);
     requestAnimationFrame(() => textarea.current?.focus());
-  }, [draftPatch, draftReady, stash.ready, onDraftPatchApplied, setDraft]);
+  }, [draftPatch, draftReady, draft, stash.ready, stash.draft, onDraftPatchApplied, setDraft]);
 
   const allowedPaths = bootstrap?.groups.find((group) =>
     group.id === (session?.groupId ?? groupId ?? bootstrap.settings.defaultGroupId))?.allowedWorkspaceIds;
@@ -805,6 +806,10 @@ function SessionComposer(props: ConversationComposerProps) {
   const steerTurnId = codex && session?.status === "running" && !session.pendingApproval && !stopping
     ? session.turnId ?? undefined
     : undefined;
+  const liveSendState = useRef({ steerTurnId, runtimeBusy, queue, status: session?.status, stopping });
+  useLayoutEffect(() => {
+    liveSendState.current = { steerTurnId, runtimeBusy, queue, status: session?.status, stopping };
+  }, [steerTurnId, runtimeBusy, queue, session?.status, stopping]);
   const reviewAllowed = metadata.reviewRootVerified ?? workspaceIsGit;
   const mentionOptions: ComposerPaletteItem[] = [
     ...mentionFiles.map((file) => ({
@@ -1043,9 +1048,12 @@ function SessionComposer(props: ConversationComposerProps) {
     }
   }
 
+  const latestFiles = useRef(draft.files);
+  useLayoutEffect(() => { latestFiles.current = draft.files; }, [draft.files]);
+
   function addFiles(files: File[]) {
-    if (!draftReady || submitting || sendingNow.current || files.length === 0) return false;
-    const next = [...draft.files];
+    if (!mounted.current || !draftReady || submitting || sendingNow.current || files.length === 0) return false;
+    const next = [...latestFiles.current];
     let total = next.reduce((bytes, file) => bytes + file.size, 0);
     const errors = new Set<string>();
     for (const file of files) {
@@ -1058,7 +1066,8 @@ function SessionComposer(props: ConversationComposerProps) {
       else { total += file.size; next.push(file); }
     }
     setAttachmentError([...errors].join(" "));
-    if (next.length === draft.files.length) return false;
+    if (next.length === latestFiles.current.length) return false;
+    latestFiles.current = next;
     setDraft({ files: next });
     return true;
   }
@@ -1076,6 +1085,7 @@ function SessionComposer(props: ConversationComposerProps) {
       const nativePath = getPath(file);
       if (nativePath) {
         const info = await inspect(nativePath).catch(() => null);
+        if (!mounted.current || sendingNow.current) return;
         if (info?.isDirectory) {
           addReference({
             kind: "project",
@@ -1104,7 +1114,15 @@ function SessionComposer(props: ConversationComposerProps) {
       const seq = reference.kind === "quote" ? Number(reference.eventId) : undefined;
       openMessage({ sessionId: reference.sessionId, seq: seq || undefined });
     } else if ((reference.kind === "path" || reference.kind === "review") && reference.sessionId) {
-      void window.agenta?.openSessionFile(reference.sessionId, reference.path).catch(() => toast(t("文件不可用"), "error"));
+      const bridge = window.agenta;
+      if (!bridge?.openSessionFile) {
+        toast(t("文件不可用"), "error");
+        return;
+      }
+      // Older saved feedback chips put the line number in both the path and the label.
+      const path = reference.kind === "review" && (reference.label === reference.path ||
+        reference.label.startsWith(`${reference.path}–`)) ? reference.path.replace(/:\d+$/, "") : reference.path;
+      void bridge.openSessionFile(reference.sessionId, path).catch(() => toast(t("文件不可用"), "error"));
     } else if (reference.kind === "project" && reference.path) {
       void window.agenta?.openPath?.(reference.path).catch(() => toast(t("文件不可用"), "error"));
     } else if (reference.kind === "pr") {
@@ -1153,14 +1171,24 @@ function SessionComposer(props: ConversationComposerProps) {
         payload += "\n\nReferenced conversation excerpt\n" + JSON.stringify(excerpt);
       }
       // A cold composer has not loaded the persisted queue yet.
-      const currentQueue = !queue && session && !direct && !steer && !runtimeBusy
-        ? await queueRequest("session.queue") : queue;
+      const beforeQueue = liveSendState.current;
+      const currentQueue = !beforeQueue.queue && session && !direct && !steer && !beforeQueue.runtimeBusy
+        ? await queueRequest("session.queue") : undefined;
       if (!mounted.current) return;
+      const latest = liveSendState.current;
+      if (steer && (!steerTurnId || latest.steerTurnId !== steerTurnId)) {
+        setAttachmentError(t("当前回合已变更。请按 Enter 发送或排队。"));
+        return;
+      }
+      if (latest.stopping) {
+        setAttachmentError(t("正在停止…"));
+        return;
+      }
       const sent = await onSend({
         text: payload, attachments, codexOptions, startFromTodo, keepDraft: direct,
         agentId: effectiveAgent?.id,
         runtimeOverride: !session && effectiveRuntime && effectiveRuntime !== draftAgent?.runtime ? effectiveRuntime : undefined,
-        queue: !direct && !steer && Boolean(session && shouldQueueFollowup(runtimeBusy, currentQueue, session.status)),
+        queue: !direct && !steer && Boolean(session && shouldQueueFollowup(latest.runtimeBusy, latest.queue ?? currentQueue, latest.status)),
         expectedTurnId: steer ? steerTurnId : undefined,
         modelOverride: !session && activeModelId && (activeModelId !== draftAgent?.model || effectiveRuntime !== draftAgent?.runtime)
           ? activeModelId
@@ -1574,6 +1602,9 @@ function SessionComposer(props: ConversationComposerProps) {
       </div>
     ) : null}
     {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest} online={connected} /> : null}
+    {draftPatch && !draftPatch.reference && hasStash && hasConversationDraft(draft) ? (
+      <p role="status">{t("请先腾出草稿或暂存位置，再恢复旧消息。")}</p>
+    ) : null}
     {hasStash ? (
       <div className="composer-stash-banner" role="region" aria-label={t("已暂存草稿")}>
         <span className="composer-stash-badge">{t("已暂存草稿")}</span>
@@ -1977,10 +2008,6 @@ function SessionComposer(props: ConversationComposerProps) {
   );
 }
 
-function hasConversationDraft(draft: { text: string; files: readonly unknown[]; context: readonly unknown[] }) {
-  return Boolean(draft.text.trim() || draft.files.length || draft.context.length);
-}
-
 function DraftAttachmentCard({ file, disabled, onPreview, onRemove }: {
   file: File;
   disabled: boolean;
@@ -2066,7 +2093,7 @@ function DraftImageLightbox({ file, onClose }: { file: File; onClose: () => void
 type ConversationApprovalProps = {
   session: Session;
   busy?: boolean;
-  onApprove: (session: Session, approvalId: string, decision: string) => void | Promise<void>;
+  onApprove: (session: Session, approvalId: string, decision: string) => void | Promise<void | boolean>;
 };
 
 export function ConversationApproval(props: ConversationApprovalProps) {
@@ -2081,17 +2108,21 @@ function PendingConversationApproval({ session, pending, busy, onApprove }: Conv
 }) {
   const { connection } = useApp();
   const [submitting, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const [failed, setFailed] = useState(false);
   const approvalInFlight = useRef(false);
-  const disabled = connection !== "online" || submitting || busy;
+  const disabled = connection !== "online" || submitting || submitted || busy;
 
   async function decide(decision: string) {
     if (disabled || approvalInFlight.current) return;
     approvalInFlight.current = true;
     setSubmitting(true);
+    setFailed(false);
     try {
-      await onApprove(session, pending.id, decision);
+      // Legacy handlers can handle an RPC error internally and return void.
+      if (await onApprove(session, pending.id, decision) === true) setSubmitted(true);
     } catch {
-      // The RPC surfaces the error and the approval can be retried.
+      setFailed(true);
     } finally {
       approvalInFlight.current = false;
       setSubmitting(false);
@@ -2113,9 +2144,10 @@ function PendingConversationApproval({ session, pending, busy, onApprove }: Conv
             {option.label}
           </button>
         ))}
-        {submitting || connection !== "online" ? (
-          <span className="dim" role="status">{t(submitting ? "发送中" : "连接恢复后可用")}</span>
+        {submitting || submitted || connection !== "online" ? (
+          <span className="dim" role="status">{t(submitted ? "决定已发送，等待运行时确认" : submitting ? "发送中" : "连接恢复后可用")}</span>
         ) : null}
+        {failed ? <span role="alert">{t("无法提交审批决定，请重试。")}</span> : null}
       </div>
     </div>
   );

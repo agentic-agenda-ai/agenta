@@ -20,6 +20,15 @@ function installFixture() {
     createdAt: at, updatedAt: at, unread: false, eventCount: 1, defaultApprovalReviewer: "user",
   });
   const reviewTodo = todo("review", "Review fixture", "needs_me");
+  const editable = todo("edit", "Editable fixture", "ready");
+  editable.prerequisiteIds = ["missing"];
+  editable.dueAt = "2026-12-07T12:34:00Z";
+  editable.groupId = "engineering";
+  editable.assigneeAgentId = "default-agent";
+  editable.doneWhenRevision = "edit-v1";
+  const prerequisite = todo("prerequisite", "Completed prerequisite", "done");
+  const directDependent = { ...todo("direct", "Direct dependent", "ready"), prerequisiteIds: [editable.id] };
+  const indirectDependent = { ...todo("indirect", "Indirect dependent", "ready"), prerequisiteIds: [directDependent.id] };
   const archived = todo("archive", "Archived fixture", "archived");
   archived.doneWhen = "";
   const completed = todo("completed", "Completed fixture", "done");
@@ -31,6 +40,7 @@ function installFixture() {
   const lead = todo("lead", "Delegation fixture", "in_progress");
   const members = [
     ["no-session", "No session yet"],
+    ["question", "Question for owner"],
     ["running", "DSH review", "running"],
     ["approval", "Runtime approval", "waiting_approval"],
     ["failed", "Failed review", "failed"],
@@ -67,15 +77,34 @@ function installFixture() {
     { repo: "example/repo", number: 45, state: "open", review: "none", url: "https://fixture:private@github.com/example/repo/pull/45" },
     { repo: "example/repo", number: 46, state: "open", review: "none", url: "https://github.com/example/repo/pull/46#access_token=fixture-secret" },
     { repo: "example/repo", number: 47, state: "open", review: "none", url: "https://@github.com/example/repo/pull/47" },
+    { repo: "example/repo", number: 48, state: "open", review: "none", url: "https://github.com/example/repo/pull/49" },
   ];
   const archivedSession = session("archived-session", "archive", "Archived Todo transcript", "waiting_input");
   archivedSession.worktreePath = "/fixture/worktree";
+  const backgroundSession = session("followup-origin", followupTodo.id, "Follow-up origin transcript", "waiting_input");
+  reviewTodo.doneWhenRevision = "review-v2";
+  const evidenceUrl = "https://github.com/example/repo/pull/42#discussion_r123";
   const submission = {
     id: "submission", todoId: reviewTodo.id, sessionId: origin.id, title: "Review the result",
-    detail: "Delivered the test evidence", action: { kind: "todoComplete" }, status: "pending", createdAt: at,
+    detail: "Delivered the test evidence",
+    completionSnapshot: {
+      doneWhen: reviewTodo.doneWhen, doneWhenRevision: "review-v1",
+      branch: "agenta/fixture", pullRequests: [evidenceUrl, "file:///fixture/hidden-evidence"],
+    },
+    action: { kind: "todoComplete" }, status: "pending", createdAt: at,
   };
   const childSubmission = { ...submission, id: "child-submission", todoId: "review-ready",
-    sessionId: "session-review-ready" };
+    sessionId: "session-review-ready",
+    completionSnapshot: { ...submission.completionSnapshot, doneWhenRevision: null },
+  };
+  const closedQuestion = {
+    id: "closed-question", todoId: reviewTodo.id, title: "Expired question",
+    detail: "Should this be shipped?", action: { kind: "askUser" }, status: "rejected", createdAt: at,
+    result: "Todo 已完成，待批准动作已失效",
+  };
+  const waitingQuestion = {
+    ...closedQuestion, id: "waiting-question", todoId: "question", status: "pending", result: null,
+  };
   const scheduledAt = new Date().toISOString();
   const routine = {
     id: "followup", todoId: followupTodo.id, title: "Check fixture", prompt: "Keep the result",
@@ -88,13 +117,30 @@ function installFixture() {
       { id: origin.agentId, name: "Actual executor", runtime: "fake" },
       { id: reviewTodo.assigneeAgentId, name: "Default executor", runtime: "fake" },
     ],
-    groups: [{ id: reviewTodo.groupId, name: "Engineering", emoji: "⚙️" }],
+    groups: [
+      { id: reviewTodo.groupId, name: "Engineering", emoji: "⚙️", allowedWorkspaceIds: [] },
+      { id: "ops", name: "Operations", emoji: "🔧", leadAgentId: "executor", allowedWorkspaceIds: [] },
+    ],
     memberships: [], workspaces: [], inbox: [], routines: [routine], memories: [], runtimes: [], machines: [], sources: [],
-    todos: [reviewTodo, archived, completed, followupTodo, lead, ...childTodos],
-    sessions: [origin, archivedSession, ...childSessions], pendingActions: [submission, childSubmission],
+    todos: [reviewTodo, editable, directDependent, indirectDependent, prerequisite, archived, completed, followupTodo, lead, ...childTodos],
+    sessions: [origin, archivedSession, backgroundSession, ...childSessions],
+    pendingActions: [submission, childSubmission, waitingQuestion],
     appVersion: "test", home: "/fixture",
   };
-  const fixture = { calls: [], error: "", clipboard: "", clipboardBlocked: false, scheduledAt };
+  const run = {
+    key: "followup-run", source: "followup", status: "failed", reason: "Fixture failure",
+    sessionId: backgroundSession.id, queuedAt: at, canRetry: true,
+  };
+  let paused = false;
+  const fixture = {
+    calls: [], error: "", editError: "", historyError: "History read unavailable",
+    inspectError: "", backgroundError: "", confirm: false, confirmations: [], clipboard: "",
+    clipboardBlocked: false, scheduledAt,
+  };
+  window.confirm = (message) => {
+    fixture.confirmations.push(message);
+    return fixture.confirm;
+  };
   window.todoDetailFixture = fixture;
   Object.defineProperty(navigator, "clipboard", { value: {
     async writeText(text) {
@@ -110,6 +156,11 @@ function installFixture() {
     readyState = 0;
 
     constructor() {
+      fixture.updateCriteria = () => {
+        // Equal text with a new revision can result from a change and revert.
+        editable.doneWhenRevision = "edit-v2";
+        this.onmessage?.({ data: JSON.stringify({ type: "todoUpserted", todo: editable }) });
+      };
       fixture.interruptDsh = () => {
         Object.assign(running, { status: "interrupted", updatedAt: "2026-12-04T09:00:00Z" });
         this.onmessage?.({ data: JSON.stringify({ type: "sessionUpserted", session: running }) });
@@ -132,8 +183,51 @@ function installFixture() {
       switch (method) {
         case "app.bootstrap": return reply(snapshot);
         case "delivery.due": return reply([]);
-        case "approval.listForTodo": return reply(params.todoId === reviewTodo.id ? [submission] : []);
-        case "background.inspect": return reply({ todoId: params.todoId, paused: false, runs: [] });
+        case "approval.listForTodo":
+          if (params.todoId !== reviewTodo.id) return reply([]);
+          if (fixture.historyError) {
+            const message = fixture.historyError;
+            fixture.historyError = "";
+            return fail(message);
+          }
+          return reply([submission, closedQuestion]);
+        case "background.inspect":
+          if (fixture.inspectError) return fail(fixture.inspectError);
+          return reply({ todoId: params.todoId, paused, runs: [run] });
+        case "background.setPaused":
+          if (fixture.backgroundError) {
+            const message = fixture.backgroundError;
+            fixture.backgroundError = "";
+            return fail(message);
+          }
+          paused = params.paused;
+          emit({ type: "backgroundChanged", todoId: params.todoId });
+          return reply({ paused });
+        case "memory.add": {
+          const memory = { ...params, id: "new-memory", createdAt: at, updatedAt: at };
+          snapshot.memories.push(memory);
+          emit({ type: "memoryUpserted", memory });
+          return reply(memory);
+        }
+        case "todo.update":
+          if (fixture.editError) {
+            const message = fixture.editError;
+            fixture.editError = "";
+            fixture.releaseEditError = () => fail(message);
+            return;
+          }
+          if (params.id === completed.id && params.status === "archived") {
+            completed.status = "archived";
+            emit({ type: "todoUpserted", todo: completed });
+            return reply(completed);
+          }
+          if (params.id !== editable.id) return fail("Unexpected Todo update");
+          for (const key of ["title", "description", "doneWhen", "status", "groupId", "prerequisiteIds"]) {
+            if (params[key] != null) editable[key] = params[key];
+          }
+          if (params.clearAssignee) editable.assigneeAgentId = null;
+          emit({ type: "todoUpserted", todo: editable });
+          return reply(editable);
         case "session.changeSources": return reply({ git: true, baseBranch: "main", branches: ["main", "agenta/other"], commits: [], turns: [] });
         case "session.changes": return reply({ diff: params.source.kind === "base" ? "diff --git a/receipt.txt b/receipt.txt\n--- a/receipt.txt\n+++ b/receipt.txt\n@@ -0,0 +1 @@\n+Accepted receipt" : "", stat: params.source.kind === "base" ? "receipt.txt | 1 +" : "" });
         case "session.diff": return reply({ sessionId: archivedSession.id, path: archivedSession.worktreePath,
@@ -149,6 +243,16 @@ function installFixture() {
           }] });
         }
         case "approval.resolve":
+          if (params.id === childSubmission.id && params.decision === "approve") {
+            const child = childTodos.find(({ id }) => id === childSubmission.todoId);
+            child.status = "done";
+            child.completedAt = at;
+            childSubmission.status = "approved";
+            childSubmission.resolvedAt = at;
+            emit({ type: "todoUpserted", todo: child });
+            emit({ type: "pendingActionUpserted", action: childSubmission });
+            return reply(childSubmission);
+          }
           if (fixture.error) {
             const message = fixture.error;
             fixture.error = "";
@@ -162,11 +266,14 @@ function installFixture() {
           emit({ type: "todoUpserted", todo: reviewTodo });
           emit({ type: "pendingActionUpserted", action: submission });
           return reply(submission);
-        case "todo.complete":
-          archived.status = "ready";
-          archived.updatedAt = "2026-12-04T09:00:00Z";
-          emit({ type: "todoUpserted", todo: archived });
-          return reply(archived);
+        case "todo.complete": {
+          const item = snapshot.todos.find(({ id }) => id === params.id);
+          item.status = params.done ? "done" : "ready";
+          item.completedAt = params.done ? at : null;
+          item.updatedAt = "2026-12-04T09:00:00Z";
+          emit({ type: "todoUpserted", todo: item });
+          return reply(item);
+        }
         case "routine.setEnabled":
           routine.enabled = params.enabled;
           routine.nextRunAt = params.enabled ? scheduledAt : null;
@@ -217,6 +324,16 @@ async function run() {
     const shows = (selector, label) => until((selector, label) =>
       document.querySelector(selector)?.innerText.includes(label), selector, label);
     const tab = (label) => click(".todo-detail-nav .tab", label);
+    const setField = (selector, value) => page((selector, value) => {
+      const input = document.querySelector(selector);
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
+      input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+    }, selector, value);
+    const fieldHas = (selector, value) => until((selector, value) =>
+      document.querySelector(selector)?.value === value, selector, value);
+    const disabled = (selector, label) => until((selector, label) =>
+      [...document.querySelectorAll(selector)].some((entry) =>
+        entry.matches(":disabled") && entry.textContent.includes(label)), selector, label);
     const action = "#todo-action-submission";
     const field = "#feedback-submission";
     const feedback = "Include the check output.";
@@ -224,6 +341,19 @@ async function run() {
     await click(".todo-row", "Review fixture");
     await shows(".todo-detail-nav [aria-pressed=true]", "概览");
     await shows(action, "Verify the checks");
+    await shows(action, "完成标准已变更");
+    await disabled(`${action} button`, "验收完成");
+    // TASK-009, TASK-010: retry history in place and distinguish a closed question from an answer.
+    await shows(".todo-approvals [role=alert]", "History read unavailable");
+    await click(".todo-approvals button", "重试");
+    await click("details.approval-history summary", "已处理的请求");
+    await shows("#todo-action-closed-question .settings-row-meta", "已关闭");
+    // TASK-011, TASK-012: valid review evidence opens directly; invalid or mismatched PR links stay inert.
+    assert.deepEqual(await page((action) => [...document.querySelectorAll(`${action} .todo-review-evidence a`)]
+      .map((link) => link.getAttribute("href")), action), ["https://github.com/example/repo/pull/42#discussion_r123"]);
+    await shows(`${action} .todo-review-evidence`, "链接不可用");
+    await until(() => document.querySelectorAll(".todo-pull-requests a").length === 1 &&
+      document.querySelectorAll(".todo-pull-requests .pr-row").length === 7);
     await click(".todo-heading-actions button", "复制交接摘要");
     await shows(".toast.success", "已复制交接摘要");
     const copied = await page(() => window.todoDetailFixture.clipboard);
@@ -264,6 +394,93 @@ async function run() {
     await until(() => window.todoDetailFixture.clipboard.includes("进行中")
       && !window.todoDetailFixture.clipboard.includes("待验收"));
 
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Editable fixture");
+    // TASK-006, TASK-007: show the local deadline including time and default to the Todo overview.
+    await shows(".todo-detail-nav [aria-pressed=true]", "概览");
+    const deadline = new Date("2026-12-07T12:34:00Z").toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+    await shows(".todo-detail-due", deadline);
+    await click(".todo-detail-edit", "编辑");
+
+    // TASK-001, TASK-002: reject blank titles and keep dirty drafts until explicitly discarded.
+    await until(() => document.activeElement?.id === "edit-todo-title");
+    await setField("#edit-todo-title", "   ");
+    await shows("#edit-todo-title-error", "Todo 标题不能为空");
+    await disabled(".modal-foot button", "保存");
+    await click(".modal-foot button", "取消");
+    await fieldHas("#edit-todo-title", "   ");
+    await until(() => window.todoDetailFixture.confirmations.at(-1) === "放弃当前 Todo 草稿？");
+    await page(() => { window.todoDetailFixture.confirm = true; });
+    await click(".modal-foot button", "取消");
+    await until(() => !document.querySelector(".modal") && document.activeElement?.matches(".todo-detail-edit"));
+
+    await click(".todo-detail-edit", "编辑");
+    await setField("#edit-todo-description", "Keep this edited description");
+    // TASK-004: detect a criteria revision change even when the saved text is identical.
+    await setField("#edit-todo-criteria", "My criteria draft");
+    await page(() => window.todoDetailFixture.updateCriteria());
+    await shows(".modal [role=alert]", "完成标准已更新");
+    await disabled(".modal-foot button", "保存");
+    await fieldHas("#edit-todo-criteria", "My criteria draft");
+    await click(".modal button", "使用当前完成标准");
+    await fieldHas("#edit-todo-criteria", "Verify the checks");
+    await fieldHas("#edit-todo-description", "Keep this edited description");
+
+    // TASK-005: block both direct and indirect dependency cycles while allowing a missing reference to be removed.
+    await click(".modal button.multi-choice-add", "添加前置 Todo");
+    await disabled(".modal .multi-choice-option", "Direct dependent");
+    await disabled(".modal .multi-choice-option", "Indirect dependent");
+    await click(".modal button.multi-choice-option", "Completed prerequisite");
+    await click(".modal button.multi-choice-option", "missing");
+
+    // TASK-008: cancelling incompatible group reassignment preserves both selections.
+    const groupSelect = 'select[aria-labelledby="edit-todo-group-label"]';
+    const assigneeSelect = 'select[aria-labelledby="edit-todo-assignee-label"]';
+    await page(() => { window.todoDetailFixture.confirm = false; });
+    await setField(groupSelect, "ops");
+    await fieldHas(groupSelect, "engineering");
+    await fieldHas(assigneeSelect, "default-agent");
+    await page(() => { window.todoDetailFixture.confirm = true; });
+    await setField(groupSelect, "ops");
+    await fieldHas(assigneeSelect, "");
+
+    // TASK-003: an update error remains in the editor, where a retry saves the same draft.
+    await page(() => { window.todoDetailFixture.editError = "Update temporarily unavailable"; });
+    await click(".modal-foot button", "保存");
+    await disabled(".modal-foot button", "保存中…");
+    await page(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      window.todoDetailFixture.releaseEditError();
+    });
+    await shows(".modal [role=alert]", "Update temporarily unavailable");
+    await fieldHas("#edit-todo-description", "Keep this edited description");
+    await click(".modal-foot button", "保存");
+    await shows(".todo-overview-content", "Keep this edited description");
+    await until(() => !document.querySelector(".modal"));
+    const editAttempts = await page(() => window.todoDetailFixture.calls.filter(
+      (entry) => entry.method === "todo.update" && entry.params.id === "edit",
+    ));
+    assert.equal(editAttempts.length, 2);
+    assert.deepEqual(editAttempts[0], editAttempts[1]);
+    assert.deepEqual(editAttempts[1].params.prerequisiteIds, ["prerequisite"]);
+    assert.equal(editAttempts[1].params.doneWhen, null);
+    assert.equal(editAttempts[1].params.groupId, "ops");
+    assert.equal(editAttempts[1].params.clearAssignee, true);
+
+    // TASK-014: a Unicode-scalar overflow preserves the note; exactly 2,000 is accepted whole.
+    await tab("记忆");
+    const memory = ".memory-composer textarea";
+    const maxMemory = "📌".repeat(2000);
+    await setField(memory, maxMemory + "!");
+    await disabled(".memory-composer button", "记下");
+    await shows("#todo-memory-length", "2000");
+    await fieldHas(memory, maxMemory + "!");
+    await setField(memory, maxMemory);
+    await click(".memory-composer button", "记下");
+    await shows(".memory-row", maxMemory);
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls.filter(({ method }) =>
+      method === "memory.add").map(({ params }) => params.content)), [maxMemory]);
+
     await click(".side-item", "已归档 Todo");
     await click(".todo-row", "Archived fixture");
     await shows("#todo-restore-hint", "恢复后进入待开始");
@@ -303,6 +520,16 @@ async function run() {
     await click(".todo-heading-actions button", "复制交接摘要");
     await until(() => window.todoDetailFixture.clipboard ===
       "# Completed fixture\n\n- **状态** — 已完成\n\n## 完成标准\n\nVerify the checks");
+    await click(".todo-workflow-actions button", "重新打开");
+    await shows(".todo-detail-meta", "待开始");
+    await click(".todo-workflow-actions button", "标记完成");
+    await shows(".todo-detail-meta", "已完成");
+    await click(".todo-workflow-actions button", "归档");
+    await click(".side-item", "已归档 Todo");
+    await click(".todo-row", "Completed fixture");
+    await shows(".todo-detail-meta", "已归档");
+    await click(".todo-heading-actions button", "恢复 Todo");
+    await shows(".todo-detail-meta", "待开始");
     await click(".side-item", "今日");
     await click(".todo-row", "Today follow-up fixture");
     await tab("概览");
@@ -320,6 +547,27 @@ async function run() {
       "## 完成标准\n\nVerify the checks",
     ].join("\n\n"));
     await tab("定时跟进");
+    // TASK-015, TASK-016, TASK-017: pause failures and stale snapshots are recoverable; origin is read-only with a return path.
+    const background = ".todo-background-runs";
+    await shows(background, "Fixture failure");
+    await page(() => { window.todoDetailFixture.backgroundError = "Pause temporarily unavailable"; });
+    await click(`${background} button`, "暂停后台运行");
+    await shows(`${background} [role=alert]`, "Pause temporarily unavailable");
+    await click(`${background} button`, "暂停后台运行");
+    await shows(background, "后台已暂停");
+    await page(() => { window.todoDetailFixture.inspectError = "Queue read unavailable"; });
+    await click(`${background} button`, "刷新");
+    await shows(`${background} [role=alert]`, "Queue read unavailable");
+    await disabled(`${background} button`, "继续后台运行");
+    await disabled(`${background} button`, "重试");
+    await page(() => { window.todoDetailFixture.inspectError = ""; });
+    await click(`${background} button`, "刷新");
+    await click(`${background} button`, "继续后台运行");
+    await click(`${background} button`, "打开原会话");
+    await shows(".todo-session-body", "Follow-up origin transcript");
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-session-body textarea"))), false);
+    await click(".todo-history-banner button", "返回后台运行");
+    await until(() => document.activeElement?.id === "background-source-followup-run");
     await click(".detail-pane summary", "Check fixture");
     await click(".detail-pane details[open] button", "暂停任务");
     await shows(".list-pane", "今天没有安排、到期或跟进事项");
@@ -329,12 +577,14 @@ async function run() {
     await click(".side-item", "全部");
     await click(".todo-row", "Delegation fixture");
     await tab("概览");
-    await shows(".todo-delegations", "1/7 已完成");
+    await shows(".todo-delegations", "1/8 已完成");
     const delegation = (title, ...labels) => until((title, labels) =>
       [...document.querySelectorAll(".delegation-row")].some((row) =>
         row.querySelector(".delegation-title")?.textContent === title &&
         labels.every((label) => row.innerText.includes(label))), title, labels);
     await delegation("No session yet", "暂无可用会话");
+    // TASK-013: a delegated question is reported as waiting for an answer.
+    await delegation("Question for owner", "待回答");
     await delegation("DSH review", "进行中", "会话 · 运行中");
     await delegation("Runtime approval", "会话 · 等你批准");
     await delegation("Failed review", "会话 · 失败");
@@ -345,13 +595,25 @@ async function run() {
     await delegation("DSH review", "会话 · 已打断");
     await click(".delegation-row", "DSH review");
     await shows(".detail-pane h1", "DSH review");
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Submitted review");
+    await click("#todo-action-child-submission button", "验收完成");
+    await shows(".todo-detail-meta", "已完成");
+    await shows(".approval-history", "最近一次验收");
     const calls = await page(() => window.todoDetailFixture.calls);
+    assert.deepEqual(calls.filter(({ method, params }) => method === "approval.resolve" &&
+      params.id === "child-submission"), [
+      { method: "approval.resolve", params: { id: "child-submission", decision: "approve" } },
+    ]);
     assert.deepEqual(calls.filter(({ method }) => method === "todo.complete"), [
       { method: "todo.complete", params: { id: "archive", done: false } },
+      { method: "todo.complete", params: { id: "completed", done: false } },
+      { method: "todo.complete", params: { id: "completed", done: true } },
+      { method: "todo.complete", params: { id: "completed", done: false } },
     ]);
     assert.equal(calls.some(({ method }) => method === "session.create" || method === "session.send"), false);
     assert.deepEqual(errors, []);
-    console.log("PASS: Todo handoff, detail workflows, and delegation session states");
+    console.log("PASS: TASK-001–017 and existing Todo handoff, review, archive, follow-up, and delegation flows");
   } finally {
     window.destroy();
   }

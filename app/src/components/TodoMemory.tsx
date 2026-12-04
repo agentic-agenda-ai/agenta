@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { Memory, Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
@@ -15,6 +15,7 @@ export function TodoMemory({ todo, onOpenSession }: {
 }) {
   const { bootstrap, connection, rpc, toast } = useApp();
   const { draft, setDraft, clearDraft, ready, error } = useConversationDraft(`todo-memory:${todo.id}`);
+  const changing = useRef(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const memories = (bootstrap?.memories ?? []).filter(
@@ -29,9 +30,13 @@ export function TodoMemory({ todo, onOpenSession }: {
   const closed = todo.status === "done" || todo.status === "archived";
   const offline = connection !== "online";
 
+  const content = draft.text.trim();
+  // Match the daemon's Unicode scalar limit before it silently truncates.
+  const tooLong = Array.from(content).length > 2000;
+
   async function add() {
-    const content = draft.text.trim();
-    if (!content || busy || closed || offline) return;
+    if (!content || tooLong || !ready || changing.current || closed || offline) return;
+    changing.current = true;
     setBusy(true);
     setFailure(undefined);
     try {
@@ -41,12 +46,14 @@ export function TodoMemory({ todo, onOpenSession }: {
     } catch (error) {
       setFailure(error instanceof Error ? t(error.message) : t("保存失败"));
     } finally {
+      changing.current = false;
       setBusy(false);
     }
   }
 
   async function remove(memory: Memory) {
-    if (busy || offline || todo.status === "archived" || !window.confirm(t("删除这条记忆？"))) return;
+    if (changing.current || offline || todo.status === "archived" || !window.confirm(t("删除这条记忆？"))) return;
+    changing.current = true;
     setBusy(true);
     setFailure(undefined);
     try {
@@ -54,6 +61,7 @@ export function TodoMemory({ todo, onOpenSession }: {
     } catch (error) {
       setFailure(error instanceof Error ? t(error.message) : t("删除失败"));
     } finally {
+      changing.current = false;
       setBusy(false);
     }
   }
@@ -97,15 +105,20 @@ export function TodoMemory({ todo, onOpenSession }: {
             aria-label={t("记一条结论")}
             value={draft.text}
             rows={2}
+            aria-invalid={tooLong}
+            aria-describedby={tooLong ? "todo-memory-length" : undefined}
             placeholder={t("记一条结论，例如「CI 只在 Linux 上失败，因为路径大小写」")}
             onChange={(event) => setDraft({ text: event.target.value })}
           />
-          <button type="submit" className="primary-button" disabled={busy || !ready || offline || !draft.text.trim()}
+          <button type="submit" className="primary-button" disabled={busy || !ready || offline || !content || tooLong}
             title={offline ? t("连接恢复后可用") : undefined}>
             {t(busy ? "处理中…" : "记下")}
           </button>
         </form>
       ) : null}
+      {tooLong && !closed ? <p id="todo-memory-length" className="todo-inline-error" role="alert">
+        {t("记忆最多可保存 {0} 个字符。", 2000)}
+      </p> : null}
       {failure || error ? <p className="todo-inline-error" role="alert">{failure ?? error?.message}</p> : null}
       <div className="settings-panel">
         {memories.length === 0 ? (
