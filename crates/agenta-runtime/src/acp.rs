@@ -2918,7 +2918,10 @@ pub async fn run(
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("处理事件失败：{error:#}"));
                         }
                     }
-                    None => break,
+                    // stdout closing is a provider crash, not a normal stop.
+                    // Returning Ok here would let the manager treat the
+                    // session as finished without emitting a terminal status.
+                    None => return Err(anyhow!("{} 已关闭输出", launch.label)),
                 }
             }
             status = child.wait() => {
@@ -2940,6 +2943,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod eof;
     mod idle;
     use agenta_protocol::Effort;
 
