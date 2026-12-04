@@ -34,23 +34,34 @@ const runLabels: Record<SpaceWorkerRunStatus, string> = {
   lease_lost: "租约已失效",
 };
 
+export function workerHasCredential(share: SpaceWorkerConnection) {
+  return share.status !== "disconnected" && share.status !== "revoked";
+}
+
+export const temporaryWorkerDirectory = "scratch";
+
 export function SpaceWorkerSettings({ agent, onOpenSession }: {
   agent: Agent;
   onOpenSession: (sessionId: string) => void;
 }) {
-  const { bootstrap, connection, rpc } = useApp();
-  const shares = useSpaceWorkerConnections();
+  const { bootstrap, connection, rpc, toast } = useApp();
+  const { shares, status, refresh } = useSpaceWorkerConnections();
   const [invite, setInvite] = useState("");
-  const [scope, setScope] = useState("");
+  const [scope, setScope] = useState(temporaryWorkerDirectory);
+  const inFlight = useRef(false);
   const [submitting, setSubmitting] = useState(false);
+  const [failed, setFailed] = useState(false);
   const workspaces = bootstrap?.workspaces ?? [];
   const local = agent.permissions.allowedMachines.includes("local");
   const workspace = workspaces.find((item) => item.id === scope);
   let source = "";
   let projectId: string | undefined;
   try {
-    const url = new URL(invite.trim());
-    if ((url.protocol === "https:" || url.protocol === "http:")
+    const input = invite.trim();
+    const url = new URL(input);
+    const loopback = url.hostname === "localhost" || url.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
+    if (/^https?:\/\//i.test(input) && !/[\r\n\t\\]/.test(input)
+      && (url.protocol === "https:" || (url.protocol === "http:" && loopback))
       && /^\/spaces\/[\w-]+\/agent-accept$/.test(url.pathname)
       && url.hash && !url.username && !url.password
       && (!url.search || /^\?project=[\w-]+$/.test(url.search))) {
@@ -63,8 +74,10 @@ export function SpaceWorkerSettings({ agent, onOpenSession }: {
 
   async function connect(event: React.FormEvent) {
     event.preventDefault();
-    if (!local || !source || submitting || connection !== "online" || (!workspace && scope !== "scratch")) return;
+    if (!local || !source || inFlight.current || connection !== "online" || (!workspace && scope !== temporaryWorkerDirectory)) return;
+    inFlight.current = true;
     setSubmitting(true);
+    setFailed(false);
     try {
       const params = {
         inviteUrl: invite.trim(),
@@ -73,10 +86,13 @@ export function SpaceWorkerSettings({ agent, onOpenSession }: {
       } satisfies SpaceWorkerConnectParams;
       await rpc("spaceWorker.connect", { ...params, projectId });
       setInvite("");
-      setScope("");
+      setScope(temporaryWorkerDirectory);
+      refresh();
+      toast(t("已接入。确认开工后，任务将在「{0}」中执行。", workspace?.path ?? t("独立临时目录")), "success");
     } catch {
-      // The RPC reports the failure.
+      setFailed(true);
     } finally {
+      inFlight.current = false;
       setSubmitting(false);
     }
   }
@@ -92,28 +108,37 @@ export function SpaceWorkerSettings({ agent, onOpenSession }: {
           id="space-worker-invite"
           type="password"
           value={invite}
-          onChange={(event) => setInvite(event.target.value)}
+          onChange={(event) => { setInvite(event.target.value); setFailed(false); }}
           autoComplete="off"
           spellCheck={false}
           maxLength={2048}
           disabled={!local || submitting}
         />
-        {source ? <div className="settings-detail-text">{source}</div> : null}
+        {source ? (
+          <div className="settings-detail-text">
+            {source}
+            {projectId ? <p className="settings-row-meta">{t("此邀请只授权项目 {0}。", projectId)}</p> : null}
+          </div>
+        ) : invite.trim() ? <p className="settings-row-meta">{t("请输入完整的 Agent 邀请链接。")}</p> : null}
         <SpaceWorkerDirectorySelect
           value={scope}
           workspaces={workspaces}
-          onChange={setScope}
+          onChange={(value) => { setScope(value); setFailed(false); }}
           disabled={!local || submitting}
         />
         {!local ? <div className="settings-row-meta">{t("此 Agent 未授权在本机运行。")}</div> : null}
+        {failed ? <div className="todo-inline-error" role="alert">{t("接入协作空间失败")}</div> : null}
         <div>
-          <button className="primary-button" type="submit" disabled={!local || submitting || connection !== "online" || !source || (!workspace && scope !== "scratch")}>
+          <button className="primary-button" type="submit" disabled={!local || submitting || connection !== "online" || !source || (!workspace && scope !== temporaryWorkerDirectory)}>
             {t(submitting ? "接入中…" : "接入协作空间")}
           </button>
         </div>
       </form>
+      {status === "loading" ? <p role="status">{t("正在加载…")}</p> : null}
+      {status === "error" ? <button type="button" className="ghost-button" onClick={refresh}>{t("加载失败，重试")}</button> : null}
       {shares.filter((share) => share.agentId === agent.id).map((share) => (
-        <WorkerConnection key={`${share.id}/${share.run?.runId ?? ""}`} share={share} onOpenSession={onOpenSession} />
+        <WorkerConnection key={`${share.id}/${share.run?.runId ?? ""}`} share={share}
+          disabled={status !== "ready"} onOpenSession={onOpenSession} />
       ))}
     </div>
   );
@@ -134,7 +159,7 @@ export function SpaceWorkerDirectorySelect({ value, workspaces, onChange, disabl
         value={value}
         options={[
           { value: "", label: t("选择工作目录") },
-          { value: "scratch", label: t("为每次任务创建独立临时目录") },
+          { value: temporaryWorkerDirectory, label: t("为每次任务创建独立临时目录") },
           ...workspaces.map((item) => ({ value: item.id, label: `${item.name} · ${item.path}` })),
         ]}
         onChange={onChange}
@@ -144,34 +169,62 @@ export function SpaceWorkerDirectorySelect({ value, workspaces, onChange, disabl
   );
 }
 
-export function useSpaceWorkerConnections() {
+export function useSpaceWorkerConnections(enabled = true) {
   const { connection, onEvent, rpc } = useApp();
   const [shares, setShares] = useState<SpaceWorkerConnection[]>([]);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const refreshRef = useRef<() => void>(() => {});
   useEffect(() => {
-    if (connection !== "online") return;
-    let requestNumber = 0;
-    const refresh = () => {
-      const request = ++requestNumber;
-      void rpc<SpaceWorkerConnection[]>("spaceWorker.list").then((next) => {
-        if (request === requestNumber) setShares(next);
-      }).catch(() => {});
+    if (!enabled || connection !== "online") {
+      setStatus("loading");
+      return;
+    }
+    let active = true;
+    let refreshing = false;
+    let pending = false;
+    const refresh = async () => {
+      if (!active) return;
+      if (refreshing) {
+        pending = true;
+        return;
+      }
+      refreshing = true;
+      do {
+        pending = false;
+        try {
+          const next = await rpc<SpaceWorkerConnection[]>("spaceWorker.list");
+          if (active && !pending) {
+            setShares(next);
+            setStatus("ready");
+          }
+        } catch {
+          if (active && !pending) setStatus("error");
+        }
+      } while (active && pending);
+      refreshing = false;
     };
+    refreshRef.current = refresh;
     const unsubscribe = onEvent((event) => {
-      if (event.type === "spaceWorkerChanged") refresh();
+      if (event.type === "spaceWorkerChanged") void refresh();
     });
-    refresh();
+    void refresh();
+    window.addEventListener("focus", refresh);
     return () => {
-      ++requestNumber;
+      active = false;
+      window.removeEventListener("focus", refresh);
       unsubscribe();
     };
-  }, [connection, onEvent, rpc]);
-  return shares;
+  }, [connection, enabled, onEvent, rpc]);
+  return { shares, status: connection === "online" ? status : "loading", refresh: () => refreshRef.current() };
 }
 
 export type WorkerResultDraft = {
   read: () => string | undefined;
   write: (value: string) => void;
 };
+
+// Both the Todo and Agent settings can edit the same local result.
+const resultDrafts = new Map<string, { text: string; mirror?: WorkerResultDraft }>();
 
 export function WorkerConnection({ share, onOpenSession, onUpdated, resultDraft, runOnly = false, disabled = false }: {
   share: SpaceWorkerConnection;
@@ -186,28 +239,38 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, resultDraft,
   const [busy, setBusy] = useState(false);
   const [submitted, setSubmitted] = useState<SpaceWorkerRunStatus>();
   const [error, setError] = useState("");
-  const [result, setResult] = useState(() => resultDraft?.read() ?? "");
-  const resultId = useId();
   const run = share.run;
+  const draftKey = JSON.stringify([share.id, run?.runId]);
+  const [result, setResult] = useState(() => resultDrafts.get(draftKey)?.text ?? resultDraft?.read() ?? "");
+  const resultId = useId();
   const status = run?.status;
   const previousStatus = useRef(status);
   const session = bootstrap?.sessions.find((entry) => entry.id === run?.sessionId);
   const enabled = !disabled && !busy && connection === "online";
-  const canSubmitRun = enabled && submitted !== status;
+  const credential = workerHasCredential(share);
+  const canSubmitRun = enabled && credential && submitted !== status;
 
   useEffect(() => {
     const prior = previousStatus.current;
     previousStatus.current = status;
-    if (status !== "published" && status !== "failed" && status !== "lease_lost") return;
-    resultDraft?.write("");
+    if (status === "published") {
+      (resultDraft ?? resultDrafts.get(draftKey)?.mirror)?.write("");
+      resultDrafts.delete(draftKey);
+      setResult("");
+    }
     if (prior === status) return;
+    setSubmitted(undefined);
+    if (status !== "published" && status !== "failed" && status !== "lease_lost") return;
     // The daemon sends results to the Hub after the local confirmation RPC returns.
     void Promise.resolve().then(onUpdated).catch(() => toast(t("请刷新空间后重试。"), "error"));
-  }, [onUpdated, resultDraft, status, toast]);
+  }, [draftKey, onUpdated, resultDraft, status, toast]);
 
   function updateResult(value: string) {
     setResult(value);
-    resultDraft?.write(value);
+    const mirror = resultDraft ?? resultDrafts.get(draftKey)?.mirror;
+    if (value) resultDrafts.set(draftKey, { text: value, mirror });
+    else resultDrafts.delete(draftKey);
+    mirror?.write(value);
   }
 
   async function action(method: string, params: unknown, confirmStatus?: SpaceWorkerRunStatus) {
@@ -267,13 +330,14 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, resultDraft,
         <div className={runOnly ? "space-worker-fields" : "settings-entity-block space-worker-fields"}>
           {!runOnly ? <strong className="settings-detail-text">{run.title}</strong> : null}
           <div className="settings-row-meta" role="status">
-            {t(runLabels[run.status])}
+            {t(!credential ? connectionLabels[share.status] :
+              submitted === status ? "已确认，正在同步任务状态…" : runLabels[run.status])}
             {session && run.status === "running" ? ` · ${t(sessionStatusLabel[session.status])}` : ""}
           </div>
           {!runOnly && run.description ? <section><div className="field-label">{t("目标")}</div><div className="settings-detail-text">{run.description}</div></section> : null}
           {!runOnly && run.doneWhen ? <section><div className="field-label">{t("完成标准")}</div><div className="settings-detail-text">{run.doneWhen}</div></section> : null}
           {run.problem ? <div className="settings-row-meta" role="status">{t(run.problem)}</div> : null}
-          {run.status === "pending" ? (
+          {credential && run.status === "pending" ? (
             <div className="space-worker-fields">
               {runOnly ? <p className="settings-row-meta">{t("本机执行范围")} · {share.workspacePath ?? t("独立临时目录")}</p> : null}
               <div className="agent-setting-action">
@@ -283,9 +347,9 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, resultDraft,
             </div>
           ) : null}
           {session ? (
-            <div><button className="ghost-button" type="button" disabled={disabled || busy} onClick={() => onOpenSession(session.id)}>{t("打开本机会话")}</button></div>
+            <div><button className="ghost-button" type="button" disabled={busy || connection !== "online"} onClick={() => onOpenSession(session.id)}>{t("打开本机会话")}</button></div>
           ) : null}
-          {run.status === "ready" ? (
+          {credential && run.status === "ready" ? (
             <div className="space-worker-fields">
               <label className="field-label" htmlFor={resultId}>{t("回传给此空间的结果")}</label>
               <textarea
@@ -297,9 +361,19 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, resultDraft,
                 onChange={(event) => updateResult(event.target.value)}
               />
               <div className="agent-setting-action">
-                {run.summary ? <button className="ghost-button" type="button" disabled={!canSubmitRun} onClick={() => updateResult(run.summary ?? "")}>{t("使用会话摘要")}</button> : null}
+                {run.summary ? <button className="ghost-button" type="button" disabled={!canSubmitRun || run.summary === result} onClick={() => {
+                  if (!result.trim() || window.confirm(t("用会话摘要替换当前回传草稿？"))) {
+                    updateResult(Array.from(run.summary ?? "").slice(0, 4000).join(""));
+                  }
+                }}>{t("使用会话摘要")}</button> : null}
                 <button className="primary-button" type="button" disabled={!canSubmitRun || !result.trim() || share.status === "paused"} onClick={publish}>{t("确认回传结果")}</button>
               </div>
+            </div>
+          ) : null}
+          {result && (!credential || run.status === "lease_lost") ? (
+            <div>
+              <label className="field-label" htmlFor={resultId}>{t("未回传的本机草稿")}</label>
+              <textarea className="textarea" id={resultId} value={result} readOnly />
             </div>
           ) : null}
         </div>
@@ -308,7 +382,7 @@ export function WorkerConnection({ share, onOpenSession, onUpdated, resultDraft,
       {!runOnly && share.status === "paused" ? (
         <button className="ghost-button" disabled={!enabled} onClick={() => void action("spaceWorker.resume", { connectionId: share.id })}>{t("重试连接")}</button>
       ) : null}
-      {!runOnly && share.status !== "disconnected" && share.status !== "revoked" ? (
+      {!runOnly && credential ? (
         <button className="ghost-button" disabled={!enabled} onClick={() => {
           if (window.confirm(t("停止共享会结束当前空间任务的本机运行。确定停止共享？"))) {
             void action("spaceWorker.disconnect", { connectionId: share.id });
