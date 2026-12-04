@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Agenta</title>
+  <link rel="stylesheet" href="/collaboration/page.css">
+  <script src="/collaboration/page.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="brand">Agenta</span>
+      <button id="language" type="button"></button>
+    </header>
+    <h1 id="title"></h1>
+    <p id="error" role="alert" hidden></p>
+    <section id="invitation" hidden>
+      <p id="invitation-note"></p>
+      <button id="accept" class="primary" type="button"></button>
+    </section>
+    <section id="todo" hidden>
+      <p id="goal"></p>
+      <dl>
+        <dt id="progress-label"></dt><dd id="progress"></dd>
+        <dt id="criteria-label"></dt><dd id="criteria"></dd>
+      </dl>
+      <section id="review" hidden>
+        <h2 id="review-label"></h2>
+        <p id="decision" role="status"></p>
+        <blockquote id="evidence" hidden></blockquote>
+        <blockquote id="comment" hidden></blockquote>
+        <div id="review-form" hidden>
+          <label for="feedback" id="feedback-label"></label>
+          <textarea id="feedback" maxlength="4000" rows="4"></textarea>
+          <div class="actions">
+            <button id="changes" type="button"></button>
+            <button id="approve" class="primary" type="button"></button>
+          </div>
+        </div>
+      </section>
+      <button id="refresh" type="button"></button>
+    </section>
+    <button id="retry" type="button" hidden></button>
+  </main>
+</body>
+</html>

@@ -4,4 +4,4 @@ export type ResolveActionParams = { id: string,
 /**
  * `approve`, `reject`, or `answer` for an AskUser action.
  */
-decision: string, feedback?: string | null, };
+decision: string, feedback?: string | null, reviewVersion?: string | null, };

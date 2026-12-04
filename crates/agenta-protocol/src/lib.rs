@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use ts_rs::TS;
 
+mod collaboration;
+pub use collaboration::*;
+
 pub type Id = String;
 
 fn now() -> DateTime<Utc> {
@@ -1316,6 +1319,10 @@ pub struct ResolveActionParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub feedback: Option<String>,
+    // The version shown in the owner's acceptance card.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub review_version: Option<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

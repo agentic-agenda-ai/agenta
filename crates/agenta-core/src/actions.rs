@@ -131,18 +131,7 @@ pub async fn request(
             session.todo_id.as_deref() == Some(todo_id),
             "会话与 Todo 不匹配"
         );
-        let snapshot = TodoCompletionSnapshot {
-            done_when: todo.done_when.clone(),
-            done_when_revision: todo.done_when_revision.clone(),
-            workspace_id: session.workspace_id,
-            branch: session.branch,
-            turn_id: session.turn_id,
-            pull_requests: todo
-                .pull_requests
-                .iter()
-                .map(|pr| format!("{}#{}", pr.repo, pr.number))
-                .collect(),
-        };
+        let snapshot = completion_snapshot(&todo, Some(session));
         let has_other_hold = todo.status == TodoStatus::NeedsMe
             && todo
                 .needs_me_reason
@@ -220,6 +209,69 @@ async fn get_on(conn: &mut SqliteConnection, id: &str) -> Result<Option<PendingA
     .fetch_optional(&mut *conn)
     .await?;
     row.as_ref().map(from_row).transpose()
+}
+
+pub(crate) fn completion_pull_requests(todo: &Todo) -> Vec<String> {
+    todo.pull_requests.iter().map(|pr| format!("{}#{}", pr.repo, pr.number)).collect()
+}
+
+fn completion_snapshot(todo: &Todo, session: Option<Session>) -> TodoCompletionSnapshot {
+    let (workspace_id, branch, turn_id) = match session {
+        Some(session) => (session.workspace_id, session.branch, session.turn_id),
+        None => (None, None, None),
+    };
+    TodoCompletionSnapshot {
+        done_when: todo.done_when.clone(),
+        done_when_revision: todo.done_when_revision.clone(),
+        workspace_id,
+        branch,
+        turn_id,
+        pull_requests: completion_pull_requests(todo),
+    }
+}
+
+pub(crate) async fn latest_completion_on(
+    conn: &mut SqliteConnection, todo_id: &str,
+) -> Result<Option<PendingAction>> {
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM pending_actions WHERE todo_id=? AND json_extract(action,'$.kind')='todoComplete'
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(todo_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match id {
+        Some(id) => get_on(conn, &id).await,
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn request_owner_completion_on(
+    conn: &mut SqliteConnection, todo: &mut Todo, evidence: &str, now: DateTime<Utc>,
+) -> Result<PendingAction> {
+    let id = new_id();
+    let title = "共同验收提交";
+    // A local owner submission uses the same pending action but has no originating session.
+    sqlx::query(
+        "INSERT INTO pending_actions(id,session_id,todo_id,title,detail,action,status,created_at,completion_snapshot)
+         VALUES(?,'',?,?,?,?,'pending',?,?)",
+    )
+    .bind(&id)
+    .bind(&todo.id)
+    .bind(title)
+    .bind(evidence)
+    .bind(serde_json::to_string(&ApprovalAction::TodoComplete)?)
+    .bind(now.timestamp_millis())
+    .bind(serde_json::to_string(&completion_snapshot(todo, None))?)
+    .execute(&mut *conn)
+    .await?;
+    if !matches!(todo.status, TodoStatus::Blocked | TodoStatus::NeedsMe) {
+        todo.status = TodoStatus::NeedsMe;
+        todo.needs_me_reason = Some(format!("{APPROVAL_REASON}{title}"));
+        todo.updated_at = now;
+        Store::save_todo_on(conn, todo).await?;
+    }
+    get_on(conn, &id).await?.context("待批准动作写入失败")
 }
 
 pub async fn get(store: &Store, id: &str) -> Result<Option<PendingAction>> {
@@ -300,7 +352,9 @@ pub async fn resolve(
     let resolution = if matches!(action.action, ApprovalAction::AskUser) {
         resolve_question_on(&mut tx, action, params.feedback.as_deref()).await?
     } else if matches!(action.action, ApprovalAction::TodoComplete) {
-        resolve_todo_completion_on(&mut tx, action, params.feedback.as_deref(), now).await?
+        resolve_todo_completion_on(
+            &mut tx, action, params.feedback.as_deref(), params.review_version.as_deref(), now,
+        ).await?
     } else {
         ActionResolution {
             action,
@@ -407,6 +461,7 @@ async fn resolve_todo_completion_on(
     conn: &mut SqliteConnection,
     action: PendingAction,
     feedback: Option<&str>,
+    review_version: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<ActionResolution> {
     let todo_id = action.todo_id.as_deref().context("待批准动作缺少 Todo")?;
@@ -481,9 +536,16 @@ async fn resolve_todo_completion_on(
         }
     };
 
+    let joint_approval = crate::collaboration::resolve_on(
+        conn, &todo, &action, review_version, Utc::now(),
+    ).await?;
     let todo = if let Some(update) = update {
         service::apply_todo_update(&mut todo, update)?;
-        Store::save_todo_on(conn, &todo).await?;
+        if joint_approval {
+            Store::save_accepted_todo_on(conn, &todo).await?;
+        } else {
+            Store::save_todo_on(conn, &todo).await?;
+        }
         Some(todo)
     } else {
         None
@@ -494,19 +556,21 @@ async fn resolve_todo_completion_on(
         Vec::new()
     };
     let action = finish_on(conn, &action.id, &result, false).await?;
-    automation::enqueue_on(
-        conn,
-        &format!("approval:{}", action.id),
-        &format!("todo:{todo_id}"),
-        "start",
-        &json!({
-            "todoId": todo_id,
-            "followup": true,
-            "sessionId": action.session_id,
-            "prompt": prompt,
-        }),
-    )
-    .await?;
+    if !action.session_id.is_empty() {
+        automation::enqueue_on(
+            conn,
+            &format!("approval:{}", action.id),
+            &format!("todo:{todo_id}"),
+            "start",
+            &json!({
+                "todoId": todo_id,
+                "followup": true,
+                "sessionId": action.session_id,
+                "prompt": prompt,
+            }),
+        )
+        .await?;
+    }
     Ok(ActionResolution {
         action,
         todo,
@@ -698,6 +762,7 @@ mod tests {
                     id: action.id.clone(),
                     decision: decision.to_string(),
                     feedback: None,
+                    review_version: None,
                 },
                 now,
             )

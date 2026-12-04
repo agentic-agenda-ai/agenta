@@ -203,6 +203,7 @@ impl Store {
         }
         tx.commit().await?;
         crate::automation::migrate(self).await?;
+        crate::collaboration::migrate(self).await?;
         Ok(())
     }
 
@@ -533,14 +534,32 @@ impl Store {
     }
 
     pub async fn save_todo(&self, todo: &Todo) -> Result<()> {
-        let stored = StoredTodo {
-            todo,
-            assignee_is_explicit: todo.assignee_is_explicit,
-        };
-        self.put("todo", &todo.id, &stored).await
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::save_todo_on(&mut tx, todo).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn save_todo_on(conn: &mut SqliteConnection, todo: &Todo) -> Result<()> {
+        if todo.status == agenta_protocol::TodoStatus::Done
+            && crate::collaboration::required_on(conn, &todo.id).await?
+        {
+            // Saving metadata on an already completed Todo is still allowed.
+            let previous = Self::get_todo_on(&mut *conn, &todo.id).await?;
+            ensure!(
+                previous.is_some_and(|previous| previous.status == todo.status
+                    && previous.completed_at == todo.completed_at),
+                crate::collaboration::COMPLETION_REQUIRED
+            );
+        }
+        if todo.status == agenta_protocol::TodoStatus::Archived {
+            crate::collaboration::revoke_on(conn, &todo.id, None, Utc::now()).await?;
+        }
+        Self::save_accepted_todo_on(conn, todo).await
+    }
+
+    // Approval resolution calls this only after recording both decisions in the same transaction.
+    pub(crate) async fn save_accepted_todo_on(conn: &mut SqliteConnection, todo: &Todo) -> Result<()> {
         let stored = StoredTodo { todo, assignee_is_explicit: todo.assignee_is_explicit };
         Self::put_on(conn, "todo", &todo.id, &stored).await
     }
@@ -728,11 +747,7 @@ impl Store {
             todo.workspace_ids.push(workspace.id.clone());
             todo.temporary_workspace = false;
             todo.updated_at = now;
-            let stored = StoredTodo {
-                todo: &*todo,
-                assignee_is_explicit: todo.assignee_is_explicit,
-            };
-            Self::put_on(&mut *tx, "todo", &todo.id, &stored).await?;
+            Self::save_todo_on(&mut tx, todo).await?;
         }
         tx.commit().await?;
         Ok((workspace, session, todo))
@@ -898,6 +913,9 @@ impl Store {
             "DELETE FROM routines",
             "DELETE FROM memories",
             "DELETE FROM pending_actions",
+            "DELETE FROM todo_review_decisions",
+            "DELETE FROM todo_review_publications",
+            "DELETE FROM todo_shares",
             "DELETE FROM lark_result_starts",
             "DELETE FROM session_events",
             "DELETE FROM entities",

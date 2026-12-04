@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod collaboration;
 pub mod automation;
 pub mod delegation;
 pub mod input_commands;

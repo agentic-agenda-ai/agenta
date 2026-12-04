@@ -20,6 +20,7 @@ pub fn router(state: AppState) -> Router {
             post(rpc_http).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route("/ws", get(ws_handler))
+        .merge(crate::collaboration::router())
         .with_state(state)
 }
 
@@ -30,7 +31,7 @@ async fn health() -> Json<Value> {
     }))
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
         .to_str()

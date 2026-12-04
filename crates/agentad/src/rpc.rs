@@ -367,6 +367,9 @@ async fn dispatch_inner(
             let params: CreateTodoFromSessionParams = parse(params)?;
             to_value(crate::agent_tools::create_todo(state, params).await?)
         }
+        "todo.shareStatus" | "todo.shareInvite" | "todo.sharePublish" | "todo.shareRevoke" => {
+            crate::collaboration::owner(state, method, params).await
+        }
         "todo.update" => {
             let params: UpdateTodoParams = parse(params)?;
             let todo = service::update_todo(&state.store, params)
@@ -2805,7 +2808,7 @@ pub(crate) fn message_uploads(
     Ok(uploads)
 }
 
-fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {
+pub(crate) fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {
     let value = params.unwrap_or_else(|| json!({}));
     serde_json::from_value(value).map_err(|error| invalid_params(error.to_string()))
 }
