@@ -1,3 +1,4 @@
+mod followup;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -15,7 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -45,6 +46,9 @@ struct Claim {
     title: String,
     description: String,
     done_when: String,
+    todo_id: Option<String>,
+    followup_note: Option<String>,
+    resume_run_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +56,7 @@ struct Reply<T> {
     result: T,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Scope {
     id: String,
     path: String,
@@ -72,6 +76,12 @@ struct Assignment {
     outcome: Option<Outcome>,
     #[serde(default)]
     report_start: bool,
+    #[serde(default)]
+    todo_id: Option<String>,
+    #[serde(default)]
+    resume_run_id: Option<String>,
+    #[serde(default)]
+    after_seq: Option<i64>,
 }
 
 impl Assignment {
@@ -109,6 +119,8 @@ struct Connection {
     failures: u32,
     retry_at: Option<DateTime<Utc>>,
     seen: HashSet<String>,
+    #[serde(default)]
+    published: HashMap<String, followup::Published>,
     run: Option<Assignment>,
 }
 
@@ -338,6 +350,7 @@ async fn connect(
         failures: 0,
         retry_at: None,
         seen,
+        published: HashMap::new(),
         run: None,
     });
     Ok(())
@@ -354,7 +367,8 @@ async fn stop_session(state: &AppState, run: &Assignment) -> Result<()> {
     if matches!(
         session.status,
         SessionStatus::Archived | SessionStatus::Completed
-    ) {
+    ) && run.after_seq.is_none()
+    {
         return Ok(());
     }
     crate::conversation_queue::pause(state, id)
@@ -430,7 +444,10 @@ async fn observe_session(state: &AppState, run: &mut Assignment) -> Result<()> {
         return Ok(());
     }
 
-    let events = state.store.list_events(id, None).await?;
+    let events = state.store.list_events(id, run.after_seq).await?;
+    if run.after_seq.is_some() {
+        return followup::observe_continuation(state, run, &session, &events).await;
+    }
     if let Some(turn) = events.iter().rposition(|event| {
         event.kind == SessionEventKind::TurnCompleted
             && matches!(event.status.as_deref(), Some("completed" | "end_turn"))
@@ -486,7 +503,10 @@ fn receive_claim(peer: &mut Connection, claim: Claim, report_start: bool) -> Res
     let valid = !claim.title.trim().is_empty()
         && claim.title.chars().count() <= 300
         && claim.description.chars().count() <= 16000
-        && claim.done_when.chars().count() <= 8000;
+        && claim.done_when.chars().count() <= 8000
+        && claim.followup_note.as_ref().is_none_or(|note| {
+            !note.trim().is_empty() && note.chars().count() <= MAX_RESULT && claim.todo_id.is_some()
+        });
     let mut run = Assignment {
         view: SpaceWorkerRun {
             run_id: claim.run_id,
@@ -497,10 +517,14 @@ fn receive_claim(peer: &mut Connection, claim: Claim, report_start: bool) -> Res
             status: RunStatus::Pending,
             problem: None,
             summary: None,
+            followup_note: claim.followup_note.filter(|_| valid),
         },
         lease_id: claim.lease_id,
         outcome: None,
         report_start,
+        todo_id: claim.todo_id,
+        resume_run_id: claim.resume_run_id,
+        after_seq: None,
     };
     if !peer.seen.insert(run.view.run_id.clone()) {
         run.reject("本机已有该执行记录，请在空间重新指派");
@@ -527,6 +551,7 @@ async fn tick_peer(state: &AppState, peer: &mut Connection) -> Result<()> {
                 let run = peer.run.as_mut().expect("active run");
                 let outcome = run.outcome.take().expect("outcome checked");
                 run.view.status = if outcome.status == "in_review" {
+                    followup::remember_published(&mut peer.published, &peer.scope, run);
                     RunStatus::Published
                 } else {
                     RunStatus::Failed
@@ -567,11 +592,13 @@ async fn tick_peer(state: &AppState, peer: &mut Connection) -> Result<()> {
         .request::<Reply<Value>>(json!({"operation": "heartbeat"}))
         .await
     {
-        Ok(reply) => reply.result["deferredStart"] == true,
+        Ok(reply) => reply.result,
         Err(error) => return hub_failure(state, peer, error).await,
     };
-    let mut deferred_start = capability;
-    let body = if deferred_start {
+    let mut deferred_start = capability["deferredStart"] == true;
+    let body = if deferred_start && capability["followups"] == true {
+        json!({"operation": "claim", "deferredStart": true, "followups": true})
+    } else if deferred_start {
         json!({"operation": "claim", "deferredStart": true})
     } else {
         json!({"operation": "claim"})
@@ -755,6 +782,9 @@ async fn mutate(state: &AppState, method: &str, params: Option<Value>) -> Result
             }
             let run = peer.active_mut().expect("reviewable run");
             observe_session(state, run).await.map_err(rpc::internal)?;
+            if run.view.followup_note.is_some() && run.report_start {
+                return Err(rpc::conflict("请等待服务器确认本轮跟进已开始"));
+            }
             if run.view.status != RunStatus::Ready {
                 return Err(rpc::conflict("本机会话状态已更新，请刷新后再试"));
             }
@@ -805,20 +835,44 @@ async fn start(
         .await
         .map_err(rpc::invalid_params)?;
     let workspace_id = peer.scope.as_ref().map(|scope| scope.id.clone());
+    let prior = followup::original_session(state, peer, params.start_fresh == Some(true)).await?;
     let run = peer.active_mut().expect("pending run");
-    let session_id = format!("{}{SHARED_SESSION_SUFFIX}", Uuid::new_v4());
+    let session_id = prior
+        .as_ref()
+        .map(|(session, _)| session.id.clone())
+        .unwrap_or_else(|| format!("{}{SHARED_SESSION_SUFFIX}", Uuid::new_v4()));
     let task = json!({
         "title": run.view.title,
         "goal": run.view.description,
         "criteria": run.view.done_when,
+        "followup": run.view.followup_note,
     });
+    let prompt = format!("下面是已由本机用户确认的协作空间任务。请在当前工作目录内按目标与完成标准执行，遵守本机审批，并在回合结束时给出简短结果供成员审阅。\n\n{task}");
+    if let Some((session, after_seq)) = prior {
+        run.after_seq = Some(after_seq);
+        run.view.session_id = Some(session_id.clone());
+        run.view.status = RunStatus::Starting;
+        let queue_id = followup::message_key(run);
+        save(state, connections).map_err(rpc::internal)?;
+        changed(state);
+        if let Err(error) = followup::continue_session(state, &session, prompt, queue_id).await {
+            let peer = find_peer(connections, &params.connection_id)?;
+            peer.active_mut()
+                .expect("starting run")
+                .reject("原会话续跑未能确认，请检查原会话后重新派工");
+            save(state, connections).map_err(rpc::internal)?;
+            changed(state);
+            return Err(error);
+        }
+        return Ok(json!({"sessionId": session_id}));
+    }
     let create: CreateSessionParams = rpc::parse(Some(json!({
         "agentId": local_agent_id,
         "workspaceId": workspace_id,
         "temporaryWorkspace": workspace_id.is_none(),
         "title": run.view.title,
         "requestId": session_id,
-        "initialPrompt": format!("下面是已由本机用户确认的协作空间任务。请在当前工作目录内按目标与完成标准执行，遵守本机审批，并在回合结束时给出简短结果供成员审阅。\n\n{task}"),
+        "initialPrompt": prompt,
     })))?;
     run.view.session_id = Some(session_id.clone());
     run.view.status = RunStatus::Starting;

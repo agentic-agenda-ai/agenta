@@ -18,6 +18,10 @@ pub(super) struct Run {
     title: String,
     description: String,
     done_when: String,
+    #[serde(default)]
+    followup_note: Option<String>,
+    #[serde(default)]
+    resume_run_id: Option<Id>,
 }
 
 pub async fn worker(
@@ -40,18 +44,24 @@ pub async fn worker(
     let agent_id = space.agents[agent].public.id.clone();
     space.expire_runs(&mut tx, now).await?;
     let reply = match operation {
-        SpaceWorkerOperation::Claim { deferred_start } => {
+        SpaceWorkerOperation::Claim {
+            deferred_start,
+            followups,
+        } => {
+            space.agents[agent].supports_followups =
+                deferred_start == Some(true) && followups == Some(true);
             if space
                 .runs
                 .iter()
                 .any(|run| run.public.agent_id == agent_id && run.public.status == Running)
             {
                 Value::Null
-            } else if let Some(run) = space
-                .runs
-                .iter_mut()
-                .find(|run| run.public.agent_id == agent_id && run.public.status == Queued)
-            {
+            } else if let Some(run) = space.runs.iter_mut().find(|run| {
+                run.public.agent_id == agent_id
+                    && run.public.status == Queued
+                    && (run.followup_note.is_none()
+                        || (deferred_start == Some(true) && followups == Some(true)))
+            }) {
                 let lease_id = new_id();
                 run.public.status = Running;
                 run.public.awaiting_start = deferred_start.filter(|enabled| *enabled);
@@ -67,6 +77,8 @@ pub async fn worker(
                     title: run.title.clone(),
                     description: run.description.clone(),
                     done_when: run.done_when.clone(),
+                    followup_note: run.followup_note.clone(),
+                    resume_run_id: run.resume_run_id.clone(),
                 };
                 let event = run.public.clone();
                 space
@@ -97,7 +109,7 @@ pub async fn worker(
                 }
                 Value::Null
             }
-            (None, None) if started.is_none() => json!({"deferredStart": true}),
+            (None, None) if started.is_none() => json!({"deferredStart": true, "followups": true}),
             _ => anyhow::bail!("续租须同时提供 runId 和 leaseId"),
         },
         SpaceWorkerOperation::Result {
@@ -124,6 +136,12 @@ pub async fn worker(
             } else {
                 let index = space.leased_run(&agent_id, &run_id, &lease_id, now)?;
                 let run = &mut space.runs[index];
+                ensure!(
+                    status != InReview
+                        || run.followup_note.is_none()
+                        || run.public.awaiting_start.is_none(),
+                    "请先确认开始跟进"
+                );
                 run.lease = None;
                 run.completed_lease_id = Some(lease_id);
                 run.public.updated_at = now;
@@ -233,8 +251,39 @@ impl Space {
             title: todo.title.clone(),
             description: todo.description.clone(),
             done_when: todo.done_when.clone(),
+            followup_note: None,
+            resume_run_id: None,
         });
         Ok(public)
+    }
+
+    pub(super) fn dispatch_followup(
+        &mut self,
+        index: usize,
+        actor: &str,
+        group_id: Id,
+        agent_id: Id,
+        note: String,
+        now: DateTime<Utc>,
+    ) -> Result<SpaceRun> {
+        let todo_id = &self.todos[index].id;
+        let resume_run_id = self
+            .runs
+            .iter()
+            .rev()
+            .find(|run| {
+                run.public.todo_id == *todo_id
+                    && run.public.group_id == group_id
+                    && run.public.agent_id == agent_id
+                    && run.completed_lease_id.is_some()
+                    && run.public.status == InReview
+            })
+            .map(|run| run.public.id.clone());
+        let run = self.dispatch(index, actor, group_id, agent_id, now)?;
+        let entry = self.runs.last_mut().expect("just dispatched");
+        entry.followup_note = Some(note);
+        entry.resume_run_id = resume_run_id;
+        Ok(run)
     }
 
     fn leased_run(&self, agent: &str, run: &str, lease: &str, now: DateTime<Utc>) -> Result<usize> {
@@ -336,6 +385,24 @@ impl Space {
             now,
             "执行 Agent 的权限已撤销",
             |run| run.public.agent_id == id,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn revoke_followup_dispatches(
+        &mut self,
+        conn: &mut SqliteConnection,
+        actor: &str,
+        revoked_member: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.fail_runs(
+            conn,
+            Some(actor),
+            now,
+            "跟进发起人的空间成员资格已撤销",
+            |run| run.followup_note.is_some() && run.public.dispatched_by == revoked_member,
         )
         .await?;
         Ok(())

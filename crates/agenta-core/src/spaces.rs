@@ -1,5 +1,6 @@
 //! Hub state for collaboration spaces. Public projections contain only space
 //! data. Credentials and lease state are persisted separately from the views.
+mod followups;
 mod work;
 
 use crate::{collaboration, new_id, Store};
@@ -17,6 +18,7 @@ const INVITE_LIFETIME: TimeDelta = TimeDelta::days(7);
 #[error("协作空间不存在，或凭证无权访问此空间")]
 pub struct AccessDenied;
 
+pub use followups::{deliver_followup, FOLLOWUP_EVENT};
 pub use work::worker;
 
 pub enum Access<'a> {
@@ -50,6 +52,8 @@ struct RegisteredAgent {
     public: SpaceAgent,
     credential: Vec<u8>,
     last_seen: Option<DateTime<Utc>>,
+    #[serde(default)]
+    supports_followups: bool,
 }
 
 impl RegisteredAgent {
@@ -81,6 +85,8 @@ struct Space {
     agents: Vec<RegisteredAgent>,
     runs: Vec<work::Run>,
     invites: Vec<Invite>,
+    #[serde(default)]
+    followups: Vec<followups::Plan>,
 }
 
 pub(crate) async fn migrate(store: &Store) -> Result<()> {
@@ -131,6 +137,7 @@ pub async fn create(store: &Store, name: &str) -> Result<SpaceSummary> {
         agents: vec![],
         runs: vec![],
         invites: vec![],
+        followups: vec![],
     };
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
     space
@@ -169,7 +176,17 @@ pub async fn operate(
     let actor = space.authenticate(access)?;
     let expired = space.expire_runs(&mut tx, now).await?;
     let read = matches!(operation, SpaceOperation::Get {});
+    let invalidates_followups = matches!(
+        operation,
+        SpaceOperation::MemberRevoke { .. }
+            | SpaceOperation::AgentRevoke { .. }
+            | SpaceOperation::GroupSetAgents { .. }
+            | SpaceOperation::TodoReview { .. }
+    );
     let reply = space.apply(&mut tx, &actor, operation, now).await?;
+    if invalidates_followups {
+        space.invalidate_followups(&mut tx, &actor.id, now).await?;
+    }
     if expired || !read {
         space.save(&mut tx).await?;
     }
@@ -236,6 +253,7 @@ pub async fn redeem(
                 public: agent,
                 credential: hash,
                 last_seen: None,
+                supports_followups: false,
             });
             Some(id)
         }
@@ -325,6 +343,7 @@ impl Space {
                 })
                 .collect(),
             runs: self.runs.iter().map(|run| run.public.clone()).collect(),
+            followups: self.followup_views(),
         }
     }
 
@@ -398,6 +417,8 @@ impl Space {
                 for id in agents {
                     self.revoke_agent(conn, &actor.id, &id, now).await?;
                 }
+                self.revoke_followup_dispatches(conn, &actor.id, &member_id, now)
+                    .await?;
                 ("space.memberRevoke", json!({ "id": member_id }))
             }
             AgentRevoke { agent_id } => {
@@ -572,6 +593,22 @@ impl Space {
                 self.fail_removed_group_agents(conn, &actor.id, &group_id, &allowed, now)
                     .await?;
                 ("space.groupSetAgents", data)
+            }
+            TodoScheduleFollowup {
+                todo_id,
+                version,
+                agent_id,
+                at,
+                note,
+            } => {
+                let index = self.todo_index(&todo_id, version)?;
+                return self
+                    .schedule_followup(conn, &actor.id, index, agent_id, at, note, now)
+                    .await;
+            }
+            TodoCancelFollowup { todo_id, version } => {
+                self.todo_index(&todo_id, version)?;
+                return self.cancel_followup(conn, &actor.id, &todo_id, now).await;
             }
             TodoDispatch {
                 todo_id,

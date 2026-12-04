@@ -156,6 +156,12 @@ async fn next_event(state: &AppState, limits: &Limits) -> Result<bool> {
             .await
         }
         "start" => start(state, &event, limits).await,
+        agenta_core::spaces::FOLLOWUP_EVENT => {
+            // The Hub commits the queue lease, shared run and plan together.
+            // A storage error leaves the lease recoverable without a runtime handoff.
+            agenta_core::spaces::deliver_followup(&state.store, &event, Utc::now()).await?;
+            return Ok(true);
+        }
         other => Err(anyhow!("未知后台事件 {other}")),
     };
     if let Err(error) = result {

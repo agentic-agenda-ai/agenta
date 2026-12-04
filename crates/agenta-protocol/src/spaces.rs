@@ -135,6 +135,35 @@ pub struct SpaceRun {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SpaceFollowupStatus {
+    Scheduled,
+    Waiting,
+    Dispatched,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceFollowup {
+    pub id: Id,
+    pub todo_id: Id,
+    pub agent_id: Id,
+    pub at: DateTime<Utc>,
+    pub note: String,
+    pub status: SpaceFollowupStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub problem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub run_id: Option<Id>,
+}
+
 #[derive(Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -148,6 +177,7 @@ pub struct SpaceSnapshot {
     pub groups: Vec<SpaceGroup>,
     pub agents: Vec<SpaceAgent>,
     pub runs: Vec<SpaceRun>,
+    pub followups: Vec<SpaceFollowup>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,6 +227,16 @@ pub enum SpaceOperation {
     AgentInvite {},
     #[serde(rename = "space.agentRevoke")]
     AgentRevoke { agent_id: Id },
+    #[serde(rename = "space.todoScheduleFollowup")]
+    TodoScheduleFollowup {
+        todo_id: Id,
+        version: u32,
+        agent_id: Id,
+        at: DateTime<Utc>,
+        note: String,
+    },
+    #[serde(rename = "space.todoCancelFollowup")]
+    TodoCancelFollowup { todo_id: Id, version: u32 },
     #[serde(rename = "space.todoDispatch")]
     TodoDispatch {
         todo_id: Id,
@@ -249,6 +289,9 @@ pub enum SpaceWorkerOperation {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         deferred_start: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        followups: Option<bool>,
     },
     Heartbeat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,4 +322,10 @@ pub struct SpaceWorkerClaim {
     pub title: String,
     pub description: String,
     pub done_when: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub followup_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resume_run_id: Option<Id>,
 }
