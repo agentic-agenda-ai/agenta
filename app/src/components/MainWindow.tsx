@@ -24,7 +24,8 @@ import { AppearanceSettings } from "./InterfaceSettings";
 import StandaloneChat from "./StandaloneChat";
 import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
-import { SpacesView } from "./SpacesView";
+import { CreateSpaceDialog, SpacesView } from "./SpacesView";
+import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { WorkspacesView } from "./WorkspacesView";
 import { ComposeIcon, EmptyState, ResizableDialog } from "./ui";
 import { ConversationSearch, type MessageTarget } from "./ConversationSearch";
@@ -59,6 +60,7 @@ type ConversationSelection = { draft: number } | {
 const remoteViewKey = "agenta.remote-view";
 type RemoteView = {
   view: View;
+  spaceId?: string;
   scope: TodoShortcut | null;
   filters: TodoFilterValues;
   search: string;
@@ -162,6 +164,15 @@ export function MainWindow() {
   const { bootstrap, connection, eventsBySession, rpc, refresh, toast } = useApp();
   const [savedView] = useState(readRemoteView);
   const [view, setView] = useState<View>(savedView?.view ?? "needs_me");
+  const [spaceId, setSpaceId] = useState(savedView?.spaceId);
+  const [spaces, setSpaces] = useState<SpaceSummary[]>([]);
+  const [spaceListStatus, setSpaceListStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [spaceListRequest, setSpaceListRequest] = useState(0);
+  const [creatingSpace, setCreatingSpace] = useState(false);
+  const spaceDraft = useRef(false);
+  const activeSpace = view === "spaces" && (spaceId
+    ? spaces.find((space) => space.id === spaceId)
+    : spaces[0]);
   const viewBeforeSettings = useRef<View>("needs_me");
   const [layout, setLayout] = useState<Layout>(() => readChoice(layoutStorageKey, ["list", "quadrant", "board"], "list"));
   const [sort, setSort] = useState<TodoSort>(() => readChoice(sortStorageKey, ["priority", "due", "recent"], "priority"));
@@ -188,11 +199,26 @@ export function MainWindow() {
   const [conversationSearch, setConversationSearch] = useState(false);
   const [messageTarget, setMessageTarget] = useState<MessageTarget & { request: number }>();
 
+  useEffect(() => {
+    if (connection !== "online" || creatingSpace) return;
+    let current = true;
+    setSpaceListStatus("loading");
+    void rpc<SpaceSummary[]>("space.list").then((result) => {
+      if (!current) return;
+      setSpaces(result);
+      setSpaceListStatus("ready");
+    }).catch(() => {
+      if (current) setSpaceListStatus("error");
+    });
+    return () => { current = false; };
+  }, [connection, creatingSpace, rpc, spaceListRequest]);
+
   useLayoutEffect(() => {
+    if (activeSpace && !spaceId) setSpaceId(activeSpace.id);
     if (!window.agenta?.remoteId || view === "settings") return;
     const selection = conversationSelection && "sessionId" in conversationSelection ? conversationSelection : null;
     const saved: RemoteView = {
-      view, scope: selectedScope, filters, search, todoId: selectedTodoId, sessionId: selectedSessionId,
+      view, spaceId: activeSpace ? activeSpace.id : spaceId, scope: selectedScope, filters, search, todoId: selectedTodoId, sessionId: selectedSessionId,
       linkedSessionId: selectedLinkedSessionId, approvalId: selectedApprovalId, workspaceTab, sessionMode,
       narrowDetail: showNarrowDetail,
       conversation: selection && { sessionId: selection.sessionId, scopeId: selection.scopeId, standalone: selection.standalone },
@@ -202,7 +228,7 @@ export function MainWindow() {
     } catch {
       // The current view remains mounted during reconnect.
     }
-  }, [view, selectedScope, filters, search, selectedTodoId, selectedSessionId, selectedLinkedSessionId,
+  }, [view, activeSpace, spaceId, selectedScope, filters, search, selectedTodoId, selectedSessionId, selectedLinkedSessionId,
     selectedApprovalId, workspaceTab, sessionMode, showNarrowDetail, conversationSelection]);
 
   const { allTodos, archivedTodos, needsMeTodos, nextSteps, closureBlocks, activeSessions, standaloneApprovals, inboxCount } = useMemo(() => {
@@ -331,8 +357,7 @@ export function MainWindow() {
   useDesktopNotifications(approvals, rpc);
 
   const handleTodoCreated = useEffectEvent((todoId: string) => {
-    navigate("all");
-    focusTodo(todoId, null);
+    if (navigate("all")) focusTodo(todoId, null);
   });
   const handleOpenView = useEffectEvent((target: AgentaOpenTarget) => {
     if (target.sessionId) {
@@ -342,11 +367,11 @@ export function MainWindow() {
       }
       const session = activeSessions.find((entry) => entry.id === target.sessionId);
       if (session?.todoId) {
-        navigate(archivedTodos.some((todo) => todo.id === session.todoId) ? "archive" : "all");
-        focusTodo(session.todoId, session.id);
+        if (navigate(archivedTodos.some((todo) => todo.id === session.todoId) ? "archive" : "all")) {
+          focusTodo(session.todoId, session.id);
+        }
       } else if (session && target.view === "needs_me") {
-        navigate("needs_me");
-        setSelectedApprovalId(session.id);
+        if (navigate("needs_me")) setSelectedApprovalId(session.id);
       } else {
         openStandaloneSessions(target.sessionId, target.sessionMode);
       }
@@ -363,7 +388,7 @@ export function MainWindow() {
     searchField.current.select();
   });
   const openCaptureShortcut = useEffectEvent((event: KeyboardEvent) => {
-    if (window.agenta?.toggleCapture || captureMode || view === "settings") return;
+    if (window.agenta?.toggleCapture || captureMode || creatingSpace || view === "settings") return;
     event.preventDefault();
     openCapture();
   });
@@ -449,7 +474,12 @@ export function MainWindow() {
   const visibleDraft = conversationView && draft;
   const detailKey = standaloneSession?.id ?? (visibleDraft ? `draft-${visibleDraft.draft}` : undefined);
 
+  function canLeaveSpace() {
+    return view !== "spaces" || !spaceDraft.current || window.confirm(t("放弃当前 Todo 草稿？"));
+  }
+
   function navigate(next: View) {
+    if (!canLeaveSpace()) return false;
     if (todoScopeView) {
       bookmarks.current.set(listKey(view, scope), { filters, search, todoId: selectedTodoId });
     }
@@ -465,23 +495,25 @@ export function MainWindow() {
     setShowNarrowDetail(false);
     setConversationSelection((current) => current && "draft" in current ? null : current);
     if (next === "sessions") setSessionMode("standalone");
+    return true;
   }
 
   function browse(next: View, destination: TodoShortcut | null = null) {
     const key = listKey(next, destination);
     if (todoScopeView && key === listKey(view, scope)) return;
-    navigate(next);
+    if (!navigate(next)) return;
     setSelectedScope(destination);
     const bookmarked = bookmarks.current.get(key);
     setSearch(bookmarked?.search ?? "");
     setFilters(bookmarked?.filters ?? emptyTodoFilters);
     setSelectedTodoId(bookmarked?.todoId ?? null);
-    return bookmarked;
+    return { bookmarked };
   }
 
   function openScope(shortcut: TodoShortcut) {
     if (view === "all" && scope?.kind === shortcut.kind && scope.id === shortcut.id) return;
-    if (browse("all", shortcut)) return;
+    const result = browse("all", shortcut);
+    if (!result || result.bookmarked) return;
     const scopedTodos = allTodos.filter((todo) => shortcut.kind === "workspace"
       ? matchesWorkspace(todo, shortcut.id)
       : todo.groupId === shortcut.id);
@@ -491,7 +523,17 @@ export function MainWindow() {
     });
   }
 
+  function setSpaceDraft(value: boolean) {
+    spaceDraft.current = value;
+  }
+
+  function openSpace(id: string) {
+    if (view === "spaces" && activeSpace && activeSpace.id === id) return;
+    if (navigate("spaces")) setSpaceId(id);
+  }
+
   function openSettings(tab?: typeof settingsTab) {
+    if (!canLeaveSpace()) return;
     if (view !== "settings") viewBeforeSettings.current = view;
     if (tab) setSettingsTab(tab);
     setView("settings");
@@ -537,6 +579,7 @@ export function MainWindow() {
   }
 
   function openCreatedTodo(todo: Todo) {
+    if (!canLeaveSpace()) return;
     if (todo.status === "archived") {
       navigate("archive");
       focusTodo(todo.id, null);
@@ -555,12 +598,13 @@ export function MainWindow() {
   }
 
   function openStandaloneSessions(sessionId?: string, mode: typeof sessionMode = "standalone") {
-    navigate("sessions");
+    if (!navigate("sessions")) return false;
     setShowNarrowDetail(Boolean(sessionId));
     setSessionMode(mode);
     setConversationSelection(sessionId ? { sessionId, standalone: true } : null);
     setSelectedLinkedSessionId(sessionId ?? null);
     setConversationRequest((current) => current + 1);
+    return true;
   }
 
   function showMessage(target: MessageTarget) {
@@ -571,22 +615,23 @@ export function MainWindow() {
     }
     const todo = bootstrap?.todos.find((entry) => entry.id === session.todoId);
     if (todo) {
-      navigate(todo.status === "archived" ? "archive" : "all");
+      if (!navigate(todo.status === "archived" ? "archive" : "all")) return;
       focusTodo(todo.id, session.id);
-    } else {
-      openStandaloneSessions(session.id);
+    } else if (!openStandaloneSessions(session.id)) {
+      return;
     }
     setMessageTarget((current) => ({ ...target, request: (current?.request ?? 0) + 1 }));
   }
 
   function openForkedConversation(session: Session) {
-    openStandaloneSessions(session.id);
-    setConversationSelection({ sessionId: session.id, standalone: true, started: session });
+    if (openStandaloneSessions(session.id)) {
+      setConversationSelection({ sessionId: session.id, standalone: true, started: session });
+    }
   }
 
   function openNewConversation(inWorkspace: boolean) {
     if (inWorkspace) setWorkspaceTab("sessions");
-    else navigate("sessions");
+    else if (!navigate("sessions")) return;
     draftRequest.current += 1;
     setShowNarrowDetail(true);
     setConversationSelection({ draft: draftRequest.current });
@@ -715,23 +760,29 @@ export function MainWindow() {
 
   return (
     <div className="app">
-      <div className="titlebar" inert={Boolean(captureMode)}>
+      <div className="titlebar" inert={Boolean(captureMode || creatingSpace)}>
         <span className="brand">Agenta</span>
         {view !== "settings" ? (
           <button className="titlebar-capture" type="button" aria-keyshortcuts="Alt+Space" onClick={openCapture}>
-            {t("快速录入")} <kbd>⌥ Space</kbd>
+            {t(view === "spaces" ? "个人快速录入" : "快速录入")} <kbd>⌥ Space</kbd>
           </button>
         ) : null}
       </div>
 
       <div className={`app-main${todoView || conversationView ? " todo-main" : view === "inbox" ? " inbox-main" : ""}`}
         data-agenda-panel={todoView || conversationView ? showNarrowDetail && detailOpen ? "detail" : "list" : undefined}
-        inert={Boolean(captureMode)}>
+        inert={Boolean(captureMode || creatingSpace)}>
         <Sidebar
           bootstrap={bootstrap}
           view={view}
           scope={scope}
           pins={pins}
+          spaces={spaces}
+          activeSpaceId={activeSpace ? activeSpace.id : undefined}
+          spaceListStatus={spaceListStatus}
+          onSpace={openSpace}
+          onNewSpace={() => { if (canLeaveSpace()) setCreatingSpace(true); }}
+          onRefreshSpaces={() => setSpaceListRequest((current) => current + 1)}
           inboxCount={inboxCount}
           needsMeCount={needsMeCount}
           todayCount={todayBuckets.size}
@@ -765,7 +816,9 @@ export function MainWindow() {
         />
 
         {view === "inbox" ? <InboxView onOpenTodo={openCreatedTodo} /> : null}
-        {view === "spaces" ? <SpacesView /> : null}
+        {view === "spaces" ? <SpacesView key={activeSpace ? activeSpace.id : spaceId}
+          summary={activeSpace || undefined} listStatus={spaceListStatus}
+          onDraftChange={setSpaceDraft} onOpenSession={openStandaloneSessions} /> : null}
         {view === "settings" ? (
           settingsTab === "agents" ? <AgentsView onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />
@@ -952,6 +1005,12 @@ export function MainWindow() {
       {conversationSearch ? (
         <ConversationSearch sessions={activeSessions} close={() => setConversationSearch(false)} open={showMessage} />
       ) : null}
+      {creatingSpace ? <CreateSpaceDialog onClose={() => setCreatingSpace(false)} onCreated={(summary) => {
+        setSpaces((current) => [...current.filter((space) => space.id !== summary.id), summary]);
+        setSpaceDraft(false);
+        openSpace(summary.id);
+        setCreatingSpace(false);
+      }} /> : null}
       {captureMode ? (
         <div className="modal-backdrop" onMouseDown={() => setCaptureMode(null)}>
           <ResizableDialog

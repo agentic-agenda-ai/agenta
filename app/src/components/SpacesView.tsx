@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { SpaceGroup } from "../protocol/SpaceGroup";
 import type { SpaceReviewDecision } from "../protocol/SpaceReviewDecision";
 import type { SpaceSnapshot } from "../protocol/SpaceSnapshot";
@@ -8,6 +8,8 @@ import { copyTextWithFeedback } from "../lib/clipboard";
 import { dateTime, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { useApp } from "../state";
+import { Modal } from "./ui";
+import { ConnectSpaceAgentButton, SpaceLocalRun } from "./SpaceLocalAgent";
 import "./spaces.css";
 
 const stages = { open: "待开始", in_progress: "进行中", in_review: "待验收", done: "已完成" } as const;
@@ -15,9 +17,10 @@ const runStages = { queued: "排队中", running: "运行中", in_review: "待�
 
 type Mutation = (method: string, params: object, onSuccess?: () => void) => void;
 
-function NameForm({ label, action, onCreate }: {
+function NameForm({ label, action, onCreate, autoFocus = false }: {
   label: string;
   action: string;
+  autoFocus?: boolean;
   onCreate: (name: string, reset: () => void) => void;
 }) {
   const [name, setName] = useState("");
@@ -26,9 +29,9 @@ function NameForm({ label, action, onCreate }: {
       event.preventDefault();
       if (name.trim()) onCreate(name.trim(), () => setName(""));
     }}>
-      <input aria-label={t(label)} placeholder={t(label)} required value={name}
+      <input className="text-input" aria-label={t(label)} placeholder={t(label)} autoFocus={autoFocus} required value={name}
         onChange={(event) => setName(event.target.value)} />
-      <button className="ghost-button" disabled={!name.trim()}>{t(action)}</button>
+      <button className={autoFocus ? "primary-button" : "ghost-button"} disabled={!name.trim()}>{t(action)}</button>
     </form>
   );
 }
@@ -53,131 +56,185 @@ function todoFields(event: FormEvent<HTMLFormElement>) {
   };
 }
 
-export function SpacesView() {
+export function CreateSpaceDialog({ onClose, onCreated }: {
+  onClose: () => void;
+  onCreated: (summary: SpaceSummary) => void;
+}) {
   const { connection, rpc } = useApp();
-  const [spaces, setSpaces] = useState<SpaceSummary[]>([]);
-  const [selected, setSelected] = useState("");
   const [busy, setBusy] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [load, setLoad] = useState(0);
-  const [listError, setListError] = useState(false);
   const online = connection === "online";
 
-  useEffect(() => {
-    if (!online) return;
-    let current = true;
-    setBusy(true);
-    setListError(false);
-    void rpc<SpaceSummary[]>("space.list").then((result) => {
-      if (!current) return;
-      setSpaces(result);
-      setSelected((id) => result.some((space) => space.id === id) ? id : result[0]?.id ?? "");
-    }).catch(() => {
-      if (current) setListError(true);
-    }).finally(() => {
-      if (current) setBusy(false);
-    });
-    return () => { current = false; };
-  }, [rpc, online, load]);
-
   async function create(name: string) {
+    if (!online || busy) return;
     setBusy(true);
     try {
-      const summary = await rpc<SpaceSummary>("space.create", { name });
-      setSpaces((items) => [...items, summary]);
-      setSelected(summary.id);
-      setCreating(false);
+      onCreated(await rpc<SpaceSummary>("space.create", { name }));
     } catch {
-      // The RPC toast displays the reason and the form keeps the entered name.
+      // Keep the name available for retry after the RPC error.
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <main className="spaces-view" aria-label={t("协作空间")}>
-      <header className="detail-header space-actions">
-        <h1>{t("协作空间")}</h1>
-        <fieldset className="space-actions" disabled={!online || busy}>
-          {spaces.length > 0 ? (
-            <select aria-label={t("切换空间")} value={selected} onChange={(event) => {
-              setSelected(event.target.value);
-              setCreating(false);
-            }}>
-              {spaces.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
-            </select>
-          ) : null}
-          <button className="ghost-button" type="button" onClick={() => setCreating(!creating)}>
-            {t(creating ? "取消" : "新建空间")}
-          </button>
-          {listError ? <button className="ghost-button" type="button" onClick={() => setLoad(load + 1)}>{t("重试")}</button> : null}
-        </fieldset>
-      </header>
-      {creating ? (
-        <fieldset className="space-create" disabled={!online || busy}>
-          <NameForm label="空间名称" action="创建空间" onCreate={(name) => void create(name)} />
-        </fieldset>
-      ) : null}
-      {!online ? <p className="space-note" role="status">{t("连接恢复后可用")}</p> : null}
-      {selected ? <SpaceBoard key={selected} spaceId={selected} online={online} />
-        : online && !busy && !creating && !listError ? <p className="space-note">{t("还没有协作空间")}</p> : null}
+    <Modal title={t("新建空间")} onClose={() => { if (!busy) onClose(); }} width={440}>
+      <fieldset className="space-create" disabled={!online || busy}>
+        <NameForm label="空间名称" action="创建空间" autoFocus onCreate={(name) => void create(name)} />
+      </fieldset>
+      {!online ? <p role="status">{t("连接恢复后可用")}</p> : null}
+    </Modal>
+  );
+}
+
+export function SpacesView({ summary, listStatus, onDraftChange, onOpenSession }: {
+  summary?: SpaceSummary;
+  listStatus: "loading" | "ready" | "error";
+  onDraftChange: (dirty: boolean) => void;
+  onOpenSession: (id: string) => void;
+}) {
+  const { connection } = useApp();
+  const online = connection === "online";
+  return (
+    <main className="spaces-view" aria-label={summary?.name ?? t("协作空间")}>
+      {summary ? <SpaceBoard key={summary.id} spaceId={summary.id} name={summary.name} online={online}
+        onDraftChange={onDraftChange} onOpenSession={onOpenSession} /> : (
+        <p className="space-note" role="status">{t(!online ? "连接恢复后可用"
+          : listStatus === "loading" ? "正在加载…"
+          : listStatus === "error" ? "请在侧栏重试加载空间列表" : "请在侧栏选择或新建空间")}</p>
+      )}
     </main>
   );
 }
 
-function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
+type ManagementSection = "members" | "agents" | "groups";
+
+function SpaceBoard({ spaceId, name, online, onDraftChange, onOpenSession }: {
+  spaceId: string;
+  name: string;
+  online: boolean;
+  onDraftChange: (dirty: boolean) => void;
+  onOpenSession: (id: string) => void;
+}) {
   const { rpc, toast } = useApp();
   const [space, setSpace] = useState<SpaceSnapshot>();
   const [busy, setBusy] = useState(false);
   const [needsRefresh, setNeedsRefresh] = useState(false);
-  const [tab, setTab] = useState<"todos" | "manage">("todos");
+  const [management, setManagement] = useState<ManagementSection>();
+  const [reviewOnly, setReviewOnly] = useState(false);
   const [todoId, setTodoId] = useState("");
   const [creating, setCreating] = useState(false);
   const [invitation, setInvitation] = useState<{ url: string; method: string; local: boolean }>();
-  const todo = space?.todos.find((item) => item.id === todoId);
+  const [staleDraft, setStaleDraft] = useState(false);
+  const [hasDraft, setHasDraft] = useState(false);
+  const [draftTodo, setDraftTodo] = useState<SpaceTodo>();
+  const dirty = useRef(false);
+  const operation = useRef(false);
+  const revision = useRef(0);
+  const managementPanel = useRef<HTMLDivElement>(null);
+  const todo = draftTodo ?? space?.todos.find((item) => item.id === todoId);
+  const runs = space?.runs.filter((run) => run.todoId === todoId).reverse() ?? [];
+  const latestRun = runs[0];
+  const running = runs.some((run) => run.status === "queued" || run.status === "running");
+  const reviewCount = space?.todos.filter((item) => item.status === "in_review").length ?? 0;
+  const visibleTodos = space?.todos.filter((item) => !reviewOnly || item.status === "in_review") ?? [];
   const locked = busy || !online;
+
+  function markDraft(value: boolean) {
+    dirty.current = value;
+    setHasDraft(value);
+    setDraftTodo(value && !creating ? todo : undefined);
+    onDraftChange(value);
+  }
+
+  function discardCurrentDraft() {
+    if (dirty.current && !window.confirm(t("放弃当前 Todo 草稿？"))) return false;
+    markDraft(false);
+    return true;
+  }
+
+  const clearDraftOnLeave = useEffectEvent(() => onDraftChange(false));
+  useLayoutEffect(() => () => clearDraftOnLeave(), []);
+
+  function applySnapshot(snapshot: SpaceSnapshot, discardDraft = false) {
+    setNeedsRefresh(false);
+    setSpace(snapshot);
+    const version = snapshot.todos.find((item) => item.id === todoId)?.version;
+    setStaleDraft(!discardDraft && dirty.current && !!todo && !creating && version !== todo.version);
+  }
+
+  const shouldSync = useEffectEvent((initial: boolean) =>
+    !operation.current && !management && (initial || (!needsRefresh && !staleDraft && !creating))
+  );
+  const applySyncedSnapshot = useEffectEvent((snapshot: SpaceSnapshot) => applySnapshot(snapshot));
 
   useEffect(() => {
     if (!online) return;
     let current = true;
-    setBusy(true);
-    void rpc<SpaceSnapshot>("space.get", { spaceId }).then((snapshot) => {
-      if (current) {
-        setSpace(snapshot);
-        setNeedsRefresh(false);
+    let pending = false;
+    async function sync(initial = false) {
+      if (pending || !shouldSync(initial) || (!initial && document.visibilityState !== "visible")) return;
+      const startedAt = revision.current;
+      pending = true;
+      try {
+        const snapshot = await rpc<SpaceSnapshot>("space.get", { spaceId });
+        if (current && startedAt === revision.current) applySyncedSnapshot(snapshot);
+      } catch {
+        if (current && startedAt === revision.current) setNeedsRefresh(true);
+      } finally {
+        pending = false;
       }
-    }).catch(() => {
-      if (current) setNeedsRefresh(true);
-    }).finally(() => {
-      if (current) setBusy(false);
-    });
-    return () => { current = false; };
+    }
+    const onVisible = () => { void sync(); };
+    void sync(true);
+    const timer = window.setInterval(onVisible, 5000);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      current = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [rpc, spaceId, online]);
 
-  async function read() {
-    setSpace(await rpc<SpaceSnapshot>("space.get", { spaceId }));
-    setNeedsRefresh(false);
+  useEffect(() => {
+    if (management) managementPanel.current?.querySelector(`[data-section="${management}"]`)?.scrollIntoView({ block: "start" });
+  }, [management]);
+
+  async function read(discardDraft = false) {
+    const snapshot = await rpc<SpaceSnapshot>("space.get", { spaceId });
+    if (discardDraft) markDraft(false);
+    applySnapshot(snapshot, discardDraft);
   }
 
   async function run(work: () => Promise<void>) {
-    if (locked) return;
+    if (operation.current || !online) return;
+    operation.current = true;
+    // An older background read must never replace the result of a user action.
+    revision.current++;
     setBusy(true);
     try {
       await work();
     } catch {
       setNeedsRefresh(true);
     } finally {
+      operation.current = false;
       setBusy(false);
     }
   }
 
+  function runRefresh() {
+    return run(read);
+  }
+
   const mutate: Mutation = (method, params, onSuccess) => {
-    if (needsRefresh) return;
+    const todoMutation = method.startsWith("space.todo");
+    if (needsRefresh || (staleDraft && todoMutation)) return;
     void run(async () => {
       const result = await rpc<SpaceTodo | undefined>(method, { ...params, spaceId });
+      if (todoMutation) markDraft(false);
       onSuccess?.();
       if (method === "space.todoCreate") {
         setCreating(false);
+        setReviewOnly(false);
         setTodoId(result?.id ?? "");
       }
       await read();
@@ -197,33 +254,58 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
 
   return (
     <>
-      <div className="space-toolbar space-actions">
-        {space ? (
-          <>
-            <button className="tab" aria-pressed={tab === "todos"} onClick={() => setTab("todos")}>{t("全部 Todo")}</button>
-            <button className="tab" aria-pressed={tab === "manage"} onClick={() => setTab("manage")}>{t("成员、小组和 Agent")}</button>
-          </>
-        ) : null}
-        {tab === "manage" && invitation ? (
-          <button className="ghost-button" type="button" disabled={locked}
-            onClick={() => void copyTextWithFeedback(invitation.url, toast, "邀请链接已复制")}>
-            {t("再次复制上次邀请")}
+      <header className="space-header">
+        <div className="space-heading">
+          <span className="settings-row-meta">{t("协作空间")}</span>
+          <h1>{name}</h1>
+        </div>
+        <div className="space-actions">
+          <button className="ghost-button space-refresh" disabled={locked} onClick={() => void run(read)}>{t("刷新")}</button>
+          <button className="ghost-button" disabled={!space || busy} onClick={() => setManagement(management ? undefined : "members")}>
+            {t(management ? "返回 Todo" : "管理空间")}
           </button>
-        ) : null}
-        <button className="ghost-button space-refresh" disabled={locked} onClick={() => void run(read)}>{t("刷新")}</button>
-      </div>
-      {needsRefresh ? <p className="space-note todo-inline-error" role="alert">{t("请刷新空间后重试。")}</p> : null}
-      {space && tab === "todos" ? (
-        <div className="space-board">
+          {!management ? (
+            <button className="primary-button" disabled={!space || locked || needsRefresh || staleDraft}
+              onClick={() => {
+                if (!creating && discardCurrentDraft()) setCreating(true);
+              }}>{t("新建 Todo")}</button>
+          ) : null}
+        </div>
+      </header>
+      {!online ? <p className="space-note" role="status">{t("连接恢复后可用")}</p>
+        : !space && !needsRefresh ? <p className="space-note" role="status">{t("正在加载…")}</p> : null}
+      {needsRefresh || staleDraft ? (
+        <div className="space-note space-actions todo-inline-error" role="alert">
+          <span>{t(staleDraft ? "Todo 已更新，当前草稿仍保留。" : "请刷新空间后重试。")}</span>
+          {hasDraft && staleDraft ? (
+            <button className="ghost-button" disabled={locked}
+              onClick={() => void run(() => read(true))}>{t("放弃草稿并刷新")}</button>
+          ) : null}
+        </div>
+      ) : null}
+      {space ? (
+        <div className="space-board" hidden={Boolean(management)}>
           <section className="space-list" aria-label={t("全部 Todo")}>
-            <div className="space-actions space-list-top">
-              <button className="ghost-button" disabled={locked || needsRefresh} onClick={() => setCreating(true)}>{t("新建 Todo")}</button>
+            <div className="space-actions space-list-top" role="group" aria-label={t("筛选 Todo")}>
+              <button className="tab" aria-pressed={!reviewOnly} onClick={() => setReviewOnly(false)}>{t("全部 Todo")}</button>
+              <button className="tab" aria-pressed={reviewOnly} onClick={() => {
+                setReviewOnly(true);
+                if (!locked && !creating && !dirty.current && todo?.status !== "in_review") {
+                  setTodoId(space.todos.find((item) => item.status === "in_review")?.id ?? "");
+                }
+              }}>{t("待验收")} · {reviewCount}</button>
             </div>
-            {!space.todos.length ? <p className="space-note">{t("还没有 Todo")}</p> : null}
-            {space.todos.map((item) => (
-              <button type="button" key={item.id} aria-current={!creating && todoId === item.id || undefined}
+            {!visibleTodos.length ? <p className="space-note">{t(reviewOnly ? "没有待验收的 Todo" : "还没有 Todo")}</p> : null}
+            {visibleTodos.map((item) => (
+              <button type="button" key={item.id} disabled={busy} aria-current={!creating && todoId === item.id || undefined}
                 className={`todo-row${!creating && todoId === item.id ? " selected" : ""}`}
-                onClick={() => { setTodoId(item.id); setCreating(false); }}>
+                onClick={() => {
+                  if (item.id === todoId && !creating) return;
+                  if (!discardCurrentDraft()) return;
+                  if (staleDraft) void run(() => read(true));
+                  setTodoId(item.id);
+                  setCreating(false);
+                }}>
                 <strong className="todo-title">{item.title}</strong>
                 <span className="todo-meta"><span className={`chip ${item.status === "in_review" ? "orange" : "dim"}`}>{t(stages[item.status])}</span>
                   <span>{dateTime(item.updatedAt)}</span>
@@ -234,7 +316,7 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
           <section className="space-detail">
             {creating ? (
               <fieldset disabled={locked || needsRefresh}>
-                <form className="space-fields" onSubmit={(event) => {
+                <form className="space-fields" onChange={() => markDraft(true)} onSubmit={(event) => {
                   const fields = todoFields(event);
                   if (fields.title) mutate("space.todoCreate", fields);
                 }}>
@@ -242,58 +324,85 @@ function SpaceBoard({ spaceId, online }: { spaceId: string; online: boolean }) {
                   <TodoFields />
                   <div className="space-actions">
                     <button className="primary primary-button">{t("创建 Todo")}</button>
-                    <button type="button" className="ghost-button" onClick={() => setCreating(false)}>{t("取消")}</button>
+                    <button type="button" className="ghost-button" onClick={() => { if (discardCurrentDraft()) setCreating(false); }}>{t("取消")}</button>
                   </div>
                 </form>
               </fieldset>
             ) : todo ? (
-              <SpaceTodoDetail key={`${todo.id}:${todo.version}`} todo={todo} space={space}
-                disabled={locked || needsRefresh} mutate={mutate} />
-            ) : <p>{t("选择一条空间 Todo")}</p>}
+              <div className="space-fields">
+                <SpaceTodoDetail key={`${todo.id}:${todo.version}`} todo={todo} space={space}
+                  running={running && !hasDraft} disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
+                  onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate} />
+                {latestRun ? (
+                  <section className="space-fields" aria-label={t("执行记录")}>
+                    <h3>{t("执行记录")}</h3>
+                    {runs.map((run) => (
+                      <div key={run.id} className="space-group">
+                        <SpaceRow title={space.agents.find((agent) => agent.id === run.agentId)?.name ?? t("Agent")}
+                          meta={t(runStages[run.status])} />
+                        {run.result ? <p className="space-text">{run.result}</p> : null}
+                        {run.id === latestRun.id ? (
+                          <SpaceLocalRun key={run.id} spaceId={spaceId} runId={run.id}
+                            disabled={locked || needsRefresh || staleDraft} onOpenSession={onOpenSession}
+                            onUpdated={runRefresh} />
+                        ) : null}
+                      </div>
+                    ))}
+                  </section>
+                ) : null}
+              </div>
+            ) : <p>{t(visibleTodos.length ? "选择一条空间 Todo" : "在此空间新建共享 Todo")}</p>}
           </section>
         </div>
       ) : null}
-      {space && tab === "manage" ? (
-        <fieldset className="space-management space-detail" disabled={locked || needsRefresh}>
-          <section className="space-fields">
-            <h2>{t("成员")}</h2>
-            {space.role === "owner" ? <NameForm label="成员显示名" action="邀请并复制链接"
-              onCreate={(name, reset) => invite("space.invite", { name }, reset)} /> : null}
-            {invitation?.local && invitation.method === "space.invite" ? <LocalInvitationNote /> : null}
-            {space.members.map((member) => (
-              <SpaceRow key={member.id} title={member.name}
-                meta={t(member.role === "owner" ? "空间所有者" : "成员") + (member.active ? "" : ` · ${t("已撤销")}`)}>
-                {space.role === "owner" && member.active && member.role !== "owner" ? (
-                  <Revoke name={member.name} onRevoke={() => mutate("space.memberRevoke", { memberId: member.id })} />
-                ) : null}
-              </SpaceRow>
-            ))}
-          </section>
-          <section className="space-fields">
-            <h2>{t("接入的 Agent")}</h2>
-            <div className="space-actions">
-              <button className="ghost-button" type="button" onClick={() => invite("space.agentInvite")}>{t("复制 Agent 接入邀请")}</button>
-            </div>
-            {invitation?.local && invitation.method === "space.agentInvite" ? <LocalInvitationNote /> : null}
-            {space.agents.map((agent) => (
-              <SpaceRow key={agent.id} title={agent.name}
-                meta={[space.members.find((member) => member.id === agent.memberId)?.name, t(runtimeLabel[agent.runtime]),
-                  t(!agent.active ? "已撤销" : agent.online ? "在线" : "离线")].filter(Boolean).join(" · ")}>
-                {agent.active && (space.role === "owner" || agent.memberId === space.actorId) ? (
-                  <Revoke name={agent.name} onRevoke={() => mutate("space.agentRevoke", { agentId: agent.id })} />
-                ) : null}
-              </SpaceRow>
-            ))}
-          </section>
-          <section className="space-fields">
-            <h2>{t("小组")}</h2>
-            {space.role === "owner" ? <NameForm label="小组名称" action="新建小组"
-              onCreate={(name, reset) => mutate("space.groupCreate", { name }, reset)} /> : null}
-            {space.groups.map((group) => (
-              <GroupAgents key={group.id + ":" + group.agentIds.join(",")} group={group} space={space} mutate={mutate} />
-            ))}
-          </section>
-        </fieldset>
+      {space && management ? (
+        <div ref={managementPanel} className="space-management">
+          <fieldset className="space-management-fields" disabled={locked || needsRefresh}>
+            {invitation ? (
+              <button className="ghost-button" type="button"
+                onClick={() => void copyTextWithFeedback(invitation.url, toast, "邀请链接已复制")}>{t("再次复制上次邀请")}</button>
+            ) : null}
+            <section className="space-fields" data-section="members">
+              <h2>{t("成员")}</h2>
+              {space.role === "owner" ? <NameForm label="成员显示名" action="邀请并复制链接"
+                onCreate={(name, reset) => invite("space.invite", { name }, reset)} /> : null}
+              {invitation?.local && invitation.method === "space.invite" ? <LocalInvitationNote /> : null}
+              {space.members.map((member) => (
+                <SpaceRow key={member.id} title={member.name}
+                  meta={t(member.role === "owner" ? "空间所有者" : "成员") + (member.active ? "" : ` · ${t("已撤销")}`)}>
+                  {space.role === "owner" && member.active && member.role !== "owner" ? (
+                    <Revoke name={member.name} onRevoke={() => mutate("space.memberRevoke", { memberId: member.id })} />
+                  ) : null}
+                </SpaceRow>
+              ))}
+            </section>
+            <section className="space-fields" data-section="agents">
+              <h2>{t("团队 Agent")}</h2>
+              <div className="space-actions space-agent-actions">
+                <ConnectSpaceAgentButton spaceId={spaceId} disabled={locked || needsRefresh} onConnected={runRefresh} />
+                <button className="ghost-button space-agent-invite" type="button" onClick={() => invite("space.agentInvite")}>{t("复制 Agent 接入邀请")}</button>
+              </div>
+              {invitation?.local && invitation.method === "space.agentInvite" ? <LocalInvitationNote /> : null}
+              {space.agents.map((agent) => (
+                <SpaceRow key={agent.id} title={agent.name}
+                  meta={[space.members.find((member) => member.id === agent.memberId)?.name, t(runtimeLabel[agent.runtime]),
+                    t(!agent.active ? "已撤销" : agent.online ? "在线" : "离线")].filter(Boolean).join(" · ")}>
+                  {agent.active && (space.role === "owner" || agent.memberId === space.actorId) ? (
+                    <Revoke name={agent.name} onRevoke={() => mutate("space.agentRevoke", { agentId: agent.id })} />
+                  ) : null}
+                </SpaceRow>
+              ))}
+            </section>
+            <section className="space-fields" data-section="groups">
+              <h2>{t("小组")}</h2>
+              {space.role === "owner" ? <NameForm label="小组名称" action="新建小组"
+                onCreate={(name, reset) => mutate("space.groupCreate", { name }, reset)} /> : null}
+              {space.groups.map((group) => (
+                <GroupAgents key={group.id + ":" + group.agentIds.join(",")} group={group} space={space} mutate={mutate} />
+              ))}
+            </section>
+          </fieldset>
+        </div>
       ) : null}
     </>
   );
@@ -339,25 +448,46 @@ function GroupAgents({ group, space, mutate }: { group: SpaceGroup; space: Space
   );
 }
 
-function SpaceTodoDetail({ todo, space, disabled, mutate }: {
+function SpaceTodoDetail({ todo, space, running, disabled, hasDraft, onDraft, onManage, mutate }: {
   todo: SpaceTodo;
   space: SpaceSnapshot;
+  running: boolean;
   disabled: boolean;
+  hasDraft: boolean;
+  onDraft: () => void;
+  onManage: (section: ManagementSection) => void;
   mutate: Mutation;
 }) {
+  const formId = useId();
   const [feedback, setFeedback] = useState("");
   const [result, setResult] = useState("");
+  const [assigneeId, setAssigneeId] = useState(todo.assigneeId ?? "");
   const [criteriaMissing, setCriteriaMissing] = useState(false);
   const [groupId, setGroupId] = useState("");
   const [agentId, setAgentId] = useState("");
   const scope = { todoId: todo.id, version: todo.version };
-  const runs = space.runs.filter((run) => run.todoId === todo.id);
-  const running = runs.some((run) => run.status === "queued" || run.status === "running");
   const editable = todo.status === "open" || todo.status === "in_progress";
-  const group = space.groups.find((entry) => entry.id === groupId);
-  const agents = space.agents.filter((agent) => agent.active && agent.online && group?.agentIds.includes(agent.id));
-  const selectedAgent = agents.find((agent) => agent.id === agentId);
+  const activeAgents = space.agents.filter((agent) => agent.active);
+  const readyGroups = space.groups.filter((entry) =>
+    activeAgents.some((agent) => agent.online && entry.agentIds.includes(agent.id)));
+  const group = groupId ? space.groups.find((entry) => entry.id === groupId)
+    : space.groups.length === 1 ? space.groups[0] : readyGroups.length === 1 ? readyGroups[0] : undefined;
+  const groupAgents = activeAgents.filter((agent) => group?.agentIds.includes(agent.id));
+  const onlineAgents = groupAgents.filter((agent) => agent.online);
+  const selectedAgent = agentId ? onlineAgents.find((agent) => agent.id === agentId)
+    : onlineAgents.length === 1 ? onlineAgents[0] : undefined;
+  const activeMembers = space.members.filter((member) => member.active);
+  const dispatchHelp = !activeAgents.length ? "接入团队 Agent 后即可派工。"
+    : !space.groups.length ? "创建小组并添加获授权的 Agent 后即可派工。"
+    : group && !groupAgents.length ? "请先为所选小组添加 Agent。"
+    : group && !onlineAgents.length ? "所选小组的 Agent 均离线。"
+    : !group && !readyGroups.length ? "暂无含在线 Agent 的小组。"
+    : undefined;
+  const manageDispatch: ManagementSection = !activeAgents.length || (groupAgents.length > 0 && !onlineAgents.length)
+    ? "agents" : "groups";
   const assignee = space.members.find((member) => member.id === todo.assigneeId);
+  const inactiveAssignee = Boolean(assigneeId && assigneeId !== todo.assigneeId &&
+    !activeMembers.some((member) => member.id === assigneeId));
   const contributor = space.agents.find((agent) => agent.id === todo.submittedBy)?.memberId ?? todo.submittedBy;
   const ownSubmission = contributor === space.actorId;
   const review = (decision: SpaceReviewDecision) => mutate("space.todoReview", {
@@ -366,53 +496,61 @@ function SpaceTodoDetail({ todo, space, disabled, mutate }: {
 
   return (
     <div className="space-fields">
-      <h2>{todo.title}</h2>
-      <div className="space-actions">
-        <span className={`chip ${todo.status === "in_review" ? "orange" : "dim"}`}>{t(stages[todo.status])}</span>
-        {assignee ? <span className="settings-row-meta">{assignee.name}</span> : null}
-      </div>
-      {editable ? (
-        <fieldset disabled={disabled || running}>
-          <form className="space-fields" onSubmit={(event) => {
+      <header className="space-todo-heading">
+        <h2>{todo.title}</h2>
+        <div className="space-actions">
+          <span className={`chip ${todo.status === "in_review" ? "orange" : "dim"}`}>{t(stages[todo.status])}</span>
+          {assignee ? <span className="settings-row-meta">{assignee.name}</span> : null}
+          {editable && !running ? (
+            <div className="space-actions space-todo-actions">
+              <button type="submit" form={formId} className="ghost-button" disabled={disabled || inactiveAssignee}>{t("保存")}</button>
+              <button type="submit" form={formId} className="primary-button" disabled={disabled || inactiveAssignee}
+                value={todo.status === "open" ? "in_progress" : "in_review"}>
+                {t(todo.status === "open" ? "开始" : "提交验收")}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </header>
+      {editable && !running ? (
+        <fieldset disabled={disabled}>
+          <form id={formId} className="space-fields" onChange={onDraft} onSubmit={(event) => {
             const form = event.currentTarget;
             const fields = todoFields(event);
             const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
             const status = action === "in_progress" || action === "in_review" ? action : undefined;
-            if (!fields.title) return;
+            if (!fields.title || inactiveAssignee) return;
             if (status === "in_review" && !fields.doneWhen) {
               setCriteriaMissing(true);
               (form.elements.namedItem("doneWhen") as HTMLTextAreaElement).focus();
               return;
             }
             setCriteriaMissing(false);
-            const assigneeId = new FormData(form).get("assignee") || null;
             mutate("space.todoUpdate", {
               ...scope, ...fields, status,
-              assigneeId: assigneeId === (todo.assigneeId ?? null) ? undefined : assigneeId,
+              assigneeId: assigneeId === (todo.assigneeId ?? "") ? undefined : assigneeId || null,
               result: status === "in_review" ? result.trim() || undefined : undefined,
             });
           }}>
-            <TodoFields todo={todo} />
-            {criteriaMissing ? <p className="todo-inline-error" role="alert">{t("请先填写完成标准")}</p> : null}
             <label>{t("负责人")}
-              <select name="assignee" defaultValue={todo.assigneeId ?? ""}>
+              <select name="assignee" value={assigneeId} onChange={(event) => setAssigneeId(event.target.value)}>
                 <option value="">{t("未指派")}</option>
-                {space.members.filter((member) => member.active || member.id === todo.assigneeId).map((member) => (
-                  <option key={member.id} value={member.id}>{member.name}</option>
+                {space.members.filter((member) => member.active || member.id === assigneeId).map((member) => (
+                  <option key={member.id} value={member.id} disabled={!member.active}>
+                    {member.name}{!member.active ? ` · ${t("已撤销")}` : ""}
+                  </option>
                 ))}
               </select>
             </label>
+            {inactiveAssignee ? <p className="todo-inline-error" role="alert">{t("所选成员已撤销，请重新选择负责人。")}</p> : null}
+            {activeMembers.length === 1 && space.role === "owner" ? (
+              <button type="button" className="ghost-button" onClick={() => onManage("members")}>{t("邀请成员")}</button>
+            ) : null}
+            <TodoFields todo={todo} />
+            {criteriaMissing ? <p className="todo-inline-error" role="alert">{t("请先填写完成标准")}</p> : null}
             {todo.status === "in_progress" ? (
               <label>{t("执行结果")}<textarea value={result} onChange={(event) => setResult(event.target.value)} rows={2} /></label>
             ) : null}
-            <div className="space-actions">
-              <button className="primary primary-button">{t("保存")}</button>
-              {todo.status === "open" ? (
-                <button className="ghost-button" value="in_progress">{t("开始")}</button>
-              ) : (
-                <button className="ghost-button" value="in_review">{t("提交验收")}</button>
-              )}
-            </div>
           </form>
         </fieldset>
       ) : (
@@ -427,41 +565,48 @@ function SpaceTodoDetail({ todo, space, disabled, mutate }: {
       {todo.status === "in_review" && !ownSubmission ? (
         <fieldset className="space-fields" disabled={disabled}>
           <h3>{t("待验收")}</h3>
-          <label>{t("验收意见")}<textarea value={feedback} onChange={(event) => setFeedback(event.target.value)} rows={2} /></label>
+          <label>{t("验收意见")}<textarea value={feedback} onChange={(event) => { setFeedback(event.target.value); onDraft(); }} rows={2} /></label>
           <div className="space-actions">
             <button className="primary primary-button" onClick={() => review("approve")}>{t("验收并完成")}</button>
             <button className="ghost-button" disabled={!feedback.trim()} onClick={() => review("changes")}>{t("要求修改")}</button>
           </div>
         </fieldset>
       ) : null}
-      {editable && space.groups.length ? (
-        <fieldset className="space-fields" disabled={disabled || running}>
+      {editable && !running ? (
+        <fieldset className="space-fields space-dispatch" disabled={disabled}>
           <h3>{t("指派给 Agent")}</h3>
-          <div className="space-actions">
-            <select aria-label={t("小组")} value={groupId} onChange={(event) => { setGroupId(event.target.value); setAgentId(""); }}>
-              <option value="">{t("选择小组")}</option>
-              {space.groups.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-            </select>
-            <select aria-label={t("Agent")} value={selectedAgent?.id ?? ""} onChange={(event) => setAgentId(event.target.value)}>
-              <option value="">{t("选择在线 Agent")}</option>
-              {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-            </select>
-            <button className="ghost-button" disabled={!selectedAgent}
-              onClick={() => mutate("space.todoDispatch", { ...scope, groupId, agentId })}>{t("指派执行")}</button>
-          </div>
-        </fieldset>
-      ) : null}
-      {runs.length ? (
-        <section className="space-fields">
-          <h3>{t("执行记录")}</h3>
-          {runs.map((run) => (
-            <div key={run.id} className="space-group">
-              <SpaceRow title={space.agents.find((agent) => agent.id === run.agentId)?.name ?? t("Agent")}
-                meta={t(runStages[run.status])} />
-              {run.result ? <p className="space-text">{run.result}</p> : null}
+          {activeAgents.length && space.groups.length ? (
+            <div className="space-actions">
+              <select aria-label={t("小组")} value={group?.id ?? ""} onChange={(event) => {
+                setGroupId(event.target.value);
+                setAgentId("");
+              }}>
+                <option value="" disabled>{t("选择小组")}</option>
+                {space.groups.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+              </select>
+              {onlineAgents.length ? (
+                <>
+                  <select aria-label={t("Agent")} value={selectedAgent?.id ?? ""} onChange={(event) => setAgentId(event.target.value)}>
+                    <option value="" disabled>{t("选择在线 Agent")}</option>
+                    {onlineAgents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+                  </select>
+                  <button type="button" className="primary-button" disabled={!selectedAgent || hasDraft}
+                    onClick={() => mutate("space.todoDispatch", { ...scope, groupId: group?.id, agentId: selectedAgent?.id })}>
+                    {t("指派执行")}
+                  </button>
+                </>
+              ) : null}
             </div>
-          ))}
-        </section>
+          ) : null}
+          {dispatchHelp ? (
+            <div className="space-actions">
+              <span className="settings-row-meta">{t(dispatchHelp)}</span>
+              <button type="button" className="ghost-button" onClick={() => onManage(manageDispatch)}>
+                {t(manageDispatch === "agents" ? activeAgents.length ? "查看团队 Agent" : "接入 Agent" : "管理小组")}
+              </button>
+            </div>
+          ) : hasDraft && selectedAgent ? <p className="settings-row-meta">{t("保存 Todo 修改后可指派执行。")}</p> : null}
+        </fieldset>
       ) : null}
     </div>
   );
