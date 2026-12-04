@@ -27,6 +27,14 @@ function installFixture(inbox, rejectRefresh) {
     readyState = 0;
 
     constructor() {
+      fixture.upsert = (type, record) => {
+        const isTodo = type === "todoUpserted";
+        const collection = isTodo ? snapshot.todos : snapshot.inbox;
+        const index = collection.findIndex((item) => item.id === record.id);
+        if (index === -1) collection.push(record);
+        else collection[index] = record;
+        this.emit(isTodo ? { type, todo: record } : { type, item: record });
+      };
       queueMicrotask(() => {
         this.readyState = 1;
         this.onopen?.();
@@ -71,7 +79,12 @@ function installFixture(inbox, rejectRefresh) {
             break;
           }
           case "restore": item.archived = false; break;
-          case "snooze": item.status = "snoozed"; item.snoozeUntil = params.snoozeUntil; break;
+          case "snooze":
+            if (!item.archived && ["read", "unread", "snoozed"].includes(item.status)) {
+              item.status = "snoozed";
+              item.snoozeUntil = params.snoozeUntil;
+            }
+            break;
           case "unsnooze": item.status = "unread"; item.snoozeUntil = null; break;
           case "reply": item.status = "replied"; break;
           case "todo": {
@@ -89,8 +102,14 @@ function installFixture(inbox, rejectRefresh) {
           }
           default: return fail("Unexpected fixture action " + params.action);
         }
-        this.emit({ type: "inboxUpserted", item });
-        respond(item);
+        const publish = () => this.emit({ type: "inboxUpserted", item });
+        if (fixture.deferInboxEvent === params.action) {
+          fixture.publish = publish;
+          respond(item);
+        } else {
+          publish();
+          respond(item);
+        }
       };
       if (fixture.defer === params.action) pending.push(finish);
       else queueMicrotask(finish);
@@ -180,7 +199,7 @@ async function run() {
       const field = document.querySelector(s);
       const nativeSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set;
       nativeSetter.call(field, v);
-      field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.dispatchEvent(new Event(field instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
     }, selector, value);
     const key = async (key, modifiers = 0) => {
       const letter = /^[a-z]$/.test(key);
@@ -212,8 +231,194 @@ async function run() {
       .filter(({ params }) => params.action === actionName).map(({ params }) => params), name);
     const defer = (name) => page((actionName) => { window.inboxFixture.defer = actionName; }, name);
     const finish = (error = null) => page((message) => window.inboxFixture.pending.shift()(message), error);
+    const visible = () => page(() => [...document.querySelectorAll("[data-message-id]")].map((row) => row.dataset.messageId));
+    const source = (kind) => fill(".inbox-source-filter", kind);
+    const searchFor = async (query, ids) => {
+      await fill(search, query);
+      await until(async () => JSON.stringify(await visible()) === JSON.stringify(ids), `Search ${query} finds ${ids}`);
+    };
+    const upsert = (record, type = "inboxUpserted") => page((type, record) => window.inboxFixture.upsert(type, record), type, record);
+    const snoozeSubmit = `${dialog} button[type="submit"]`;
 
     const scenarios = [
+      ["INBOX-01 source filtering composes with triage and groups manual and quick capture", async () => {
+        await load([
+          item("manual", "read"), item("capture", "read", -1000, { source: { kind: "capture", label: "Capture" } }),
+          lark("lark"), item("schedule", "read", 0, { source: { kind: "schedule", label: "Scheduled" } }),
+          { ...lark("archived-lark"), archived: true },
+        ]);
+        await source("local");
+        assert.deepEqual(await visible(), ["manual", "capture"]);
+        await source("lark");
+        assert.deepEqual(await visible(), ["lark"]);
+        await filter("归档");
+        assert.deepEqual(await visible(), ["archived-lark"]);
+        await source("schedule");
+        assert.deepEqual(await visible(), []);
+        await filter("待处理");
+        assert.deepEqual(await visible(), ["schedule"]);
+      }],
+      ["INBOX-02 search normalizes full-width letters, digits and Chinese mixed text", async () => {
+        await load([item("platform", "read", 0, { title: "华东ＡＰＩ１２告警" }), item("other", "read")]);
+        await searchFor("华东api12", ["platform"]);
+        await searchFor("ＡＰＩ１２告警", ["platform"]);
+      }],
+      ["INBOX-03 all search words match across fields in any order", async () => {
+        await load([
+          item("target", "read", 0, { title: "推理故障", sender: "张三", body: "GPU 资源不足" }),
+          item("decoy", "read", 0, { title: "推理故障", sender: "李四", body: "GPU 资源不足" }),
+        ]);
+        await searchFor("  张三　GPU   故障 ", ["target"]);
+        await searchFor("故障 GPU 不存在", []);
+      }],
+      ["INBOX-04 source context is searchable even when absent from title and body", async () => {
+        const message = lark("context");
+        message.source.detail = "华北值班群";
+        await load([message, lark("unrelated")]);
+        await searchFor("华北值班群", ["context"]);
+      }],
+      ["INBOX-05 overview counts only unarchived matches and status totals stay disjoint", async () => {
+        await load([
+          item("pending"), item("replied", "replied"), item("converted", "converted"),
+          item("sleep", "snoozed", 0, { snoozeUntil: date(3600_000) }),
+          item("legacy-archive", "archived"), item("archived-reply", "replied", 0, { archived: true }),
+        ]);
+        const counts = () => page(() => Object.fromEntries([...document.querySelectorAll("[data-inbox-filter]")]
+          .map((button) => [button.dataset.inboxFilter, button.querySelector(".inbox-filter-count")?.textContent])));
+        assert.deepEqual(await counts(), { messages: "4", pending: "1", snoozed: "1", processed: "2", archive: "2" });
+        await searchFor("repl", ["replied"]);
+        assert.deepEqual(await counts(), { messages: "1", pending: "0", snoozed: "0", processed: "1", archive: "1" });
+      }],
+      ["INBOX-06 archive-only search can open Archive while keeping the query", async () => {
+        await load([item("active"), item("needle", "read", 0, { archived: true }), item("other", "archived")]);
+        await searchFor("needle", []);
+        await clickText(".empty-state button", "查看归档");
+        assert.deepEqual(await visible(), ["needle"]);
+        assert.equal(await page((s) => document.querySelector(s).value, search), "needle");
+        assert.ok(await focusIs(activeFilter));
+      }],
+      ["INBOX-07 converted message opens its archived Todo from the row and detail", async () => {
+        for (const detail of [false, true]) {
+          await load([item("converted", "read")]);
+          await click(action("converted", "todo"));
+          await until(() => matches(action("converted", "openTodo")), "Conversion exposes its Todo");
+          const todo = await page(() => window.inboxFixture.snapshot.todos[0]);
+          await upsert({ ...todo, status: "archived" }, "todoUpserted");
+          if (detail) {
+            await click(row("converted"));
+            await click('.inbox-detail [data-inbox-action="openTodo"]');
+          } else {
+            await click(action("converted", "openTodo"));
+          }
+          await until(() => matches(".todo-row.selected"), "Archived Todo is selected");
+          assert.match(await text(".todo-row.selected"), /Message converted/);
+          assert.equal(await page(() => document.querySelector('.sidebar button[aria-current="page"]')?.title), "已归档 Todo");
+        }
+      }],
+      ["INBOX-08 marking unread in detail returns to the same message without immediately rereading", async () => {
+        await load([item("return", "read")]);
+        await filter("待处理");
+        await click(row("return"));
+        await click('.inbox-detail-toolbar [data-inbox-action="unread"]');
+        await until(() => focusIs(row("return")), "Mark unread returns to the row");
+        assert.ok(await matches(row("return") + "[aria-label*=未读]"));
+        assert.equal((await requests("read")).length, 0);
+        await key("Enter");
+        await until(async () => (await requests("read")).length === 1, "Reopening marks the message read again");
+      }],
+      ["INBOX-09 saving an unchanged reminder preserves the stored seconds", async () => {
+        const instant = new Date(Math.floor(Date.now() / 60_000) * 60_000 + 3_600_000 + 42_123).toISOString();
+        await load([item("precise", "snoozed", 0, { snoozeUntil: instant })]);
+        await click(action("precise", "snooze"));
+        await click(snoozeSubmit);
+        await until(() => matches(dialog).then((present) => !present), "An unchanged valid reminder saves");
+        assert.equal((await requests("snooze"))[0].snoozeUntil, instant);
+        assert.equal(await page(() => window.inboxFixture.snapshot.inbox[0].snoozeUntil), instant);
+      }],
+      ["INBOX-10 a reminder expiring in the open dialog disables Save and sends no RPC", async () => {
+        await load([item("expires", "snoozed", 0, { snoozeUntil: date(3600_000) })]);
+        await page(() => {
+          const fixture = window.inboxFixture;
+          fixture.upsert("inboxUpserted", { ...fixture.snapshot.inbox[0], snoozeUntil: new Date(Date.now() + 800).toISOString() });
+        });
+        await click(action("expires", "snooze"));
+        const disabled = () => page((s) => document.querySelector(s).disabled, snoozeSubmit);
+        assert.equal(await disabled(), false);
+        await until(disabled, "The elapsed deadline disables Save without typing");
+        assert.match(await text(`${dialog} [role="alert"]`), /未来/);
+        await click(snoozeSubmit);
+        assert.equal((await requests("snooze")).length, 0);
+      }],
+      ["INBOX-11 successful RPC with unchanged archived state keeps the snooze form and reports no success", async () => {
+        const message = item("race", "read");
+        await load([message]);
+        await click(action("race", "snooze"));
+        const input = `${dialog} input[type=datetime-local]`;
+        const chosen = await page((s) => document.querySelector(s).value, input);
+        await defer("snooze");
+        await click(snoozeSubmit);
+        await until(async () => (await requests("snooze")).length === 1, "Snooze is pending");
+        await upsert({ ...message, archived: true });
+        await finish();
+        await until(() => matches(`${dialog} [role="alert"]`), "A rejected state change appears in the open form");
+        assert.match(await text(`${dialog} [role="alert"]`), /未能确认操作已生效/);
+        assert.equal(await page((s) => document.querySelector(s).value, input), chosen);
+        assert.equal(await page(() => window.inboxFixture.snapshot.inbox[0].archived), true);
+        assert.equal(await page(() => window.inboxFixture.snapshot.inbox[0].snoozeUntil ?? null), null);
+        assert.equal(await page(() => document.body.innerText.includes("已稍后")), false);
+      }],
+      ["INBOX-12 Undo stays scoped to Inbox when the sidebar holds focus", async () => {
+        await load([item("first", "read"), item("second", "read", -1000)]);
+        await click(action("first", "archive"));
+        await until(() => matches(undo), "Undo is available");
+        await page(() => document.querySelector('.sidebar button[title="收件箱"]').focus());
+        await key("z");
+        assert.equal((await requests("restore")).length, 0);
+        await page((selector) => document.querySelector(selector).focus(), row("second"));
+        await key("z");
+        await until(() => matches(row("first")), "Z still works inside the Inbox");
+      }],
+      ["INBOX-13 IME key code 229 cannot move row focus or leave detail", async () => {
+        await load([item("first", "read"), item("second", "read", -1000)]);
+        const ime = (key) => page((key) => document.activeElement.dispatchEvent(
+          new KeyboardEvent("keydown", { key, keyCode: 229, bubbles: true, cancelable: true })
+        ), key);
+        await page((s) => document.querySelector(s).focus(), row("first"));
+        await ime("ArrowDown");
+        assert.ok(await focusIs(row("first")));
+        await key("Enter");
+        await until(() => matches(".inbox-detail"), "The first message opens");
+        await ime("Escape");
+        assert.ok(await matches(".inbox-detail"));
+        await key("Escape");
+        await until(() => focusIs(row("first")), "Regular Escape still returns to the row");
+      }],
+      ["INBOX-14 an Undo expires after another client restores the item", async () => {
+        const message = item("restored-elsewhere", "read");
+        await load([message]);
+        await click(action(message.id, "archive"));
+        await until(() => matches(undo), "The local archive offers Undo");
+        await upsert(message);
+        await until(() => matches(undo).then((present) => !present), "Undo disappears after sync");
+        await upsert({ ...message, archived: true });
+        await filter("归档");
+        assert.ok(await matches(row(message.id)));
+        assert.ok(!(await matches(undo)), "Re-archiving elsewhere does not resurrect the local Undo");
+        await key("z");
+        assert.equal((await requests("restore")).length, 0);
+      }],
+      ["archive response can arrive before its socket event without losing Undo", async () => {
+        const message = item("late-event", "read");
+        await load([message]);
+        await page(() => { window.inboxFixture.deferInboxEvent = "archive"; });
+        await click(action(message.id, "archive"));
+        await until(() => matches(action(message.id, "archive") + ":not([aria-disabled])"), "Archive response is handled");
+        assert.ok(!(await matches(undo)), "Undo waits for the archived row to sync");
+        await page(() => window.inboxFixture.publish());
+        await until(() => focusIs(undo), "The late event exposes and focuses Undo");
+        await key("z");
+        await until(() => matches(row(message.id)), "Undo restores the message");
+      }],
       ["keyboard archive and undo across the message list", async () => {
         await load([item("first", "read"), item("second", "read", -1000), item("third", "read", -2000)]);
         await page((s) => document.querySelector(s).focus(), row("first"));

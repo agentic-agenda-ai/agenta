@@ -53,3 +53,18 @@
   color: var(--text-danger);
   overflow-wrap: anywhere;
 }
+.inbox-source-filter {
+  max-width: 45%;
+  min-height: var(--list-control-height);
+  padding-inline: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
+.inbox-source-filter:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
