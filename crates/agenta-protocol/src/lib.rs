@@ -1787,6 +1787,9 @@ pub enum SpaceWorkerConnectionStatus {
 pub struct SpaceWorkerConnection {
     pub id: Id,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<Id>,
     pub agent_id: Id,
     pub runtime: RuntimeKind,
     pub workspace_path: Option<String>,
@@ -1799,6 +1802,9 @@ pub struct SpaceWorkerConnection {
 #[ts(export, rename_all = "camelCase")]
 pub struct SpaceWorkerConnectParams {
     pub invite_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<Id>,
     pub agent_id: Id,
     // An explicit null chooses an isolated scratch directory.
     pub workspace_id: Option<Id>,

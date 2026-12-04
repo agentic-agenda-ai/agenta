@@ -35,6 +35,7 @@ const SHARED_SESSION_SUFFIX: &str = "-space-worker";
 struct Accepted {
     credential: String,
     agent_id: String,
+    project_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +46,7 @@ struct Claim {
     title: String,
     description: String,
     done_when: String,
+    project_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +102,8 @@ impl Assignment {
 struct Connection {
     id: String,
     source: String,
+    #[serde(default)]
+    project_id: Option<String>,
     agent_id: String,
     remote_agent_id: String,
     runtime: RuntimeKind,
@@ -117,6 +121,7 @@ impl Connection {
         SpaceWorkerConnection {
             id: self.id.clone(),
             source: self.source.clone(),
+            project_id: self.project_id.clone(),
             agent_id: self.agent_id.clone(),
             runtime: self.runtime,
             workspace_path: self.scope.as_ref().map(|scope| scope.path.clone()),
@@ -291,6 +296,15 @@ async fn connect(
 ) -> Result<()> {
     let invite = transport::invite(&params.invite_url)
         .context("请输入可信的 Agent 邀请链接，HTTPS 或本机回环 HTTP")?;
+    let project_id = params
+        .project_id
+        .map(|id| Uuid::parse_str(&id).map(|id| id.to_string()))
+        .transpose()
+        .context("项目标识无效")?;
+    if let (Some(selected), Some(invited)) = (&project_id, &invite.project_id) {
+        anyhow::ensure!(selected == invited, "邀请链接与所选项目不一致");
+    }
+    let project_id = project_id.or(invite.project_id);
     let agent = local_agent(state, &params.agent_id).await?;
     let scope = match params.workspace_id {
         Some(id) => {
@@ -304,21 +318,27 @@ async fn connect(
         None => None,
     };
     let source = invite.source.as_str();
-    if connections
-        .iter()
-        .any(|peer| peer.credential.is_some() && peer.agent_id == agent.id && peer.source == source)
-    {
-        bail!("该 Agent 已接入此协作空间");
+    let space = source.rsplit('/').next().expect("validated space path");
+    if connections.iter().any(|peer| {
+        peer.credential.is_some()
+            && peer.agent_id == agent.id
+            && peer.source.rsplit('/').next() == Some(space)
+            && peer.project_id.as_deref().unwrap_or(space) == project_id.as_deref().unwrap_or(space)
+    }) {
+        bail!("该 Agent 已接入此协作项目");
     }
-    let accepted: Accepted = transport::post(
-        &invite.source,
-        "agent-accept",
-        &invite.token,
-        &json!({"name": agent.name, "runtime": agent.runtime}),
-    )
-    .await
-    .map_err(anyhow::Error::msg)?;
-    if !transport::bearer(&accepted.credential) || accepted.agent_id.is_empty() {
+    let mut registration = json!({"name": agent.name, "runtime": agent.runtime});
+    if let Some(id) = &project_id {
+        registration["projectId"] = json!(id);
+    }
+    let accepted: Accepted =
+        transport::post(&invite.source, "agent-accept", &invite.token, &registration)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    if !transport::bearer(&accepted.credential)
+        || accepted.agent_id.is_empty()
+        || accepted.project_id != project_id
+    {
         bail!("协作空间服务器 返回了无效凭证");
     }
     let seen = connections
@@ -329,6 +349,7 @@ async fn connect(
     connections.push(Connection {
         id: Uuid::new_v4().to_string(),
         source: source.into(),
+        project_id,
         agent_id: agent.id,
         remote_agent_id: accepted.agent_id,
         runtime: agent.runtime,
@@ -476,6 +497,10 @@ fn connected(peer: &mut Connection) {
 }
 
 fn receive_claim(peer: &mut Connection, claim: Claim, report_start: bool) -> Result<()> {
+    anyhow::ensure!(
+        claim.project_id == peer.project_id,
+        "执行任务与本机项目授权不一致"
+    );
     if claim.run_id.is_empty()
         || claim.lease_id.is_empty()
         || claim.run_id.len() > 128
@@ -512,6 +537,13 @@ fn receive_claim(peer: &mut Connection, claim: Claim, report_start: bool) -> Res
 }
 
 async fn tick_peer(state: &AppState, peer: &mut Connection) -> Result<()> {
+    if peer.active().is_some_and(|run| run.outcome.is_none()) {
+        if check_scope(state, peer).await.is_err() {
+            let run = peer.active_mut().expect("active run");
+            stop_session(state, run).await?;
+            run.reject("本机 Agent 或执行目录授权已变更，请重新接入");
+        }
+    }
     if let Some(run) = peer.active_mut() {
         observe_session(state, run).await?;
     }
@@ -571,16 +603,21 @@ async fn tick_peer(state: &AppState, peer: &mut Connection) -> Result<()> {
         Err(error) => return hub_failure(state, peer, error).await,
     };
     let mut deferred_start = capability;
-    let body = if deferred_start {
-        json!({"operation": "claim", "deferredStart": true})
-    } else {
-        json!({"operation": "claim"})
-    };
-    let mut reply = peer.request::<Reply<Option<Claim>>>(body).await;
+    let mut body = json!({"operation": "claim"});
+    if let Some(id) = &peer.project_id {
+        body["projectId"] = json!(id);
+    }
+    if deferred_start {
+        body["deferredStart"] = json!(true);
+    }
+    let mut reply = peer.request::<Reply<Option<Claim>>>(body.clone()).await;
     if deferred_start && matches!(reply, Err(HubError::InvalidRequest)) {
         // JSON rejection is pre-mutation. A lost or invalid reply might have granted a lease.
         deferred_start = false;
-        reply = peer.request(json!({"operation": "claim"})).await;
+        body.as_object_mut()
+            .expect("claim object")
+            .remove("deferredStart");
+        reply = peer.request(body).await;
     }
     match reply {
         Ok(reply) => {
