@@ -119,6 +119,7 @@ async function run() {
   ipcMain.handle("agenta:port", () => port);
   ipcMain.handle("agenta:token", () => token);
   await start();
+  assert.deepEqual(await rpc("space.list"), []);
   const onboarding = await rpc("app.completeOnboarding", { runtime: "fake", model: "fake-smart", effort: "medium", agentName: "Fake" });
   const personal = await rpc("todo.create", { title: "Personal fixture", doneWhen: "Ordinary criteria", status: "ready" });
   const personalSession = await rpc("session.create", { todoId: personal.id, initialPrompt: "Do the fixture task" });
@@ -142,22 +143,8 @@ async function run() {
   async function createSpace(name) {
     await click(owner, ".sidebar button[aria-label='新建空间']");
     await input(owner, "input[aria-label='空间名称']", name);
-    const submit = ".modal button[type=submit]";
-    await find(owner, submit, "创建空间", "input");
-    const submitted = await page(owner, (selector) => {
-      const button = document.querySelector(selector);
-      let submitted = false;
-      button.form.addEventListener("submit", () => { submitted = true; }, { once: true });
-      button.form.requestSubmit(button);
-      return submitted;
-    }, submit);
-    assert.ok(submitted, "New space form did not submit");
-    try {
-      await find(owner, ".spaces-view h1", name);
-    } catch (error) {
-      assert.ok((await rpc("space.list")).some((space) => space.name === name), "New space form did not reach the daemon");
-      throw error;
-    }
+    await click(owner, ".modal button[type=submit]", "创建空间");
+    await find(owner, ".spaces-view h1", name);
     await find(owner, '.side-item[aria-current="page"]', name);
     const spaces = await rpc("space.list");
     return spaces.find((space) => space.name === name);
@@ -500,6 +487,32 @@ async function run() {
     await ownerTodos();
     await ownerTodo("Release work");
     await find(owner, '.space-dispatch select[aria-label="Agent"] option:checked', "Fake");
+    if (Array.isArray((await rpc("space.get", { spaceId: other.id })).followups)) {
+      const followup = ".space-followups";
+      await click(owner, followup + " summary", "定时跟进");
+      const date = new Date(Date.now() + 60 * 60 * 1000);
+      const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+      await input(owner, followup + " input[name=at]", localDate);
+      await input(owner, followup + " textarea[name=note]", "Check the release");
+      await ownerButton("添加定时跟进");
+      await find(owner, followup + " .space-row", "Check the release");
+      const next = (await rpc("space.get", { spaceId: other.id })).followups.at(-1);
+      assert.equal(next.status, "scheduled");
+      const target = await rpc("space.get", { spaceId: other.id });
+      assert.ok(second.id === target.todos.find((todo) => todo.id === next.todoId)?.projectId);
+      await input(owner, ".space-detail input[name=title]", "Preserve my Todo draft");
+      assert.equal(await page(owner, (selector) => document.querySelector(selector).disabled, followup + " button"), true);
+      await ownerButton("保存");
+      await find(owner, ".space-detail h2", "Preserve my Todo draft");
+      await input(owner, ".space-detail input[name=title]", "Release work");
+      await ownerButton("保存");
+      await find(owner, ".space-detail h2", "Release work");
+      await ownerButton("取消跟进");
+      await find(owner, followup + " .space-row", "已取消");
+      console.log("PASS: a shared Todo can schedule and cancel its project-scoped follow-up without replacing the Todo draft");
+    } else {
+      assert.equal(await page(owner, () => document.querySelector(".space-followups")), null);
+    }
     await ownerButton("指派执行");
     await ownerButton("确认在本机开工");
     await find(owner, ".space-worker-fields button", "确认回传结果");

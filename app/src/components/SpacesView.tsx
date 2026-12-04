@@ -14,6 +14,7 @@ import type { WorkerResultDraft } from "./SpaceWorkerSettings";
 import "./spaces.css";
 
 const stages = { open: "待开始", in_progress: "进行中", in_review: "待验收", done: "已完成" } as const;
+const followupStages = { scheduled: "已安排", waiting: "等待执行", dispatched: "已派工", cancelled: "已取消", failed: "执行失败" } as const;
 const runStages = { queued: "排队中", running: "运行中", in_review: "待验收", failed: "执行失败" } as const;
 
 type Mutation = (method: string, params: object, onSuccess?: () => void) => void;
@@ -311,7 +312,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     void run(async () => {
       const result = await rpc<SpaceTodo | undefined>(method, { ...params, spaceId });
       if (currentProject.current === activeProjectId) {
-        if (todoMutation) markDraft(false);
+        if (todoMutation && !method.endsWith("Followup")) markDraft(false);
         onSuccess?.();
         if (method === "space.todoCreate") {
           setCreating(false);
@@ -457,11 +458,15 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                 <SpaceTodoDetail key={`${todo.id}:${todo.version}`} todo={todo} space={space} project={project} latestRun={activeRun ?? latestRun}
                   running={running && !hasDraft} disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
                   onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate} />
+                {project && "followups" in space && Array.isArray(space.followups) ? (
+                  <SpaceTodoFollowups key={todo.id} todo={todo} entries={space.followups}
+                    agents={projectAgents} disabled={locked || needsRefresh || staleDraft || hasDraft} mutate={mutate} />
+                ) : null}
                 {latestRun ? (
                   <section className="space-fields" aria-label={t("执行记录")}>
                     <h3>{t("执行记录")}</h3>
                     {runs.map((run) => (
-                      <div key={run.id} className="space-group">
+                      <div key={run.id} id={`space-run-${run.id}`} className="space-group">
                         <SpaceRow title={space.agents.find((agent) => agent.id === run.agentId)?.name ?? t("Agent")}
                           meta={[
                             t(run.awaitingStart ? "待接单" : runStages[run.status]),
@@ -827,4 +832,99 @@ function SpaceTodoDetail({ todo, space, project, latestRun, running, disabled, h
 
 function SpaceNote({ label, value }: { label: string; value: string }) {
   return <section><h3>{t(label)}</h3><p className="space-text">{value}</p></section>;
+}
+
+
+function SpaceTodoFollowups({ todo, entries, agents, disabled, mutate }: {
+  todo: SpaceTodo;
+  entries: unknown[];
+  agents: SpaceSnapshot["agents"];
+  disabled: boolean;
+  mutate: Mutation;
+}) {
+  const [agentId, setAgentId] = useState("");
+  const [formError, setFormError] = useState(false);
+  const candidates = agents.filter((agent) => agent.active);
+  const selected = agentId || (candidates.length === 1 ? candidates[0].id : "");
+  const recent = entries.flatMap((entry) => {
+    if (!entry || typeof entry !== "object" ||
+      !("todoId" in entry) || entry.todoId !== todo.id ||
+      !("id" in entry) || typeof entry.id !== "string" ||
+      !("agentId" in entry) || typeof entry.agentId !== "string" ||
+      !("at" in entry) || typeof entry.at !== "string" ||
+      !("note" in entry) || typeof entry.note !== "string" ||
+      !("status" in entry) || typeof entry.status !== "string" || !Object.hasOwn(followupStages, entry.status)) return [];
+    return [{
+      id: entry.id, agentId: entry.agentId, at: entry.at, note: entry.note,
+      status: entry.status as keyof typeof followupStages,
+      problem: "problem" in entry && typeof entry.problem === "string" ? entry.problem : undefined,
+      runId: "runId" in entry && typeof entry.runId === "string" ? entry.runId : undefined,
+    }];
+  }).reverse().slice(0, 5);
+  const scope = { todoId: todo.id, version: todo.version };
+  const pending = recent.find((plan) => plan.status === "scheduled" || plan.status === "waiting");
+  const canSchedule = todo.status !== "done" && Boolean(todo.doneWhen.trim()) && candidates.length > 0;
+
+  return (
+    <details className="space-followups">
+      <summary>{t("定时跟进")}{recent[0] ? ` · ${t(followupStages[recent[0].status])}` : ""}</summary>
+      <div className="space-fields">
+        {recent.map((plan) => (
+          <div className="space-fields" key={plan.id}>
+            <SpaceRow title={plan.note} meta={[
+              dateTime(plan.at), agents.find((agent) => agent.id === plan.agentId)?.name ?? t("Agent"),
+              t(followupStages[plan.status]),
+            ].join(" · ")}>
+              {plan.id === pending?.id ? (
+                <button type="button" className="ghost-button" disabled={disabled}
+                  onClick={() => mutate("space.todoCancelFollowup", scope)}>{t("取消跟进")}</button>
+              ) : plan.runId ? <button type="button" className="ghost-button"
+                onClick={() => document.getElementById(`space-run-${plan.runId}`)?.scrollIntoView({ block: "nearest" })}>
+                {t("查看执行记录")}
+              </button> : null}
+            </SpaceRow>
+            {plan.problem ? <p className="settings-row-meta">{t(plan.problem)}</p> : null}
+          </div>
+        ))}
+        {canSchedule ? (
+          <fieldset className="space-fields" disabled={disabled}>
+            <form className="space-fields" onSubmit={(event) => {
+              event.preventDefault();
+              const form = event.currentTarget;
+              const fields = new FormData(form);
+              const at = new Date(String(fields.get("at") ?? ""));
+              const note = String(fields.get("note") ?? "").trim();
+              const now = Date.now();
+              if (!(at.getTime() > now && at.getTime() <= now + 30 * 24 * 60 * 60 * 1000)) {
+                setFormError(true);
+                return;
+              }
+              if (!candidates.some((agent) => agent.id === selected) || !note) return;
+              mutate("space.todoScheduleFollowup", { ...scope, agentId: selected, at: at.toISOString(), note }, () => {
+                form.reset();
+                setAgentId("");
+                setFormError(false);
+              });
+            }}>
+              <label>{t("Agent")}
+                <select value={candidates.some((agent) => agent.id === selected) ? selected : ""} required
+                  onChange={(event) => setAgentId(event.target.value)}>
+                  <option value="" disabled>{t("选择 Agent")}</option>
+                  {candidates.map((agent) => (
+                    <option key={agent.id} value={agent.id}>{agent.name} · {t(agent.online ? "在线" : "离线")}</option>
+                  ))}
+                </select>
+              </label>
+              <label>{t("跟进时间")}<input type="datetime-local" name="at" required onChange={() => setFormError(false)} /></label>
+              <label>{t("跟进说明")}<textarea name="note" rows={2} maxLength={4000} required /></label>
+              {formError ? <p className="todo-inline-error" role="alert">{t("跟进时间须在未来 30 天内")}</p> : null}
+              <button type="submit" className="ghost-button">{t(pending ? "更新跟进" : "添加定时跟进")}</button>
+            </form>
+          </fieldset>
+        ) : todo.status !== "done" ? <p className="settings-row-meta">
+          {t(candidates.length ? "请填写完成标准后再安排跟进" : "添加此项目的 Agent 后可安排跟进。")}
+        </p> : null}
+      </div>
+    </details>
+  );
 }

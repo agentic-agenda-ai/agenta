@@ -1499,5 +1499,14 @@
   "撤回派工并将 Todo 放回待开始？": "Withdraw the assignment and return the todo to To do?",
   "撤回派工": "Withdraw assignment",
   "设置负责人": "Set assignee",
-  "领取负责人": "Take ownership"
+  "领取负责人": "Take ownership",
+  "已安排": "Scheduled",
+  "等待执行": "Waiting to run",
+  "已派工": "Dispatched",
+  "取消跟进": "Cancel follow-up",
+  "更新跟进": "Update follow-up",
+  "跟进说明": "Follow-up note",
+  "跟进时间须在未来 30 天内": "Choose a follow-up time within the next 30 days.",
+  "请填写完成标准后再安排跟进": "Add acceptance criteria before scheduling a follow-up.",
+  "添加此项目的 Agent 后可安排跟进。": "Add an Agent to this project to schedule a follow-up."
 }
