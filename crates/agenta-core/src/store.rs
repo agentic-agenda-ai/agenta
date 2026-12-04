@@ -1,6 +1,6 @@
 use agenta_protocol::{
     Agent, AppSettings, ApprovalReviewer, ConversationSearchHit, Group, Id, InboxItem, Membership,
-    RouterRole, Session, SessionEvent, SessionStatus, Todo, Workspace,
+    Project, RouterRole, Session, SessionEvent, SessionStatus, Todo, Workspace,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
@@ -201,6 +201,7 @@ impl Store {
                 .await?;
             }
         }
+        crate::projects::migrate_on(&mut tx).await?;
         tx.commit().await?;
         crate::automation::migrate(self).await?;
         crate::collaboration::migrate(self).await?;
@@ -417,8 +418,7 @@ impl Store {
     }
 
     pub async fn delete_group(&self, id: &str) -> Result<()> {
-        self.delete("group", id).await?;
-        Ok(())
+        self.delete_project_reference("group", id, "$.defaultGroupId").await
     }
 
     pub async fn list_memberships(&self) -> Result<Vec<Membership>> {
@@ -506,8 +506,35 @@ impl Store {
     }
 
     pub async fn delete_workspace(&self, id: &str) -> Result<()> {
-        self.delete("workspace", id).await?;
+        self.delete_project_reference("workspace", id, "$.workspaceId").await
+    }
+
+    async fn delete_project_reference(&self, kind: &str, id: &str, path: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM entities WHERE kind = ? AND id = ?")
+            .bind(kind)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE entities SET data = json_remove(data, ?)
+             WHERE kind = 'project' AND json_extract(data, ?) = ?",
+        )
+        .bind(path)
+        .bind(path)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<Project>> {
+        self.list("project").await
+    }
+
+    pub async fn get_project(&self, id: &str) -> Result<Option<Project>> {
+        self.get("project", id).await
     }
 
     // -- todos -----------------------------------------------------------------
@@ -542,11 +569,19 @@ impl Store {
     }
 
     pub async fn save_todo_on(conn: &mut SqliteConnection, todo: &Todo) -> Result<()> {
+        let mut normalized;
+        let todo = if todo.project_id.is_some() {
+            todo
+        } else {
+            normalized = todo.clone();
+            crate::projects::assign_legacy_on(conn, &mut normalized).await?;
+            &normalized
+        };
         let stored = StoredTodo { todo, assignee_is_explicit: todo.assignee_is_explicit };
         Self::put_on(conn, "todo", &todo.id, &stored).await
     }
 
-    async fn reserve_creation(conn: &mut SqliteConnection, kind: &str, request: &CreateRequest, id: &str) -> Result<bool> {
+    pub(crate) async fn reserve_creation(conn: &mut SqliteConnection, kind: &str, request: &CreateRequest, id: &str) -> Result<bool> {
         let result = sqlx::query(
             "INSERT INTO create_requests (kind, request_id, fingerprint, entity_id)
              VALUES (?, ?, ?, ?) ON CONFLICT(kind, request_id) DO NOTHING",
@@ -558,20 +593,6 @@ impl Store {
         .execute(conn)
         .await?;
         Ok(result.rows_affected() == 1)
-    }
-
-    pub async fn save_created_todo(&self, request: Option<&CreateRequest>, todo: &Todo) -> Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(request) = request {
-            if !Self::reserve_creation(&mut tx, "todo", request, &todo.id).await? {
-                tx.commit().await?;
-                return Ok(false);
-            }
-        }
-        crate::service::validate_prerequisites(&mut tx, todo, &[]).await?;
-        Self::save_todo_on(&mut tx, todo).await?;
-        tx.commit().await?;
-        Ok(true)
     }
 
     pub async fn mark_todo_started(&self, id: &str) -> Result<Option<Todo>> {
@@ -618,6 +639,32 @@ impl Store {
 
     pub async fn save_session(&self, session: &Session) -> Result<()> {
         self.put("session", &session.id, session).await
+    }
+
+    /// Pin a project-derived group when an unassigned Todo is first launched.
+    /// Callback authorization can then compare the saved assignment to the
+    /// session even if the project default changes while the session is open.
+    pub async fn save_session_with_project_group(
+        &self,
+        session: &Session,
+        request: Option<&CreateRequest>,
+    ) -> Result<Option<Todo>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(request) = request {
+            if !Self::reserve_creation(&mut tx, "session", request, &session.id).await? {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
+        let id = session.todo_id.as_deref().context("会话缺少 Todo")?;
+        let mut todo = Self::get_todo_on(&mut *tx, id).await?.context("Todo 不存在")?;
+        ensure!(todo.group_id.is_none() && !todo.assignee_is_explicit, "Todo 分配已变更");
+        todo.group_id.clone_from(&session.group_id);
+        todo.updated_at = Utc::now();
+        Self::save_todo_on(&mut tx, &todo).await?;
+        Self::put_on(&mut *tx, "session", &session.id, session).await?;
+        tx.commit().await?;
+        Ok(Some(todo))
     }
 
     pub async fn session_approval_reviewer(&self, session: &Session) -> Result<ApprovalReviewer> {
@@ -920,6 +967,7 @@ impl Store {
         ] {
             sqlx::query(statement).execute(&mut *tx).await?;
         }
+        crate::projects::ensure_default_on(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }

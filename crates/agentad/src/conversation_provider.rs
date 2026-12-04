@@ -50,6 +50,7 @@ pub(crate) struct SessionScope {
     pub(crate) agent: Agent,
     pub(crate) todo: Option<Todo>,
     pub(crate) group_id: Option<String>,
+    pub(crate) inherited_project_group: bool,
     pub(crate) membership_id: Option<String>,
     pub(crate) workspace: Option<Workspace>,
     pub(crate) cwd_override: Option<String>,
@@ -84,7 +85,23 @@ pub(crate) async fn resolve_session_scope_with_default_group(
         ),
         None => None,
     };
+    let project = match todo.as_ref().and_then(|todo| todo.project_id.as_deref()) {
+        Some(id) => Some(
+            state.store.get_project(id).await.map_err(internal)?
+                .ok_or_else(|| not_found("项目不存在"))?,
+        ),
+        None => None,
+    };
+    if project.as_ref().is_some_and(|project| project.archived) {
+        return Err(conflict("项目已归档"));
+    }
+    let project_group = project.as_ref().and_then(|project| project.default_group_id.as_ref());
+    let inherited_project_group = project_group.is_some()
+        && params.group_id.is_none()
+        && params.agent_id.is_none()
+        && todo.as_ref().is_some_and(|todo| todo.group_id.is_none() && !todo.assignee_is_explicit);
     let group_id = params.group_id.map(str::to_owned).or_else(|| match &todo {
+        Some(_) if inherited_project_group => project_group.cloned(),
         Some(todo) => todo.group_id.clone(),
         None if inherit_default_group => settings.default_group_id,
         None => None,
@@ -158,7 +175,10 @@ pub(crate) async fn resolve_session_scope_with_default_group(
     } else {
         let saved_workspace_id = params
             .workspace_id
-            .or_else(|| todo.as_ref()?.workspace_ids.first().map(String::as_str));
+            .or_else(|| todo.as_ref()?.workspace_ids.first().map(String::as_str))
+            .or_else(|| {
+                if params.cwd.is_some() { None } else { project.as_ref()?.workspace_id.as_deref() }
+            });
         let default_workspace_id = settings.default_workspace_id.as_deref().filter(|id| {
             todo.is_none()
                 || group
@@ -178,6 +198,7 @@ pub(crate) async fn resolve_session_scope_with_default_group(
         agent,
         todo,
         group_id,
+        inherited_project_group,
         membership_id,
         workspace,
         cwd_override,
@@ -606,6 +627,7 @@ mod tests {
                 agent: service::default_agent(RuntimeKind::Dsh, "base", Effort::Medium, "Fixture"),
                 todo: Some(Todo::new("Todo fixture")),
                 group_id: None,
+                inherited_project_group: false,
                 membership_id: None,
                 workspace: Some(Workspace {
                     id: "repo".into(),

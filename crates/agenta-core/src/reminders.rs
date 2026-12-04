@@ -159,6 +159,7 @@ mod tests {
         todo.needs_me_reason = Some("等待已有审批".into());
         todo.workspace_ids.push("project".into());
         store.save_todo(&todo).await?;
+        let mut todo = store.get_todo(&todo.id).await?.unwrap();
         let mut event = SessionEvent::new("session", 0, SessionEventKind::ApprovalRequested);
         store.append_event(&mut event).await?;
 

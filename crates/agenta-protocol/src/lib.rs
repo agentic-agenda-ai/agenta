@@ -11,6 +11,8 @@ use ts_rs::TS;
 
 mod collaboration;
 pub use collaboration::*;
+mod projects;
+pub use projects::*;
 mod spaces;
 pub use spaces::*;
 
@@ -632,6 +634,9 @@ pub struct ReportProgressParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct Todo {
     pub id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project_id: Option<Id>,
     pub title: String,
     pub description: String,
     pub done_when: String,
@@ -675,6 +680,7 @@ impl Todo {
         let timestamp = now();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            project_id: None,
             title: title.into(),
             description: String::new(),
             done_when: String::new(),
@@ -1637,6 +1643,9 @@ pub struct Bootstrap {
     pub memberships: Vec<Membership>,
     pub router: Option<RouterRole>,
     pub workspaces: Vec<Workspace>,
+    #[serde(default)]
+    #[ts(as = "Option<Vec<Project>>", optional)]
+    pub projects: Vec<Project>,
     pub todos: Vec<Todo>,
     pub sessions: Vec<Session>,
     pub inbox: Vec<InboxItem>,
@@ -1839,6 +1848,9 @@ pub struct CreateTodoParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub request_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project_id: Option<Id>,
     pub title: String,
     pub description: Option<String>,
     pub done_when: Option<String>,
@@ -1878,6 +1890,9 @@ pub struct CreateTodoFromSessionParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct UpdateTodoParams {
     pub id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project_id: Option<Id>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub done_when: Option<String>,

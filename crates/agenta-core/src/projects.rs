@@ -1,0 +1,161 @@
+use crate::Store;
+use agenta_protocol::{CreateProjectParams, Group, Project, Todo, UpdateProjectParams, Workspace};
+use anyhow::{ensure, Context, Result};
+use chrono::Utc;
+use sqlx::SqliteConnection;
+
+pub const DEFAULT_PROJECT_ID: &str = "personal-todos";
+
+pub(crate) async fn ensure_default_on(conn: &mut SqliteConnection) -> Result<()> {
+    let project = Project {
+        id: DEFAULT_PROJECT_ID.into(),
+        name: "个人待办".into(),
+        workspace_id: None,
+        default_group_id: None,
+        archived: false,
+        is_default: true,
+    };
+    sqlx::query(
+        "INSERT OR IGNORE INTO entities (kind, id, data, updated_at) VALUES ('project', ?, ?, ?)",
+    )
+    .bind(&project.id)
+    .bind(serde_json::to_string(&project)?)
+    .bind(Utc::now().to_rfc3339())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn migrate_on(conn: &mut SqliteConnection) -> Result<()> {
+    ensure_default_on(conn).await?;
+    // Only directories already present at upgrade receive a project.
+    let first_open =
+        sqlx::query("INSERT OR IGNORE INTO meta (key, value) VALUES ('personal_projects_v1', '1')")
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            == 1;
+    if !first_open {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO entities (kind, id, data, updated_at)
+         SELECT 'project', 'workspace:' || id, json_object(
+            'id', 'workspace:' || id, 'name', json_extract(data, '$.name'),
+            'workspaceId', id, 'defaultGroupId', json_extract(data, '$.defaultGroupId'),
+            'archived', json('false'), 'isDefault', json('false')
+         ), updated_at FROM entities WHERE kind = 'workspace'",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE entities AS todo
+         SET data = json_set(data, '$.projectId', coalesce((
+            SELECT project.id FROM entities AS project
+            WHERE project.kind = 'project'
+              AND project.id = 'workspace:' || json_extract(todo.data, '$.workspaceIds[0]')
+         ), ?))
+         WHERE kind = 'todo' AND json_extract(data, '$.projectId') IS NULL",
+    )
+    .bind(DEFAULT_PROJECT_ID)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn legacy_project_on(
+    conn: &mut SqliteConnection,
+    workspace_id: Option<&str>,
+) -> Result<Project> {
+    if let Some(id) = workspace_id {
+        let project: Option<Project> =
+            Store::get_on(&mut *conn, "project", &format!("workspace:{id}")).await?;
+        if let Some(project) = project
+            .filter(|project| !project.archived && project.workspace_id.as_deref() == Some(id))
+        {
+            return Ok(project);
+        }
+    }
+    Store::get_on(conn, "project", DEFAULT_PROJECT_ID)
+        .await?
+        .context("内置个人待办项目不存在")
+}
+
+pub(crate) async fn require_active_on(conn: &mut SqliteConnection, id: &str) -> Result<Project> {
+    let project: Project = Store::get_on(conn, "project", id)
+        .await?
+        .context("项目不存在")?;
+    ensure!(!project.archived, "项目已归档");
+    Ok(project)
+}
+
+pub async fn assign_legacy_on(conn: &mut SqliteConnection, todo: &mut Todo) -> Result<()> {
+    if todo.project_id.is_none() {
+        let project =
+            legacy_project_on(conn, todo.workspace_ids.first().map(String::as_str)).await?;
+        todo.project_id = Some(project.id);
+    }
+    Ok(())
+}
+
+pub async fn create(store: &Store, params: CreateProjectParams) -> Result<Project> {
+    let project = Project {
+        id: crate::new_id(),
+        name: params.name.trim().into(),
+        workspace_id: params.workspace_id,
+        default_group_id: params.default_group_id,
+        archived: false,
+        is_default: false,
+    };
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    validate_on(&mut tx, &project).await?;
+    Store::put_on(&mut *tx, "project", &project.id, &project).await?;
+    tx.commit().await?;
+    Ok(project)
+}
+
+pub async fn update(store: &Store, params: UpdateProjectParams) -> Result<Project> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut project: Project = Store::get_on(&mut *tx, "project", &params.id)
+        .await?
+        .context("项目不存在")?;
+    if let Some(name) = params.name {
+        project.name = name.trim().into();
+        ensure!(!project.name.is_empty(), "项目名称不能为空");
+    }
+    let bindings_changed = params.workspace_id.is_some() || params.default_group_id.is_some();
+    if let Some(workspace_id) = params.workspace_id {
+        project.workspace_id = workspace_id;
+    }
+    if let Some(group_id) = params.default_group_id {
+        project.default_group_id = group_id;
+    }
+    if let Some(archived) = params.archived {
+        ensure!(!archived || !project.is_default, "个人待办项目不能归档");
+        project.archived = archived;
+    }
+    if bindings_changed {
+        validate_on(&mut tx, &project).await?;
+    }
+    Store::put_on(&mut *tx, "project", &project.id, &project).await?;
+    tx.commit().await?;
+    Ok(project)
+}
+
+async fn validate_on(conn: &mut SqliteConnection, project: &Project) -> Result<()> {
+    ensure!(!project.name.is_empty(), "项目名称不能为空");
+    if let Some(id) = &project.workspace_id {
+        Store::get_on::<Workspace>(&mut *conn, "workspace", id)
+            .await?
+            .context("工作区不存在")?;
+    }
+    if let Some(id) = &project.default_group_id {
+        let group: Group = Store::get_on(conn, "group", id)
+            .await?
+            .context("小组不存在")?;
+        if let Some(workspace_id) = &project.workspace_id {
+            ensure!(group.allows_workspace(workspace_id), "小组无权访问此工作区");
+        }
+    }
+    Ok(())
+}

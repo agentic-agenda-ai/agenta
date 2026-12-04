@@ -60,7 +60,7 @@ pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<Option<Todo>> 
         tx.rollback().await?;
         return Ok(None);
     }
-    let todo = service::build_todo(
+    let mut todo = service::build_todo(
         CreateTodoParams {
             title: title.clone(),
             description: Some(prompt.clone()),
@@ -77,6 +77,7 @@ pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<Option<Todo>> 
         settings.default_group_id.as_deref(),
         settings.default_agent_id.as_deref(),
     )?;
+    agenta_core::projects::assign_legacy_on(&mut tx, &mut todo).await?;
     Store::save_todo_on(&mut tx, &todo).await?;
     automation::enqueue_on(
         &mut tx,

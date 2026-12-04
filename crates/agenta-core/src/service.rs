@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 
-use crate::store::Store;
+use crate::{projects, store::{CreateRequest, Store}};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -172,6 +172,7 @@ pub async fn snapshot(
         memberships: store.list_memberships().await?,
         router: store.router().await?,
         workspaces: store.list_workspaces().await?,
+        projects: store.list_projects().await?,
         todos: store.list_todos().await?,
         sessions: store.list_sessions().await?,
         inbox: store.list_inbox().await?,
@@ -289,18 +290,67 @@ fn set_todo_workspace(
 }
 
 pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo> {
-    let todo = prepare_todo(store, params).await?;
-    store.save_created_todo(None, &todo).await?;
-    Ok(todo)
+    create_todo_once(store, params, None)
+        .await?
+        .context("未能创建 Todo")
 }
 
-pub async fn prepare_todo(store: &Store, params: CreateTodoParams) -> Result<Todo> {
+/// The receipt, project resolution and Todo share one commit. A retry that
+/// already has a receipt reads the existing Todo through the normal replay path.
+pub async fn create_todo_once(
+    store: &Store,
+    params: CreateTodoParams,
+    request: Option<&CreateRequest>,
+) -> Result<Option<Todo>> {
     let settings = store.settings("").await?;
-    build_todo(
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let reserved_id = if let Some(request) = request {
+        let id = new_id();
+        if !Store::reserve_creation(&mut tx, "todo", request, &id).await? {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        Some(id)
+    } else {
+        None
+    };
+    let explicit_project_id = params.project_id.clone();
+    let workspace_id = params.workspace_ids.as_deref().and_then(|ids| ids.first());
+    let project = if let Some(id) = &explicit_project_id {
+        projects::require_active_on(&mut tx, id).await?
+    } else {
+        projects::legacy_project_on(&mut tx, workspace_id.map(String::as_str)).await?
+    };
+    let mut todo = build_todo(
         params,
-        settings.default_group_id.as_deref(),
+        project.default_group_id.as_deref().or(settings.default_group_id.as_deref()),
         settings.default_agent_id.as_deref(),
-    )
+    )?;
+    todo.project_id = Some(project.id);
+    if let Some(id) = reserved_id {
+        todo.id = id;
+    }
+    if explicit_project_id.is_some() && !todo.temporary_workspace {
+        let workspace_id = todo.workspace_ids.first().or(project.workspace_id.as_ref());
+        let group_id = todo.group_id.as_ref().or_else(|| {
+            if todo.assignee_is_explicit { None } else { project.default_group_id.as_ref() }
+        });
+        if let Some((workspace_id, group_id)) = workspace_id.zip(group_id) {
+            let group: Group = Store::get_on(&mut *tx, "group", group_id)
+                .await?
+                .context("小组不存在")?;
+            if !group.allows_workspace(workspace_id)
+                && matches!(todo.status, TodoStatus::Ready | TodoStatus::Unscheduled)
+            {
+                todo.status = TodoStatus::Unscheduled;
+                todo.needs_me_reason = Some("小组无权访问此工作区".into());
+            }
+        }
+    }
+    validate_prerequisites(&mut tx, &todo, &[]).await?;
+    Store::save_todo_on(&mut tx, &todo).await?;
+    tx.commit().await?;
+    Ok(Some(todo))
 }
 
 pub fn build_todo(
@@ -313,6 +363,7 @@ pub fn build_todo(
         return Err(anyhow!("Todo 标题不能为空"));
     }
     let mut todo = Todo::new(title);
+    todo.project_id = params.project_id;
     todo.description = params.description.unwrap_or_default();
     todo.done_when = params.done_when.unwrap_or_default();
     todo.status = params.status.unwrap_or(TodoStatus::Ready);
@@ -516,6 +567,12 @@ pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo
     let mut todo = Store::get_todo_on(&mut *tx, &params.id)
         .await?
         .ok_or_else(|| anyhow!("Todo 不存在：{}", params.id))?;
+    if let Some(id) = &params.project_id {
+        if todo.project_id.as_ref() != Some(id) {
+            projects::require_active_on(&mut tx, id).await?;
+            todo.project_id = Some(id.clone());
+        }
+    }
     let original = todo.prerequisite_ids.clone();
     apply_todo_update(&mut todo, params)?;
     if original != todo.prerequisite_ids {
