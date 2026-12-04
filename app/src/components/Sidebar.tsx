@@ -1,7 +1,8 @@
 import { t } from "../lib/i18n";
-import { Fragment, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { temporaryWorkspaceId } from "../lib/todos";
-import type { Bootstrap } from "../protocol";
+import { projectName } from "../lib/personalProjects";
+import type { Bootstrap, Project } from "../protocol";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import type { TodoShortcut, View } from "../types";
 import { ComposeIcon } from "./ui";
@@ -155,7 +156,8 @@ function SidebarEntry({
 
 export function Sidebar({
   bootstrap, view, scope, pins, inboxCount, needsMeCount, todayCount, connected,
-  spaces, activeSpaceId, spaceListStatus, onSpace, onNewSpace, onRefreshSpaces,
+  projects, onNewProject, spaces, spaceProjects, activeSpaceId, activeSpaceProjectId, spaceListStatus,
+  onSpace, onSpaceProject, onNewSpace, onJoinSpace, onRefreshSpaces,
   settingsMenu, onView, onNewConversation, onShortcut, onPin, onManage, onOpenSettings,
 }: {
   bootstrap: Bootstrap;
@@ -166,11 +168,17 @@ export function Sidebar({
   needsMeCount: number;
   todayCount: number;
   connected: boolean;
+  projects?: Project[];
+  onNewProject: () => void;
   spaces: SpaceSummary[];
+  spaceProjects: Record<string, readonly { id: string; name: string }[]>;
   activeSpaceId?: string;
+  activeSpaceProjectId?: string;
   spaceListStatus: "loading" | "ready" | "error";
   onSpace: (id: string) => void;
+  onSpaceProject: (id: string, projectId: string) => void;
   onNewSpace: (trigger: HTMLButtonElement) => void;
+  onJoinSpace: (trigger: HTMLButtonElement) => void;
   onRefreshSpaces: () => void;
   settingsMenu?: ReactNode;
   onView: (view: View) => void;
@@ -217,71 +225,105 @@ export function Sidebar({
           <SideLink label={t("已归档 Todo")} icon="archive" active={view === "archive"}
             onClick={() => onView("archive")} />
         </div>
-        {sections.map(({ kind, label, icon, entries }) => {
+        {projects ? (
+          <section className="side-collection" aria-label={t("个人空间")}>
+            <header className="side-section">
+              <span>{t("个人空间")}</span>
+              <button type="button" className="side-manage" aria-label={t("新建个人项目")}
+                disabled={!connected} onClick={onNewProject}>{t("新建")}</button>
+            </header>
+            <div className="side-links">
+              {[...projects].filter((project) => !project.archived).sort((a, b) =>
+                Number(b.isDefault) - Number(a.isDefault) ||
+                Number(pins.some((pin) => pin.kind === "project" && pin.id === b.id)) -
+                Number(pins.some((pin) => pin.kind === "project" && pin.id === a.id)),
+              ).map((project) => (
+                <SidebarEntry key={project.id} name={projectName(project, t("个人待办"))} icon="folder"
+                  active={view === "all" && scope?.kind === "project" && scope.id === project.id}
+                  pinned={pins.some((pin) => pin.kind === "project" && pin.id === project.id)}
+                  onSelect={() => onShortcut({ kind: "project", id: project.id })}
+                  onPin={() => onPin({ kind: "project", id: project.id })} />
+              ))}
+              {projects.some((project) => project.archived) ? (
+                <details className="side-archived-projects"
+                  open={view === "all" && projects.some((entry) => entry.archived && entry.id === scope?.id) || undefined}>
+                  <summary>{t("已归档项目")}</summary>
+                  {projects.filter((project) => project.archived).map((project) => (
+                    <SideLink key={project.id} label={projectName(project, t("个人待办"))} icon="archive"
+                      active={view === "all" && scope?.kind === "project" && scope.id === project.id}
+                      onClick={() => onShortcut({ kind: "project", id: project.id })} />
+                  ))}
+                </details>
+              ) : null}
+            </div>
+          </section>
+        ) : sections.map(({ kind, label, icon, entries }) => {
           const fixed = new Set(pins.filter((pin) => pin.kind === kind).map((pin) => pin.id));
           const ordered = [...entries].sort((a, b) => Number(fixed.has(b.id)) - Number(fixed.has(a.id)));
           return (
-            <Fragment key={kind}>
-              <section className="side-collection" aria-label={label}>
-                <header className="side-section">
-                  <span>{label}</span>
-                  <button className="side-manage" aria-label={t("管理{0}", label)} onClick={() => onManage(kind)}>
-                    {t("管理")}
-                  </button>
-                </header>
-                <div className="side-links">
-                  {kind === "workspace" ? (
-                    <SideLink
-                      label={t("临时工作区")}
-                      icon={icon}
-                      active={view === "all" && scope?.kind === kind && scope.id === temporaryWorkspaceId}
-                      onClick={() => onShortcut({ kind, id: temporaryWorkspaceId })}
-                    />
-                  ) : null}
-                  {ordered.map((entry) => (
-                    <SidebarEntry
-                      key={entry.id}
-                      name={entry.name}
-                      icon={icon}
-                      active={view === "all" && scope?.kind === kind && scope.id === entry.id}
-                      pinned={fixed.has(entry.id)}
-                      workspacePath={"path" in entry ? entry.path : undefined}
-                      onSelect={() => onShortcut({ kind, id: entry.id })}
-                      onPin={() => onPin({ kind, id: entry.id })}
-                    />
-                  ))}
-                </div>
-              </section>
-              {kind === "workspace" ? (
-                <section className="side-collection" aria-label={t("协作空间")}>
-                  <header className="side-section">
-                    <span>{t("协作空间")}</span>
-                    <div className="space-sidebar-actions">
-                      <button type="button" className="side-manage" aria-label={t("刷新空间列表")}
-                        data-tooltip={t("刷新空间列表")} disabled={!connected || spaceListStatus === "loading"}
-                        onClick={onRefreshSpaces}>↻</button>
-                      <button type="button" className="side-manage" aria-label={t("新建空间")}
-                        disabled={!connected} onClick={(event) => onNewSpace(event.currentTarget)}>{t("新建")}</button>
-                    </div>
-                  </header>
-                  <div className="side-links">
-                    {spaces.map((space) => (
-                      <SideLink key={space.id} label={space.name} icon="team"
-                        active={activeSpaceId === space.id} onClick={() => onSpace(space.id)} />
-                    ))}
-                    {!connected || spaceListStatus !== "ready" ? (
-                      <div className="space-sidebar-status" role="status">
-                        {!connected ? t("连接恢复后可用") : spaceListStatus === "loading" ? t("正在加载…") : (
-                          <button type="button" className="side-manage" onClick={onRefreshSpaces}>{t("加载失败，重试")}</button>
-                        )}
-                      </div>
-                    ) : null}
-                  </div>
-                </section>
-              ) : null}
-            </Fragment>
+            <section key={kind} className="side-collection" aria-label={label}>
+              <header className="side-section">
+                <span>{label}</span>
+                <button className="side-manage" aria-label={t("管理{0}", label)} onClick={() => onManage(kind)}>
+                  {t("管理")}
+                </button>
+              </header>
+              <div className="side-links">
+                {kind === "workspace" ? (
+                  <SideLink label={t("临时工作区")} icon={icon}
+                    active={view === "all" && scope?.kind === kind && scope.id === temporaryWorkspaceId}
+                    onClick={() => onShortcut({ kind, id: temporaryWorkspaceId })} />
+                ) : null}
+                {ordered.map((entry) => (
+                  <SidebarEntry key={entry.id} name={entry.name} icon={icon}
+                    active={view === "all" && scope?.kind === kind && scope.id === entry.id}
+                    pinned={fixed.has(entry.id)}
+                    workspacePath={"path" in entry ? entry.path : undefined}
+                    onSelect={() => onShortcut({ kind, id: entry.id })}
+                    onPin={() => onPin({ kind, id: entry.id })} />
+                ))}
+              </div>
+            </section>
           );
         })}
+        <section className="side-collection" aria-label={t("协作空间")}>
+          <header className="side-section">
+            <span>{t("协作空间")}</span>
+            <div className="space-sidebar-actions">
+              <button type="button" className="side-manage" aria-label={t("刷新空间列表")}
+                data-tooltip={t("刷新空间列表")} disabled={!connected || spaceListStatus === "loading"}
+                onClick={onRefreshSpaces}>↻</button>
+              <button type="button" className="side-manage" aria-label={t("加入空间")}
+                disabled={!connected} onClick={(event) => onJoinSpace(event.currentTarget)}>{t("加入")}</button>
+              <button type="button" className="side-manage" aria-label={t("新建空间")}
+                disabled={!connected} onClick={(event) => onNewSpace(event.currentTarget)}>{t("新建")}</button>
+            </div>
+          </header>
+          <div className="side-links">
+            {spaces.map((space) => (
+              <div key={space.id}>
+                <SideLink label={space.name} icon="team"
+                  active={activeSpaceId === space.id && !activeSpaceProjectId} onClick={() => onSpace(space.id)} />
+                {spaceProjects[space.id]?.length ? (
+                  <div className="side-space-projects">
+                    {spaceProjects[space.id].map((project) => (
+                      <SideLink key={project.id} label={project.name} icon="folder"
+                        active={activeSpaceId === space.id && activeSpaceProjectId === project.id}
+                        onClick={() => onSpaceProject(space.id, project.id)} />
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+            {!connected || spaceListStatus !== "ready" ? (
+              <div className="space-sidebar-status" role="status">
+                {!connected ? t("连接恢复后可用") : spaceListStatus === "loading" ? t("正在加载…") : (
+                  <button type="button" className="side-manage" onClick={onRefreshSpaces}>{t("加载失败，重试")}</button>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </section>
       </nav>}
       {!settingsMenu || showMachines ? (
         <div className="side-foot">

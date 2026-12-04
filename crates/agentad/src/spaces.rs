@@ -1,3 +1,6 @@
+pub(crate) mod credentials;
+pub(crate) mod memberships;
+
 use crate::{rpc, state::AppState, ws::bearer_token};
 use agenta_core::spaces::{self, Access, AccessDenied, Redemption, Reply};
 use agenta_protocol::{
@@ -104,9 +107,9 @@ fn scoped_operation(
     method: &str,
     mut params: Value,
     scope: Option<Uuid>,
-) -> Result<(Uuid, SpaceOperation)> {
-    let params = params.as_object_mut().context("params 必须是对象")?;
-    let provided = params
+) -> Result<(Uuid, SpaceOperation, Value)> {
+    let fields = params.as_object_mut().context("params 必须是对象")?;
+    let provided = fields
         .remove("spaceId")
         .map(serde_json::from_value::<Uuid>)
         .transpose()
@@ -120,16 +123,17 @@ fn scoped_operation(
     let id = scope.or(provided).context("缺少 spaceId")?;
     let operation = serde_json::from_value(json!({ "method": method, "params": params }))
         .context("空间操作或参数无效")?;
-    Ok((id, operation))
+    Ok((id, operation, params))
 }
 
-pub async fn owner(
+pub async fn desktop(
     state: &AppState,
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
     match method {
-        "space.list" => rpc::to_value(spaces::list(&state.store).await.map_err(owner_error)?),
+        "space.list" => rpc::to_value(memberships::list(state).await?),
+        "space.join" => rpc::to_value(memberships::join(state, rpc::parse(params)?).await?),
         "space.create" => {
             let params: CreateParams = rpc::parse(params)?;
             rpc::to_value(
@@ -139,12 +143,19 @@ pub async fn owner(
             )
         }
         _ => {
-            let (id, operation) =
+            let (id, operation, params) =
                 scoped_operation(method, params.unwrap_or_else(|| json!({})), None)
                     .map_err(rpc::invalid_params)?;
-            call(state, id, Access::Owner, operation)
+            if spaces::is_local(&state.store, &id.to_string())
                 .await
-                .map_err(owner_error)
+                .map_err(owner_error)?
+            {
+                call(state, id, Access::Owner, operation)
+                    .await
+                    .map_err(owner_error)
+            } else {
+                memberships::forward(state, id, method, params).await
+            }
         }
     }
 }
@@ -157,17 +168,24 @@ async fn call(
 ) -> Result<Value> {
     let origin = matches!(
         operation,
-        SpaceOperation::Invite { .. } | SpaceOperation::AgentInvite {}
+        SpaceOperation::Invite { .. } | SpaceOperation::AgentInvite { .. }
     )
     .then(|| base(state.port))
     .transpose()?;
     match spaces::operate(&state.store, &id.to_string(), access, operation).await? {
         Reply::Value(value) => Ok(value),
-        Reply::Invite { secret, agent } => {
+        Reply::Invite {
+            secret,
+            agent,
+            project_id,
+        } => {
             let suffix = if agent { "/agent-accept" } else { "" };
             let mut url = origin
                 .expect("only invitation operations return a secret")
                 .join(&format!("spaces/{id}{suffix}"))?;
+            if let Some(project) = project_id {
+                url.query_pairs_mut().append_pair("project", &project);
+            }
             url.set_fragment(Some(&secret));
             Ok(json!({ "url": url.as_str() }))
         }
@@ -229,7 +247,11 @@ async fn join(State(state): State<AppState>, Path(id): Path<Uuid>, headers: Head
                 Redemption::Member,
             )
             .await?;
-            Ok(json!({ "credential": registration.credential }))
+            Ok(json!({
+                "credential": registration.credential,
+                "space": registration.space,
+                "projectId": registration.project_id,
+            }))
         }
         .await,
     )
@@ -245,7 +267,7 @@ async fn member(
         Ok(request) => request,
         Err(error) => return bad_json(error),
     };
-    let (_, operation) = match scoped_operation(
+    let (_, operation, _) = match scoped_operation(
         &request.method,
         request.params.unwrap_or_else(|| json!({})),
         Some(id),
@@ -283,6 +305,7 @@ async fn agent_accept(
             .await?;
             Ok(json!(SpaceAgentRegistration {
                 credential: registration.credential,
+                project_id: registration.project_id,
                 agent_id: registration
                     .agent_id
                     .expect("Agent redemption returns an Agent id"),

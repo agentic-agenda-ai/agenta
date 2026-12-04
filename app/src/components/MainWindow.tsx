@@ -1,6 +1,6 @@
 import { t } from "../lib/i18n";
 import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { PendingAction, ResolveActionParams, Session, Todo, Workspace } from "../protocol";
+import type { PendingAction, Project, ResolveActionParams, Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoFilters as TodoFilterValues, TodoShortcut, View } from "../types";
 import { relativeTime, sessionStatusLabel } from "../lib/format";
@@ -11,6 +11,8 @@ import { todoAttention, todoNextSteps } from "../lib/todoLifecycle";
 import { conversationRunningLabel } from "../lib/conversationRecovery";
 import { sortTodos, todayTodos, upcomingTodos, todoSearchTerms, type TodoSort } from "../lib/todoAgenda";
 import { Sidebar } from "./Sidebar";
+import { SpaceAttention } from "./SpaceAttention";
+import { SpaceAgenda } from "./SpaceAgenda";
 import { TodoFilters } from "./TodoFilters";
 import { TodoList } from "./TodoList";
 import { TodoBoard } from "./TodoBoard";
@@ -26,6 +28,11 @@ import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
 import { CreateSpaceDialog, SpacesView } from "./SpacesView";
 import type { WorkerResultDraft } from "./SpaceWorkerSettings";
+import type { SpaceSnapshot } from "../protocol/SpaceSnapshot";
+import { projectName, todoProject } from "../lib/personalProjects";
+import { JoinSpaceDialog } from "./JoinSpaceDialog";
+import { PersonalProjectDialog } from "./PersonalProjectDialog";
+import type { JoinSpaceResult } from "../protocol/JoinSpaceResult";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { WorkspacesView } from "./WorkspacesView";
 import { ComposeIcon, EmptyState, ResizableDialog } from "./ui";
@@ -37,7 +44,7 @@ const settingsTabs = [
   { id: "appearance", label: "外观", icon: "appearance" },
   { id: "agents", label: "Agent 库", icon: "agent" },
   { id: "groups", label: "小组", icon: "team" },
-  { id: "workspaces", label: "工作区", icon: "folder" },
+  { id: "workspaces", label: "执行目录", icon: "folder" },
   { id: "routines", label: "定时任务", icon: "schedule" },
   { id: "routing", label: "路由规则", icon: "routing" },
   { id: "sources", label: "来源", icon: "inbox" },
@@ -48,7 +55,12 @@ const layoutStorageKey = "agenta.todo-layout";
 const sortStorageKey = "agenta.todo-sort";
 
 type ListBookmark = { filters: TodoFilterValues; search: string; todoId: string | null };
-type SpaceTodoLocation = { spaceId: string; todoId: string };
+type SpaceTodoLocation = { spaceId: string; projectId?: string; todoId: string };
+type SpaceProjectIndex = { projects?: { id: string; name: string; archived?: boolean }[]; defaultProjectId?: string | null };
+
+function spaceBookmarkKey(spaceId: string, projectId?: string) {
+  return JSON.stringify([spaceId, projectId]);
+}
 
 type WorkspaceTab = "todo" | "sessions";
 type ConversationSelection = { draft: number } | {
@@ -63,6 +75,7 @@ const remoteViewKey = "agenta.remote-view";
 type RemoteView = {
   view: View;
   spaceId?: string;
+  spaceProjectId?: string;
   scope: TodoShortcut | null;
   filters: TodoFilterValues;
   search: string;
@@ -93,7 +106,7 @@ function readPins(): TodoShortcut[] {
   try {
     const data: unknown = JSON.parse(localStorage.getItem(pinStorageKey) ?? "[]");
     return Array.isArray(data) ? data.filter((entry): entry is TodoShortcut =>
-      entry && (entry.kind === "workspace" || entry.kind === "group") && typeof entry.id === "string"
+      entry && (entry.kind === "workspace" || entry.kind === "group" || entry.kind === "project") && typeof entry.id === "string"
     ) : [];
   } catch {
     return [];
@@ -167,10 +180,16 @@ export function MainWindow() {
   const [savedView] = useState(readRemoteView);
   const [view, setView] = useState<View>(savedView?.view ?? "needs_me");
   const [spaceId, setSpaceId] = useState(savedView?.spaceId);
+  const [spaceProjectId, setSpaceProjectId] = useState(savedView?.spaceProjectId);
+  const [spaceProjectIndex, setSpaceProjectIndex] = useState<Record<string, SpaceProjectIndex>>({});
+  const [projectDialog, setProjectDialog] = useState<"new" | Project | null>(null);
+  const projects = bootstrap?.projects;
   const [spaces, setSpaces] = useState<SpaceSummary[]>([]);
   const [spaceListStatus, setSpaceListStatus] = useState<"loading" | "ready" | "error">("loading");
   const [spaceListRequest, setSpaceListRequest] = useState(0);
   const [creatingSpace, setCreatingSpace] = useState(false);
+  const [joiningSpace, setJoiningSpace] = useState(false);
+  const joinSpaceTrigger = useRef<HTMLButtonElement>(null);
   const createSpaceTrigger = useRef<HTMLButtonElement>(null);
   const spaceDraft = useRef(false);
   const [spaceTodoBookmarks, setSpaceTodoBookmarks] = useState<Record<string, string>>({});
@@ -179,6 +198,13 @@ export function MainWindow() {
   const activeSpace = view === "spaces" && (spaceId
     ? spaces.find((space) => space.id === spaceId)
     : spaces[0]);
+  const activeSpaceId = activeSpace ? activeSpace.id : undefined;
+  const spaceBookmarkProjectId = spaceProjectId ?? (activeSpaceId
+    ? spaceProjectIndex[activeSpaceId]?.defaultProjectId ?? undefined : undefined);
+  const spaceTodoId = activeSpaceId
+    ? spaceTodoBookmarks[spaceBookmarkKey(activeSpaceId, spaceBookmarkProjectId)] ??
+      (!spaceProjectId ? spaceTodoBookmarks[spaceBookmarkKey(activeSpaceId)] : undefined) ?? ""
+    : "";
   const viewBeforeSettings = useRef<View>("needs_me");
   const [layout, setLayout] = useState<Layout>(() => readChoice(layoutStorageKey, ["list", "quadrant", "board"], "list"));
   const [sort, setSort] = useState<TodoSort>(() => readChoice(sortStorageKey, ["priority", "due", "recent"], "priority"));
@@ -201,6 +227,7 @@ export function MainWindow() {
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>(savedView?.workspaceTab ?? "todo");
   const [sessionMode, setSessionMode] = useState<"standalone" | "running">(savedView?.sessionMode ?? "standalone");
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
+  const [workerAgentId, setWorkerAgentId] = useState<string>();
   const [captureMode, setCaptureMode] = useState<"todo" | "capture" | null>(null);
   const [conversationSearch, setConversationSearch] = useState(false);
   const [messageTarget, setMessageTarget] = useState<MessageTarget & { request: number }>();
@@ -219,12 +246,24 @@ export function MainWindow() {
     return () => { current = false; };
   }, [connection, creatingSpace, rpc, spaceListRequest]);
 
+  useEffect(() => {
+    if (!activeSpaceId || connection !== "online") return;
+    let current = true;
+    void rpc<SpaceSnapshot & SpaceProjectIndex>("space.get", { spaceId: activeSpaceId }).then((snapshot) => {
+      if (!current) return;
+      const { projects } = snapshot;
+      const defaultProjectId = snapshot.defaultProjectId ?? projects?.[0]?.id;
+      setSpaceProjectIndex((index) => ({ ...index, [activeSpaceId]: { projects, defaultProjectId } }));
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [activeSpaceId, connection, rpc, spaceListRequest, spaceProjectId]);
+
   useLayoutEffect(() => {
     if (activeSpace && !spaceId) setSpaceId(activeSpace.id);
     if (!window.agenta?.remoteId || view === "settings") return;
     const selection = conversationSelection && "sessionId" in conversationSelection ? conversationSelection : null;
     const saved: RemoteView = {
-      view, spaceId: activeSpace ? activeSpace.id : spaceId, scope: selectedScope, filters, search, todoId: selectedTodoId, sessionId: selectedSessionId,
+      view, spaceId: activeSpaceId ?? spaceId, spaceProjectId, scope: selectedScope, filters, search, todoId: selectedTodoId, sessionId: selectedSessionId,
       linkedSessionId: selectedLinkedSessionId, approvalId: selectedApprovalId, workspaceTab, sessionMode,
       narrowDetail: showNarrowDetail,
       conversation: selection && { sessionId: selection.sessionId, scopeId: selection.scopeId, standalone: selection.standalone },
@@ -234,7 +273,7 @@ export function MainWindow() {
     } catch {
       // The current view remains mounted during reconnect.
     }
-  }, [view, activeSpace, spaceId, selectedScope, filters, search, selectedTodoId, selectedSessionId, selectedLinkedSessionId,
+  }, [view, activeSpace, activeSpaceId, spaceId, spaceProjectId, selectedScope, filters, search, selectedTodoId, selectedSessionId, selectedLinkedSessionId,
     selectedApprovalId, workspaceTab, sessionMode, showNarrowDetail, conversationSelection]);
 
   const { allTodos, archivedTodos, needsMeTodos, nextSteps, closureBlocks, activeSessions, standaloneApprovals, inboxCount } = useMemo(() => {
@@ -267,7 +306,19 @@ export function MainWindow() {
   const groupScope = selectedScope?.kind === "group"
     ? bootstrap?.groups.find((group) => group.id === selectedScope.id)
     : undefined;
-  const scope = workspaceScopeId || groupScope ? selectedScope : null;
+  const projectScope = selectedScope?.kind === "project" ? projects?.find((project) => project.id === selectedScope.id) : undefined;
+  const scope = workspaceScopeId || groupScope || projectScope ? selectedScope : null;
+
+  function matchesScope(todo: Todo, shortcut: TodoShortcut | null): boolean {
+    if (!shortcut) return true;
+    if (shortcut.kind === "project") return !!projects && todoProject(todo, projects)?.id === shortcut.id;
+    return shortcut.kind === "workspace" ? matchesWorkspace(todo, shortcut.id) : todo.groupId === shortcut.id;
+  }
+
+  function todoDestination(todo?: Todo): TodoShortcut | null {
+    const project = projects && (todo ? todoProject(todo, projects) : projects.find((entry) => entry.isDefault));
+    return project && (!project.archived || todo?.status !== "archived") ? { kind: "project", id: project.id } : null;
+  }
   const scopedFilters = {
     ...filters,
     workspaceId: workspaceScopeId ?? filters.workspaceId,
@@ -286,8 +337,10 @@ export function MainWindow() {
   const agendaBuckets = useMemo(() => upcomingView ? upcomingTodos(allTodos, bootstrap?.routines ?? [], agendaNow) : todayBuckets,
     [upcomingView, allTodos, bootstrap?.routines, agendaNow, todayBuckets]);
   const candidates = view === "needs_me" ? needsMeTodos : archiveView ? archivedTodos
-    : agendaView ? allTodos.filter((todo) => agendaBuckets.has(todo.id)) : allTodos;
-  const todos = todoView ? sortTodos(filterTodos(candidates, scopedFilters, search, agendaNow),
+    : agendaView ? allTodos.filter((todo) => agendaBuckets.has(todo.id))
+    : projectScope?.archived ? [...allTodos, ...archivedTodos] : allTodos;
+  const scopedCandidates = candidates.filter((todo) => matchesScope(todo, scope));
+  const todos = todoView ? sortTodos(filterTodos(scopedCandidates, scopedFilters, search, agendaNow),
     archiveView ? "recent" : agendaView || view === "needs_me" ? "priority" : sort, view === "needs_me") : [];
   if (agendaView) {
     todos.sort((a, b) => (agendaBuckets.get(a.id)?.at ?? Infinity) - (agendaBuckets.get(b.id)?.at ?? Infinity));
@@ -305,7 +358,7 @@ export function MainWindow() {
     : undefined;
   // A daemon restart can move a Todo out of its status-based list while its conversation is open.
   const remoteConversationTodo = window.agenta?.remoteId && todoView && selectedSessionId
-    ? allTodos.find((todo) => todo.id === selectedTodoId && activeSessions.some((session) =>
+    ? allTodos.find((todo) => todo.id === selectedTodoId && matchesScope(todo, scope) && activeSessions.some((session) =>
       session.id === selectedSessionId && session.todoId === todo.id))
     : undefined;
   const selectedTodo = todos.find((todo) => todo.id === selectedTodoId) ?? retainedTodo ??
@@ -363,19 +416,20 @@ export function MainWindow() {
   useDesktopNotifications(approvals, rpc);
 
   const handleTodoCreated = useEffectEvent((todoId: string) => {
-    if (navigate("all")) focusTodo(todoId, null);
+    const todo = allTodos.find((entry) => entry.id === todoId);
+    openTodoLocation(todoId, null, todo);
   });
   const handleOpenView = useEffectEvent((target: AgentaOpenTarget) => {
-    if (target.sessionId) {
+    if (target.view === "spaces") {
+      openCapturedSpaceTodo(target);
+    } else if (target.sessionId) {
       if (target.seq) {
         showMessage({ sessionId: target.sessionId, seq: target.seq });
         return;
       }
       const session = activeSessions.find((entry) => entry.id === target.sessionId);
       if (session?.todoId) {
-        if (navigate(archivedTodos.some((todo) => todo.id === session.todoId) ? "archive" : "all")) {
-          focusTodo(session.todoId, session.id);
-        }
+        openTodoLocation(session.todoId, session.id, bootstrap?.todos.find((todo) => todo.id === session.todoId));
       } else if (session && target.view === "needs_me") {
         if (navigate("needs_me")) setSelectedApprovalId(session.id);
       } else {
@@ -394,7 +448,7 @@ export function MainWindow() {
     searchField.current.select();
   });
   const openCaptureShortcut = useEffectEvent((event: KeyboardEvent) => {
-    if (window.agenta?.toggleCapture || captureMode || creatingSpace || view === "settings") return;
+    if (window.agenta?.toggleCapture || captureMode || creatingSpace || joiningSpace || projectDialog || view === "settings") return;
     event.preventDefault();
     openCapture();
   });
@@ -439,7 +493,7 @@ export function MainWindow() {
   const defaultGroup = bootstrap.groups.find((group) => group.id === workspaceScope?.defaultGroupId);
   const scopeTitle = workspaceScopeId === temporaryWorkspaceId
     ? t("临时工作区")
-    : workspaceScope?.name ?? groupScope?.name;
+    : projectScope ? projectName(projectScope, t("个人待办")) : workspaceScope?.name ?? groupScope?.name;
   const todoTitle = view === "needs_me" ? t("需要我") : todayView ? t("今日") : upcomingView ? t("接下来") :
     archiveView ? t("已归档 Todo") : scopeTitle ?? t("全部 Todo");
   const runningView = view === "sessions" && sessionMode === "running";
@@ -521,9 +575,10 @@ export function MainWindow() {
     if (view === "all" && scope?.kind === shortcut.kind && scope.id === shortcut.id) return;
     const result = browse("all", shortcut);
     if (!result || result.bookmarked) return;
-    const scopedTodos = allTodos.filter((todo) => shortcut.kind === "workspace"
-      ? matchesWorkspace(todo, shortcut.id)
-      : todo.groupId === shortcut.id);
+    const includeArchived = shortcut.kind === "project" && projects?.some((project) =>
+      project.id === shortcut.id && project.archived);
+    const scopedTodos = (includeArchived ? [...allTodos, ...archivedTodos] : allTodos)
+      .filter((todo) => matchesScope(todo, shortcut));
     setSelectedTodoId((current) => {
       if (scopedTodos.some((todo) => todo.id === current)) return current;
       return (scopedTodos.find((todo) => todo.status !== "done") ?? scopedTodos[0])?.id ?? null;
@@ -535,19 +590,33 @@ export function MainWindow() {
   }
 
   function selectSpaceTodo(id: string, todoId: string) {
-    setSpaceTodoBookmarks((current) => ({ ...current, [id]: todoId }));
+    const key = spaceBookmarkKey(id, spaceBookmarkProjectId);
+    setSpaceTodoBookmarks((current) => ({ ...current, [key]: todoId }));
   }
 
-  function openSpace(id: string, todoId?: string) {
-    if (view === "spaces" && activeSpace && activeSpace.id === id && todoId === undefined) return;
+  function openSpace(id: string, projectId?: string, todoId?: string) {
+    if (view === "spaces" && activeSpaceId === id && spaceProjectId === projectId && todoId === undefined) return;
     if (!navigate("spaces")) return;
+    spaceDraft.current = false;
     setSpaceId(id);
-    if (todoId !== undefined) selectSpaceTodo(id, todoId);
+    setSpaceProjectId(projectId);
+    if (todoId !== undefined) {
+      const key = spaceBookmarkKey(id, projectId ?? spaceProjectIndex[id]?.defaultProjectId ?? undefined);
+      setSpaceTodoBookmarks((current) => ({ ...current, [key]: todoId }));
+    }
+  }
+
+  function openCapturedSpaceTodo(target: AgentaSharedTodoTarget) {
+    setSpaceListRequest((current) => current + 1);
+    openSpace(target.spaceId, target.projectId, target.todoId);
+    toast(t("已保存到「{0} / {1}」。", target.spaceName, target.projectName), "success");
   }
 
   function openSpaceSession(id: string, origin: SpaceTodoLocation) {
     if (openStandaloneSessions(id)) {
-      setSessionSpaceOrigins((current) => ({ ...current, [id]: origin }));
+      setSessionSpaceOrigins((current) => ({
+        ...current, [id]: { ...origin, projectId: origin.projectId ?? spaceBookmarkProjectId },
+      }));
     }
   }
 
@@ -566,7 +635,13 @@ export function MainWindow() {
     if (!canLeaveSpace()) return;
     if (view !== "settings") viewBeforeSettings.current = view;
     if (tab) setSettingsTab(tab);
+    setWorkerAgentId(undefined);
     setView("settings");
+  }
+
+  function openAttentionWorker(agentId: string) {
+    openSettings("agents");
+    setWorkerAgentId(agentId);
   }
 
   function manageScope(kind: TodoShortcut["kind"]) {
@@ -599,9 +674,17 @@ export function MainWindow() {
     setConversationRequest((current) => current + 1);
   }
 
+  function openTodoLocation(todoId: string, sessionId: string | null, todo?: Todo) {
+    const destination = todoDestination(todo);
+    if (!navigate(todo?.status === "archived" ? "archive" : "all")) return false;
+    if (todo?.status !== "archived") setSelectedScope(destination);
+    focusTodo(todoId, sessionId);
+    return true;
+  }
+
   function openTodoFromConversation(todo: Todo, sessionId: string) {
-    const nextScope = workspaceScopeId && matchesWorkspace(todo, workspaceScopeId) ? scope : null;
-    navigate("all");
+    const nextScope = todoDestination(todo) ?? (workspaceScopeId && matchesScope(todo, scope) ? scope : null);
+    if (!navigate("all")) return;
     setSelectedScope(nextScope);
     setConversationSelection({ sessionId, scopeId: nextScope?.id, standalone: false });
     setSelectedLinkedSessionId(sessionId);
@@ -609,20 +692,17 @@ export function MainWindow() {
   }
 
   function openCreatedTodo(todo: Todo) {
-    if (!canLeaveSpace()) return;
     if (todo.status === "archived") {
-      navigate("archive");
-      focusTodo(todo.id, null);
+      openTodoLocation(todo.id, null, todo);
       return;
     }
-    setView("all");
+    const destination = todoDestination(todo) ?? (todoScopeView && matchesScope(todo, scope) ? scope : null);
+    if (view !== "all" || listKey(view, destination) !== listKey(view, scope)) {
+      if (!navigate("all")) return;
+      setSelectedScope(destination);
+    }
     setWorkspaceTab("todo");
     setSearch("");
-    if (!todoScopeView ||
-        (workspaceScopeId && !matchesWorkspace(todo, workspaceScopeId)) ||
-        (groupScope && todo.groupId !== groupScope.id)) {
-      setSelectedScope(null);
-    }
     setFilters(emptyTodoFilters);
     selectTodo(todo);
   }
@@ -645,8 +725,7 @@ export function MainWindow() {
     }
     const todo = bootstrap?.todos.find((entry) => entry.id === session.todoId);
     if (todo) {
-      if (!navigate(todo.status === "archived" ? "archive" : "all")) return;
-      focusTodo(todo.id, session.id);
+      if (!openTodoLocation(todo.id, session.id, todo)) return;
     } else if (!openStandaloneSessions(session.id)) {
       return;
     }
@@ -759,7 +838,7 @@ export function MainWindow() {
   const empty = <EmptyState icon="🗂" title={t(filtered ? "没有匹配的 Todo" :
     archiveView ? "还没有归档的 Todo" : todayView ? "今天没有安排、到期或跟进事项" :
     upcomingView ? "接下来没有安排、到期或跟进事项" :
-      view === "needs_me" && !firstTodo ? "暂时没有需要处理的事项" : "还没有 Todo")}
+      view === "needs_me" && !firstTodo ? "暂时没有需要处理的个人事项" : "还没有 Todo")}
     action={filtered ? <button type="button" className="ghost-button" onClick={() => {
       setFilters(emptyTodoFilters);
       setSearch("");
@@ -790,7 +869,7 @@ export function MainWindow() {
 
   return (
     <div className="app">
-      <div className="titlebar" inert={Boolean(captureMode || creatingSpace)}>
+      <div className="titlebar" inert={Boolean(captureMode || creatingSpace || joiningSpace || projectDialog)}>
         <span className="brand">Agenta</span>
         {view !== "settings" ? (
           <button className="titlebar-capture" type="button" aria-keyshortcuts="Alt+Space" onClick={openCapture}>
@@ -801,16 +880,27 @@ export function MainWindow() {
 
       <div className={`app-main${todoView || conversationView ? " todo-main" : view === "inbox" ? " inbox-main" : ""}`}
         data-agenda-panel={todoView || conversationView ? showNarrowDetail && detailOpen ? "detail" : "list" : undefined}
-        inert={Boolean(captureMode || creatingSpace)}>
+        inert={Boolean(captureMode || creatingSpace || joiningSpace || projectDialog)}>
         <Sidebar
           bootstrap={bootstrap}
           view={view}
           scope={scope}
           pins={pins}
+          projects={projects}
+          onNewProject={() => setProjectDialog("new")}
           spaces={spaces}
-          activeSpaceId={activeSpace ? activeSpace.id : undefined}
+          spaceProjects={Object.fromEntries(Object.entries(spaceProjectIndex).map(([id, entry]) =>
+            [id, entry.projects?.filter((project) => !project.archived) ?? []]))}
+          activeSpaceId={activeSpaceId}
+          activeSpaceProjectId={spaceProjectId}
           spaceListStatus={spaceListStatus}
-          onSpace={openSpace}
+          onSpace={(id) => openSpace(id)}
+          onSpaceProject={openSpace}
+          onJoinSpace={(trigger) => {
+            if (!canLeaveSpace()) return;
+            joinSpaceTrigger.current = trigger;
+            setJoiningSpace(true);
+          }}
           onNewSpace={(trigger) => {
             if (!canLeaveSpace()) return;
             createSpaceTrigger.current = trigger;
@@ -850,14 +940,15 @@ export function MainWindow() {
         />
 
         {view === "inbox" ? <InboxView onOpenTodo={openCreatedTodo} /> : null}
-        {view === "spaces" ? <SpacesView key={activeSpace ? activeSpace.id : spaceId}
+        {view === "spaces" ? <SpacesView key={activeSpaceId ?? spaceId}
           summary={activeSpace || undefined} listStatus={spaceListStatus} spaceId={spaceId}
-          todoId={activeSpace ? spaceTodoBookmarks[activeSpace.id] ?? "" : ""}
+          {...{ projectId: spaceProjectId, onSelectProject: openSpace }}
+          todoId={spaceTodoId}
           onSelectTodo={selectSpaceTodo}
           resultDraftForRun={spaceResultDraft}
           onDraftChange={setSpaceDraft} onOpenSession={openSpaceSession} /> : null}
         {view === "settings" ? (
-          settingsTab === "agents" ? <AgentsView onOpenSession={openStandaloneSessions} />
+          settingsTab === "agents" ? <AgentsView initialWorkerAgentId={workerAgentId} onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />
             : settingsTab === "workspaces" ? <WorkspacesView initialWorkspaceId={workspaceScope?.id} />
             : settingsTab === "routines" ? <RoutinesView onOpenTodo={openCreatedTodo} />
@@ -875,15 +966,21 @@ export function MainWindow() {
                       <span className="list-count">{t("{0} 项", conversationView ? conversationRows.length
                         : todos.length + pendingStandalone.length)}</span>
                     </div>
-                    {workspaceScope ? (
+                    {projectScope ? (
+                      <div className="list-context">
+                        <button type="button" className="list-context-link" onClick={() => setProjectDialog(projectScope)}>
+                          {t("项目设置")}
+                        </button>
+                      </div>
+                    ) : workspaceScope ? (
                       <div className="list-context">
                         <button className="list-context-link" onClick={() => manageScope("workspace")}>
-                          {defaultGroup ? t("默认小组 · ") + defaultGroup.name : t("设置默认小组")}
+                          {projects ? t("执行目录") : defaultGroup ? t("默认小组 · ") + defaultGroup.name : t("设置默认小组")}
                         </button>
                       </div>
                     ) : null}
                   </div>
-                  {!archiveView ? <button className="list-create-action" type="button" aria-haspopup={todoView ? "dialog" : undefined}
+                  {!archiveView && !projectScope?.archived ? <button className="list-create-action" type="button" aria-haspopup={todoView ? "dialog" : undefined}
                     onClick={() => todoView ? setCaptureMode("todo") : openNewConversation(workspaceView)}>
                     <ComposeIcon />
                     {t(todoView ? "新建 Todo" : "新对话")}
@@ -956,8 +1053,7 @@ export function MainWindow() {
                       bootstrap={bootstrap}
                       filters={filters}
                       scope={scope}
-                      candidates={scope ? candidates.filter((todo) => scope.kind === "workspace"
-                        ? matchesWorkspace(todo, scope.id) : todo.groupId === scope.id) : candidates}
+                      candidates={scopedCandidates}
                       showStatus={!archiveView}
                       showDue={!agendaView && !archiveView}
                       sort={view === "all" ? sort : undefined}
@@ -993,6 +1089,14 @@ export function MainWindow() {
                     heading={t("待批准的对话")}
                   />
                   {todos.length > 0 || pendingStandalone.length === 0 ? todoRows : null}
+                  <SpaceAttention spaces={spaces} onOpenTodo={openSpace} onOpenWorker={openAttentionWorker} />
+                </div>
+              ) : agendaView ? (
+                <div className="list-scroll">
+                  <SpaceAgenda key={view} spaces={spaces} spaceListStatus={spaceListStatus} now={agendaNow}
+                    upcoming={upcomingView} onOpenTodo={openSpace}
+                    onReloadSpaces={() => setSpaceListRequest((current) => current + 1)} />
+                  {todoRows}
                 </div>
               ) : todoRows}
             </section>
@@ -1014,6 +1118,7 @@ export function MainWindow() {
                 messageTarget={messageTarget}
                 onForkedConversation={openForkedConversation}
                 onOpenTodo={openLinkedTodo}
+                onOpenSharedCopy={openSpace}
               />
             ) : detailKey ? (
               <StandaloneChat
@@ -1023,7 +1128,7 @@ export function MainWindow() {
                 groupId={visibleDraft ? defaultGroup?.id : undefined}
                 onStarted={onConversationStarted}
                 onOpenTodo={openTodoFromConversation}
-                onReturnToSpaceTodo={spaceOrigin ? () => openSpace(spaceOrigin.spaceId, spaceOrigin.todoId) : undefined}
+                onReturnToSpaceTodo={spaceOrigin ? () => openSpace(spaceOrigin.spaceId, spaceOrigin.projectId, spaceOrigin.todoId) : undefined}
                 onProject={openSessionProject}
                 messageTarget={messageTarget}
                 onForkedConversation={openForkedConversation}
@@ -1043,6 +1148,25 @@ export function MainWindow() {
       {conversationSearch ? (
         <ConversationSearch sessions={activeSessions} close={() => setConversationSearch(false)} open={showMessage} />
       ) : null}
+      {projectDialog ? <PersonalProjectDialog
+        project={projectDialog === "new" ? undefined : projectDialog}
+        onClose={() => setProjectDialog(null)}
+        onSaved={(project) => {
+          setProjectDialog(null);
+          if (projectDialog === "new") openScope({ kind: "project", id: project.id });
+        }}
+      /> : null}
+      {joiningSpace ? <JoinSpaceDialog
+        returnFocus={joinSpaceTrigger} onClose={() => setJoiningSpace(false)}
+        join={(inviteUrl) => rpc<JoinSpaceResult>("space.join", { inviteUrl })}
+        onJoined={({ space, projectId }) => {
+          spaceDraft.current = false;
+          setJoiningSpace(false);
+          setSpaces((current) => [...current.filter((entry) => entry.id !== space.id), space]);
+          setSpaceListRequest((current) => current + 1);
+          openSpace(space.id, projectId);
+        }}
+      /> : null}
       {creatingSpace ? <CreateSpaceDialog returnFocus={createSpaceTrigger} onClose={() => setCreatingSpace(false)} onCreated={(summary) => {
         createSpaceTrigger.current = null;
         setSpaces((current) => [...current.filter((space) => space.id !== summary.id), summary]);
@@ -1066,11 +1190,14 @@ export function MainWindow() {
           >
             <QuickCapture
               mode={captureMode}
-              workspaceId={captureMode === "todo" && todoScopeView ? scopedFilters.workspaceId : undefined}
-              groupId={captureMode === "todo" && todoScopeView && !workspaceScopeId ? scopedFilters.groupId || undefined : undefined}
+              projectId={captureMode === "todo" ? projectScope?.id : undefined}
+              workspaceId={captureMode === "todo" && todoScopeView && !projectScope ? scopedFilters.workspaceId : undefined}
+              groupId={captureMode === "todo" && todoScopeView && !workspaceScopeId && !projectScope
+                ? scopedFilters.groupId || undefined : undefined}
               onClose={() => setCaptureMode(null)}
               onCreated={openCreatedTodo}
               onOpenSessions={openStandaloneSessions}
+              onOpenSharedTodo={openCapturedSpaceTodo}
             />
           </ResizableDialog>
         </div>

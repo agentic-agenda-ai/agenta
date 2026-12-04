@@ -85,8 +85,19 @@ pub async fn enqueue_on(
     kind: &str,
     payload: &Value,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO event_queue(key,target,kind,payload,queued_at) VALUES(?,?,?,?,?) ON CONFLICT(key) DO NOTHING")
-        .bind(key).bind(target).bind(kind).bind(payload.to_string()).bind(Utc::now().timestamp_millis())
+    enqueue_at_on(conn, key, target, kind, payload, DateTime::UNIX_EPOCH).await
+}
+
+pub(crate) async fn enqueue_at_on(
+    conn: &mut SqliteConnection,
+    key: &str,
+    target: &str,
+    kind: &str,
+    payload: &Value,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query("INSERT INTO event_queue(key,target,kind,payload,queued_at,available_at) VALUES(?,?,?,?,?,?) ON CONFLICT(key) DO NOTHING")
+        .bind(key).bind(target).bind(kind).bind(payload.to_string()).bind(Utc::now().timestamp_millis()).bind(at.timestamp_millis())
         .execute(conn).await?;
     Ok(())
 }
@@ -213,7 +224,25 @@ pub async fn defer_with_reason(
     error: Option<&str>,
     waiting: Option<&str>,
 ) -> Result<()> {
-    sqlx::query(
+    defer_on(
+        &mut *store.pool().acquire().await?,
+        event,
+        until,
+        error,
+        waiting,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn defer_on(
+    conn: &mut SqliteConnection,
+    event: &Event,
+    until: DateTime<Utc>,
+    error: Option<&str>,
+    waiting: Option<&str>,
+) -> Result<bool> {
+    let result = sqlx::query(
         "UPDATE event_queue SET state='ready', lease=NULL, lease_until=NULL, available_at=?,
         attempts=attempts+?, error=?, wait_reason=? WHERE key=? AND state='leased' AND lease=?",
     )
@@ -223,9 +252,9 @@ pub async fn defer_with_reason(
     .bind(waiting)
     .bind(&event.key)
     .bind(&event.lease)
-    .execute(store.pool())
+    .execute(conn)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 pub async fn finish_on(

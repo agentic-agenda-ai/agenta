@@ -424,7 +424,7 @@ async fn enqueue_occurrence(
                     .and_then(|workspace| workspace.default_group_id),
                 None => None,
             };
-            let todo = crate::service::build_todo(
+            let mut todo = crate::service::build_todo(
                 CreateTodoParams {
                     title: routine.title.clone(),
                     description: Some(routine.prompt.clone()),
@@ -444,6 +444,7 @@ async fn enqueue_occurrence(
                     .or(settings.default_group_id.as_deref()),
                 settings.default_agent_id.as_deref(),
             )?;
+            crate::projects::assign_legacy_on(conn, &mut todo).await?;
             Store::save_todo_on(conn, &todo).await?;
             (todo.id.clone(), Some(todo))
         }

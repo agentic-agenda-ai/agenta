@@ -14,6 +14,8 @@ struct Binding<'a> {
     bot_open_id: &'a str,
     route: &'a agenta_protocol::BotRoute,
     group_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a agenta_protocol::LarkProjectTarget>,
 }
 
 impl<'a> Binding<'a> {
@@ -30,6 +32,7 @@ impl<'a> Binding<'a> {
             bot_open_id: &trigger.bot_open_id,
             route: &bot.route_to,
             group_id: bot.group_id.as_deref(),
+            project: trigger.project.as_ref(),
         })
     }
 }

@@ -719,6 +719,7 @@ mod tests {
             bot_open_id: "ou_bot".into(),
             allow_owner_mention: false,
             auto_reply_result: false,
+            project: None,
         };
         let compact = r#"{"message_id":"om_reply","chat_type":"group","chat_id":"oc_1","thread_id":"omt_topic","root_id":"om_root","reply_to":"om_parent","sender_type":"user","sender_id":"ou_1","message_type":"text","content":" @Test Bot /do 检查\n保留正文 @同事","mentions":[{"key":"@_user_1","id":"ou_bot","name":"Test Bot"},{"key":"@_user_2","id":"ou_other","name":"同事"}]}"#;
         let native = r#"{"schema":"2.0","event":{"sender":{"sender_type":"user","sender_id":{"open_id":"ou_1"}},"message":{"message_id":"om_reply","chat_type":"group","chat_id":"oc_1","thread_id":"omt_topic","root_id":"om_root","parent_id":"om_parent","message_type":"text","content":"{\"text\":\"@_user_1 /todo 检查 @_user_2\"}","mentions":[{"key":"@_user_1","id":{"open_id":"ou_bot","user_id":"unrelated"},"name":"Test Bot"},{"key":"@_user_2","id":{"open_id":"ou_other"},"name":"同事"}]}}}"#;

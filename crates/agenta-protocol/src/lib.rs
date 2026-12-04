@@ -11,8 +11,12 @@ use ts_rs::TS;
 
 mod collaboration;
 pub use collaboration::*;
+mod projects;
+pub use projects::*;
 mod spaces;
 pub use spaces::*;
+mod todo_copies;
+pub use todo_copies::*;
 
 pub type Id = String;
 
@@ -219,6 +223,40 @@ pub struct LarkGroupTrigger {
     pub allow_owner_mention: bool,
     #[serde(default)]
     pub auto_reply_result: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project: Option<LarkProjectTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LarkProjectTarget {
+    pub project_id: Id,
+    #[ts(optional = nullable)]
+    pub space_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub topic_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub agent_id: Option<Id>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LarkProjectOption {
+    pub project_id: Id,
+    pub space_id: Option<Id>,
+    pub name: String,
+    pub agents: Vec<LarkProjectAgentOption>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LarkProjectAgentOption {
+    pub id: Id,
+    pub name: String,
 }
 
 #[cfg(test)]
@@ -632,6 +670,9 @@ pub struct ReportProgressParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct Todo {
     pub id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project_id: Option<Id>,
     pub title: String,
     pub description: String,
     pub done_when: String,
@@ -675,6 +716,7 @@ impl Todo {
         let timestamp = now();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            project_id: None,
             title: title.into(),
             description: String::new(),
             done_when: String::new(),
@@ -1637,6 +1679,9 @@ pub struct Bootstrap {
     pub memberships: Vec<Membership>,
     pub router: Option<RouterRole>,
     pub workspaces: Vec<Workspace>,
+    #[serde(default)]
+    #[ts(as = "Option<Vec<Project>>", optional)]
+    pub projects: Vec<Project>,
     pub todos: Vec<Todo>,
     pub sessions: Vec<Session>,
     pub inbox: Vec<InboxItem>,
@@ -1759,6 +1804,9 @@ pub struct SpaceWorkerRun {
     pub session_id: Option<Id>,
     pub problem: Option<String>,
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub followup_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1778,6 +1826,9 @@ pub enum SpaceWorkerConnectionStatus {
 pub struct SpaceWorkerConnection {
     pub id: Id,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<Id>,
     pub agent_id: Id,
     pub runtime: RuntimeKind,
     pub workspace_path: Option<String>,
@@ -1790,6 +1841,9 @@ pub struct SpaceWorkerConnection {
 #[ts(export, rename_all = "camelCase")]
 pub struct SpaceWorkerConnectParams {
     pub invite_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<Id>,
     pub agent_id: Id,
     // An explicit null chooses an isolated scratch directory.
     pub workspace_id: Option<Id>,
@@ -1802,6 +1856,9 @@ pub struct SpaceWorkerRespondParams {
     pub connection_id: Id,
     pub run_id: Id,
     pub accept: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start_fresh: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, TS)]
@@ -1839,6 +1896,9 @@ pub struct CreateTodoParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub request_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project_id: Option<Id>,
     pub title: String,
     pub description: Option<String>,
     pub done_when: Option<String>,
@@ -1878,6 +1938,9 @@ pub struct CreateTodoFromSessionParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct UpdateTodoParams {
     pub id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project_id: Option<Id>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub done_when: Option<String>,

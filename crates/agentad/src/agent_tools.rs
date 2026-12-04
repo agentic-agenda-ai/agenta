@@ -381,10 +381,12 @@ pub(crate) async fn create_todo(
         &state.store,
         CreateTodoParams {
             title: title.to_string(),
+            project_id: parent.project_id.clone(),
             description: params.detail,
             due_at: params.due_at,
             group_id: parent.group_id.clone(),
             workspace_ids: Some(parent.workspace_ids.clone()),
+            temporary_workspace: Some(parent.temporary_workspace),
             source: Some(SourceRef {
                 kind: SourceKind::Agent,
                 label: "Agent 创建".into(),
@@ -817,18 +819,21 @@ pub(crate) async fn delegate(
             }
             vec![id]
         }
-        None => parent
-            .workspace_ids
-            .iter()
-            .filter(|id| group.allows_workspace(id))
-            .cloned()
-            .collect(),
+        None => {
+            let workspaces = if parent.workspace_ids.is_empty() {
+                scope.session.workspace_id.as_slice()
+            } else {
+                &parent.workspace_ids
+            };
+            workspaces.iter().filter(|id| group.allows_workspace(id)).cloned().collect()
+        }
     };
     let temporary_workspace = workspace_ids.is_empty();
     let child = service::create_todo(
         &state.store,
         agenta_protocol::CreateTodoParams {
             title: title.clone(),
+            project_id: parent.project_id.clone(),
             description: Some(prompt.to_string()),
             status: Some(TodoStatus::InProgress),
             group_id: Some(group.id.clone()),

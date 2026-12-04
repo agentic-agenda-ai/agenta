@@ -7,7 +7,15 @@ interface AgentaBadges {
   approvals: Array<{ id: string; sessionId: string; title: string }>;
 }
 
-type AgentaOpenTarget = {
+type AgentaSharedTodoTarget = {
+  spaceId: string;
+  projectId: string;
+  todoId: string;
+  spaceName: string;
+  projectName: string;
+};
+
+type AgentaOpenTarget = { view: "spaces" } & AgentaSharedTodoTarget | {
   view: "needs_me" | "inbox" | "sessions";
   sessionId?: string;
   seq?: number;
@@ -37,6 +45,7 @@ interface AgentaBridge {
   toggleCapture(): void;
   isCaptureVisible(): Promise<boolean>;
   notifyCreated(todoId: string): void;
+  openSharedTodo(target: AgentaSharedTodoTarget): void;
   onTodoCreated(callback: (todoId: string) => void): () => void;
   focusMain(): void;
   updateBadges(badges: AgentaBadges): void;

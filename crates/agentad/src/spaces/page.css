@@ -119,3 +119,8 @@ dd { margin: .18em 0 .75em; white-space: pre-wrap; }
   #detail { border-top: 1px solid var(--border); padding-inline-start: 0; }
   #identity { flex-basis: 100%; }
 }
+
+#project-field { display: flex; align-items: center; gap: 8px; }
+#member-invite-form { margin: 0 0 12px; }
+#member-invite-scope, #dispatch-help { color: var(--muted); }
+#child-todos { padding: 0; margin: 0; display: flex; flex-wrap: wrap; list-style: none; }

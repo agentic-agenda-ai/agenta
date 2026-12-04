@@ -1,11 +1,11 @@
 pub(crate) mod lark_topics;
 
 use crate::state::{find_lark_cli, AppState};
-use agenta_core::{automation, input_commands, service, Store};
+use agenta_core::{automation, input_commands, service, source_projects, Store};
 use agenta_orch::Router;
 use agenta_protocol::{
-    BotRoute, CreateTodoParams, InboxItem, InboxStatus, InputCommandAction, Priority, Quadrant,
-    ServerEvent, SourceInfo, SourceKind, SourceRef, Todo, TodoStatus,
+    Agent, BotBinding, BotRoute, CreateTodoParams, InboxItem, InboxStatus, InputCommandAction,
+    Priority, Quadrant, ServerEvent, SourceInfo, SourceKind, SourceRef, Todo, TodoStatus,
 };
 use agenta_source::{lark, PendingSourceEvent, SourceEvent};
 use anyhow::{Context, Result};
@@ -27,16 +27,28 @@ fn source_address(event: &SourceEvent) -> (String, String) {
     (key, target)
 }
 
-async fn enqueue_event(store: &Store, event: &SourceEvent) -> Result<()> {
+fn project_scope(bot: Option<&BotBinding>) -> Value {
+    bot.and_then(|bot| {
+        let target = bot.group_trigger.as_ref()?.project.as_ref()?;
+        Some(json!([target, bot.route_to, bot.group_id]))
+    })
+    .unwrap_or(Value::Null)
+}
+
+pub(crate) async fn enqueue_event(store: &Store, event: &SourceEvent) -> Result<()> {
     let (key, target) = source_address(event);
-    automation::enqueue(
-        store,
-        &key,
-        &target,
-        "source",
-        &serde_json::to_value(event)?,
-    )
-    .await
+    let mut payload = serde_json::to_value(event)?;
+    if event.source == SourceKind::Lark && event.chat_type.as_deref() == Some("group") {
+        let agent = match event.bot_agent_id.as_deref() {
+            Some(id) => store.get_agent(id).await?,
+            None => None,
+        };
+        let scope = project_scope(agent.as_ref().and_then(|agent| agent.bot.as_ref()));
+        if !scope.is_null() {
+            payload["projectScope"] = scope;
+        }
+    }
+    automation::enqueue(store, &key, &target, "source", &payload).await
 }
 
 pub async fn persist_events(store: Store, mut rx: mpsc::UnboundedReceiver<PendingSourceEvent>) {
@@ -49,8 +61,26 @@ pub async fn persist_events(store: Store, mut rx: mpsc::UnboundedReceiver<Pendin
     }
 }
 
-pub async fn deliver(state: &AppState, event: SourceEvent) -> Result<()> {
-    match ingest(&state.store, &state.home, event, Some(&state.runtime_manager)).await? {
+pub(crate) async fn deliver_persisted(state: &AppState, payload: Value) -> Result<()> {
+    let scope = payload.get("projectScope").cloned().unwrap_or(Value::Null);
+    deliver_inner(state, serde_json::from_value(payload)?, Some(&scope)).await
+}
+
+#[cfg(test)]
+pub(crate) async fn deliver(state: &AppState, event: SourceEvent) -> Result<()> {
+    deliver_inner(state, event, None).await
+}
+
+async fn deliver_inner(state: &AppState, event: SourceEvent, scope: Option<&Value>) -> Result<()> {
+    match ingest(
+        &state.store,
+        &state.home,
+        event,
+        Some(&state.runtime_manager),
+        scope,
+    )
+    .await?
+    {
         IngestOutcome::Todo(todo) => state.broadcast(ServerEvent::TodoUpserted { todo }),
         IngestOutcome::Inbox(item) => state.broadcast(ServerEvent::InboxUpserted { item }),
         IngestOutcome::Topic(effect) => effect.apply(state).await,
@@ -84,7 +114,7 @@ pub async fn consume_status(state: AppState, mut rx: mpsc::UnboundedReceiver<Sou
 
 #[cfg(test)]
 async fn ingest_into(store: &Store, home: &Path, event: SourceEvent) -> Result<IngestOutcome> {
-    ingest(store, home, event, None).await
+    ingest(store, home, event, None, None).await
 }
 
 async fn ingest(
@@ -92,6 +122,7 @@ async fn ingest(
     home: &Path,
     mut event: SourceEvent,
     runtime: Option<&agenta_runtime::RuntimeManager>,
+    queued_scope: Option<&Value>,
 ) -> Result<IngestOutcome> {
     let agents = store.list_agents().await?;
     let groups = store.list_groups().await?;
@@ -148,11 +179,26 @@ async fn ingest(
     };
     let (key, target) = source_address(&event);
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(message) = &topic {
-        if !message.still_bound(&mut tx).await? {
+    let current_agent = if let Some(message) = &topic {
+        if !message.in_scope() {
             return Ok(IngestOutcome::Ignored);
         }
-    }
+        let Some(agent) = message.current_agent(&mut tx).await? else {
+            return Ok(IngestOutcome::Ignored);
+        };
+        Some(agent)
+    } else {
+        None
+    };
+    let owner_bot = current_agent
+        .as_ref()
+        .map(|agent| {
+            (
+                agent,
+                agent.bot.as_ref().expect("authenticated group binding"),
+            )
+        })
+        .or(owner_bot);
     // The receipt survives edits or deletion of the Todo between commit and
     // queue acknowledgement. All effects below roll back with this receipt.
     if !insert_receipt(&mut tx, &key).await? || already_ingested(&mut tx, &event, &target).await? {
@@ -174,7 +220,10 @@ async fn ingest(
                 .is_some_and(|ids| ids.contains(&command.id));
             Some((command.action, content, disabled))
         });
-    if let Some(message) = &topic {
+    let scope_changed = event.source == SourceKind::Lark
+        && event.chat_type.as_deref() == Some("group")
+        && queued_scope.is_some_and(|scope| *scope != project_scope(owner_bot.map(|(_, bot)| bot)));
+    if let Some(message) = topic.as_ref().filter(|_| !scope_changed) {
         if let Some(effect) = message
             .handle(&mut tx, store, runtime, &event, &key, &target, explicit)
             .await?
@@ -183,20 +232,28 @@ async fn ingest(
             return Ok(IngestOutcome::Topic(effect));
         }
     }
-    let invocation = explicit.or_else(|| {
-        (group_trigger.is_some() && !unknown_group_command).then_some((
-            InputCommandAction::Start,
-            event.body.as_str(),
-            false,
-        ))
-    });
-    let command_inbox_reason = match invocation {
+    let bound_project = topic
+        .as_ref()
+        .and_then(|message| message.binding.project.as_ref());
+    let invocation =
+        explicit.or_else(|| {
+            (group_trigger.is_some() && bound_project.is_none() && !unknown_group_command)
+                .then_some((InputCommandAction::Start, event.body.as_str(), false))
+        });
+    let mut command_inbox_reason = match invocation {
         Some((_, _, true)) => Some("此 Bot 已关闭这条指令"),
         Some((_, "", false)) => Some("指令缺少任务内容"),
         Some((InputCommandAction::Inbox, _, false)) => Some("按指令放入收件箱"),
         None if unknown_group_command => Some("无法识别这条指令"),
+        None if bound_project.is_some() => Some("请用 /todo 记录或 /do 请求开工"),
         _ => None,
     };
+    if scope_changed {
+        if current_agent.is_none() {
+            return Ok(IngestOutcome::Ignored);
+        }
+        command_inbox_reason = Some("消息排队后飞书项目绑定已变更，请确认归属");
+    }
     let task = invocation.filter(|_| command_inbox_reason.is_none());
     let start = task.is_some_and(|(action, _, _)| action == InputCommandAction::Start);
     let record = task.is_some_and(|(action, _, _)| action == InputCommandAction::Todo);
@@ -217,6 +274,20 @@ async fn ingest(
                 .map(str::trim)
         })
     });
+    if let (Some(message), Some((agent, _)), Some(content)) = (&topic, owner_bot, explicit_task) {
+        if bound_project.is_some() {
+            if requested_workspace.is_some() {
+                command_inbox_reason = Some("已绑定项目，请移除消息中的工作区选择");
+            } else if let Some(outcome) =
+                capture_project(&mut tx, message, agent, &key, &source, content, start).await?
+            {
+                tx.commit().await?;
+                return Ok(outcome);
+            } else {
+                command_inbox_reason = Some("绑定的项目或执行目标不可用，请核对飞书 Bot 设置");
+            }
+        }
+    }
     let mut matches = workspaces
         .iter()
         .filter(|workspace| requested_workspace.is_some_and(|name| workspace.name == name));
@@ -282,7 +353,9 @@ async fn ingest(
     };
     if let Some((assignee, group_id)) = assignment
         .or_else(|| record.then_some((None, None)))
-        .filter(|_| requested_workspace.is_none() || named_workspace.is_some())
+        .filter(|_| {
+            bound_project.is_none() && (requested_workspace.is_none() || named_workspace.is_some())
+        })
     {
         let content = explicit_task.unwrap_or(&event.body);
         let status = if record && assignee.is_none() && group_id.is_none() {
@@ -290,7 +363,7 @@ async fn ingest(
         } else {
             TodoStatus::Ready
         };
-        let todo = service::build_todo(
+        let mut todo = service::build_todo(
             CreateTodoParams {
                 title: if start || record {
                     content
@@ -325,9 +398,10 @@ async fn ingest(
             None,
             None,
         )?;
+        agenta_core::projects::assign_legacy_on(&mut tx, &mut todo).await?;
         Store::save_todo_on(&mut tx, &todo).await?;
         if let Some(message) = &topic {
-            message.bind_todo(&mut tx, &todo, start).await?;
+            message.bind_todo(&mut tx, &todo.id, start).await?;
             let receipt = if start { "已接单，已排队启动" } else { "已保存" };
             message
                 .reply(
@@ -366,6 +440,9 @@ async fn ingest(
         tx.commit().await?;
         return Ok(IngestOutcome::Todo(todo));
     }
+    if bound_project.is_some() || scope_changed {
+        suggestion.group_id = None;
+    }
     if let Some(reason) = command_inbox_reason {
         suggestion.reason = reason.to_string();
     } else if requested_workspace.is_some() && named_workspace.is_none() {
@@ -398,7 +475,7 @@ async fn ingest(
         archived: false,
         suggestion: Some(suggestion),
         todo_id: None,
-        workspace_id,
+        workspace_id: workspace_id.filter(|_| bound_project.is_none() && !scope_changed),
     };
     Store::save_inbox_on(&mut tx, &item).await?;
     if let Some(message) = &topic {
@@ -413,6 +490,113 @@ async fn ingest(
     }
     tx.commit().await?;
     Ok(IngestOutcome::Inbox(item))
+}
+
+async fn capture_project(
+    conn: &mut SqliteConnection,
+    message: &lark_topics::Message<'_>,
+    agent: &Agent,
+    key: &str,
+    source: &SourceRef,
+    content: &str,
+    start: bool,
+) -> Result<Option<IngestOutcome>> {
+    let Some(target) = message.binding.project.as_ref() else {
+        return Ok(None);
+    };
+    let title: String = content
+        .lines()
+        .next()
+        .unwrap_or(content)
+        .chars()
+        .take(80)
+        .collect();
+    if target.space_id.is_some() {
+        let Some(capture) =
+            source_projects::capture_shared(conn, target, &title, content, start).await?
+        else {
+            return Ok(None);
+        };
+        message.bind_todo(conn, &capture.todo_id, start).await?;
+        let status = if capture.dispatched {
+            "已派工，待接单"
+        } else if start {
+            "已保存为待安排 · 当前未选择可用的项目 Agent"
+        } else {
+            "已保存为待安排"
+        };
+        message
+            .reply(
+                conn,
+                key,
+                &format!(
+                    "{status} ·「{title}」\nAgenta → 协作空间 · Todo ID {}",
+                    capture.todo_id
+                ),
+            )
+            .await?;
+        return Ok(Some(IngestOutcome::Topic(lark_topics::Effect::Reply)));
+    }
+
+    let bot = agent.bot.as_ref().context("认证的 Bot 绑定不存在")?;
+    let Some(destination) = source_projects::resolve_personal(
+        conn,
+        target,
+        &agent.id,
+        bot.route_to,
+        bot.group_id.as_deref(),
+        start,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let todo = service::build_todo(
+        CreateTodoParams {
+            title,
+            description: Some(content.to_owned()),
+            project_id: Some(target.project_id.clone()),
+            source: Some(source.clone()),
+            status: Some(if start {
+                TodoStatus::Ready
+            } else {
+                TodoStatus::Unscheduled
+            }),
+            group_id: destination.group_id,
+            assignee_agent_id: destination.agent_id,
+            temporary_workspace: Some(destination.workspace_id.is_none()),
+            workspace_ids: destination.workspace_id.map(|id| vec![id]),
+            ..Default::default()
+        },
+        None,
+        None,
+    )?;
+    Store::save_todo_on(conn, &todo).await?;
+    message.bind_todo(conn, &todo.id, start).await?;
+    if start {
+        agenta_core::lark_results::record_start_on(conn, &todo.id, &agent.id, bot, message.id)
+            .await?;
+        automation::enqueue_on(
+            conn, &format!("start:{key}"), &format!("todo:{}", todo.id), "start",
+            &json!({"todoId": todo.id, "larkProjectBinding": message.binding, "ownerMention": !message.bot_mention}),
+        ).await?;
+    }
+    let receipt = if start {
+        "已接单，已排队启动"
+    } else {
+        "已保存为待安排"
+    };
+    message
+        .reply(
+            conn,
+            key,
+            &format!(
+                "{receipt} ·「{}」\nAgenta → 个人空间 · Todo ID {}",
+                todo.title, todo.id
+            ),
+        )
+        .await?;
+    Ok(Some(IngestOutcome::Todo(todo)))
 }
 
 async fn insert_receipt(conn: &mut SqliteConnection, key: &str) -> Result<bool> {
@@ -676,6 +860,7 @@ mod tests {
             bot_open_id: "ou_bot".into(),
             allow_owner_mention,
             auto_reply_result: false,
+            project: None,
         });
         store.save_agent(&agent).await.unwrap();
     }
@@ -773,6 +958,8 @@ mod tests {
             assert_start(&store, &todo, true).await;
             assert_eq!(todo.title, "检查构建结果");
             assert_eq!(todo.workspace_ids, expected_workspaces);
+            let project_id = todo.project_id.as_deref().unwrap();
+            assert!(store.get_project(project_id).await.unwrap().is_some());
         }
         tokio::fs::remove_dir_all(root).await.ok();
     }

@@ -25,10 +25,19 @@
     <section id="board" hidden>
       <div class="actions board-actions">
         <span id="identity"></span>
+        <label id="project-field" hidden><span data-text="project"></span><select id="project"></select></label>
+        <button class="quiet" id="project-history" type="button" aria-pressed="false" data-text="project-history" hidden></button>
+        <button class="quiet" id="member-invite-toggle" type="button" data-text="member-invite" hidden></button>
         <button class="quiet" id="agent-invite" type="button" data-text="agent-invite"></button>
         <button class="quiet" id="agent-recopy" type="button" data-text="agent-recopy" hidden></button>
         <button class="quiet" id="refresh" type="button" data-text="refresh"></button>
       </div>
+      <form id="member-invite-form" class="actions" hidden>
+        <label><span data-text="member-name"></span><input name="name" required></label>
+        <button type="submit" id="invite-member" data-text="copy-member-invite"></button>
+        <button type="button" id="member-recopy" data-text="agent-recopy" hidden></button>
+        <p id="member-invite-scope"></p>
+      </form>
       <p id="my-agents" hidden></p>
       <div class="board">
         <nav id="todo-nav" aria-labelledby="todo-list-heading">
@@ -50,11 +59,17 @@
             <span id="todo-status" class="chip"></span>
           </div>
           <p id="submitted-by" hidden></p>
+          <div class="actions" id="todo-links" hidden>
+            <button id="parent-todo" type="button" hidden></button>
+            <button id="new-child" type="button" data-text="new-child" hidden></button>
+            <ul id="child-todos" hidden></ul>
+          </div>
           <div id="version-notice" class="version-notice" hidden>
             <span role="status" data-text="new-version"></span>
             <button id="load-version" type="button" data-text="load-version"></button>
           </div>
           <ul id="runs" aria-label="Agent"></ul>
+          <button id="withdraw" type="button" data-text="withdraw" hidden></button>
           <form id="todo-form" hidden>
             <fieldset id="todo-fields">
               <label><span data-text="title"></span><input name="title" required></label>
@@ -67,6 +82,7 @@
                 <button id="cancel" type="button" data-text="cancel"></button>
                 <button id="start" type="button" data-text="start" hidden></button>
                 <button id="submit-review" type="button" data-text="submit-review" hidden></button>
+                <button id="finish" type="button" data-text="finish" hidden></button>
               </div>
             </fieldset>
           </form>
@@ -74,10 +90,11 @@
             <fieldset id="dispatch-fields">
               <h3 data-text="dispatch-heading"></h3>
               <div class="actions">
-                <label><span data-text="group"></span><select id="dispatch-group"></select></label>
+                <label id="dispatch-group-field"><span data-text="group"></span><select id="dispatch-group"></select></label>
                 <label><span>Agent</span><select id="dispatch-agent"></select></label>
                 <button id="send" type="submit" data-text="dispatch"></button>
               </div>
+              <p id="dispatch-help" role="status" hidden></p>
             </fieldset>
           </form>
           <dl id="todo-summary" hidden>
@@ -89,7 +106,11 @@
             <div id="result-area"><dt data-text="result"></dt><dd id="result"></dd></div>
             <div id="feedback-area"><dt data-text="feedback"></dt><dd id="previous-feedback"></dd></div>
           </dl>
-          <p id="own-submission" data-text="own-submission" hidden></p>
+          <p id="own-submission" hidden></p>
+          <form id="reviewer-recovery" class="actions" hidden>
+            <select id="reviewer-picker" aria-label="负责人"></select>
+            <button type="submit" id="recover-reviewer"></button>
+          </form>
           <form id="review" hidden>
             <fieldset id="review-fields">
               <label><span data-text="feedback"></span><textarea id="feedback" rows="2"></textarea></label>

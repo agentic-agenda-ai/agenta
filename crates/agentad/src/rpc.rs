@@ -64,6 +64,8 @@ async fn dispatch_inner(
     let _session_update = match method {
         "app.reset"
         | "app.completeOnboarding"
+        | "project.create"
+        | "project.update"
         | "todo.update"
         | "background.setPaused"
         | "background.retry"
@@ -100,6 +102,7 @@ async fn dispatch_inner(
         | "session.queueResume"
         | "workspace.remove"
         | "agent.delete"
+        | "agent.updateBot"
         | "group.create"
         | "group.update"
         | "group.addMember"
@@ -162,6 +165,7 @@ async fn dispatch_inner(
             }
             state.runtime_manager.stop_all().await;
             crate::space_worker::clear(state).await.map_err(internal)?;
+            crate::spaces::memberships::clear(state).await.map_err(internal)?;
             state.store.clear_all().await.map_err(internal)?;
             state.refresh_sources().await.map_err(internal)?;
             let bootstrap = state.bootstrap().await.map_err(internal)?;
@@ -360,28 +364,35 @@ async fn dispatch_inner(
                 if let Some(todo) = replay_create::<Todo>(state, "todo", &request).await? {
                     return to_value(todo);
                 }
-                let todo = service::prepare_todo(&state.store, params)
+                match service::create_todo_once(&state.store, params, Some(&request))
                     .await
-                    .map_err(internal)?;
-                if !state.store.save_created_todo(Some(&request), &todo).await.map_err(internal)? {
-                    return to_value(created_object::<Todo>(state, "todo", &request).await?);
+                    .map_err(internal)?
+                {
+                    Some(todo) => todo,
+                    None => return to_value(created_object::<Todo>(state, "todo", &request).await?),
                 }
-                todo
             } else {
                 service::create_todo(&state.store, params).await.map_err(internal)?
             };
             state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
             to_value(todo)
         }
+        "todo.listCopies" => {
+            let params: crate::todo_copies::ListParams = parse(params)?;
+            crate::todo_copies::list(state, &params.todo_id).await
+        }
+        "todo.publishCopy" => crate::todo_copies::publish(state, parse(params)?).await,
         "todo.createFromSession" => {
             let params: CreateTodoFromSessionParams = parse(params)?;
             to_value(crate::agent_tools::create_todo(state, params).await?)
         }
-        "space.list" | "space.create" | "space.get" | "space.invite"
+        "space.list" | "space.create" | "space.join" | "space.get" | "space.invite"
+        | "space.projectCreate" | "space.projectUpdate"
         | "space.memberRevoke" | "space.todoCreate" | "space.todoUpdate" | "space.todoReview"
         | "space.groupCreate" | "space.groupSetAgents" | "space.agentInvite"
-        | "space.agentRevoke" | "space.todoDispatch" => {
-            crate::spaces::owner(state, method, params).await
+        | "space.agentRevoke" | "space.todoDispatch" | "space.todoScheduleFollowup"
+        | "space.todoCancelFollowup" => {
+            crate::spaces::desktop(state, method, params).await
         }
         "todo.update" => {
             let params: UpdateTodoParams = parse(params)?;
@@ -988,6 +999,19 @@ async fn dispatch_inner(
             .await;
             to_value(session)
         }
+        "project.list" => to_value(state.store.list_projects().await.map_err(internal)?),
+        "project.create" | "project.update" => {
+            let project = if method == "project.create" {
+                agenta_core::projects::create(&state.store, parse(params)?).await
+            } else {
+                agenta_core::projects::update(&state.store, parse(params)?).await
+            }
+            .map_err(invalid_params)?;
+            state.broadcast(ServerEvent::Bootstrap {
+                bootstrap: state.bootstrap().await.map_err(internal)?,
+            });
+            to_value(project)
+        }
         "workspace.list" => {
             let workspaces = state.store.list_workspaces().await.map_err(internal)?;
             to_value(workspaces)
@@ -1566,6 +1590,35 @@ async fn dispatch_inner(
                 to_value(progress)
             }
         }
+        "lark.projectOptions" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Options {
+                agent_id: Id,
+                route_to: BotRoute,
+                group_id: Option<Id>,
+            }
+            let input: Options = parse(params)?;
+            if state
+                .store
+                .get_agent(&input.agent_id)
+                .await
+                .map_err(internal)?
+                .is_none()
+            {
+                return Err(not_found("Agent 不存在"));
+            }
+            to_value(
+                agenta_core::source_projects::options(
+                    &state.store,
+                    &input.agent_id,
+                    input.route_to,
+                    input.group_id.as_deref(),
+                )
+                .await
+                .map_err(internal)?,
+            )
+        }
         "agent.updateBot" => {
             let params: UpdateAgentBotParams = parse(params)?;
             let mut agent = state
@@ -1590,6 +1643,51 @@ async fn dispatch_inner(
                     };
                     if !valid_id(&group.chat_id, "oc_") || !valid_id(&group.bot_open_id, "ou_") {
                         return Err(invalid_params("群触发需要有效的飞书群 ID 和 Bot Open ID"));
+                    }
+                    if let Some(project) = &mut group.project {
+                        project.topic_id = project
+                            .topic_id
+                            .take()
+                            .map(|id| id.trim().to_owned())
+                            .filter(|id| !id.is_empty());
+                        if project
+                            .topic_id
+                            .as_deref()
+                            .is_some_and(|id| !valid_id(id, "omt_") && !valid_id(id, "om_"))
+                        {
+                            return Err(invalid_params("话题限定需要飞书话题 ID 或根消息 ID"));
+                        }
+                        let unchanged = agent.bot.as_ref().is_some_and(|previous| {
+                            previous.route_to == bot.route_to
+                                && previous.group_id == bot.group_id
+                                && previous.lark_profile == bot.lark_profile
+                                && previous.group_trigger.as_ref().is_some_and(|old| {
+                                    old.chat_id == group.chat_id
+                                        && old.bot_open_id == group.bot_open_id
+                                        && old.project.as_ref() == Some(project)
+                                })
+                        });
+                        if !unchanged {
+                            let options = agenta_core::source_projects::options(
+                                &state.store,
+                                &agent.id,
+                                bot.route_to,
+                                bot.group_id.as_deref(),
+                            )
+                            .await
+                            .map_err(internal)?;
+                            let Some(option) = options.iter().find(|option| {
+                                option.project_id == project.project_id
+                                    && option.space_id == project.space_id
+                            }) else {
+                                return Err(invalid_params("飞书绑定的项目不可用"));
+                            };
+                            if project.agent_id.as_ref().is_some_and(|id| {
+                                !option.agents.iter().any(|agent| &agent.id == id)
+                            }) {
+                                return Err(invalid_params("目标 Agent 当前不可用或缺少项目授权"));
+                            }
+                        }
                     }
                 }
                 if bot.disabled_command_ids.is_none() {
@@ -2274,10 +2372,17 @@ pub(crate) async fn create_session_locked(
             return Ok(session);
         }
     }
-    let SessionScope { mut agent, todo, group_id, membership_id, workspace, cwd_override } =
-        crate::conversation_provider::resolve_session_scope_with_default_group(
-            state, (&params).into(), !shared,
-        ).await?;
+    let SessionScope {
+        mut agent,
+        mut todo,
+        group_id,
+        inherited_project_group,
+        membership_id,
+        workspace,
+        cwd_override,
+    } = crate::conversation_provider::resolve_session_scope_with_default_group(
+        state, (&params).into(), !shared,
+    ).await?;
     if shared {
         agent.approval_reviewer = ApprovalReviewer::User;
     }
@@ -2479,7 +2584,11 @@ pub(crate) async fn create_session_locked(
         if let Some(memory) = agenta_core::memory::context(
             &state.store,
             todo.as_ref().map(|todo| todo.id.as_str()),
-            todo.as_ref().and_then(|todo| todo.group_id.as_deref()),
+            if inherited_project_group {
+                session.group_id.as_deref()
+            } else {
+                todo.as_ref().and_then(|todo| todo.group_id.as_deref())
+            },
             Some(agent.id.as_str()),
         )
         .await
@@ -2499,13 +2608,29 @@ pub(crate) async fn create_session_locked(
         .map_err(internal)?;
     // Only the transaction winner can hand the initial prompt to the runtime.
     // If the daemon exits after committing, startup recovery exposes the interrupted session.
-    let saved = match &request {
-        Some(request) => state
+    let saved = if inherited_project_group {
+        state
             .store
-            .save_created("session", request, &session.id, &session)
+            .save_session_with_project_group(&session, request.as_ref())
             .await
-            .map(|inserted| (!inserted).then_some(request)),
-        None => state.store.save_session(&session).await.map(|()| None),
+            .map(|updated| {
+                if let Some(updated) = updated {
+                    state.broadcast(ServerEvent::TodoUpserted { todo: updated.clone() });
+                    todo = Some(updated);
+                    None
+                } else {
+                    request.as_ref()
+                }
+            })
+    } else {
+        match &request {
+            Some(request) => state
+                .store
+                .save_created("session", request, &session.id, &session)
+                .await
+                .map(|inserted| (!inserted).then_some(request)),
+            None => state.store.save_session(&session).await.map(|()| None),
+        }
     };
     match saved {
         Ok(None) => {}

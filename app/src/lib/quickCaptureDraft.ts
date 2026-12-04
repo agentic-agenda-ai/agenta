@@ -110,6 +110,11 @@ export function createCaptureDraftStore(
       publish(snapshot.draft, "workspace");
       return true;
     },
+    beginSharedSubmission() {
+      if (snapshot.operation || snapshot.draft.pending || snapshot.draft.unconfirmed) return false;
+      publish(snapshot.draft, "submit");
+      return true;
+    },
     beginSubmission(submission?: CaptureSubmission) {
       const { draft } = snapshot;
       let pending = draft.pending ?? submission;
@@ -128,8 +133,11 @@ export function createCaptureDraftStore(
 // A modal can reopen while its previous request is still running.
 const stores = new Map<string, ReturnType<typeof createCaptureDraftStore>>();
 
-export function captureDraftStore(mode: "todo" | "capture" | "standalone", workspaceId: string, groupId?: string) {
-  const key = `agenta.capture-draft.${JSON.stringify([mode, workspaceId, groupId])}`;
+export function captureDraftStore(
+  mode: "todo" | "capture" | "standalone", workspaceId: string, groupId?: string, projectId?: string,
+) {
+  const scope = projectId ? [mode, "project", projectId] : [mode, workspaceId, groupId];
+  const key = `agenta.capture-draft.${JSON.stringify(scope)}`;
   let store = stores.get(key);
   if (!store) {
     let storage: Storage | undefined;

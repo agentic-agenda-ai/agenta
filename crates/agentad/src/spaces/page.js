@@ -1,8 +1,32 @@
 "use strict";
 
 const copy = {
+  project: ["项目", "Project"],
+  archived: ["已归档", "Archived"],
+  "project-history": ["已归档项目", "Archived projects"],
+  "parent-todo": ["上级 Todo", "Parent todo"],
+  "new-child": ["新建子 Todo", "New child todo"],
+  children: ["子 Todo", "Child todos"],
+  "member-invite": ["邀请成员", "Invite member"],
+  "member-name": ["成员显示名", "Member name"],
+  "copy-member-invite": ["邀请并复制链接", "Create and copy invite"],
+  "member-copied": ["成员邀请已复制。", "Member invite copied."],
+  "discard-draft": ["放弃当前 Todo 草稿？", "Discard the current todo draft?"],
+  "self-start": ["自己推进", "Start manually"],
+  finish: ["标记完成", "Mark complete"],
+  "choose-project-agent": ["选择 Agent", "Select an Agent"],
+  "wait-agent": ["可等待此 Agent 上线，或选择其他在线 Agent。", "Wait for this Agent to come online or select another online Agent."],
+  withdraw: ["撤回派工", "Withdraw assignment"],
+  "confirm-withdraw": ["撤回派工并将 Todo 放回待开始？", "Withdraw the assignment and return the todo to To do?"],
+  "claim-review": ["领取负责人", "Take ownership"],
+  "assign-review": ["设置负责人", "Set assignee"],
+  "no-agent": ["可先自己推进，或从 Agenta 添加此项目的 Agent。", "Start manually or add an Agent to this project from Agenta."],
+  "offline-agents": ["项目 Agent 当前离线。可等待设备上线，或自己推进。", "Project Agents are offline. Wait for a device or continue manually."],
+  "waiting-assignee": ["等待负责人验收", "Waiting for the assignee to review"],
+  "missing-assignee": ["请选择有效负责人验收。", "Choose an active assignee to review this result."],
+  "retry-run": ["可重新派工或自己推进。", "Dispatch again or continue manually."],
   space: ["协作空间", "Collaboration spaces"],
-  "join-note": ["接受邀请后，可在此浏览器查看和推进空间内的 Todo。", "Accept the invitation to view and update this space’s todos in this browser."],
+  "join-note": ["接受邀请即加入整个协作空间，可在此浏览器查看所有项目并推进 Todo。", "Accept the invitation to join the entire space, view all its projects, and update todos in this browser."],
   join: ["接受邀请", "Accept invitation"],
   refresh: ["刷新", "Refresh"],
   all: ["Todo", "Todos"],
@@ -84,6 +108,7 @@ function setAttribute(element, name, value) {
 const fingerprint = (value) => JSON.stringify(value);
 const route = location.pathname;
 const spaceRoute = /^\/spaces\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(route);
+const projectHint = new URLSearchParams(location.search).get("project");
 const storageKey = "agenta:space:member:" + route;
 let invite = spaceRoute ? location.hash.slice(1) : "";
 if (location.hash || location.search) history.replaceState(null, "", route);
@@ -96,6 +121,12 @@ const message = (key) => copy[key]?.[language] ?? "";
 let space;
 let spaceFingerprint;
 let detailSpace;
+let projectId;
+let showHistory = false;
+let parentId;
+const selections = new Map();
+let memberInvite;
+let invitingMember = false;
 let view = "all";
 let syncTimer;
 let syncRequest;
@@ -115,8 +146,25 @@ let stale = false;
 const form = byId("todo-form");
 const field = (name) => form.elements.namedItem(name);
 
+function projectFor(snapshot, id = projectId) {
+  return snapshot?.projects?.find((project) => project.id === id)
+    ?? snapshot?.projects?.find((project) => project.id === snapshot.defaultProjectId)
+    ?? snapshot?.projects?.[0];
+}
+
+function projectTodos(snapshot) {
+  const project = projectFor(snapshot);
+  return snapshot.todos.filter((todo) => !project || (todo.projectId ?? snapshot.defaultProjectId ?? project.id) === project.id);
+}
+
 function selectedTodo(snapshot = detailSpace) {
-  return creating ? undefined : snapshot?.todos.find((todo) => todo.id === selectedId);
+  return creating || !snapshot ? undefined : projectTodos(snapshot).find((todo) => todo.id === selectedId);
+}
+
+function initialTodo(snapshot) {
+  const todos = projectTodos(snapshot);
+  return selections.get(projectId) ?? (todos.find((todo) => canReview(todo, snapshot)) ??
+    todos.find((todo) => todo.assigneeId === snapshot.actorId) ?? todos[0])?.id;
 }
 
 function contributor(todo, snapshot) {
@@ -125,11 +173,17 @@ function contributor(todo, snapshot) {
 
 function canReview(todo, snapshot) {
   const member = contributor(todo, snapshot);
-  return todo?.status === "in_review" && Boolean(member && member !== snapshot.actorId);
+  if (todo?.status !== "in_review") return false;
+  const policy = todo.submittedReviewPolicy ?? projectFor(snapshot)?.reviewPolicy;
+  if (policy === "assignee") {
+    return todo.assigneeId === snapshot.actorId && snapshot.members.some((entry) => entry.id === snapshot.actorId && entry.active);
+  }
+  return Boolean(member && member !== snapshot.actorId);
 }
 
 function rowStatus(todo) {
-  const run = space.runs.find((run) => run.todoId === todo.id && ["queued", "running"].includes(run.status));
+  const run = space.runs.find((run) => run.todoId === todo.id && ["queued", "running"].includes(run.status) &&
+    (!projectFor(space) || run.todoVersion === todo.version));
   if (run) return runStatus(run);
   if (todo.status === "in_review") {
     return message(canReview(todo, space) ? "can-review" : "waiting-review");
@@ -142,21 +196,22 @@ function runStatus(run) {
 }
 
 function renderList() {
-  const review = space.todos.filter((todo) => todo.status === "in_review");
+  const scopedTodos = projectTodos(space);
+  const review = scopedTodos.filter((todo) => todo.status === "in_review");
   setText("review-view", `${message("review-view")} ${review.length}`);
   for (const button of byId("views").querySelectorAll("button")) {
     setAttribute(button, "aria-pressed", String(button.dataset.view === view));
   }
   const todos = view === "review"
     ? [...review.filter((todo) => canReview(todo, space)), ...review.filter((todo) => !canReview(todo, space))]
-    : space.todos.filter((todo) => view === "all" || todo.assigneeId === space.actorId);
+    : scopedTodos.filter((todo) => view === "all" || todo.assigneeId === space.actorId);
   show("empty", !todos.length);
   setText("empty", message({ all: "empty", mine: "empty-mine", review: "empty-review" }[view]));
   const list = byId("todos");
   // A completed review may leave this view while its row still has keyboard focus.
   const focusedRow = Array.from(rows).find(([, item]) => item.contains(document.activeElement));
   if (focusedRow && !todos.some((todo) => todo.id === focusedRow[0])) {
-    const todo = space.todos.find((entry) => entry.id === focusedRow[0]);
+    const todo = scopedTodos.find((entry) => entry.id === focusedRow[0]);
     if (todo) todos.push(todo);
   }
   const visible = new Set(todos.map((todo) => todo.id));
@@ -173,14 +228,7 @@ function renderList() {
       const button = document.createElement("button");
       button.type = "button";
       button.onclick = () => {
-        if (creating || selectedId !== todo.id) {
-          resetDetail();
-          creating = false;
-          selectedId = todo.id;
-          detailSpace = space;
-        }
-        render();
-        byId("todo-title").focus();
+        selectTodo(todo.id);
       };
       for (const className of ["row-title", "row-owner", "chip"]) {
         const span = document.createElement("span");
@@ -206,6 +254,52 @@ function renderList() {
       else list.insertBefore(item, position);
     }
     position = item.nextElementSibling;
+  }
+}
+
+function selectTodo(id) {
+  if (busy) return;
+  if (creating || selectedId !== id) {
+    if (!discardDraft()) return;
+    resetDetail();
+    creating = false;
+    parentId = undefined;
+    selectedId = id;
+    detailSpace = space;
+  }
+  render();
+  byId("todo-title").focus();
+}
+
+function renderTodoLinks(todo, project) {
+  const scoped = projectTodos(detailSpace);
+  const parent = scoped.find((entry) => entry.id === (creating ? parentId : todo?.parentId));
+  const children = todo ? scoped.filter((entry) => entry.parentId === todo.id) : [];
+  const showNew = !!project && !project.archived && !creating;
+  const showParent = Boolean(parent && !creating);
+  show("todo-links", !!project && (showNew || !!parent || children.length > 0));
+  show("parent-todo", !!parent);
+  show("new-child", showNew);
+  show("child-todos", children.length > 0);
+  disable("parent-todo", busy || !showParent);
+  disable("new-child", busy);
+  setText("parent-todo", parent ? `${message("parent-todo")} · ${parent.title}` : "");
+  byId("parent-todo").onclick = () => { if (showParent) selectTodo(parent.id); };
+  setAttribute(byId("child-todos"), "aria-label", message("children"));
+  const childList = byId("child-todos");
+  const childRows = children.map((child) => [child.id, child.title]);
+  if (fingerprint(childRows) !== fingerprint(Array.from(childList.children, (item) => [item.dataset.id, item.textContent]))) {
+    childList.replaceChildren(...children.map((child) => {
+      const item = document.createElement("li");
+      item.dataset.id = child.id;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "quiet";
+      button.textContent = child.title;
+      button.onclick = () => { view = "all"; selectTodo(child.id); };
+      item.append(button);
+      return item;
+    }));
   }
 }
 
@@ -237,10 +331,35 @@ function render() {
     return;
   }
 
+  const project = projectFor(space);
+  const archived = project?.archived === true;
+  setText("title", project ? `${space.name} / ${project.name}${archived ? ` · ${message("archived")}` : ""}` : space.name);
+  show("project-field", !!project);
+  const projects = space.projects ?? [];
+  const choices = projects.filter((entry) => !entry.archived || showHistory || archived)
+    .map((entry) => ({ id: entry.id, name: entry.archived ? `${entry.name} · ${message("archived")}` : entry.name }));
+  renderOptions(byId("project"), "project", choices, project?.id, false);
+  disable("project", busy);
+  show("project-history", !archived && projects.some((entry) => entry.archived));
+  setAttribute(byId("project-history"), "aria-pressed", String(showHistory));
+  show("agent-invite", !archived);
+  show("agent-recopy", !archived && !!agentInvite);
+  show("new", !archived);
+  show("member-invite-toggle", space.role === "owner");
+  show("member-invite-form", space.role === "owner" && invitingMember);
+  show("member-recopy", !!memberInvite);
+  for (const id of ["member-invite-toggle", "invite-member", "member-recopy"]) disable(id, busy);
+  setText("member-invite-scope", language === 0
+    ? `加入「${space.name}」后可查看空间内的所有项目。`
+    : `Members can access all projects in ${space.name}.`);
   const actor = space.members.find((member) => member.id === space.actorId);
   setText("identity", actor ? `${actor.name} · ${message(space.role)}` : message(space.role));
-  const myAgents = space.agents.filter((agent) => agent.active && agent.memberId === space.actorId);
-  setText("my-agents", myAgents.map((agent) => `${agent.name} · ${message(agent.online ? "online" : "offline")}`).join(" / "));
+  const myAgents = space.agents.filter((agent) => agent.active &&
+    (project ? project.agentIds.includes(agent.id) : agent.memberId === space.actorId));
+  setText("my-agents", myAgents.map((agent) => {
+    const owner = space.members.find((member) => member.id === agent.memberId);
+    return [agent.name, project ? owner?.name : undefined, message(agent.online ? "online" : "offline")].filter(Boolean).join(" · ");
+  }).join(" / "));
   show("my-agents", myAgents.length > 0);
   renderList();
 
@@ -255,24 +374,33 @@ function render() {
   const locked = busy || stale || pending;
   show("version-notice", pending);
   disable("load-version", busy);
-  setText("todo-title", creating ? message("new") : todo.title);
+  setText("todo-title", creating ? message(parentId ? "new-child" : "new") : todo.title);
+  renderTodoLinks(todo, project);
   setText("todo-status", message(todo?.status));
   show("todo-status", !!todo);
   if (todo) setAttribute(byId("todo-status"), "data-status", todo.status);
-  const editable = creating || todo.status === "open" || todo.status === "in_progress";
+  const editable = creating || (!archived && (todo.status === "open" || todo.status === "in_progress"));
   const runs = space.runs.filter((run) => run.todoId === todo?.id);
-  const running = runs.some((run) => ["queued", "running"].includes(run.status));
+  const activeRun = runs.find((run) => ["queued", "running"].includes(run.status) && (!project || run.todoVersion === todo?.version));
+  const running = !!activeRun;
+  show("withdraw", Boolean(project && !archived && (activeRun?.status === "queued" || activeRun?.awaitingStart)));
+  disable("withdraw", locked);
   disable("todo-fields", busy || (running && !pending));
   disable("dispatch-fields", busy || (running && !pending));
   disable("review-fields", busy);
-  for (const id of ["save", "start", "submit-review", "approve", "changes", "send"]) {
+  for (const id of ["save", "start", "submit-review", "finish", "approve", "changes", "send"]) {
     setAttribute(byId(id), "aria-disabled", String(locked));
   }
   show("todo-form", editable);
-  show("dispatch", !creating && editable && !!detailSpace.groups.length);
+  show("dispatch", !creating && editable && !running && Boolean(project || detailSpace.groups.length));
   const runLabels = runs.map((run) => {
     const agent = space.agents.find((entry) => entry.id === run.agentId);
-    return `${agent?.name ?? "Agent"} · ${runStatus(run)}`;
+    const owner = space.members.find((member) => member.id === agent?.memberId);
+    const next = run.status === "failed" ? message("retry-run") : run.awaitingStart || run.status === "queued"
+      ? (language === 0 ? `等待 ${owner?.name ?? agent?.name ?? "Agent"}${agent?.online ? " 确认开工" : " 的设备上线"}`
+        : `Waiting for ${owner?.name ?? agent?.name ?? "Agent"}${agent?.online ? " to start" : "’s device"}`)
+      : run.status === "running" ? (language === 0 ? "等待确认回传" : "Waiting for result confirmation") : "";
+    return [agent?.name ?? "Agent", runStatus(run), next, run.result].filter(Boolean).join(" · ");
   });
   const runList = byId("runs");
   if (fingerprint(runLabels) !== fingerprint(Array.from(runList.children, (item) => item.textContent))) {
@@ -286,6 +414,8 @@ function render() {
   show("assignee-field", !creating);
   show("cancel", creating);
   show("start", todo?.status === "open");
+  setText("start", message(project ? "self-start" : "start"));
+
   show("submit-review", todo?.status === "in_progress");
   show("submission-result", todo?.status === "in_progress");
   setText("save", message(creating ? "create" : "save"));
@@ -296,8 +426,24 @@ function render() {
     detailSpace.members.find((member) => member.id === todo?.submittedBy);
   setText("submitted-by", submitter ? `${message("submitted-by")} · ${submitter.name}` : "");
   show("submitted-by", !!submitter);
-  show("own-submission", todo?.status === "in_review" && contributor(todo, detailSpace) === detailSpace.actorId);
-  show("review", canReview(todo, detailSpace));
+  const reviewPolicy = todo?.submittedReviewPolicy ?? project?.reviewPolicy;
+  const reviewer = detailSpace.members.find((member) => member.id === todo?.assigneeId && member.active);
+  setText("own-submission", reviewPolicy === "assignee"
+    ? reviewer ? `${message("waiting-assignee")} · ${reviewer.name}` : message("missing-assignee")
+    : message("own-submission"));
+  show("own-submission", todo?.status === "in_review" && !canReview(todo, detailSpace));
+  const missingReviewer = todo?.status === "in_review" && reviewPolicy === "assignee" && !reviewer;
+  show("reviewer-recovery", missingReviewer && !archived);
+  show("reviewer-picker", detailSpace.role === "owner");
+  if (missingReviewer) {
+    const picker = byId("reviewer-picker");
+    renderOptions(picker, "assignee", detailSpace.members.filter((member) => member.active),
+      picker.value || detailSpace.actorId, false);
+    disable("reviewer-picker", locked);
+    disable("recover-reviewer", locked);
+  }
+  setText("recover-reviewer", message(detailSpace.role === "owner" ? "assign-review" : "claim-review"));
+  show("review", !archived && canReview(todo, detailSpace));
   show("evidence", Boolean(todo?.result || todo?.review?.feedback));
   show("result-area", Boolean(todo?.result));
   show("feedback-area", Boolean(todo?.review?.feedback));
@@ -314,6 +460,7 @@ function render() {
     byId("feedback").value = "";
     field("result").value = "";
   }
+  show("finish", project?.reviewPolicy === "assignee" && todo?.status === "in_progress" && todo.assigneeId === space.actorId && chosen === space.actorId);
   renderAssignments();
 }
 
@@ -331,12 +478,15 @@ function assignees(snapshot, todo) {
 }
 
 function availableAgents(snapshot = detailSpace) {
+  const project = projectFor(snapshot);
   const group = snapshot.groups.find((entry) => entry.id === groupId);
-  return snapshot.agents.filter((agent) => agent.active && agent.online && group?.agentIds.includes(agent.id));
+  return snapshot.agents.filter((agent) => agent.active &&
+    (project ? project.agentIds.includes(agent.id) : agent.online && group?.agentIds.includes(agent.id)));
 }
 
-function renderOptions(select, placeholder, entries, selected) {
-  const options = [[message(placeholder), ""], ...entries.map((entry) => [entry.name, entry.id])];
+function renderOptions(select, placeholder, entries, selected, withPlaceholder = true) {
+  const options = entries.map((entry) => [entry.name, entry.id]);
+  if (withPlaceholder) options.unshift([message(placeholder), ""]);
   const previous = Array.from(select.options, (option) => [option.text, option.value]);
   if (fingerprint(options) !== fingerprint(previous)) {
     select.replaceChildren(...options.map(([text, value]) => new Option(text, value)));
@@ -347,8 +497,21 @@ function renderOptions(select, placeholder, entries, selected) {
 
 function renderAssignments() {
   renderOptions(byId("dispatch-group"), "choose-group", detailSpace.groups, groupId);
-  renderOptions(byId("dispatch-agent"), "choose-agent", availableAgents(), agentId);
-  disable("send", !byId("dispatch-agent").value);
+  const project = projectFor(detailSpace);
+  const agents = availableAgents();
+  const online = agents.filter((agent) => agent.online);
+  const selected = agents.find((agent) => agent.id === agentId) ?? (project && online.length === 1 ? online[0] : undefined);
+  show("dispatch-group-field", !project);
+  renderOptions(byId("dispatch-agent"), project ? "choose-project-agent" : "choose-agent",
+    agents.map((agent) => ({
+      id: agent.id,
+      name: project ? [agent.name, detailSpace.members.find((member) => member.id === agent.memberId)?.name,
+        message(agent.online ? "online" : "offline")].filter(Boolean).join(" · ") : agent.name,
+    })), selected?.id);
+  disable("send", !selected?.online || !selectedTodo()?.doneWhen.trim() || hasDraft(selectedTodo()));
+  const help = project && (!agents.length ? "no-agent" : !online.length ? "offline-agents" : selected && !selected.online ? "wait-agent" : undefined);
+  setText("dispatch-help", message(help));
+  show("dispatch-help", !!help);
 }
 
 byId("todos").addEventListener("focusout", () => {
@@ -368,15 +531,18 @@ byId("dispatch-group").onchange = (event) => {
 };
 byId("dispatch-agent").onchange = (event) => {
   agentId = event.currentTarget.value;
-  disable("send", !agentId);
+  renderAssignments();
 };
 byId("dispatch").onsubmit = (event) => {
   event.preventDefault();
   const todo = selectedTodo();
-  if (!todo || stale || detailSpace !== space || !availableAgents().some((agent) => agent.id === agentId)) return;
+  const project = projectFor(detailSpace);
+  const target = byId("dispatch-agent").value;
+  if (!todo || stale || detailSpace !== space || project?.archived || hasDraft(todo) ||
+    !availableAgents().some((agent) => agent.id === target && agent.online)) return;
   void run(async () => {
     if (!todo.doneWhen.trim()) throw new Error("missing_criteria");
-    await rpc("space.todoDispatch", { todoId: todo.id, version: todo.version, groupId, agentId });
+    await rpc("space.todoDispatch", { todoId: todo.id, version: todo.version, groupId: project ? undefined : groupId, agentId: target });
     await afterWrite();
   });
 };
@@ -417,13 +583,20 @@ async function rpc(method, params = {}, signal) {
   }
 }
 
+function hasDraft(todo) {
+  return (creating || !!todo) && (["title", "description", "doneWhen"].some((name) => field(name).value !== (todo?.[name] ?? "")) ||
+    (!creating && field("assignee").value !== (todo.assigneeId ?? "")) || field("result").value || byId("feedback").value);
+}
+
+function discardDraft() {
+  return !hasDraft(selectedTodo()) || window.confirm(message("discard-draft"));
+}
+
 function protectsDraft(next, todo) {
   const active = document.activeElement;
   const assignee = field("assignee").value;
   const editing = byId("detail").contains(active) && active.matches("input, textarea, select, button");
-  const draft = ["title", "description", "doneWhen"].some((name) => field(name).value !== (todo[name] ?? "")) ||
-    assignee !== (todo.assigneeId ?? "") || field("result").value || byId("feedback").value || groupId || agentId;
-  if (!editing && !draft) return false;
+  if (!editing && !hasDraft(todo) && !groupId && !agentId) return false;
 
   const latest = selectedTodo(next);
   if (latest?.version !== todo.version || canReview(latest, next) !== canReview(todo, detailSpace)) return true;
@@ -440,8 +613,8 @@ function applySnapshot(next, replaceDetail = false) {
   if (!space || next.actorId !== space.actorId) {
     resetDetail();
     creating = false;
-    selectedId = (next.todos.find((todo) => canReview(todo, next)) ??
-      next.todos.find((todo) => todo.assigneeId === next.actorId) ?? next.todos[0])?.id;
+    projectId = projectFor(next, projectHint)?.id;
+    selectedId = initialTodo(next);
   }
   const todo = selectedTodo();
   const wasStale = stale;
@@ -500,7 +673,12 @@ function resetAccess(nextCredential) {
   accessGeneration++;
   stopSync();
   credential = nextCredential;
-  space = detailSpace = spaceFingerprint = agentInvite = selectedId = undefined;
+  space = detailSpace = spaceFingerprint = agentInvite = memberInvite = selectedId = projectId = undefined;
+  invitingMember = false;
+  showHistory = false;
+  parentId = undefined;
+  selections.clear();
+  byId("member-invite-form").reset();
   creating = stale = false;
   view = "all";
   notice = undefined;
@@ -603,14 +781,50 @@ byId("join").onclick = () => run(async () => {
   await open();
 });
 
-byId("new").onclick = () => {
+byId("project").onchange = (event) => {
+  const id = event.currentTarget.value;
+  if (busy || id === projectId || !discardDraft()) {
+    render();
+    return;
+  }
+  selections.set(projectId, selectedId);
+  projectId = id;
+  parentId = undefined;
+  selectedId = initialTodo(space);
+  creating = false;
+  detailSpace = space;
+  view = "all";
+  agentInvite = memberInvite = notice = undefined;
+  invitingMember = false;
+  byId("member-invite-form").reset();
   resetDetail();
+  render();
+};
+
+byId("project-history").onclick = () => { showHistory = !showHistory; render(); };
+
+function startCreating(parent) {
+  if (busy || projectFor(space)?.archived || !discardDraft()) return;
+  resetDetail();
+  parentId = parent;
   detailSpace = space;
   creating = true;
   render();
   field("title").focus();
+}
+
+byId("new").onclick = () => startCreating();
+byId("new-child").onclick = () => {
+  const todo = selectedTodo();
+  if (todo) startCreating(todo.id);
 };
-byId("cancel").onclick = () => { creating = false; render(); };
+byId("cancel").onclick = () => {
+  if (!discardDraft()) return;
+  creating = false;
+  parentId = undefined;
+  resetDetail();
+  render();
+};
 
 function todoPatch() {
   return Object.fromEntries(["title", "description", "doneWhen"].map((name) => [name, field(name).value.trim()]));
@@ -619,13 +833,13 @@ function todoPatch() {
 function update(status) {
   const todo = selectedTodo();
   const patch = todoPatch();
-  if (!todo || stale || detailSpace !== space || !patch.title) return;
+  if (!todo || stale || detailSpace !== space || projectFor(space)?.archived || !patch.title) return;
   const assignee = field("assignee").value || null;
   if (assignee !== (todo.assigneeId ?? null)) patch.assigneeId = assignee;
-  if (status === "in_review") patch.result = field("result").value.trim() || undefined;
+  if (status === "in_review" || status === "done") patch.result = field("result").value.trim() || undefined;
   // Capture the form and its version before the request disables the controls.
   void run(async () => {
-    if (status === "in_review" && !patch.doneWhen) throw new Error("missing_criteria");
+    if ((status === "in_review" || status === "done") && !patch.doneWhen) throw new Error("missing_criteria");
     await rpc("space.todoUpdate", { todoId: todo.id, version: todo.version, ...patch, status });
     await afterWrite();
   });
@@ -634,23 +848,50 @@ function update(status) {
 form.onsubmit = (event) => {
   event.preventDefault();
   if (!creating) return update();
-  if (stale || detailSpace !== space) return;
+  if (stale || detailSpace !== space || projectFor(space)?.archived) return;
   const patch = todoPatch();
   if (!patch.title) return;
   void run(async () => {
-    const todo = await rpc("space.todoCreate", patch);
+    const todo = await rpc("space.todoCreate", { ...patch, projectId, parentId });
     creating = false;
+    parentId = undefined;
     selectedId = todo?.id;
     await afterWrite();
   });
 };
 byId("start").onclick = () => update("in_progress");
 byId("submit-review").onclick = () => update("in_review");
+byId("finish").onclick = () => {
+  if (projectFor(detailSpace)?.reviewPolicy === "assignee" && selectedTodo()?.assigneeId === detailSpace.actorId && field("assignee").value === detailSpace.actorId) update("done");
+};
+field("assignee").onchange = render;
+form.addEventListener("input", () => {
+  if (!creating && detailSpace) disable("send", hasDraft(selectedTodo()) || !byId("dispatch-agent").value || !selectedTodo()?.doneWhen.trim());
+});
+byId("withdraw").onclick = () => {
+  const todo = selectedTodo();
+  if (!todo || stale || detailSpace !== space || !window.confirm(message("confirm-withdraw"))) return;
+  void run(async () => {
+    await rpc("space.todoUpdate", { todoId: todo.id, version: todo.version, status: "open" });
+    await afterWrite();
+  });
+};
+byId("reviewer-recovery").onsubmit = (event) => {
+  event.preventDefault();
+  const todo = selectedTodo();
+  if (!todo || stale || detailSpace !== space) return;
+  const assigneeId = detailSpace.role === "owner" ? byId("reviewer-picker").value : detailSpace.actorId;
+  if (!assigneeId) return;
+  void run(async () => {
+    await rpc("space.todoUpdate", { todoId: todo.id, version: todo.version, assigneeId });
+    await afterWrite();
+  });
+};
 byId("review").onsubmit = (event) => event.preventDefault();
 
 function decide(decision) {
   const todo = selectedTodo();
-  if (!todo || !canReview(todo, detailSpace) || stale || detailSpace !== space) return;
+  if (!todo || !canReview(todo, detailSpace) || stale || detailSpace !== space || projectFor(space)?.archived) return;
   const feedback = byId("feedback").value.trim();
   void run(async () => {
     if (decision === "changes" && !feedback) throw new Error("missing_feedback");
@@ -670,12 +911,40 @@ async function copyAgentInvite() {
     throw new Error("clipboard");
   }
 }
+function inviteLink(url) {
+  const link = new URL(url);
+  if (projectId) link.searchParams.set("project", projectId);
+  return link.href;
+}
+
 byId("agent-invite").onclick = () => run(async () => {
-  const { url } = await rpc("space.agentInvite");
-  agentInvite = url;
+  const { url } = await rpc("space.agentInvite", { projectId });
+  agentInvite = inviteLink(url);
   await copyAgentInvite();
 });
 byId("agent-recopy").onclick = () => run(copyAgentInvite);
+byId("member-invite-toggle").onclick = () => { invitingMember = !invitingMember; render(); };
+async function copyMemberInvite() {
+  try {
+    const url = memberInvite;
+    await navigator.clipboard.writeText(url);
+    if (url === memberInvite) notice = "member-copied";
+  } catch {
+    throw new Error("clipboard");
+  }
+}
+byId("member-invite-form").onsubmit = (event) => {
+  event.preventDefault();
+  const name = String(new FormData(event.currentTarget).get("name") ?? "").trim();
+  if (space.role !== "owner" || !name) return;
+  void run(async () => {
+    const { url } = await rpc("space.invite", { name, projectId });
+    memberInvite = inviteLink(url);
+    byId("member-invite-form").reset();
+    await copyMemberInvite();
+  });
+};
+byId("member-recopy").onclick = () => run(copyMemberInvite);
 
 if (credential) void run(open);
 else {

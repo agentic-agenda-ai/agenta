@@ -1,3 +1,5 @@
+import { projectName, todoProject } from "../lib/personalProjects";
+import { TodoCopyActions } from "./TodoCopyActions";
 import { t } from "../lib/i18n";
 import { useEffect, useEffectEvent, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type {
@@ -102,6 +104,7 @@ export function TodoDetail({
   messageTarget,
   onForkedConversation,
   onOpenTodo,
+  onOpenSharedCopy,
 }: {
   todo: Todo;
   nextStep?: TodoNextStep;
@@ -114,6 +117,7 @@ export function TodoDetail({
   messageTarget?: MessageTarget & { request: number };
   onForkedConversation?: (session: Session) => void;
   onOpenTodo?: (todo: Todo) => void;
+  onOpenSharedCopy?: (spaceId: string, projectId: string, todoId: string) => void;
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>(() => openingTab(todo, nextStep, selectedSessionId));
@@ -610,6 +614,7 @@ export function TodoDetail({
           ))}
           <span className="todo-detail-fact">{sourceLabel(todo.source)}</span>
         </div>
+        {onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
         {prerequisites.length > 0 ? (
           <div className="todo-prerequisites">
             <span className="field-label">{t("前置 Todo")}</span>
@@ -1143,6 +1148,9 @@ function EditTodoModal({
 }) {
   const { rpc, bootstrap, connection } = useApp();
   const [original] = useState(todo);
+  const projects = bootstrap?.projects;
+  const [originalProjectId] = useState(() => projects ? todoProject(original, projects)?.id ?? "" : "");
+  const [projectId, setProjectId] = useState(originalProjectId);
   const [title, setTitle] = useState(original.title);
   const [description, setDescription] = useState(original.description);
   const [doneWhen, setDoneWhen] = useState(original.doneWhen);
@@ -1205,6 +1213,7 @@ function EditTodoModal({
     try {
       const params: UpdateTodoParams = {
         id: original.id,
+        ...(projectId && projectId !== originalProjectId ? { projectId } : {}),
         title: title !== original.title ? title.trim() || null : null,
         description: description !== original.description ? description : null,
         doneWhen: doneWhen !== original.doneWhen ? doneWhen : null,
@@ -1257,6 +1266,15 @@ function EditTodoModal({
         </>
       }
     >
+      {projects?.length && projectId ? (
+        <div>
+          <label htmlFor="edit-todo-project" className="field-label">{t("所属项目")}</label>
+          <ChoiceSelect id="edit-todo-project" value={projectId}
+            options={projects.filter((project) => !project.archived || project.id === originalProjectId)
+              .map((project) => ({ value: project.id, label: projectName(project, t("个人待办")) }))}
+            onChange={setProjectId} />
+        </div>
+      ) : null}
       <div>
         <div className="field-label">{t("标题")}</div>
         <input className="text-input" value={title} onChange={(event) => setTitle(event.target.value)} />
@@ -1345,7 +1363,7 @@ function EditTodoModal({
         </div>
       </div>
       <div>
-        <div className="field-label" id="edit-todo-workspaces">{t("工作区（可多选）")}</div>
+        <div className="field-label" id="edit-todo-workspaces">{t(projects ? "执行目录（可多选）" : "工作区（可多选）")}</div>
         <MultiChoicePicker
           variant="tags"
           labelId="edit-todo-workspaces"
