@@ -1,4 +1,4 @@
-import { SharedQuickCapture, type SharedCaptureTarget } from "./SharedQuickCapture";
+import { SharedQuickCapture } from "./SharedQuickCapture";
 import { projectName } from "../lib/personalProjects";
 import { t } from "../lib/i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -6,10 +6,12 @@ import type { Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { priorityLabel, quadrantLabel } from "../lib/format";
 import { matchInputCommand, suggestInputCommands } from "../lib/inputCommands";
-import { captureDraftStore, submitCapture, type CaptureSubmission } from "../lib/quickCaptureDraft";
 import {
-  captureCommandToken, captureDueAt, completeCaptureCommand, firstCaptureLine, hasCaptureContent, suggestedCaptureDate,
-  suggestedCaptureStart,
+  captureDraftStore, sharedCaptureRejection, submitCapture, type CaptureSubmission, type SharedCaptureTarget,
+} from "../lib/quickCaptureDraft";
+import {
+  captureCommandToken, captureDueAt, captureIsComposing, capturePlannedStartAt, completeCaptureCommand,
+  firstCaptureLine, hasCaptureContent, suggestedCaptureDate, suggestedCaptureStart,
 } from "../lib/quickCaptureInput";
 import { summarizeTodoTitle, temporaryWorkspaceId } from "../lib/todos";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -57,7 +59,9 @@ export function QuickCapture({
   const workspaces = bootstrap?.workspaces ?? [];
   const commands = bootstrap?.settings.inputCommands ?? [];
   const projects = bootstrap?.projects;
-  const project = projects?.find((entry) => initialProjectId ? entry.id === initialProjectId : entry.isDefault);
+  const project = projects?.find((entry) => !entry.archived &&
+    (initialProjectId ? entry.id === initialProjectId : entry.isDefault));
+  const invalidProject = !!initialProjectId && !!bootstrap && !project;
   const store = captureDraftStore(standalone ? "standalone" : mode, initialWorkspaceId, initialGroupId, initialProjectId);
   const { draft, operation } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const { text, workspaceChoice, groupChoice } = draft;
@@ -65,6 +69,9 @@ export function QuickCapture({
   const awaitingRetry = draft.pending !== null && !draft.editingPending;
   const locked = busy || draft.unconfirmed || awaitingRetry;
   const [sharing, setSharing] = useState(false);
+  const [sharedSelection, setSharedSelection] = useState<SharedCaptureTarget>();
+  const [sharedReload, setSharedReload] = useState(0);
+  const [sharedFailure, setSharedFailure] = useState("");
   const [askedToStart, setAskedToStart] = useState(false);
   const [triage, setTriage] = useState<{ text: string; workspaceId: string | null; suggestion: TriageSuggestion } | null>(null);
   const [showCommands, setShowCommands] = useState(false);
@@ -77,6 +84,8 @@ export function QuickCapture({
   const dateInput = useRef<HTMLInputElement | null>(null);
   const plannedStartInput = useRef<HTMLInputElement | null>(null);
   const caretAfterCommand = useRef<number | null>(null);
+  const captureSelection = useRef<{ start: number; end: number } | null>(null);
+  const composing = useRef(false);
   const mountedStore = useRef<typeof store | null>(null);
 
   const manualTodo = mode === "todo";
@@ -107,7 +116,10 @@ export function QuickCapture({
   const defaultDirectory = workspaces.find((entry) => entry.id === bootstrap?.settings.defaultWorkspaceId);
   const inheritedWorkspace = !sendToInbox && !projectTodo && defaultDirectory &&
     (!chosenGroupInfo || allowsWorkspace(chosenGroupInfo, defaultDirectory.id)) ? defaultDirectory : undefined;
-  const selectedWorkspaceId = workspaceChoice ?? (projectTodo ? project.workspaceId : undefined) ?? inferredWorkspace?.id ?? inheritedWorkspace?.id ?? temporaryWorkspaceId;
+  const missingProjectDirectory = !!(projectTodo && project.workspaceId &&
+    project.workspaceId !== temporaryWorkspaceId && !workspaces.some((entry) => entry.id === project.workspaceId));
+  const selectedWorkspaceId = workspaceChoice ?? (projectTodo && !missingProjectDirectory ? project.workspaceId : undefined)
+    ?? inferredWorkspace?.id ?? inheritedWorkspace?.id ?? temporaryWorkspaceId;
   const temporaryWorkspace = selectedWorkspaceId === temporaryWorkspaceId;
   const workspaceId = temporaryWorkspace ? null : selectedWorkspaceId;
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
@@ -115,7 +127,7 @@ export function QuickCapture({
   const canUseWorkspace = (group: (typeof groups)[number]) =>
     !workspaceId || allowsWorkspace(group, workspaceId);
   const eligible = (id?: string | null) => groups.find((group) => group.id === id && canUseWorkspace(group))?.id;
-  const suggestion = triage?.text === triageText && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
+  const suggestion = !sendToInbox && triage?.text === text && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
   const routedGroupId = manualTodo || saveOnly ? undefined : eligible(suggestion?.groupId);
   // The router still includes legacy directory defaults and wildcard rules in its suggestion.
   const explicitRule = routedGroupId && bootstrap?.router?.rules.some((rule) =>
@@ -123,7 +135,8 @@ export function QuickCapture({
     !(rule.matchKind === "keyword" && rule.matchValue.trim() === "*"));
   const suggestedGroupId = projectTodo
     ? (explicitRule ? routedGroupId : undefined) ?? eligible(project.defaultGroupId) ??
-      (!project.defaultGroupId && project.isDefault && !initialProjectId ? routedGroupId : undefined)
+      (workspace || (project.isDefault && !initialProjectId) ? routedGroupId : undefined) ??
+      eligible(workspace?.defaultGroupId)
     : routedGroupId ?? eligible(workspace?.defaultGroupId) ?? eligible(bootstrap?.settings.defaultGroupId);
   const target = chosenGroup ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
   const chat = target === "chat";
@@ -137,12 +150,23 @@ export function QuickCapture({
   const suggestedDoneWhen = title ? draftDoneWhen(content, title) : "";
   const doneWhen = draft.doneWhen ?? suggestedDoneWhen;
   const date = draft.dueDate ?? suggestedCaptureDate(content);
+  const dueAt = captureDueAt(date);
+  const plannedStartAt = capturePlannedStartAt(draft.plannedStart);
+  const todoFields = !chat && !sendToInbox;
+  const invalidDates = !todoFields ? ""
+    : (date && !dueAt) || (draft.plannedStart && !plannedStartAt)
+      ? t("请更正或清除无效的日期。")
+      : dueAt && plannedStartAt && Date.parse(plannedStartAt) > Date.parse(dueAt)
+        ? t("计划开始时间必须早于或等于截止时间。") : "";
   const startSuggestion = !manualTodo && !chat && !sendToInbox && !saveOnly && !locked && !draft.plannedStart
     ? suggestedCaptureStart(content) : "";
   const choosingCommand = (!command && commandOptions.length > 0) || (commands.length > 0 && trimmedText === "/");
+  const noEligibleGroups = !groups.some(canUseWorkspace);
+  const needsCommandBody = !!command && !title;
   const canStart = !!groupId && !invalidGroup && !saveOnly;
   const needsGroup = !invalidGroup && !canStart && !!title && (startCommand || (!command && !chat && askedToStart));
-  const canSubmit = !!title && !invalidWorkspace && !invalidGroup && !choosingCommand && (!startCommand || canStart)
+  const canSubmit = !!title && !invalidProject && !invalidWorkspace && !invalidGroup && !invalidDates &&
+    !choosingCommand && (!startCommand || canStart)
     && !locked;
   const primaryLabel = command ? commandLabels[command.action]
     : manualTodo ? t("创建 Todo") : chat ? t("开始对话") : t("只创建");
@@ -156,7 +180,6 @@ export function QuickCapture({
       input.focus();
     }
     const off = standalone ? window.agenta?.onCaptureFocus?.(() => {
-      setSharing(false);
       textarea.current?.focus();
     }) : undefined;
     return () => {
@@ -166,7 +189,12 @@ export function QuickCapture({
   }, [standalone, store]);
 
   useLayoutEffect(() => {
-    if (!sharing) textarea.current?.focus();
+    composing.current = false;
+    const input = textarea.current;
+    if (captureSelection.current) {
+      input?.setSelectionRange(captureSelection.current.start, captureSelection.current.end);
+    }
+    input?.focus();
   }, [sharing]);
 
   useLayoutEffect(() => {
@@ -181,12 +209,13 @@ export function QuickCapture({
   }, [activeCommandId, text]);
 
   useEffect(() => {
-    if (sharing || !title || choosingCommand || triageText.trim().length < 2 || chat || sendToInbox) return;
+    if (sharing || !title || choosingCommand || invalidProject || invalidWorkspace ||
+      triageText.trim().length < 2 || chat || sendToInbox) return;
     let cancelled = false;
     const handle = window.setTimeout(async () => {
       try {
         const result = await rpc<TriageSuggestion>("router.suggest", { text: triageText, workspaceId });
-        if (!cancelled) setTriage({ text: triageText, workspaceId, suggestion: result });
+        if (!cancelled) setTriage({ text, workspaceId, suggestion: result });
       } catch {
         // RPC failures are shown by useApp.
       }
@@ -195,7 +224,7 @@ export function QuickCapture({
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [triageText, rpc, chat, sendToInbox, workspaceId, title, choosingCommand, sharing]);
+  }, [text, triageText, rpc, chat, sendToInbox, workspaceId, title, choosingCommand, sharing, invalidProject, invalidWorkspace]);
 
   function close() {
     if (standalone) window.agenta?.closeCapture();
@@ -249,8 +278,8 @@ export function QuickCapture({
         status: groupId ? "ready" : "unscheduled",
         priority: suggestion?.priority ?? "medium",
         quadrant: suggestion?.quadrant ?? "not_urgent_important",
-        dueAt: captureDueAt(date),
-        plannedStartAt: draft.plannedStart ? new Date(draft.plannedStart).toISOString() : null,
+        dueAt,
+        plannedStartAt,
         ...(project ? { projectId: project.id } : {}),
         groupId,
         assigneeAgentId: null,
@@ -281,7 +310,7 @@ export function QuickCapture({
     if (!submission) return;
     setShowCommands(false);
     try {
-      const result = await submitCapture(submission, rpc);
+      const result = await submitCapture(submission, rpc, () => store.edit({ todoSaved: true }));
       store.clear();
       if (result.kind === "inbox") {
         toast(t("已放入收件箱"), "success");
@@ -315,31 +344,58 @@ export function QuickCapture({
 
   async function saveShared({ spaceId, projectId, spaceName, projectName }: SharedCaptureTarget,
     fields: { title: string; description: string; doneWhen: string }) {
-    if (!store.beginSharedSubmission()) return;
+    if (!store.beginSharedSubmission({ spaceId, projectId, spaceName, projectName })) return;
+    setSharedFailure("");
+    let todo: { id: string };
     try {
-      const todo = await rpc<{ id: string }>("space.todoCreate", { spaceId, projectId, ...fields });
+      todo = await rpc<{ id: string }>("space.todoCreate", { spaceId, projectId, ...fields });
+      if (typeof todo?.id !== "string" || !todo.id) throw new Error("Missing shared Todo ID");
       store.clear();
-      const target = { spaceId, projectId, todoId: todo.id, spaceName, projectName };
-      if (standalone) window.agenta?.openSharedTodo?.(target);
-      else if (mountedStore.current === store) onOpenSharedTodo?.(target);
-      if (mountedStore.current === store) {
+    } catch (error) {
+      const rejection = sharedCaptureRejection(error);
+      if (rejection) {
+        store.edit({ unconfirmed: false, sharedReview: null });
+        if (mountedStore.current === store) {
+          setSharedFailure(t(rejection));
+          setSharedReload((value) => value + 1);
+        }
+      } else if (mountedStore.current === store) {
         setSharing(false);
-        close();
       }
-    } catch {
-      // Shared creation has no replay key. Keep the content locked until the user checks the space.
-      store.edit({ unconfirmed: true });
-      if (mountedStore.current === store) {
-        setSharing(false);
-        toast(t("请先在「{0} / {1}」核对是否已保存。", spaceName, projectName), "warning");
-      }
+      return;
     } finally {
       store.release();
+    }
+    if (mountedStore.current === store) {
+      const target = { spaceId, projectId, todoId: todo.id, spaceName, projectName };
+      if (standalone) window.agenta?.openSharedTodo?.(target);
+      else onOpenSharedTodo?.(target);
+      setSharedSelection(undefined);
+      setSharing(false);
+      close();
     }
   }
 
   function updateCaret(input: HTMLTextAreaElement) {
+    captureSelection.current = { start: input.selectionStart, end: input.selectionEnd };
     setCaret(input.selectionStart === input.selectionEnd ? input.selectionEnd : -1);
+  }
+
+  function changeText(value: string) {
+    const cleared = hasCaptureContent(text) && !hasCaptureContent(value);
+    store.edit(cleared ? { text: value, doneWhen: null, dueDate: null, plannedStart: "" } : { text: value });
+    setTriage(null);
+    setAskedToStart(false);
+  }
+
+  function changeWorkspace(workspaceChoice: string | null) {
+    setTriage(null);
+    store.edit({ workspaceChoice });
+  }
+
+  function switchCapture(shared: boolean) {
+    if (textarea.current) updateCaret(textarea.current);
+    setSharing(shared);
   }
 
   function selectCommand(prefix: string) {
@@ -350,13 +406,14 @@ export function QuickCapture({
     if (completed.text === text) input?.setSelectionRange(completed.caret, completed.caret);
     else caretAfterCommand.current = completed.caret;
     store.edit({ text: completed.text });
+    setTriage(null);
     setShowCommands(false);
   }
 
   function onPanelKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     if (event.key !== "Escape" || event.defaultPrevented) return;
     event.stopPropagation();
-    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (composing.current || captureIsComposing(event.nativeEvent)) return;
     event.preventDefault();
     if (event.repeat) return;
     if (commandOptions.length) setShowCommands(false);
@@ -364,7 +421,7 @@ export function QuickCapture({
   }
 
   function onInputKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (composing.current || captureIsComposing(event.nativeEvent)) return;
     if (commandOptions.length && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       if (event.key === "Enter" || event.key === "Tab") {
         event.preventDefault();
@@ -386,8 +443,11 @@ export function QuickCapture({
 
   if (sharing) {
     return <SharedQuickCapture text={text} doneWhen={draft.doneWhen ?? ""} busy={busy}
-      onText={(text) => store.edit({ text })} onDoneWhen={(doneWhen) => store.edit({ doneWhen })}
-      onBack={() => setSharing(false)} onSave={saveShared} />;
+      inputRef={textarea} composing={composing} selection={sharedSelection} reload={sharedReload} failure={sharedFailure}
+      onSelection={(target) => { setSharedSelection(target); setSharedFailure(""); }}
+      onSelect={(event) => updateCaret(event.currentTarget)}
+      onText={changeText} onDoneWhen={(doneWhen) => store.edit({ doneWhen })}
+      onBack={() => switchCapture(false)} onSave={saveShared} />;
   }
 
   return (
@@ -402,12 +462,8 @@ export function QuickCapture({
             readOnly={locked}
             onChange={(event) => {
               const input = event.currentTarget;
-              const cleared = hasCaptureContent(text) && !hasCaptureContent(input.value);
-              store.edit(cleared
-                ? { text: input.value, doneWhen: null, dueDate: null }
-                : { text: input.value });
+              changeText(input.value);
               updateCaret(input);
-              setAskedToStart(false);
               setActiveCommand(0);
               setShowCommands(true);
             }}
@@ -417,11 +473,14 @@ export function QuickCapture({
             }}
             onSelect={(event) => updateCaret(event.currentTarget)}
             onBlur={() => setShowCommands(false)}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
             onKeyDown={onInputKeyDown}
             aria-label={sendToInbox ? t("收件箱内容") : chat ? t("第一条消息") : t("Todo 内容")}
             aria-autocomplete={commands.length ? "list" : undefined}
             aria-controls={activeCommandId ? commandMenuId : undefined}
             aria-activedescendant={activeCommandId}
+            aria-describedby={needsCommandBody && !locked ? `${commandMenuId}-body` : undefined}
             placeholder={commands.length ? t("输入任务，或键入 / 选择指令") : t("想完成什么？")}
             rows={2}
           />
@@ -447,6 +506,9 @@ export function QuickCapture({
         </div>
       </div>
       <div className="capture-body">
+        {needsCommandBody && !locked ? (
+          <p id={`${commandMenuId}-body`} className="capture-error" role="status">{t("请在指令后输入内容。")}</p>
+        ) : null}
         {projectTodo ? (
           <div className="capture-project">
             <span>{t("所属项目")}</span>
@@ -468,7 +530,7 @@ export function QuickCapture({
                   label: entry.id === defaultDirectory?.id ? t("默认工作区 · {0}", entry.name) : entry.name,
                 })),
               ]}
-              onChange={(workspaceChoice) => store.edit({ workspaceChoice })}
+              onChange={changeWorkspace}
             />
           </div>
           {!sendToInbox ? <div>
@@ -479,6 +541,7 @@ export function QuickCapture({
               disabled={locked}
               options={[
                 { value: "", label: t("未分配") },
+                ...(chosenGroup !== null ? [{ value: "automatic", label: t("恢复自动选择小组") }] : []),
                 ...(groupId && !targetGroup ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
                 ...groups.map((group) => ({
                   value: group.id,
@@ -489,7 +552,7 @@ export function QuickCapture({
                 })),
                 ...(!command && mode === "capture" ? [{ value: "chat", label: t("只开个会话") }] : []),
               ]}
-              onChange={(groupChoice) => store.edit({ groupChoice })}
+              onChange={(groupChoice) => store.edit({ groupChoice: groupChoice === "automatic" ? null : groupChoice })}
             />
           </div> : null}
           {window.agenta?.pickDirectory ? (
@@ -497,12 +560,24 @@ export function QuickCapture({
               {t(projectTodo ? "添加执行目录" : "＋ 添加工作区")}
             </button>
           ) : null}
-          {invalidWorkspace ? (
-            <p className="capture-error" role="alert">{t("当前工作区不可用，请选择其他工作区。")}</p>
+          {invalidProject ? (
+            <p className="capture-error" role="alert">{t("当前项目已不可用，请返回后选择其他项目。")}</p>
+          ) : invalidWorkspace ? (
+            <div className="capture-error">
+              <p role="alert">{t("当前工作区不可用，请选择其他工作区。")}</p>
+              {workspaceChoice ? <button type="button" className="ghost-button" disabled={locked}
+                onClick={() => changeWorkspace(null)}>{t("恢复默认执行目录")}</button> : null}
+            </div>
           ) : invalidGroup ? (
-            <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p>
+            <p className="capture-error" role="alert">{t(!targetGroup
+              ? "上次选择的小组已不可用，请重新选择。"
+              : "当前小组无法使用这个工作区，请更换小组或工作区。")}</p>
           ) : needsGroup ? (
-            <p className="capture-error" role="alert">{t("选择小组后才能创建并开始。")}</p>
+            <p className="capture-error" role="alert">{t(noEligibleGroups
+              ? "没有可在当前目录开工的小组，请更换执行目录或添加小组。"
+              : "选择小组后才能创建并开始。")}</p>
+          ) : missingProjectDirectory && workspaceChoice === null ? (
+            <p className="capture-error" role="status">{t("项目默认目录已不可用，当前使用临时工作区。")}</p>
           ) : null}
         </div>
         {!chat && !sendToInbox ? (
@@ -558,7 +633,15 @@ export function QuickCapture({
                   plannedStartInput.current?.focus();
                 }}>{t("采用计划开始建议 {0}", startSuggestion.replace("T", " "))}</button>
               ) : null}
+              {draft.plannedStart ? (
+                <button type="button" className="ghost-button" disabled={locked}
+                  aria-label={t("清除计划开始时间")} onClick={() => {
+                    store.edit({ plannedStart: "" });
+                    plannedStartInput.current?.focus();
+                  }}>{t("清空")}</button>
+              ) : null}
             </div>
+            {invalidDates ? <p className="capture-error" role="alert">{invalidDates}</p> : null}
             <div className="capture-criteria">
               <div className="capture-criteria-header">
                 <label className="field-label" htmlFor={criteriaId}>{t("完成标准")}</label>
@@ -591,15 +674,17 @@ export function QuickCapture({
       </div>
       {awaitingRetry && !busy ? (
         <div className="capture-confirmation">
-          <p role="alert">{t("提交未确认。可重试同一次提交，也可核对结果后编辑草稿。")}</p>
+          <p role="alert">{t(draft.todoSaved
+            ? "Todo 已创建，开工结果未确认。重试会沿用同一次提交。"
+            : "提交未确认。可重试同一次提交，也可核对结果后编辑草稿。")}</p>
           <div>
             <button type="button" className="primary-button" onClick={() => void submit()}>
               {t("重试提交")}
             </button>
-            <button type="button" className="ghost-button" onClick={() => {
+            {!draft.todoSaved ? <button type="button" className="ghost-button" onClick={() => {
               store.edit({ editingPending: true });
               textarea.current?.focus();
-            }}>{t("核对后编辑草稿")}</button>
+            }}>{t("核对后编辑草稿")}</button> : null}
             <button type="button" className="ghost-button" onClick={() => {
               store.clear();
               textarea.current?.focus();
@@ -609,11 +694,17 @@ export function QuickCapture({
       ) : null}
       {draft.unconfirmed && !busy ? (
         <div className="capture-confirmation">
-          <p role="alert">{t("未能确认是否已提交。请先检查是否已保存，再决定是否重试。")}</p>
+          <p role="alert">{draft.sharedReview
+            ? t("请先在「{0} / {1}」核对是否已保存。", draft.sharedReview.spaceName, draft.sharedReview.projectName)
+            : t("未能确认是否已提交。请先检查是否已保存，再决定是否重试。")}</p>
           <div>
             <button type="button" className="ghost-button" onClick={() => {
-              store.edit({ unconfirmed: false });
-              textarea.current?.focus();
+              const previous = draft.sharedReview;
+              store.edit({ unconfirmed: false, sharedReview: null });
+              if (previous) {
+                setSharedSelection(previous);
+                setSharing(true);
+              } else textarea.current?.focus();
             }}>{t("确认未保存，允许重试")}</button>
             <button type="button" className="ghost-button" onClick={() => {
               store.clear();
@@ -633,7 +724,7 @@ export function QuickCapture({
         <div className="capture-actions">
           {!manualTodo && projects && (standalone ? window.agenta?.openSharedTodo : onOpenSharedTodo) ? (
             <button type="button" className="ghost-button" disabled={locked || !!draft.pending}
-              onClick={() => setSharing(true)}>{t("选择共享项目")}</button>
+              onClick={() => switchCapture(true)}>{t("选择共享项目")}</button>
           ) : null}
           {!command && !chat && canStart ? (
             <button type="button" className="ghost-button" disabled={!canSubmit} onClick={() => void submit(true)}>
