@@ -12,16 +12,17 @@ import type { ConversationContextRef } from "../lib/conversation-context";
 export function reviewReference(sessionId: string, feedback: DiffFeedback): ConversationContextRef {
   return {
     kind: "review", sessionId,
-    path: `${feedback.path}:${feedback.startLine}`,
+    path: feedback.path,
     label: `${feedback.path}:${feedback.startLine}${feedback.startLine === feedback.endLine ? "" : `–${feedback.endLine}`}`,
     text: appendDiffFeedback("", feedback),
   };
 }
 
-export function SessionChangesPanel({ session, events, taskBase, preferTaskBase, onFeedback }: {
+export function SessionChangesPanel({ session, events, taskBase, preferTaskBase, preferReportedBase, onFeedback }: {
   session: Session;
   taskBase?: string;
   preferTaskBase?: boolean;
+  preferReportedBase?: boolean;
   events?: SessionEvent[];
   onFeedback?: (feedback: DiffFeedback) => void;
 }) {
@@ -43,5 +44,6 @@ export function SessionChangesPanel({ session, events, taskBase, preferTaskBase,
     event.kind === "turn_completed" ? event.seq : last, undefined)
     ?? (session.status === "waiting_input" ? session.updatedAt : session.id);
   return <ConversationChanges sessionId={session.id} loadSources={loadSources} loadDiff={loadDiff}
-    taskBase={taskBase} preferTaskBase={preferTaskBase} revision={revision} turnLabels={turnLabels} onFeedback={onFeedback} />;
+    taskBase={taskBase} preferTaskBase={preferTaskBase} preferReportedBase={preferReportedBase}
+    revision={revision} turnLabels={turnLabels} onFeedback={onFeedback} />;
 }

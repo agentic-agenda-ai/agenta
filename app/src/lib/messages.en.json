@@ -1552,5 +1552,16 @@
   "包含正文": "Include description",
   "包含完成标准": "Include acceptance criteria",
   "可共享的证据链接（每行一条）": "Shareable evidence links (one per line)",
-  "发布失败，请重试。": "Publishing failed. Try again."
+  "发布失败，请重试。": "Publishing failed. Try again.",
+  "__CONV": "Conversation recovery and review",
+  "当前回合已变更。请按 Enter 发送或排队。": "The active turn changed. Press Enter to send or queue this message.",
+  "请先腾出草稿或暂存位置，再恢复旧消息。": "Free up the draft or stash before restoring the earlier message.",
+  "决定已发送，等待运行时确认": "Decision sent. Waiting for the runtime to confirm.",
+  "无法提交审批决定，请重试。": "Couldn’t submit the approval decision. Try again.",
+  "答案已提交": "Answers submitted",
+  "返回原 Todo": "Return to original Todo",
+  "当前无法编辑这条历史消息。": "This earlier message can’t be edited right now.",
+  "完整工具输出": "Full tool output",
+  "收起工具输出": "Collapse tool output",
+  "查看完整输出": "Show full output"
 }
