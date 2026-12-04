@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useId, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 import type { InboxItem, InboxStatus, Todo } from "../protocol";
 import { useApp } from "../state";
 import { dateTime, relativeTime, sourceClass, sourceKindLabel, sourceLabel } from "../lib/format";
@@ -58,10 +58,9 @@ const actionAppearance: Record<InboxControl, { label: string; glyph: string }> =
   openTodo: { label: "查看 Todo", glyph: "↗" },
 };
 
-const actionFeedback: Record<InboxAction, string> = {
+const actionFeedback: Record<Exclude<InboxAction, "archive">, string> = {
   read: "已标记已读",
   unread: "已标记未读",
-  archive: "已归档",
   restore: "已移回收件箱",
   snooze: "已稍后",
   unsnooze: "已清除稍后提醒，消息已移回待处理",
@@ -115,6 +114,7 @@ function InboxActions({
             data-inbox-action={action}
             aria-label={compact ? t(label) : undefined}
             data-tooltip={compact ? t(label) : undefined}
+            aria-keyshortcuts={action === "archive" ? "E" : undefined}
             aria-disabled={busy || undefined}
             onClick={(event) => onAction(item, action, event.currentTarget)}
           >
@@ -226,6 +226,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
   const [filter, setFilter] = useState<InboxFilter>("messages");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [undoId, setUndoId] = useState<string | null>(null);
   const [dialog, setDialog] = useState<MessageDialog | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const inFlight = useRef(new Set<string>());
@@ -235,12 +236,16 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
   const searchRef = useRef<HTMLInputElement>(null);
   const activeFilterRef = useRef<HTMLButtonElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
+  const undoRef = useRef<HTMLButtonElement>(null);
   const returnPosition = useRef<(ItemFocus & { scrollTop: number }) | null>(null);
   const lastItemFocus = useRef<ItemFocus | null>(null);
   const dialogOpener = useRef<ItemFocus | null>(null);
 
   const inbox = (bootstrap?.inbox ?? []).map(localizeReminder);
   const selected = inbox.find((item) => item.id === selectedId);
+  const undoItem = inbox.find((item) =>
+    item.id === undoId && (inboxSection(item) === "archive" || busyIds.has(item.id))
+  );
   const openTodos = new Map((bootstrap?.todos ?? []).filter((todo) => todo.status !== "archived")
     .map((todo) => [todo.id, todo]));
   const linkedTodo = selected?.todoId ? openTodos.get(selected.todoId) : undefined;
@@ -276,7 +281,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
     const scope = selected ? pageRef.current : row?.closest(".inbox-item");
     const nextAction = replacement && scope?.querySelector<HTMLButtonElement>(`[data-inbox-action="${replacement}"]`);
     const nearby = rows[Math.max(0, Math.min(index, rows.length - 1))];
-    const fallback = selected ? backRef.current : row ?? nearby ?? activeFilterRef.current;
+    const fallback = selected ? backRef.current : row ?? nearby ?? undoRef.current ?? activeFilterRef.current;
     (nextAction || fallback)?.focus();
   }
 
@@ -297,7 +302,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
   useLayoutEffect(() => {
     if (dialog) return;
     const focus = dialogOpener.current ?? lastItemFocus.current;
-    if (!focus || (!dialogOpener.current && focus.button?.isConnected)) return;
+    if (!focus || inFlight.current.has(focus.id) || (!dialogOpener.current && focus.button?.isConnected)) return;
     dialogOpener.current = null;
     lastItemFocus.current = null;
     // An asynchronous update may finish after the user has moved to a different control.
@@ -371,13 +376,58 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
         reply: extra?.reply,
         snoozeUntil: extra?.snoozeUntil,
       });
-      if (!extra?.quiet) toast(t(actionFeedback[action]), "success");
+      if (action === "archive") {
+        if (item.status === "snoozed") {
+          toast(t("已归档，原提醒已清除"), "success");
+        } else {
+          setUndoId(item.id);
+        }
+        setSelectedId((id) => id === item.id ? null : id);
+      } else {
+        if (action === "restore") setUndoId((id) => id === item.id ? null : id);
+        if (!extra?.quiet) toast(t(actionFeedback[action]), "success");
+      }
       return true;
     } finally {
       inFlight.current.delete(item.id);
       setBusyIds(new Set(inFlight.current));
     }
   }
+
+  function undoArchive() {
+    if (undoItem && inboxSection(undoItem) === "archive") {
+      void act(undoItem, "restore").catch(() => undefined);
+    }
+  }
+
+  const archiveShortcut = useEffectEvent((event: globalThis.KeyboardEvent) => {
+    const key = event.key.toLowerCase();
+    if (key !== "e" && key !== "z") return;
+    if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || dialog ||
+        document.querySelector('[aria-modal="true"], dialog:modal')) return;
+    const target = event.target;
+    if (target instanceof HTMLElement &&
+        (target.isContentEditable || target.closest('input, textarea, select, [role="textbox"], .inbox-search'))) return;
+
+    if (key === "z") {
+      if (!undoItem) return;
+      event.preventDefault();
+      undoArchive();
+    } else if (target instanceof HTMLElement && pageRef.current?.contains(target)) {
+      const scope = target.closest<HTMLElement>(".inbox-item, .inbox-detail-toolbar, .inbox-detail");
+      const item = (selected ? [selected] : items).find((entry) => entry.id === scope?.dataset.inboxItem);
+      if (!item || inboxSection(item) === "archive") return;
+      event.preventDefault();
+      void act(item, "archive").catch(() => undefined);
+    }
+  });
+
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => archiveShortcut(event);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   function closeDialog() {
     if (dialog && !inFlight.current.has(dialog.item.id)) setDialog(null);
@@ -436,7 +486,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
               <InboxActions item={selected} onAction={handleAction} busy={busyIds.has(selected.id)} />
             </div>
             <div className="page-body">
-              <article className="inbox-detail" aria-labelledby="inbox-subject" data-inbox-item={selected.id}>
+              <article className="inbox-detail" aria-labelledby="inbox-subject" data-inbox-item={selected.id} tabIndex={-1}>
                 <h1 id="inbox-subject">{selected.title}</h1>
                 <div className="inbox-detail-meta">
                   <span className={`source-chip inbox-source ${sourceClass(selected.source)}`}>
@@ -531,7 +581,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
                       className="inbox-message-trigger"
                       data-message-id={item.id}
                       aria-label={label}
-                      aria-keyshortcuts="ArrowUp ArrowDown Home End"
+                      aria-keyshortcuts={section === "archive" ? "ArrowUp ArrowDown Home End" : "ArrowUp ArrowDown Home End E"}
                       onKeyDown={moveBetweenMessages}
                       onClick={() => openMessage(item)}
                     >
@@ -562,6 +612,15 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
             </div>
           </>
         )}
+        {undoItem ? (
+          <div className="inbox-undo" data-inbox-item={undoItem.id}>
+            <span role="status">{t("已归档「{0}」", undoItem.title)}</span>
+            <button type="button" className="ghost-button" ref={undoRef}
+              aria-keyshortcuts="Z" aria-disabled={busyIds.has(undoItem.id) || undefined} onClick={undoArchive}>
+              {t("撤销归档")}
+            </button>
+          </div>
+        ) : null}
       </div>
       {dialog ? (
         <div className="inbox-dialog" onKeyDown={containDialogTab}>
