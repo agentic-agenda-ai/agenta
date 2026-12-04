@@ -1199,3 +1199,316 @@ async fn archiving_keeps_history_and_clears_unstarted_runs_and_agent_invites() {
     assert_eq!(claim().await.1["result"]["todoId"], queued["id"]);
     cleanup(state).await;
 }
+
+async fn loopback(
+    mut state: super::AppState,
+) -> (super::AppState, Url, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state.port = listener.local_addr().unwrap().port();
+    let origin = Url::parse(&format!("http://127.0.0.1:{}", state.port)).unwrap();
+    let app = crate::ws::router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (state, origin, server)
+}
+
+async fn desktop_rpc(origin: &Url, token: &str, method: &str, params: Value) -> Value {
+    crate::space_worker::transport::post_member(
+        origin,
+        "rpc",
+        token,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn desktop_member_join_lists_projects_and_preserves_hub_permissions_after_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hub, hub_origin, hub_server) = loopback(fixture().await).await;
+    let (desktop, desktop_origin, desktop_server) = loopback(fixture().await).await;
+    let hub_token = &hub.auth_token;
+    let desktop_token = desktop.auth_token.clone();
+
+    let mut local_space = desktop_rpc(
+        &desktop_origin,
+        &desktop_token,
+        "space.create",
+        json!({"name": "Desktop-owned"}),
+    )
+    .await;
+    local_space = local_space["result"].take();
+    let space = desktop_rpc(
+        &hub_origin,
+        hub_token,
+        "space.create",
+        json!({"name": "Hub-owned"}),
+    )
+    .await;
+    let space = &space["result"];
+    let scope = json!({"spaceId": space["id"]});
+    let project = desktop_rpc(
+        &hub_origin,
+        hub_token,
+        "space.projectCreate",
+        json!({"spaceId": space["id"], "name": "Release"}),
+    )
+    .await;
+    let project_id = &project["result"]["id"];
+    let todo = desktop_rpc(
+        &hub_origin,
+        hub_token,
+        "space.todoCreate",
+        json!({
+            "spaceId": space["id"], "projectId": project_id, "title": "Verify release",
+            "description": "", "doneWhen": "Checked",
+        }),
+    )
+    .await;
+    assert_eq!(todo["result"]["projectId"], *project_id);
+    let link = desktop_rpc(
+        &hub_origin,
+        hub_token,
+        "space.invite",
+        json!({
+            "spaceId": space["id"], "projectId": project_id, "name": "Alex",
+        }),
+    )
+    .await;
+    let link = string(&link["result"], "url");
+    let params = json!({"inviteUrl": link});
+    let unsigned = crate::space_worker::transport::post_member::<Value>(
+        &desktop_origin,
+        "rpc",
+        "invalid-token",
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "space.join", "params": params,
+        }),
+    )
+    .await;
+    assert_eq!(
+        unsigned.unwrap_err(),
+        crate::space_worker::transport::Error::Authorization
+    );
+    assert_eq!(
+        desktop_rpc(&desktop_origin, &desktop_token, "space.list", json!({})).await["result"],
+        json!([local_space])
+    );
+    let joined = desktop_rpc(
+        &desktop_origin,
+        &desktop_token,
+        "space.join",
+        params.clone(),
+    )
+    .await;
+    assert_eq!(
+        joined["result"],
+        json!({"space": space, "projectId": project_id})
+    );
+    let credential_path = desktop.home.join("space-members/connections.json");
+    assert_eq!(
+        std::fs::metadata(&credential_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(credential_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let saved: Value = serde_json::from_slice(&std::fs::read(&credential_path).unwrap()).unwrap();
+    let credential = string(&saved[0], "credential");
+    let invitation = Url::parse(link).unwrap();
+    assert!(!saved.to_string().contains(invitation.fragment().unwrap()));
+    assert!(!joined.to_string().contains(credential));
+    assert_eq!(
+        saved[0]["source"],
+        format!("{}spaces/{}", hub_origin, string(space, "id"))
+    );
+    assert_eq!(
+        desktop_rpc(
+            &desktop_origin,
+            &desktop_token,
+            "space.join",
+            params.clone()
+        )
+        .await["result"],
+        joined["result"]
+    );
+    let local_view = desktop_rpc(
+        &desktop_origin,
+        &desktop_token,
+        "space.get",
+        json!({"spaceId": local_space["id"]}),
+    )
+    .await;
+    assert_eq!(local_view["result"]["role"], "owner");
+
+    let member = desktop_rpc(&desktop_origin, &desktop_token, "space.get", scope.clone()).await;
+    assert!(!member.to_string().contains(credential));
+    let member = &member["result"];
+    assert_eq!(member["role"], "member");
+    assert_eq!(member["projects"][1]["id"], *project_id);
+    let member_id = &member["actorId"];
+    let denied = desktop_rpc(
+        &desktop_origin,
+        &desktop_token,
+        "space.projectCreate",
+        json!({"spaceId": space["id"], "name": "Forbidden"}),
+    )
+    .await;
+    assert!(denied["error"].is_object());
+    let mutation = |version, title| {
+        json!({
+            "spaceId": space["id"], "todoId": todo["result"]["id"], "version": version, "title": title,
+        })
+    };
+    let updated = desktop_rpc(
+        &desktop_origin,
+        &desktop_token,
+        "space.todoUpdate",
+        mutation(1, "Updated by Alex"),
+    )
+    .await;
+    assert_eq!(updated["result"]["updatedBy"], *member_id);
+    assert_eq!(
+        desktop_rpc(&hub_origin, hub_token, "space.get", scope.clone()).await["result"]["todos"][0]
+            ["title"],
+        "Updated by Alex"
+    );
+
+    desktop_server.abort();
+    let _ = desktop_server.await;
+    desktop.store.pool().close().await;
+    let restarted = super::AppState {
+        store: agenta_core::Store::open(&desktop.home.join("agenta.db"))
+            .await
+            .unwrap(),
+        auth_token: "rotated-desktop-auth".into(),
+        ..desktop
+    };
+    let (restarted, origin, restarted_server) = loopback(restarted).await;
+    let token = &restarted.auth_token;
+    let list = desktop_rpc(&origin, token, "space.list", json!({})).await;
+    assert_eq!(list["result"], json!([local_space, space]));
+    assert!(!list.to_string().contains(credential));
+    assert_eq!(
+        desktop_rpc(&origin, token, "space.get", scope.clone()).await["result"]["actorId"],
+        *member_id
+    );
+    let updated = desktop_rpc(
+        &origin,
+        token,
+        "space.todoUpdate",
+        mutation(2, "Updated after restart"),
+    )
+    .await;
+    assert_eq!(updated["result"]["title"], "Updated after restart");
+
+    let revoked = desktop_rpc(
+        &hub_origin,
+        hub_token,
+        "space.memberRevoke",
+        json!({
+            "spaceId": space["id"], "memberId": member_id,
+        }),
+    )
+    .await;
+    assert!(revoked["error"].is_null());
+    for (method, params) in [
+        ("space.get", scope.clone()),
+        ("space.todoUpdate", mutation(3, "Must not update")),
+        ("space.join", params),
+    ] {
+        let reply = desktop_rpc(&origin, token, method, params).await;
+        assert!(reply["result"].is_null());
+        assert!(reply["error"].is_object());
+        assert!(!reply.to_string().contains(credential));
+    }
+    assert_eq!(
+        desktop_rpc(&hub_origin, hub_token, "space.get", scope).await["result"]["todos"][0]
+            ["title"],
+        "Updated after restart"
+    );
+    restarted_server.abort();
+    hub_server.abort();
+    cleanup(restarted).await;
+    cleanup(hub).await;
+}
+
+#[tokio::test]
+async fn desktop_member_transport_never_follows_redirects_or_returns_echoed_credentials() {
+    use axum::{extract::State, response::IntoResponse, routing::post as route_post, Json};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_url = format!("http://{}/capture", sink_listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let sink = Router::new()
+        .route(
+            "/capture",
+            route_post(|State(hits): State<Arc<AtomicUsize>>| async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                StatusCode::OK
+            }),
+        )
+        .with_state(hits.clone());
+    let sink_server = tokio::spawn(async move { axum::serve(sink_listener, sink).await.unwrap() });
+
+    let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_address = hub_listener.local_addr().unwrap();
+    let space_id = uuid::Uuid::new_v4().to_string();
+    let secret = "x".repeat(72);
+    let redemption = json!({"space": {"id": space_id, "name": "Scope"}, "credential": secret});
+    let compromised = Router::new()
+        .route("/spaces/{id}/join", route_post(move || async move { Json(redemption) }))
+        .route("/spaces/{id}/rpc", route_post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+            if body["method"] == "space.get" {
+                Json(json!({"result": {"credential": headers["authorization"].to_str().unwrap()}})).into_response()
+            } else {
+                (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, redirect_url)]).into_response()
+            }
+        }));
+    let hub_server =
+        tokio::spawn(async move { axum::serve(hub_listener, compromised).await.unwrap() });
+    let state = fixture().await;
+    let app = crate::ws::router(state.clone());
+    owner(
+        &app,
+        "space.join",
+        json!({"inviteUrl": format!("http://{hub_address}/spaces/{space_id}#{}", "i".repeat(72))}),
+    )
+    .await;
+    for (method, params) in [
+        ("space.get", json!({"spaceId": space_id})),
+        (
+            "space.todoCreate",
+            json!({"spaceId": space_id, "title": "Test", "description": "", "doneWhen": "Test"}),
+        ),
+    ] {
+        let (_, reply) = post(
+            &app,
+            "/rpc",
+            "test-token",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+            }),
+        )
+        .await;
+        assert!(reply["error"].is_object());
+        assert!(!reply.to_string().contains(&secret));
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    hub_server.abort();
+    sink_server.abort();
+    cleanup(state).await;
+}

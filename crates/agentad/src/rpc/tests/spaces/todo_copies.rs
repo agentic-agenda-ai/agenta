@@ -62,7 +62,7 @@ async fn personal_copy_is_a_projection_and_retries_after_the_hub_commits() {
     )
     .await
     .unwrap();
-    let response = crate::spaces::owner(
+    let response = crate::spaces::desktop(
         &state,
         "space.todoCreateCopy",
         Some(json!({

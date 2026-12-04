@@ -60,7 +60,7 @@ pub(crate) async fn publish(
         }
         (copy.space_name, copy.project_name)
     } else {
-        let value = spaces::owner(
+        let value = spaces::desktop(
             state,
             "space.get",
             Some(json!({"spaceId": params.space_id})),
@@ -87,7 +87,7 @@ pub(crate) async fn publish(
         .as_ref()
         .ok_or_else(|| rpc::internal("发布记录缺少确认内容"))?;
     // The local source ID and its evidence never enter the Hub request.
-    let reply = spaces::owner(
+    let reply = spaces::desktop(
         state,
         "space.todoCreateCopy",
         Some(json!({

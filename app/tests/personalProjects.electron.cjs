@@ -23,6 +23,9 @@ function installFixture() {
     tags: [], workspaceIds: [], plan: [], pullRequests: [], createdAt: at, updatedAt: at, dueAt: dayAt(0),
   }];
   const space = { id: "team", name: "客户端团队", role: "owner" };
+  const invitedSpace = { id: "12345678-1234-1234-1234-123456789abc", name: "受邀空间" };
+  const invitedProject = { id: "12345678-1234-1234-1234-123456789abd", name: "受邀发布", agentIds: [], reviewPolicy: "assignee" };
+  const hostedSpaces = [space];
   const snapshot = {
     settings: { onboarded: true, theme: "dark", inputCommands: [], defaultWorkspaceId: "repo" },
     groups, workspaces: [workspace], projects, todos,
@@ -106,8 +109,25 @@ function installFixture() {
         case "project.list": return reply(projects);
         case "delivery.due":
         case "approval.listForTodo": return reply([]);
-        case "space.list": return reply([space]);
+        case "space.list": return reply(hostedSpaces);
+        case "space.join": {
+          const url = new URL(params.inviteUrl);
+          if (url.protocol !== "https:" || url.pathname !== `/spaces/${invitedSpace.id}`) {
+            return emit({ jsonrpc: "2.0", id, error: { message: "请输入有效的协作空间成员邀请链接。" } });
+          }
+          hostedSpaces.push(invitedSpace);
+          return reply({ space: invitedSpace, projectId: invitedProject.id });
+        }
         case "space.get":
+          if (params.spaceId === invitedSpace.id) {
+            return reply({
+              ...invitedSpace, role: "member", actorId: "member", groups: [], runs: [], followups: [],
+              agents: [], members: [{ id: "member", name: "我", active: true }],
+              todos: [{ id: "joined-todo", projectId: invitedProject.id, title: "邀请项目事项", status: "open", version: 1 }],
+              projects: [{ id: "other", name: "默认项目", agentIds: [], reviewPolicy: "assignee" }, invitedProject],
+              defaultProjectId: "other",
+            });
+          }
           if (window.projectFixture.spaceDenied) {
             return emit({ jsonrpc: "2.0", id, error: { code: -32000, message: "Access denied" } });
           }
@@ -309,25 +329,21 @@ async function run() {
     assert.equal(await field('.todo-filters [aria-label="小组"]'), "maintenance");
 
     const invitePath = "/spaces/12345678-1234-1234-1234-123456789abc";
+    const invalid = `http://example.test${invitePath}#demo-secret`;
     await click(".side-manage", "加入空间");
-    await input("#join-space-invite", `http://example.test${invitePath}#demo-secret`);
-    await click(`${dialog} button[type=submit]`, "打开邀请");
+    await input("#join-space-invite", invalid);
+    await click(`${dialog} button[type=submit]`, "加入");
     await find(`${dialog} [role=alert]`, "请输入有效的协作空间成员邀请链接");
-    await input("#join-space-invite", `https://example.test${invitePath}/agent-accept#demo-secret`);
-    await click(`${dialog} button[type=submit]`, "打开邀请");
+    assert.equal(await field("#join-space-invite"), invalid);
+    const link = `https://example.test${invitePath}?project=12345678-1234-1234-1234-123456789abd#demo-secret`;
+    await input("#join-space-invite", link);
+    await click(`${dialog} button[type=submit]`, "加入");
+    await find(".app-main:not([inert])");
+    await find(".side-space-projects .side-item[aria-current=page]", "受邀发布");
+    await find(".todo-row", "邀请项目事项");
+    assert.equal((await calls("space.join")).at(-1).inviteUrl, link);
     assert.deepEqual(await page(() => window.projectFixture.opened), []);
-    for (const invite of [`https://example.test${invitePath}?project=12345678-1234-1234-1234-123456789abc#demo-secret`, `http://127.0.0.1:4719${invitePath}#local-secret`]) {
-      await input("#join-space-invite", invite);
-      await click(`${dialog} button[type=submit]`, "打开邀请");
-      await find(".app-main:not([inert])");
-      const state = await page(() => ({
-        opened: window.projectFixture.opened.at(-1),
-        persisted: JSON.stringify([Object.values(localStorage), Object.values(sessionStorage)]),
-      }));
-      assert.equal(state.opened, invite);
-      assert.doesNotMatch(state.persisted, /demo-secret|local-secret/);
-      if (invite.startsWith("https:")) await click(".side-manage", "加入空间");
-    }
+    assert.doesNotMatch(await page(() => JSON.stringify([Object.values(localStorage), Object.values(sessionStorage)])), /demo-secret/);
 
     await click(".todo-prerequisites button", "发布副本");
     await input("#publish-copy-space", "team");

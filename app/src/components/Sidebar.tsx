@@ -293,10 +293,8 @@ export function Sidebar({
               <button type="button" className="side-manage" aria-label={t("刷新空间列表")}
                 data-tooltip={t("刷新空间列表")} disabled={!connected || spaceListStatus === "loading"}
                 onClick={onRefreshSpaces}>↻</button>
-              {window.agenta?.openExternal ? (
-                <button type="button" className="side-manage" aria-label={t("加入空间")}
-                  onClick={(event) => onJoinSpace(event.currentTarget)}>{t("加入")}</button>
-              ) : null}
+              <button type="button" className="side-manage" aria-label={t("加入空间")}
+                disabled={!connected} onClick={(event) => onJoinSpace(event.currentTarget)}>{t("加入")}</button>
               <button type="button" className="side-manage" aria-label={t("新建空间")}
                 disabled={!connected} onClick={(event) => onNewSpace(event.currentTarget)}>{t("新建")}</button>
             </div>

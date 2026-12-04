@@ -1,7 +1,7 @@
 mod followup;
 #[cfg(test)]
 mod tests;
-mod transport;
+pub(crate) mod transport;
 
 use crate::{rpc, state::AppState};
 use agenta_protocol::{
@@ -15,10 +15,11 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{HashMap, HashSet},
-    io::{ErrorKind, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -179,47 +180,11 @@ fn path(state: &AppState) -> PathBuf {
 }
 
 fn load(state: &AppState) -> Result<Vec<Connection>> {
-    let directory = path(state);
-    match std::fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0 => {}
-        Ok(_) => bail!("协作空间凭证目录权限无效"),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    }
-    let file = directory.join("connections.json");
-    match std::fs::symlink_metadata(&file) {
-        Ok(metadata) if metadata.is_file() && metadata.permissions().mode() & 0o077 == 0 => {}
-        Ok(_) => bail!("协作空间凭证文件权限无效"),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    }
-    let data = std::fs::read(file)?;
-    serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("协作空间连接记录无法读取"))
+    crate::spaces::credentials::load(&path(state))
 }
 
 fn save(state: &AppState, connections: &[Connection]) -> Result<()> {
-    let directory = path(state);
-    if !directory.exists() {
-        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
-    }
-    let temporary = directory.join(format!("connections-{}.tmp", Uuid::new_v4()));
-    let persist = || -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&serde_json::to_vec(connections)?)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, directory.join("connections.json"))?;
-        std::fs::File::open(&directory)?.sync_all()?;
-        Ok(())
-    };
-    let result = persist();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
+    crate::spaces::credentials::save(&path(state), connections)
 }
 
 fn changed(state: &AppState) {

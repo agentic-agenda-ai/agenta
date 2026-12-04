@@ -50,6 +50,8 @@ export type { ApprovalReviewer } from "./ApprovalReviewer";
 export type { ApproveParams } from "./ApproveParams";
 export type { Bootstrap } from "./Bootstrap";
 export type { BotBinding } from "./BotBinding";
+export type { JoinSpaceParams } from "./JoinSpaceParams";
+export type { JoinSpaceResult } from "./JoinSpaceResult";
 export type { LarkGroupTrigger } from "./LarkGroupTrigger";
 export type { LarkProjectOption } from "./LarkProjectOption";
 export type { LarkProjectTarget } from "./LarkProjectTarget";
