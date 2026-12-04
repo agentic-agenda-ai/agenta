@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
 import type { Agent, BotBinding, BotRoute, LarkGroupTrigger, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
 import { useApp } from "../state";
@@ -37,8 +38,9 @@ export function EditBotModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const { bootstrap, connection, onEvent, rpc } = useApp();
+  const { bootstrap, connection, onEvent, rpc, toast } = useApp();
   const groups = bootstrap?.groups ?? [];
+  const dispatchExample = `/do ${t("检查构建结果")}\n工作区：${t("名称")}`;
   const [profile, setProfile] = useState(agent.bot?.larkProfile ?? "");
   const [recipient, setRecipient] = useState(agent.bot?.ownerOpenId ?? "");
   const [route, setRoute] = useState<BotRoute>(agent.bot?.routeTo ?? "router");
@@ -482,6 +484,18 @@ export function EditBotModal({
             onChange={(event) => changeGroupTrigger({ botOpenId: event.currentTarget.value })}
           />
           <div className="step-sub">{t("填写同一个 Bot 的 Open ID 和唯一的触发群 ID。两项留空时关闭群触发。")}</div>
+        </div>
+        <div>
+          <h3 className="field-label">{t("群派工示例（默认指令）")}</h3>
+          <div className="bot-dispatch-example">
+            <pre><code>{dispatchExample}</code></pre>
+            <button type="button" className="ghost-button" onClick={() => void copyTextWithFeedback(dispatchExample, toast)}>
+              {t("复制示例")}
+            </button>
+          </div>
+          <p className="step-sub">
+            {t("在触发群先 @ Bot，再粘贴示例。将「名称」换成实际工作区名称，或省略第二行。")}
+          </p>
         </div>
         <label>
           <input
