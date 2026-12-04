@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { t } from "../lib/i18n";
 import { firstCaptureLine } from "../lib/quickCaptureInput";
 import { summarizeTodoTitle } from "../lib/todos";
+import type { SpaceProject } from "../protocol/SpaceProject";
 import type { SpaceSnapshot } from "../protocol/SpaceSnapshot";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { useApp } from "../state";
@@ -13,8 +14,6 @@ export type SharedCaptureTarget = {
   spaceName: string;
   projectName: string;
 };
-
-type ProjectOption = { id: string; name: string };
 
 export function SharedQuickCapture({ text, doneWhen, busy, onText, onDoneWhen, onBack, onSave }: {
   text: string;
@@ -29,7 +28,7 @@ export function SharedQuickCapture({ text, doneWhen, busy, onText, onDoneWhen, o
   const [spaces, setSpaces] = useState<SpaceSummary[]>();
   const [spaceId, setSpaceId] = useState("");
   const [projectId, setProjectId] = useState("");
-  const [projects, setProjects] = useState<ProjectOption[]>();
+  const [projects, setProjects] = useState<SpaceProject[]>();
   const [failed, setFailed] = useState(false);
   const online = connection === "online";
   const space = spaces?.find((entry) => entry.id === spaceId);
@@ -48,8 +47,8 @@ export function SharedQuickCapture({ text, doneWhen, busy, onText, onDoneWhen, o
   useEffect(() => {
     if (!online || !spaceId) return;
     let active = true;
-    void rpc<SpaceSnapshot & { projects?: ProjectOption[] }>("space.get", { spaceId }).then((snapshot) => {
-      if (active) setProjects(snapshot.projects ?? []);
+    void rpc<SpaceSnapshot>("space.get", { spaceId }).then((snapshot) => {
+      if (active) setProjects((snapshot.projects ?? []).filter((project) => !project.archived));
     }).catch(() => { if (active) setProjects([]); });
     return () => { active = false; };
   }, [online, rpc, spaceId]);

@@ -68,7 +68,8 @@ function installFixture() {
         case "space.get": return reply({
           ...space, actorId: "member", members: [], groups: [], agents: [], runs: [],
           todos: sharedTodos,
-          projects: [{ id: "shared", name: "共享待办" }, { id: "feishu", name: "飞书接入" }]
+          projects: [{ id: "shared", name: "共享待办" }, { id: "feishu", name: "飞书接入" },
+            { id: "archived", name: "已归档项目", archived: true }]
             .map((project) => ({ ...project, agentIds: [], reviewPolicy: "assignee" })),
           defaultProjectId: "shared",
         });
@@ -290,6 +291,8 @@ async function run() {
       assert.equal(await page(() => document.querySelector('.capture-footer button[type=submit]').disabled), true);
       await input("#capture-shared-space", "team");
       await input("#capture-shared-project", "feishu");
+      assert.equal(await page(() =>
+        Boolean(document.querySelector('#capture-shared-project option[value="archived"]'))), false);
       await find(".capture-sharing-note", "客户端团队");
       await input("#capture-shared-criteria", "收到消息");
       await click(".capture-footer button[type=submit]", "保存到共享项目");

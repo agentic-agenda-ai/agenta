@@ -155,6 +155,19 @@ impl Space {
         Ok(Reply::Value(json!({"ok": true})))
     }
 
+    pub(super) async fn cancel_archived_project_followups(
+        &mut self,
+        conn: &mut SqliteConnection,
+        actor: &str,
+        project_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.cancel_pending_followups(conn, actor, now, "项目已归档", |plan| {
+            plan.public.project_id == project_id
+        })
+        .await
+    }
+
     async fn cancel_pending_followups(
         &mut self,
         conn: &mut SqliteConnection,
@@ -413,6 +426,80 @@ mod tests {
             at,
             note: "Check CI".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn archiving_a_project_cancels_its_pending_followup() {
+        let (store, path, space, default_todo, _, default_agent, _) = fixture().await;
+        let project = owner(
+            &store,
+            &space,
+            ProjectCreate {
+                name: "Release".into(),
+            },
+        )
+        .await;
+        let project_id = project["id"].as_str().unwrap().to_owned();
+        let invite = owner(
+            &store,
+            &space,
+            AgentInvite {
+                project_id: Some(project_id.clone()),
+            },
+        )
+        .await;
+        let agent = redeem(
+            &store,
+            &space,
+            invite.as_str().unwrap(),
+            Redemption::Agent(SpaceAgentAccept {
+                name: "release worker".into(),
+                runtime: RuntimeKind::Fake,
+                project_id: Some(project_id.clone()),
+            }),
+        )
+        .await
+        .unwrap()
+        .agent_id
+        .unwrap();
+        let todo = owner(
+            &store,
+            &space,
+            TodoCreate {
+                title: "Release Todo".into(),
+                description: String::new(),
+                done_when: "Verified".into(),
+                project_id: Some(project_id.clone()),
+            },
+        )
+        .await;
+        let todo_id = todo["id"].as_str().unwrap();
+        let at = Utc::now() + TimeDelta::minutes(2);
+        owner(&store, &space, schedule(todo_id, &agent, at)).await;
+        let leased = automation::claim(&store, at).await.unwrap().unwrap();
+        owner(&store, &space, schedule(&default_todo, &default_agent, at)).await;
+
+        owner(
+            &store,
+            &space,
+            ProjectUpdate {
+                project_id,
+                name: None,
+                review_policy: None,
+                archived: Some(true),
+            },
+        )
+        .await;
+        deliver_followup(&store, &leased, at).await.unwrap();
+        let view = owner(&store, &space, Get {}).await;
+        assert_eq!(view["followups"][0]["status"], "cancelled");
+        assert_eq!(view["followups"][0]["problem"], "项目已归档");
+        assert_eq!(view["followups"][1]["status"], "scheduled");
+        assert_eq!(view["runs"], json!([]));
+        let result = operate(&store, &space, Access::Owner, schedule(todo_id, &agent, at)).await;
+        assert_eq!(result.err().unwrap().to_string(), "项目已归档");
+        store.pool().close().await;
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]

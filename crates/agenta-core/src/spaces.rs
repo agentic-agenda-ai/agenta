@@ -577,6 +577,8 @@ impl Space {
                         });
                         self.fail_archived_project_runs(conn, &actor.id, &project_id, now)
                             .await?;
+                        self.cancel_archived_project_followups(conn, &actor.id, &project_id, now)
+                            .await?;
                     }
                 }
                 (
