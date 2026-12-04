@@ -1,12 +1,13 @@
 use agenta_protocol::{
     Agent, AgentPermissions, Bootstrap, CompleteOnboardingParams, CreateTodoParams, Effort, Group,
     InboxActionParams, InboxItem, InboxStatus, Machine, MatchKind, Membership, MembershipRole,
-    PlanStep, Priority, Quadrant, RouterRole, RouterRule, RuntimeInfo, RuntimeKind, SessionEvent,
-    SessionEventKind, SessionStatus, SourceKind, SourceRef, StepStatus, Todo, TodoStatus,
-    TriageAction, TriageSuggestion, UpdateTodoParams, Workspace, WorkspaceKind,
+    PlanStep, Priority, Quadrant, ReportProgressParams, RouterRole, RouterRule, RuntimeInfo,
+    RuntimeKind, Session, SessionEvent, SessionEventKind, SessionStatus, SourceKind, SourceRef,
+    StepStatus, Todo, TodoProgressReport, TodoStatus, TriageAction, TriageSuggestion,
+    UpdateTodoParams, Workspace, WorkspaceKind,
 };
-use anyhow::{anyhow, Context, Result};
-use chrono::{Duration, Utc};
+use anyhow::{anyhow, ensure, Context, Result};
+use chrono::{DateTime, Duration, Utc};
 use sqlx::SqliteConnection;
 use std::collections::HashSet;
 use std::path::Path;
@@ -459,6 +460,51 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
     Ok(todo)
 }
 
+pub async fn report_progress(
+    store: &Store,
+    params: ReportProgressParams,
+    now: DateTime<Utc>,
+) -> Result<(Todo, bool)> {
+    let summary = params.summary.trim();
+    ensure!(
+        (0..=100).contains(&params.percent),
+        "进度必须在 0 到 100 之间"
+    );
+    ensure!(
+        !summary.is_empty() && summary.chars().count() <= 500,
+        "进展说明须为 1 到 500 个字符"
+    );
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let session: Session = Store::get_on(&mut *tx, "session", &params.session_id)
+        .await?
+        .context("会话不存在")?;
+    let todo_id = session
+        .todo_id
+        .as_deref()
+        .context("这段会话没有关联 Todo")?;
+    let mut todo = Store::get_todo_on(&mut *tx, todo_id)
+        .await?
+        .context("Todo 已删除")?;
+    ensure!(todo.status.is_open(), "Todo 已完成或归档");
+    let duplicate = todo.progress_report.as_ref().is_some_and(|report| {
+        report.session_id == session.id
+            && report.percent == params.percent
+            && report.summary == summary
+    });
+    if !duplicate {
+        todo.progress_report = Some(TodoProgressReport {
+            percent: params.percent,
+            summary: summary.to_owned(),
+            session_id: session.id,
+            agent_id: session.agent_id,
+            reported_at: now,
+        });
+        Store::save_todo_on(&mut tx, &todo).await?;
+    }
+    tx.commit().await?;
+    Ok((todo, !duplicate))
+}
+
 pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo> {
     // Serialize the graph read and write so two updates cannot introduce a cycle.
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -531,8 +577,9 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
     if let Some(description) = params.description {
         todo.description = description;
     }
-    if let Some(done_when) = params.done_when {
+    if let Some(done_when) = params.done_when.filter(|value| *value != todo.done_when) {
         todo.done_when = done_when;
+        todo.done_when_revision = Some(crate::new_id());
     }
     if let Some(status) = params.status {
         todo.status = status;

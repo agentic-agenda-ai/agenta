@@ -2,6 +2,7 @@ use super::*;
 use crate::scheduler;
 use agenta_core::{automation, routines};
 use agenta_protocol::Routine;
+use std::future::Future;
 
 async fn start_todo(state: &AppState) -> Todo {
     let (group, _) = team(state, "Always-On test", Vec::new()).await;
@@ -363,6 +364,162 @@ async fn approval_only_bypasses_a_proven_dispatch_hold_without_other_approvals()
         saved_todo(&state, &todo).await.needs_me_reason,
         held.needs_me_reason
     );
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+// Box the dispatcher so several RPC calls can share a small test task stack.
+fn delivery_rpc<'a>(
+    state: &'a AppState,
+    method: &'a str,
+    params: Option<Value>,
+) -> std::pin::Pin<Box<impl Future<Output = Result<Value, RpcError>> + 'a>> {
+    Box::pin(dispatch(state, method, params))
+}
+
+#[tokio::test]
+async fn changed_completion_criteria_require_a_new_submission() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let edit_criteria = |criteria: &str| {
+        delivery_rpc(
+            &state,
+            "todo.update",
+            Some(json!({"id": todo.id, "doneWhen": criteria})),
+        )
+    };
+    edit_criteria("Run unit tests").await.unwrap();
+    let session = idle_session(&state, &mut updates, &todo, "Implement").await;
+    let first = request_approval(&state, &session, "First delivery").await;
+    edit_criteria("Run unit and integration tests")
+        .await
+        .unwrap();
+
+    let decide = |id: &str, decision: &str| {
+        delivery_rpc(
+            &state,
+            "approval.resolve",
+            Some(json!({"id": id, "decision": decision})),
+        )
+    };
+    let stale = decide(&first, "approve")
+        .await
+        .expect_err("old criteria were silently approved");
+    assert!(stale.message.contains("完成标准"));
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::NeedsMe);
+    edit_criteria("Run unit tests").await.unwrap();
+    assert!(
+        decide(&first, "approve").await.is_err(),
+        "restoring the wording does not restore the submission version"
+    );
+    let rejected = decide(&first, "reject").await.unwrap();
+    assert_eq!(rejected["completionSnapshot"]["doneWhen"], "Run unit tests");
+    assert_eq!(rejected["sessionId"], session.id);
+    edit_criteria("Run unit and integration tests")
+        .await
+        .unwrap();
+    let second = request_approval(&state, &session, "Second delivery").await;
+    let accepted = decide(&second, "approve").await.unwrap();
+    assert_eq!(
+        accepted["completionSnapshot"]["doneWhen"],
+        "Run unit and integration tests"
+    );
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
+
+    let reopened = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let history = agenta_core::actions::list(&reopened).await.unwrap();
+    assert_eq!(history.len(), 2);
+    let previous = history.iter().find(|action| action.id == first).unwrap();
+    assert_eq!(
+        previous.completion_snapshot.as_ref().unwrap().done_when,
+        "Run unit tests"
+    );
+    assert_ne!(
+        rejected["completionSnapshot"]["doneWhenRevision"],
+        accepted["completionSnapshot"]["doneWhenRevision"]
+    );
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn session_progress_is_durable_idempotent_and_preserves_the_review_hold() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let session = idle_session(&state, &mut updates, &todo, "Implement").await;
+    let review = request_approval(&state, &session, "Review delivery").await;
+    let held = saved_todo(&state, &todo).await;
+    let report = |percent: i32, summary: &str| {
+        delivery_rpc(
+            &state,
+            "session.reportProgress",
+            Some(json!({
+                "sessionId": session.id, "percent": percent, "summary": summary,
+            })),
+        )
+    };
+    assert!(report(101, "Invalid").await.is_err());
+    let first = report(65, "  Tests pass  ").await.unwrap();
+    let duplicate = report(65, "Tests pass").await.unwrap();
+    assert_eq!(first["progressReport"], duplicate["progressReport"]);
+    let latest = report(80, "Integration tests pass").await.unwrap();
+    assert_eq!(latest["progressReport"]["percent"], 80);
+    assert_eq!(latest["progressReport"]["sessionId"], session.id);
+    assert_eq!(latest["progressReport"]["agentId"], session.agent_id);
+
+    let reopened = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let saved = reopened.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::NeedsMe);
+    assert_eq!(saved.needs_me_reason, held.needs_me_reason);
+    assert_eq!(
+        saved.progress_report.unwrap().summary,
+        "Integration tests pass"
+    );
+    drop(reopened);
+
+    resolve_approval(&state, &review, "approve").await;
+    assert!(report(100, "Late report").await.is_err());
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn legacy_review_remains_readable_and_returnable() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let session = idle_session(&state, &mut updates, &todo, "Implement").await;
+    let review = request_approval(&state, &session, "Legacy delivery").await;
+    sqlx::query("UPDATE pending_actions SET completion_snapshot=NULL WHERE id=?")
+        .bind(&review)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let action = agenta_core::actions::get(&state.store, &review)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(action.completion_snapshot.is_none());
+    let denied = delivery_rpc(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": review, "decision": "approve"})),
+    )
+    .await
+    .unwrap_err();
+    assert!(denied.message.contains("未保存完成标准"));
+    resolve_approval(&state, &review, "reject").await;
+    let replacement = request_approval(&state, &session, "New delivery").await;
+    resolve_approval(&state, &replacement, "approve").await;
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
 
     consumer.abort();
     cleanup(state).await;

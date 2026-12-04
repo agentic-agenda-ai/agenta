@@ -12,13 +12,11 @@ use agenta_core::{actions, automation, memory, routines, service};
 use agenta_protocol::{
     AcceptDelegationParams, Agent, ApprovalAction, CancelFollowupParams, CheckDelegationsParams,
     CreateTodoFromSessionParams, CreateTodoParams, DelegateParams, Delegation, DeleteMemoryParams,
-    DeliveryDestination, Group,
-    LinkPullRequestParams,
-    ListMemoriesParams, Memory, MemoryScope, PendingAction, PendingActionStatus,
-    PullRequestLink, PullRequestReview, PullRequestState, RecallParams, RememberParams,
-    RequestApprovalParams, ResolveActionParams, Routine, RpcError, ScheduleFollowupParams,
-    ServerEvent, Session, SourceKind, SourceRef, SteerDelegationParams, Todo, TodoStatus,
-    UpdateTodoParams,
+    DeliveryDestination, Group, LinkPullRequestParams, ListMemoriesParams, Memory, MemoryScope,
+    PendingAction, PendingActionStatus, PullRequestLink, PullRequestReview, PullRequestState,
+    RecallParams, RememberParams, ReportProgressParams, RequestApprovalParams, ResolveActionParams,
+    Routine, RpcError, ScheduleFollowupParams, ServerEvent, Session, SourceKind, SourceRef,
+    SteerDelegationParams, Todo, TodoStatus, UpdateTodoParams,
 };
 use chrono::{Duration, Utc};
 use serde_json::json;
@@ -47,6 +45,19 @@ fn require_todo(scope: &SessionScope) -> Result<&Todo, RpcError> {
         .todo
         .as_ref()
         .ok_or_else(|| conflict("这段对话还没有关联 Todo，先把它升级成 Todo"))
+}
+
+pub(crate) async fn report_progress(
+    state: &AppState,
+    params: ReportProgressParams,
+) -> Result<Todo, RpcError> {
+    let (todo, changed) = service::report_progress(&state.store, params, Utc::now())
+        .await
+        .map_err(invalid_params)?;
+    if changed {
+        state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+    }
+    Ok(todo)
 }
 
 pub(crate) async fn schedule_followup(
@@ -295,7 +306,7 @@ pub(crate) async fn request_approval(
     let scope = load_scope(state, &params.session_id).await?;
     let todo = require_todo(&scope)?;
     validate_action(todo, &params.action)?;
-    let action = actions::request(
+    let (action, reviewed_todo) = actions::request(
         &state.store,
         &scope.session.id,
         Some(&todo.id),
@@ -314,7 +325,9 @@ pub(crate) async fn request_approval(
             .needs_me_reason
             .as_deref()
             .is_some_and(|current| !current.starts_with(APPROVAL_REASON));
-    if !already_other {
+    if let Some(todo) = reviewed_todo {
+        state.broadcast(ServerEvent::TodoUpserted { todo });
+    } else if !already_other {
         let updated = service::update_todo(
             &state.store,
             UpdateTodoParams {

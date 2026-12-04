@@ -577,11 +577,34 @@ pub enum PullRequestReview {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct TodoProgressReport {
+    pub percent: i32,
+    pub summary: String,
+    pub session_id: Id,
+    pub agent_id: Id,
+    pub reported_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ReportProgressParams {
+    pub session_id: Id,
+    pub percent: i32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct Todo {
     pub id: Id,
     pub title: String,
     pub description: String,
     pub done_when: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub done_when_revision: Option<Id>,
     pub status: TodoStatus,
     pub priority: Priority,
     pub quadrant: Quadrant,
@@ -605,6 +628,9 @@ pub struct Todo {
     pub pull_requests: Vec<PullRequestLink>,
     pub needs_me_reason: Option<String>,
     pub progress: i32,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub progress_report: Option<TodoProgressReport>,
     pub plan: Vec<PlanStep>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -619,6 +645,7 @@ impl Todo {
             title: title.into(),
             description: String::new(),
             done_when: String::new(),
+            done_when_revision: None,
             status: TodoStatus::Ready,
             priority: Priority::Medium,
             quadrant: Quadrant::NotUrgentImportant,
@@ -636,6 +663,7 @@ impl Todo {
             pull_requests: Vec::new(),
             needs_me_reason: None,
             progress: 0,
+            progress_report: None,
             plan: Vec::new(),
             created_at: timestamp,
             updated_at: timestamp,
@@ -1119,6 +1147,19 @@ impl PendingActionStatus {
     }
 }
 
+/// Criteria and references recorded by Agenta when a session requests review.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TodoCompletionSnapshot {
+    pub done_when: String,
+    pub done_when_revision: Option<Id>,
+    pub workspace_id: Option<Id>,
+    pub branch: Option<String>,
+    pub turn_id: Option<String>,
+    pub pull_requests: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -1129,6 +1170,9 @@ pub struct PendingAction {
     pub title: String,
     pub detail: String,
     pub action: ApprovalAction,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub completion_snapshot: Option<TodoCompletionSnapshot>,
     pub status: PendingActionStatus,
     #[serde(default)]
     #[ts(optional = nullable)]

@@ -24,6 +24,41 @@ function outcomeLabel(action: PendingAction): string {
   return t(action.status === "approved" ? "已批准" : "已拒绝");
 }
 
+function reviewBlock(todo: Todo, action: PendingAction): string | undefined {
+  const snapshot = action.completionSnapshot;
+  if (!snapshot) return t("本次提交未保存完成标准，请退回并重新提交验收");
+  if (snapshot.doneWhen !== todo.doneWhen ||
+      snapshot.doneWhenRevision !== (todo.doneWhenRevision ?? null)) {
+    return t("完成标准已变更，请退回并重新提交验收");
+  }
+}
+
+function ReviewEvidence({ action, currentCriteria }: { action: PendingAction; currentCriteria?: string }) {
+  const snapshot = action.completionSnapshot;
+  const evidence = snapshot && [
+    snapshot.branch && t("分支 {0}", snapshot.branch),
+    snapshot.workspaceId && t("工作区 {0}", snapshot.workspaceId),
+    snapshot.turnId && t("回合 {0}", snapshot.turnId),
+    ...snapshot.pullRequests,
+  ].filter(Boolean);
+  return (
+    <dl className="todo-review-evidence">
+      <dt>{t("提交时的完成标准")}</dt>
+      <dd>{snapshot ? snapshot.doneWhen.trim() || t("未填写完成标准") : t("提交时未保存")}</dd>
+      {currentCriteria !== undefined ? <>
+        <dt>{t("当前完成标准")}</dt>
+        <dd>{currentCriteria.trim() || t("未填写完成标准")}</dd>
+      </> : null}
+      <dt>{t("交付说明")}</dt>
+      <dd>{action.detail}</dd>
+      {evidence?.length ? <>
+        <dt>{t("证据引用")}</dt>
+        <dd>{evidence.join(" · ")}</dd>
+      </> : null}
+    </dl>
+  );
+}
+
 export function todoActionCardId(id: string) {
   return `todo-action-${id}`;
 }
@@ -112,7 +147,7 @@ export function TodoApprovals({ todo, visible, sessions, actions, acceptBlock, m
 
   async function decide(action: PendingAction, decision: Decision, feedback?: string): Promise<boolean> {
     if (deciding.current || connection !== "online" || closed || mutationsPaused || action.status !== "pending"
-        || (action.action.kind === "todoComplete" && decision === "approve" && acceptBlock)) return false;
+        || (action.action.kind === "todoComplete" && decision === "approve" && (acceptBlock || reviewBlock(todo, action)))) return false;
     deciding.current = true;
     setBusy({ id: action.id, decision });
     setFailure(undefined);
@@ -153,7 +188,8 @@ export function TodoApprovals({ todo, visible, sessions, actions, acceptBlock, m
           <span className="settings-row-meta">{outcomeLabel(action)} · {action.resolvedAt
             ? dateTime(action.resolvedAt) : t("提交于 {0}", dateTime(action.createdAt))}</span>
         </div>
-        <p className="approval-detail">{action.detail}</p>
+        {action.action.kind === "todoComplete" ? <ReviewEvidence action={action} />
+          : <p className="approval-detail">{action.detail}</p>}
         {action.result ? <p className="todo-action-result">{t(action.result)}</p> : null}
         {sourceLink(action)}
       </section>
@@ -170,6 +206,7 @@ export function TodoApprovals({ todo, visible, sessions, actions, acceptBlock, m
       ) : null}
       {pending.map((action) => {
         const review = action.action.kind === "todoComplete";
+        const criteriaBlock = review ? reviewBlock(todo, action) : undefined;
         const decision = busy?.id === action.id ? busy.decision : undefined;
         const disabled = Boolean(busy) || mutationsPaused || connection !== "online";
         return (
@@ -179,12 +216,7 @@ export function TodoApprovals({ todo, visible, sessions, actions, acceptBlock, m
               <span className="approval-kind">{actionLabel(action)}</span>
             </div>
             {review ? (
-              <dl className="todo-review-evidence">
-                <dt>{t("完成标准")}</dt>
-                <dd>{todo.doneWhen.trim() || t("未填写完成标准")}</dd>
-                <dt>{t("交付说明")}</dt>
-                <dd>{action.detail}</dd>
-              </dl>
+              <ReviewEvidence action={action} currentCriteria={criteriaBlock ? todo.doneWhen : undefined} />
             ) : <p className="approval-detail">{action.detail}</p>}
             {action.action.kind === "larkReply" ? (
               <blockquote className="approval-payload">{action.action.text}</blockquote>
@@ -201,7 +233,7 @@ export function TodoApprovals({ todo, visible, sessions, actions, acceptBlock, m
             </div>
             {failure?.id === action.id ? <p className="todo-inline-error" role="alert">{failure.message}</p> : null}
             {review ? (
-              <ReviewDecision id={action.id} busy={decision} disabled={disabled} approveBlock={acceptBlock}
+              <ReviewDecision id={action.id} busy={decision} disabled={disabled} approveBlock={criteriaBlock ?? acceptBlock}
                 onDecide={(choice, feedback) => decide(action, choice, feedback)} />
             ) : (
               <div className="approval-actions">

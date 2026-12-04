@@ -1885,6 +1885,7 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         "cancel_followup",
         "remember",
         "recall",
+        "report_progress",
         "request_approval",
         "delegate",
         "check_delegations",

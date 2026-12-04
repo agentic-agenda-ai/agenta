@@ -147,6 +147,19 @@ impl Store {
                 .await
                 .with_context(|| format!("migration failed: {statement}"))?;
         }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let has_snapshot: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_actions')
+              WHERE name='completion_snapshot')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !has_snapshot {
+            sqlx::query("ALTER TABLE pending_actions ADD COLUMN completion_snapshot TEXT")
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

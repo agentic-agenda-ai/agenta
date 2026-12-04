@@ -48,6 +48,7 @@ pub async fn dispatch(
         | "routine.save"
         | "routine.setEnabled"
         | "routine.delete"
+        | "session.reportProgress"
         | "session.followup"
         | "session.followupCancel"
         | "delegation.create"
@@ -287,6 +288,9 @@ pub async fn dispatch(
             let params: DeleteMemoryParams = parse(params)?;
             let deleted = crate::agent_tools::delete_memory(state, params).await?;
             to_value(json!({"deleted": deleted}))
+        }
+        "session.reportProgress" => {
+            to_value(crate::agent_tools::report_progress(state, parse(params)?).await?)
         }
         "approval.request" => {
             let action = crate::agent_tools::request_approval(state, parse(params)?).await?;

@@ -4,6 +4,7 @@ import type { Priority } from "./Priority";
 import type { PullRequestLink } from "./PullRequestLink";
 import type { Quadrant } from "./Quadrant";
 import type { SourceRef } from "./SourceRef";
+import type { TodoProgressReport } from "./TodoProgressReport";
 import type { TodoStatus } from "./TodoStatus";
 
-export type Todo = { id: string, title: string, description: string, doneWhen: string, status: TodoStatus, priority: Priority, quadrant: Quadrant, dueAt: string | null, plannedStartAt: string | null, prerequisiteIds: Array<string>, groupId: string | null, assigneeAgentId: string | null, workspaceIds: Array<string>, temporaryWorkspace: boolean, source: SourceRef | null, tags: Array<string>, parentId: string | null, pullRequests: Array<PullRequestLink>, needsMeReason: string | null, progress: number, plan: Array<PlanStep>, createdAt: string, updatedAt: string, completedAt: string | null, };
+export type Todo = { id: string, title: string, description: string, doneWhen: string, doneWhenRevision?: string | null, status: TodoStatus, priority: Priority, quadrant: Quadrant, dueAt: string | null, plannedStartAt: string | null, prerequisiteIds: Array<string>, groupId: string | null, assigneeAgentId: string | null, workspaceIds: Array<string>, temporaryWorkspace: boolean, source: SourceRef | null, tags: Array<string>, parentId: string | null, pullRequests: Array<PullRequestLink>, needsMeReason: string | null, progress: number, progressReport?: TodoProgressReport | null, plan: Array<PlanStep>, createdAt: string, updatedAt: string, completedAt: string | null, };

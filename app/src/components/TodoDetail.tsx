@@ -152,6 +152,9 @@ export function TodoDetail({
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) ?? [],
     [bootstrap?.sessions, todo.id],
   );
+  const progress = todo.progressReport;
+  const progressAgent = progress && bootstrap?.agents.find((agent) => agent.id === progress.agentId);
+  const progressSession = progress && sessions.find((session) => session.id === progress.sessionId);
   const currentSessions = sessions.filter((session) => session.status !== "archived");
   const archived = todo.status === "archived";
   const closed = archived || todo.status === "done";
@@ -595,6 +598,17 @@ export function TodoDetail({
             ))}
             {startBlock && tab !== "sessions" && !closed
               ? <p className="todo-action-hint" role="status">{startBlock}</p> : null}
+          </div>
+        ) : null}
+        {progress ? (
+          <div className="todo-reported-progress">
+            <p className="todo-field-content">{t("最近进展 {0}% · {1}", String(progress.percent), progress.summary)}</p>
+            <span className="settings-row-meta">{progressAgent?.name ?? t("Agent")} · {dateTime(progress.reportedAt)}</span>
+            {progressSession ? (
+              <button className="ghost-button" type="button" onClick={() => selectConversation(progressSession)}>
+                {t("查看汇报会话")}
+              </button>
+            ) : null}
           </div>
         ) : null}
         {archived ? (

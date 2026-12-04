@@ -136,6 +136,7 @@ impl Bridge {
             "cancel_followup" => self.cancel_followup()?,
             "remember" => self.remember(&args)?,
             "recall" => self.recall(&args)?,
+            "report_progress" => self.report_progress(&args)?,
             "request_approval" => self.request_approval(&args)?,
             "delegate" => self.delegate(&args)?,
             "check_delegations" => self.check_delegations(&args)?,
@@ -233,6 +234,22 @@ impl Bridge {
             text.push_str(&format!("- [{scope}] {content}\n"));
         }
         Ok(text)
+    }
+
+    fn report_progress(&self, args: &Value) -> Result<String, RpcFailure> {
+        let summary = string_arg(args, "summary")?;
+        let percent = args
+            .get("percent")
+            .and_then(Value::as_i64)
+            .filter(|value| (0..=100).contains(value))
+            .ok_or_else(|| {
+                RpcFailure::Protocol(-32602, "percent must be an integer from 0 to 100".into())
+            })?;
+        self.rpc(
+            "session.reportProgress",
+            json!({"sessionId": self.session_id, "percent": percent, "summary": summary}),
+        )?;
+        Ok("已记录当前 Todo 的进展。".into())
     }
 
     fn request_approval(&self, args: &Value) -> Result<String, RpcFailure> {
@@ -613,6 +630,18 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "report_progress",
+            "description": "为当前 Todo 更新用户可见的最新进展。说明已完成什么、接下来做什么或当前卡在哪里。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "percent": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "summary": {"type": "string", "minLength": 1, "maxLength": 500}
+                },
+                "required": ["percent", "summary"]
+            }
+        },
+        {
             "name": "request_approval",
             "description": "提交 Todo 验收，或请求批准回复飞书、评论 GitHub PR。提交验收时，在 detail 中按 Todo 的完成标准写出实际结果、验证证据和仍有的限制。用户批准后才会完成 Todo 或发送内容。仍需等待外部结果时，安排跟进。",
             "inputSchema": {
@@ -719,7 +748,7 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         for tool in tools {
             assert!(tool.get("name").and_then(Value::as_str).is_some());
             assert!(tool

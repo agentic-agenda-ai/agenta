@@ -157,7 +157,12 @@ export function TodoList({
                 {nextLine ? (
                   <span className={decision ? "need-line" : "todo-next-line"}>{nextLine}</span>
                 ) : null}
-                {todo.progress > 0 && todo.progress < 100 ? (
+                {todo.progressReport ? (
+                  <span className="todo-next-line todo-progress-line" title={todo.progressReport.summary}>
+                    {t("最近进展 {0}% · {1}", String(todo.progressReport.percent), todo.progressReport.summary)}
+                  </span>
+                ) : null}
+                {!todo.progressReport && todo.progress > 0 && todo.progress < 100 ? (
                   <div className="progress">
                     <i style={{ width: `${todo.progress}%` }} />
                   </div>
