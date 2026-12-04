@@ -19,6 +19,8 @@ const todayTitles: Record<TodayBucket, string> = {
   overdue: "已逾期",
   today: "今日到期",
   followup: "今日跟进",
+  missed_start: "错过计划开始",
+  planned: "今日计划开始",
 };
 
 function navigateRows(event: KeyboardEvent<HTMLDivElement>) {
@@ -41,7 +43,8 @@ export function TodoList({
   nextSteps,
   needsMeView,
   archiveView,
-  todayBuckets,
+  agendaBuckets,
+  upcomingView,
   empty,
   selectedTodoId,
   onSelect,
@@ -51,17 +54,20 @@ export function TodoList({
   nextSteps: ReadonlyMap<string, TodoNextStep>;
   needsMeView: boolean;
   archiveView: boolean;
-  todayBuckets?: ReadonlyMap<string, TodayEntry>;
+  upcomingView: boolean;
+  agendaBuckets?: ReadonlyMap<string, TodayEntry>;
   empty?: ReactNode;
   selectedTodoId: string | null;
   onSelect: (todo: Todo) => void;
 }) {
   const attentionKinds = ["approval", "review", "attention"] as const;
   let groups: { id: string; label: string; items: Todo[] }[];
-  if (todayBuckets) {
-    groups = (["overdue", "today", "followup"] as const).map((bucket) => ({
+  if (upcomingView) {
+    groups = [{ id: "upcoming", label: t("未来事项"), items: todos }];
+  } else if (agendaBuckets) {
+    groups = (["overdue", "today", "followup", "missed_start", "planned"] as const).map((bucket) => ({
       id: bucket, label: t(todayTitles[bucket]),
-      items: todos.filter((todo) => todayBuckets.get(todo.id)?.bucket === bucket),
+      items: todos.filter((todo) => agendaBuckets.get(todo.id)?.bucket === bucket),
     }));
   } else if (needsMeView) {
     groups = attentionKinds.map((kind) => ({
@@ -90,13 +96,17 @@ export function TodoList({
           {group.items.map((todo) => {
             const title = summarizeTodoTitle(todo.title);
             const step = nextSteps.get(todo.id);
-            const today = todayBuckets?.get(todo.id);
+            const entry = agendaBuckets?.get(todo.id);
+            const time = entry ? new Date(entry.at).toISOString() : undefined;
+            const upcomingLabel = entry?.bucket === "planned" ? "计划开始"
+              : entry?.bucket === "followup" ? "下次跟进" : "截止";
             const decision = todoAttention(step);
             const nextLine = step?.kind === "approval" || step?.kind === "review"
               ? needsMeView ? step.title : t("{0} · {1}", t(todoStepLabel[step.kind]), step.title)
               : step?.kind === "attention" ? step.reason ?? t(todoStepLabel.attention)
-              : step?.kind === "followup" && today?.bucket !== "followup" ? t("下次跟进 · {0}", dateTime(step.at, step.timezone))
-              : step?.kind === "continue" || step?.kind === "running" ? t(todoStepLabel[step.kind])
+              : step?.kind === "followup" && entry?.bucket !== "followup" ? t("下次跟进 · {0}", dateTime(step.at, step.timezone))
+              : step?.kind === "running" ? t(step.label ?? todoStepLabel.running)
+              : step?.kind === "continue" ? t(todoStepLabel.continue)
               : undefined;
             const groupInfo = bootstrap.groups.find((entry) => entry.id === todo.groupId);
             const lead = bootstrap.agents.find((agent) => agent.id === groupInfo?.leadAgentId);
@@ -133,8 +143,15 @@ export function TodoList({
                       {tag}
                     </span>
                   ))}
-                  {today && today.bucket !== "overdue" ? <span>{clockTime(new Date(today.at).toISOString())}</span>
+                  {upcomingView && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
+                    : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
+                    : time && entry?.bucket !== "overdue" ? <span>{clockTime(time)}</span>
                     : todo.dueAt ? <span title={dateTime(todo.dueAt)}>{dueLabel(todo.dueAt)}</span> : null}
+                  {todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
+                    ? <span className={entry?.missedStart ? "chip orange" : undefined} title={dateTime(todo.plannedStartAt)}>
+                        {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
+                      </span>
+                    : null}
                   <span className="avatar-stack" style={{ marginLeft: "auto" }}>
                     {lead ? <Avatar name={lead.name} color={lead.color} /> : null}
                     {assignee && assignee.id !== lead?.id ? (
@@ -145,7 +162,12 @@ export function TodoList({
                 {nextLine ? (
                   <span className={decision ? "need-line" : "todo-next-line"}>{nextLine}</span>
                 ) : null}
-                {todo.progress > 0 && todo.progress < 100 ? (
+                {todo.progressReport ? (
+                  <span className="todo-next-line todo-progress-line" title={todo.progressReport.summary}>
+                    {t("最近进展 {0}% · {1}", String(todo.progressReport.percent), todo.progressReport.summary)}
+                  </span>
+                ) : null}
+                {!todo.progressReport && todo.progress > 0 && todo.progress < 100 ? (
                   <div className="progress">
                     <i style={{ width: `${todo.progress}%` }} />
                   </div>

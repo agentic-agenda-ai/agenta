@@ -7,15 +7,18 @@ use crate::{
 use agenta_core::{
     input_commands,
     service::{self, new_id},
+    store::{CreateReplayError, CreateRequest},
 };
 use agenta_protocol::*;
 use agenta_runtime::RuntimeContext;
 use chrono::Utc;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
 
+mod background;
 #[cfg(test)]
 mod tests;
 
@@ -39,17 +42,31 @@ pub async fn dispatch(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
+    // Keep the large method-dispatch future off caller stacks, including concurrent RPCs.
+    Box::pin(dispatch_inner(state, method, params)).await
+}
+
+async fn dispatch_inner(
+    state: &AppState,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
     // Serialize session/Todo rewrites and group membership mutations with
     // each other, including cleanup when a group or Agent is deleted.
     let _session_update = match method {
         "app.reset"
         | "app.completeOnboarding"
         | "todo.update"
+        | "background.setPaused"
+        | "background.retry"
         | "routine.save"
         | "routine.setEnabled"
         | "routine.delete"
+        | "session.reportProgress"
         | "session.followup"
         | "session.followupCancel"
+        | "session.getTodoContext"
+        | "session.askUser"
         | "delegation.create"
         | "delegation.accept"
         | "pullRequest.link"
@@ -63,6 +80,8 @@ pub async fn dispatch(
         | "todo.complete"
         | "todo.delete"
         | "session.promote"
+        | "session.finish"
+        | "session.cleanup"
         | "session.archive"
         | "session.send"
         | "session.interrupt"
@@ -138,6 +157,9 @@ pub async fn dispatch(
                 .map_err(internal)?;
             to_value(routines)
         }
+        "background.inspect" => background::inspect(state, parse(params)?).await,
+        "background.setPaused" => background::set_paused(state, parse(params)?).await,
+        "background.retry" => background::retry(state, parse(params)?).await,
         "routine.save" => {
             let routine = agenta_core::routines::save(&state.store, parse(params)?, Utc::now())
                 .await
@@ -170,6 +192,10 @@ pub async fn dispatch(
             state.broadcast(ServerEvent::RoutineRemoved { id: params.id });
             Ok(json!({"ok":true}))
         }
+        "session.getTodoContext" => {
+            to_value(crate::agent_tools::get_todo_context(state, parse(params)?).await?)
+        }
+        "session.askUser" => to_value(crate::agent_tools::ask_user(state, parse(params)?).await?),
         "session.followup" => {
             let routine =
                 crate::agent_tools::schedule_followup(state, parse(params)?).await?;
@@ -286,6 +312,17 @@ pub async fn dispatch(
             let deleted = crate::agent_tools::delete_memory(state, params).await?;
             to_value(json!({"deleted": deleted}))
         }
+        "session.reportProgress" => {
+            to_value(crate::agent_tools::report_progress(state, parse(params)?).await?)
+        }
+        "approval.listForTodo" => {
+            let params: ListTodoActionsParams = parse(params)?;
+            to_value(
+                agenta_core::actions::list_for_todo(&state.store, &params.todo_id)
+                    .await
+                    .map_err(internal)?,
+            )
+        }
         "approval.request" => {
             let action = crate::agent_tools::request_approval(state, parse(params)?).await?;
             to_value(action)
@@ -299,10 +336,21 @@ pub async fn dispatch(
             to_value(todos)
         }
         "todo.create" => {
-            let params: CreateTodoParams = parse(params)?;
-            let todo = service::create_todo(&state.store, params)
-                .await
-                .map_err(internal)?;
+            let mut params: CreateTodoParams = parse(params)?;
+            let todo = if let Some(request) = create_request(params.request_id.take(), &params)? {
+                if let Some(todo) = replay_create::<Todo>(state, "todo", &request).await? {
+                    return to_value(todo);
+                }
+                let todo = service::prepare_todo(&state.store, params)
+                    .await
+                    .map_err(internal)?;
+                if !state.store.save_created_todo(Some(&request), &todo).await.map_err(internal)? {
+                    return to_value(created_object::<Todo>(state, "todo", &request).await?);
+                }
+                todo
+            } else {
+                service::create_todo(&state.store, params).await.map_err(internal)?
+            };
             state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
             to_value(todo)
         }
@@ -761,7 +809,7 @@ pub async fn dispatch(
             };
             let result = state
                 .worktrees
-                .finish(&session, &workspace, todo.as_ref())
+                .finish(&session, &workspace, todo.as_ref(), params.local_only.unwrap_or(false))
                 .await
                 .map_err(internal)?;
             if result.mode == "pr" {
@@ -1047,7 +1095,13 @@ pub async fn dispatch(
             to_value(inbox)
         }
         "inbox.capture" => {
-            let params: CaptureInboxParams = parse(params)?;
+            let mut params: CaptureInboxParams = parse(params)?;
+            let request = create_request(params.request_id.take(), &params)?;
+            if let Some(request) = &request {
+                if let Some(item) = replay_create::<InboxItem>(state, "inbox", request).await? {
+                    return to_value(item);
+                }
+            }
             let text = params.text.trim();
             if text.is_empty() || !matches!(params.kind, SourceKind::Manual | SourceKind::Capture) {
                 return Err(invalid_params("请填写要放入收件箱的内容"));
@@ -1089,7 +1143,18 @@ pub async fn dispatch(
                 todo_id: None,
                 workspace_id: params.workspace_id,
             };
-            state.store.save_inbox(&item).await.map_err(internal)?;
+            if let Some(request) = &request {
+                if !state
+                    .store
+                    .save_created("inbox", request, &item.id, &item)
+                    .await
+                    .map_err(internal)?
+                {
+                    return to_value(created_object::<InboxItem>(state, "inbox", request).await?);
+                }
+            } else {
+                state.store.save_inbox(&item).await.map_err(internal)?;
+            }
             state.broadcast(ServerEvent::InboxUpserted { item: item.clone() });
             to_value(item)
         }
@@ -1960,6 +2025,20 @@ pub async fn dispatch(
     }
 }
 
+pub(crate) async fn session_dependency_block(
+    state: &AppState,
+    session: &Session,
+) -> Result<Option<String>, RpcError> {
+    if let Some(id) = &session.todo_id {
+        if let Some(todo) = state.store.get_todo(id).await.map_err(internal)? {
+            return service::todo_dependency_block(&state.store, &todo)
+                .await
+                .map_err(internal);
+        }
+    }
+    Ok(None)
+}
+
 /// Caller holds `session_updates` from admission through the handoff to the runtime.
 pub(crate) async fn send_session_locked(
     state: &AppState,
@@ -1980,6 +2059,9 @@ pub(crate) async fn send_session_locked(
     ) || session.pending_approval.is_some()
     {
         return Err(conflict("当前回合还未结束，可以将消息加入队列"));
+    }
+    if let Some(reason) = session_dependency_block(state, &session).await? {
+        return Err(conflict(reason));
     }
     conversation_queue::ensure_no_delivery(state, &session.id).await?;
     let uploads = message_uploads(&params.text, params.attachments)?;
@@ -2132,11 +2214,25 @@ pub(crate) async fn create_session(
 
 pub(crate) async fn create_session_locked(
     state: &AppState,
-    params: CreateSessionParams,
+    mut params: CreateSessionParams,
     session_id: Id,
 ) -> Result<Session, RpcError> {
+    let request = create_request(params.request_id.take(), &params)?;
+    if let Some(request) = &request {
+        if let Some(session) = replay_create(state, "session", request).await? {
+            return Ok(session);
+        }
+    }
     let SessionScope { mut agent, todo, group_id, membership_id, workspace, cwd_override } =
         resolve_session_scope(state, (&params).into()).await?;
+    if let Some(todo) = &todo {
+        if let Some(reason) = service::todo_dependency_block(&state.store, todo)
+            .await
+            .map_err(internal)?
+        {
+            return Err(conflict(reason));
+        }
+    }
     let uploads =
         attachments::decode(params.attachments.unwrap_or_default()).map_err(invalid_params)?;
     let runtime_changed = params
@@ -2309,17 +2405,6 @@ pub(crate) async fn create_session_locked(
         last_event_at: None,
         default_approval_reviewer: agent.approval_reviewer,
     };
-    let staged = attachments::stage(&state.home, &session.id, uploads)
-        .await
-        .map_err(internal)?;
-    if let Err(error) = state.store.save_session(&session).await {
-        attachments::remove_turn(&staged).await;
-        return Err(internal(error));
-    }
-    state.broadcast(ServerEvent::SessionUpserted {
-        session: session.clone(),
-    });
-
     let mut notes = Vec::new();
     if state.mcp_bin.is_some() {
         // Only a lead can delegate, so only a lead is told about it.
@@ -2346,17 +2431,44 @@ pub(crate) async fn create_session_locked(
         notes.push(memory);
     }
     let context_notes = (!notes.is_empty()).then(|| notes.join("\n\n"));
+    let approval_reviewer = state
+        .store
+        .session_approval_reviewer(&session)
+        .await
+        .map_err(internal)?;
+    let staged = attachments::stage(&state.home, &session.id, uploads)
+        .await
+        .map_err(internal)?;
+    // Only the transaction winner can hand the initial prompt to the runtime.
+    // If the daemon exits after committing, startup recovery exposes the interrupted session.
+    let saved = match &request {
+        Some(request) => state
+            .store
+            .save_created("session", request, &session.id, &session)
+            .await
+            .map(|inserted| (!inserted).then_some(request)),
+        None => state.store.save_session(&session).await.map(|()| None),
+    };
+    match saved {
+        Ok(None) => {}
+        Ok(Some(request)) => {
+            attachments::remove_turn(&staged).await;
+            return created_object(state, "session", request).await;
+        }
+        Err(error) => {
+            attachments::remove_turn(&staged).await;
+            return Err(internal(error));
+        }
+    }
+    state.broadcast(ServerEvent::SessionUpserted { session: session.clone() });
+
     let context = RuntimeContext {
         session_id: session.id.clone(),
         agent,
         todo,
         workspace,
         cwd,
-        approval_reviewer: state
-            .store
-            .session_approval_reviewer(&session)
-            .await
-            .map_err(internal)?,
+        approval_reviewer,
         codex_source_home: state.codex_source_home.clone(),
         agenta_home: state.home.clone(),
         mcp: state.mcp_bridge(),
@@ -2670,6 +2782,45 @@ pub(crate) fn message_uploads(
 fn parse<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {
     let value = params.unwrap_or_else(|| json!({}));
     serde_json::from_value(value).map_err(|error| invalid_params(error.to_string()))
+}
+
+fn create_request(
+    id: Option<Id>,
+    params: &impl serde::Serialize,
+) -> Result<Option<CreateRequest>, RpcError> {
+    let Some(id) = id else { return Ok(None) };
+    if id.trim().is_empty() || id.len() > 128 {
+        return Err(invalid_params("创建请求 ID 必须为 1 到 128 字节"));
+    }
+    let encoded = serde_json::to_vec(params).map_err(internal)?;
+    let fingerprint = format!("{:x}", Sha256::digest(encoded));
+    Ok(Some(CreateRequest { id, fingerprint }))
+}
+
+async fn replay_create<T: DeserializeOwned>(
+    state: &AppState,
+    kind: &str,
+    request: &CreateRequest,
+) -> Result<Option<T>, RpcError> {
+    state
+        .store
+        .replay_create(kind, request)
+        .await
+        .map_err(|error| match error.downcast_ref::<CreateReplayError>() {
+            Some(CreateReplayError::Conflict) => conflict(error),
+            Some(CreateReplayError::Missing) => not_found(error),
+            None => internal(error),
+        })
+}
+
+async fn created_object<T: DeserializeOwned>(
+    state: &AppState,
+    kind: &str,
+    request: &CreateRequest,
+) -> Result<T, RpcError> {
+    replay_create(state, kind, request)
+        .await?
+        .ok_or_else(|| not_found(CreateReplayError::Missing))
 }
 
 fn parse_or_default<T: DeserializeOwned + Default>(params: Option<Value>) -> Result<T, RpcError> {

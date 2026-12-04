@@ -1,5 +1,6 @@
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import { t } from "../lib/i18n";
+import { conversationRecovery } from "../lib/conversationRecovery";
 import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
 import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { useApp } from "../state";
@@ -28,25 +29,27 @@ export function canStopConversation(session: Session | undefined) {
   return session?.status === "starting" || session?.status === "running" || session?.status === "waiting_approval";
 }
 
-export function TodoConversationStatus({ session, events, connected, submitting, stopping }: {
+function TodoConversationStatus({ session, events, connected, submitting, stopping, recovery }: {
   session: Session | undefined;
   events: SessionEvent[] | undefined;
   connected: boolean;
   submitting: boolean;
   stopping: boolean;
+  recovery: ReturnType<typeof conversationRecovery>;
 }) {
   const status = session?.pendingApproval ? "waiting_approval" : session?.status;
   const question = activeQuestion(events, session);
   const lastTurn = status === "waiting_input"
     ? events?.reduce<SessionEvent | undefined>((last, event) => {
       if (event.kind === "turn_started" || event.kind === "user_message") return undefined;
-      return event.kind === "turn_completed" || event.kind === "error" ? event : last;
+      const retry = (event.data as { willRetry?: boolean } | null)?.willRetry;
+      return event.kind === "turn_completed" || (event.kind === "error" && !retry) ? event : last;
     }, undefined)
     : undefined;
   let label: string | undefined;
   let tone = "idle";
   if (!connected) {
-    label = "未连接";
+    label = "与 Agenta 守护进程断开";
     tone = "attention";
   } else if (stopping) {
     label = "正在停止…";
@@ -56,6 +59,9 @@ export function TodoConversationStatus({ session, events, connected, submitting,
     tone = "attention";
   } else if (question) {
     label = "等待你的回答";
+    tone = "attention";
+  } else if (recovery?.kind === "reconnecting" || recovery?.kind === "retrying") {
+    label = recovery.kind === "reconnecting" ? "模型正在重连…" : "模型请求正在重试…";
     tone = "attention";
   } else if (status === "running") {
     label = "Agent 正在运行…";
@@ -67,14 +73,15 @@ export function TodoConversationStatus({ session, events, connected, submitting,
     label = "执行失败";
     tone = "error";
   } else if (status === "interrupted" || lastTurn?.status === "interrupted") {
-    label = "已停止";
+    label = recovery?.kind === "restart" ? "守护进程重启，会话已中断"
+      : recovery?.kind === "stopped" ? "已停止" : "会话已中断";
   } else if (status === "completed" || lastTurn?.status === "completed" || lastTurn?.status === "end_turn") {
     label = "本轮已完成";
   } else if (status) {
     label = sessionStatusLabel[status];
   }
   return (
-    <div className="todo-conversation-status" data-tone={tone} role="status">
+    <div className="todo-conversation-status" data-tone={tone} role="status" title={connected ? recovery?.detail : undefined}>
       {label ? <><span className="todo-status-dot" aria-hidden="true" />{t(label)}</> : null}
     </div>
   );
@@ -446,6 +453,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
   onStop: (session: Session) => void;
   inputRef?: Ref<HTMLTextAreaElement>;
   canSubmit?: boolean;
+  submitBlock?: string;
   workspaceIsGit?: boolean;
   workspaceName?: string;
   reviewWorkspaceId?: string;
@@ -461,8 +469,8 @@ export function ConversationComposer(props: ConversationComposerProps) {
 }
 
 function SessionComposer(props: ConversationComposerProps) {
-  const { session: rawSession, draftAgent, onSelectDraftAgent, events, connected, submitting, stopping, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
-    onSend, onStop, inputRef, canSubmit = true, workspaceIsGit = false, workspaceName, reviewWorkspaceId, onUseTemporary, onOpenChanges,
+  const { session: rawSession, draftAgent, onSelectDraftAgent, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
+    onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, reviewWorkspaceId, onUseTemporary, onOpenChanges,
     focusOnMount = true, preferAgentPreset = false } = props;
   const { rpc, refresh, bootstrap, toast } = useApp();
   const { draft, setDraft, clearDraft, ready: draftReady, error: draftError } = useConversationDraft(draftKey);
@@ -479,6 +487,8 @@ function SessionComposer(props: ConversationComposerProps) {
     ? bootstrap?.agents.find((entry) => entry.id === session.agentId) ?? draftAgent
     : draftAgent;
   const { queue, request: queueRequest } = useConversationQueue(session?.id, connected);
+  const recovery = useMemo(() => session && conversationRecovery(session, events), [session, events]);
+  const stopping = canStopConversation(session) && (stopRequested || recovery?.kind === "stopping");
   const { identity, metadata, modelId } = useConversationDetails({ session, draftAgent: effectiveAgent, events });
   const question = activeQuestion(events, session);
   const allowedWorkspaceId = session?.workspaceId ?? reviewWorkspaceId;
@@ -986,8 +996,8 @@ function SessionComposer(props: ConversationComposerProps) {
       .some((part) => part?.toLowerCase().includes(needle)));
   const optionIndex = Math.min(activeCommand, options.length - 1);
   const optionId = optionIndex >= 0 ? `${commandsId}-option-${optionIndex}` : undefined;
-  const inputHint = !panel && metadata.commands?.find((command) =>
-    text.trimStart().startsWith(`/${command.name} `))?.inputHint;
+  const inputHint = submitBlock ?? (!panel ? metadata.commands?.find((command) =>
+    text.trimStart().startsWith(`/${command.name} `))?.inputHint : undefined);
   const attachmentHelp = [
     t("最多 12 个文件，每个 8 MiB，总计 20 MiB。"),
     images && t("当前运行时支持图片输入。"),
@@ -1004,14 +1014,18 @@ function SessionComposer(props: ConversationComposerProps) {
     : "";
   const codexAction = /^(?:\/compact|\/review)(?:\s|$)/.test(typed);
   const draftCompact = !session && codex && /^\/compact(?:\s|$)/.test(typed);
-  const queueNext = Boolean(session) && shouldQueueFollowup(runtimeBusy, queue);
-  const canCompose = canSubmit && draftReady && connected && !busy && !stopping;
+  const queueNext = Boolean(session) && shouldQueueFollowup(runtimeBusy, queue, session?.status);
+  const canCompose = canSubmit && !submitBlock && draftReady && connected && !busy && !stopping;
   const canSend = canCompose && hasDraft && typed !== "/" && !draftCompact;
   const showTodoStart = Boolean(todoId && !session && !hasDraft);
   const canStartTodo = showTodoStart && canCompose;
   const sendLabel = t(queueNext ? (queue?.paused ? "加入消息队列" : "发送到下一轮") : "发送消息");
-  const messagePlaceholder = runtimeBusy
-    ? (codex && steerTurnId ? "运行中：Enter 排队下一轮，⌘↵ 追加当前轮…" : "运行中：发消息将排到下一轮…")
+  const messagePlaceholder = !connected ? "连接恢复后可发消息"
+    : stopping ? "正在停止…"
+    : recovery?.kind === "reconnecting" ? "模型正在重连，发消息将排到下一轮…"
+    : recovery?.kind === "retrying" ? "模型正在重试，发消息将排到下一轮…"
+    : runtimeBusy ? (steerTurnId ? "运行中：Enter 排队下一轮，⌘↵ 追加当前轮…" : "运行中：发消息将排到下一轮…")
+    : session?.status === "interrupted" ? "在此会话发新消息继续…"
     : queueNext ? "消息可排到下一轮…" : "发消息…（@ 引用文件或对话，/ 命令，$ 技能）";
   const footerWorkspace = bootstrap?.workspaces.find((entry) => entry.id === allowedWorkspaceId);
   const footerWorkspaceLabel = workspaceName ?? footerWorkspace?.name ?? t("临时工作区");
@@ -1104,7 +1118,7 @@ function SessionComposer(props: ConversationComposerProps) {
     const direct = mode === "command";
     const steer = mode === "steer";
     const startFromTodo = mode === "startTodo";
-    if (busy || sendingNow.current || !connected || !canSubmit) return;
+    if (busy || stopping || sendingNow.current || !connected || !canSubmit || submitBlock) return;
     if (startFromTodo ? !canStartTodo : direct ? runtimeBusy : !canSend) return;
     if (direct && !session && (pending.files.length || draft.context.length || (typed && !commandPrefix.test(text)))) {
       setAttachmentError(t("请先发送或清空当前草稿，再运行指令。"));
@@ -1146,7 +1160,7 @@ function SessionComposer(props: ConversationComposerProps) {
         text: payload, attachments, codexOptions, startFromTodo, keepDraft: direct,
         agentId: effectiveAgent?.id,
         runtimeOverride: !session && effectiveRuntime && effectiveRuntime !== draftAgent?.runtime ? effectiveRuntime : undefined,
-        queue: !direct && !steer && Boolean(session && shouldQueueFollowup(runtimeBusy, currentQueue)),
+        queue: !direct && !steer && Boolean(session && shouldQueueFollowup(runtimeBusy, currentQueue, session.status)),
         expectedTurnId: steer ? steerTurnId : undefined,
         modelOverride: !session && activeModelId && (activeModelId !== draftAgent?.model || effectiveRuntime !== draftAgent?.runtime)
           ? activeModelId
@@ -1883,7 +1897,7 @@ function SessionComposer(props: ConversationComposerProps) {
             ) : null}
             {showTodoStart ? (
               <button type="button" className="primary-button composer-todo-start" disabled={!canStartTodo}
-                data-tooltip={t("用 Todo 标题、描述和完成标准开始新会话")}
+                data-tooltip={submitBlock ?? t("用 Todo 标题、描述和完成标准开始新会话")}
                 onClick={() => void transmit("", "startTodo")}>
                 {t("按 Todo 开工")}
               </button>
@@ -1946,7 +1960,7 @@ function SessionComposer(props: ConversationComposerProps) {
         ) : null}
       </div>
       <div className="composer-footer-right">
-        <TodoConversationStatus {...{ session, events, connected, stopping }} submitting={submitting || sending} />
+        <TodoConversationStatus {...{ session, events, connected, stopping, recovery }} submitting={submitting || sending} />
         <button type="button" className="composer-footer-pill composer-footer-search"
           data-tooltip={t("搜索对话与消息")} data-tooltip-detail="⌘K"
           aria-label={t("搜索对话与消息")}
@@ -2114,6 +2128,7 @@ export function TodoConversationControls({
   busy,
   onSelectSession,
   onNewSession,
+  startBlock,
   onArchive,
   onPromoteWorkspace,
   onOpenChanges,
@@ -2124,6 +2139,7 @@ export function TodoConversationControls({
   busy: boolean;
   onSelectSession: (session: Session) => void;
   onNewSession: (agentId: string) => void;
+  startBlock?: string;
   onArchive: (session: Session) => void;
   onPromoteWorkspace?: (session: Session) => void;
   onOpenChanges?: () => void;
@@ -2176,7 +2192,7 @@ export function TodoConversationControls({
       ) : null}
       <div className="todo-conversation-controls">
         <ChoiceSelect<string> className="todo-new-session" aria-label={t("新会话")}
-          value="" emptyLabel={t("新会话")} disabled={busy || agents.length === 0}
+          value="" emptyLabel={t("新会话")} disabled={busy || Boolean(startBlock) || agents.length === 0}
           options={[
             { value: "", label: t("选择 Agent 预设"), disabled: true },
             ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${runtimeLabel[agent.runtime]}` })),

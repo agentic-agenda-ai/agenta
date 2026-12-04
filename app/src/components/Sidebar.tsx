@@ -202,6 +202,8 @@ export function Sidebar({
             onClick={() => onView("needs_me")} />
           <SideLink label={t("今日")} icon="schedule" active={view === "today"} count={todayCount}
             onClick={() => onView("today")} />
+          <SideLink label={t("接下来")} icon="schedule" active={view === "upcoming"}
+            onClick={() => onView("upcoming")} />
           <SideLink label={t("全部 Todo")} icon="tasks" active={view === "all" && !scope}
             onClick={() => onView("all")} />
           <SideLink label={t("已归档 Todo")} icon="archive" active={view === "archive"}

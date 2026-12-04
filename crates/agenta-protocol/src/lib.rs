@@ -577,15 +577,41 @@ pub enum PullRequestReview {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct TodoProgressReport {
+    pub percent: i32,
+    pub summary: String,
+    pub session_id: Id,
+    pub agent_id: Id,
+    pub reported_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ReportProgressParams {
+    pub session_id: Id,
+    pub percent: i32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct Todo {
     pub id: Id,
     pub title: String,
     pub description: String,
     pub done_when: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub done_when_revision: Option<Id>,
     pub status: TodoStatus,
     pub priority: Priority,
     pub quadrant: Quadrant,
     pub due_at: Option<DateTime<Utc>>,
+    pub planned_start_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub prerequisite_ids: Vec<Id>,
     pub group_id: Option<Id>,
     pub assignee_agent_id: Option<Id>,
     #[serde(skip)]
@@ -602,6 +628,9 @@ pub struct Todo {
     pub pull_requests: Vec<PullRequestLink>,
     pub needs_me_reason: Option<String>,
     pub progress: i32,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub progress_report: Option<TodoProgressReport>,
     pub plan: Vec<PlanStep>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -616,10 +645,13 @@ impl Todo {
             title: title.into(),
             description: String::new(),
             done_when: String::new(),
+            done_when_revision: None,
             status: TodoStatus::Ready,
             priority: Priority::Medium,
             quadrant: Quadrant::NotUrgentImportant,
             due_at: None,
+            planned_start_at: None,
+            prerequisite_ids: Vec::new(),
             group_id: None,
             assignee_agent_id: None,
             assignee_is_explicit: false,
@@ -631,6 +663,7 @@ impl Todo {
             pull_requests: Vec::new(),
             needs_me_reason: None,
             progress: 0,
+            progress_report: None,
             plan: Vec::new(),
             created_at: timestamp,
             updated_at: timestamp,
@@ -940,6 +973,81 @@ pub struct DeleteRoutineParams {
     pub id: Id,
 }
 
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TodoBackgroundParams {
+    pub todo_id: Id,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SetTodoBackgroundPausedParams {
+    pub todo_id: Id,
+    pub paused: bool,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RetryBackgroundRunParams {
+    pub todo_id: Id,
+    pub key: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum BackgroundRunStatus {
+    Queued,
+    Delivered,
+    Failed,
+    Unconfirmed,
+    Skipped,
+    Cancelled,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum BackgroundTrigger {
+    Routine,
+    Followup,
+    AgentFollowup,
+    Question,
+    Approval,
+    PullRequest,
+    Weekly,
+    Lark,
+    Github,
+    Other,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct BackgroundRun {
+    pub key: String,
+    pub source: BackgroundTrigger,
+    pub status: BackgroundRunStatus,
+    pub reason: Option<String>,
+    pub session_id: Option<Id>,
+    pub queued_at: Option<DateTime<Utc>>,
+    pub dispatched_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub retry_of: Option<String>,
+    pub can_retry: bool,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TodoBackground {
+    pub paused: bool,
+    pub runs: Vec<BackgroundRun>,
+}
+
 // ---------------------------------------------------------------------------
 // Memory
 // ---------------------------------------------------------------------------
@@ -1071,16 +1179,23 @@ pub struct CancelFollowupParams {
     pub session_id: Id,
 }
 
-/// An external or irreversible write an Agent may not perform alone. The
-/// daemon keeps the pending action in SQLite, so approval survives restarts.
+/// A durable request for user input or approval. The daemon keeps it in
+/// SQLite so the user can process it after a restart.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub enum ApprovalAction {
+    /// A durable question answered through Agenta's UI.
+    AskUser,
     TodoComplete,
-    LarkReply { text: String },
+    LarkReply {
+        text: String,
+    },
     /// The PR is identified by URL so the Agent can copy what it just saw.
-    GithubComment { url: String, body: String },
+    GithubComment {
+        url: String,
+        body: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1114,6 +1229,19 @@ impl PendingActionStatus {
     }
 }
 
+/// Criteria and references recorded by Agenta when a session requests review.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TodoCompletionSnapshot {
+    pub done_when: String,
+    pub done_when_revision: Option<Id>,
+    pub workspace_id: Option<Id>,
+    pub branch: Option<String>,
+    pub turn_id: Option<String>,
+    pub pull_requests: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -1124,6 +1252,9 @@ pub struct PendingAction {
     pub title: String,
     pub detail: String,
     pub action: ApprovalAction,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub completion_snapshot: Option<TodoCompletionSnapshot>,
     pub status: PendingActionStatus,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -1149,12 +1280,55 @@ pub struct RequestApprovalParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct ResolveActionParams {
     pub id: Id,
-    /// `approve` or `reject`.
+    /// `approve`, `reject`, or `answer` for an AskUser action.
     pub decision: String,
-    // Only used when rejecting Todo completion.
+    // Todo rejection feedback or an AskUser answer.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub feedback: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct GetTodoContextParams {
+    pub session_id: Id,
+}
+
+/// Only the current task and the session's already-authorized execution address.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TodoContext {
+    pub session_id: Id,
+    pub todo_id: Id,
+    pub title: String,
+    pub description: String,
+    pub done_when: String,
+    pub status: TodoStatus,
+    pub needs_me_reason: Option<String>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub progress: i32,
+    pub updated_at: DateTime<Utc>,
+    pub agent_id: Id,
+    pub group_id: Option<Id>,
+    pub workspace_id: Option<Id>,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct AskUserParams {
+    pub session_id: Id,
+    pub question: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ListTodoActionsParams {
+    pub todo_id: Id,
 }
 
 // ---------------------------------------------------------------------------
@@ -1498,6 +1672,11 @@ pub enum ServerEvent {
     InboxUpserted { item: InboxItem },
     RoutineUpserted { routine: Routine },
     RoutineRemoved { id: Id },
+    BackgroundChanged {
+        #[serde(rename = "todoId")]
+        #[ts(rename = "todoId")]
+        todo_id: Id,
+    },
     MemoryUpserted { memory: Memory },
     MemoryRemoved { id: Id },
     PendingActionUpserted { action: PendingAction },
@@ -1530,6 +1709,9 @@ pub struct CompleteOnboardingParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct CreateTodoParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub request_id: Option<Id>,
     pub title: String,
     pub description: Option<String>,
     pub done_when: Option<String>,
@@ -1537,6 +1719,10 @@ pub struct CreateTodoParams {
     pub priority: Option<Priority>,
     pub quadrant: Option<Quadrant>,
     pub due_at: Option<DateTime<Utc>>,
+    #[ts(optional = nullable)]
+    pub planned_start_at: Option<DateTime<Utc>>,
+    #[ts(optional = nullable)]
+    pub prerequisite_ids: Option<Vec<Id>>,
     pub group_id: Option<Id>,
     pub assignee_agent_id: Option<Id>,
     pub workspace_ids: Option<Vec<Id>>,
@@ -1572,6 +1758,12 @@ pub struct UpdateTodoParams {
     pub priority: Option<Priority>,
     pub quadrant: Option<Quadrant>,
     pub due_at: Option<DateTime<Utc>>,
+    #[ts(optional = nullable)]
+    pub planned_start_at: Option<DateTime<Utc>>,
+    #[ts(optional = nullable)]
+    pub prerequisite_ids: Option<Vec<Id>>,
+    #[ts(optional = nullable)]
+    pub clear_planned_start_at: Option<bool>,
     pub clear_due_at: Option<bool>,
     pub group_id: Option<Id>,
     pub clear_group: Option<bool>,
@@ -1617,6 +1809,9 @@ pub struct CreateSessionParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub acp_options: Option<Vec<AcpOptionSelection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub request_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2030,6 +2225,9 @@ pub struct UpdateSettingsParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct CaptureInboxParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub request_id: Option<Id>,
     pub text: String,
     pub workspace_id: Option<Id>,
     pub kind: SourceKind,
@@ -2069,6 +2267,8 @@ pub struct SessionDiff {
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionFinishParams {
     pub session_id: Id,
+    #[ts(optional)]
+    pub local_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

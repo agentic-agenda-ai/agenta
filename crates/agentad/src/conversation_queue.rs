@@ -188,6 +188,11 @@ async fn deliver(
     index: usize,
     steer: bool,
 ) -> Result<(), RpcError> {
+    if !steer {
+        if let Some(reason) = crate::rpc::session_dependency_block(state, session).await? {
+            return pause_with_error(state, &session.id, queue, reason).await;
+        }
+    }
     let entry = queue.entries[index].clone();
     queue.sending_id = Some(entry.id.clone());
     queue.error = None;

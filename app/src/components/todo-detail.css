@@ -102,3 +102,15 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+.todo-prerequisites {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.todo-prerequisites .field-label,
+.todo-prerequisites .todo-action-hint {
+  margin: 0;
+}

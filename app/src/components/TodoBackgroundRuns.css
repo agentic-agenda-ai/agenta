@@ -1,0 +1,20 @@
+.todo-background-runs {
+  margin-block-start: 18px;
+}
+
+.todo-background-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-block: 10px;
+}
+
+.todo-background-row + .todo-background-row {
+  border-top: 1px solid var(--border);
+}
+
+.todo-background-row .routine-row-copy {
+  flex: 1 1 18rem;
+}

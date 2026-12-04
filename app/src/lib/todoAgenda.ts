@@ -1,7 +1,7 @@
 import type { Routine, Todo } from "../protocol";
 
-export type TodayBucket = "overdue" | "today" | "followup";
-export type TodayEntry = { bucket: TodayBucket; at: number };
+export type TodayBucket = "overdue" | "today" | "followup" | "missed_start" | "planned";
+export type TodayEntry = { bucket: TodayBucket; at: number; missedStart?: true };
 export type TodoSort = "priority" | "due" | "recent";
 
 const priorities: Record<Todo["priority"], number> = { urgent: 0, high: 1, medium: 2, low: 3 };
@@ -12,12 +12,20 @@ function dueTime(todo: Todo) {
 }
 
 export function todayTodos(todos: Todo[], routines: Routine[], now: Date): Map<string, TodayEntry> {
+  return agendaEntries(todos, routines, now, false);
+}
+
+export function upcomingTodos(todos: Todo[], routines: Routine[], now: Date): Map<string, TodayEntry> {
+  return agendaEntries(todos, routines, now, true);
+}
+
+function agendaEntries(todos: Todo[], routines: Routine[], now: Date, upcoming: boolean): Map<string, TodayEntry> {
   const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
   const followups = new Map<string, number>();
   for (const routine of routines) {
     const next = routine.nextRunAt ? Date.parse(routine.nextRunAt) : NaN;
-    if (routine.todoId && routine.enabled && next >= start && next < end) {
+    if (routine.todoId && routine.enabled && (upcoming ? next >= end : next >= start && next < end)) {
       const previous = followups.get(routine.todoId) ?? Infinity;
       if (next < previous) followups.set(routine.todoId, next);
     }
@@ -27,9 +35,26 @@ export function todayTodos(todos: Todo[], routines: Routine[], now: Date): Map<s
     if (todo.status === "done" || todo.status === "archived") continue;
     const deadline = dueTime(todo);
     const followup = followups.get(todo.id);
-    if (deadline <= now.getTime()) result.set(todo.id, { bucket: "overdue", at: deadline });
-    else if (deadline < end) result.set(todo.id, { bucket: "today", at: deadline });
-    else if (followup !== undefined) result.set(todo.id, { bucket: "followup", at: followup });
+    const planned = Date.parse(todo.plannedStartAt ?? "");
+    if (upcoming) {
+      const candidates: TodayEntry[] = [];
+      if (Number.isFinite(deadline) && deadline >= end) candidates.push({ bucket: "today", at: deadline });
+      if (followup !== undefined) candidates.push({ bucket: "followup", at: followup });
+      if (planned >= end) candidates.push({ bucket: "planned", at: planned });
+      const first = candidates.sort((a, b) => a.at - b.at)[0];
+      if (first) result.set(todo.id, first);
+      continue;
+    }
+    const missedStart = planned < start && (todo.status === "ready" || todo.status === "unscheduled");
+    let entry: TodayEntry;
+    if (deadline <= now.getTime()) entry = { bucket: "overdue", at: deadline };
+    else if (deadline < end) entry = { bucket: "today", at: deadline };
+    else if (followup !== undefined) entry = { bucket: "followup", at: followup };
+    else if (missedStart) entry = { bucket: "missed_start", at: planned };
+    else if (planned >= start && planned < end) entry = { bucket: "planned", at: planned };
+    else continue;
+    if (missedStart && entry.bucket !== "missed_start") entry.missedStart = true;
+    result.set(todo.id, entry);
   }
   return result;
 }

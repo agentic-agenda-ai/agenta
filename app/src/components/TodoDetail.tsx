@@ -6,6 +6,7 @@ import type {
   ResolveActionParams,
   Session,
   SessionDiff,
+  SessionFinishParams,
   SessionFinishResult,
   Todo,
   TodoStatus,
@@ -23,6 +24,7 @@ import {
   sourceLabel,
   todoStatusLabel,
 } from "../lib/format";
+import { localDateTimeInput } from "../lib/schedule";
 import { summarizeTodoTitle } from "../lib/todos";
 import { todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
 import { ConversationArtifactWorkspace } from "./ConversationArtifacts";
@@ -37,6 +39,7 @@ import { useConversationActions } from "./useConversationActions";
 import type { MessageTarget } from "./ConversationSearch";
 import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
 import { RoutinesView } from "./RoutinesView";
+import { TodoBackgroundRuns } from "./TodoBackgroundRuns";
 import { TodoMemory } from "./TodoMemory";
 import { TodoApprovals, todoActionCardId } from "./TodoApprovals";
 import { TodoDelegations } from "./TodoDelegations";
@@ -127,7 +130,7 @@ export function TodoDetail({
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [diffNonce, setDiffNonce] = useState(0);
-  const [confirmMerge, setConfirmMerge] = useState(false);
+  const [confirmMerge, setConfirmMerge] = useState<"local" | "remote" | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [worktreeError, setWorktreeError] = useState<string>();
@@ -150,10 +153,20 @@ export function TodoDetail({
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) ?? [],
     [bootstrap?.sessions, todo.id],
   );
+  const progress = todo.progressReport;
+  const progressAgent = progress && bootstrap?.agents.find((agent) => agent.id === progress.agentId);
+  const progressSession = progress && sessions.find((session) => session.id === progress.sessionId);
   const currentSessions = sessions.filter((session) => session.status !== "archived");
   const archived = todo.status === "archived";
   const closed = archived || todo.status === "done";
   const online = connection === "online";
+  const prerequisites = (todo.prerequisiteIds ?? []).map((id) => ({
+    id, task: bootstrap?.todos.find((entry) => entry.id === id),
+  }));
+  const blocker = prerequisites.find(({ task }) => task?.status !== "done");
+  const startBlock = blocker?.task
+    ? t("等待前置 Todo 完成：{0}", summarizeTodoTitle(blocker.task.title))
+    : blocker ? t("前置 Todo 不可用，无法确认已完成") : undefined;
   const todoRequests = (bootstrap?.pendingActions ?? []).filter((action) => action.todoId === todo.id);
   const pendingRequests = todoRequests.filter((action) => action.status === "pending");
   const showingReview = !closed && pendingRequests.some((action) => action.action.kind === "todoComplete");
@@ -200,6 +213,7 @@ export function TodoDetail({
   const pending = readOnly ? undefined : displayedSession?.pendingApproval;
   const nextStepText = closed ? undefined
     : nextStep?.kind === "followup" ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
+    : nextStep?.kind === "running" ? t(nextStep.label ?? todoStepLabel.running)
     : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
   const nextStepHint = nextStep?.kind === "followup" ? nextStep.prompt
     : nextStep?.kind === "attention" ? nextStep.reason ?? undefined
@@ -267,7 +281,7 @@ export function TodoDetail({
   }, [tab, displayedSessionId, displayedSession?.worktreePath, online, diffNonce, rpc]);
 
   useEffect(() => {
-    setConfirmMerge(false);
+    setConfirmMerge(null);
     setWorktreeError(undefined);
   }, [displayedSessionId]);
 
@@ -295,7 +309,7 @@ export function TodoDetail({
   }
 
   function openNewConversation(agentId: string) {
-    if (archived) return;
+    if (archived || startBlock) return;
     setNewConversation((previous) => (previous ?? 0) + 1);
     setDraftAgentChoice(agentId);
     setHistorySessionId(null);
@@ -333,13 +347,14 @@ export function TodoDetail({
       showCurrentConversation(nextStep.sessionId);
     } else if (nextStep.kind === "attention") {
       setTab("overview");
+      if (nextStep.actionId) focusEvidence(todoActionCardId(nextStep.actionId));
     } else {
       showCurrentConversation(undefined, nextStep.kind === "continue");
     }
   }
 
   async function startTodo() {
-    if (!canStart || !draftAgent || creating || sending || actionInFlight || updatingTodo.current || !online) return;
+    if (!canStart || startBlock || !draftAgent || creating || sending || actionInFlight || updatingTodo.current || !online) return;
     setCreating(true);
     try {
       const session = await rpc<Session>("session.create", { todoId: todo.id, temporaryWorkspace });
@@ -358,7 +373,7 @@ export function TodoDetail({
     const value = input.text.trim();
     const session = displayedSession;
     if ((!value && !attachments.length && !input.startFromTodo) || (input.startFromTodo && session)
-        || sending || creating || readOnly || actionInFlight || updatingTodo.current || !online) return false;
+        || startBlock || sending || creating || readOnly || actionInFlight || updatingTodo.current || !online) return false;
     setSending(true);
     try {
       if (!session) {
@@ -455,9 +470,9 @@ export function TodoDetail({
     setWorktreeError(undefined);
     try {
       const result = await rpc<SessionFinishResult>("session.finish", {
-        sessionId: displayedSessionId,
-      });
-      setConfirmMerge(false);
+        sessionId: displayedSessionId, localOnly: confirmMerge === "local",
+      } satisfies SessionFinishParams);
+      setConfirmMerge(null);
       setFinishResult(result);
       toast(
         result.message,
@@ -527,8 +542,8 @@ export function TodoDetail({
             ) : (
               <>
                 {startFromOverview ? (
-                  <button type="button" className="primary-button" disabled={!online || detailBusy || !draftAgent}
-                    title={!online ? t("连接恢复后可用") : !draftAgent ? t("没有可用的 Agent") : undefined}
+                  <button type="button" className="primary-button" disabled={!online || detailBusy || !draftAgent || Boolean(startBlock)}
+                    title={startBlock ?? (!online ? t("连接恢复后可用") : !draftAgent ? t("没有可用的 Agent") : undefined)}
                     onClick={() => void startTodo()}>{t(creating ? "处理中…" : "开始处理")}</button>
                 ) : continueFromOverview ? (
                   <button type="button" className="primary-button" onClick={() => showCurrentConversation(activeSession.id, true)}>
@@ -564,6 +579,7 @@ export function TodoDetail({
               <Avatar name={assignee.name} color={assignee.color} /> {t("默认 · {0}", assignee.name)}
             </span>
           ) : null}
+          {todo.plannedStartAt ? <span className="todo-detail-fact">{t("计划开始")} {dateTime(todo.plannedStartAt)}</span> : null}
           {todo.dueAt ? <span className="todo-detail-fact todo-detail-due">{t("截止") + " "} {dueLabel(todo.dueAt)}</span> : null}
           {workspaces.map((workspace) => (
             <span className="todo-detail-fact" key={workspace.id}>
@@ -572,6 +588,32 @@ export function TodoDetail({
           ))}
           <span className="todo-detail-fact">{sourceLabel(todo.source)}</span>
         </div>
+        {prerequisites.length > 0 ? (
+          <div className="todo-prerequisites">
+            <span className="field-label">{t("前置 Todo")}</span>
+            {prerequisites.map(({ id, task }) => task ? (
+              <button type="button" className="ghost-button" key={id} onClick={() => onOpenTodo?.(task)}
+                title={task.title}>
+                {summarizeTodoTitle(task.title)} · {t(todoStatusLabel[task.status])}
+              </button>
+            ) : (
+              <span className="chip orange" key={id} title={id}>{t("前置 Todo 不可用")}</span>
+            ))}
+            {startBlock && tab !== "sessions" && !closed
+              ? <p className="todo-action-hint" role="status">{startBlock}</p> : null}
+          </div>
+        ) : null}
+        {progress ? (
+          <div className="todo-reported-progress">
+            <p className="todo-field-content">{t("最近进展 {0}% · {1}", String(progress.percent), progress.summary)}</p>
+            <span className="settings-row-meta">{progressAgent?.name ?? t("Agent")} · {dateTime(progress.reportedAt)}</span>
+            {progressSession ? (
+              <button className="ghost-button" type="button" onClick={() => selectConversation(progressSession)}>
+                {t("查看汇报会话")}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         {archived ? (
           <p id="todo-restore-hint" className="todo-action-hint">
             {t("归档前的状态没有保存。恢复后进入待开始，进度重置为 0%。")}
@@ -625,6 +667,7 @@ export function TodoDetail({
             busy={creating || sending}
             onSelectSession={selectConversation}
             onNewSession={openNewConversation}
+            startBlock={startBlock}
             onArchive={archiveSession}
             onOpenChanges={openChanges}
             onPromoteWorkspace={onSessionProject && displayedSession && !readOnly &&
@@ -687,11 +730,17 @@ export function TodoDetail({
           <ConversationApproval session={displayedSession} busy={!online || detailBusy} onApprove={onApprove} />
         ) : null}
 
-        {tab === "followups" ? archived ? (
-          <fieldset disabled className="todo-archived-followups">
-            <RoutinesView todo={todo} />
-          </fieldset>
-        ) : <RoutinesView todo={todo} /> : null}
+        {tab === "followups" ? (
+          <>
+            {archived ? (
+              <fieldset disabled className="todo-archived-followups">
+                <RoutinesView todo={todo} />
+              </fieldset>
+            ) : <RoutinesView todo={todo} />}
+            <TodoBackgroundRuns key={todo.id} todoId={todo.id} sessions={sessions}
+              onOpenSession={(session) => selectConversation(session, false)} />
+          </>
+        ) : null}
         {tab === "memory" ? (
           <TodoMemory todo={todo} onOpenSession={(session, focusId) => openEvidence(session, "memory", focusId)} />
         ) : null}
@@ -824,7 +873,7 @@ export function TodoDetail({
         {tab === "diff" ? (
           <>
             {displayedSession?.worktreePath ? (
-              <SessionChangesPanel session={displayedSession} events={events} onFeedback={readOnly ? undefined : (feedback) => {
+              <SessionChangesPanel taskBase={diff?.baseBranch ?? undefined} preferTaskBase={Boolean(diff?.clean && diff.aheadCommits > 0)} session={displayedSession} events={events} onFeedback={readOnly ? undefined : (feedback) => {
                 actions.addReference(reviewReference(displayedSession.id, feedback));
                 showCurrentConversation(displayedSession.id, true);
               }} />
@@ -887,12 +936,18 @@ export function TodoDetail({
                       aria-describedby={changesBusy || !online ? "todo-worktree-hint" : undefined}
                       onClick={() => {
                         setWorktreeError(undefined);
-                        setConfirmMerge(true);
+                        setConfirmMerge(diff.github ? "remote" : "local");
                       }}>
                       {finishing ? t("处理中…") : diff.github ? t(diff.ghAvailable ? "创建 PR" : "推送分支")
                         : t("合并到 {0}", diff.baseBranch ?? "主分支")}
                     </button>
                   ) : null}
+                  {!readOnly && diff.github && (
+                    <button type="button" className="ghost-button" disabled={!diff.hasChanges || !canChangeWorktree}
+                      onClick={() => { setWorktreeError(undefined); setConfirmMerge("local"); }}>
+                      {t("仅本地合并到 {0}", diff.baseBranch ?? t("主分支"))}
+                    </button>
+                  )}
                   <button type="button" className="ghost-button" disabled={!online || finishing || cleaning}
                     onClick={() => setDiffNonce((value) => value + 1)}>{t("刷新")}</button>
                   {!readOnly ? (
@@ -916,7 +971,7 @@ export function TodoDetail({
             draftKey={composerKey}
             draftPatch={actions.draftPatch} onDraftPatchApplied={actions.consumePatch}
             focusOnMount={messageTarget?.sessionId !== displayedSessionId || messageTarget?.seq === undefined}
-            onSend={send} todoId={todo.id} groupId={todo.groupId ?? undefined}
+            onSend={send} submitBlock={startBlock} todoId={todo.id} groupId={todo.groupId ?? undefined}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
             workspaceIsGit={activeWorkspace?.kind === "repo"}
             workspaceName={activeWorkspace?.name}
@@ -935,22 +990,22 @@ export function TodoDetail({
       {confirmMerge && diff && !readOnly ? (
         <Modal
           title={
-            diff.github
+            confirmMerge === "remote"
               ? diff.ghAvailable
                 ? t("创建 GitHub PR")
                 : t("推送分支")
-              : t("合并到 {0}", diff.baseBranch ?? "主分支")
+              : t("仅本地合并到 {0}", diff.baseBranch ?? "主分支")
           }
-          onClose={() => setConfirmMerge(false)}
+          onClose={() => setConfirmMerge(null)}
           footer={
             <>
-              <button className="ghost-button" onClick={() => setConfirmMerge(false)}>
+              <button className="ghost-button" onClick={() => setConfirmMerge(null)}>
                 {t("取消")}
               </button>
               <button className="primary-button" disabled={!canChangeWorktree || !diff.hasChanges} onClick={() => void merge()}>
                 {finishing
                   ? t("处理中…")
-                  : diff.github
+                  : confirmMerge === "remote"
                     ? diff.ghAvailable
                       ? t("确认创建")
                       : t("确认推送")
@@ -961,7 +1016,7 @@ export function TodoDetail({
         >
           <div style={{ lineHeight: 1.65 }}>
             {worktreeError ? <p className="todo-inline-error" role="alert">{worktreeError}</p> : null}
-            {diff.github ? (
+            {confirmMerge === "remote" ? (
               <>
                 {t("会把会话 worktree 里的改动提交到") + " "} <code>{diff.branch}</code>{t("，推送到")}{" "}
                 <code>origin</code>
@@ -1071,10 +1126,11 @@ function EditTodoModal({
   const [doneWhen, setDoneWhen] = useState(original.doneWhen);
   const [status, setStatus] = useState<TodoStatus>(original.status);
   const [priority, setPriority] = useState<Priority>(original.priority);
-  const originalDate = original.dueAt ? new Date(original.dueAt) : null;
-  const originalDueAt = originalDate
-    ? new Date(originalDate.getTime() - originalDate.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
-    : "";
+  const originalDueAt = original.dueAt ? localDateTimeInput(new Date(original.dueAt)) : "";
+  const originalPlannedStart = original.plannedStartAt ? localDateTimeInput(new Date(original.plannedStartAt)) : "";
+  const [plannedStart, setPlannedStart] = useState(originalPlannedStart);
+  const [originalPrerequisites] = useState(() => original.prerequisiteIds ?? []);
+  const [prerequisiteIds, setPrerequisiteIds] = useState(originalPrerequisites);
   const [dueAt, setDueAt] = useState(originalDueAt);
   const [groupId, setGroupId] = useState(original.groupId ?? "");
   const [assigneeId, setAssigneeId] = useState(original.assigneeAgentId ?? "");
@@ -1135,6 +1191,9 @@ function EditTodoModal({
         quadrant: null,
         dueAt: dueAt && dueAt !== originalDueAt ? new Date(dueAt).toISOString() : null,
         clearDueAt: !dueAt && dueAt !== originalDueAt,
+        plannedStartAt: plannedStart && plannedStart !== originalPlannedStart ? new Date(plannedStart).toISOString() : null,
+        clearPlannedStartAt: !plannedStart && plannedStart !== originalPlannedStart,
+        prerequisiteIds: prerequisiteIds === originalPrerequisites ? null : prerequisiteIds,
         groupId: groupChanged ? groupId || null : null,
         clearGroup: groupChanged && !groupId,
         assigneeAgentId: assigneeChanged ? assigneeId || null : null,
@@ -1214,6 +1273,11 @@ function EditTodoModal({
       </div>
       <div className="row-2">
         <div>
+          <label className="field-label" htmlFor="edit-todo-planned">{t("计划开始")}</label>
+          <input className="text-input" id="edit-todo-planned" type="datetime-local"
+            value={plannedStart} onChange={(event) => setPlannedStart(event.target.value)} />
+        </div>
+        <div>
           <label className="field-label" htmlFor="edit-todo-due">{t("截止时间")}</label>
           <input
             className="text-input"
@@ -1223,6 +1287,8 @@ function EditTodoModal({
             onChange={(event) => setDueAt(event.target.value)}
           />
         </div>
+      </div>
+      <div className="row-2">
         <div>
           <div className="field-label" id="edit-todo-group-label">{t("小组")}</div>
           <ChoiceSelect
@@ -1240,21 +1306,21 @@ function EditTodoModal({
             onChange={changeGroup}
           />
         </div>
-      </div>
-      <div>
-        <div className="field-label" id="edit-todo-assignee-label">{t("Todo 默认 Agent")}</div>
-        <ChoiceSelect
-          aria-labelledby="edit-todo-assignee-label"
-          value={assigneeId}
-          options={[
-            { value: "", label: group ? t("由组长决定") : t("未指定") },
-            ...(assigneeId && !agents.some((agent) => agent.id === assigneeId)
-              ? [{ value: assigneeId, label: t("当前 Agent 不可用"), disabled: true }]
-              : []),
-            ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${agent.title}` })),
-          ]}
-          onChange={setAssigneeId}
-        />
+        <div>
+          <div className="field-label" id="edit-todo-assignee-label">{t("Todo 默认 Agent")}</div>
+          <ChoiceSelect
+            aria-labelledby="edit-todo-assignee-label"
+            value={assigneeId}
+            options={[
+              { value: "", label: group ? t("由组长决定") : t("未指定") },
+              ...(assigneeId && !agents.some((agent) => agent.id === assigneeId)
+                ? [{ value: assigneeId, label: t("当前 Agent 不可用"), disabled: true }]
+                : []),
+              ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${agent.title}` })),
+            ]}
+            onChange={setAssigneeId}
+          />
+        </div>
       </div>
       <div>
         <div className="field-label" id="edit-todo-workspaces">{t("工作区（可多选）")}</div>
@@ -1272,6 +1338,24 @@ function EditTodoModal({
         {workspaceConflict ? (
           <div className="step-sub">{t("当前小组的权限未覆盖全部已选工作区。")}</div>
         ) : null}
+      </div>
+      <div>
+        <div className="field-label" id="edit-todo-prerequisites">{t("前置 Todo")}</div>
+        <MultiChoicePicker
+          variant="tags"
+          labelId="edit-todo-prerequisites"
+          addLabel={t("添加前置 Todo")}
+          searchLabel={t("搜索前置 Todo")}
+          unavailableLabel={t("前置 Todo 不可用")}
+          values={prerequisiteIds}
+          options={(bootstrap?.todos ?? []).filter((task) =>
+            task.id !== original.id && (task.status !== "archived" || prerequisiteIds.includes(task.id))
+          ).map((task) => ({
+            value: task.id, label: summarizeTodoTitle(task.title), description: t(todoStatusLabel[task.status]),
+          }))}
+          onChange={setPrerequisiteIds}
+          disabled={saving}
+        />
       </div>
     </Modal>
   );

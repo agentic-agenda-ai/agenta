@@ -1,19 +1,28 @@
-//! Durable approvals for writes an Agent may not perform alone.
+//! Durable questions and approvals addressed to the originating session.
 //!
 //! The runtime approval stream dies with its provider process. A pending
 //! action lives in SQLite instead: the user can approve it after a restart,
 //! and the daemon executes it with credentials the Agent never sees.
 use crate::{automation, new_id, service, Store};
 use agenta_protocol::{
-    ApprovalAction, PendingAction, PendingActionStatus, ResolveActionParams, Todo, TodoStatus,
-    UpdateTodoParams,
+    ApprovalAction, PendingAction, PendingActionStatus, ResolveActionParams, Session, Todo,
+    TodoCompletionSnapshot, TodoStatus, UpdateTodoParams,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::{Row, SqliteConnection};
 
 pub const APPROVAL_REASON: &str = "等待批准：";
+pub const QUESTION_REASON: &str = "等待回答：";
+
+pub fn pending_reason(action: &PendingAction) -> String {
+    if matches!(action.action, ApprovalAction::AskUser) {
+        format!("{QUESTION_REASON}{}", action.id)
+    } else {
+        format!("{APPROVAL_REASON}{}", action.title)
+    }
+}
 
 /// An Agent that keeps asking should not bury the user in cards.
 const MAX_PENDING_PER_SESSION: i64 = 3;
@@ -32,6 +41,7 @@ pub struct ActionResolution {
 fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PendingAction> {
     let status: String = row.try_get("status")?;
     let action: String = row.try_get("action")?;
+    let snapshot: Option<String> = row.try_get("completion_snapshot")?;
     Ok(PendingAction {
         id: row.try_get("id")?,
         session_id: row.try_get("session_id")?,
@@ -39,6 +49,7 @@ fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PendingAction> {
         title: row.try_get("title")?,
         detail: row.try_get("detail")?,
         action: serde_json::from_str(&action)?,
+        completion_snapshot: snapshot.as_deref().map(serde_json::from_str).transpose()?,
         status: PendingActionStatus::parse(&status).context("未知的待批准动作状态")?,
         result: row.try_get("result")?,
         created_at: DateTime::from_timestamp_millis(row.try_get("created_at")?)
@@ -57,7 +68,7 @@ pub async fn request(
     detail: &str,
     action: &ApprovalAction,
     now: DateTime<Utc>,
-) -> Result<PendingAction> {
+) -> Result<(PendingAction, Option<Todo>)> {
     let title = title.trim();
     let detail = detail.trim();
     ensure!(!title.is_empty(), "请填写待批准动作的标题");
@@ -73,10 +84,50 @@ pub async fn request(
         pending < MAX_PENDING_PER_SESSION,
         "这段会话已有 {MAX_PENDING_PER_SESSION} 个待批准动作，请先处理"
     );
+    let (snapshot, mut updated_todo) = if matches!(action, ApprovalAction::TodoComplete) {
+        let todo_id = todo_id.context("待批准动作缺少 Todo")?;
+        let mut todo = Store::get_todo_on(&mut *tx, todo_id)
+            .await?
+            .context("Todo 已删除")?;
+        ensure!(todo.status.is_open(), "Todo 已经完成或归档");
+        let session: Session = Store::get_on(&mut *tx, "session", session_id)
+            .await?
+            .context("会话不存在")?;
+        ensure!(
+            session.todo_id.as_deref() == Some(todo_id),
+            "会话与 Todo 不匹配"
+        );
+        let snapshot = TodoCompletionSnapshot {
+            done_when: todo.done_when.clone(),
+            done_when_revision: todo.done_when_revision.clone(),
+            workspace_id: session.workspace_id,
+            branch: session.branch,
+            turn_id: session.turn_id,
+            pull_requests: todo
+                .pull_requests
+                .iter()
+                .map(|pr| format!("{}#{}", pr.repo, pr.number))
+                .collect(),
+        };
+        let has_other_hold = todo.status == TodoStatus::NeedsMe
+            && todo
+                .needs_me_reason
+                .as_deref()
+                .is_some_and(|reason| !reason.starts_with(APPROVAL_REASON));
+        if !has_other_hold {
+            todo.status = TodoStatus::NeedsMe;
+            todo.needs_me_reason = Some(format!("{APPROVAL_REASON}{}", truncate(title, 200)));
+            todo.updated_at = now;
+            Store::save_todo_on(&mut tx, &todo).await?;
+        }
+        (Some(serde_json::to_string(&snapshot)?), Some(todo))
+    } else {
+        (None, None)
+    };
     let id = new_id();
     sqlx::query(
-        "INSERT INTO pending_actions(id,session_id,todo_id,title,detail,action,status,created_at)
-         VALUES(?,?,?,?,?,?,'pending',?)",
+        "INSERT INTO pending_actions(id,session_id,todo_id,title,detail,action,status,created_at,completion_snapshot)
+         VALUES(?,?,?,?,?,?,'pending',?,?)",
     )
     .bind(&id)
     .bind(session_id)
@@ -85,11 +136,27 @@ pub async fn request(
     .bind(truncate(detail, 4000))
     .bind(serde_json::to_string(action)?)
     .bind(now.timestamp_millis())
+    .bind(snapshot)
     .execute(&mut *tx)
     .await?;
     let action = get_on(&mut tx, &id).await?.context("待批准动作写入失败")?;
+    if matches!(action.action, ApprovalAction::AskUser) {
+        let mut todo = todo_on(&mut tx, todo_id.context("问题缺少 Todo")?).await?;
+        ensure!(todo.status.is_open(), "Todo 已完成或归档");
+        if !matches!(todo.status, TodoStatus::NeedsMe | TodoStatus::Blocked) {
+            let update = UpdateTodoParams {
+                id: todo.id.clone(),
+                status: Some(TodoStatus::NeedsMe),
+                needs_me_reason: Some(pending_reason(&action)),
+                ..Default::default()
+            };
+            service::apply_todo_update(&mut todo, update)?;
+            Store::save_todo_on(&mut tx, &todo).await?;
+        }
+        updated_todo = Some(todo);
+    }
     tx.commit().await?;
-    Ok(action)
+    Ok((action, updated_todo))
 }
 
 fn truncate(value: &str, limit: usize) -> String {
@@ -101,7 +168,7 @@ fn truncate(value: &str, limit: usize) -> String {
 
 async fn get_on(conn: &mut SqliteConnection, id: &str) -> Result<Option<PendingAction>> {
     let row = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot
          FROM pending_actions WHERE id=?",
     )
     .bind(id)
@@ -115,13 +182,18 @@ pub async fn get(store: &Store, id: &str) -> Result<Option<PendingAction>> {
     get_on(&mut conn, id).await
 }
 
-/// Pending first, then the most recent decisions. The UI only needs a short
-/// history to explain what happened to a Todo.
+/// Keep review history with the Todo even when newer actions fill the feed.
 pub async fn list(store: &Store) -> Result<Vec<PendingAction>> {
     let rows = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot
          FROM pending_actions
-         ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 100",
+         WHERE status='pending' OR json_extract(action,'$.kind')='todoComplete'
+            OR id IN (
+                SELECT id FROM pending_actions WHERE status!='pending'
+                  AND json_extract(action,'$.kind')!='todoComplete'
+                ORDER BY created_at DESC LIMIT 100
+            )
+         ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, created_at DESC",
     )
     .fetch_all(store.pool())
     .await?;
@@ -130,8 +202,19 @@ pub async fn list(store: &Store) -> Result<Vec<PendingAction>> {
 
 pub async fn pending_for_todo(store: &Store, todo_id: &str) -> Result<Vec<PendingAction>> {
     let rows = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot
          FROM pending_actions WHERE todo_id=? AND status='pending' ORDER BY created_at",
+    )
+    .bind(todo_id)
+    .fetch_all(store.pool())
+    .await?;
+    rows.iter().map(from_row).collect()
+}
+
+pub async fn list_for_todo(store: &Store, todo_id: &str) -> Result<Vec<PendingAction>> {
+    let rows = sqlx::query(
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot
+         FROM pending_actions WHERE todo_id=? ORDER BY created_at DESC, rowid DESC",
     )
     .bind(todo_id)
     .fetch_all(store.pool())
@@ -147,7 +230,7 @@ pub async fn resolve(
     now: DateTime<Utc>,
 ) -> Result<ActionResolution> {
     let status = match params.decision.as_str() {
-        "approve" => PendingActionStatus::Approved,
+        "approve" | "answer" => PendingActionStatus::Approved,
         "reject" => PendingActionStatus::Rejected,
         other => anyhow::bail!("未知的审批决定 {other}"),
     };
@@ -165,7 +248,13 @@ pub async fn resolve(
     let action = get_on(&mut tx, &params.id)
         .await?
         .context("待批准动作不存在")?;
-    let resolution = if matches!(action.action, ApprovalAction::TodoComplete) {
+    ensure!(
+        matches!(action.action, ApprovalAction::AskUser) == (params.decision == "answer"),
+        "请通过问题答复入口回答提问"
+    );
+    let resolution = if matches!(action.action, ApprovalAction::AskUser) {
+        resolve_question_on(&mut tx, action, params.feedback.as_deref()).await?
+    } else if matches!(action.action, ApprovalAction::TodoComplete) {
         resolve_todo_completion_on(&mut tx, action, params.feedback.as_deref(), now).await?
     } else {
         ActionResolution {
@@ -178,6 +267,97 @@ pub async fn resolve(
     Ok(resolution)
 }
 
+async fn todo_on(conn: &mut SqliteConnection, id: &str) -> Result<Todo> {
+    Store::get_todo_on(conn, id).await?.context("Todo 已删除")
+}
+
+async fn next_pending_reason_on(
+    conn: &mut SqliteConnection,
+    todo_id: &str,
+) -> Result<Option<String>> {
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM pending_actions WHERE todo_id=? AND status='pending'
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(todo_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match id {
+        Some(id) => Ok(get_on(conn, &id).await?.as_ref().map(pending_reason)),
+        None => Ok(None),
+    }
+}
+
+async fn resolve_question_on(
+    conn: &mut SqliteConnection,
+    action: PendingAction,
+    answer: Option<&str>,
+) -> Result<ActionResolution> {
+    let answer = answer
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .context(InvalidFeedback("答复不能为空"))?;
+    ensure!(
+        answer.chars().count() <= MAX_FEEDBACK_CHARS,
+        InvalidFeedback("答复不能超过 4000 个字符")
+    );
+    let todo_id = action.todo_id.as_deref().context("问题缺少 Todo")?;
+    let session: agenta_protocol::Session =
+        Store::get_on(&mut *conn, "session", &action.session_id)
+            .await?
+            .context("原会话已删除")?;
+    ensure!(
+        session.todo_id.as_deref() == Some(todo_id)
+            && !matches!(
+                session.status,
+                agenta_protocol::SessionStatus::Archived
+                    | agenta_protocol::SessionStatus::Completed
+            ),
+        "原会话已不可用"
+    );
+    let mut todo = todo_on(conn, todo_id).await?;
+    ensure!(todo.status.is_open(), "Todo 已完成或归档");
+    let updated = if todo.needs_me_reason.as_deref() == Some(pending_reason(&action).as_str()) {
+        let reason = next_pending_reason_on(conn, todo_id).await?;
+        service::apply_todo_update(
+            &mut todo,
+            UpdateTodoParams {
+                id: todo_id.to_string(),
+                clear_needs_me: Some(reason.is_none()),
+                needs_me_reason: reason,
+                ..Default::default()
+            },
+        )?;
+        Store::save_todo_on(conn, &todo).await?;
+        Some(todo)
+    } else {
+        None
+    };
+    let prompt = format!(
+        "用户已回答你在这段会话提出的问题（{}）。\n\n问题\n{}\n\n答复\n{answer}",
+        action.id, action.detail
+    );
+    let action = finish_on(conn, &action.id, answer, false).await?;
+    automation::enqueue_on(
+        conn,
+        &format!("question:{}", action.id),
+        &format!("todo:{todo_id}"),
+        "start",
+        &json!({
+            "todoId": todo_id,
+            "sessionId": action.session_id,
+            "followup": true,
+            "prompt": prompt,
+        }),
+    )
+    .await?;
+    Ok(ActionResolution {
+        action,
+        todo: updated,
+        expired_actions: Vec::new(),
+    })
+}
+
 async fn resolve_todo_completion_on(
     conn: &mut SqliteConnection,
     action: PendingAction,
@@ -185,17 +365,22 @@ async fn resolve_todo_completion_on(
     now: DateTime<Utc>,
 ) -> Result<ActionResolution> {
     let todo_id = action.todo_id.as_deref().context("待批准动作缺少 Todo")?;
-    let data: Value = Store::get_on(&mut *conn, "todo", todo_id)
+    let mut todo = Store::get_todo_on(&mut *conn, todo_id)
         .await?
         .context("Todo 已删除")?;
-    // Keep the stored assignment flag, which the Todo wire type omits.
-    let assignee_is_explicit = data["assigneeIsExplicit"].as_bool().unwrap_or_default();
-    let mut todo: Todo = serde_json::from_value(data)?;
-    todo.assignee_is_explicit = assignee_is_explicit;
 
     let approved = action.status == PendingActionStatus::Approved;
     let (update, result, prompt) = if approved {
         ensure!(todo.status.is_open(), "Todo 已经完成或归档");
+        let snapshot = action
+            .completion_snapshot
+            .as_ref()
+            .context("本次提交未保存完成标准，请退回并重新提交验收")?;
+        ensure!(
+            snapshot.done_when_revision == todo.done_when_revision
+                && snapshot.done_when == todo.done_when,
+            "完成标准已变更，请退回并重新提交验收"
+        );
         let update = UpdateTodoParams {
             id: todo_id.to_string(),
             status: Some(TodoStatus::Done),
@@ -224,17 +409,11 @@ async fn resolve_todo_completion_on(
         let reason = format!("{APPROVAL_REASON}{}", action.title);
         let update = if todo.needs_me_reason.as_deref() == Some(reason.as_str()) {
             // The rejected card may have replaced another still-pending reason.
-            let other_title: Option<String> = sqlx::query_scalar(
-                "SELECT title FROM pending_actions WHERE todo_id=? AND status='pending'
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            )
-            .bind(todo_id)
-            .fetch_optional(&mut *conn)
-            .await?;
+            let reason = next_pending_reason_on(conn, todo_id).await?;
             Some(UpdateTodoParams {
                 id: todo_id.to_string(),
-                clear_needs_me: Some(other_title.is_none()),
-                needs_me_reason: other_title.map(|title| format!("{APPROVAL_REASON}{title}")),
+                clear_needs_me: Some(reason.is_none()),
+                needs_me_reason: reason,
                 ..Default::default()
             })
         } else {
@@ -380,6 +559,13 @@ mod tests {
     use super::*;
     use chrono::Duration;
 
+    fn comment() -> ApprovalAction {
+        ApprovalAction::GithubComment {
+            url: "https://github.com/acme/project/pull/1".into(),
+            body: "已验证".into(),
+        }
+    }
+
     async fn store() -> (Store, std::path::PathBuf) {
         let root = std::env::temp_dir().join(new_id());
         let store = Store::open(&root.join("db")).await.unwrap();
@@ -387,10 +573,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_cards_and_old_todo_history_are_not_hidden_by_the_recent_limit() {
+        let (store, root) = store().await;
+        let now = Utc::now();
+        let mut oldest = String::new();
+        for index in 0..105 {
+            let (action, _) = request(
+                &store,
+                &format!("resolved-{index}"),
+                Some("old-todo"),
+                "Old approval",
+                "Evidence",
+                &comment(),
+                now + Duration::seconds(index),
+            )
+            .await
+            .unwrap();
+            if index == 0 {
+                oldest = action.id.clone();
+            }
+            finish(&store, &action.id, "Old result", true)
+                .await
+                .unwrap();
+        }
+        for index in 0..101 {
+            request(
+                &store,
+                &format!("pending-{index}"),
+                Some("pending-todo"),
+                "Pending",
+                "Evidence",
+                &comment(),
+                now,
+            )
+            .await
+            .unwrap();
+        }
+        let recent = list(&store).await.unwrap();
+        assert_eq!(
+            recent
+                .iter()
+                .filter(|action| action.status == PendingActionStatus::Pending)
+                .count(),
+            101
+        );
+        assert!(!recent.iter().any(|action| action.id == oldest));
+        let history = list_for_todo(&store, "old-todo").await.unwrap();
+        assert_eq!(history.len(), 105);
+        assert!(history
+            .iter()
+            .any(|action| action.id == oldest && action.result.as_deref() == Some("Old result")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn only_one_decision_wins_and_failure_stays_visible() {
         let (store, root) = store().await;
         let now = Utc::now();
-        let action = request(
+        let (action, _) = request(
             &store,
             "s1",
             Some("t1"),
@@ -433,23 +673,17 @@ mod tests {
                 None,
                 &format!("后续 {index}"),
                 "说明",
-                &ApprovalAction::TodoComplete,
+                &comment(),
                 now,
             )
             .await
             .unwrap();
         }
-        assert!(request(
-            &store,
-            "s1",
-            None,
-            "超出上限",
-            "说明",
-            &ApprovalAction::TodoComplete,
-            now
-        )
-        .await
-        .is_err());
+        assert!(
+            request(&store, "s1", None, "超出上限", "说明", &comment(), now)
+                .await
+                .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -464,23 +698,17 @@ mod tests {
                 Some("t1"),
                 &format!("动作 {index}"),
                 "说明",
-                &ApprovalAction::TodoComplete,
+                &comment(),
                 now + Duration::seconds(index),
             )
             .await
             .unwrap();
         }
-        assert!(request(
-            &store,
-            "s1",
-            Some("t1"),
-            "第四个",
-            "说明",
-            &ApprovalAction::TodoComplete,
-            now
-        )
-        .await
-        .is_err());
+        assert!(
+            request(&store, "s1", Some("t1"), "第四个", "说明", &comment(), now)
+                .await
+                .is_err()
+        );
         assert_eq!(pending_for_todo(&store, "t1").await.unwrap().len(), 3);
         let expired = expire_for_todo(&store, "t1", "Todo 已完成").await.unwrap();
         assert_eq!(expired.len(), 3);

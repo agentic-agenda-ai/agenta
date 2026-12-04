@@ -3,8 +3,8 @@ import type { PendingAction, Routine, Session, Todo } from "../protocol";
 export type TodoNextStep =
   | { kind: "approval"; title: string; sessionId?: string; actionId?: string }
   | { kind: "review"; title: string; actionId: string }
-  | { kind: "attention"; reason: string | null }
-  | { kind: "running"; sessionId: string }
+  | { kind: "attention"; reason: string | null; actionId?: string }
+  | { kind: "running"; sessionId: string; label?: string }
   | { kind: "followup"; at: string; timezone: string; prompt: string }
   | { kind: "continue" };
 
@@ -34,14 +34,16 @@ export function todoNextSteps(
   runtimeApprovals: ReadonlyMap<string, Session>,
   actions: PendingAction[],
   routines: Routine[],
+  runningLabel?: (session: Session) => string | undefined,
 ): Map<string, TodoNextStep> {
   const approvals = new Map<string, PendingAction>();
   const reviews = new Map<string, PendingAction>();
+  const questions = new Map<string, PendingAction>();
   const followups = new Map<string, Routine & { nextRunAt: string }>();
   const running = new Map<string, Session>();
   for (const action of actions) {
     if (!action.todoId || action.status !== "pending") continue;
-    const target = action.action.kind === "todoComplete" ? reviews : approvals;
+    const target = action.action.kind === "askUser" ? questions : action.action.kind === "todoComplete" ? reviews : approvals;
     const previous = target.get(action.todoId);
     if (!previous || Date.parse(action.createdAt) < Date.parse(previous.createdAt)) {
       target.set(action.todoId, action);
@@ -67,6 +69,7 @@ export function todoNextSteps(
     const runtime = runtimeApprovals.get(todo.id);
     const approval = approvals.get(todo.id);
     const review = reviews.get(todo.id);
+    const question = questions.get(todo.id);
     const executing = running.get(todo.id);
     const scheduled = followups.get(todo.id);
     if (runtime?.pendingApproval) {
@@ -75,12 +78,15 @@ export function todoNextSteps(
       continue;
     } else if (approval) {
       steps.set(todo.id, { kind: "approval", title: approval.title, actionId: approval.id });
+    } else if (question) {
+      steps.set(todo.id, { kind: "attention", reason: question.detail, actionId: question.id });
     } else if (review) {
       steps.set(todo.id, { kind: "review", title: review.title, actionId: review.id });
     } else if (todo.status === "needs_me" || todo.status === "blocked") {
       steps.set(todo.id, { kind: "attention", reason: todo.needsMeReason });
     } else if (executing) {
-      steps.set(todo.id, { kind: "running", sessionId: executing.id });
+      const label = runningLabel?.(executing);
+      steps.set(todo.id, { kind: "running", sessionId: executing.id, ...(label ? { label } : {}) });
     } else if (scheduled) {
       steps.set(todo.id, { kind: "followup", at: scheduled.nextRunAt, timezone: scheduled.timezone, prompt: scheduled.prompt });
     } else if (todo.status === "in_progress") {

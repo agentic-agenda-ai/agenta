@@ -9,7 +9,6 @@ use agenta_protocol::{
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration, Utc};
-use serde::Deserialize;
 use std::time::Duration as StdDuration;
 use tokio::sync::watch;
 
@@ -42,17 +41,6 @@ impl Limits {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Start {
-    todo_id: String,
-    #[serde(default)]
-    followup: bool,
-    prompt: Option<String>,
-    session_id: Option<String>,
-    routine_id: Option<String>,
-}
-
 fn broadcast(state: &AppState, changes: Changes) {
     for todo in changes.todos {
         state.broadcast(ServerEvent::TodoUpserted { todo });
@@ -65,11 +53,20 @@ fn broadcast(state: &AppState, changes: Changes) {
     }
 }
 
+fn notify_background_changed(state: &AppState, event: &Event) {
+    if let Some(todo_id) = event.target.strip_prefix("todo:") {
+        state.broadcast(ServerEvent::BackgroundChanged {
+            todo_id: todo_id.to_owned(),
+        });
+    }
+}
+
 async fn finish(state: &AppState, event: &Event, problem: Option<&str>, pause: bool) -> Result<()> {
     broadcast(
         state,
         routines::finish(&state.store, event, problem, pause).await?,
     );
+    notify_background_changed(state, event);
     Ok(())
 }
 
@@ -143,6 +140,8 @@ async fn tick(state: &AppState) -> Result<()> {
 }
 
 async fn next_event(state: &AppState, limits: &Limits) -> Result<bool> {
+    // Todo pause/resume uses this same lock. Check the persisted pause on
+    // claim, after acquiring it, even if the entry was queued before pause.
     let _update = state.session_updates.lock().await;
     let Some(event) = automation::claim(&state.store, Utc::now()).await? else {
         return Ok(false);
@@ -167,6 +166,7 @@ async fn next_event(state: &AppState, limits: &Limits) -> Result<bool> {
         } else {
             let delay = Duration::seconds(2 << event.attempts);
             automation::defer(&state.store, &event, Utc::now() + delay, Some(&message)).await?;
+            notify_background_changed(state, &event);
         }
     }
     Ok(true)
@@ -185,20 +185,35 @@ pub(crate) async fn deliver_next_for_test(state: &AppState) -> Result<bool> {
     .await
 }
 
-async fn wait_for_capacity(state: &AppState, event: &Event) -> Result<()> {
-    automation::defer(&state.store, event, Utc::now() + Duration::seconds(5), None).await
+async fn defer(state: &AppState, event: &Event, reason: &str) -> Result<()> {
+    automation::defer_with_reason(
+        &state.store,
+        event,
+        Utc::now() + Duration::seconds(5),
+        None,
+        Some(reason),
+    )
+    .await?;
+    notify_background_changed(state, event);
+    Ok(())
 }
 
 async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
-    let request: Start = serde_json::from_value(event.payload.clone())?;
+    let request: automation::Start = serde_json::from_value(event.payload.clone())?;
     let Some(todo) = state.store.get_todo(&request.todo_id).await? else {
         return finish(state, event, None, false).await;
     };
     // The durable trigger key identifies approval outcomes independently of
     // their address. Only an approval can call back after its Todo closes.
-    let approval_outcome = event.key.starts_with("approval:");
-    if !todo.status.is_open() && !approval_outcome {
+    let approval_outcome = event.trigger_key().starts_with("approval:");
+    let question_outcome = event.trigger_key().starts_with("question:");
+    let user_response = approval_outcome || question_outcome;
+    if !todo.status.is_open() && !user_response {
         return finish(state, event, None, false).await;
+    }
+    if let Some(reason) = agenta_core::service::todo_dependency_block(&state.store, &todo)
+        .await? {
+        return defer(state, event, &reason).await;
     }
     if request.followup
         && request
@@ -208,7 +223,13 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     {
         anyhow::bail!("缺少后台跟进内容");
     }
-    let addressed_session = match (&request.session_id, &request.routine_id) {
+    let addressed_session = match (
+        request
+            .retry_session_id
+            .as_ref()
+            .or(request.session_id.as_ref()),
+        &request.routine_id,
+    ) {
         (Some(id), _) => Some(id.clone()),
         (None, Some(id)) => {
             // Older queued occurrences stored only the routine ID.
@@ -221,7 +242,9 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     };
     let callback = if approval_outcome {
         "审批结果"
-    } else if event.key.starts_with("pr:") {
+    } else if question_outcome {
+        "问题答复"
+    } else if event.trigger_key().starts_with("pr:") {
         "PR 状态更新"
     } else {
         "定时跟进"
@@ -232,7 +255,7 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
             && addressed_session.as_ref().is_none_or(|id| s.id == *id)
     });
     if (addressed_session.is_some() && previous.is_none())
-        || (approval_outcome && addressed_session.is_none())
+        || (user_response && addressed_session.is_none())
     {
         return finish(
             state,
@@ -246,6 +269,9 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
         // A person already started this Todo while its launch was queued.
         return finish(state, event, None, false).await;
     }
+    if let Some(session) = previous {
+        automation::record_origin(&state.store, event, &session.id).await?;
+    }
     if todo.status == TodoStatus::Blocked
         || sessions.iter().any(|s| {
             matches!(
@@ -254,7 +280,7 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
             ) || s.pending_approval.is_some()
         })
     {
-        return wait_for_capacity(state, event).await;
+        return defer(state, event, "等待 Todo 解除阻塞或会话空闲").await;
     }
     if todo.status == TodoStatus::NeedsMe {
         let reason = todo.needs_me_reason.as_deref();
@@ -263,7 +289,7 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
             Some(INTERRUPTED_DISPATCH_REASON | UNCONFIRMED_DISPATCH_REASON | RESTART_REASON)
         );
         let Some(session) = previous.filter(|_| approval_outcome && recovery_hold) else {
-            return wait_for_capacity(state, event).await;
+            return defer(state, event, "等待处理 Todo 的「需要我」事项").await;
         };
         // Session recovery may have replaced an unrelated hold. Only a
         // recorded handoff failure for this exact session and Todo state
@@ -279,7 +305,7 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
             .await?
             .is_empty()
         {
-            return wait_for_capacity(state, event).await;
+            return defer(state, event, "等待处理审批").await;
         }
         for session in &sessions {
             if state
@@ -287,20 +313,20 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
                 .has_pending_approval(&session.id)
                 .await
             {
-                return wait_for_capacity(state, event).await;
+                return defer(state, event, "等待处理审批").await;
             }
         }
     }
     if let Some(s) = previous {
         let live = state.runtime_manager.is_running(&s.id).await;
         if live && !state.runtime_manager.events_settled(&s.id).await {
-            return wait_for_capacity(state, event).await;
+            return defer(state, event, "等待原会话完成当前回合").await;
         }
         // An approval outcome is a new message, so an interrupted session can
         // still receive it (the runtime resumes or restarts). A scheduled
         // follow-up needs the original turn to be intact.
         let deliverable = s.status == SessionStatus::WaitingInput
-            || (approval_outcome && s.status == SessionStatus::Interrupted);
+            || (user_response && s.status == SessionStatus::Interrupted);
         if !deliverable {
             return finish(
                 state,
@@ -316,7 +342,7 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
             .messages
             .is_empty()
         {
-            return wait_for_capacity(state, event).await;
+            return defer(state, event, "等待原会话处理已排队的消息").await;
         }
         // A scheduled follow-up must not silently switch agents or directories
         // after the Todo is reassigned, or bypass a tightened workspace grant.
@@ -372,7 +398,7 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
         .await;
     }
     if counts.active >= limits.concurrent {
-        return wait_for_capacity(state, event).await;
+        return defer(state, event, "等待其他后台运行释放名额").await;
     }
     let session_id = previous
         .map(|s| s.id.clone())

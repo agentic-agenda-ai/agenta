@@ -3,9 +3,48 @@
 use crate::Store;
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
+
+pub mod background;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Start {
+    pub todo_id: String,
+    #[serde(default)]
+    pub followup: bool,
+    pub prompt: Option<String>,
+    pub session_id: Option<String>,
+    pub routine_id: Option<String>,
+    pub retry_session_id: Option<String>,
+}
+
+pub(crate) async fn migrate(store: &Store) -> Result<()> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('event_queue')")
+            .fetch_all(&mut *tx)
+            .await?;
+    for (column, datatype) in [
+        ("queued_at", "INTEGER"),
+        ("finished_at", "INTEGER"),
+        ("wait_reason", "TEXT"),
+        ("origin_session_id", "TEXT"),
+    ] {
+        if !columns.iter().any(|existing| existing == column) {
+            sqlx::query(&format!(
+                "ALTER TABLE event_queue ADD COLUMN {column} {datatype}"
+            ))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
 
 pub struct Event {
     pub key: String,
@@ -14,6 +53,12 @@ pub struct Event {
     pub payload: Value,
     pub attempts: u32,
     lease: String,
+}
+
+impl Event {
+    pub fn trigger_key(&self) -> &str {
+        self.key.trim_start_matches("retry:")
+    }
 }
 
 pub async fn enqueue(
@@ -40,8 +85,9 @@ pub async fn enqueue_on(
     kind: &str,
     payload: &Value,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO event_queue(key,target,kind,payload) VALUES(?,?,?,?) ON CONFLICT(key) DO NOTHING")
-        .bind(key).bind(target).bind(kind).bind(payload.to_string()).execute(conn).await?;
+    sqlx::query("INSERT INTO event_queue(key,target,kind,payload,queued_at) VALUES(?,?,?,?,?) ON CONFLICT(key) DO NOTHING")
+        .bind(key).bind(target).bind(kind).bind(payload.to_string()).bind(Utc::now().timestamp_millis())
+        .execute(conn).await?;
     Ok(())
 }
 
@@ -51,8 +97,13 @@ pub async fn claim(store: &Store, now: DateTime<Utc>) -> Result<Option<Event>> {
         "UPDATE event_queue SET state='leased', lease=?, lease_until=? WHERE rowid=(
           SELECT q.rowid FROM event_queue q
           WHERE ((q.state='ready' AND q.available_at<=?) OR (q.state='leased' AND q.lease_until<=?))
+            AND NOT EXISTS (SELECT 1 FROM kv WHERE key='background.paused:' || q.target AND value='true')
             AND NOT EXISTS (SELECT 1 FROM event_queue prior WHERE prior.target=q.target
-              AND prior.rowid<q.rowid AND prior.state IN ('ready','leased','dispatching'))
+              AND prior.rowid<q.rowid AND prior.state IN ('ready','leased','dispatching')
+              AND NOT (prior.state='ready' AND prior.wait_reason IS NOT NULL
+                AND (q.key GLOB 'approval:*' OR q.key GLOB 'question:*' OR q.key GLOB 'retry:approval:*' OR q.key GLOB 'retry:question:*')
+                AND prior.key NOT GLOB 'approval:*' AND prior.key NOT GLOB 'question:*'
+                AND prior.key NOT GLOB 'retry:approval:*' AND prior.key NOT GLOB 'retry:question:*'))
           ORDER BY q.rowid LIMIT 1)
          RETURNING key, target, kind, payload, attempts",
     )
@@ -120,8 +171,9 @@ pub async fn reserve_dispatch(
     now: DateTime<Utc>,
 ) -> Result<()> {
     let result = sqlx::query(
-        "UPDATE event_queue SET state='dispatching',outcome='running',session_id=?,dispatched_at=?
-        WHERE key=? AND state='leased' AND lease=?",
+        "UPDATE event_queue SET state='dispatching',outcome='running',session_id=?,dispatched_at=?,
+         wait_reason=NULL,error=NULL WHERE key=? AND state='leased' AND lease=?
+         AND NOT EXISTS (SELECT 1 FROM kv WHERE key='background.paused:' || event_queue.target AND value='true')",
     )
     .bind(session_id)
     .bind(now.timestamp_millis())
@@ -133,19 +185,42 @@ pub async fn reserve_dispatch(
     Ok(())
 }
 
+pub async fn record_origin(store: &Store, event: &Event, session_id: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE event_queue SET origin_session_id=? WHERE key=? AND state='leased' AND lease=?",
+    )
+    .bind(session_id)
+    .bind(&event.key)
+    .bind(&event.lease)
+    .execute(store.pool())
+    .await?;
+    Ok(())
+}
+
 pub async fn defer(
     store: &Store,
     event: &Event,
     until: DateTime<Utc>,
     error: Option<&str>,
 ) -> Result<()> {
+    defer_with_reason(store, event, until, error, None).await
+}
+
+pub async fn defer_with_reason(
+    store: &Store,
+    event: &Event,
+    until: DateTime<Utc>,
+    error: Option<&str>,
+    waiting: Option<&str>,
+) -> Result<()> {
     sqlx::query(
         "UPDATE event_queue SET state='ready', lease=NULL, lease_until=NULL, available_at=?,
-        attempts=attempts+?, error=? WHERE key=? AND state='leased' AND lease=?",
+        attempts=attempts+?, error=?, wait_reason=? WHERE key=? AND state='leased' AND lease=?",
     )
     .bind(until.timestamp_millis())
     .bind(i32::from(error.is_some()))
     .bind(error)
+    .bind(waiting)
     .bind(&event.key)
     .bind(&event.lease)
     .execute(store.pool())
@@ -159,13 +234,14 @@ pub async fn finish_on(
     error: Option<&str>,
 ) -> Result<bool> {
     let result = sqlx::query(
-        "UPDATE event_queue SET state=?, error=?, lease=NULL, lease_until=NULL,
+        "UPDATE event_queue SET state=?, error=?, lease=NULL, lease_until=NULL, wait_reason=NULL, finished_at=?,
         outcome=CASE WHEN ? IS NOT NULL AND dispatched_at IS NOT NULL THEN 'failed' ELSE outcome END,
         payload=CASE WHEN kind='source' AND ? IS NULL THEN '{}' ELSE payload END
         WHERE key=? AND lease=? AND state IN ('leased','dispatching')",
     )
     .bind(if error.is_some() { "failed" } else { "done" })
     .bind(error)
+    .bind(Utc::now().timestamp_millis())
     .bind(error)
     .bind(error)
     .bind(&event.key)

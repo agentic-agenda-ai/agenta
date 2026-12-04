@@ -355,3 +355,100 @@ async fn todo_acceptance_rejection_preserves_other_reasons_and_persists_feedback
         .ends_with(&format!("用户反馈：\n{feedback}")));
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn planned_start_and_deadline_survive_reopen_and_can_be_cleared_independently() {
+    let mut state = fixture().await;
+    let todo = dispatch(
+        &state,
+        "todo.create",
+        Some(json!({
+            "title": "Planned work",
+            "plannedStartAt": "2026-12-05T09:30:00Z",
+            "dueAt": "2026-12-07T15:00:00Z",
+        })),
+    )
+    .await
+    .unwrap();
+    let id = todo["id"].as_str().unwrap();
+    let legacy = Todo::new("Legacy row");
+    state.store.save_todo(&legacy).await.unwrap();
+    sqlx::query("UPDATE entities SET data=json_remove(data,'$.plannedStartAt','$.prerequisiteIds') WHERE kind='todo' AND id=?")
+        .bind(&legacy.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    state.store.pool().close().await;
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+
+    let stored = state.store.get_todo(id).await.unwrap().unwrap();
+    assert_eq!(json!(stored.planned_start_at), todo["plannedStartAt"]);
+    assert_eq!(json!(stored.due_at), todo["dueAt"]);
+    let legacy = state.store.get_todo(&legacy.id).await.unwrap().unwrap();
+    assert!(legacy.planned_start_at.is_none());
+    assert!(legacy.prerequisite_ids.is_empty());
+    assert!(state.store.sessions_for_todo(id).await.unwrap().is_empty());
+
+    let edited = dispatch(&state, "todo.update", Some(json!({"id": id, "clearDueAt": true})))
+        .await
+        .unwrap();
+    assert!(edited["dueAt"].is_null());
+    assert_eq!(edited["plannedStartAt"], todo["plannedStartAt"]);
+    let edited = dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": id, "clearPlannedStartAt": true, "dueAt": todo["dueAt"]})),
+    )
+    .await
+    .unwrap();
+    assert!(edited["plannedStartAt"].is_null());
+    assert_eq!(edited["dueAt"], todo["dueAt"]);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn prerequisites_reject_invalid_edges_and_gate_new_sessions() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "Prerequisites", Vec::new()).await;
+    let create = |title: &str, prerequisites: Vec<&str>| {
+        dispatch(
+            &state,
+            "todo.create",
+            Some(json!({"title": title, "groupId": group.id, "prerequisiteIds": prerequisites})),
+        )
+    };
+    let update = |id: &str, prerequisites: Vec<&str>| {
+        dispatch(
+            &state,
+            "todo.update",
+            Some(json!({"id": id, "prerequisiteIds": prerequisites})),
+        )
+    };
+    let a = create("Prepare inputs", vec![]).await.unwrap();
+    let a = a["id"].as_str().unwrap();
+    let b = create("Build", vec![a]).await.unwrap();
+    let b = b["id"].as_str().unwrap();
+    let c = create("Verify", vec![b]).await.unwrap();
+    let c = c["id"].as_str().unwrap();
+
+    assert!(create("Invalid", vec!["missing"]).await.unwrap_err().message.contains("不存在"));
+    assert!(update(a, vec![a]).await.unwrap_err().message.contains("自身"));
+    assert!(update(a, vec![c]).await.unwrap_err().message.contains("循环"));
+    assert!(update(b, vec!["missing"]).await.unwrap_err().message.contains("不存在"));
+
+    let start = || launch(&state, json!({"todoId": b, "temporaryWorkspace": true}));
+    assert!(start().await.unwrap_err().message.contains("Prepare inputs"));
+    assert!(state.store.sessions_for_todo(b).await.unwrap().is_empty());
+
+    dispatch(&state, "todo.complete", Some(json!({"id": a, "done": true})))
+        .await
+        .unwrap();
+    assert_eq!(start().await.unwrap().todo_id.as_deref(), Some(b));
+
+    dispatch(&state, "todo.delete", Some(json!({"id": a}))).await.unwrap();
+    assert!(start().await.unwrap_err().message.contains("无法确认已完成"));
+    let saved = state.store.get_todo(b).await.unwrap().unwrap();
+    assert_eq!(saved.prerequisite_ids, vec![a]);
+    assert!(update(b, vec![]).await.is_ok());
+    cleanup(state).await;
+}

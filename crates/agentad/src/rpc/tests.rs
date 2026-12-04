@@ -5,6 +5,7 @@ use agenta_runtime::RuntimeManager;
 use tokio::sync::{broadcast, mpsc};
 
 mod always_on;
+mod handoff;
 mod delegation;
 mod delivery;
 mod pr;
@@ -1419,5 +1420,77 @@ async fn session_events_preserve_manual_attention_and_reconcile_overlapping_appr
         assert_eq!(saved.assignee_agent_id, todo.assignee_agent_id);
         assert!(saved.assignee_is_explicit);
     }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn capture_create_retries_after_lost_replies() {
+    let mut state = fixture().await;
+    let (group, lead) = team(&state, "Capture", Vec::new()).await;
+    let request_id = new_id();
+    let cases = [
+        ("todo.create", "todo", "title", json!({"title": "Capture once"})),
+        ("inbox.capture", "inbox", "text", json!({"text": "Capture once", "kind": "capture"})),
+        ("session.create", "session", "initialPrompt", json!({
+            "title": "Capture once", "agentId": lead.agent_id, "groupId": group.id,
+            "temporaryWorkspace": true, "initialPrompt": "Capture once",
+        })),
+    ];
+    for (method, kind, changed_field, mut params) in cases {
+        params["requestId"] = json!(request_id);
+        let send = || dispatch(&state, method, Some(params.clone()));
+        // The server completed the mutation; the client never saw the first result.
+        let (lost, retry) = tokio::join!(send(), send());
+        let id = lost.unwrap()["id"].clone();
+        assert_eq!(retry.unwrap()["id"], id, "{method} duplicated a lost reply");
+        assert_eq!(state.store.count(kind).await.unwrap(), 1);
+
+        state.runtime_manager.stop_all().await;
+        state.store.pool().close().await;
+        state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+        service::recover_active_sessions(&state.store).await.unwrap();
+        let replay = dispatch(&state, method, Some(params.clone())).await.unwrap();
+        assert_eq!(replay["id"], id);
+        if kind == "session" {
+            assert_eq!(replay["status"], "interrupted");
+            assert!(!state.runtime_manager.is_running(id.as_str().unwrap()).await);
+        }
+        params[changed_field] = json!("Changed draft");
+        assert_eq!(dispatch(&state, method, Some(params)).await.unwrap_err().code, -32009);
+        assert_eq!(state.store.count(kind).await.unwrap(), 1);
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn capture_create_rolls_back_receipt_and_remembers_deleted_todo() {
+    let state = fixture().await;
+    let prerequisite = Todo::new("Inputs");
+    let params = json!({"requestId": new_id(), "title": "Rollback capture", "prerequisiteIds": [prerequisite.id]});
+    assert!(dispatch(&state, "todo.create", Some(params.clone())).await.unwrap_err().message.contains("不存在"));
+    state.store.save_todo(&prerequisite).await.unwrap();
+    let create = || dispatch(&state, "todo.create", Some(params.clone()));
+    sqlx::query(
+        "CREATE TRIGGER fail_todo_create BEFORE INSERT ON entities
+         WHEN NEW.kind = 'todo'
+         BEGIN SELECT RAISE(ABORT, 'injected create failure'); END",
+    )
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(create().await.unwrap_err().code, -32000);
+    assert_eq!(state.store.count("todo").await.unwrap(), 1);
+
+    sqlx::query("DROP TRIGGER fail_todo_create")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    // The same request can now commit because the failed write left no receipt.
+    let saved = create().await.unwrap();
+    let id = saved["id"].as_str().unwrap();
+    assert!(state.store.delete_todo(id).await.unwrap());
+    // Deletion leaves the receipt, so this retry cannot resurrect the Todo.
+    assert_eq!(create().await.unwrap_err().code, -32004);
+    assert_eq!(state.store.count("todo").await.unwrap(), 1);
     cleanup(state).await;
 }

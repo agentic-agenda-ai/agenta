@@ -1,10 +1,10 @@
 import { t } from "../lib/i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { CaptureInboxParams, CreateTodoParams, Session, Todo, TriageSuggestion, Workspace } from "../protocol";
+import type { Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { priorityLabel, quadrantLabel } from "../lib/format";
 import { matchInputCommand, suggestInputCommands } from "../lib/inputCommands";
-import { captureDraftStore } from "../lib/quickCaptureDraft";
+import { captureDraftStore, submitCapture, type CaptureSubmission } from "../lib/quickCaptureDraft";
 import {
   captureCommandToken, captureDueAt, completeCaptureCommand, firstCaptureLine, hasCaptureContent, suggestedCaptureDate,
 } from "../lib/quickCaptureInput";
@@ -26,12 +26,6 @@ function draftDoneWhen(content: string, title: string): string {
     return t("给出 2-3 个可选方案、各自代价和推荐结论；先只读分析，不改线上。");
   }
   return t("完成「{0}」，并给出可验证的结果。", title);
-}
-
-function lostReply(error: unknown, method: string): boolean {
-  return error instanceof Error && (
-    error.message === t("与 agentad 的连接已断开") || error.message === t("请求超时：{0}", method)
-  );
 }
 
 export function QuickCapture({
@@ -59,7 +53,8 @@ export function QuickCapture({
   const { draft, operation } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const { text, workspaceChoice, groupChoice } = draft;
   const busy = operation !== null;
-  const locked = busy || draft.unconfirmed;
+  const awaitingRetry = draft.pending !== null && !draft.editingPending;
+  const locked = busy || draft.unconfirmed || awaitingRetry;
   const [askedToStart, setAskedToStart] = useState(false);
   const [triage, setTriage] = useState<{ text: string; workspaceId: string | null; suggestion: TriageSuggestion } | null>(null);
   const [showCommands, setShowCommands] = useState(false);
@@ -186,7 +181,7 @@ export function QuickCapture({
   }
 
   async function addWorkspace() {
-    if (!store.acquire("workspace")) return;
+    if (!store.acquireWorkspace()) return;
     try {
       const path = await window.agenta?.pickDirectory();
       if (!path) return;
@@ -200,37 +195,26 @@ export function QuickCapture({
     }
   }
 
-  async function submit(start: boolean) {
-    if (!canSubmit) return;
-    if (start && !command && !chat && !canStart) {
-      setAskedToStart(true);
-      return;
+  function newSubmission(start: boolean): CaptureSubmission {
+    const requestId = crypto.randomUUID();
+    const kind = manualTodo ? "manual" : "capture";
+    if (sendToInbox) {
+      return { method: "inbox.capture", params: { requestId, text: content, workspaceId, kind } };
     }
-    if (!store.acquire("submit")) return;
-    setShowCommands(false);
-    const method = sendToInbox ? "inbox.capture" : chat ? "session.create" : "todo.create";
-    try {
-      const kind = manualTodo ? "manual" : "capture";
-      if (sendToInbox) {
-        const params: CaptureInboxParams = { text: content, workspaceId, kind };
-        await rpc(method, params);
-        store.clear();
-        toast(t("已放入收件箱"), "success");
-        if (mountedStore.current === store) close();
-        return;
-      }
-      if (chat) {
-        const session = await rpc<Session>(method, {
-          title,
-          workspaceId,
-          temporaryWorkspace,
-          initialPrompt: content,
-        });
-        store.clear();
-        if (mountedStore.current === store) openSessions(session.id);
-        return;
-      }
-      const params: CreateTodoParams = {
+    if (chat) {
+      return {
+        method: "session.create",
+        params: {
+          requestId, title, workspaceId, temporaryWorkspace, initialPrompt: content,
+          todoId: null, agentId: null, groupId: null, cwd: null,
+        },
+      };
+    }
+    return {
+      method: "todo.create",
+      start: startCommand || (start && !command),
+      params: {
+        requestId,
         title,
         description: command?.content ?? trimmedText,
         doneWhen: doneWhen.trim() || null,
@@ -238,6 +222,7 @@ export function QuickCapture({
         priority: suggestion?.priority ?? "medium",
         quadrant: suggestion?.quadrant ?? "not_urgent_important",
         dueAt: captureDueAt(date),
+        plannedStartAt: draft.plannedStart ? new Date(draft.plannedStart).toISOString() : null,
         groupId,
         assigneeAgentId: null,
         workspaceIds: workspaceId ? [workspaceId] : [],
@@ -251,28 +236,48 @@ export function QuickCapture({
         },
         tags: null,
         parentId: null,
-      };
-      const todo = await rpc<Todo>(method, params);
+      },
+    };
+  }
+
+  async function submit(start?: boolean) {
+    if (start !== undefined) {
+      if (!canSubmit || store.getSnapshot().draft !== draft) return;
+      if (start && !command && !chat && !canStart) {
+        setAskedToStart(true);
+        return;
+      }
+    }
+    const submission = store.beginSubmission(start === undefined ? undefined : newSubmission(start));
+    if (!submission) return;
+    setShowCommands(false);
+    try {
+      const result = await submitCapture(submission, rpc);
       store.clear();
-      if (startCommand || (start && !command)) {
-        try {
-          await rpc("session.create", { todoId: todo.id });
-          toast(t("已创建并开始"), "success");
-        } catch (error) {
-          toast(lostReply(error, "session.create")
-            ? t("Todo 已创建。请在详情中确认会话是否已开始。")
-            : t("Todo 已创建，可在详情里重试启动"), "info");
-        }
+      if (result.kind === "inbox") {
+        toast(t("已放入收件箱"), "success");
+        if (mountedStore.current === store) close();
+        return;
+      }
+      const status = result.session?.status;
+      const needsReview = status === "failed" || status === "interrupted" || status === "archived";
+      if (result.kind === "chat") {
+        if (needsReview) toast(t("会话已保存，请打开查看状态。"), "info");
+        if (mountedStore.current === store) openSessions(result.session.id);
+        return;
+      }
+      if (needsReview || status === "starting") {
+        toast(t("Todo 已创建，请在详情中查看会话状态。"), "info");
       } else {
-        toast(t("Todo 已创建"), "success");
+        toast(result.session ? t("已创建并开始") : t("Todo 已创建"), "success");
       }
       if (mountedStore.current === store) {
-        onCreated?.(todo);
-        if (standalone) window.agenta?.notifyCreated(todo.id);
+        onCreated?.(result.todo);
+        if (standalone) window.agenta?.notifyCreated(result.todo.id);
         close();
       }
-    } catch (error) {
-      if (!lostReply(error, method)) store.edit({ unconfirmed: false });
+    } catch {
+      // Keep the same operation available even if a later step lost its reply.
       if (mountedStore.current === store) textarea.current?.focus();
     } finally {
       store.release();
@@ -468,6 +473,17 @@ export function QuickCapture({
                 >{t("清空")}</button>}
               </div>
             </div>
+            <div className="capture-due">
+              <label htmlFor={`${dateId}-planned`} className="field-label">{t("计划开始")}</label>
+              <input
+                id={`${dateId}-planned`}
+                className="text-input"
+                type="datetime-local"
+                value={draft.plannedStart}
+                disabled={locked}
+                onChange={(event) => store.edit({ plannedStart: event.currentTarget.value })}
+              />
+            </div>
             <div className="capture-criteria">
               <div className="capture-criteria-header">
                 <label className="field-label" htmlFor={criteriaId}>{t("完成标准")}</label>
@@ -498,6 +514,24 @@ export function QuickCapture({
           </>
         ) : null}
       </div>
+      {awaitingRetry && !busy ? (
+        <div className="capture-confirmation">
+          <p role="alert">{t("提交未确认。可重试同一次提交，也可核对结果后编辑草稿。")}</p>
+          <div>
+            <button type="button" className="primary-button" onClick={() => void submit()}>
+              {t("重试提交")}
+            </button>
+            <button type="button" className="ghost-button" onClick={() => {
+              store.edit({ editingPending: true });
+              textarea.current?.focus();
+            }}>{t("核对后编辑草稿")}</button>
+            <button type="button" className="ghost-button" onClick={() => {
+              store.clear();
+              textarea.current?.focus();
+            }}>{t("清空草稿")}</button>
+          </div>
+        </div>
+      ) : null}
       {draft.unconfirmed && !busy ? (
         <div className="capture-confirmation">
           <p role="alert">{t("未能确认是否已提交。请先检查是否已保存，再决定是否重试。")}</p>

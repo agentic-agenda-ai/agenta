@@ -1149,6 +1149,20 @@ select {
   font-size: 0.86rem;
 }
 
+.todo-progress-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.todo-reported-progress {
+  margin-top: 8px;
+}
+
+.todo-reported-progress p {
+  margin: 0;
+}
+
 .progress {
   height: 3px;
   background: var(--panel-4);

@@ -1,12 +1,15 @@
 use agenta_protocol::{
     Agent, AgentPermissions, Bootstrap, CompleteOnboardingParams, CreateTodoParams, Effort, Group,
     InboxActionParams, InboxItem, InboxStatus, Machine, MatchKind, Membership, MembershipRole,
-    PlanStep, Priority, Quadrant, RouterRole, RouterRule, RuntimeInfo, RuntimeKind, SessionEvent,
-    SessionEventKind, SessionStatus, SourceKind, SourceRef, StepStatus, Todo, TodoStatus,
-    TriageAction, TriageSuggestion, UpdateTodoParams, Workspace, WorkspaceKind,
+    PlanStep, Priority, Quadrant, ReportProgressParams, RouterRole, RouterRule, RuntimeInfo,
+    RuntimeKind, Session, SessionEvent, SessionEventKind, SessionStatus, SourceKind, SourceRef,
+    StepStatus, Todo, TodoProgressReport, TodoStatus, TriageAction, TriageSuggestion,
+    UpdateTodoParams, Workspace, WorkspaceKind,
 };
-use anyhow::{anyhow, Context, Result};
-use chrono::{Duration, Utc};
+use anyhow::{anyhow, ensure, Context, Result};
+use chrono::{DateTime, Duration, Utc};
+use sqlx::SqliteConnection;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -286,14 +289,18 @@ fn set_todo_workspace(
 }
 
 pub async fn create_todo(store: &Store, params: CreateTodoParams) -> Result<Todo> {
+    let todo = prepare_todo(store, params).await?;
+    store.save_created_todo(None, &todo).await?;
+    Ok(todo)
+}
+
+pub async fn prepare_todo(store: &Store, params: CreateTodoParams) -> Result<Todo> {
     let settings = store.settings("").await?;
-    let todo = build_todo(
+    build_todo(
         params,
         settings.default_group_id.as_deref(),
         settings.default_agent_id.as_deref(),
-    )?;
-    store.save_todo(&todo).await?;
-    Ok(todo)
+    )
 }
 
 pub fn build_todo(
@@ -312,6 +319,8 @@ pub fn build_todo(
     todo.priority = params.priority.unwrap_or_default();
     todo.quadrant = params.quadrant.unwrap_or_default();
     todo.due_at = params.due_at;
+    todo.planned_start_at = params.planned_start_at;
+    todo.prerequisite_ids = params.prerequisite_ids.unwrap_or_default();
     todo.group_id = params.group_id.or_else(|| {
         if todo.status == TodoStatus::Unscheduled || params.assignee_agent_id.is_some() {
             None
@@ -353,8 +362,11 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         let was_waiting_for_approval = session.status == SessionStatus::WaitingApproval;
         let lost_approval = session.pending_approval.take();
         session.status = SessionStatus::Interrupted;
-        session.turn_id = None;
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+        event.data = Some(serde_json::json!({
+            "turnId": session.turn_id.take(),
+            "interruption": "daemonRestart",
+        }));
         event.text = Some(
             "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。"
                 .to_string(),
@@ -427,6 +439,7 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
     let todo = create_todo(
         store,
         CreateTodoParams {
+            request_id: None,
             title,
             description: Some(description),
             done_when: None,
@@ -441,6 +454,7 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
             source: None,
             tags: Some(vec!["会话升级".to_string()]),
             parent_id: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -451,14 +465,112 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
     Ok(todo)
 }
 
+pub async fn report_progress(
+    store: &Store,
+    params: ReportProgressParams,
+    now: DateTime<Utc>,
+) -> Result<(Todo, bool)> {
+    let summary = params.summary.trim();
+    ensure!(
+        (0..=100).contains(&params.percent),
+        "进度必须在 0 到 100 之间"
+    );
+    ensure!(
+        !summary.is_empty() && summary.chars().count() <= 500,
+        "进展说明须为 1 到 500 个字符"
+    );
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let session: Session = Store::get_on(&mut *tx, "session", &params.session_id)
+        .await?
+        .context("会话不存在")?;
+    let todo_id = session
+        .todo_id
+        .as_deref()
+        .context("这段会话没有关联 Todo")?;
+    let mut todo = Store::get_todo_on(&mut *tx, todo_id)
+        .await?
+        .context("Todo 已删除")?;
+    ensure!(todo.status.is_open(), "Todo 已完成或归档");
+    let duplicate = todo.progress_report.as_ref().is_some_and(|report| {
+        report.session_id == session.id
+            && report.percent == params.percent
+            && report.summary == summary
+    });
+    if !duplicate {
+        todo.progress_report = Some(TodoProgressReport {
+            percent: params.percent,
+            summary: summary.to_owned(),
+            session_id: session.id,
+            agent_id: session.agent_id,
+            reported_at: now,
+        });
+        Store::save_todo_on(&mut tx, &todo).await?;
+    }
+    tx.commit().await?;
+    Ok((todo, !duplicate))
+}
+
 pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo> {
-    let mut todo = store
-        .get_todo(&params.id)
+    // Serialize the graph read and write so two updates cannot introduce a cycle.
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut todo = Store::get_todo_on(&mut *tx, &params.id)
         .await?
         .ok_or_else(|| anyhow!("Todo 不存在：{}", params.id))?;
+    let original = todo.prerequisite_ids.clone();
     apply_todo_update(&mut todo, params)?;
-    store.save_todo(&todo).await?;
+    if original != todo.prerequisite_ids {
+        validate_prerequisites(&mut tx, &todo, &original).await?;
+    }
+    Store::save_todo_on(&mut tx, &todo).await?;
+    tx.commit().await?;
     Ok(todo)
+}
+
+pub(crate) async fn validate_prerequisites(
+    conn: &mut SqliteConnection,
+    todo: &Todo,
+    original: &[String],
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in &todo.prerequisite_ids {
+        if !seen.insert(id) {
+            return Err(anyhow!("前置 Todo 重复：{id}"));
+        }
+        if id == &todo.id {
+            return Err(anyhow!("Todo 不能依赖自身"));
+        }
+        // Existing references may point at deleted Todos. Keep them editable
+        // while rejecting newly supplied invalid IDs.
+        if !original.contains(id) && Store::get_todo_on(&mut *conn, id).await?.is_none() {
+            return Err(anyhow!("前置 Todo 不存在：{id}"));
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut pending = todo.prerequisite_ids.clone();
+    while let Some(id) = pending.pop() {
+        if id == todo.id {
+            return Err(anyhow!("前置 Todo 不能形成循环依赖"));
+        }
+        if visited.insert(id.clone()) {
+            if let Some(prerequisite) = Store::get_todo_on(&mut *conn, &id).await? {
+                pending.extend(prerequisite.prerequisite_ids);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn todo_dependency_block(store: &Store, todo: &Todo) -> Result<Option<String>> {
+    for id in &todo.prerequisite_ids {
+        match store.get_todo(id).await? {
+            Some(prerequisite) if prerequisite.status == TodoStatus::Done => {}
+            Some(prerequisite) => {
+                return Ok(Some(format!("等待前置 Todo 完成：{}", prerequisite.title)));
+            }
+            None => return Ok(Some(format!("前置 Todo 不可用，无法确认已完成：{id}"))),
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Result<()> {
@@ -470,8 +582,9 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
     if let Some(description) = params.description {
         todo.description = description;
     }
-    if let Some(done_when) = params.done_when {
+    if let Some(done_when) = params.done_when.filter(|value| *value != todo.done_when) {
         todo.done_when = done_when;
+        todo.done_when_revision = Some(crate::new_id());
     }
     if let Some(status) = params.status {
         todo.status = status;
@@ -495,6 +608,14 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
         todo.due_at = None;
     } else if let Some(due_at) = params.due_at {
         todo.due_at = Some(due_at);
+    }
+    if params.clear_planned_start_at.unwrap_or(false) {
+        todo.planned_start_at = None;
+    } else if let Some(planned_start_at) = params.planned_start_at {
+        todo.planned_start_at = Some(planned_start_at);
+    }
+    if let Some(prerequisite_ids) = params.prerequisite_ids {
+        todo.prerequisite_ids = prerequisite_ids;
     }
     if params.clear_group.unwrap_or(false) {
         todo.group_id = None;
@@ -1094,6 +1215,8 @@ mod tests {
         let events = store.list_events("active", None).await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, SessionEventKind::Notice);
+        assert_eq!(events[0].data.as_ref().unwrap()["turnId"], "active-turn");
+        assert_eq!(events[0].data.as_ref().unwrap()["interruption"], "daemonRestart");
         assert!(events[0].text.as_deref().unwrap().contains("不会重放"));
         let todo = store.get_todo("todo-1").await.unwrap().unwrap();
         assert_eq!(todo.status, TodoStatus::NeedsMe);

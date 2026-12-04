@@ -1,10 +1,45 @@
+import type { CaptureInboxParams, CreateSessionParams, CreateTodoParams, Session, Todo } from "../protocol";
+
+type Keyed<T> = T & { requestId: string };
+
+export type CaptureSubmission =
+  | { method: "inbox.capture"; params: Keyed<CaptureInboxParams> }
+  | { method: "session.create"; params: Keyed<CreateSessionParams> }
+  | { method: "todo.create"; params: Keyed<CreateTodoParams>; start: boolean };
+
+function submissionPayload(submission: CaptureSubmission) {
+  return JSON.stringify({ ...submission, params: { ...submission.params, requestId: undefined } });
+}
+
+export async function submitCapture(
+  submission: CaptureSubmission,
+  rpc: <T>(method: string, params: unknown) => Promise<T>,
+) {
+  if (submission.method === "inbox.capture") {
+    await rpc(submission.method, submission.params);
+    return { kind: "inbox" } as const;
+  }
+  if (submission.method === "session.create") {
+    const session = await rpc<Session>(submission.method, submission.params);
+    return { kind: "chat", session } as const;
+  }
+  const todo = await rpc<Todo>(submission.method, submission.params);
+  const session = submission.start
+    ? await rpc<Session>("session.create", { todoId: todo.id, requestId: submission.params.requestId })
+    : null;
+  return { kind: "todo", todo, session } as const;
+}
+
 type CaptureDraft = {
   text: string;
   doneWhen: string | null;
   dueDate: string | null;
+  plannedStart: string;
   workspaceChoice: string | null;
   groupChoice: string | null;
   unconfirmed: boolean;
+  pending: CaptureSubmission | null;
+  editingPending: boolean;
 };
 
 type Operation = "submit" | "workspace";
@@ -18,8 +53,8 @@ export function createCaptureDraftStore(
   storage?: DraftStorage,
 ) {
   const initial: CaptureDraft = {
-    text: "", doneWhen: null, dueDate: null, workspaceChoice: workspaceId || null,
-    groupChoice: groupId ?? null, unconfirmed: false,
+    text: "", doneWhen: null, dueDate: null, plannedStart: "", workspaceChoice: workspaceId || null,
+    groupChoice: groupId ?? null, unconfirmed: false, pending: null, editingPending: false,
   };
   let snapshot: Snapshot = { draft: initial, operation: null };
   try {
@@ -31,9 +66,15 @@ export function createCaptureDraftStore(
           text: saved.text,
           doneWhen: typeof saved.doneWhen === "string" ? saved.doneWhen : null,
           dueDate: typeof saved.dueDate === "string" ? saved.dueDate : null,
+          plannedStart: typeof saved.plannedStart === "string" ? saved.plannedStart : "",
           workspaceChoice: typeof saved.workspaceChoice === "string" ? saved.workspaceChoice : initial.workspaceChoice,
           groupChoice: typeof saved.groupChoice === "string" ? saved.groupChoice : initial.groupChoice,
           unconfirmed: saved.unconfirmed === true,
+          pending: typeof saved.pending?.params?.requestId === "string" && (
+            saved.pending.method === "todo.create" || saved.pending.method === "session.create" ||
+            saved.pending.method === "inbox.capture"
+          ) ? saved.pending : null,
+          editingPending: saved.editingPending === true,
         },
       };
     }
@@ -63,12 +104,22 @@ export function createCaptureDraftStore(
     getSnapshot: () => snapshot,
     edit: (patch: Partial<CaptureDraft>) => publish({ ...snapshot.draft, ...patch }),
     clear: () => publish(initial),
-    acquire(operation: Operation) {
+    acquireWorkspace() {
       const { draft } = snapshot;
-      if (snapshot.operation || (operation === "submit" && draft.unconfirmed)) return false;
-      // A renderer reload during the request also loses its reply.
-      publish(operation === "submit" ? { ...draft, unconfirmed: true } : draft, operation);
+      if (snapshot.operation || draft.unconfirmed || (draft.pending && !draft.editingPending)) return false;
+      publish(snapshot.draft, "workspace");
       return true;
+    },
+    beginSubmission(submission?: CaptureSubmission) {
+      const { draft } = snapshot;
+      let pending = draft.pending ?? submission;
+      if (snapshot.operation || draft.unconfirmed || !pending) return null;
+      if (draft.editingPending && submission && submissionPayload(pending) !== submissionPayload(submission)) {
+        pending = submission;
+      }
+      // Persist the resolved parameters before sending so a reload retries them verbatim.
+      publish({ ...draft, pending, editingPending: false }, "submit");
+      return pending;
     },
     release: () => publish(snapshot.draft, null),
   };
