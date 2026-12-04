@@ -2279,7 +2279,10 @@ pub async fn run(
                         let result = client.configure_permissions(&mut msg_rx, &mode, &tx, &ctx).await;
                         let _ = reply.send(result);
                     }
-                    RuntimeCommand::Interrupt => {
+                    RuntimeCommand::Interrupt { expected_anchor } => {
+                        if !tx.permits_interrupt(expected_anchor.as_deref()) {
+                            continue;
+                        }
                         if let Err(error) = client.interrupt(&tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));
                         }

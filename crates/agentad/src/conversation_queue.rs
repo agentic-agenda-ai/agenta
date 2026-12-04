@@ -1,8 +1,9 @@
 use crate::{
     attachments,
-    rpc::{conflict, ensure_runtime_started, internal, invalid_params, message_uploads, not_found},
+    rpc::{conflict, ensure_runtime_started_with_resume, internal, invalid_params, message_uploads, not_found},
     state::AppState,
 };
+use agenta_core::Store;
 use agenta_protocol::{
     CodexTurnOptions, ConversationQueue, QueuedConversationMessage, RpcError, RuntimeKind,
     SendMessageParams, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
@@ -16,6 +17,8 @@ struct QueueEntry {
     text: String,
     attachments: Vec<RuntimeAttachment>,
     codex_options: Option<CodexTurnOptions>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_original: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -56,7 +59,7 @@ pub(crate) struct QueueItemParams {
     text: Option<String>,
 }
 
-fn busy(session: &Session) -> bool {
+pub(crate) fn busy(session: &Session) -> bool {
     session.pending_approval.is_some()
         || matches!(session.status, SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval)
 }
@@ -98,6 +101,7 @@ pub(crate) async fn enqueue(state: &AppState, params: SendMessageParams) -> Resu
         text: params.text,
         attachments: staged.clone(),
         codex_options: session.codex_options.clone(),
+        require_original: false,
     });
     if let Err(error) = save(state, &session.id, &queue).await {
         attachments::remove_turn(&staged).await;
@@ -107,6 +111,75 @@ pub(crate) async fn enqueue(state: &AppState, params: SendMessageParams) -> Resu
         deliver(state, &session, &mut queue, 0, false).await?;
     }
     Ok(queue.summary())
+}
+
+/// Lark has no attachments, so the queue entry and the source receipt can
+/// commit together. Runtime handoff is performed only after that commit.
+pub(crate) async fn enqueue_lark_on(
+    conn: &mut sqlx::SqliteConnection,
+    session: &Session,
+    id: &str,
+    text: &str,
+) -> anyhow::Result<Option<ConversationQueue>> {
+    let mut queue: Queue = Store::conversation_queue_on(conn, &session.id)
+        .await?
+        .unwrap_or_default();
+    if queue.entries.len() >= 64 {
+        return Ok(None);
+    }
+    queue.entries.push(QueueEntry {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        attachments: Vec::new(),
+        codex_options: session.codex_options.clone(),
+        require_original: true,
+    });
+    Store::save_conversation_queue_on(conn, &session.id, &queue).await?;
+    Ok(Some(queue.summary()))
+}
+
+pub(crate) async fn summary_on(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+) -> anyhow::Result<ConversationQueue> {
+    let queue: Queue = Store::conversation_queue_on(conn, session_id).await?.unwrap_or_default();
+    Ok(queue.summary())
+}
+
+pub(crate) async fn pause_on(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let mut queue: Queue = Store::conversation_queue_on(conn, session_id)
+        .await?
+        .unwrap_or_default();
+    // Keep the pause even if the queue is currently empty. A follow-up can
+    // arrive before the runtime acknowledges the interrupt.
+    queue.paused = true;
+    Store::save_conversation_queue_on(conn, session_id, &queue).await
+}
+
+pub(crate) async fn dispatch_lark(
+    state: &AppState,
+    session: &Session,
+    id: &str,
+) -> Result<(), RpcError> {
+    state.broadcast(ServerEvent::ConversationQueueChanged { session_id: session.id.clone() });
+    let mut queue = load(state, &session.id).await?;
+    if busy(session) || queue.sending_id.is_some() {
+        return Ok(());
+    }
+    // An explicit new prompt can continue an idle session after restart.
+    // Previously paused messages still require manual recovery.
+    let index = if queue.paused {
+        queue.entries.iter().position(|entry| entry.id == id)
+    } else {
+        (!queue.entries.is_empty()).then_some(0)
+    };
+    if let Some(index) = index {
+        deliver(state, session, &mut queue, index, false).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn update_item(
@@ -218,7 +291,7 @@ async fn deliver(
         Ok(())
     } else {
         async {
-            ensure_runtime_started(state, session).await?;
+            ensure_runtime_started_with_resume(state, session, entry.require_original).await?;
             crate::conversation_checkpoints::begin(state, session).await;
             let reviewer = state
                 .store

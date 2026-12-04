@@ -1,8 +1,10 @@
 use super::*;
 use agenta_protocol::{
-    Agent, DeliveryDestination, DeliveryState, RequestApprovalParams, SourceKind, SourceRef,
+    Agent, Delivery, DeliveryDestination, DeliveryState, RequestApprovalParams, SourceKind, SourceRef,
 };
 use agenta_source::SourceEvent;
+
+mod topics;
 
 async fn todo_with_lark_source(state: &AppState) -> Todo {
     let (group, _) = team(state, "personal", Vec::new()).await;
@@ -138,6 +140,15 @@ fn enable_auto_result(agent: &mut Agent, enabled: bool) {
         .auto_reply_result = enabled;
 }
 
+async fn result_deliveries(state: &AppState) -> Vec<Delivery> {
+    agenta_core::outbox::list(&state.store, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|delivery| delivery.kind == "lark_reply")
+        .collect()
+}
+
 #[tokio::test]
 async fn approving_a_group_reply_queues_it_for_the_original_message() {
     let (state, events) = fixture_with_events().await;
@@ -160,10 +171,7 @@ async fn approving_a_group_reply_queues_it_for_the_original_message() {
     .await
     .unwrap();
     let action = pending_reply(&state, &todo, &session).await;
-    assert!(agenta_core::outbox::list(&state.store, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(result_deliveries(&state).await.is_empty());
 
     let resolved = dispatch(
         &state,
@@ -178,7 +186,8 @@ async fn approving_a_group_reply_queues_it_for_the_original_message() {
     assert!(resolved["result"].is_null());
 
     let deliveries = dispatch(&state, "delivery.list", None).await.unwrap();
-    let rows = deliveries.as_array().unwrap();
+    let rows: Vec<_> = deliveries.as_array().unwrap().iter()
+        .filter(|row| row["kind"] == "lark_reply").collect();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["destination"], "lark");
     assert_eq!(rows[0]["target"], "om_1");
@@ -236,10 +245,7 @@ async fn group_result_authorizes_once_and_uses_the_persisted_target() {
     todo.source = Some(changed_source);
     state.store.save_todo(&todo).await.unwrap();
 
-    assert!(agenta_core::outbox::list(&state.store, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(result_deliveries(&state).await.is_empty());
     sqlx::query(
         "CREATE TRIGGER fail_reply BEFORE INSERT ON deliveries
                  BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
@@ -276,7 +282,7 @@ async fn group_result_authorizes_once_and_uses_the_persisted_target() {
             .status,
         todo.status
     );
-    let deliveries = agenta_core::outbox::list(&state.store, 10).await.unwrap();
+    let deliveries = result_deliveries(&state).await;
     assert_eq!(deliveries.len(), 1);
     let delivery = &deliveries[0];
     assert_eq!(delivery.destination, DeliveryDestination::Lark);
@@ -327,6 +333,10 @@ async fn group_result_authorizes_once_and_uses_the_persisted_target() {
     // Simulate an expired send lease. The worker settles the existing action
     // through its receipt path without contacting Lark.
     let now = Utc::now();
+    let receipt = agenta_core::outbox::claim(&state.store, DeliveryDestination::Lark, now)
+        .await.unwrap().unwrap();
+    assert_eq!(receipt.kind, "lark_topic_reply");
+    agenta_core::outbox::mark_sent(&state.store, &receipt.id, "stub receipt").await.unwrap();
     let claimed = agenta_core::outbox::claim(&state.store, DeliveryDestination::Lark, now)
         .await
         .unwrap()
@@ -343,10 +353,7 @@ async fn group_result_authorizes_once_and_uses_the_persisted_target() {
     assert_eq!(settled.status, PendingActionStatus::Failed);
     assert!(settled.result.unwrap().contains("结果未知"));
     assert_eq!(
-        agenta_core::outbox::list(&state.store, 10)
-            .await
-            .unwrap()
-            .len(),
+        result_deliveries(&state).await.len(),
         1
     );
     assert_eq!(
@@ -464,10 +471,7 @@ async fn auto_result_requires_an_enabled_group_start_and_current_binding() {
         assert_eq!(action.status, PendingActionStatus::Pending);
         assert!(!action.auto_authorized);
     }
-    assert!(agenta_core::outbox::list(&state.store, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(result_deliveries(&state).await.is_empty());
     cleanup(state).await;
 }
 

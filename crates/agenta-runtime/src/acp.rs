@@ -2883,7 +2883,13 @@ pub async fn run(
                     RuntimeCommand::ConfigurePermissions { reply, .. } => {
                         let _ = reply.send(Err(anyhow!("此 ACP 会话的原生模式由 ACP 配置项管理")));
                     }
-                    RuntimeCommand::Interrupt => {
+                    RuntimeCommand::Interrupt { expected_anchor } => {
+                        if expected_anchor.is_some() {
+                            client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
+                        }
+                        if !tx.permits_interrupt(expected_anchor.as_deref()) {
+                            continue;
+                        }
                         if let Err(error) = client.interrupt(&tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));
                         }
@@ -3367,7 +3373,7 @@ done
                 }
             }
             assert!(configure(model_id).await.unwrap_err().to_string().contains("正忙"));
-            cmd_tx.send(RuntimeCommand::Interrupt).await?;
+            cmd_tx.send(RuntimeCommand::Interrupt { expected_anchor: None }).await?;
             while let Some(event) = events.recv().await {
                 if event.status.as_deref() == Some("interrupted") {
                     break;

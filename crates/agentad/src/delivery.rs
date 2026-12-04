@@ -39,7 +39,7 @@ pub async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<()> {
 }
 
 async fn run(state: &AppState, delivery: &Delivery) -> Result<()> {
-    match send(delivery).await {
+    match send(state, delivery).await {
         Ok(result) => {
             outbox::mark_sent(&state.store, &delivery.id, &result).await?;
             settle(state, delivery, Some(result)).await;
@@ -57,8 +57,12 @@ async fn run(state: &AppState, delivery: &Delivery) -> Result<()> {
     Ok(())
 }
 
-async fn send(delivery: &Delivery) -> Result<String> {
+async fn send(state: &AppState, delivery: &Delivery) -> Result<String> {
     match delivery.kind.as_str() {
+        "lark_topic_reply" => {
+            let cli = crate::state::find_lark_cli().ok_or_else(|| anyhow!("没有找到 lark-cli"))?;
+            send_topic_reply(state, delivery, &cli).await
+        }
         "lark_reply" => {
             let profile = text(&delivery.payload, "profile")?;
             let message_id = text(&delivery.payload, "messageId")?;
@@ -81,6 +85,25 @@ async fn send(delivery: &Delivery) -> Result<String> {
         }
         other => Err(anyhow!("未知的投递类型 {other}")),
     }
+}
+
+pub(crate) async fn send_topic_reply(
+    state: &AppState,
+    delivery: &Delivery,
+    cli: &std::path::Path,
+) -> Result<String> {
+    let _binding = state.lark_bindings.lock().await;
+    let (profile, message_id) =
+        crate::sources::lark_topics::reply_target(&state.store, &delivery.payload).await?;
+    let body = text(&delivery.payload, "text")?;
+    // One API call to the original message. A missing target must never
+    // downgrade to a group-stream reply. Retries use the same Feishu key.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        agenta_source::lark::reply_message(cli, &profile, &message_id, &body, true, Some(&delivery.id)),
+    )
+    .await??;
+    Ok("已回复飞书话题".into())
 }
 
 fn text(payload: &Value, key: &str) -> Result<String> {

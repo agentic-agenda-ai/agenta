@@ -80,7 +80,7 @@ export function todoSearchTerms(search: string): string[] {
 export function matchesTodoSearch(todo: Todo, terms: string[]): boolean {
   if (!terms.length) return true;
   const text = [
-    todo.title, todo.description, todo.doneWhen, todo.needsMeReason,
+    todo.id, todo.title, todo.description, todo.doneWhen, todo.needsMeReason,
     todo.source?.label, todo.source?.url, ...todo.tags,
   ].join(" ").normalize("NFKC").toLowerCase();
   return terms.every((term) => text.includes(term));

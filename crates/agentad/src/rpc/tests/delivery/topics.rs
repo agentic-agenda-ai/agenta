@@ -1,0 +1,361 @@
+use super::*;
+use agenta_core::outbox;
+use std::os::unix::fs::PermissionsExt;
+
+fn reply_event(agent: &Agent, id: &str, root: &str, body: &str) -> SourceEvent {
+    let mut event = group_event(agent, id, body);
+    // Compact CLI events can report a root and parent with a blank thread ID.
+    event.raw["root_id"] = json!(root);
+    event.raw["reply_to"] = json!(root);
+    event.raw["thread_id"] = json!("");
+    event
+}
+
+async fn feed(state: &AppState, event: SourceEvent) {
+    let _update = state.session_updates.lock().await;
+    crate::sources::deliver(state, event).await.unwrap();
+}
+
+async fn receipt(state: &AppState, id: &str) -> Delivery {
+    let rows: Vec<_> = outbox::list(&state.store, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.kind == "lark_topic_reply" && row.target == id)
+        .collect();
+    assert_eq!(rows.len(), 1, "{id}");
+    rows.into_iter().next().unwrap()
+}
+
+async fn assert_reply(state: &AppState, id: &str, substring: &str) {
+    let row = receipt(state, id).await;
+    let text = row.payload["text"].as_str().unwrap();
+    assert!(text.contains(substring), "{text:?} missing {substring:?}");
+}
+
+#[tokio::test]
+async fn topic_record_receipt_is_atomic_and_recovers_without_starting_a_session() {
+    let (mut state, _) = fixture_with_events().await;
+    let agent = bound_group_bot(&state).await;
+    let record = reply_event(
+        &agent,
+        "om_record",
+        "om_old_thread",
+        "@Test Bot /todo 记录一个问题",
+    );
+    sqlx::query(
+        "CREATE TRIGGER fail_receipt BEFORE INSERT ON deliveries
+         BEGIN SELECT RAISE(ABORT, 'simulated outbox failure'); END",
+    )
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert!(crate::sources::deliver(&state, record.clone())
+        .await
+        .is_err());
+    assert_eq!(state.store.count("todo").await.unwrap(), 0);
+    sqlx::query("DROP TRIGGER fail_receipt")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+    let todo = ingest_todo(&state, record.clone()).await;
+    assert_eq!(todo.status, TodoStatus::Ready);
+    assert!(!crate::scheduler::deliver_next_for_test(&state)
+        .await
+        .unwrap());
+    state.store.pool().close().await;
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    feed(&state, record).await;
+    feed(
+        &state,
+        reply_event(&agent, "om_status", "om_old_thread", "@Test Bot /status"),
+    )
+    .await;
+    assert_reply(&state, "om_status", "暂无会话").await;
+    assert_eq!(state.store.count("todo").await.unwrap(), 1);
+    assert_eq!(state.store.count("session").await.unwrap(), 0);
+
+    let row = receipt(&state, "om_record").await;
+    assert_eq!(row.state, DeliveryState::Pending);
+    assert_eq!(row.payload["replyInThread"], true);
+    assert_reply(
+        &state,
+        "om_record",
+        &format!(
+            "记录一个问题」· 待开始\nAgenta → 全部 Todo，搜索标题或 ID {}",
+            todo.id
+        ),
+    )
+    .await;
+
+    let stub = state.home.join("lark-cli-stub");
+    let log = state.home.join("lark-cli-stub.args");
+    tokio::fs::write(
+        &stub,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.args\"\nexit 1\n",
+    )
+    .await
+    .unwrap();
+    tokio::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    assert!(crate::delivery::send_topic_reply(&state, &row, &stub)
+        .await
+        .is_err());
+    let args = tokio::fs::read_to_string(&log).await.unwrap();
+    assert_eq!(args.matches("+messages-reply\n").count(), 1);
+    assert!(args.contains("--profile\nbot-a\nim\n+messages-reply\n--message-id\nom_record\n"));
+    assert!(args.contains(&format!(
+        "--reply-in-thread\n--idempotency-key\n{}\n",
+        row.id
+    )));
+
+    let mut rebound = agent;
+    rebound.bot.as_mut().unwrap().owner_open_id = Some("ou_new_owner".into());
+    state.store.save_agent(&rebound).await.unwrap();
+    assert!(crate::delivery::send_topic_reply(&state, &row, &stub)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("绑定已变更"));
+    assert_eq!(tokio::fs::read_to_string(log).await.unwrap(), args);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn start_record_status_queue_stop_and_restart_stay_on_the_original_todo() {
+    let (mut state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let agent = bound_group_bot(&state).await;
+    let start = group_event(&agent, "om_start", "@Test Bot /do 原开发任务");
+    let original = ingest_todo(&state, start.clone()).await;
+    feed(&state, start).await;
+    assert_reply(&state, "om_start", "已排队启动").await;
+    assert!(crate::scheduler::deliver_next_for_test(&state)
+        .await
+        .unwrap());
+    let session = state
+        .store
+        .sessions_for_todo(&original.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    let other = ingest_todo(
+        &state,
+        group_event(&agent, "om_other", "@Test Bot /do 另一个任务"),
+    )
+    .await;
+    assert!(crate::scheduler::deliver_next_for_test(&state)
+        .await
+        .unwrap());
+    let other_session = state
+        .store
+        .sessions_for_todo(&other.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut waiting = std::collections::HashSet::new();
+        while waiting.len() < 2 {
+            if let ServerEvent::SessionUpserted { session: updated } = updates.recv().await.unwrap()
+            {
+                if updated.status == SessionStatus::WaitingApproval {
+                    waiting.insert(updated.id);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut note = reply_event(&agent, "om_note", "om_start", "@Test Bot /todo 额外记录");
+    note.raw["thread_id"] = json!("omt_dev");
+    let record = ingest_todo(&state, note).await;
+    assert_reply(&state, "om_note", &record.id).await;
+    assert!(state
+        .store
+        .sessions_for_todo(&record.id)
+        .await
+        .unwrap()
+        .is_empty());
+    let topic = |id, body| reply_event(&agent, id, "om_start", body);
+    let mut thread_only = group_event(&agent, "om_status", "@Test Bot /status");
+    thread_only.raw["thread_id"] = json!("omt_dev");
+    feed(&state, thread_only).await;
+    assert_reply(&state, "om_status", "原开发任务").await;
+    assert_reply(&state, "om_status", "等待运行时批准").await;
+    feed(&state, topic("om_conflict", "@Test Bot /do 重启为另一任务")).await;
+    assert_reply(&state, "om_conflict", "群主流单独发送 @Bot /do").await;
+
+    let queued = topic("om_queued", "@Test Bot 保留在原会话的排队追问");
+    sqlx::query(
+        "CREATE TRIGGER fail_followup_receipt BEFORE INSERT ON deliveries
+         BEGIN SELECT RAISE(ABORT, 'simulated outbox failure'); END",
+    )
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert!(crate::sources::deliver(&state, queued.clone())
+        .await
+        .is_err());
+    assert!(crate::conversation_queue::list(&state, &session.id)
+        .await
+        .unwrap()
+        .messages
+        .is_empty());
+    sqlx::query("DROP TRIGGER fail_followup_receipt")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    feed(&state, queued.clone()).await;
+    feed(&state, queued.clone()).await;
+    assert_eq!(
+        crate::conversation_queue::list(&state, &session.id)
+            .await
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    let stop = topic("om_stop", "@Test Bot /stop");
+    feed(&state, stop.clone()).await;
+    assert_reply(&state, "om_stop", "待发消息队列已暂停").await;
+    wait_for_input(&mut updates, &session.id).await;
+    assert_eq!(
+        state
+            .store
+            .get_session(&other_session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SessionStatus::WaitingApproval
+    );
+    assert!(state
+        .store
+        .get_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .pending_approval
+        .is_none());
+
+    // Simulate losing the daemon and reopening the same DB with a new manager.
+    state.runtime_manager.stop_all().await;
+    consumer.abort();
+    let _ = consumer.await;
+    state.store.pool().close().await;
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    state.runtime_manager =
+        agenta_runtime::RuntimeManager::new(tx, state.home.join("runtimes/codex"));
+    service::recover_active_sessions(&state.store)
+        .await
+        .unwrap();
+    crate::conversation_queue::recover(&state).await.unwrap();
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), rx));
+    let mut updates = state.broadcast_tx.subscribe();
+    feed(&state, stop).await;
+    feed(&state, queued).await;
+    let held = crate::conversation_queue::list(&state, &session.id)
+        .await
+        .unwrap();
+    assert!(held.paused);
+    assert_eq!(held.messages.len(), 1);
+
+    feed(
+        &state,
+        topic("om_continue", "@Test Bot 重启后继续原开发任务"),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut accepted = false;
+        loop {
+            match updates.recv().await.unwrap() {
+                ServerEvent::SessionEvent { event }
+                    if event.session_id == session.id
+                        && event.kind == SessionEventKind::UserMessage =>
+                {
+                    assert_eq!(event.text.as_deref(), Some("重启后继续原开发任务"));
+                    accepted = true;
+                }
+                ServerEvent::ConversationQueueChanged { session_id }
+                    if accepted && session_id == session.id =>
+                {
+                    break
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let held = crate::conversation_queue::list(&state, &session.id)
+        .await
+        .unwrap();
+    assert!(held.paused);
+    assert_eq!(held.messages.len(), 1);
+    assert_eq!(state.store.count("session").await.unwrap(), 2);
+    assert_eq!(state.store.count("todo").await.unwrap(), 3);
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn controls_and_followups_require_a_scoped_topic_and_structured_bot_mention() {
+    let (state, _) = fixture_with_events().await;
+    let agent = bound_group_bot(&state).await;
+    let original = ingest_todo(
+        &state,
+        group_event(&agent, "om_start", "@Test Bot /todo 隔离任务"),
+    )
+    .await;
+    let mut literal = reply_event(&agent, "om_literal", "om_start", "@Test Bot /stop");
+    literal.raw["mentions"] = json!([]);
+    let mut visitor = reply_event(&agent, "om_visitor", "om_start", "@Test Bot /status");
+    visitor.sender = Some("ou_visitor".into());
+    let mut wrong_chat = reply_event(&agent, "om_wrong_chat", "om_start", "@Test Bot /status");
+    wrong_chat.chat_id = Some("oc_wrong".into());
+    for event in [literal, visitor, wrong_chat] {
+        feed(&state, event).await;
+    }
+    assert_eq!(outbox::list(&state.store, 10).await.unwrap().len(), 1);
+    for (id, body) in [
+        ("om_status", "/status"),
+        ("om_stop", "/stop"),
+        ("om_followup", "随便问问"),
+    ] {
+        let event = reply_event(&agent, id, "om_unmapped", &format!("@Test Bot {body}"));
+        feed(&state, event).await;
+        assert_reply(&state, id, "没有可安全定位的 Todo").await;
+    }
+    let mut other_bot = agent.clone();
+    other_bot.id = new_id();
+    other_bot
+        .bot
+        .as_mut()
+        .unwrap()
+        .group_trigger
+        .as_mut()
+        .unwrap()
+        .bot_open_id = "ou_other_bot".into();
+    state.store.save_agent(&other_bot).await.unwrap();
+    let mut event = reply_event(&other_bot, "om_other_bot", "om_start", "@Test Bot /status");
+    event.raw["mentions"][0]["id"] = json!("ou_other_bot");
+    feed(&state, event).await;
+    assert_reply(&state, "om_other_bot", "没有可安全定位的 Todo").await;
+    assert!(state
+        .store
+        .sessions_for_todo(&original.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(state.store.count("todo").await.unwrap(), 1);
+    cleanup(state).await;
+}

@@ -115,7 +115,7 @@ pub enum RuntimeCommand {
         mode: String,
         reply: oneshot::Sender<Result<()>>,
     },
-    Interrupt,
+    Interrupt { expected_anchor: Option<String> },
     Approve {
         approval_id: String,
         decision: String,
@@ -299,8 +299,14 @@ impl RuntimeManager {
         .await
     }
 
-    pub async fn interrupt(&self, session_id: &str) -> Result<()> {
-        self.command(session_id, RuntimeCommand::Interrupt).await
+    pub async fn interrupt(&self, session_id: &str, expected_anchor: Option<String>) -> Result<()> {
+        self.command(session_id, RuntimeCommand::Interrupt { expected_anchor }).await
+    }
+
+    pub async fn interruptible_turn(&self, session_id: &str) -> Option<String> {
+        self.sessions.read().await.get(session_id)
+            .filter(|handle| !handle.join.is_finished())
+            .and_then(|handle| handle.events.interruptible_turn())
     }
 
     pub async fn steer(
