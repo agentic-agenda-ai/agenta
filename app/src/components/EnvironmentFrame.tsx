@@ -81,11 +81,11 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
   return (
     <div className="environment-frame">
       <div className={`environment-bar${capture ? " capture-environment-bar" : canSwitch ? " desktop-environment-bar" : ""}`}
-        inert={toolbar?.inert || editing}>
+        data-connection={connection} inert={toolbar?.inert || editing}>
         {!capture && <span className="brand">Agenta</span>}
-        {canSwitch && (
-          <span className="environment-status" data-connection={connection} role="status">
-            <strong>{isRemote ? t("SSH 远端") : t("本机")}</strong>
+        {canSwitch && isRemote && (
+          <span className="environment-status" role="status">
+            <strong>{t("SSH 远端")}</strong>
             {remote && <span className="environment-host" title={remote.host}>{remote.host} · {remote.port}</span>}
             {remoteMessage && <span>{remoteMessage}</span>}
           </span>
@@ -93,18 +93,22 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
         {canSwitch && isRemote && connection !== "online" && remote?.phase !== "connecting" && (
           <button className="ghost-button" disabled={busy} onClick={() => void bridge.retryEnvironment()}>{t("立即重试")}</button>
         )}
-        {toolbar?.quickCapture}
-        {canSwitch && !capture && (
-          <>
-            {error && !editing && <span className="environment-error" role="alert">{t(error)}</span>}
-            {isRemote && <button className="ghost-button" disabled={busy} onClick={() => void switchTo(null)}>{t("返回本机")}</button>}
-            <button ref={settingsButton} className="ghost-button" disabled={busy} onClick={() => {
-              setHost(remote?.host ?? "");
-              setPort(String(remote?.port ?? 4719));
-              setError("");
-              setEditing(true);
-            }}>{t("连接设置")}</button>
-          </>
+        {(toolbar?.quickCapture || (canSwitch && !capture)) && (
+          <div className="environment-actions">
+            {toolbar?.quickCapture}
+            {canSwitch && !capture && (
+              <>
+                {error && !editing && <span className="environment-error" role="alert">{t(error)}</span>}
+                {isRemote && <button className="ghost-button" disabled={busy} onClick={() => void switchTo(null)}>{t("返回本机")}</button>}
+                <button ref={settingsButton} className="ghost-button" disabled={busy} onClick={() => {
+                  setHost(remote?.host ?? "");
+                  setPort(String(remote?.port ?? 4719));
+                  setError("");
+                  setEditing(true);
+                }}>{t("连接设置")}</button>
+              </>
+            )}
+          </div>
         )}
       </div>
       <div className="environment-content" inert={editing || busy}>{children}</div>

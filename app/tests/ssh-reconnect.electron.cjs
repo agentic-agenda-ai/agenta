@@ -128,13 +128,13 @@ function waitFor(window, description, expression) {
   }), expression, description);
 }
 
-const online = 'document.querySelector(".environment-status")?.dataset.connection === "online"';
+const online = 'document.querySelector(".environment-bar")?.dataset.connection === "online"';
 const editor = 'document.querySelector(".conversation-prompt textarea")';
 const draft = "A private unsent draft";
 const attachment = "private-a.png";
 const queueText = "queue updated while disconnected";
 
-async function assertSingleToolbar(window) {
+async function assertSingleToolbar(window, remote) {
   await waitFor(window, "main window toolbar", 'document.querySelector(".titlebar-capture")');
   assert.deepEqual(await page(window, () => {
     const toolbar = document.querySelector(".environment-bar");
@@ -142,8 +142,11 @@ async function assertSingleToolbar(window) {
     return {
       captureInToolbar: Boolean(toolbar.querySelector(".titlebar-capture")),
       contentBelowToolbar: toolbar.getBoundingClientRect().bottom === content.getBoundingClientRect().top,
+      statusInToolbar: Boolean(toolbar.querySelector(".environment-status")),
+      actionsAtRight: Math.abs(toolbar.getBoundingClientRect().right -
+        toolbar.querySelector(".environment-actions").getBoundingClientRect().right - 14) < 1,
     };
-  }), { captureInToolbar: true, contentBelowToolbar: true });
+  }), { captureInToolbar: true, contentBelowToolbar: true, statusInToolbar: remote, actionsAtRight: true });
 }
 
 async function nextWindow(action) {
@@ -224,10 +227,10 @@ async function scenario() {
   process.env.AGENTA_PORT = String(local.port);
   const localWindow = await nextWindow(() => require("../electron/main.cjs"));
   await waitFor(localWindow, "local connection settings", online);
-  await assertSingleToolbar(localWindow);
+  await assertSingleToolbar(localWindow, false);
   let window = await switchRemote(localWindow, a, "fixture-a");
   await waitFor(window, "A online", online);
-  await assertSingleToolbar(window);
+  await assertSingleToolbar(window, true);
   assert.equal(await page(window, () => window.agenta.remoteId), identity);
   await page(window, (id) => window.agenta.openStandaloneSessions(id), session.id);
   await waitFor(window, "existing A conversation", `${editor} && !${editor}.disabled && document.body.innerText.includes("收到：A history marker")`);

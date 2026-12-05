@@ -151,7 +151,6 @@ select {
   display: flex;
   align-items: center;
   gap: 9px;
-  margin-inline-start: auto;
   padding: 4px 8px;
   border-radius: 6px;
   color: var(--muted);
@@ -4921,6 +4920,13 @@ label.field-label {
 }
 .desktop-environment-bar { padding-left: 84px; }
 .capture-environment-bar { min-height: 36px; }
+.environment-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-inline-start: auto;
+}
+
 .environment-content {
   flex: 1;
   min-height: 0;
@@ -4947,7 +4953,7 @@ label.field-label {
 .environment-status strong { white-space: nowrap; }
 .environment-host { flex-shrink: 2; }
 
-.environment-status[data-connection="offline"] strong,
+.environment-bar[data-connection="offline"] .environment-status strong,
 .environment-error { color: var(--text-danger); }
 .environment-form { display: grid; gap: 12px; }
 .environment-form label { display: grid; gap: 4px; }

@@ -247,7 +247,7 @@ function createMainWindow(bounds) {
     show: false,
     backgroundColor: backgroundColor(),
     titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 16, y: 16 },
+    trafficLightPosition: { x: 16, y: 14 },
     ...bounds,
     webPreferences: rendererPreferences(),
   });
