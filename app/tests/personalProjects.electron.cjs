@@ -305,6 +305,8 @@ async function run() {
   const calls = (method) => page((method) => window.projectFixture.calls.filter((entry) => entry.method === method)
     .map((entry) => entry.params), method);
   const project = (label) => click(".side-item", label);
+  const teamToggle = 'button.side-space-toggle[title="客户端团队"]';
+  const teamProjects = `.side-space:has(${teamToggle}) .side-space-projects .side-item`;
   const listTitle = (label) => find(".list-title-line h2", label);
   const listText = () => page(() => [...document.querySelectorAll(".todo-row")].map((row) => row.innerText).join("\n"));
   const dialog = "[role=dialog]";
@@ -351,6 +353,9 @@ async function run() {
 
   try {
     await window.loadFile(join(outDir, "index.html"), { query: { port: "1" } });
+    await find(`${teamToggle}[aria-expanded=true]:not([aria-current])`, "客户端团队");
+    await find(teamProjects, "共享待办");
+    await find(teamProjects, "飞书接入");
     await find(".space-attention .todo-row", "负责人验收");
     await find(".space-attention .todo-row", "确认项目运行");
     const attention = await page(() => [...document.querySelectorAll(".space-attention .todo-title")].map((entry) => entry.textContent));
@@ -367,7 +372,7 @@ async function run() {
     assert.doesNotMatch(await listText(), /个人待处理事项/);
     await find(".space-attention .todo-row", "确认项目运行");
     await click(".space-attention .todo-row", "确认项目运行");
-    await find(".side-space-projects .side-item[aria-current=page]", "飞书接入");
+    await find(`${teamProjects}[aria-current=page]`, "飞书接入");
     if (process.env.AGENTA_TEST_PROJECT_SPACES === "1") {
       await find(".space-list .todo-row[aria-current=true]", "接入消息来源");
     }
@@ -468,18 +473,18 @@ async function run() {
     await find(".todo-prerequisites button", "打开共享副本");
     assert.equal((await calls("todo.publishCopy")).length, 1);
 
-    await project("客户端团队");
-    await find(".side-space-projects .side-item", "飞书接入");
-    await click(".side-space-projects .side-item", "飞书接入");
-    await find(".side-space-projects .side-item[aria-current=page]", "飞书接入");
+    await click(teamProjects, "共享待办");
+    await find(`${teamProjects}[aria-current=page]`, "共享待办");
+    await click(teamProjects, "飞书接入");
+    await find(`${teamProjects}[aria-current=page]`, "飞书接入");
     // The standalone shell test also runs before the collaborating branch is merged.
     if (process.env.AGENTA_TEST_PROJECT_SPACES === "1") {
       await find(".space-heading h1", "客户端团队 / 飞书接入");
       await click(".space-list .todo-row", "接入消息来源");
-      await click(".side-space-projects .side-item", "共享待办");
+      await click(teamProjects, "共享待办");
       await find(".space-heading h1", "客户端团队 / 共享待办");
       await click(".space-list .todo-row", "团队公共事项");
-      await click(".side-space-projects .side-item", "飞书接入");
+      await click(teamProjects, "飞书接入");
       await find(".space-list .todo-row[aria-current=true]", "接入消息来源");
     }
     await click("button", "个人快速录入");
@@ -612,7 +617,7 @@ async function run() {
         window.projectFixture.openView({ ...target, view: "spaces" });
       }, target);
       await find(".toast.success", "客户端团队 / 飞书接入");
-      await find(".side-space-projects .side-item[aria-current=page]", "飞书接入");
+      await find(`${teamProjects}[aria-current=page]`, "飞书接入");
       if (process.env.AGENTA_TEST_PROJECT_SPACES === "1") {
         await find(".space-list .todo-row[aria-current=true]", "共享快录任务");
       }

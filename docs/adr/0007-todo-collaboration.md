@@ -1,8 +1,8 @@
 # Collaboration spaces
 
-Open a space directly by name in the desktop sidebar. **New space** creates and opens a space. Use **New Todo** inside the space to create shared work and **Ready for review** to find submissions. The title bar's **Personal quick capture** and its keyboard shortcut create personal work.
+Click a space name in the desktop sidebar to expand or collapse its projects. Click a project to open its Todo list. **New space** creates a space and opens its default project with the project list expanded. Use **New Todo** inside the project to create shared work and **Ready for review** to find submissions. The title bar's **Personal quick capture** and its keyboard shortcut create personal work.
 
-Under **Manage space → Members**, enter the recipient's display name and copy a one-time invitation. The recipient opens the link and chooses **Accept invitation**. They can return to the same space URL in the same browser.
+Open **Members & settings** beside the space name to manage members. Enter the recipient's display name and copy a one-time invitation. The recipient opens the link and chooses **Accept invitation**. They can return to the same space URL in the same browser.
 
 The desktop and member workbench show the same space todos from the Hub. Members can create and update todos, submit results for review, request changes, or accept another member's submission. The desktop checks for updates while the active space’s Todo list is visible. **Refresh** is available on demand. If a newer version arrives during an edit, the desktop keeps the draft and prompts before refreshing the editor with the newer version.
 

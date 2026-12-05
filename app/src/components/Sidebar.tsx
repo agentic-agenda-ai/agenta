@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { temporaryWorkspaceId } from "../lib/todos";
 import type { Bootstrap, Project } from "../protocol";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
@@ -156,8 +156,8 @@ function SidebarEntry({
 
 export function Sidebar({
   bootstrap, view, scope, pins, inboxCount, needsMeCount, todayCount, connected,
-  projects, projectLabels, onNewProject, spaces, spaceProjects, activeSpaceId, activeSpaceProjectId, spaceListStatus,
-  onSpace, onSpaceProject, onNewSpace, onJoinSpace, onRefreshSpaces,
+  projects, projectLabels, onNewProject, spaces, spaceProjects, activeSpaceId, activeSpaceProjectId, managingSpaceId,
+  spaceListStatus, onManageSpace, onSpaceProject, onNewSpace, onJoinSpace, onRefreshSpaces,
   settingsMenu, onView, onNewConversation, onShortcut, onPin, onManage, onOpenSettings,
 }: {
   bootstrap: Bootstrap;
@@ -172,12 +172,13 @@ export function Sidebar({
   projectLabels: ReadonlyMap<string, string>;
   onNewProject: (trigger: HTMLButtonElement) => void;
   spaces: SpaceSummary[];
-  spaceProjects: Record<string, readonly { id: string; name: string }[]>;
+  spaceProjects: Record<string, readonly { id?: string; name: string }[] | null | undefined>;
   activeSpaceId?: string;
   activeSpaceProjectId?: string;
+  managingSpaceId?: string;
   spaceListStatus: "loading" | "ready" | "error";
-  onSpace: (id: string) => void;
-  onSpaceProject: (id: string, projectId: string) => void;
+  onManageSpace: (id: string) => void;
+  onSpaceProject: (id: string, projectId?: string) => void;
   onNewSpace: (trigger: HTMLButtonElement) => void;
   onJoinSpace: (trigger: HTMLButtonElement) => void;
   onRefreshSpaces: () => void;
@@ -189,6 +190,27 @@ export function Sidebar({
   onManage: (kind: TodoShortcut["kind"]) => void;
   onOpenSettings: () => void;
 }) {
+  const [collapsedSpaces, setCollapsedSpaces] = useState<ReadonlySet<string>>(() => new Set());
+  const spacesNavId = useId();
+  useEffect(() => {
+    if (!activeSpaceId || activeSpaceId === managingSpaceId) return;
+    setCollapsedSpaces((current) => {
+      if (!current.has(activeSpaceId)) return current;
+      const next = new Set(current);
+      next.delete(activeSpaceId);
+      return next;
+    });
+  }, [activeSpaceId, activeSpaceProjectId, managingSpaceId]);
+
+  function toggleSpace(id: string) {
+    setCollapsedSpaces((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
   const sections = [
     { kind: "workspace", label: t("工作区"), icon: "folder", entries: bootstrap.workspaces },
     { kind: "group", label: t("小组"), icon: "team", entries: bootstrap.groups },
@@ -305,21 +327,42 @@ export function Sidebar({
             </div>
           </header>
           <div className="side-links">
-            {spaces.map((space) => (
-              <div key={space.id}>
-                <SideLink label={space.name} icon="team"
-                  active={activeSpaceId === space.id && !activeSpaceProjectId} onClick={() => onSpace(space.id)} />
-                {spaceProjects[space.id]?.length ? (
-                  <div className="side-space-projects">
-                    {spaceProjects[space.id].map((project) => (
-                      <SideLink key={project.id} label={project.name} icon="folder"
-                        active={activeSpaceId === space.id && activeSpaceProjectId === project.id}
+            {spaces.map((space) => {
+              const expanded = !collapsedSpaces.has(space.id);
+              const projectListId = `${spacesNavId}-${space.id}`;
+              const entries = spaceProjects[space.id];
+              return (
+                <div className="side-space" key={space.id}>
+                  <div className="side-space-heading">
+                    <button type="button" className="side-item side-space-toggle" title={space.name} aria-label={space.name}
+                      aria-expanded={expanded} aria-controls={projectListId} onClick={() => toggleSpace(space.id)}>
+                      <span className="side-space-chevron" aria-hidden="true" />
+                      <span className="side-label">{space.name}</span>
+                    </button>
+                    <button type="button" className="side-manage side-space-manage"
+                      aria-label={`${space.name} · ${t("成员与设置")}`} data-tooltip={t("成员与设置")}
+                      aria-current={managingSpaceId === space.id ? "page" : undefined} onClick={() => onManageSpace(space.id)}>
+                      <span className="side-icon" data-icon="settings" aria-hidden="true" />
+                      <span className="side-space-manage-label">{t("成员与设置")}</span>
+                    </button>
+                  </div>
+                  <div id={projectListId} className="side-space-projects" hidden={!expanded}>
+                    {entries?.map((project) => (
+                      <SideLink key={project.id ?? "default"} label={project.name} icon="folder"
+                        active={managingSpaceId !== space.id && activeSpaceId === space.id && activeSpaceProjectId === project.id}
                         onClick={() => onSpaceProject(space.id, project.id)} />
                     ))}
+                    {connected && entries === undefined ? (
+                      <div className="space-sidebar-status" role="status">{t("正在加载…")}</div>
+                    ) : null}
+                    {connected && entries === null ? (
+                      <button type="button" className="side-manage" disabled={spaceListStatus === "loading"}
+                        onClick={onRefreshSpaces}>{t("重试加载项目")}</button>
+                    ) : null}
                   </div>
-                ) : null}
-              </div>
-            ))}
+                </div>
+              );
+            })}
             {!connected || spaceListStatus !== "ready" ? (
               <div className="space-sidebar-status" role="status">
                 {!connected ? t("连接恢复后可用") : spaceListStatus === "loading" ? t("正在加载…") : (

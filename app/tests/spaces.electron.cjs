@@ -163,7 +163,11 @@ async function run() {
   const ownerTodo = (text) => click(owner, ".space-list .todo-row", text);
   const manage = () => ownerButton("管理空间");
   const ownerTodos = () => click(owner, ".space-header button", "返回 Todo");
-  const spaceLink = (name) => click(owner, `.side-item[title="${name}"]`);
+  const spaceToggle = (name) => `button.side-space-toggle[title="${name}"]`;
+  const spaceProjects = (name) => `.side-space:has(${spaceToggle(name)}) .side-space-projects .side-item`;
+  const defaultProjectName = ({ projects, defaultProjectId }) =>
+    defaultProjectId ? projects.find(({ id }) => id === defaultProjectId).name : "共享待办";
+  const openDefaultProject = (snapshot) => click(owner, spaceProjects(snapshot.name), defaultProjectName(snapshot));
   const search = ".space-list input[type=search]";
   const stage = ".space-list-filters select";
   const rowTitles = () => page(owner, () => [...document.querySelectorAll(".space-list .todo-title")].map((row) => row.textContent));
@@ -179,7 +183,8 @@ async function run() {
     await input(owner, "input[aria-label='空间名称']", name);
     await click(owner, ".modal button[type=submit]", "创建空间");
     await find(owner, ".spaces-view h1", name);
-    await find(owner, '.side-item[aria-current="page"]', name);
+    await find(owner, `${spaceToggle(name)}[aria-expanded=true]:not([aria-current])`, name);
+    await find(owner, ".space-list");
     const spaces = await rpc("space.list");
     return spaces.find((space) => space.name === name);
   }
@@ -214,6 +219,7 @@ async function run() {
     window.teamSpaceReply = ({ result }) => { delete result.projects; delete result.defaultProjectId; };
   });
   const space = await createSpace("Design");
+  await find(owner, `${spaceProjects(space.name)}[aria-current=page]`, "共享待办");
   const design = await rpc("space.get", { spaceId: space.id });
   const hasProjects = Boolean(design.defaultProjectId);
   if (process.env.AGENTA_REQUIRE_SPACE_PROJECTS) assert.ok(hasProjects, "Run against the project-enabled daemon");
@@ -279,19 +285,48 @@ async function run() {
   checked("08");
   const other = await createSpace("Other");
   const otherSnapshot = await rpc("space.get", { spaceId: other.id });
+  const otherProjects = spaceProjects(other.name);
+  const otherToggle = spaceToggle(other.name);
+  const currentTodo = ".space-list .todo-row[aria-current=true]";
+  await find(owner, `${otherProjects}[aria-current=page]`, defaultProjectName(otherSnapshot));
   await twoPerson(otherSnapshot);
   await ownerCreateTodo("Other space fixture");
   await assertScope("Other", "Shared fixture");
-  await spaceLink("Design");
+
+  await click(owner, otherToggle);
+  await find(owner, `${otherToggle}[aria-expanded=false]:not([aria-current])`);
+  assert.equal(await page(owner, (selector) => [...document.querySelectorAll(selector)]
+    .some((row) => row.getClientRects().length), otherProjects), false);
+  await find(owner, spaceProjects(design.name), defaultProjectName(design));
+  await find(owner, currentTodo, "Other space fixture");
+  await click(owner, otherToggle);
+  await find(owner, `${otherToggle}[aria-expanded=true]:not([aria-current])`);
+  await find(owner, `${otherProjects}[aria-current=page]`, defaultProjectName(otherSnapshot));
+  await find(owner, currentTodo, "Other space fixture");
+
+  const designManage = '.side-space button.side-space-manage[aria-label="Design · 成员与设置"]';
+  await find(owner, designManage);
+  assert.equal(await page(owner, (selector) => {
+    const button = document.querySelector(selector);
+    button.focus();
+    return document.activeElement === button && button.tabIndex === 0;
+  }, designManage), true);
+  await click(owner, designManage);
+  await find(owner, ".space-heading h1", "Design");
+  await find(owner, ".space-heading .settings-row-meta", "成员与设置");
+  await find(owner, '.space-management [data-section="members"] h2', "成员");
+  await find(owner, ".space-header button", "返回 Todo");
+  await openDefaultProject(design);
   await assertScope("Design", "Other space fixture");
-  await spaceLink("Other");
+  await find(owner, `${spaceProjects(design.name)}[aria-current=page]`, defaultProjectName(design));
+  await openDefaultProject(otherSnapshot);
   await ownerTodo("Other space fixture");
   await assertScope("Other", "Shared fixture");
   const personalEntry = await page(owner, () => document.querySelector('.side-item[title="个人待办"]') ? "个人待办" : "临时工作区");
-  await spaceLink(personalEntry);
+  await click(owner, `.side-item[title="${personalEntry}"]`);
   await find(owner, ".todo-main .todo-row", "Personal fixture");
   assert.equal(await page(owner, () => document.querySelector(".spaces-view")), null);
-  await spaceLink("Design");
+  await openDefaultProject(design);
   await assertScope("Design", "Personal fixture");
   await find(owner, ".titlebar-capture", "个人快速录入");
   await click(owner, ".sidebar button[aria-label='加入空间']");
@@ -388,7 +423,7 @@ async function run() {
   await ownerTodos();
   assert.equal(await page(owner, () => document.querySelector(".space-detail input[name=title]").value), "Unsaved owner draft");
   await page(owner, () => { window.confirm = () => false; });
-  await spaceLink("Other");
+  await openDefaultProject(otherSnapshot);
   await assertScope("Design", "Other space fixture");
 
   await click(guest, "#todos button", "Shared fixture");
@@ -543,7 +578,7 @@ async function run() {
   assert.equal((await rpc("todo.list")).find((todo) => todo.id === personal.id).status, "done");
   console.log("PASS: member revocation clears browser access and regular personal Todo acceptance still works");
 
-  await spaceLink("Other");
+  await openDefaultProject(otherSnapshot);
   await ownerTodo("Other space fixture");
   await input(owner, ".space-detail input[name=title]", "Draft across reconnect");
   await stop();
@@ -556,8 +591,8 @@ async function run() {
   assert.equal(await page(owner, () => document.querySelector(".space-detail input[name=title]").value), "Draft across reconnect");
   await click(owner, "button[aria-label='刷新空间列表']");
   await find(owner, "button[aria-label='刷新空间列表']", "", "input");
-  await spaceLink("Design");
-  await spaceLink("Other");
+  await openDefaultProject(design);
+  await openDefaultProject(otherSnapshot);
   await ownerTodo("Other space fixture");
 
   const reviewerInvite = await rpc("space.invite", { spaceId: other.id, name: "Reviewer" });
@@ -620,16 +655,16 @@ async function run() {
     .find(({ title }) => title === "Other space fixture");
   assert.equal(sharedTodo.result, resultDraft);
 
-  await spaceLink("Design");
+  await openDefaultProject(design);
   await find(owner, ".space-list .todo-row[aria-current]", "Agent work");
   await ownerTodo("Companion fixture");
-  await spaceLink("Other");
+  await openDefaultProject(otherSnapshot);
   await find(owner, ".space-list .todo-row[aria-current]", "Other space fixture");
-  await spaceLink("Design");
+  await openDefaultProject(design);
   await find(owner, ".space-list .todo-row[aria-current]", "Companion fixture");
 
   if (hasProjects) {
-    await spaceLink("Other");
+    await openDefaultProject(otherSnapshot);
     await find(owner, ".space-list .todo-row", "Other space fixture");
     await ownerButton("新建项目");
     assert.equal(await focused(".space-create-project input"), true);

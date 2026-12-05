@@ -31,6 +31,8 @@ export type Toast = {
   level: ToastLevel;
 };
 
+type RpcOptions = { quiet?: boolean };
+
 type AppContextValue = {
   bootstrap: Bootstrap | null;
   loading: boolean;
@@ -38,7 +40,7 @@ type AppContextValue = {
   connection: ConnectionStatus;
   toasts: Toast[];
   eventsBySession: Record<string, SessionEvent[]>;
-  rpc: <T>(method: string, params?: unknown) => Promise<T>;
+  rpc: <T>(method: string, params?: unknown, options?: RpcOptions) => Promise<T>;
   onEvent: (listener: (event: ServerEvent) => void) => () => void;
   refresh: () => Promise<void>;
   loadEvents: (sessionId: string) => Promise<void>;
@@ -180,14 +182,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [receiveSnapshot]);
 
   const rpc = useCallback(
-    async <T,>(method: string, params?: unknown): Promise<T> => {
+    async <T,>(method: string, params?: unknown, options?: RpcOptions): Promise<T> => {
       const client = clientRef.current;
       if (!client) throw new Error(t("agentad 客户端尚未初始化"));
       try {
         return await client.rpc<T>(method, params);
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
-        toast(t(message), "error");
+        if (!options?.quiet) toast(t(message), "error");
         throw cause;
       }
     },

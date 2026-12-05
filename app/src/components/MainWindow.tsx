@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PendingAction, Project, ResolveActionParams, Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoFilters as TodoFilterValues, TodoShortcut, View } from "../types";
@@ -28,7 +28,7 @@ import StandaloneChat from "./StandaloneChat";
 import { QuickCapture } from "./QuickCapture";
 import { TodoLayoutSwitch } from "./TodoLayoutSwitch";
 import { SearchField } from "./SearchField";
-import { CreateSpaceDialog, SpacesView } from "./SpacesView";
+import { CreateSpaceDialog, SpacesView, type SpaceManagementSection } from "./SpacesView";
 import type { WorkerResultDraft } from "./SpaceWorkerSettings";
 import type { SpaceSnapshot } from "../protocol/SpaceSnapshot";
 import { projectDisplayNames, todoProject } from "../lib/personalProjects";
@@ -58,7 +58,7 @@ const sortStorageKey = "agenta.todo-sort";
 
 type ListBookmark = { filters: TodoFilterValues; search: string; todoId: string | null };
 type SpaceTodoLocation = { spaceId: string; projectId?: string; todoId: string };
-type SpaceProjectIndex = { projects?: { id: string; name: string; archived?: boolean }[]; defaultProjectId?: string | null };
+type SpaceProjectIndex = { projects?: { id: string; name: string; archived?: boolean }[]; defaultProjectId?: string };
 
 function spaceBookmarkKey(spaceId: string, projectId?: string) {
   return JSON.stringify([spaceId, projectId]);
@@ -183,7 +183,9 @@ export function MainWindow() {
   const [view, setView] = useState<View>(savedView?.view ?? "needs_me");
   const [spaceId, setSpaceId] = useState(savedView?.spaceId);
   const [spaceProjectId, setSpaceProjectId] = useState(savedView?.spaceProjectId);
-  const [spaceProjectIndex, setSpaceProjectIndex] = useState<Record<string, SpaceProjectIndex>>({});
+  const [spaceProjectIndex, setSpaceProjectIndex] = useState<Record<string, SpaceProjectIndex | null>>({});
+  const projectIndexReads = useRef(new Map<string, symbol>());
+  const [spaceManagement, setSpaceManagement] = useState<SpaceManagementSection>();
   const [projectDialog, setProjectDialog] = useState<"new" | Project | null>(null);
   const projectTrigger = useRef<HTMLButtonElement>(null);
   const [pendingProjects, setPendingProjects] = useState<Project[]>([]);
@@ -241,6 +243,15 @@ export function MainWindow() {
   const [conversationSearch, setConversationSearch] = useState(false);
   const [messageTarget, setMessageTarget] = useState<MessageTarget & { request: number }>();
 
+  const rememberSpaceProjects = useCallback((id: string, snapshot: SpaceSnapshot | null) => {
+    // A late sidebar read must not replace a newer project create, rename or archive from the board.
+    projectIndexReads.current.delete(id);
+    const projects = Array.isArray(snapshot?.projects)
+      ? snapshot.projects.map(({ id, name, archived }) => ({ id, name, archived })) : undefined;
+    const entry = snapshot ? { projects, defaultProjectId: snapshot.defaultProjectId ?? projects?.[0]?.id } : null;
+    setSpaceProjectIndex((index) => JSON.stringify(entry) === JSON.stringify(index[id]) ? index : { ...index, [id]: entry });
+  }, []);
+
   useEffect(() => {
     if (connection !== "online" || creatingSpace) return;
     let current = true;
@@ -249,23 +260,22 @@ export function MainWindow() {
       if (!current) return;
       setSpaces(result);
       setSpaceListStatus("ready");
+      for (const { id } of result) {
+        const request = Symbol();
+        projectIndexReads.current.set(id, request);
+        const remember = (snapshot: SpaceSnapshot | null) => {
+          if (current && projectIndexReads.current.get(id) === request) rememberSpaceProjects(id, snapshot);
+        };
+        void rpc<SpaceSnapshot>("space.get", { spaceId: id }, { quiet: true }).then(remember, () => remember(null));
+      }
     }).catch(() => {
       if (current) setSpaceListStatus("error");
     });
-    return () => { current = false; };
-  }, [connection, creatingSpace, rpc, spaceListRequest]);
-
-  useEffect(() => {
-    if (!activeSpaceId || connection !== "online") return;
-    let current = true;
-    void rpc<SpaceSnapshot & SpaceProjectIndex>("space.get", { spaceId: activeSpaceId }).then((snapshot) => {
-      if (!current) return;
-      const { projects } = snapshot;
-      const defaultProjectId = snapshot.defaultProjectId ?? projects?.[0]?.id;
-      setSpaceProjectIndex((index) => ({ ...index, [activeSpaceId]: { projects, defaultProjectId } }));
-    }).catch(() => {});
-    return () => { current = false; };
-  }, [activeSpaceId, connection, rpc, spaceListRequest, spaceProjectId]);
+    return () => {
+      current = false;
+      projectIndexReads.current.clear();
+    };
+  }, [connection, creatingSpace, rememberSpaceProjects, rpc, spaceListRequest]);
 
   useLayoutEffect(() => {
     if (activeSpace && !spaceId) setSpaceId(activeSpace.id);
@@ -622,15 +632,30 @@ export function MainWindow() {
   }
 
   function openSpace(id: string, projectId?: string, todoId?: string) {
-    if (view === "spaces" && activeSpaceId === id && spaceProjectId === projectId && todoId === undefined) return;
+    const targetProject = projectId ?? spaceProjectIndex[id]?.defaultProjectId;
+    if (view === "spaces" && activeSpaceId === id && spaceBookmarkProjectId === targetProject && todoId === undefined) {
+      setSpaceManagement(undefined);
+      return;
+    }
     if (!navigate("spaces")) return;
     spaceDraft.current = false;
     setSpaceId(id);
     setSpaceProjectId(projectId);
+    setSpaceManagement(undefined);
     if (todoId !== undefined) {
-      const key = spaceBookmarkKey(id, projectId ?? spaceProjectIndex[id]?.defaultProjectId ?? undefined);
+      const key = spaceBookmarkKey(id, targetProject);
       setSpaceTodoBookmarks((current) => ({ ...current, [key]: todoId }));
     }
+  }
+
+  function openSpaceManagement(id: string) {
+    if (view !== "spaces" || activeSpaceId !== id) {
+      if (!navigate("spaces")) return;
+      spaceDraft.current = false;
+      setSpaceId(id);
+      setSpaceProjectId(undefined);
+    }
+    setSpaceManagement("members");
   }
 
   function openCapturedSpaceTodo(target: AgentaSharedTodoTarget) {
@@ -915,11 +940,12 @@ export function MainWindow() {
           }}
           spaces={spaces}
           spaceProjects={Object.fromEntries(Object.entries(spaceProjectIndex).map(([id, entry]) =>
-            [id, entry.projects?.filter((project) => !project.archived) ?? []]))}
+            [id, entry && (entry.projects?.filter((project) => !project.archived) ?? [{ name: t("共享待办") }])]))}
           activeSpaceId={activeSpaceId}
-          activeSpaceProjectId={spaceProjectId}
+          activeSpaceProjectId={spaceBookmarkProjectId}
+          managingSpaceId={spaceManagement === "members" ? activeSpaceId : undefined}
           spaceListStatus={spaceListStatus}
-          onSpace={(id) => openSpace(id)}
+          onManageSpace={openSpaceManagement}
           onSpaceProject={openSpace}
           onJoinSpace={(trigger) => {
             if (!canLeaveSpace()) return;
@@ -976,7 +1002,9 @@ export function MainWindow() {
         {view === "inbox" ? <InboxView onOpenTodo={openCreatedTodo} /> : null}
         {view === "spaces" ? <SpacesView key={activeSpaceId ?? spaceId}
           summary={activeSpace || undefined} listStatus={spaceListStatus} spaceId={spaceId}
-          {...{ projectId: spaceProjectId, onSelectProject: openSpace }}
+          projectId={spaceProjectId} onSelectProject={openSpace}
+          management={spaceManagement} onManagementChange={setSpaceManagement}
+          onSpaceSnapshot={rememberSpaceProjects}
           todoId={spaceTodoId}
           onSelectTodo={selectSpaceTodo}
           resultDraftForRun={spaceResultDraft}

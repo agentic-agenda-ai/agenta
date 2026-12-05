@@ -20,9 +20,14 @@ const runStages = { queued: "排队中", running: "运行中", in_review: "待�
 
 type Mutation = (method: string, params: object, onSuccess?: () => void) => void;
 
+export type SpaceManagementSection = "members" | "agents" | "groups" | "project";
+
 type SpaceBoardNavigation = {
   projectId?: string;
   onSelectProject?: (spaceId: string, projectId: string) => void;
+  management?: SpaceManagementSection;
+  onManagementChange: (section?: SpaceManagementSection) => void;
+  onSpaceSnapshot: (spaceId: string, snapshot: SpaceSnapshot | null) => void;
   todoId: string;
   onSelectTodo: (spaceId: string, todoId: string) => void;
   onDraftChange: (dirty: boolean) => void;
@@ -159,9 +164,8 @@ export function SpacesView({ summary, listStatus, spaceId, ...navigation }: {
   );
 }
 
-type ManagementSection = "members" | "agents" | "groups" | "project";
-
-function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject, onSelectTodo, onDraftChange, onOpenSession, resultDraftForRun }: {
+function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject, onSelectTodo,
+  management, onManagementChange: setManagement, onSpaceSnapshot, onDraftChange, onOpenSession, resultDraftForRun }: {
   spaceId: string;
   name: string;
   online: boolean;
@@ -172,7 +176,6 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   const [needsRefresh, setNeedsRefresh] = useState(false);
   const [actionError, setActionError] = useState("");
   const [accessLost, setAccessLost] = useState(false);
-  const [management, setManagement] = useState<ManagementSection>();
   const [stage, setStage] = useState<SpaceTodo["status"] | "">("");
   const [search, setSearch] = useState("");
   const [creating, setCreating] = useState(false);
@@ -250,7 +253,10 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   function selectProject(id: string) {
     if (id !== activeProjectId) focusProject.current = true;
     if (onSelectProject) onSelectProject(spaceId, id);
-    else setLocalProjectId(id);
+    else {
+      setManagement(undefined);
+      setLocalProjectId(id);
+    }
   }
 
   function openRelatedTodo(id: string) {
@@ -283,7 +289,6 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     setCreating(false);
     setParentId(undefined);
     setCreatingProject(false);
-    setManagement(undefined);
     setStage("");
     setSearch("");
     setInvitation(undefined);
@@ -320,19 +325,23 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     setNeedsRefresh(false);
     setAccessLost(false);
     setSpace(snapshot);
+    onSpaceSnapshot(spaceId, snapshot);
     const version = snapshot.todos.find((item) => item.id === todo?.id)?.version;
     setStaleDraft(!discardDraft && dirty.current && !!todo && !creating && version !== todo.version);
   }
 
   function handleFailure(error: unknown) {
     const message = error instanceof Error ? error.message : "请刷新空间后重试。";
-    if (message === "协作空间成员权限已失效，请向空间所有者索取新邀请。") setAccessLost(true);
+    if (message === "协作空间成员权限已失效，请向空间所有者索取新邀请。") {
+      setAccessLost(true);
+      onSpaceSnapshot(spaceId, null);
+    }
     setActionError(message);
     setNeedsRefresh(true);
   }
 
   const shouldSync = useEffectEvent((initial: boolean) =>
-    !operation.current && !management && (initial || (!needsRefresh && !staleDraft && !creating))
+    !operation.current && (initial || (!management && !needsRefresh && !staleDraft && !creating))
   );
   const applySyncedSnapshot = useEffectEvent((snapshot: SpaceSnapshot) => applySnapshot(snapshot));
 
@@ -364,9 +373,13 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     };
   }, [rpc, spaceId, projectId, online]);
 
+  const hasManagementPanel = Boolean(space && !projectUnavailable && !accessLost);
   useEffect(() => {
-    if (management) managementPanel.current?.querySelector(`[data-section="${management}"]`)?.scrollIntoView({ block: "start" });
-  }, [management]);
+    if (!management || !hasManagementPanel) return;
+    const section = managementPanel.current?.querySelector(`[data-section="${management}"]`);
+    section?.scrollIntoView({ block: "start" });
+    if (management === "members") section?.querySelector("h2")?.focus({ preventScroll: true });
+  }, [management, hasManagementPanel]);
 
   async function read(discardDraft = false) {
     const snapshot = await rpc<SpaceSnapshot>("space.get", { spaceId });
@@ -441,8 +454,10 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     <>
       <header className="space-header">
         <div className="space-heading">
-          <span className="settings-row-meta">{t("协作空间")}</span>
-          <h1 ref={projectHeading} tabIndex={-1}>{project && !projectUnavailable && !accessLost ? `${name} / ${project.name}` : name}</h1>
+          <span className="settings-row-meta">{t(management === "members" ? "成员与设置" : "协作空间")}</span>
+          <h1 ref={projectHeading} tabIndex={-1}>
+            {project && !projectUnavailable && !accessLost && management !== "members" ? `${name} / ${project.name}` : name}
+          </h1>
           {archived && !accessLost ? <span className="settings-row-meta">{t("已归档")}</span> : null}
         </div>
         <div className="space-actions">
@@ -646,7 +661,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                 <ProjectSettings key={`${project.id}:${project.name}:${project.reviewPolicy}:${project.archived}`} project={project} canArchive={project.id !== defaultProjectId} mutate={mutate} />
               ) : null}
               <section className="space-fields" data-section="members">
-                <h2>{t("成员")}</h2>
+                <h2 tabIndex={-1}>{t("成员")}</h2>
                 {project ? <p className="settings-row-meta">{t("加入「{0}」后可查看空间内的所有项目。", name)}</p> : null}
                 {space.role === "owner" ? <NameForm label="成员显示名" action="邀请并复制链接"
                   onCreate={(name, reset) => invite("space.invite", { name }, reset)} /> : null}
@@ -779,7 +794,7 @@ function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, d
   hasDraft: boolean;
   onDraft: () => void;
   onDiscard: () => void;
-  onManage: (section: ManagementSection) => void;
+  onManage: (section: SpaceManagementSection) => void;
   mutate: Mutation;
 }) {
   const formId = useId();
@@ -811,7 +826,7 @@ function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, d
     : group && !onlineAgents.length ? "所选小组的 Agent 均离线。"
     : !group && !readyGroups.length ? "暂无含在线 Agent 的小组。"
     : undefined;
-  const manageDispatch: ManagementSection = !activeAgents.length || (groupAgents.length > 0 && !onlineAgents.length)
+  const manageDispatch: SpaceManagementSection = !activeAgents.length || (groupAgents.length > 0 && !onlineAgents.length)
     || project ? "agents" : "groups";
   const assignee = space.members.find((member) => member.id === todo.assigneeId);
   const inactiveAssignee = Boolean(assigneeId && assigneeId !== todo.assigneeId &&
