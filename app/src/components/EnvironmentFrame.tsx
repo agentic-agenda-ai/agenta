@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { flushConversationDrafts } from "../lib/conversation-drafts";
 import { t } from "../lib/i18n";
 import { useApp } from "../state";
@@ -16,7 +16,11 @@ const connectionErrors: Record<string, string> = {
   switchBusy: "已有连接切换正在进行。",
 };
 
-export function EnvironmentFrame({ children, capture }: { children: ReactNode; capture: boolean }) {
+export function EnvironmentFrame({ children, capture = false, toolbar }: {
+  children: ReactNode;
+  capture?: boolean;
+  toolbar?: { quickCapture: ReactNode; inert: boolean };
+}) {
   const { connection, loading } = useApp();
   const [remote, setRemote] = useState<AgentaRemoteStatus | null>(null);
   const [editing, setEditing] = useState(false);
@@ -24,8 +28,10 @@ export function EnvironmentFrame({ children, capture }: { children: ReactNode; c
   const [port, setPort] = useState("4719");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const settingsButton = useRef<HTMLButtonElement>(null);
   const formId = useId();
   const bridge = window.agenta;
+  const canSwitch = bridge?.switchEnvironment !== undefined;
   const isRemote = Boolean(bridge?.remoteId);
 
   useEffect(() => {
@@ -47,7 +53,7 @@ export function EnvironmentFrame({ children, capture }: { children: ReactNode; c
 
   useEffect(() => bridge?.onFlushDrafts?.(flushConversationDrafts), [bridge]);
 
-  if (!bridge?.switchEnvironment || (capture && !isRemote)) return children;
+  if (capture ? !isRemote : !canSwitch && !toolbar) return children;
 
   async function switchTo(target: AgentaSshTarget | null) {
     if (busy || !bridge) return;
@@ -74,20 +80,25 @@ export function EnvironmentFrame({ children, capture }: { children: ReactNode; c
 
   return (
     <div className="environment-frame">
-      <div className={`environment-bar${capture ? " capture-environment-bar" : ""}`}>
-        <span className="environment-status" data-connection={connection} role="status">
-          <strong>{isRemote ? t("SSH 远端") : t("本机")}</strong>
-          {remote && <span title={remote.host}>{remote.host} · {remote.port}</span>}
-          {remoteMessage && <span>{remoteMessage}</span>}
-        </span>
-        {isRemote && connection !== "online" && remote?.phase !== "connecting" && (
+      <div className={`environment-bar${capture ? " capture-environment-bar" : canSwitch ? " desktop-environment-bar" : ""}`}
+        inert={toolbar?.inert || editing}>
+        {!capture && <span className="brand">Agenta</span>}
+        {canSwitch && (
+          <span className="environment-status" data-connection={connection} role="status">
+            <strong>{isRemote ? t("SSH 远端") : t("本机")}</strong>
+            {remote && <span className="environment-host" title={remote.host}>{remote.host} · {remote.port}</span>}
+            {remoteMessage && <span>{remoteMessage}</span>}
+          </span>
+        )}
+        {canSwitch && isRemote && connection !== "online" && remote?.phase !== "connecting" && (
           <button className="ghost-button" disabled={busy} onClick={() => void bridge.retryEnvironment()}>{t("立即重试")}</button>
         )}
-        {!capture && (
+        {toolbar?.quickCapture}
+        {canSwitch && !capture && (
           <>
             {error && !editing && <span className="environment-error" role="alert">{t(error)}</span>}
             {isRemote && <button className="ghost-button" disabled={busy} onClick={() => void switchTo(null)}>{t("返回本机")}</button>}
-            <button className="ghost-button" disabled={busy} onClick={() => {
+            <button ref={settingsButton} className="ghost-button" disabled={busy} onClick={() => {
               setHost(remote?.host ?? "");
               setPort(String(remote?.port ?? 4719));
               setError("");
@@ -96,9 +107,10 @@ export function EnvironmentFrame({ children, capture }: { children: ReactNode; c
           </>
         )}
       </div>
-      <div className="environment-content" inert={busy}>{children}</div>
+      <div className="environment-content" inert={editing || busy}>{children}</div>
       {editing && (
-        <Modal title={t("连接 SSH 远端")} onClose={() => { if (!busy) setEditing(false); }} width={460} footer={
+        <Modal title={t("连接 SSH 远端")} onClose={() => { if (!busy) setEditing(false); }} width={460}
+          initialFocus="input[name=host]" returnFocus={settingsButton} footer={
           <button type="submit" form={formId} className="primary-button" disabled={busy}>
             {t(busy ? "正在连接…" : "连接")}
           </button>
@@ -109,8 +121,8 @@ export function EnvironmentFrame({ children, capture }: { children: ReactNode; c
           }}>
             <label>
               <span className="field-label">{t("SSH 别名或 user@host")}</span>
-              <input className="text-input" value={host} onChange={(event) => setHost(event.target.value)}
-                required autoFocus disabled={busy} spellCheck={false} autoComplete="off" />
+              <input className="text-input" name="host" value={host} onChange={(event) => setHost(event.target.value)}
+                required disabled={busy} spellCheck={false} autoComplete="off" />
             </label>
             <label>
               <span className="field-label">{t("远端 agentad 端口")}</span>

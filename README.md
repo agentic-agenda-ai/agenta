@@ -1,264 +1,142 @@
 # Agenta
 
-Agenta 是一个 Mac 桌面端的 **Agentic Agenda**：把 Todo 管理和多 Agent 编排放在同一个界面里。它不是一个聊天窗口加一个任务列表，而是把「这件事要不要做、交给谁做、做到哪一步、什么时候需要我」串成一条可追踪的链路。
+Agenta 是一款面向个人和团队的 macOS 待办应用（Agentic Agenda）。把灵感、收件箱消息或一段对话变成 Todo，自己推进，也可以交给 Agent。进度、审批、代码变更和交付结果都跟着原 Todo。用内置的 Fake 运行时即可试用，无需模型账号。
 
-设计依据：[`docs/design/agenta_design_v3.md`](docs/design/agenta_design_v3.md)（v3，2026-11-30 确认版）。
+[从源码试用](#从源码启动) · [参与贡献](#参与贡献)
 
-## 当前进度
+## 个人空间与协作空间
 
-| 里程碑 | 状态 | 说明 |
-|---|---|---|
-| **M0 技术验证** | 基本完成 | Codex app-server 已打通（流式输出、审批、打断、worktree、事件回放）；DSH 通过 ACP 打通（流式输出、审批、打断、会话恢复能力已探测）；Antigravity 已接 ACP 桥接位，但官方 App 未暴露 ACP 入口；飞书 / GitHub 来源适配器已接入，缺 CLI 时优雅降级。能力矩阵见 [`docs/m0-capability-matrix.md`](docs/m0-capability-matrix.md)。 |
-| **M1 端到端骨架** | 可演示 | 首次启动配置 → 和默认 Agent 对话 → 建 Todo → Codex 在 worktree 里改文件 → 界面实时看到事件 → 标记完成。 |
-| **M2 Todo 可日用** | 完成（可转用） | 收件箱 / 需要我 / 今天、四象限 / 看板、⌥Space 快速录入、workspace / worktree、diff 审阅 + 本地合并 / GitHub PR、菜单栏计数 + 通知、飞书 Bot / GitHub 来源、未归档会话升级成 Todo、SQLite 持久化、daemon 重启后的原生会话恢复。 |
-| **★ 切换到 Agenta 开发 Agenta** | 达到入口 | 设计 §5 的 ①②③ 已实测；④「连续一周日常使用」只能靠真实使用积累，见下方出口检查。 |
-| **后台工作流（M3 前置）** | 已实现本地调度 | 设置中的定时任务按日或周创建 Todo，已有 Todo 支持定时跟进。守护进程处理来源去重、截止提醒、稍后回流和空闲会话回收。见 [ADR 0006](docs/adr/0006-always-on-workflows.md)。 |
-| **M3 小组协作** | 已实现本地部分 | Agent 通过本机 MCP 工具自己安排跟进、把结论写进 Todo / 小组 / Agent 记忆，需要外部写入时发起持久化批准，由守护进程执行并把结果送回原会话。组长可以把任务委派给组内成员、查看进展、补充说明并验收，子 Todo 出现在同一列表里。见 [ADR 0006](docs/adr/0006-always-on-workflows.md)。 |
-| **M4 PR 回流** | 已实现本地部分 | PR 记在 Todo 上，CI 失败、review 要求修改、合并和关闭会回到原会话；不需要动作的变化只更新记录。见 [ADR 0006](docs/adr/0006-always-on-workflows.md)。 |
-| **M5 发件箱** | 已实现飞书回复、GitHub 评论与桌面通知 | 批准后先写投递记录，再发送；幂等键防重复，租约过期报「结果未知」不重试。桌面通知受安静时段约束，窗口结束时合并成一条摘要。见 [ADR 0006](docs/adr/0006-always-on-workflows.md)。 |
-| **M6 Agent 建 Todo** | 已实现 | Agent 用 `create_todo` 把发现的事记成新 Todo，继承当前 Todo 的组和工作区，来源可回溯到父 Todo 与会话；不会自动开始，每个父 Todo 最多 5 个。 |
-| **M6 周回顾** | 已实现 | 每周一 9 点，守护进程把上一周完成、阻塞、合并的 PR、外发和报错的定时任务算成事实，建一个 Todo 并自己开一段对话写结论。事实由代码计算，Agent 只负责解读。设置里可关闭。 |
-| **M7** | 后续里程碑 | 多机、更多来源。 |
+- 在**个人空间**，用项目组织 Todo，用执行目录指定 Agent 在哪里工作。不同项目可以共用一个 Git 仓库，各自设置默认 Agent 小组。用 `⌥ Space` 随手录入，再从「今日」「需要我」或看板回到手上的事。
+- 在**协作空间**，同事通过邀请加入，在共享项目里新建 Todo、指定负责人、提交结果并验收。项目可以授权成员自己的 Agent。执行者在自己的设备确认开工和回传，成员在原 Todo 上验收或退回。把个人 Todo 发布为共享副本时，可以选定要分享的内容。
 
-当前版本是 **0.1.0 walking skeleton**，优先验证「控制面 / 执行节点分离 + 协议先行 + 假运行时开发」这条路线。
+## 一条 Todo 怎么推进
 
-### M2 出口检查（设计 §5）
+1. 记下目标和完成标准。计划开始时间、截止时间和前置 Todo 可以稍后在详情里补齐。
+2. 自己推进或交给 Agent。开工前选定执行小组和目录，Git 仓库里的会话可以在独立 worktree 运行。会话里可看计划、工具调用和审批，组长可以把工作委派成子 Todo。
+3. 在「需要我」里处理审批和待验收的交付。查看会话和改动后，可以带反馈退回或验收完成。归档个人 Todo 后仍可查阅交付记录。主仓库干净且处于基线分支时可以本地合并，也可以推送分支后创建 GitHub PR。
 
-| 条件 | 状态 | 证据 |
-|---|---|---|
-| ① 能并行 3 个以上 Todo，互不干扰 | 已验证 | 3 个 Todo 同时启动，各自拿到独立 worktree / 分支（`agenta/1-…`、`2-…`、`3-…`），各自审批、各自回到 `waiting_input`。 |
-| ② 能在 App 里审 diff 并合并 | 已验证 | Todo 详情「变更」可看 `git diff`、提交并本地合并；有 GitHub remote 时走 push / PR，缺 `gh` 时给 compare 链接。 |
-| ③ 重启 agentad 不丢状态、不重复执行 | 已验证 | 重启时把 `starting/running/waiting_approval` 标成 `interrupted` 并写一条说明；原生会话 id 保留，下一条消息用 `session/resume` / `thread/resume` 恢复，不重放初始 Todo prompt。DSH 跨进程恢复后仍记得 42；Codex 跨进程恢复后仍记得 43。 |
-| ④ 连续一周日常使用，没有阻塞性问题 | 进行中 | 只能靠真实使用积累；代码侧不再有已知阻塞项。 |
+## 后台运行
 
-结论：**现在可以开始用 Agenta 开发 Agenta**；第④条作为接下来一周的使用验收，不再挡开发。
+设备保持唤醒时，守护进程 `agentad` 可以按单次、每天或每周的日程创建 Todo、处理到期提醒和续跑跟进。关联的 GitHub PR 出现 CI 失败或要求修改等变化时，也可以唤醒原会话。关闭 macOS 主窗口后，Agenta 仍在菜单栏运行。休眠或守护进程停机期间的日程会在恢复后按调度规则处理。
 
-补充验证：飞书真实长连接已在沙箱外跑通，收到用户回复「没看消息，现在回复你」并进入收件箱（`eventCount=1`）。
+`agenta-mcp` 为支持 MCP 的运行时提供本地工具。Agent 可以记下结论、安排下一次跟进或请求批准。经批准的飞书回复和 GitHub PR 评论由守护进程排队投递，结果回到原会话。 [后台运行设计](docs/adr/0006-always-on-workflows.md)
 
-## 架构
+## 从源码启动
 
-```text
-┌─────────────────────────────┐
-│ Electron + React            │
-│  - 三栏主窗口                │
-│  - 快速录入窗口 (⌥Space)     │
-│  - 首次启动 L0               │
-└──────────────┬──────────────┘
-               │ WebSocket JSON-RPC
-               │ /rpc  /ws  /health
-┌──────────────▼──────────────┐
-│ agentad (Rust)              │
-│  - Todo / Inbox / Agent     │
-│  - Group / Membership       │
-│  - Router / Triage          │
-│  - Session 事件流            │
-│  - Source 事件 / 路由        │
-│  - SQLite Store             │
-└──────┬──────────────┬───────┘
-       │              │
-┌──────▼──────┐  ┌────▼──────────────┐
-│ worktree    │  │ runtime adapters   │
-│ (per task)  │  │ Codex app-server   │
-│             │  │ ACP (DSH / AG)     │
-│             │  │ Fake (offline)     │
-└─────────────┘  └───────────────────┘
-       │
-┌──────▼─────────────────────────────┐
-│ source adapters (subprocess)       │
-│ lark-cli event consume (per Bot)   │
-│ gh issue/pr poll (per repo)        │
-└────────────────────────────────────┘
-```
+准备 macOS 13 或更新版本，安装 Xcode 命令行工具（含 Git 和 C 编译器）、Rust 1.89 或更新版本，以及 Node.js 22.12 或更新版本（含 npm）。版本下限以当前锁定的依赖为准。
 
-关键约束：
-
-- **协议先行**：`crates/agenta-protocol` 是唯一的 wire contract；用 `ts-rs` 生成 TypeScript 类型到 `crates/agenta-protocol/bindings`，再同步到 `app/src/protocol`。
-- **控制面和执行面分离**：UI 只和 `agentad` 说话；Agent 进程、worktree、运行时配置都在节点侧。以后可以把 `agentad` 放到 Mac mini / GPU devbox。
-- **假运行时优先**：`fake` runtime 用脚本回放流式输出、计划、工具调用、审批，UI 和编排逻辑大部分时间不需要烧 token。
-- **技能并集、权限交集**：个人 skill ∪ 小组 skill ∪ membership extra skill；权限取交集，小组只能收紧。
-- **收件箱 vs Todo**：别人 @我 / issue / review 先进收件箱；「帮我做 X」直接成为 Todo 交给路由；「记一下 X」成为未安排、未分配的 Todo。
-
-## 目录
-
-```text
-crates/
-  agenta-protocol/   # wire types + ts-rs bindings
-  agenta-core/       # SQLite store, service, triage, seed
-  agenta-runtime/    # Codex app-server / fake / detect / manager
-  agenta-node/       # worktree + per-agent CODEX_HOME
-  agenta-source/     # lark-cli / gh subprocess source adapters
-  agenta-orch/       # Router / Watchdog seams
-  agentad/           # axum HTTP + WebSocket daemon
-app/
-  electron/          # main + preload, spawns agentad
-  src/               # React UI
-  src/protocol/      # generated TS bindings (copied)
-docs/
-  adr/               # architecture decisions
-  design/            # design v3 snapshot
-  m0-capability-matrix.md
-scripts/
-  smoke.sh           # fake-runtime end-to-end smoke
-```
-
-## 快速开始
-
-### 依赖
-
-- macOS（当前只在 macOS 上验证）
-- Rust 1.85+（edition 2024）
-- Node.js 20+
-- 可选：Codex CLI 已登录（`codex login`），用于真实 Agent；不装也能用 `fake` runtime 跑完整 UI
-- `jq`（只用于 `scripts/smoke.sh`）
-
-### 1. 构建 daemon 和 Agent 工具桥
+克隆或下载本仓库后，在仓库根目录构建并启动桌面版。
 
 ```bash
-cargo build -p agentad -p agenta-mcp
+cargo \
+  build \
+  --locked \
+  -p \
+  agentad \
+  -p \
+  agenta-mcp
+
+npm \
+  --prefix \
+  app \
+  ci
+
+env \
+  -u \
+  ELECTRON_RUN_AS_NODE \
+  ./scripts/dev.sh
 ```
 
-`agenta-mcp` 是 Agent 调用的本地 MCP 服务，`agentad` 会从自己旁边找这个二进制。没有它时其他功能照常，只是 Agent 不能自己安排跟进、写记忆或发起批准。
+启动脚本检查 `target/debug/agentad`，默认用 `.data/` 保存 Agenta 数据、用 `.probe/codex-home/` 作为 Codex 配置来源。已有 `AGENTA_HOME` 或 `CODEX_HOME` 设置会保留。Vite 使用 `127.0.0.1:5173`。Electron 会复用 `AGENTA_PORT`（默认 `4719`）上已有的本机守护进程，并从 `AGENTA_HOME` 读取令牌。要用独立的数据目录，请选空闲端口。
 
-### 2. 安装前端依赖
+首次配置选择 **Fake → Fake Smart**，工作目录可以留空。在「个人待办」新建一条 Todo，在「交给谁」选择「默认组」，然后点「创建并开始」。打开会话查看并批准模拟请求，再回到 Todo 标记完成。数据目录还没有 Todo 时，也可以在「设置 → 通用 → 本地数据」载入演示数据。
+
+也可以新建协作空间，在「共享待办」里为 Todo 填写完成标准，从「执行成员」添加本机 Fake Agent。指派后在本机确认开工和回传，再回到项目验收。
+
+### 接入真实运行时和外部服务
+
+| 接入 | 使用条件与能力 |
+| --- | --- |
+| Codex | 安装并登录 Codex CLI。启动 Agenta 时让 `CODEX_HOME` 指向 CLI 的登录配置目录，在首次配置或「设置 → Agent 库」里选择 Codex。Agenta 通过 app-server 运行会话，支持流式输出、审批和打断。 |
+| DeepSeek Harness（DSH） | 安装并配置本机 DSH，通过 ACP 探测后可用。可用 `AGENTA_DSH_BIN` 指定可执行文件。 |
+| Antigravity | 需要可用的 ACP 入口。可用 `AGENTA_ANTIGRAVITY_ACP_CMD` 指定本地桥接命令，接入能力以运行时探测结果为准。 |
+| 飞书 | 安装 `lark-cli`，在「设置 → Agent 库」为 Agent 绑定已授权的 Bot。可以接收消息并按绑定规则分拣，回复需要对应权限。 |
+| GitHub | 安装并登录 `gh`，在「设置 → 执行目录」添加带有 GitHub remote 的本地仓库。Agenta 可以轮询指派给你的 Issue、请求你审阅的 PR 和已关联 Todo 的 PR 状态。创建 PR 还需要 Git 推送权限。分支已推送时也可用比较链接手动建 PR。 |
+
+会话恢复取决于运行时提供的能力。Codex 使用原生线程 ID，ACP 按运行时声明的能力尝试恢复或加载会话。 [会话恢复设计](docs/adr/0005-provider-native-session-resume.md)
+
+### 浏览器开发预览
+
+从仓库根目录用一个终端启动独立的守护进程。等出现 `AGENTAD_READY`，再用另一个终端启动 Vite。
 
 ```bash
-cd app
-npm install
+AGENTA_HOME="$PWD/.probe/web" \
+  AGENTA_HOST=127.0.0.1 \
+  AGENTA_PORT=4720 \
+  ./target/debug/agentad
 ```
-
-### 3. 启动桌面 App
 
 ```bash
-./scripts/dev.sh
+VITE_AGENTAD_PORT=4720 \
+  VITE_AGENTAD_TOKEN="$(<"$PWD/.probe/web/auth.token")" \
+  npm \
+  --prefix \
+  app \
+  run \
+  dev:web
 ```
 
-`scripts/dev.sh` 会把 `AGENTA_HOME` 固定到仓库下的 `.data`、`CODEX_HOME` 固定到 `.probe/codex-home`，然后启动 Vite + Electron。这样不会误用 `~/.agenta` 里的另一份数据。
+打开 `http://127.0.0.1:5173/`。预览使用本机守护进程的令牌，守护进程重启后需重启 Vite 并刷新页面以使用新令牌。这里可检查 React 界面和 RPC 流程，原生窗口、全局快捷键、菜单栏和 SSH 切换请在 Electron 中检查。
 
-它等价于：
+### SSH 与跨设备协作
+
+- **桌面 SSH**。通过「连接设置」填写 SSH 别名或 `user@host`，以及远端 `agentad` 端口。远端需提前由 SSH 登录用户启动 `agentad`，使用默认数据目录 `~/.agenta` 并监听 `127.0.0.1`。本机 OpenSSH 需要已信任该主机，并能非交互登录、转发端口。仓库的 SSH 重连用例使用模拟传输，真实主机上的认证、转发和重连需在对应环境验证。 [SSH 重连用例](app/tests/ssh-reconnect.electron.cjs)
+- **协作空间的成员网页**。Hub 默认生成回环邀请，可以在同一设备用不同浏览器配置文件体验多身份。跨设备加入或接入 Agent 需要设置 `AGENTA_COLLABORATION_BASE`，并在专用 HTTPS 源上反向代理 `/spaces/`，普通 `/rpc` 和 `/ws` 留在 Hub 的回环接口。 [跨设备配置](docs/adr/0007-todo-collaboration.md#access-from-another-device)
+
+## 仓库导览
+
+Electron + React 提供桌面界面。Rust 守护进程 `agentad` 通过本机 JSON-RPC 与界面通信，将 Todo、会话事件和调度记录写入 SQLite。运行时进程和工作树在执行侧管理。
+
+| 路径 | 职责 |
+| --- | --- |
+| [`app/src`](app/src) · [`app/electron`](app/electron) | React 界面、Electron 主进程与 preload |
+| [`crates/agentad`](crates/agentad) · [`crates/agenta-core`](crates/agenta-core) | RPC、调度、协作 Hub、SQLite 与业务逻辑 |
+| [`crates/agenta-runtime`](crates/agenta-runtime) · [`crates/agenta-node`](crates/agenta-node) | 运行时适配、Git worktree 与运行时目录 |
+| [`crates/agenta-source`](crates/agenta-source) · [`crates/agenta-mcp`](crates/agenta-mcp) · [`crates/agenta-orch`](crates/agenta-orch) | 消息来源、Agent 工具桥、路由与看门狗 |
+| [`crates/agenta-protocol`](crates/agenta-protocol) · [`app/src/protocol`](app/src/protocol) | Rust 协议类型及生成的 TypeScript 绑定 |
+| [`scripts`](scripts) · [`app/tests`](app/tests) | 冒烟脚本、前端单测与 Electron 回归用例 |
+
+[个人与协作空间设计](docs/design/personal-and-collaboration-spaces.md) · [Todo 生命周期](docs/design/todo-lifecycle.md) · [架构决策](docs/adr)
+
+## 参与贡献
+
+欢迎提交 GitHub Issue 或 PR。报问题时请带上系统版本、运行时、复现步骤和预期结果。修复或新增能力时，请在 PR 里说明验证了哪些流程。 [仓库开发约定](AGENTS.md)
+
+安装前端依赖并构建 `agentad` 和 `agenta-mcp` 后，在仓库根目录运行检查。两个 shell 冒烟脚本需要 `curl` 和 `jq`，后台冒烟脚本使用 Python 3。
 
 ```bash
-AGENTA_HOME="$PWD/.data" CODEX_HOME="$PWD/.probe/codex-home" npm --prefix app run dev
-```
+cargo \
+  test \
+  --workspace \
+  --locked
 
-`npm run dev` 会：
+npm \
+  --prefix \
+  app \
+  run \
+  build
 
-1. 启动 Vite（`127.0.0.1:5173`）；
-2. 启动 Electron；
-3. Electron 优先复用 `127.0.0.1:4719` 上已有的 `agentad`，否则从 `target/debug/agentad` 启动一个；
-4. 打开主窗口。首次启动会显示 L0 onboarding。
+node \
+  --experimental-strip-types \
+  --test \
+  app/tests/*.test.mjs \
+  app/tests/*.test.cjs
 
-如果 daemon 不在默认路径：
-
-```bash
-AGENTA_AGENTAD_BIN=/absolute/path/to/agentad npm run dev
-```
-
-### 只跑浏览器 UI（开发 UI 时更快）
-
-```bash
-# 终端 1
-AGENTA_HOME="$PWD/.data" CODEX_HOME="$PWD/.probe/codex-home" cargo run -p agentad
-
-# 终端 2
-cd app
-npm run dev:web
-# 打开 http://127.0.0.1:5173/
-```
-
-如果 daemon 不在 4719，可以用 URL 参数指定端口：
-
-```text
-http://127.0.0.1:5173/?port=4720
-```
-
-### 演示数据
-
-在「设置 → 本地数据 → 灌入演示数据」点一下，或：
-
-```bash
-curl -s -X POST http://127.0.0.1:4719/rpc \
-  -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"app.seedDemo","params":{}}'
-```
-
-演示数据只在当前没有任何 Todo 时生效。
-
-## 验证
-
-```bash
-# Rust
-cargo test --workspace
-
-# TypeScript + 生产构建
-cd app
-npm run build
-
-# fake runtime 端到端（会自己起一个临时 daemon）
 ./scripts/smoke.sh
-
-# 来源适配器端到端（用假 lark-cli，不碰真实租户）
 ./scripts/source-smoke.sh
+
+python3 \
+  scripts/always-on-smoke.py
 ```
 
-`scripts/smoke.sh` 覆盖：onboarding → 建 Todo → 启动 fake session → 收到审批 → 批准 → 收到工具结果和最终回复 → 状态回到 `waiting_input`。
-
-`scripts/source-smoke.sh` 覆盖：绑定 Bot → 收到 NDJSON 消息 → 收件箱 → 回复 → 切到 self 路由 → 直接建 Todo → 解绑后子进程退出、来源消失。
-
-### 变更审阅与合并
-
-打开一个绑定了 git 仓库的会话，切到 Todo 详情的「变更」：
-
-- 看 `git diff HEAD` 和未跟踪文件；
-- 没有 GitHub remote 时，点「合并到 main」会先把 worktree 的改动提交成 `Agenta: <todo>`，再合并到仓库基线分支；
-- 有 GitHub remote 时，按钮变成「创建 PR」：提交、push，再用 `gh pr create` 建 PR；Todo 来自 GitHub issue 时会自动加 `Fixes #N`；
-- 没装 `gh` 时只 push，并给出 compare 链接（`mode: manual`），由你手动建 PR；
-- 主仓库必须干净且停在基线分支，否则会拒绝本地合并；
-- 合并失败会自动 `git merge --abort`，不会留下半合并状态。
-
-非 git 工作区或 scratch 会话没有这个入口。
-
-## 环境变量
-
-| 变量 | 作用 |
-|---|---|
-| `AGENTA_HOME` | agentad 数据目录，默认 `~/.agenta` |
-| `AGENTA_PORT` | agentad 端口，默认 `4719` |
-| `AGENTA_HOST` | agentad 监听地址，默认 `127.0.0.1` |
-| `AGENTA_AGENTAD_BIN` | Electron 启动 daemon 的二进制路径 |
-| `AGENTA_MCP_BIN` | Agent 工具桥的路径，默认找 `agentad` 旁边的 `agenta-mcp` |
-| `AGENTA_DEV_URL` | Electron 开发时加载的 Vite URL |
-| `VITE_AGENTAD_PORT` | 浏览器 UI 连接 daemon 的端口 |
-| `AGENTA_CODEX_BIN` | Codex CLI 路径，默认 `codex` |
-| `AGENTA_LARK_CLI` | `lark-cli` 路径，默认从 `PATH` 查找 |
-| `AGENTA_DSH_BIN` | DSH CLI 路径，默认使用 App 内置 runtime |
-| `AGENTA_ANTIGRAVITY_ACP_CMD` | Antigravity 本地 ACP bridge 命令 |
-| `CODEX_HOME` | 共享的 Codex 登录配置来源；agentad 会为每个 Agent 准备独立目录并软链凭证 |
-
-## 已知限制
-
-- Antigravity 官方 App 没有 ACP 入口；需要设置 `AGENTA_ANTIGRAVITY_ACP_CMD` 指向本地 bridge 才会启用，否则 UI 会显示「待接入」。
-- DSH 的 ACP 适配器已可用；它会在 `<AGENTA_HOME>/runtimes/dsh-home` 准备独立 `DSH_HOME`，不会改写 `~/.dsh`。
-- Codex 的 `thread/resume` 已接入并持久化 thread id；本机已完成跨重启验证（恢复后仍记得 43），并带 `thread/unarchive` 重试。
-- ACP 恢复按 agent 声明的能力选择 `session/resume` 或 `session/load`；`session/load` 会重放历史，Agenta 会丢弃重放事件，避免时间线重复。没有声明恢复能力的 agent 会新建会话并给出提示。
-- Antigravity 的 ACP 探测按 T3 Code 的要求检查 `loadSession` / `sessionCapabilities.resume` / `auth.logout` / `authMethods`；官方 App 仍没有 ACP 入口。
-- 没装 `gh` 时不会自动建 PR，只 push 并给出 compare 链接；GitHub 来源也会显示为未启用。
-- 飞书长连接依赖 `lark-cli event consume`；已在沙箱外实测收到真实用户消息并进入收件箱。如果系统权限阻止 `~/.lark-cli/events`（例如 agentad 跑在沙箱里），来源卡片会显示「连接断开，5 秒后重连」，不会假装已收到消息。
-- 没有远程节点；来源适配器目前只跑在本机。
-- 审批目前是「命令 / 文件修改」两类；Codex 的表单请求会自动跳过。
-- 前端没有组件测试；目前靠 `tsc`、构建、Playwright 手动脚本和 Rust 单测。
-
-## 下一步
-
-1. **用 Agenta 开发 Agenta**：把接下来的真实开发任务直接建在 Agenta 里，用 3 个以上并行 Todo 跑一周，验收 M2 出口条件 ④。
-2. 仓库已迁到 `~/Documents/agenta`，并已推送到私有仓 `agentic-agenda-ai/agenta`；后续提交以那里为主。
-3. M3：Agent 与小组的完整编排（成员技能并集、权限交集、交接与看板）。
-2. 飞书交互卡片与审批回调；GitHub webhook / GitHub App。
-3. 多机执行节点与来源适配器下发。
-4. 周回顾和更完整的编排策略。
-
-## 设计文档
-
-- 设计 v3 快照：[`docs/design/agenta_design_v3.md`](docs/design/agenta_design_v3.md)
-- ADR：[`docs/adr/`](docs/adr/)
-- M0 能力矩阵：[`docs/m0-capability-matrix.md`](docs/m0-capability-matrix.md)
-- M1 演示步骤：[`docs/m1-demo.md`](docs/m1-demo.md)
+冒烟脚本使用临时数据目录，分别检查 Fake Todo 与审批、模拟飞书消息路由，以及后台调度、重启恢复和 MCP 工具。原生界面与协作流程可用 Electron 回归用例检查。真实接入的验证使用相应的运行时和已授权服务。 [协作回归运行步骤](docs/adr/0007-todo-collaboration.md#verification)

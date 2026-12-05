@@ -134,6 +134,18 @@ const draft = "A private unsent draft";
 const attachment = "private-a.png";
 const queueText = "queue updated while disconnected";
 
+async function assertSingleToolbar(window) {
+  await waitFor(window, "main window toolbar", 'document.querySelector(".titlebar-capture")');
+  assert.deepEqual(await page(window, () => {
+    const toolbar = document.querySelector(".environment-bar");
+    const content = document.querySelector(".app-main");
+    return {
+      captureInToolbar: Boolean(toolbar.querySelector(".titlebar-capture")),
+      contentBelowToolbar: toolbar.getBoundingClientRect().bottom === content.getBoundingClientRect().top,
+    };
+  }), { captureInToolbar: true, contentBelowToolbar: true });
+}
+
 async function nextWindow(action) {
   const created = once(app, "browser-window-created");
   await action();
@@ -212,8 +224,10 @@ async function scenario() {
   process.env.AGENTA_PORT = String(local.port);
   const localWindow = await nextWindow(() => require("../electron/main.cjs"));
   await waitFor(localWindow, "local connection settings", online);
+  await assertSingleToolbar(localWindow);
   let window = await switchRemote(localWindow, a, "fixture-a");
   await waitFor(window, "A online", online);
+  await assertSingleToolbar(window);
   assert.equal(await page(window, () => window.agenta.remoteId), identity);
   await page(window, (id) => window.agenta.openStandaloneSessions(id), session.id);
   await waitFor(window, "existing A conversation", `${editor} && !${editor}.disabled && document.body.innerText.includes("收到：A history marker")`);
@@ -268,7 +282,7 @@ async function scenario() {
   window.reload();
   await loaded;
   await waitFor(window, "same A view after reload", `${online} && ${draftVisible} && document.body.innerText.includes("收到：A history marker")`);
-  const capture = await nextWindow(() => page(window, () => window.agenta.toggleCapture()));
+  const capture = await nextWindow(() => page(window, () => document.querySelector(".environment-bar .titlebar-capture").click()));
   await waitFor(capture, "capture in A partition", online);
   assert.equal(capture.webContents.session, window.webContents.session);
   assert.equal(await page(capture, () => window.agenta.remoteId), identity);

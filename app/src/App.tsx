@@ -15,19 +15,18 @@ function AppContent() {
   const theme = bootstrap?.settings.theme;
   useEffect(() => applyLegacyTheme(theme), [theme]);
 
-  if (loading) return <Splash />;
-  if (error && !bootstrap) return <Splash error={error} />;
-  if (!bootstrap) return <Splash error={connection === "offline" ? t("agentad 未连接") : null} />;
+  if (loading || !bootstrap) {
+    const message = loading ? null : error ?? (connection === "offline" ? t("agentad 未连接") : null);
+    return <EnvironmentFrame capture={standalone}><Splash error={message} /></EnvironmentFrame>;
+  }
 
-  if (standalone) {
-    return (
-      <>
-        {bootstrap.settings.onboarded ? (
-          <div className="capture-root">
-            <QuickCapture standalone />
-          </div>
-        ) : (
-          <div className="capture-root">
+  if (!standalone && bootstrap.settings.onboarded) return <MainWindow />;
+
+  return (
+    <EnvironmentFrame capture={standalone}>
+      {standalone ? (
+        <div className="capture-root">
+          {bootstrap.settings.onboarded ? <QuickCapture standalone /> : (
             <div className="capture-panel" style={{ padding: 20, lineHeight: 1.7 }}>
               {t("先完成 onboarding，再使用快速录入。")}
               <div style={{ marginTop: 12 }}>
@@ -36,29 +35,19 @@ function AppContent() {
                 </button>
               </div>
             </div>
-          </div>
-        )}
-        <Toasts />
-      </>
-    );
-  }
-
-  return (
-    <>
-      {bootstrap.settings.onboarded ? <MainWindow /> : <Onboarding />}
+          )}
+        </div>
+      ) : <Onboarding />}
       <Toasts />
-    </>
+    </EnvironmentFrame>
   );
 }
 
 export default function App() {
   usePreferences();
-  const capture = new URLSearchParams(window.location.search).get("capture") === "1";
   return (
     <AppProvider>
-      <EnvironmentFrame capture={capture}>
-        <AppContent />
-      </EnvironmentFrame>
+      <AppContent />
       <ActionTooltips />
     </AppProvider>
   );

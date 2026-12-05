@@ -141,30 +141,6 @@ select {
   background: transparent;
 }
 
-.app {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-}
-
-.titlebar {
-  height: 46px;
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 0 14px 0 84px;
-  background: var(--panel-2);
-  border-bottom: 1px solid var(--border);
-  -webkit-app-region: drag;
-}
-
-
-.titlebar button {
-  -webkit-app-region: no-drag;
-}
-
 .brand {
   color: var(--text);
   font-size: 1.04rem;
@@ -4932,16 +4908,25 @@ label.field-label {
   align-items: center;
   gap: 10px;
   min-height: 42px;
-  padding: 4px 14px 4px 84px;
+  padding: 4px 14px;
   background: var(--panel-2);
   border-bottom: 1px solid var(--border);
   -webkit-app-region: drag;
 }
 
-.environment-bar button { -webkit-app-region: no-drag; }
-.capture-environment-bar { padding-left: 14px; min-height: 36px; }
-.environment-content { flex: 1; min-height: 0; }
-.environment-content .titlebar { padding-left: 14px; }
+.environment-bar button {
+  flex: none;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+.desktop-environment-bar { padding-left: 84px; }
+.capture-environment-bar { min-height: 36px; }
+.environment-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 
 .environment-status {
   display: flex;
@@ -4958,6 +4943,9 @@ label.field-label {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.environment-status strong { white-space: nowrap; }
+.environment-host { flex-shrink: 2; }
 
 .environment-status[data-connection="offline"] strong,
 .environment-error { color: var(--text-danger); }

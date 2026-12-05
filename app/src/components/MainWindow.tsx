@@ -11,6 +11,7 @@ import { todoAttention, todoNextSteps } from "../lib/todoLifecycle";
 import { conversationRunningLabel } from "../lib/conversationRecovery";
 import { sortTodos, todayTodos, upcomingTodos, todoSearchTerms, type TodoSort } from "../lib/todoAgenda";
 import { Sidebar } from "./Sidebar";
+import { EnvironmentFrame } from "./EnvironmentFrame";
 import { SpaceAttention } from "./SpaceAttention";
 import { SpaceAgenda } from "./SpaceAgenda";
 import { TodoFilters } from "./TodoFilters";
@@ -36,7 +37,7 @@ import { PersonalProjectDialog } from "./PersonalProjectDialog";
 import type { JoinSpaceResult } from "../protocol/JoinSpaceResult";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { WorkspacesView } from "./WorkspacesView";
-import { ComposeIcon, EmptyState, ResizableDialog } from "./ui";
+import { ComposeIcon, EmptyState, ResizableDialog, Toasts } from "./ui";
 import { ConversationSearch, type MessageTarget } from "./ConversationSearch";
 import "./agenda.css";
 
@@ -888,21 +889,18 @@ export function MainWindow() {
       empty={empty} onSelect={selectTodo} />
   );
   const listTitle = conversationView ? conversationTitle : todoTitle;
+  const dialogOpen = Boolean(captureMode || creatingSpace || joiningSpace || projectDialog);
+  const quickCapture = view !== "settings" ? (
+    <button className="titlebar-capture" type="button" aria-keyshortcuts="Alt+Space" onClick={openCapture}>
+      {t(view === "spaces" ? "个人快速录入" : "快速录入")} <kbd>⌥ Space</kbd>
+    </button>
+  ) : null;
 
   return (
-    <div className="app">
-      <div className="titlebar" inert={Boolean(captureMode || creatingSpace || joiningSpace || projectDialog)}>
-        <span className="brand">Agenta</span>
-        {view !== "settings" ? (
-          <button className="titlebar-capture" type="button" aria-keyshortcuts="Alt+Space" onClick={openCapture}>
-            {t(view === "spaces" ? "个人快速录入" : "快速录入")} <kbd>⌥ Space</kbd>
-          </button>
-        ) : null}
-      </div>
-
+    <EnvironmentFrame toolbar={{ inert: dialogOpen, quickCapture }}>
       <div className={`app-main${todoView || conversationView ? " todo-main" : view === "inbox" ? " inbox-main" : ""}`}
         data-agenda-panel={todoView || conversationView ? showNarrowDetail && detailOpen ? "detail" : "list" : undefined}
-        inert={Boolean(captureMode || creatingSpace || joiningSpace || projectDialog)}>
+        inert={dialogOpen}>
         <Sidebar
           bootstrap={bootstrap}
           view={view}
@@ -1256,6 +1254,7 @@ export function MainWindow() {
           </ResizableDialog>
         </div>
       ) : null}
-    </div>
+      <Toasts />
+    </EnvironmentFrame>
   );
 }
