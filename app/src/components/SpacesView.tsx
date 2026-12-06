@@ -9,7 +9,8 @@ import { copyTextWithFeedback } from "../lib/clipboard";
 import { dateTime, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { useApp } from "../state";
-import { Modal } from "./ui";
+import { ComposeIcon, EmptyState, Modal } from "./ui";
+import { SearchField } from "./SearchField";
 import { ConnectSpaceAgentButton, SpaceLocalRun } from "./SpaceLocalAgent";
 import type { WorkerResultDraft } from "./SpaceWorkerSettings";
 import "./spaces.css";
@@ -313,9 +314,11 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   }, [creatingProject]);
 
   useLayoutEffect(() => {
+    const panel = detailPanel.current;
+    if (panel) panel.scrollTop = 0;
     if (!focusTodo.current || !todo?.id || creating) return;
     focusTodo.current = false;
-    detailPanel.current?.querySelector<HTMLElement>(".space-todo-heading h2")?.focus();
+    panel?.querySelector<HTMLElement>(".space-todo-heading h2")?.focus();
   }, [todo?.id, creating]);
 
   const clearDraftOnLeave = useEffectEvent(() => onDraftChange(false));
@@ -496,8 +499,8 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
             {t(management ? "返回 Todo" : "管理空间")}
           </button>
           {!management && !archived && !accessLost ? (
-            <button className="primary-button" disabled={!space || locked || needsRefresh || staleDraft || projectUnavailable || creating}
-              onClick={() => startCreating()}>{t("新建 Todo")}</button>
+            <button type="button" className="primary-button" disabled={!space || locked || needsRefresh || staleDraft || projectUnavailable || creating}
+              onClick={() => startCreating()}><ComposeIcon />{t("新建 Todo")}</button>
           ) : null}
         </div>
       </header>
@@ -550,8 +553,10 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                 }
               }}>{t("待验收")} · {reviewCount}</button>
               <div className="space-actions space-list-filters">
-                <input type="search" aria-label={t("搜索 Todo")} placeholder={t("搜索 Todo")} value={search}
-                  onChange={(event) => setSearch(event.target.value)} />
+                <SearchField className="list-search space-list-query" label={t("搜索 Todo")} value={search}
+                  clearOnEscape onChange={setSearch}>
+                  <span className="list-search-icon" aria-hidden="true" />
+                </SearchField>
                 <select aria-label={t("阶段")} value={stage} onChange={(event) => setStage(event.target.value as typeof stage)}>
                   <option value="">{t("全部阶段")}</option>
                   {Object.entries(stages).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
@@ -597,29 +602,30 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
               </form>
             ) : todo ? (
               <div className="space-fields">
-                {project ? (
-                  <section className="space-fields space-todo-links" aria-label={t("关联 Todo")}>
-                    <div className="space-actions">
-                      {parent ? <button className="ghost-button" disabled={busy} type="button"
-                        onClick={() => openRelatedTodo(parent.id)}>{t("上级 Todo")} · {parent.title}</button> : null}
-                      {!archived ? <button className="ghost-button" disabled={locked || needsRefresh || staleDraft} type="button"
-                        onClick={() => startCreating(todo.id)}>{t("新建子 Todo")}</button> : null}
-                    </div>
-                    {children.length ? (
-                      <ul aria-label={t("子 Todo")}>
-                        {children.map((child) => <li key={child.id}>
-                          <button className="ghost-button" disabled={busy} type="button"
-                            onClick={() => openRelatedTodo(child.id)}>{child.title}</button>
-                          <span className="settings-row-meta">{t(stages[child.status])}</span>
-                        </li>)}
-                      </ul>
-                    ) : null}
-                  </section>
-                ) : null}
                 <SpaceTodoDetail key={`${todo.id}:${todo.version}:${editorReset}`} todo={todo} space={space} project={project} latestRun={activeRun ?? latestRun}
                   archived={archived} running={running} disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
                   onDiscard={() => { if (discardCurrentDraft()) setEditorReset((current) => current + 1); }}
-                  onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate} />
+                  onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate}>
+                  {project ? (
+                    <section className="space-fields space-todo-links" aria-label={t("关联 Todo")}>
+                      <div className="space-actions">
+                        {parent ? <button className="ghost-button" disabled={busy} type="button"
+                          onClick={() => openRelatedTodo(parent.id)}>{t("上级 Todo")} · {parent.title}</button> : null}
+                        {!archived ? <button className="ghost-button" disabled={locked || needsRefresh || staleDraft} type="button"
+                          onClick={() => startCreating(todo.id)}>{t("新建子 Todo")}</button> : null}
+                      </div>
+                      {children.length ? (
+                        <ul aria-label={t("子 Todo")}>
+                          {children.map((child) => <li key={child.id}>
+                            <button className="ghost-button" disabled={busy} type="button"
+                              onClick={() => openRelatedTodo(child.id)}>{child.title}</button>
+                            <span className="settings-row-meta">{t(stages[child.status])}</span>
+                          </li>)}
+                        </ul>
+                      ) : null}
+                    </section>
+                  ) : null}
+                </SpaceTodoDetail>
                 {project && "followups" in space && Array.isArray(space.followups) ? (
                   <SpaceTodoFollowups key={todo.id} todo={todo} entries={space.followups}
                     agents={projectAgents} readOnly={archived} disabled={locked || needsRefresh || staleDraft || hasDraft} mutate={mutate} />
@@ -648,8 +654,8 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                   </section>
                 ) : null}
               </div>
-            ) : <p>{t(visibleTodos.length ? "选择一条空间 Todo"
-              : archived ? "还没有 Todo" : project ? "在此项目新建共享 Todo" : "在此空间新建共享 Todo")}</p>}
+            ) : <EmptyState icon="tasks" title={t(visibleTodos.length ? "选择一条空间 Todo"
+              : archived ? "还没有 Todo" : project ? "在此项目新建共享 Todo" : "在此空间新建共享 Todo")} />}
           </section>
         </div>
       ) : null}
@@ -783,7 +789,8 @@ function GroupAgents({ group, space, mutate }: { group: SpaceGroup; space: Space
   );
 }
 
-function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, disabled, hasDraft, onDraft, onDiscard, onManage, mutate }: {
+function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, disabled, hasDraft,
+  onDraft, onDiscard, onManage, mutate, children }: {
   todo: SpaceTodo;
   space: SpaceSnapshot;
   project?: Project;
@@ -796,6 +803,7 @@ function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, d
   onDiscard: () => void;
   onManage: (section: SpaceManagementSection) => void;
   mutate: Mutation;
+  children?: ReactNode;
 }) {
   const formId = useId();
   const [feedback, setFeedback] = useState("");
@@ -872,6 +880,7 @@ function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, d
           ) : null}
         </div>
       </header>
+      {children}
       {running && latestRun ? <div className="space-actions"><p className="settings-row-meta" role="status">
         {latestRun.awaitingStart ? t("等待 {0} 确认开工", workerOwner)
           : latestRun.status === "queued" ? t(currentAgent?.online ? "等待 {0} 接单" : "等待 {0} 的设备上线", workerOwner)

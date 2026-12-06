@@ -354,7 +354,7 @@ async function run() {
     await shows(`${action} .todo-review-evidence`, "链接不可用");
     await until(() => document.querySelectorAll(".todo-pull-requests a").length === 1 &&
       document.querySelectorAll(".todo-pull-requests .pr-row").length === 7);
-    await click(".todo-heading-actions button", "复制交接摘要");
+    await click(".todo-overview-tools button", "复制交接摘要");
     await shows(".toast.success", "已复制交接摘要");
     const copied = await page(() => window.todoDetailFixture.clipboard);
     assert.equal(copied, [
@@ -390,7 +390,7 @@ async function run() {
       return history.open;
     });
     await shows(action, feedback);
-    await click(".todo-heading-actions button", "复制交接摘要");
+    await click(".todo-overview-tools button", "复制交接摘要");
     await until(() => window.todoDetailFixture.clipboard.includes("进行中")
       && !window.todoDetailFixture.clipboard.includes("待验收"));
 
@@ -484,11 +484,11 @@ async function run() {
     await click(".side-item", "已归档 Todo");
     await click(".todo-row", "Archived fixture");
     await shows("#todo-restore-hint", "恢复后进入待开始");
-    await click(".todo-heading-actions button", "复制交接摘要");
+    await click(".todo-overview-tools button", "复制交接摘要");
     const archivedCopy = "# Archived fixture\n\n- **状态** — 已归档";
     await until((expected) => window.todoDetailFixture.clipboard === expected, archivedCopy);
     await page(() => { window.todoDetailFixture.clipboardBlocked = true; });
-    await click(".todo-heading-actions button", "复制交接摘要");
+    await click(".todo-overview-tools button", "复制交接摘要");
     await until(() => [...document.querySelectorAll(".toast.error")].some((notice) => notice.textContent.includes("复制失败")));
     assert.equal(await page(() => window.todoDetailFixture.clipboard), archivedCopy);
     await tab("对话");
@@ -517,7 +517,7 @@ async function run() {
     await page(() => { window.todoDetailFixture.clipboardBlocked = false; });
     await click(".side-item", "全部 Todo");
     await click(".todo-row", "Completed fixture");
-    await click(".todo-heading-actions button", "复制交接摘要");
+    await click(".todo-overview-tools button", "复制交接摘要");
     await until(() => window.todoDetailFixture.clipboard ===
       "# Completed fixture\n\n- **状态** — 已完成\n\n## 完成标准\n\nVerify the checks");
     await click(".todo-workflow-actions button", "重新打开");
@@ -533,7 +533,7 @@ async function run() {
     await click(".side-item", "今日");
     await click(".todo-row", "Today follow-up fixture");
     await tab("概览");
-    await click(".todo-heading-actions button", "复制交接摘要");
+    await click(".todo-overview-tools button", "复制交接摘要");
     await until(() => window.todoDetailFixture.clipboard.startsWith("# Today follow-up fixture"));
     const { clipboard: followupCopy, scheduledAt } = await page(() => ({
       clipboard: window.todoDetailFixture.clipboard,

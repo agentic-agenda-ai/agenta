@@ -60,13 +60,11 @@ function Card({
     <div className="board-card">
       <button className={`todo-row${selected ? " selected" : ""}`} type="button" data-todo-id={todo.id}
         aria-current={selected || undefined} onClick={() => onSelect(todo)}>
-        <div className="board-card-heading">
+        <span className="todo-title" title={title}>{title}</span>
+        <div className="todo-meta">
           <span className={`source-chip ${sourceClass(todo.source)}`}>
             {sourceLabel(todo.source).split(" · ")[0]}
           </span>
-          <span className="todo-title" title={title}>{title}</span>
-        </div>
-        <div className="todo-meta">
           <span className={`chip ${todo.priority === "urgent" || todo.priority === "high" ? "orange" : "dim"}`}>
             {t(priorityLabel[todo.priority])}
           </span>
@@ -143,14 +141,14 @@ export function TodoBoard({
         {quadrantOrder.map((quadrant) => {
           const items = todos.filter((todo) => todo.quadrant === quadrant);
           return (
-            <div key={quadrant} style={{ padding: "6px 10px 10px" }}>
-              <div className="list-group-title" style={{ padding: "6px 4px" }}>
+            <div key={quadrant} className="agenda-quadrant">
+              <div className="list-group-title">
                 {t(quadrantLabel[quadrant])} · {items.length}
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="agenda-stage-cards">
                 {items.map(card)}
                 {items.length === 0 ? (
-                  <div style={{ color: "var(--dim)", fontSize: "0.88rem", padding: "4px 6px" }}>{t("空")}</div>
+                  <div className="agenda-quadrant-empty">{t("空")}</div>
                 ) : null}
               </div>
             </div>
@@ -168,10 +166,10 @@ export function TodoBoard({
           if (items.length === 0) return null;
           return (
             <div key={status} className="agenda-board-lane">
-              <div className="list-group-title" style={{ padding: "6px 4px" }}>
+              <div className="list-group-title">
                 {t(todoStatusLabel[status])} · {items.length}
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="agenda-stage-cards">
                 {items.map(card)}
               </div>
             </div>

@@ -26,6 +26,7 @@
   --dim: #75757d;
   --radius: 8px;
   --radius-lg: 12px;
+  --primary-fill: #0967cf;
   --row-hover: rgb(255 255 255 / 4.5%);
   --row-selected: rgb(10 132 255 / 11%);
   --row-selected-ring: rgb(10 132 255 / 38%);
@@ -35,6 +36,7 @@
 }
 
 :root[data-color-scheme="light"] {
+  --primary-fill: var(--accent);
   --bg: #ffffff;
   --bg-deep: #f4f5f8;
   --panel: #ffffff;
@@ -120,14 +122,14 @@
 }
 
 .primary-button {
-  background: var(--accent);
+  background: var(--primary-fill);
   color: #fff;
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
 }
 
 .primary-button:hover:not(:disabled) {
   filter: none;
-  background: color-mix(in srgb, var(--accent) 88%, white);
+  background: color-mix(in srgb, var(--primary-fill) 92%, white);
 }
 
 .ghost-button {
@@ -342,16 +344,19 @@
   gap: 6px;
   min-height: 28px;
   padding: 4px 10px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: 7px;
-  background: var(--panel-2);
-  color: var(--text-soft);
+  background: var(--primary-fill);
+  color: #fff;
   font-weight: 560;
 }
 
-.list-create-action:is(:hover, :focus-visible) {
-  background: var(--panel-3);
-  border-color: var(--border-strong);
+.list-create-action:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary-fill) 92%, white);
+}
+
+.list-create-action:focus-visible {
+  outline-offset: 2px;
 }
 
 .list-search {
@@ -419,7 +424,7 @@
 
 /* filters read as quiet pills under the search row */
 .todo-filters {
-  gap: 4px;
+  gap: 5px;
   min-height: 28px;
   padding-top: 2px;
 }
@@ -454,7 +459,16 @@
 .todo-filter-clear {
   inline-size: 24px;
   padding: 0;
-  inset-block-start: 4px;
+}
+
+.todo-filter-choice.choice-select {
+  max-inline-size: min(160px, 100%);
+}
+
+.todo-today {
+  max-inline-size: 100%;
+  white-space: normal;
+  text-align: start;
 }
 
 /* the page title already shows the filtered count; keep this for assistive tech */
@@ -637,17 +651,6 @@
   line-height: 1.32;
 }
 
-.todo-heading-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.todo-heading-actions > .todo-prerequisites {
-  display: contents;
-}
-
 .todo-detail-meta {
   gap: 5px 10px;
   color: var(--muted);
@@ -697,7 +700,7 @@
 
 .card h3 {
   margin-bottom: 10px;
-  color: var(--dim);
+  color: var(--text-subtle);
   font-size: 0.86rem;
   font-weight: 650;
   letter-spacing: 0.02em;
@@ -717,7 +720,7 @@
 }
 
 .kv .k {
-  color: var(--dim);
+  color: var(--muted);
 }
 
 /* status / archive actions sit in a quiet footer under the overview */
@@ -726,16 +729,6 @@
   flex-wrap: wrap;
   gap: 8px;
   padding-top: 4px;
-}
-
-.todo-workflow-actions .ghost-button.danger {
-  border-color: var(--border-strong);
-  color: var(--text-soft);
-}
-
-.todo-workflow-actions .ghost-button.danger:hover:not(:disabled) {
-  background: var(--panel-3);
-  color: var(--text);
 }
 
 /* ------------------------------------------------------------------ empty states */
@@ -785,6 +778,8 @@
 }
 
 /* ------------------------------------------------------------------ form controls */
+.text-input,
+.textarea,
 .choice-select,
 .text-input[type="datetime-local"] {
   border-color: var(--border-strong);
@@ -797,8 +792,7 @@
   border-color: var(--border-strong);
 }
 
-.choice-select:focus-visible,
-.text-input[type="datetime-local"]:focus-visible {
+:is(.text-input, .textarea, .choice-select):focus-visible {
   outline: none;
   border-color: var(--accent);
   box-shadow: var(--focus-ring);
@@ -836,37 +830,6 @@
   gap: 2px;
 }
 
-/* ------------------------------------------------------------------ list header fit */
-/* one quiet line of filters; it scrolls sideways instead of wrapping */
-.todo-filters {
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
-  mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
-}
-
-.todo-filters::-webkit-scrollbar {
-  display: none;
-}
-
-.todo-filters:has(.todo-filter-clear) {
-  padding-inline-end: 28px;
-  mask-image: none;
-}
-
-.todo-filters > * {
-  flex: none;
-}
-
-.todo-filter-choice.choice-select {
-  max-inline-size: 160px;
-}
-
-/* detail header: secondary actions first, the primary action last */
-.todo-heading-actions > .primary-button {
-  order: 3;
-}
-
 .todo-detail-edit.ghost-button {
   border: 1px solid var(--border-strong);
   background: var(--panel-2);
@@ -880,7 +843,7 @@
 
 /* ------------------------------------------------------------------ inbox */
 .inbox-filters {
-  gap: 20px;
+  column-gap: clamp(10px, 2vw, 20px);
 }
 
 .inbox-filters button {

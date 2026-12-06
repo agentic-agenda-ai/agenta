@@ -1,18 +1,62 @@
-.capture-due {
+.capture-content {
+  container: capture / inline-size;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.capture-root .capture-content .capture-input {
+  padding-block: 10px;
+}
+
+.capture-root .capture-content .capture-body {
+  padding-block: 10px;
+  gap: 9px;
+}
+
+.capture-meta {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.capture-dates {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.capture-date-controls {
+  display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.capture-body .capture-due .field-label {
-  margin: 0;
+.capture-date-controls input {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
 }
 
-.capture-due .text-input {
-  width: auto;
-  padding: 4px 7px;
-  font-size: 0.92rem;
+.capture-date-controls > button {
+  flex: none;
+}
+
+.capture-start-suggestion {
+  align-self: flex-start;
+}
+
+@container capture (max-width: 430px) {
+  .capture-dates,
+  .capture-content .capture-context {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .capture-add-directory {
+    justify-self: start;
+  }
 }
 
 .capture-confirmation {
@@ -33,6 +77,7 @@
 }
 .capture-criteria-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-bottom: 3px;
@@ -55,7 +100,7 @@
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin-bottom: 8px;
+  overflow-wrap: anywhere;
   color: var(--muted);
 }
 

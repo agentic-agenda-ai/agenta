@@ -1,3 +1,54 @@
+.inbox-page {
+  container: inbox / inline-size;
+}
+
+@container inbox (max-width: 620px) {
+  .inbox-page .inbox-filters {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  .inbox-page .inbox-message-trigger {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 53%);
+    grid-template-areas: "origin time" "summary summary";
+    gap: 4px 10px;
+    min-height: 62px;
+    padding-block: 8px;
+  }
+
+  .inbox-page .inbox-origin {
+    grid-area: origin;
+    display: flex;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .inbox-page .inbox-row-meta,
+  :root[lang="en"] .inbox-page .inbox-row-meta,
+  .inbox-page .inbox-item .inbox-row-meta.snooze-time {
+    grid-area: time;
+    grid-template-columns: minmax(0, auto) minmax(0, auto);
+    justify-content: end;
+    gap: 6px;
+  }
+
+  .inbox-summary {
+    grid-area: summary;
+  }
+
+  .inbox-page .inbox-row-end {
+    align-self: start;
+    margin-block-start: 4px;
+    background: var(--panel);
+    border-radius: 7px;
+  }
+
+  .inbox-page .inbox-item.unread .inbox-message-trigger::before {
+    inset-block-start: 15px;
+  }
+}
+
 .inbox-page :is(.inbox-actions button, .inbox-back, .inbox-filters button, .inbox-undo button):focus-visible {
   outline: 1px solid var(--accent);
   outline-offset: -2px;

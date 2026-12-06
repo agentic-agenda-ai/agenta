@@ -4,6 +4,7 @@ import type { Effort, RuntimeInfo, RuntimeKind } from "../protocol";
 import { effortLabel, runtimeLabel } from "../lib/format";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
+import { AgentaWordmark } from "./Brand";
 
 const effortOptions: Effort[] = ["low", "medium", "high"];
 
@@ -74,14 +75,14 @@ export function Onboarding() {
 
   return (
     <div className="overlay">
-      <div className="onboarding-sheet">
-        <div className="steps">
-          <i className="on" />
-          <i />
-        </div>
+      <form className="onboarding-sheet" aria-labelledby="onboarding-title" onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
+      }}>
         <div className="onboarding-head">
-          <h1>{t("欢迎使用 Agenta")}</h1>
-          <p>{t("先配一个默认 Agent，它会帮你对话、分拣 Todo、干活。其他的以后再配。")}</p>
+          <AgentaWordmark className="brand" />
+          <h1 id="onboarding-title">{t("欢迎使用 Agenta")}</h1>
+          <p>{t("选择默认 Agent 的运行时和模型。")}</p>
         </div>
         <div className="onboarding-body">
           <div>
@@ -96,15 +97,7 @@ export function Onboarding() {
               }))}
               onChange={setKind}
             />
-            {selected ? (
-              <div
-                className="step-sub"
-                style={{ marginTop: 6, overflowWrap: "anywhere" }}
-                title={selected.detail}
-              >
-                {selected.kind === "fake" ? t("本地演示，不消耗 token") : selected.path || selected.detail}
-              </div>
-            ) : null}
+            {selected?.kind === "fake" ? <p className="settings-row-meta">{t("本地演示，不消耗 token")}</p> : null}
             {ready.length === 0 ? (
               <div className="what-box" style={{ marginTop: 8, color: "var(--text-warning)" }}>
                 {t("没有可用的运行时。请安装并登录 Codex，或先使用 Fake 运行时体验。")}
@@ -144,9 +137,10 @@ export function Onboarding() {
           </div>
 
           <div>
-            <div className="field-label">{t("默认工作目录（可选）")}</div>
-            <div style={{ display: "flex", gap: 8 }}>
+            <label className="field-label" htmlFor="onboarding-directory">{t("默认工作目录（可选）")}</label>
+            <div className="onboarding-directory">
               <input
+                id="onboarding-directory"
                 className="text-input"
                 value={workingDir}
                 onChange={(event) => setWorkingDir(event.target.value)}
@@ -159,8 +153,9 @@ export function Onboarding() {
           </div>
 
           <div>
-            <div className="field-label">{t("Agent 名称")}</div>
+            <label className="field-label" htmlFor="onboarding-agent-name">{t("Agent 名称")}</label>
             <input
+              id="onboarding-agent-name"
               className="text-input"
               value={agentName}
               onChange={(event) => setAgentName(event.target.value)}
@@ -168,34 +163,23 @@ export function Onboarding() {
             />
           </div>
 
-          <div className="what-box">
-            {t("完成后会自动创建：")}
-            <br />· <b>Agent「{agentName || t("助手")}」</b>{t("：使用") + " "} {runtimeLabel[kind]} · {model || t("模型")}
-            <br />· <b>{t("小组「默认组」")}</b>：{agentName || t("助手")} {" " + t("当组长")}
-            <br />· <b>{t("路由")}</b>{t("：由") + " "} {agentName || t("助手")} {" " + t("负责分拣")}
-            <br />
-            <span style={{ color: "var(--muted)" }}>
-              {t("之后可以在 设置 › Agent / 小组 / 路由 里分别改")}
-            </span>
-          </div>
-
           {error ? (
-            <div className="what-box" style={{ color: "var(--text-danger)" }}>
+            <div className="what-box onboarding-error" role="alert">
               {error}
             </div>
           ) : null}
         </div>
         <div className="onboarding-foot">
-          <span className="hint">{t("也可以从模板开始 ›")}</span>
+          <span className="hint">{t("之后可在设置中调整。")}</span>
           <button
+            type="submit"
             className="primary-button"
             disabled={!canSubmit || submitting}
-            onClick={submit}
           >
             {submitting ? t("正在创建…") : t("开始使用")}
           </button>
         </div>
-      </div>
+      </form>
     </div>
   );
 }

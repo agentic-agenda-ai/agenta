@@ -241,6 +241,24 @@ async function run() {
     const snoozeSubmit = `${dialog} button[type="submit"]`;
 
     const scenarios = [
+      ["INBOX narrow rows keep the subject visible alongside quick actions", async () => {
+        await load([lark("narrow-message")]);
+        window.setContentSize(500, 700);
+        try {
+          await page((s) => document.querySelector(s).focus(), row("narrow-message"));
+          await until(() => page(() => {
+            const subject = document.querySelector(".inbox-summary").getBoundingClientRect();
+            const actions = document.querySelector(".inbox-row-end").getBoundingClientRect();
+            return subject.width > 220 && subject.top >= actions.bottom - 1;
+          }), "Message subject stays readable while the narrow row's actions are shown");
+          await key("Enter");
+          await until(() => matches(".inbox-detail"), "The message opens from its compact row");
+          await key("Escape");
+          await until(() => focusIs(row("narrow-message")), "Returning to the list restores focus");
+        } finally {
+          window.setContentSize(1180, 760);
+        }
+      }],
       ["INBOX-01 source filtering composes with triage and groups manual and quick capture", async () => {
         await load([
           item("manual", "read"), item("capture", "read", -1000, { source: { kind: "capture", label: "Capture" } }),

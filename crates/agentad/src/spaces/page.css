@@ -1,13 +1,15 @@
 :root {
   color-scheme: light dark;
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
-  --bg: light-dark(#f4f5f8, #151922);
-  --panel: light-dark(#fff, #1d222d);
-  --border: light-dark(#dce1e9, #3a4354);
-  --text: light-dark(#1b2434, #eef1f7);
-  --muted: light-dark(#526077, #aeb9cc);
-  --accent: light-dark(#254eb5, #b2c6ff);
-  --selected: light-dark(#ecf1ff, #293753);
+  --bg: light-dark(#f4f5f8, #19191c);
+  --panel: light-dark(#fff, #222226);
+  --field: light-dark(#f3f5f9, #29292e);
+  --border: light-dark(#e3e7ee, #3a3a41);
+  --text: light-dark(#1c2330, #ececef);
+  --muted: light-dark(#5d6a7d, #b4b4bb);
+  --accent: light-dark(#075fca, #83bfff);
+  --action: light-dark(#075fca, #1b65b9);
+  --selected: light-dark(#eaf2fc, #233a53);
   --review: light-dark(#724500, #ffcf84);
   --review-bg: light-dark(#fff2d9, #3a2d1d);
   --done: light-dark(#1c6148, #a0dcbc);
@@ -26,7 +28,7 @@ main {
   overflow-wrap: anywhere;
 }
 .masthead { justify-content: space-between; }
-.brand { color: var(--accent); font-weight: 700; }
+.brand { color: var(--text); font-weight: 700; }
 h1 { font-size: clamp(1.65rem, 4vw, 2.1rem); line-height: 1.15; margin: .65em 0 .45em; }
 h2 { font-size: 1.15rem; line-height: 1.35; margin: 0; }
 h3 { font-size: 1rem; margin: 0; }
@@ -43,9 +45,11 @@ button, input, textarea, select {
 }
 button { cursor: pointer; }
 button:disabled, button[aria-disabled="true"] { cursor: default; opacity: .55; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--panel); font-weight: 650; }
+button.primary { background: var(--action); border-color: var(--action); color: #fff; font-weight: 650; }
 button.quiet, #language { border-color: transparent; color: var(--muted); }
-button:not(:disabled):not([aria-disabled="true"]):not(.primary):hover { background: var(--bg); }
+button:not(:disabled):not([aria-disabled="true"]):not(.primary):hover { background: var(--field); }
+button.primary:not(:disabled):hover { background: color-mix(in srgb, var(--action) 93%, white); }
+input, textarea, select { background: var(--field); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 textarea { resize: vertical; }
 fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
@@ -53,7 +57,7 @@ fieldset label { display: grid; gap: 4px; margin: .8em 0; }
 fieldset label > span, dt { color: var(--muted); font-weight: 600; }
 dd { margin: .18em 0 .75em; white-space: pre-wrap; }
 .actions { display: flex; gap: .5em; flex-wrap: wrap; align-items: center; }
-.board-actions { padding-bottom: 8px; }
+.board-actions { padding-bottom: 14px; }
 #identity { margin-right: auto; font-weight: 600; }
 #my-agents, #submitted-by, #empty, #own-submission { color: var(--muted); }
 #my-agents { margin: 0 0 10px; font-size: .9rem; }
@@ -62,21 +66,28 @@ dd { margin: .18em 0 .75em; white-space: pre-wrap; }
 .board > * { min-width: 0; padding-top: 16px; }
 #todo-nav { border-inline-end: 1px solid var(--border); padding-inline-end: 16px; }
 .list-heading { justify-content: space-between; }
-#views { margin: 10px 0; gap: 4px; }
+#views { margin: 12px 0; gap: 4px; }
 #views button { border-color: transparent; color: var(--muted); font-size: .9rem; }
 #views button[aria-pressed="true"] { color: var(--accent); background: var(--selected); font-weight: 650; }
-#todos { list-style: none; padding: 0; margin: 8px 0 0; }
-#todos li { border-bottom: 1px solid var(--border); }
+#todos {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+  max-block-size: 64dvh;
+  overflow-y: auto;
+}
+#todos li + li { margin-top: 3px; }
 #todos button {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 3px 8px;
   width: 100%;
-  padding: 8px 9px;
+  padding: 9px 10px;
   text-align: start;
   border-color: transparent;
 }
-#todos button[aria-current="true"] { background: var(--selected); border-color: var(--accent); }
+#todos button[aria-current="true"] { background: var(--selected); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+#todos button:focus-visible { outline-offset: -2px; }
 .row-title { grid-column: 1 / -1; font-weight: 620; }
 .row-owner { align-self: center; color: var(--muted); font-size: .86rem; }
 #detail { padding-inline-start: 22px; }
@@ -120,7 +131,6 @@ dd { margin: .18em 0 .75em; white-space: pre-wrap; }
   #detail { border-top: 1px solid var(--border); padding-inline-start: 0; }
   #identity { flex-basis: 100%; }
   #todos { max-block-size: 40dvh; overflow-y: auto; }
-  #todos button:focus-visible { outline-offset: -2px; }
   #back-to-list { display: inline-block; margin-bottom: 8px; }
 }
 

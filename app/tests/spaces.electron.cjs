@@ -912,8 +912,8 @@ async function run() {
     title: "Personal chat fixture", agentId: onboarding.agents[0].id, initialPrompt: "Ordinary local chat",
   });
   owner.webContents.send("agenta:open-view", { view: "sessions", sessionId: personalChat.id });
-  await find(owner, ".detail-header h1", "Personal chat fixture");
-  assert.ok(await page(owner, () => [...document.querySelectorAll(".detail-header button")]
+  await find(owner, ".standalone-session-heading h1", "Personal chat fixture");
+  assert.ok(await page(owner, () => [...document.querySelectorAll(".detail-pane button")]
     .every((button) => button.textContent !== "返回协作 Todo")));
   console.log("PASS: return to the original Todo keeps the result draft across reconnect and publishes it there; space selections and personal chats stay separate");
 }

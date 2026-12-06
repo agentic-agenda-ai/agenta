@@ -75,7 +75,7 @@ export function TodoCopyActions({ todo, onOpen }: {
   }
 
   return (
-    <div className="todo-prerequisites">
+    <div className="todo-copy-actions">
       <button className="ghost-button" type="button" disabled={!online || copyLoad !== "loaded"}
         onClick={(event) => { trigger.current = event.currentTarget; setDialog({}); }}>{t("发布副本")}</button>
       {copyLoad === "failed" ? (

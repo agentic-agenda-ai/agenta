@@ -165,28 +165,30 @@ export function SharedQuickCapture({
         if (!event.repeat) event.currentTarget.requestSubmit();
       }
     }}>
-      <div className="capture-input">
-        <div className="capture-command-field">
-          <textarea ref={inputRef} aria-label={t("Todo 内容")} value={text} readOnly={busy} rows={2}
-            onCompositionStart={() => { composing.current = true; }}
-            onCompositionEnd={() => { composing.current = false; }}
-            onSelect={onSelect} onChange={(event) => {
-              onText(event.currentTarget.value);
-              onSelect(event);
-            }} />
+      <div className="capture-content">
+        <div className="capture-input">
+          <div className="capture-command-field">
+            <textarea ref={inputRef} aria-label={t("Todo 内容")} value={text} readOnly={busy} rows={2}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
+              onSelect={onSelect} onChange={(event) => {
+                onText(event.currentTarget.value);
+                onSelect(event);
+              }} />
+          </div>
         </div>
-      </div>
-      <div className="capture-body">
-        <SharedProjectPicker idPrefix="capture-shared" selection={selection} reload={reload} busy={busy}
-          onSelection={onSelection} onTarget={setTarget} />
-        <div>
-          <label className="field-label" htmlFor="capture-shared-criteria">{t("完成标准")}</label>
-          <textarea id="capture-shared-criteria" className="textarea" rows={2} value={doneWhen} readOnly={busy}
-            onCompositionStart={() => { composing.current = true; }}
-            onCompositionEnd={() => { composing.current = false; }}
-            onChange={(event) => onDoneWhen(event.currentTarget.value)} />
+        <div className="capture-body">
+          <SharedProjectPicker idPrefix="capture-shared" selection={selection} reload={reload} busy={busy}
+            onSelection={onSelection} onTarget={setTarget} />
+          <div>
+            <label className="field-label" htmlFor="capture-shared-criteria">{t("完成标准")}</label>
+            <textarea id="capture-shared-criteria" className="textarea" rows={2} value={doneWhen} readOnly={busy}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
+              onChange={(event) => onDoneWhen(event.currentTarget.value)} />
+          </div>
+          {failure ? <p className="capture-error" role="alert">{failure}</p> : null}
         </div>
-        {failure ? <p className="capture-error" role="alert">{failure}</p> : null}
       </div>
       <div className="capture-footer">
         <button className="ghost-button" type="button" disabled={busy} onClick={onBack}>{t("返回个人快录")}</button>

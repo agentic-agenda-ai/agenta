@@ -147,6 +147,18 @@ async function run() {
     }));
     await view("tasks");
     assert.deepEqual(await ids(), ["alpha", "beta", "tomorrow", "paused", "follow", "completed"]);
+    await click(".todo-today");
+    const clippedFilters = await page(() => {
+      const group = document.querySelector(".todo-filters");
+      const bounds = group.getBoundingClientRect();
+      return [...group.querySelectorAll(":scope > :is(select, button)")].filter((control) => {
+        const rect = control.getBoundingClientRect();
+        return rect.left < bounds.left - 1 || rect.right > bounds.right + 1;
+      }).map((control) => control.getAttribute("aria-label"));
+    });
+    assert.deepEqual(clippedFilters, [], "Every filter, sort and reset control is visible in the list pane");
+    await click(".todo-filter-clear");
+    assert.equal(await page(() => document.activeElement.matches('.todo-filters select[aria-label="阶段"]')), true);
     await find("发布、sdk；移动端");
     assert.deepEqual(await ids(), ["alpha"], "PLAN-01");
     await find("发布 签名回执");

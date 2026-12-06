@@ -54,7 +54,8 @@ export function QuickCapture({
   onOpenSessions?: (sessionId?: string) => void;
   onOpenSharedTodo?: (target: AgentaSharedTodoTarget) => void;
 }) {
-  const { bootstrap, rpc, refresh, toast } = useApp();
+  const { bootstrap, connection, rpc, refresh, toast } = useApp();
+  const online = connection === "online";
   const groups = bootstrap?.groups ?? [];
   const workspaces = bootstrap?.workspaces ?? [];
   const commands = bootstrap?.settings.inputCommands ?? [];
@@ -167,7 +168,7 @@ export function QuickCapture({
   const needsGroup = !invalidGroup && !canStart && !!title && (startCommand || (!command && !chat && askedToStart));
   const canSubmit = !!title && !invalidProject && !invalidWorkspace && !invalidGroup && !invalidDates &&
     !choosingCommand && (!startCommand || canStart)
-    && !locked;
+    && !locked && online;
   const primaryLabel = command ? commandLabels[command.action]
     : manualTodo ? t("创建 Todo") : chat ? t("开始对话") : t("只创建");
 
@@ -209,7 +210,7 @@ export function QuickCapture({
   }, [activeCommandId, text]);
 
   useEffect(() => {
-    if (sharing || !title || choosingCommand || invalidProject || invalidWorkspace ||
+    if (!online || sharing || !title || choosingCommand || invalidProject || invalidWorkspace ||
       triageText.trim().length < 2 || chat || sendToInbox) return;
     let cancelled = false;
     const handle = window.setTimeout(async () => {
@@ -224,7 +225,7 @@ export function QuickCapture({
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [text, triageText, rpc, chat, sendToInbox, workspaceId, title, choosingCommand, sharing, invalidProject, invalidWorkspace]);
+  }, [text, triageText, rpc, chat, sendToInbox, workspaceId, title, choosingCommand, sharing, invalidProject, invalidWorkspace, online]);
 
   function close() {
     if (standalone) window.agenta?.closeCapture();
@@ -299,6 +300,7 @@ export function QuickCapture({
   }
 
   async function submit(start?: boolean) {
+    if (!online) return;
     if (start !== undefined) {
       if (!canSubmit || store.getSnapshot().draft !== draft) return;
       if (start && !command && !chat && !canStart) {
@@ -452,267 +454,283 @@ export function QuickCapture({
 
   return (
     <div className={manualTodo ? "capture-panel todo-create" : "capture-panel"} onKeyDown={onPanelKeyDown}>
-      {manualTodo ? <h2 id="todo-create-title">{t("新建 Todo")}</h2> : null}
-      <div className="capture-input">
-        {!manualTodo ? <span className="plus" aria-hidden="true">＋</span> : null}
-        <div className="capture-command-field">
-          <textarea
-            ref={textarea}
-            value={text}
-            readOnly={locked}
-            onChange={(event) => {
-              const input = event.currentTarget;
-              changeText(input.value);
-              updateCaret(input);
-              setActiveCommand(0);
-              setShowCommands(true);
-            }}
-            onFocus={(event) => {
-              updateCaret(event.currentTarget);
-              setShowCommands(true);
-            }}
-            onSelect={(event) => updateCaret(event.currentTarget)}
-            onBlur={() => setShowCommands(false)}
-            onCompositionStart={() => { composing.current = true; }}
-            onCompositionEnd={() => { composing.current = false; }}
-            onKeyDown={onInputKeyDown}
-            aria-label={sendToInbox ? t("收件箱内容") : chat ? t("第一条消息") : t("Todo 内容")}
-            aria-autocomplete={commands.length ? "list" : undefined}
-            aria-controls={activeCommandId ? commandMenuId : undefined}
-            aria-activedescendant={activeCommandId}
-            aria-describedby={needsCommandBody && !locked ? `${commandMenuId}-body` : undefined}
-            placeholder={commands.length ? t("输入任务，或键入 / 选择指令") : t("想完成什么？")}
-            rows={2}
-          />
-          {activeCommandId ? (
-            <div className="capture-command-menu" id={commandMenuId} role="listbox" aria-label={t("输入指令")}>
-              {commandOptions.map(({ prefix, action }, index) => (
-                <button
-                  key={prefix}
-                  id={`${commandMenuId}-${index}`}
-                  type="button"
-                  role="option"
-                  aria-selected={index === activeCommandIndex}
-                  tabIndex={-1}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => selectCommand(prefix)}
-                >
-                  <span>{prefix}</span>
-                  <span>{commandLabels[action]}</span>
-                </button>
-              ))}
-            </div>
-          ) : null}
+      {manualTodo ? (
+        <div className="modal-head">
+          <h2 id="todo-create-title">{t("新建 Todo")}</h2>
+          <button type="button" className="close" onClick={close} aria-label={t("关闭")}>
+            <span aria-hidden="true">×</span>
+          </button>
         </div>
-      </div>
-      <div className="capture-body">
-        {needsCommandBody && !locked ? (
-          <p id={`${commandMenuId}-body`} className="capture-error" role="status">{t("请在指令后输入内容。")}</p>
-        ) : null}
-        {projectTodo ? (
-          <div className="capture-project">
-            <span>{t("所属项目")}</span>
-            <strong>{projectName(project, t("个人待办"))}</strong>
-          </div>
-        ) : null}
-        <div className={sendToInbox ? "capture-context capture-context-inbox" : "capture-context"}>
-          <div>
-            <label htmlFor="capture-workspace" className="field-label">{t(projectTodo ? "执行目录" : "工作区")}</label>
-            <ChoiceSelect
-              id="capture-workspace"
-              value={selectedWorkspaceId}
-              disabled={locked}
-              options={[
-                { value: temporaryWorkspaceId, label: t("临时工作区") },
-                ...(invalidWorkspace ? [{ value: selectedWorkspaceId, label: t("当前工作区不可用"), disabled: true }] : []),
-                ...workspaces.map((entry) => ({
-                  value: entry.id,
-                  label: entry.id === defaultDirectory?.id ? t("默认工作区 · {0}", entry.name) : entry.name,
-                })),
-              ]}
-              onChange={changeWorkspace}
+      ) : null}
+      <div className="capture-content">
+        <div className="capture-input">
+          {!manualTodo ? <span className="plus" aria-hidden="true">＋</span> : null}
+          <div className="capture-command-field">
+            <textarea
+              ref={textarea}
+              value={text}
+              readOnly={locked}
+              onChange={(event) => {
+                const input = event.currentTarget;
+                changeText(input.value);
+                updateCaret(input);
+                setActiveCommand(0);
+                setShowCommands(true);
+              }}
+              onFocus={(event) => {
+                updateCaret(event.currentTarget);
+                setShowCommands(true);
+              }}
+              onSelect={(event) => updateCaret(event.currentTarget)}
+              onBlur={() => setShowCommands(false)}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
+              onKeyDown={onInputKeyDown}
+              aria-label={sendToInbox ? t("收件箱内容") : chat ? t("第一条消息") : t("Todo 内容")}
+              aria-autocomplete={commands.length ? "list" : undefined}
+              aria-controls={activeCommandId ? commandMenuId : undefined}
+              aria-activedescendant={activeCommandId}
+              aria-describedby={needsCommandBody && !locked ? `${commandMenuId}-body` : undefined}
+              placeholder={commands.length ? t("输入任务，或键入 / 选择指令") : t("想完成什么？")}
+              rows={2}
             />
-          </div>
-          {!sendToInbox ? <div>
-            <label htmlFor="capture-target" className="field-label">{t("交给谁")}</label>
-            <ChoiceSelect
-              id="capture-target"
-              value={target}
-              disabled={locked}
-              options={[
-                { value: "", label: t("未分配") },
-                ...(chosenGroup !== null ? [{ value: "automatic", label: t("恢复自动选择小组") }] : []),
-                ...(groupId && !targetGroup ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
-                ...groups.map((group) => ({
-                  value: group.id,
-                  label: group.name + (projectTodo
-                    ? project.defaultGroupId === group.id ? t(" · 项目默认") : ""
-                    : workspace?.defaultGroupId === group.id ? t(" · 工作区默认") : ""),
-                  disabled: !canUseWorkspace(group),
-                })),
-                ...(!command && mode === "capture" ? [{ value: "chat", label: t("只开个会话") }] : []),
-              ]}
-              onChange={(groupChoice) => store.edit({ groupChoice: groupChoice === "automatic" ? null : groupChoice })}
-            />
-          </div> : null}
-          {window.agenta?.pickDirectory ? (
-            <button type="button" className="ghost-button" disabled={locked} onClick={() => void addWorkspace()}>
-              {t(projectTodo ? "添加执行目录" : "＋ 添加工作区")}
-            </button>
-          ) : null}
-          {invalidProject ? (
-            <p className="capture-error" role="alert">{t("当前项目已不可用，请返回后选择其他项目。")}</p>
-          ) : invalidWorkspace ? (
-            <div className="capture-error">
-              <p role="alert">{t("当前工作区不可用，请选择其他工作区。")}</p>
-              {workspaceChoice ? <button type="button" className="ghost-button" disabled={locked}
-                onClick={() => changeWorkspace(null)}>{t("恢复默认执行目录")}</button> : null}
-            </div>
-          ) : invalidGroup ? (
-            <p className="capture-error" role="alert">{t(!targetGroup
-              ? "上次选择的小组已不可用，请重新选择。"
-              : "当前小组无法使用这个工作区，请更换小组或工作区。")}</p>
-          ) : needsGroup ? (
-            <p className="capture-error" role="alert">{t(noEligibleGroups
-              ? "没有可在当前目录开工的小组，请更换执行目录或添加小组。"
-              : "选择小组后才能创建并开始。")}</p>
-          ) : missingProjectDirectory && workspaceChoice === null ? (
-            <p className="capture-error" role="status">{t("项目默认目录已不可用，当前使用临时工作区。")}</p>
-          ) : null}
-        </div>
-        {!chat && !sendToInbox ? (
-          <>
-            <div className="capture-fields">
-              {!manualTodo ? <>
-                <div className="capture-field ai">
-                  <b>{t("优先级")}</b>
-                  {t(priorityLabel[suggestion?.priority ?? "medium"])}
-                </div>
-                <div className="capture-field ai">
-                  <b>{t("象限")}</b>
-                  {t(quadrantLabel[suggestion?.quadrant ?? "not_urgent_important"])}
-                </div>
-              </> : null}
-              <div className="capture-due">
-                <label htmlFor={dateId} className="field-label">{t("截止时间")}</label>
-                <input
-                  id={dateId}
-                  ref={dateInput}
-                  className="text-input"
-                  type="date"
-                  value={date}
-                  disabled={locked}
-                  onChange={(event) => store.edit({ dueDate: event.currentTarget.value })}
-                />
-                {!!date && <button
-                  type="button"
-                  className="ghost-button"
-                  aria-label={t("清除截止日期")}
-                  disabled={locked}
-                  onClick={() => {
-                    store.edit({ dueDate: "" });
-                    dateInput.current?.focus();
-                  }}
-                >{t("清空")}</button>}
+            {activeCommandId ? (
+              <div className="capture-command-menu" id={commandMenuId} role="listbox" aria-label={t("输入指令")}>
+                {commandOptions.map(({ prefix, action }, index) => (
+                  <button
+                    key={prefix}
+                    id={`${commandMenuId}-${index}`}
+                    type="button"
+                    role="option"
+                    aria-selected={index === activeCommandIndex}
+                    tabIndex={-1}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => selectCommand(prefix)}
+                  >
+                    <span>{prefix}</span>
+                    <span>{commandLabels[action]}</span>
+                  </button>
+                ))}
               </div>
+            ) : null}
+          </div>
+        </div>
+        <div className="capture-body">
+          {needsCommandBody && !locked ? (
+            <p id={`${commandMenuId}-body`} className="capture-error" role="status">{t("请在指令后输入内容。")}</p>
+          ) : null}
+          {projectTodo || (!manualTodo && todoFields && title) ? (
+            <div className="capture-meta">
+              {projectTodo ? (
+                <div className="capture-project">
+                  <span>{t("所属项目")}</span>
+                  <strong>{projectName(project, t("个人待办"))}</strong>
+                </div>
+              ) : null}
+              {!manualTodo && todoFields && title ? (
+                <div className="capture-fields">
+                  <div className="capture-field ai">
+                    <b>{t("优先级")}</b>
+                    {t(priorityLabel[suggestion?.priority ?? "medium"])}
+                  </div>
+                  <div className="capture-field ai">
+                    <b>{t("象限")}</b>
+                    {t(quadrantLabel[suggestion?.quadrant ?? "not_urgent_important"])}
+                  </div>
+                </div>
+              ) : null}
             </div>
-            <div className="capture-due">
-              <label htmlFor={`${dateId}-planned`} className="field-label">{t("计划开始")}</label>
-              <input
-                id={`${dateId}-planned`}
-                ref={plannedStartInput}
-                className="text-input"
-                type="datetime-local"
-                value={draft.plannedStart}
+          ) : null}
+          <div className={sendToInbox ? "capture-context capture-context-inbox" : "capture-context"}>
+            <div>
+              <label htmlFor="capture-workspace" className="field-label">{t(projectTodo ? "执行目录" : "工作区")}</label>
+              <ChoiceSelect
+                id="capture-workspace"
+                value={selectedWorkspaceId}
                 disabled={locked}
-                onChange={(event) => store.edit({ plannedStart: event.currentTarget.value })}
+                options={[
+                  { value: temporaryWorkspaceId, label: t("临时工作区") },
+                  ...(invalidWorkspace ? [{ value: selectedWorkspaceId, label: t("当前工作区不可用"), disabled: true }] : []),
+                  ...workspaces.map((entry) => ({
+                    value: entry.id,
+                    label: entry.id === defaultDirectory?.id ? t("默认工作区 · {0}", entry.name) : entry.name,
+                  })),
+                ]}
+                onChange={changeWorkspace}
               />
+            </div>
+            {!sendToInbox ? <div>
+              <label htmlFor="capture-target" className="field-label">{t("交给谁")}</label>
+              <ChoiceSelect
+                id="capture-target"
+                value={target}
+                disabled={locked}
+                options={[
+                  { value: "", label: t("未分配") },
+                  ...(chosenGroup !== null ? [{ value: "automatic", label: t("恢复自动选择小组") }] : []),
+                  ...(groupId && !targetGroup ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
+                  ...groups.map((group) => ({
+                    value: group.id,
+                    label: group.name + (projectTodo
+                      ? project.defaultGroupId === group.id ? t(" · 项目默认") : ""
+                      : workspace?.defaultGroupId === group.id ? t(" · 工作区默认") : ""),
+                    disabled: !canUseWorkspace(group),
+                  })),
+                  ...(!command && mode === "capture" ? [{ value: "chat", label: t("只开个会话") }] : []),
+                ]}
+                onChange={(groupChoice) => store.edit({ groupChoice: groupChoice === "automatic" ? null : groupChoice })}
+              />
+            </div> : null}
+            {window.agenta?.pickDirectory ? (
+              <button type="button" className="ghost-button capture-add-directory" disabled={locked || !online} onClick={() => void addWorkspace()}>
+                {t(projectTodo ? "添加执行目录" : "＋ 添加工作区")}
+              </button>
+            ) : null}
+            {invalidProject ? (
+              <p className="capture-error" role="alert">{t("当前项目已不可用，请返回后选择其他项目。")}</p>
+            ) : invalidWorkspace ? (
+              <div className="capture-error">
+                <p role="alert">{t("当前工作区不可用，请选择其他工作区。")}</p>
+                {workspaceChoice ? <button type="button" className="ghost-button" disabled={locked}
+                  onClick={() => changeWorkspace(null)}>{t("恢复默认执行目录")}</button> : null}
+              </div>
+            ) : invalidGroup ? (
+              <p className="capture-error" role="alert">{t(!targetGroup
+                ? "上次选择的小组已不可用，请重新选择。"
+                : "当前小组无法使用这个工作区，请更换小组或工作区。")}</p>
+            ) : needsGroup ? (
+              <p className="capture-error" role="alert">{t(noEligibleGroups
+                ? "没有可在当前目录开工的小组，请更换执行目录或添加小组。"
+                : "选择小组后才能创建并开始。")}</p>
+            ) : missingProjectDirectory && workspaceChoice === null ? (
+              <p className="capture-error" role="status">{t("项目默认目录已不可用，当前使用临时工作区。")}</p>
+            ) : null}
+          </div>
+          {todoFields ? (
+            <>
+              <div className="capture-dates">
+                <div className="capture-due">
+                  <label htmlFor={`${dateId}-planned`} className="field-label">{t("计划开始")}</label>
+                  <div className="capture-date-controls">
+                    <input
+                      id={`${dateId}-planned`}
+                      ref={plannedStartInput}
+                      className="text-input"
+                      type="datetime-local"
+                      value={draft.plannedStart}
+                      disabled={locked}
+                      onChange={(event) => store.edit({ plannedStart: event.currentTarget.value })}
+                    />
+                    {draft.plannedStart ? (
+                      <button type="button" className="ghost-button" disabled={locked}
+                        aria-label={t("清除计划开始时间")} onClick={() => {
+                          store.edit({ plannedStart: "" });
+                          plannedStartInput.current?.focus();
+                        }}>{t("清空")}</button>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="capture-due">
+                  <label htmlFor={dateId} className="field-label">{t("截止时间")}</label>
+                  <div className="capture-date-controls">
+                    <input
+                      id={dateId}
+                      ref={dateInput}
+                      className="text-input"
+                      type="date"
+                      value={date}
+                      disabled={locked}
+                      onChange={(event) => store.edit({ dueDate: event.currentTarget.value })}
+                    />
+                    {date ? (
+                      <button type="button" className="ghost-button" disabled={locked}
+                        aria-label={t("清除截止日期")} onClick={() => {
+                          store.edit({ dueDate: "" });
+                          dateInput.current?.focus();
+                        }}>{t("清空")}</button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
               {startSuggestion ? (
-                <button type="button" className="ghost-button" onClick={() => {
+                <button type="button" className="ghost-button capture-start-suggestion" onClick={() => {
                   store.edit({ plannedStart: startSuggestion });
                   plannedStartInput.current?.focus();
                 }}>{t("采用计划开始建议 {0}", startSuggestion.replace("T", " "))}</button>
               ) : null}
-              {draft.plannedStart ? (
-                <button type="button" className="ghost-button" disabled={locked}
-                  aria-label={t("清除计划开始时间")} onClick={() => {
-                    store.edit({ plannedStart: "" });
-                    plannedStartInput.current?.focus();
-                  }}>{t("清空")}</button>
-              ) : null}
-            </div>
-            {invalidDates ? <p className="capture-error" role="alert">{invalidDates}</p> : null}
-            <div className="capture-criteria">
-              <div className="capture-criteria-header">
-                <label className="field-label" htmlFor={criteriaId}>{t("完成标准")}</label>
-                {draft.doneWhen === null && suggestedDoneWhen
-                  ? <span className="capture-criteria-hint" id={`${criteriaId}-hint`}>{t("留空使用建议")}</span>
-                  : null}
-                {suggestedDoneWhen || draft.doneWhen ? (
-                  <button
-                    type="button"
-                    className="ghost-button"
-                    aria-label={t(draft.doneWhen === "" ? "使用建议的完成标准" : "清除完成标准")}
-                    disabled={locked}
-                    onClick={() => store.edit({ doneWhen: draft.doneWhen === "" ? null : "" })}
-                  >{t(draft.doneWhen === "" ? "使用建议" : "清空")}</button>
-                ) : null}
+              {invalidDates ? <p className="capture-error" role="alert">{invalidDates}</p> : null}
+              <div className="capture-criteria">
+                <div className="capture-criteria-header">
+                  <label className="field-label" htmlFor={criteriaId}>{t("完成标准")}</label>
+                  {draft.doneWhen === null && suggestedDoneWhen
+                    ? <span className="capture-criteria-hint" id={`${criteriaId}-hint`}>{t("留空使用建议")}</span>
+                    : null}
+                  {suggestedDoneWhen || draft.doneWhen ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      aria-label={t(draft.doneWhen === "" ? "使用建议的完成标准" : "清除完成标准")}
+                      disabled={locked}
+                      onClick={() => store.edit({ doneWhen: draft.doneWhen === "" ? null : "" })}
+                    >{t(draft.doneWhen === "" ? "使用建议" : "清空")}</button>
+                  ) : null}
+                </div>
+                <textarea
+                  id={criteriaId}
+                  className="textarea"
+                  style={{ minHeight: 54 }}
+                  readOnly={locked}
+                  value={draft.doneWhen ?? ""}
+                  aria-describedby={draft.doneWhen === null && suggestedDoneWhen ? `${criteriaId}-hint` : undefined}
+                  onChange={(event) => store.edit({ doneWhen: event.currentTarget.value })}
+                  placeholder={draft.doneWhen === null && suggestedDoneWhen ? suggestedDoneWhen : t("怎样算做完？")}
+                />
               </div>
-              <textarea
-                id={criteriaId}
-                className="textarea"
-                style={{ minHeight: 54 }}
-                readOnly={locked}
-                value={draft.doneWhen ?? ""}
-                aria-describedby={draft.doneWhen === null && suggestedDoneWhen ? `${criteriaId}-hint` : undefined}
-                onChange={(event) => store.edit({ doneWhen: event.currentTarget.value })}
-                placeholder={draft.doneWhen === null && suggestedDoneWhen ? suggestedDoneWhen : t("怎样算做完？")}
-              />
+            </>
+          ) : null}
+        </div>
+        {awaitingRetry && !busy ? (
+          <div className="capture-confirmation">
+            <p role="alert">{t(draft.todoSaved
+              ? "Todo 已创建，开工结果未确认。重试会沿用同一次提交。"
+              : "提交未确认。可重试同一次提交，也可核对结果后编辑草稿。")}</p>
+            <div>
+              <button type="button" className="primary-button" disabled={!online} onClick={() => void submit()}>
+                {t("重试提交")}
+              </button>
+              {!draft.todoSaved ? <button type="button" className="ghost-button" onClick={() => {
+                store.edit({ editingPending: true });
+                textarea.current?.focus();
+              }}>{t("核对后编辑草稿")}</button> : null}
+              <button type="button" className="ghost-button" onClick={() => {
+                store.clear();
+                textarea.current?.focus();
+              }}>{t("清空草稿")}</button>
             </div>
-          </>
+          </div>
+        ) : null}
+        {draft.unconfirmed && !busy ? (
+          <div className="capture-confirmation">
+            <p role="alert">{draft.sharedReview
+              ? t("请先在「{0} / {1}」核对是否已保存。", draft.sharedReview.spaceName, draft.sharedReview.projectName)
+              : t("未能确认是否已提交。请先检查是否已保存，再决定是否重试。")}</p>
+            <div>
+              <button type="button" className="ghost-button" onClick={() => {
+                const previous = draft.sharedReview;
+                store.edit({ unconfirmed: false, sharedReview: null });
+                if (previous) {
+                  setSharedSelection(previous);
+                  setSharing(true);
+                } else textarea.current?.focus();
+              }}>{t("确认未保存，允许重试")}</button>
+              <button type="button" className="ghost-button" onClick={() => {
+                store.clear();
+                textarea.current?.focus();
+              }}>{t("清空草稿")}</button>
+            </div>
+          </div>
         ) : null}
       </div>
-      {awaitingRetry && !busy ? (
-        <div className="capture-confirmation">
-          <p role="alert">{t(draft.todoSaved
-            ? "Todo 已创建，开工结果未确认。重试会沿用同一次提交。"
-            : "提交未确认。可重试同一次提交，也可核对结果后编辑草稿。")}</p>
-          <div>
-            <button type="button" className="primary-button" onClick={() => void submit()}>
-              {t("重试提交")}
-            </button>
-            {!draft.todoSaved ? <button type="button" className="ghost-button" onClick={() => {
-              store.edit({ editingPending: true });
-              textarea.current?.focus();
-            }}>{t("核对后编辑草稿")}</button> : null}
-            <button type="button" className="ghost-button" onClick={() => {
-              store.clear();
-              textarea.current?.focus();
-            }}>{t("清空草稿")}</button>
-          </div>
-        </div>
-      ) : null}
-      {draft.unconfirmed && !busy ? (
-        <div className="capture-confirmation">
-          <p role="alert">{draft.sharedReview
-            ? t("请先在「{0} / {1}」核对是否已保存。", draft.sharedReview.spaceName, draft.sharedReview.projectName)
-            : t("未能确认是否已提交。请先检查是否已保存，再决定是否重试。")}</p>
-          <div>
-            <button type="button" className="ghost-button" onClick={() => {
-              const previous = draft.sharedReview;
-              store.edit({ unconfirmed: false, sharedReview: null });
-              if (previous) {
-                setSharedSelection(previous);
-                setSharing(true);
-              } else textarea.current?.focus();
-            }}>{t("确认未保存，允许重试")}</button>
-            <button type="button" className="ghost-button" onClick={() => {
-              store.clear();
-              textarea.current?.focus();
-            }}>{t("清空草稿")}</button>
-          </div>
-        </div>
-      ) : null}
       <div className="capture-footer">
         {manualTodo ? (
           <button type="button" className="ghost-button" disabled={busy} onClick={close}>{t("取消")}</button>
@@ -721,6 +739,7 @@ export function QuickCapture({
             {t("独立会话")}
           </button>
         )}
+        {!online ? <span role="status">{t("连接恢复后可用")}</span> : null}
         <div className="capture-actions">
           {!manualTodo && projects && (standalone ? window.agenta?.openSharedTodo : onOpenSharedTodo) ? (
             <button type="button" className="ghost-button" disabled={locked || !!draft.pending}

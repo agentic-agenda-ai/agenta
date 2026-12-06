@@ -557,11 +557,6 @@ export function TodoDetail({
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={title}>{title}</h1>
           <div className="todo-heading-actions">
-            {tab === "overview" ? (
-              <button type="button" className="ghost-button" onClick={() => void copyHandoff()}>
-                {t("复制交接摘要")}
-              </button>
-            ) : null}
             {archived ? (
               <button type="button" className="primary-button" disabled={!online || detailBusy}
                 aria-describedby="todo-restore-hint" onClick={() => void updateStatus("ready")}>
@@ -569,6 +564,9 @@ export function TodoDetail({
               </button>
             ) : (
               <>
+                <button type="button" className="ghost-button todo-detail-edit" ref={editButton} onClick={() => setEditing(true)}>
+                  {t("编辑")}
+                </button>
                 {startFromOverview ? (
                   <button type="button" className="primary-button" disabled={!online || detailBusy || !draftAgent || Boolean(startBlock)}
                     title={startBlock ?? (!online ? t("连接恢复后可用") : !draftAgent ? t("没有可用的 Agent") : undefined)}
@@ -580,10 +578,6 @@ export function TodoDetail({
                 ) : (todo.status === "done" ? tab !== "overview" : showStageLink) && !(evidence && tab === "sessions") ? (
                   <button type="button" className="primary-button" title={nextStepHint} onClick={openNextStep}>{stageLinkLabel}</button>
                 ) : null}
-                {onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
-                <button type="button" className="ghost-button todo-detail-edit" ref={editButton} onClick={() => setEditing(true)}>
-                  {t("编辑")}
-                </button>
               </>
             )}
           </div>
@@ -612,7 +606,6 @@ export function TodoDetail({
           {todo.plannedStartAt ? <span className="todo-detail-fact">{t("计划开始")} {dateTime(todo.plannedStartAt)}</span> : null}
           {todo.dueAt ? <span className="todo-detail-fact todo-detail-due">{t("截止")} {dateTime(todo.dueAt)}</span> : null}
         </div>
-        {archived && onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
         {prerequisites.length > 0 ? (
           <div className="todo-prerequisites">
             <span className="field-label">{t("前置 Todo")}</span>
@@ -828,23 +821,29 @@ export function TodoDetail({
             </div>
             <TodoPullRequests todo={todo} onOpenLink={openLink} />
             <TodoDelegations todo={todo} onOpenTodo={onOpenTodo} />
-            {!archived ? (
-              <div>
-                {!online || closureBlock ? (
-                  <p id="todo-close-hint" className="todo-action-hint">{!online ? t("连接恢复后可用") : closureBlock}</p>
-                ) : null}
-                <div className="todo-workflow-actions">
-                  <button type="button" className="ghost-button" disabled={!online || detailBusy || (!closed && Boolean(closureBlock))}
-                    aria-describedby={!online || (!closed && closureBlock) ? "todo-close-hint" : undefined}
-                    onClick={() => void updateStatus(closed ? "ready" : "done")}>
-                    {t(closed ? "重新打开" : "标记完成")}
-                  </button>
-                  <button type="button" className="ghost-button danger" disabled={!online || detailBusy || Boolean(closureBlock)}
-                    aria-describedby={!online || closureBlock ? "todo-close-hint" : undefined}
-                    onClick={() => void updateStatus("archived")}>{t("归档")}</button>
-                </div>
+            <footer className="todo-overview-footer">
+              <div className="todo-overview-tools">
+                <button type="button" className="ghost-button" onClick={() => void copyHandoff()}>{t("复制交接摘要")}</button>
+                {onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
               </div>
-            ) : null}
+              {!archived ? (
+                <div className="todo-overview-lifecycle">
+                  <div className="todo-workflow-actions">
+                    <button type="button" className="ghost-button" disabled={!online || detailBusy || (!closed && Boolean(closureBlock))}
+                      aria-describedby={!online || (!closed && closureBlock) ? "todo-close-hint" : undefined}
+                      onClick={() => void updateStatus(closed ? "ready" : "done")}>
+                      {t(closed ? "重新打开" : "标记完成")}
+                    </button>
+                    <button type="button" className="ghost-button" disabled={!online || detailBusy || Boolean(closureBlock)}
+                      aria-describedby={!online || closureBlock ? "todo-close-hint" : undefined}
+                      onClick={() => void updateStatus("archived")}>{t("归档")}</button>
+                  </div>
+                  {!online || closureBlock ? (
+                    <p id="todo-close-hint" className="todo-action-hint">{!online ? t("连接恢复后可用") : closureBlock}</p>
+                  ) : null}
+                </div>
+              ) : null}
+            </footer>
           </>
         ) : null}
 

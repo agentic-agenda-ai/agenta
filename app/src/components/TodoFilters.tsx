@@ -111,7 +111,10 @@ export function TodoFilters({
           className="todo-filter-clear"
           aria-label={t("清除筛选")}
           title={t("清除筛选")}
-          onClick={() => onChange(emptyTodoFilters)}
+          onClick={(event) => {
+            event.currentTarget.parentElement?.querySelector<HTMLElement>("select, .todo-today")?.focus();
+            onChange(emptyTodoFilters);
+          }}
         >
           <span aria-hidden="true">×</span>
         </button>

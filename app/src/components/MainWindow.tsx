@@ -348,6 +348,7 @@ export function MainWindow() {
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
   const [workerAgentId, setWorkerAgentId] = useState<string>();
   const [captureMode, setCaptureMode] = useState<"todo" | "capture" | null>(null);
+  const captureTrigger = useRef<HTMLElement>(null);
   const [conversationSearch, setConversationSearch] = useState(false);
   const [conversationQuery, setConversationQuery] = useState("");
   const conversationSearchField = useRef<HTMLInputElement>(null);
@@ -1112,10 +1113,11 @@ export function MainWindow() {
     }
   }
 
-  function openCapture() {
+  function openCapture(origin = document.activeElement) {
     if (window.agenta?.toggleCapture) {
       window.agenta.toggleCapture();
     } else {
+      captureTrigger.current = origin instanceof HTMLElement ? origin : null;
       setCaptureMode("capture");
     }
   }
@@ -1152,7 +1154,7 @@ export function MainWindow() {
       setRetainedApprovalTodo(null);
       searchField.current?.focus();
     }}>{t("清除搜索和筛选")}</button> : firstTodo ? (
-      <button type="button" className="primary-button" onClick={openCapture}>{t("记一条待办")}</button>
+      <button type="button" className="primary-button" onClick={(event) => openCapture(event.currentTarget)}>{t("记一条待办")}</button>
     ) : undefined} />;
 
   const todoListProps = {
@@ -1169,7 +1171,7 @@ export function MainWindow() {
   const listTitle = conversationView ? conversationTitle : todoTitle;
   const dialogOpen = Boolean(captureMode || creatingSpace || joiningSpace || projectDialog);
   const quickCapture = view !== "settings" ? (
-    <button className="titlebar-capture" type="button" aria-keyshortcuts="Alt+Space" onClick={openCapture}>
+    <button className="titlebar-capture" type="button" aria-keyshortcuts="Alt+Space" onClick={(event) => openCapture(event.currentTarget)}>
       {t(view === "spaces" ? "个人快速录入" : "快速录入")} <kbd>⌥ Space</kbd>
     </button>
   ) : null;
@@ -1316,7 +1318,12 @@ export function MainWindow() {
                   </div>
                   {!archiveView && !projectScope?.archived && view !== "needs_me" ? <button className="list-create-action" type="button"
                     disabled={awaitingProjectScope} aria-haspopup={todoView ? "dialog" : undefined}
-                    onClick={() => todoView ? setCaptureMode("todo") : openNewConversation(workspaceView)}>
+                    onClick={(event) => {
+                      if (todoView) {
+                        captureTrigger.current = event.currentTarget;
+                        setCaptureMode("todo");
+                      } else openNewConversation(workspaceView);
+                    }}>
                     <ComposeIcon />
                     {t(todoView ? "新建 Todo" : "新对话")}
                   </button> : null}
@@ -1569,6 +1576,7 @@ export function MainWindow() {
             className={captureMode === "todo" ? "capture-dialog todo-create-dialog" : "capture-dialog"}
             role="dialog"
             aria-modal
+            returnFocus={captureTrigger}
             aria-label={captureMode === "capture" ? t("快速录入") : undefined}
             aria-labelledby={captureMode === "todo" ? "todo-create-title" : undefined}
             onKeyDown={(event) => {

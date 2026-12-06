@@ -1,6 +1,8 @@
 .todo-heading-actions,
 .todo-action-source,
 .todo-workflow-actions,
+.todo-overview-tools,
+.todo-copy-actions,
 .todo-memory-source {
   display: flex;
   align-items: center;
@@ -8,9 +10,29 @@
   gap: 6px 8px;
 }
 
-.todo-heading-actions { justify-content: flex-end; }
+.todo-detail-header .todo-heading-row { flex-wrap: wrap; }
 
-.todo-heading-actions > button { white-space: nowrap; }
+.todo-detail-header .todo-heading { flex-basis: min(210px, 100%); }
+
+.todo-heading-actions { margin-inline-start: auto; }
+
+.todo-overview-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 12px;
+}
+
+.todo-overview-lifecycle { margin-inline-start: auto; }
+.todo-overview-lifecycle .todo-workflow-actions { padding-top: 0; }
+
+.todo-copy-actions > button {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+}
 
 .todo-action-hint,
 .todo-inline-error,

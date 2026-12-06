@@ -434,7 +434,24 @@ async function run() {
     // Only the selected fields appear in the preview and request.
     await click(".todo-main .todo-row", "补 SSH 断线测试");
     await find(".todo-heading", "补 SSH 断线测试");
-    await click(".todo-prerequisites button", "发布副本");
+    window.setContentSize(640, 380);
+    await click(".agenda-narrow-back button", "返回列表");
+    await click(".list-create-action", "新建 Todo");
+    await focused(".capture-input textarea");
+    const captureFits = await page(() => {
+      const content = document.querySelector(".capture-content");
+      const footer = document.querySelector(".capture-footer").getBoundingClientRect();
+      return content.scrollHeight > content.clientHeight && footer.bottom <= innerHeight;
+    });
+    assert(captureFits, "New Todo keeps its actions visible while the form scrolls");
+    await page(() => document.querySelector(".dialog-resize-handle").focus());
+    await key(".dialog-resize-handle", { key: "Tab" });
+    await focused(".todo-create .close");
+    await key(".todo-create .close", { key: "Escape" });
+    await modalClosed();
+    await focused(".list-create-action");
+    window.setContentSize(1280, 850);
+    await click(".todo-copy-actions button", "发布副本");
     await input("#publish-copy-space", "team");
     await input("#publish-copy-project", "feishu");
     await find(".capture-sharing-note", "客户端团队");
@@ -464,13 +481,13 @@ async function run() {
       fields: { title: "共享版 SSH 回归", description: "", doneWhen: "共享验收",
         evidenceLinks: ["https://example.test/review"] },
     }]);
-    await click(".todo-prerequisites button", "打开共享副本");
+    await click(".todo-copy-actions button", "打开共享副本");
     await find(".space-list .todo-row[aria-current=true]", "共享版 SSH 回归");
     await page(() => { window.projectFixture.copyListFails = true; });
     await project("Agenta 发版");
     await find(".todo-heading", "补 SSH 断线测试");
-    await click(".todo-prerequisites button", "重试加载共享副本");
-    await find(".todo-prerequisites button", "打开共享副本");
+    await click(".todo-copy-actions button", "重试加载共享副本");
+    await find(".todo-copy-actions button", "打开共享副本");
     assert.equal((await calls("todo.publishCopy")).length, 1);
 
     await click(teamProjects, "共享待办");
@@ -939,6 +956,16 @@ async function run() {
     assert.equal(await disabled(`${dialog} button[type=submit]`), true);
     await click(`${dialog} button`, "取消");
     verified("17", "offline project draft remains editable while writes stay disabled");
+
+    const offlineCreates = (await calls("todo.create")).length;
+    await click(".list-create-action", "新建 Todo");
+    await input(".capture-input textarea", "断线时记录的待办");
+    await find(".capture-footer [role=status]", "连接恢复后可用");
+    assert.equal(await disabled(".capture-footer .primary-button"), true);
+    await key(".capture-input textarea", { key: "Enter" });
+    assert.equal((await calls("todo.create")).length, offlineCreates);
+    assert.equal(await field(".capture-input textarea"), "断线时记录的待办");
+    await click(".capture-footer button", "取消");
 
     await click(".side-settings");
     await click(".settings-nav-item", "执行目录");

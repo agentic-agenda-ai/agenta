@@ -28,20 +28,60 @@
   background: var(--bg-deep);
 }
 
+@media (min-width: 921px) {
+  .list-pane.board-pane {
+    flex: 3 1 0;
+    min-width: 0;
+  }
+
+  .board-pane ~ .detail-pane {
+    flex: 2 1 0;
+    min-width: 318px;
+  }
+
+  .board-pane ~ .detail-pane:has(> .todo-detail-placeholder) {
+    display: none;
+  }
+}
+
 .agenda-board-scroll {
   overflow: auto;
-  padding: 5px 10px 20px;
+  padding: 12px var(--list-gutter) 20px;
 }
 
 .agenda-board-lanes {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
+  gap: 12px;
 }
 
 .agenda-board-lane {
-  flex: 1 0 190px;
+  flex: 1 0 180px;
   min-width: 0;
+  max-width: 268px;
+}
+
+.agenda-board-lane > .list-group-title {
+  padding: 0 2px 8px;
+}
+
+.agenda-stage-cards {
+  display: grid;
+  gap: 6px;
+}
+
+.agenda-quadrant {
+  padding: 4px var(--list-gutter) 12px;
+}
+
+.agenda-quadrant > .list-group-title {
+  padding-inline: 2px;
+}
+
+.agenda-quadrant-empty {
+  padding: 3px 2px;
+  color: var(--muted);
+  font-size: 0.88rem;
 }
 
 .agenda-board-lanes .todo-title {

@@ -38,13 +38,46 @@ export function Avatar({
   );
 }
 
-export function ResizableDialog({ className, width, children, ref, ...props }: Pick<
-  ComponentPropsWithoutRef<"div">, "role" | "aria-modal" | "aria-labelledby" | "onKeyDown" | "tabIndex"
-> & { className: string; width?: number; children: ReactNode; ref?: RefObject<HTMLDivElement | null> }) {
-  const localPanel = useRef<HTMLDivElement>(null);
-  const panel = ref ?? localPanel;
+const openChoice = ":is(.choice-select:open, .choice-popover:popover-open)";
+
+function dialogControls(dialog: HTMLDivElement) {
+  return [...dialog.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], [tabindex]")]
+    .filter((element) => element.tabIndex >= 0 && !element.matches(":disabled") &&
+      !element.parentElement?.closest("select") && element.checkVisibility({ visibilityProperty: true }));
+}
+
+export function ResizableDialog({ className, width, children, initialFocus, returnFocus, onKeyDown, ...props }: Pick<
+  ComponentPropsWithoutRef<"div">, "role" | "aria-modal" | "aria-label" | "aria-labelledby" | "onKeyDown"
+> & {
+  className: string;
+  width?: number;
+  children: ReactNode;
+  initialFocus?: string;
+  returnFocus?: RefObject<HTMLElement | null>;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
   const drag = useRef<{ pointerId: number; x: number; y: number; width: number; height: number }>(null);
   const [size, setSize] = useState<{ width: number; height: number }>();
+
+  useLayoutEffect(() => {
+    const dialog = panel.current;
+    if (!dialog) return;
+    if (!dialog.contains(document.activeElement)) {
+      const controls = initialFocus ? dialogControls(dialog) : [];
+      const start = initialFocus ? controls.find((element) => element.matches(initialFocus)) ?? controls[0] : undefined;
+      (start ?? dialog).focus();
+    }
+
+    return () => {
+      const trigger = returnFocus?.current;
+      // React removes the dialog and updates the background before restoring focus.
+      queueMicrotask(() => {
+        if (!dialog.isConnected && trigger?.isConnected && document.activeElement === document.body) {
+          trigger.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, [initialFocus, returnFocus]);
 
   function resize(width: number, height: number) {
     setSize({ width: Math.max(0, width), height: Math.max(0, height) });
@@ -54,10 +87,22 @@ export function ResizableDialog({ className, width, children, ref, ...props }: P
     <div
       {...props}
       ref={panel}
+      tabIndex={-1}
       className={`resizable-dialog ${className}`}
       data-resized={size ? "" : undefined}
       style={{ width: size?.width ?? width, height: size?.height }}
       onMouseDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        onKeyDown?.(event);
+        if (event.key !== "Tab" || event.defaultPrevented || event.currentTarget.querySelector(openChoice)) return;
+        const controls = dialogControls(event.currentTarget);
+        const first = controls[0];
+        const last = controls.at(-1);
+        const active = document.activeElement;
+        if (controls.some((element) => element === active) && active !== (event.shiftKey ? first : last)) return;
+        event.preventDefault();
+        ((event.shiftKey ? last : first) ?? event.currentTarget).focus();
+      }}
     >
       {children}
       <button
@@ -92,8 +137,6 @@ export function ResizableDialog({ className, width, children, ref, ...props }: P
   );
 }
 
-const openChoice = ":is(.choice-select:open, .choice-popover:popover-open)";
-
 export function Modal({
   title,
   onClose,
@@ -112,41 +155,6 @@ export function Modal({
   returnFocus?: RefObject<HTMLButtonElement | null>;
 }) {
   const titleId = useId();
-  const panel = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const dialog = panel.current;
-    if (!initialFocus || !dialog) return;
-
-    const tabbable = () =>
-      [...dialog.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], [tabindex]")]
-        .filter((element) => element.tabIndex >= 0 && !element.matches(":disabled") &&
-          !element.parentElement?.closest("select") && element.checkVisibility({ visibilityProperty: true }));
-
-    const controls = tabbable();
-    (controls.find((element) => element.matches(initialFocus)) ?? controls[0] ?? dialog).focus();
-
-    const onTab = (event: KeyboardEvent) => {
-      if (event.key !== "Tab" || event.defaultPrevented || dialog.querySelector(openChoice)) return;
-      const controls = tabbable();
-      const first = controls[0];
-      const last = controls.at(-1);
-      const active = document.activeElement;
-      if (controls.some((element) => element === active) && active !== (event.shiftKey ? first : last)) return;
-      event.preventDefault();
-      ((event.shiftKey ? last : first) ?? dialog).focus();
-    };
-    window.addEventListener("keydown", onTab);
-    return () => {
-      window.removeEventListener("keydown", onTab);
-      const trigger = returnFocus?.current;
-      // Wait for React to remove the dialog and commit any navigation.
-      queueMicrotask(() => {
-        if (!dialog.isConnected && trigger?.isConnected && document.activeElement === document.body) {
-          trigger.focus({ preventScroll: true });
-        }
-      });
-    };
-  }, [initialFocus, returnFocus]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -166,12 +174,12 @@ export function Modal({
       if (initialFocus) event.preventDefault();
       onClose();
     }}>
-      <ResizableDialog ref={panel} tabIndex={initialFocus ? -1 : undefined} className="modal" width={width}
+      <ResizableDialog className="modal" width={width} initialFocus={initialFocus} returnFocus={returnFocus}
         role="dialog" aria-modal="true" aria-labelledby={titleId}>
         <div className="modal-head">
           <h2 id={titleId}>{title}</h2>
-          <button className="close" onClick={onClose} aria-label={t("关闭")}>
-            ✕
+          <button type="button" className="close" onClick={onClose} aria-label={t("关闭")}>
+            <span aria-hidden="true">×</span>
           </button>
         </div>
         <div className="modal-body">{children}</div>
