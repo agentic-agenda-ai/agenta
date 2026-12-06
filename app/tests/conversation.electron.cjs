@@ -435,6 +435,13 @@ async function run() {
       select.value = directory;
       select.dispatchEvent(new Event("change", { bubbles: true }));
     }, directory);
+    await until(() => Boolean(document.querySelector(".composer-footer-permission")));
+    assert.equal(await page(() => {
+      const directory = document.querySelector(".standalone-directory").getBoundingClientRect();
+      const permission = document.querySelector(".composer-footer-permission").getBoundingClientRect();
+      return Math.abs(directory.top + directory.height / 2 - permission.top - permission.height / 2) < 0.5 &&
+        permission.left >= directory.right;
+    }), true, "Directory and approval policy share the same footer row");
     await chooseDirectory("");
     await until(() => window.fixture.calls.some(({ method, params }) =>
       method === "runtime.codexPermissionPresets" && params.temporaryWorkspace === true && !params.workspaceId));

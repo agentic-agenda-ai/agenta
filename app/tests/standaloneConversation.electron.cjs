@@ -304,6 +304,14 @@ async function run() {
     await openMenu(chatRow, true);
     await click(menuItem("rename"));
     await shows(`${dialog} h2`, "重命名会话");
+    assert.equal(await page(() => {
+      const label = document.querySelector(".conversation-project-form label");
+      const input = label.querySelector("input");
+      const caption = label.querySelector(".field-label").getBoundingClientRect();
+      const field = input.getBoundingClientRect();
+      return field.top >= caption.bottom && Math.abs(field.left - caption.left) < 0.5 &&
+        Math.abs(field.width - label.getBoundingClientRect().width) < 0.5 && field.height >= 32;
+    }), true, "Rename uses a full-width field below the label");
     const renamedTitle = "Renamed independent chat";
     await fill(`${dialog} input`, "  ");
     assert.equal(await page((dialog) => document.querySelector(`${dialog} button[type="submit"]`).disabled, dialog), true);

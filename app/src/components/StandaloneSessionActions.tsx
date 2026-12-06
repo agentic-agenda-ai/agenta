@@ -281,7 +281,7 @@ export function StandaloneSessionDialog({ session, kind, origin, onClose, onConf
           <>
             <label>
               <span className="field-label">{t(kind === "project" ? "项目名称" : "会话名称")}</span>
-              <input className="input" value={name} onChange={(event) => setName(event.currentTarget.value)}
+              <input className="text-input" value={name} onChange={(event) => setName(event.currentTarget.value)}
                 maxLength={kind === "project" ? 120 : 240} aria-invalid={nameTooLong || undefined} disabled={saving} />
             </label>
             {nameTooLong ? <p role="status">{t("会话名称不能为空或超过 120 个字符")}</p> : null}

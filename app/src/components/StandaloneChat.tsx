@@ -237,7 +237,7 @@ export default function StandaloneChat({
 
   const linkedTodo = bootstrap?.todos.find((todo) => todo.id === session?.todoId && todo.status !== "archived");
   const directoryControl = !session && independent ? (
-    <ChoiceSelect<string> className="standalone-directory" aria-label={t("执行目录")}
+    <ChoiceSelect<string> className="standalone-directory composer-footer-pill" aria-label={t("执行目录")}
       value={workspaceChoice} emptyLabel={t("临时工作区")} disabled={sending || !online || pickingDirectory}
       options={[
         { value: "", label: t("临时工作区") },

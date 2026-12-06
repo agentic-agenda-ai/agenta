@@ -25,7 +25,32 @@
 
 [data-standalone-draft] > .todo-empty-conversation h2 { margin: 0 0 8px; }
 
-.standalone-directory.choice-select { max-inline-size: min(24ch, 100%); }
+.standalone-directory.choice-select {
+  field-sizing: content;
+  inline-size: auto;
+  max-inline-size: min(24ch, 100%);
+  min-block-size: 22px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.2;
+  gap: 6px;
+}
+
+.standalone-directory.choice-select:is(:hover:not(:disabled), :open) {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.standalone-directory.choice-select::picker-icon {
+  inline-size: 5px;
+  block-size: 5px;
+  border-width: 0 1.25px 1.25px 0;
+}
+
 
 .list-title-line > .conversation-list-mode-heading {
   min-inline-size: 0;
