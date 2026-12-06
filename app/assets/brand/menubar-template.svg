@@ -1,0 +1,3 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18">
+<g transform="translate(2,16) scale(0.14)"><mask id="agenta-node-cut" maskUnits="userSpaceOnUse" x="-50" y="-200" width="300" height="300"><rect x="-50" y="-200" width="300" height="300" fill="#fff"/><circle cx="21.29" cy="-78.71" r="20.24" fill="#000"/></mask><g mask="url(#agenta-node-cut)"><circle cx="50" cy="-50" r="40.6" fill="none" stroke="#000" stroke-width="22"/><path d="M90.6,-100 V0" fill="none" stroke="#000" stroke-width="22" stroke-linecap="butt" stroke-linejoin="round"/></g><circle cx="21.29" cy="-78.71" r="14.52" fill="#000"/></g>
+</svg>

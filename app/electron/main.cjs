@@ -63,8 +63,10 @@ function backgroundColor() {
   return nativeTheme.shouldUseDarkColors ? "#232326" : "#f7f8fb";
 }
 
-const TRAY_ICON =
-  "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAJklEQVR42mNgGKzgPw5MtkaiDaLIgP8k4lEDaGHAwKcDqiRl+gMAPZB7hbRsUn0AAAAASUVORK5CYII=";
+const BRAND_DIR = path.join(appRoot, "assets", "brand");
+// trayTemplate@2x.png next to it is picked up automatically on Retina displays.
+const TRAY_ICON = path.join(BRAND_DIR, "trayTemplate.png");
+const DOCK_ICON = path.join(BRAND_DIR, "icon.png");
 
 app.setName("Agenta");
 if (app.isPackaged) app.setAsDefaultProtocolClient("agenta");
@@ -315,7 +317,7 @@ function trayMenu() {
 
 function createTray() {
   if (tray) return;
-  const icon = nativeImage.createFromDataURL(`data:image/png;base64,${TRAY_ICON}`);
+  const icon = nativeImage.createFromPath(TRAY_ICON);
   if (process.platform === "darwin") icon.setTemplateImage(true);
   tray = new Tray(icon);
   tray.setToolTip("Agenta");
@@ -718,6 +720,8 @@ ipcMain.handle("agenta:pick-directory", async (event) => {
 });
 
 app.whenReady().then(async () => {
+  // A packaged build takes its icon from AppIcon.icns; unpackaged runs would show Electron's.
+  if (process.platform === "darwin" && app.dock && !app.isPackaged) app.dock.setIcon(DOCK_ICON);
   nativeTheme.on("updated", () => {
     mainWindow?.setBackgroundColor(backgroundColor());
     captureWindow?.setBackgroundColor(backgroundColor());

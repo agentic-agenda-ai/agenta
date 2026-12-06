@@ -2,6 +2,7 @@ import { t } from "../lib/i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode, type RefObject } from "react";
 import { useApp } from "../state";
 import { initials } from "../lib/format";
+import { AgentaWordmark } from "./Brand";
 
 const resizeDirections: Partial<Record<string, [number, number]>> = {
   ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
@@ -201,8 +202,7 @@ export function Toasts() {
 export function Splash({ error }: { error?: string | null }) {
   return (
     <div className="splash">
-      <div className="logo">A</div>
-      <div>Agenta</div>
+      <AgentaWordmark className="logo" />
       {error ? (
         <div className="error">
           <p>{t("无法连接 agentad：")}{error}</p>

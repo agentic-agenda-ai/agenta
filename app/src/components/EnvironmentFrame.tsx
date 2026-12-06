@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { flushConversationDrafts } from "../lib/conversation-drafts";
 import { t } from "../lib/i18n";
 import { useApp } from "../state";
+import { AgentaWordmark } from "./Brand";
 import { Modal } from "./ui";
 
 const connectionErrors: Record<string, string> = {
@@ -82,7 +83,7 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
     <div className="environment-frame">
       <div className={`environment-bar${capture ? " capture-environment-bar" : canSwitch ? " desktop-environment-bar" : ""}`}
         data-connection={connection} inert={toolbar?.inert || editing}>
-        {!capture && <span className="brand">Agenta</span>}
+        {!capture && <AgentaWordmark className="brand" />}
         {canSwitch && isRemote && (
           <span className="environment-status" role="status">
             <strong>{t("SSH 远端")}</strong>

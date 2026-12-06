@@ -13,6 +13,8 @@
   --muted: #9a9aa0;
   --dim: #7d7d84;
   --accent: #0a84ff;
+  --brand-blue: #3b9bff;
+  --brand-node: #ffb01f;
   --accent-soft: rgba(10, 132, 255, 0.16);
   --green: #30d158;
   --orange: #ff9f0a;
@@ -52,6 +54,7 @@
   --muted: #536176;
   --dim: #626f80;
   --accent: #075fca;
+  --brand-blue: #0a6cff;
   --green: #157544;
   --orange: #9b4c08;
   --red: #bc303b;
@@ -142,9 +145,11 @@ select {
 }
 
 .brand {
+  flex: none;
+  display: block;
+  height: 18px;
+  width: auto;
   color: var(--text);
-  font-size: 1.04rem;
-  font-weight: 650;
 }
 
 .titlebar-capture {
@@ -3816,16 +3821,11 @@ label.field-label {
 }
 
 .splash .logo {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: linear-gradient(135deg, #0a84ff, #bf5af2);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 800;
-  font-size: 1.6rem;
-  color: #fff;
+  display: block;
+  height: 34px;
+  width: auto;
+  margin-bottom: 4px;
+  color: var(--text);
 }
 
 .splash .error {
