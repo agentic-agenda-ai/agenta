@@ -467,30 +467,31 @@ test("completed work folds routine progress and approval receipts without swallo
   const history = [
     event(1, "user_message", { text: "Check this" }),
     event(2, "turn_started", { data: { turnId: "current" } }),
-    event(3, "assistant_message", { text: "I'll check." }),
-    event(4, "tool_started", { tool: "bash", title: "Run the check", data: { itemId: "check" } }),
-    event(5, "approval_requested", { data: { id: "check", title: "Run the check" } }),
-    event(6, "approval_resolved", { data: { approvalId: "check", decision: "acceptForSession" } }),
-    event(7, "tool_completed", { tool: "bash", data: { itemId: "check" } }),
-    event(8, "assistant_message", { text: "Checked once." }),
-    event(9, "turn_completed", { status: "completed", data: { turnId: "wrong" }, createdAt: "2026-12-01T08:00:12Z" }),
-    event(10, "tool_completed", { tool: "bash", title: "Second check", status: "failed" }),
-    event(11, "assistant_message", { text: "The second check failed." }),
+    event(3, "user_message", { text: "Include the second check" }),
+    event(4, "assistant_message", { text: "I'll check." }),
+    event(5, "tool_started", { tool: "bash", title: "Run the check", data: { itemId: "check" } }),
+    event(6, "approval_requested", { data: { id: "check", title: "Run the check" } }),
+    event(7, "approval_resolved", { data: { approvalId: "check", decision: "acceptForSession" } }),
+    event(8, "tool_completed", { tool: "bash", data: { itemId: "check" } }),
+    event(9, "assistant_message", { text: "Checked once." }),
+    event(10, "turn_completed", { status: "completed", data: { turnId: "wrong" }, createdAt: "2026-12-01T08:00:12Z" }),
+    event(11, "tool_completed", { tool: "bash", title: "Second check", status: "failed" }),
+    event(12, "assistant_message", { text: "The second check failed." }),
   ];
   const project = (events) => compactInlineActivity(buildTimeline(events, "inline"), events);
   const running = project(history);
   assert.equal(running.some((row) => row.kind === "finishedWork"), false);
-  assert.deepEqual(running[2].entries.map(({ seq }) => seq), [4, 6]);
-  const settled = project([...history, event(12, "turn_completed", {
+  assert.deepEqual(running[3].entries.map(({ seq }) => seq), [5, 7]);
+  const settled = project([...history, event(13, "turn_completed", {
     status: "completed", data: { turnId: "current" }, createdAt: "2026-12-01T08:00:25Z",
   })]);
   assert.deepEqual(settled.map(({ kind, seq }) => [kind, seq]), [
-    ["user", 1], ["finishedWork", 2], ["actions", 10], ["assistant", 11],
+    ["user", 1], ["user", 3], ["finishedWork", 2], ["actions", 11], ["assistant", 12],
   ]);
-  assert.equal(settled[1].elapsed, "25 秒");
-  assert.deepEqual(settled[1].entries.map(({ seq }) => seq), [3, 4, 8]);
-  assert.equal(settled[2].entries[0].status, "failed");
-  assert.equal(findMessageAnchor(buildTimeline(history, "inline"), 3), 3);
+  assert.equal(settled[2].elapsed, "25 秒");
+  assert.deepEqual(settled[2].entries.map(({ seq }) => seq), [4, 5, 9]);
+  assert.equal(settled[3].entries[0].status, "failed");
+  assert.equal(findMessageAnchor(buildTimeline(history, "inline"), 4), 4);
 });
 
 test("inline plans keep native progress in place and clear their live step when the turn ends", () => {

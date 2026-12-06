@@ -273,15 +273,18 @@ export function compactInlineActivity(
       if (row.kind === "proposedPlan" || (row.kind === "assistant" && row.finalSeq !== undefined)) break;
     }
     if (answer < start.firstRow) return;
+    // A user can add a clarification just after the runtime starts the turn.
+    let first = start.firstRow;
+    while (first < answer && rows[first].kind === "user") first++;
     const entries: InlineEntry[] = [];
     // Keep user messages, failures, and other visible interruptions in their original order.
-    let next = start.firstRow;
+    let next = first;
     for (; next < answer; next++) {
       const row = rows[next];
       if (!canFoldWork(row)) break;
       if (row.kind !== "reasoning" || row.text.trim()) entries.push(row);
     }
-    rows.splice(start.firstRow, next - start.firstRow, {
+    rows.splice(first, next - first, {
       kind: "finishedWork",
       seq: start.event.seq,
       at: start.event.createdAt,
