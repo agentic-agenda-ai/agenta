@@ -4920,7 +4920,7 @@ label.field-label {
 .desktop-environment-bar { padding-left: 84px; }
 
 /* Align the wordmark’s lowercase letters with the native window controls. */
-.desktop-environment-bar .brand { transform: translateY(1.5px); }
+.desktop-environment-bar .brand { transform: translateY(3px); }
 .capture-environment-bar { min-height: 36px; }
 .environment-actions {
   display: flex;
