@@ -19,6 +19,7 @@ function installFixture() {
     id: "standalone", title: "Independent fixture chat", todoId: null, agentId: "primary", workspaceId: workspace.id,
     runtime: "fake", model: "fake-smart", effort: "medium", status: "waiting_input", worktreePath: "/fixture/worktree",
     branch: "agenta/standalone", eventCount: 1, unread: false, createdAt: at, updatedAt: at,
+    sidebar: { pinned: false, settled: true, snoozedUntil: null },
   };
   const snapshot = {
     settings: { onboarded: true, defaultAgentId: "primary" },
@@ -52,7 +53,8 @@ function installFixture() {
     seed() {
       const idle = { ...session, todoId: null, status: "waiting_input", pendingApproval: null, turnId: null, eventCount: 1 };
       snapshot.sessions.push(
-        { ...idle, id: this.id, title: "Searchable fixture chat" },
+        { ...idle, id: this.id, title: "Searchable fixture chat",
+          sidebar: { pinned: false, settled: false, snoozedUntil: new Date(Date.now() + 3_600_000).toISOString() } },
         { ...idle, id: "search-other", title: "Other workspace fixture chat", workspaceId: null },
         { ...idle, id: this.archivedId, title: "Archived fixture chat", status: "archived" },
         { ...idle, id: "search-running", title: "Running fixture chat", status: "running" },
@@ -134,19 +136,13 @@ function installFixture() {
           return reply(target);
         case "session.updateSidebar": {
           const { type, title } = params.action;
-          const sidebar = { pinned: false, settled: false, snoozedUntil: null, ...target.sidebar };
           if (type === "rename") target.title = title;
-          if (type === "pin") Object.assign(sidebar, { pinned: true, settled: false, snoozedUntil: null });
-          if (type === "unpin") sidebar.pinned = false;
-          if (type === "settle") Object.assign(sidebar, { pinned: false, settled: true, snoozedUntil: null });
-          if (type === "unsettle") sidebar.settled = false;
-          if (type === "unsnooze") sidebar.snoozedUntil = null;
-          if (type === "snoozeHour" || type === "snoozeDay") {
-            sidebar.settled = false;
-            const delay = fixture.snoozeForMs ?? (type === "snoozeHour" ? 3_600_000 : 86_400_000);
-            sidebar.snoozedUntil = new Date(Date.now() + delay).toISOString();
+          else if (type === "pin") target.sidebar = { pinned: true };
+          else if (type === "unpin") delete target.sidebar;
+          else {
+            fixture.unexpected.push(`session.updateSidebar ${type}`);
+            return emit({ error: { message: "Unexpected sidebar action" } });
           }
-          target.sidebar = sidebar.pinned || sidebar.settled || sidebar.snoozedUntil ? sidebar : undefined;
           target.updatedAt = new Date().toISOString();
           search.publish({ type: "sessionUpserted", session: target });
           return reply(target);
@@ -246,9 +242,8 @@ async function run() {
     const menuItem = (action) => `${menu}[data-item="${action}"]`;
     const menuKey = (key) => page((key) => document.activeElement.dispatchEvent(
       new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })), key);
-    const conversationMenuLabels = ["置顶", "收尾会话", "暂缓", "重命名会话…",
+    const conversationMenuLabels = ["置顶", "重命名会话…",
       "转为项目…", "转为 Todo", "复制", "复制会话", "归档会话", "删除会话…"];
-    const sectionToggle = (bucket) => `button[data-conversation-section="${bucket}"]`;
     const openMenu = async (row, keyboard = false) => {
       await until((row) => document.querySelector(row)?.checkVisibility(), row);
       await page((row, keyboard) => {
@@ -284,6 +279,7 @@ async function run() {
     await recent();
     await showsListMode("standalone", "最近对话");
     await absent(".list-toolbar .conversation-archive-switch");
+    await shows(`${chatRow}[data-conversation-bucket="active"]`, chatTitle);
     await openMenu(chatRow);
     assert.deepEqual(await menuLabels(), conversationMenuLabels);
     await page((trigger) => document.querySelector(trigger).focus(), menuItem("copy-reference"));
@@ -326,35 +322,13 @@ async function run() {
     await openMenu(chatRow, true);
     await click(menuItem("pin"));
     await shows(`${chatRow}[data-conversation-bucket="pinned"]`, chatTitle);
+    await until((row) => document.activeElement.matches(row), chatRow);
     await openMenu(chatRow, true);
-    await click(menuItem("settle"));
-    await shows(sectionToggle("settled"), "已收尾");
-    await until((toggle) => document.activeElement.matches(`${toggle}[aria-expanded="false"]`), sectionToggle("settled"));
-    await until((row) => document.querySelector(`${row}[data-conversation-bucket="settled"]`)?.hidden, chatRow);
-    await click(sectionToggle("settled"));
-    await openMenu(chatRow, true);
-    await click(menuItem("unsettle"));
+    await click(menuItem("unpin"));
     await shows(`${chatRow}[data-conversation-bucket="active"]`, chatTitle);
-
-    await openMenu(chatRow, true);
-    await click(menuItem("snooze"));
-    await click(menuItem("snoozeHour"));
-    await shows(sectionToggle("snoozed"), "已暂缓");
-    await click(sectionToggle("snoozed"));
-    await shows(chatRow, "暂缓至");
-    await openMenu(chatRow, true);
-    await click(menuItem("unsnooze"));
-    await absent(sectionToggle("snoozed"));
-    await page(() => { window.fixture.snoozeForMs = 1_000; });
-    await openMenu(chatRow, true);
-    await click(menuItem("snooze"));
-    await click(menuItem("snoozeDay"));
-    await shows(`${chatRow}[data-conversation-bucket="snoozed"]`, chatTitle);
-    await shows(`${chatRow}[data-conversation-bucket="active"]`, chatTitle);
-    assert.deepEqual((await calls("session.updateSidebar")).slice(-7).map(({ action }) => action.type),
-      ["rename", "pin", "settle", "unsettle", "snoozeHour", "unsnooze", "snoozeDay"]);
-    await page(() => { delete window.fixture.snoozeForMs; });
-    console.log("Keyboard copy submenu, rename validation, section focus, settlement, and snooze/wake passed");
+    await until((row) => document.activeElement.matches(row), chatRow);
+    assert.deepEqual((await calls("session.updateSidebar")).slice(-2).map(({ action }) => action.type), ["pin", "unpin"]);
+    console.log("Keyboard copy submenu, rename validation, and pin/unpin focus passed");
     await click(chatRow);
     await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
     await absent(`${pane} .conversation-overview-trigger`);
@@ -567,16 +541,14 @@ async function run() {
     });
     const archivedId = await page(() => window.fixture.search.archivedId);
     const hit = (sessionId, excerpt, seq = 1) => ({ sessionId, seq, title: "Stored hit title", excerpt });
-    await shows(searchable, "Searchable fixture chat");
+    await shows(`${searchable}[data-conversation-bucket="active"]`, "Searchable fixture chat");
     await absent(`${searchable} .chip`);
     await shows(`${row("Running fixture chat")} .chip`, "运行中");
     await shows(`${row("Failed fixture chat")} .chip`, "失败");
     await shows(`${row("Approval fixture chat")} .chip`, "等你批准");
     await shows(`${question} .chip`, "等待你的回答");
     await openMenu(question, true);
-    for (const action of ["settle", "snooze", "delete"]) {
-      assert.equal(await page((item) => document.querySelector(item).disabled, menuItem(action)), true);
-    }
+    assert.equal(await page((item) => document.querySelector(item).disabled, menuItem("delete")), true);
     await click(menuItem("archive"));
     await shows(`${dialog} h2`, "归档会话");
     assert.equal((await calls("session.archive")).length, 1);

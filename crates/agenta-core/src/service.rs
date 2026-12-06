@@ -413,7 +413,6 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         let was_waiting_for_approval = session.status == SessionStatus::WaitingApproval;
         let lost_approval = session.pending_approval.take();
         session.status = SessionStatus::Interrupted;
-        session.reactivate_sidebar();
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
         event.data = Some(serde_json::json!({
             "turnId": session.turn_id.take(),

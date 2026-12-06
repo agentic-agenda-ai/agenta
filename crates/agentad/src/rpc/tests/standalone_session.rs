@@ -37,7 +37,9 @@ async fn delete_error(state: &AppState, session: &Session, reason: &str) {
 async fn sidebar_metadata_survives_reload_and_does_not_follow_a_copy_or_conversion() {
     let (state, events) = fixture_with_events().await;
     let event_task = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
     let session = temporary_session(&state).await;
+    wait_for_input(&mut updates, &session.id).await;
     let params = |action| Some(json!({"sessionId": session.id, "action": action}));
     assert!(serde_json::to_value(&session).unwrap().get("sidebar").is_none());
 
@@ -63,21 +65,24 @@ async fn sidebar_metadata_survives_reload_and_does_not_follow_a_copy_or_conversi
     assert_eq!(copy.title, "Project notes（副本）");
     assert!(copy.sidebar.is_none());
 
-    // Wait for the initial fake status to persist so settlement sees an idle conversation.
-    for _ in 0..100 {
-        if state.store.get_session(&session.id).await.unwrap().unwrap().status == SessionStatus::WaitingInput {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let settled: Session = call(&state, "session.updateSidebar", params(json!({"type": "settle"})).unwrap()).await;
-    let sidebar = settled.sidebar.unwrap();
-    assert!(sidebar.settled);
-    assert!(!sidebar.pinned);
-    call::<Value>(&state, "session.send", json!({"sessionId": session.id, "text": "Continue the conversation"})).await;
-    assert!(state.store.get_session(&session.id).await.unwrap().unwrap().sidebar.is_none());
+    let unpinned: Session = call(
+        &state,
+        "session.updateSidebar",
+        params(json!({"type": "unpin"})).unwrap(),
+    )
+    .await;
+    assert!(unpinned.sidebar.is_none());
 
     call::<Session>(&state, "session.updateSidebar", params(json!({"type": "pin"})).unwrap()).await;
+    call::<Value>(
+        &state,
+        "session.send",
+        json!({"sessionId": session.id, "text": "Continue the conversation"}),
+    )
+    .await;
+    let continued = wait_for_input(&mut updates, &session.id).await;
+    assert!(continued.sidebar.unwrap().pinned);
+
     let todo: Todo = call(&state, "session.promote", json!({"sessionId": session.id})).await;
     assert_eq!(todo.title, "Project notes");
     let linked = state.store.get_session(&session.id).await.unwrap().unwrap();
@@ -94,51 +99,86 @@ async fn sidebar_metadata_survives_reload_and_does_not_follow_a_copy_or_conversi
 }
 
 #[tokio::test]
-async fn sidebar_snooze_keeps_a_running_turn_and_wakes_only_for_new_demand() {
+async fn legacy_sidebar_json_loads_with_pin_and_transcript() {
+    let mut state = fixture().await;
+    let session = temporary_session(&state).await;
+    let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::AssistantMessage)
+        .text("Saved before the sidebar change");
+    state.store.append_event(&mut event).await.unwrap();
+    sqlx::query(
+        "UPDATE entities SET data = json_set(data, '$.sidebar', json(?))
+         WHERE kind = 'session' AND id = ?",
+    )
+    .bind(
+        json!({"pinned": true, "settled": false, "snoozedUntil": "2026-11-30T12:00:00Z"})
+            .to_string(),
+    )
+    .bind(&session.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+
+    state.store.pool().close().await;
+    state.store = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let history: Value = call(&state, "session.events", json!({"sessionId": session.id})).await;
+    assert_eq!(history["session"]["sidebar"], json!({"pinned": true}));
+    assert_eq!(history["events"], json!([event]));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn sidebar_rejects_removed_actions() {
+    let state = fixture().await;
+    let session = temporary_session(&state).await;
+    for action in ["settle", "unsettle", "snoozeHour", "snoozeDay", "unsnooze"] {
+        let error = dispatch(
+            &state,
+            "session.updateSidebar",
+            Some(json!({"sessionId": session.id, "action": {"type": action}})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, -32602, "{action}");
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn archiving_a_pinned_running_session_requires_confirmation() {
     let state = fixture().await;
     let mut session = temporary_session(&state).await;
     session.status = SessionStatus::Running;
     session.turn_id = Some("current-turn".into());
     state.store.save_session(&session).await.unwrap();
-    let action = |kind| json!({"sessionId": session.id, "action": {"type": kind}});
+    let pin = json!({"sessionId": session.id, "action": {"type": "pin"}});
+    let pinned: Session = call(&state, "session.updateSidebar", pin.clone()).await;
+    assert!(pinned.sidebar.unwrap().pinned);
+    assert_eq!(pinned.status, SessionStatus::Running);
+    assert_eq!(pinned.turn_id, session.turn_id);
 
-    for (method, params) in [
-        ("session.updateSidebar", action("settle")),
-        ("session.archive", json!({"sessionId": session.id, "stopActive": false})),
-    ] {
-        let error = dispatch(&state, method, Some(params)).await.unwrap_err();
-        assert_eq!(error.code, -32009);
-    }
+    let error = dispatch(
+        &state,
+        "session.archive",
+        Some(json!({"sessionId": session.id, "stopActive": false})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, -32009);
     assert!(state.runtime_manager.is_running(&session.id).await);
 
-    let snoozed: Session = call(&state, "session.updateSidebar", action("snoozeHour")).await;
-    assert_eq!(snoozed.status, SessionStatus::Running);
-    let wake_at = snoozed.sidebar.unwrap().snoozed_until.unwrap();
-    assert!(wake_at > Utc::now() + chrono::Duration::minutes(59));
-    let apply = |mut event| {
-        let state = &state;
-        async move {
-            let _update = state.session_updates.lock().await;
-            crate::events::record_locked(state, &mut event, true).await.unwrap();
-            state.store.get_session(&event.session_id).await.unwrap().unwrap()
-        }
-    };
-    let make = |kind| SessionEvent::new(&session.id, 0, kind);
-    let updated = apply(make(SessionEventKind::AssistantMessage).text("Background output")).await;
-    assert_eq!(updated.sidebar.unwrap().snoozed_until, Some(wake_at));
-    let stale = apply(make(SessionEventKind::Error).data(json!({"turn": {"id": "old-turn"}}))).await;
-    assert_eq!(stale.sidebar.unwrap().snoozed_until, Some(wake_at));
-    let wake = apply(make(SessionEventKind::QuestionRequested).data(json!({"requestId": "question"}))).await;
-    assert!(wake.sidebar.is_none());
-    assert_eq!(wake.turn_id.as_deref(), Some("current-turn"));
-
-    let waiting = apply(make(SessionEventKind::Status).status("waiting_approval")).await;
-    assert_eq!(waiting.status, SessionStatus::WaitingApproval);
-    let error = dispatch(&state, "session.updateSidebar", Some(action("snoozeDay"))).await.unwrap_err();
-    assert!(error.message.contains("待审批或待回答"));
-    let archived: Session = call(&state, "session.archive", json!({"sessionId": session.id, "stopActive": true})).await;
+    let archived: Session = call(
+        &state,
+        "session.archive",
+        json!({"sessionId": session.id, "stopActive": true}),
+    )
+    .await;
     assert_eq!(archived.status, SessionStatus::Archived);
-    let error = dispatch(&state, "session.updateSidebar", Some(action("pin"))).await.unwrap_err();
+    assert!(archived.sidebar.is_none());
+    assert!(archived.turn_id.is_none());
+    assert!(!state.runtime_manager.is_running(&session.id).await);
+    let error = dispatch(&state, "session.updateSidebar", Some(pin))
+        .await
+        .unwrap_err();
     assert_eq!(error.code, -32009);
     cleanup(state).await;
 }

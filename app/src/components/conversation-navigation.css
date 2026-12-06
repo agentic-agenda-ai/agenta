@@ -37,23 +37,6 @@
   white-space: nowrap;
 }
 
-.todo-rows .conversation-section-toggle {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: calc(100% - 16px);
-  margin-inline: 8px;
-  padding: 8px 6px 5px;
-  border-radius: 5px;
-  text-align: start;
-}
-
-.conversation-section-toggle:is(:hover, :focus-visible) {
-  color: var(--text);
-  background: var(--panel-2);
-}
-
-.conversation-section-chevron,
 .conversation-menu-chevron {
   width: 5px;
   height: 5px;
@@ -62,14 +45,3 @@
   border-width: 0 1.5px 1.5px 0;
   transform: rotate(-45deg);
 }
-
-.conversation-section-toggle[aria-expanded="true"] .conversation-section-chevron {
-  transform: translateY(-1px) rotate(45deg);
-}
-
-.conversation-section-count {
-  margin-inline-start: auto;
-  font-variant-numeric: tabular-nums;
-}
-
-.todo-rows .todo-row[data-conversation-bucket][hidden] { display: none; }

@@ -9,7 +9,7 @@ use agenta_protocol::{
     Project, PromoteSessionWorkspaceParams, RpcError, ServerEvent, Session, SessionStatus,
     UpdateSessionSidebarParams,
 };
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use std::path::Path;
 use tokio::fs;
 
@@ -53,23 +53,6 @@ pub(crate) async fn update_sidebar(
     if session.status == SessionStatus::Archived {
         return Err(conflict("会话已归档"));
     }
-    match &params.action {
-        Settle => {
-            if turn_active(&session) || state.runtime_manager.awaits_user_input(&session.id).await {
-                return Err(conflict("当前回合结束后才能收尾"));
-            }
-            conversation_queue::ensure_no_delivery(state, &session.id).await?;
-        }
-        SnoozeHour | SnoozeDay => {
-            if session.pending_approval.is_some()
-                || session.status == SessionStatus::WaitingApproval
-                || state.runtime_manager.awaits_user_input(&session.id).await
-            {
-                return Err(conflict("请先处理待审批或待回答的请求"));
-            }
-        }
-        _ => {}
-    }
 
     let mut sidebar = session.sidebar.take().unwrap_or_default();
     match params.action {
@@ -80,29 +63,10 @@ pub(crate) async fn update_sidebar(
             }
             session.title = title.to_owned();
         }
-        Pin => {
-            sidebar.pinned = true;
-            sidebar.settled = false;
-            sidebar.snoozed_until = None;
-        }
+        Pin => sidebar.pinned = true,
         Unpin => sidebar.pinned = false,
-        Settle => {
-            sidebar.pinned = false;
-            sidebar.settled = true;
-            sidebar.snoozed_until = None;
-        }
-        Unsettle => sidebar.settled = false,
-        SnoozeHour | SnoozeDay => {
-            sidebar.settled = false;
-            let duration = match params.action {
-                SnoozeHour => Duration::hours(1),
-                _ => Duration::days(1),
-            };
-            sidebar.snoozed_until = Some(Utc::now() + duration);
-        }
-        Unsnooze => sidebar.snoozed_until = None,
     }
-    session.sidebar = (sidebar != Default::default()).then_some(sidebar);
+    session.sidebar = sidebar.pinned.then_some(sidebar);
     save(state, session).await
 }
 

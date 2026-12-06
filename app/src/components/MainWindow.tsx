@@ -4,7 +4,7 @@ import type { ArchiveSessionParams, PendingAction, Project, ResolveActionParams,
   Todo, UpdateSessionSidebarParams, Workspace } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoFilters as TodoFilterValues, TodoShortcut, View } from "../types";
-import { dateTime, relativeTime, sessionStatusLabel } from "../lib/format";
+import { relativeTime, sessionStatusLabel } from "../lib/format";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { inboxSection } from "../lib/inbox";
 import { useDesktopNotifications } from "../lib/notifications";
@@ -44,8 +44,8 @@ import { ConversationSearch, parseMessageLink, type MessageTarget } from "./Conv
 import { useConversationMessageSearch } from "./useConversationMessageSearch";
 import { findPendingQuestion } from "./conversation-composer-state";
 import { ChoiceSelect } from "./ChoiceControls";
-import { conversationBucket, isIndependentSession, sessionSnoozedUntil, sessionTurnActive, StandaloneSessionDialog,
-  StandaloneSessionMenu, type ConversationBucket, type SessionActionPrompt, type SessionMenuAnchor, type SessionRowAction } from "./StandaloneSessionActions";
+import { isIndependentSession, sessionTurnActive, StandaloneSessionDialog, StandaloneSessionMenu,
+  type SessionActionPrompt, type SessionMenuAnchor, type SessionRowAction } from "./StandaloneSessionActions";
 import "./agenda.css";
 
 const settingsTabs = [
@@ -157,13 +157,13 @@ function conversationRowStatus(session: Session, events: SessionEvent[] | undefi
 type ConversationMessageMatch = { session: Session; seq: number; excerpt: string };
 
 const conversationSections = {
-  pinned: "已置顶", active: "活跃", snoozed: "已暂缓", settled: "已收尾",
+  pinned: "已置顶", active: "活跃",
 } as const;
-const conversationSectionOrder = Object.keys(conversationSections) as ConversationBucket[];
+type ConversationBucket = keyof typeof conversationSections;
 
 function ConversationList({
   sessions, messages = [], selectedSessionId, selectedMessage, linkSeq, workspaces, onSelect, onSessionMenu,
-  heading, emptyTitle, organizeAt,
+  heading, emptyTitle, groupPinned = false,
 }: {
   sessions: Session[];
   messages?: ConversationMessageMatch[];
@@ -175,52 +175,36 @@ function ConversationList({
   onSessionMenu?: (anchor: SessionMenuAnchor) => void;
   heading?: string;
   emptyTitle?: string;
-  organizeAt?: number;
+  groupPinned?: boolean;
 }) {
   const { eventsBySession, connection } = useApp();
   const list = useRef<HTMLDivElement>(null);
   const focusedRow = useRef<HTMLButtonElement>(null);
-  const [expanded, setExpanded] = useState({ snoozed: false, settled: false });
   useLayoutEffect(() => {
     const previous = focusedRow.current;
     const id = previous?.dataset.conversationSession;
     if (!id || (document.activeElement !== previous && document.activeElement !== document.body)) return;
     const row = list.current?.querySelector<HTMLButtonElement>(`[data-conversation-session="${CSS.escape(id)}"]`);
-    if (!row) return;
-    const target = row.hidden
-      ? list.current?.querySelector<HTMLButtonElement>(`[data-conversation-section="${row.dataset.conversationBucket}"]`)
-      : row !== previous ? row : undefined;
-    target?.focus({ preventScroll: true });
-  }, [expanded, organizeAt, sessions]);
+    if (row && row !== previous) row.focus({ preventScroll: true });
+  }, [groupPinned, sessions]);
   if (!sessions.length && !messages.length) {
     return emptyTitle ? <EmptyState icon="💬" title={emptyTitle} /> : null;
   }
   const currentMessage = messages.find(({ session, seq }) =>
     session.id === selectedSessionId && session.id === selectedMessage?.sessionId && seq === selectedMessage.seq);
-  const sections: Record<ConversationBucket, Session[]> = { pinned: [], active: [], snoozed: [], settled: [] };
+  const sections: Record<ConversationBucket, Session[]> = { pinned: [], active: [] };
   for (const session of sessions) {
-    sections[organizeAt === undefined ? "active" : conversationBucket(session, organizeAt)].push(session);
+    const pinned = groupPinned && isIndependentSession(session) && session.status !== "archived" && session.sidebar?.pinned;
+    sections[pinned ? "pinned" : "active"].push(session);
   }
-  const grouped = sections.pinned.length + sections.snoozed.length + sections.settled.length > 0;
 
   function renderRows(bucket: ConversationBucket) {
     const rows = sections[bucket];
     if (!rows.length) return [];
-    const collapsible = bucket === "snoozed" || bucket === "settled" ? bucket : undefined;
-    const collapsed = collapsible !== undefined && !expanded[collapsible];
-    const header = grouped && (collapsible ? (
-      <button key={bucket} type="button" className="list-group-title conversation-section-toggle"
-        data-conversation-section={bucket} data-conversation-nav aria-expanded={!collapsed}
-        onClick={() => setExpanded((current) => ({ ...current, [collapsible]: !current[collapsible] }))}>
-        <span className="conversation-section-chevron" aria-hidden="true" />
-        {t(conversationSections[bucket])}
-        <span className="conversation-section-count">{rows.length}</span>
-      </button>
-    ) : (
-      <div key={bucket} className="list-group-title" data-conversation-section={bucket}>{t(conversationSections[bucket])}</div>
-    ));
     return [
-      header,
+      sections.pinned.length > 0
+        ? <div key={bucket} className="list-group-title" data-conversation-section={bucket}>{t(conversationSections[bucket])}</div>
+        : null,
       ...rows.map((session) => {
         const title = sessionTitle(session);
         const selected = !currentMessage && session.id === selectedSessionId;
@@ -234,7 +218,6 @@ function ConversationList({
             type="button"
             className={`todo-row${selected ? " selected" : ""}`}
             key={session.id}
-            hidden={collapsed}
             data-conversation-nav
             data-conversation-bucket={bucket}
             data-conversation-session={session.id}
@@ -265,9 +248,7 @@ function ConversationList({
               ) : null}
               {session.todoId ? <span className="chip dim">Todo</span> : null}
               {workspace ? <span>{workspace}</span> : null}
-              <span>{bucket === "snoozed" && session.sidebar?.snoozedUntil
-                ? t("暂缓至 {0}", dateTime(session.sidebar.snoozedUntil))
-                : relativeTime(session.updatedAt)}</span>
+              <span>{relativeTime(session.updatedAt)}</span>
             </span>
             {session.pendingApproval && session.status !== "archived" ? (
               <span className="need-line">{t("● 待批准：")}{session.pendingApproval.title}</span>
@@ -281,7 +262,7 @@ function ConversationList({
   return (
     <div className="todo-rows" ref={list}>
       {heading ? <div className="list-group-title">{heading}</div> : null}
-      {conversationSectionOrder.flatMap(renderRows)}
+      {[...renderRows("pinned"), ...renderRows("active")]}
       {messages.length ? <div className="list-group-title">{t("消息")}</div> : null}
       {messages.map((match) => {
         const { session, seq, excerpt } = match;
@@ -486,13 +467,6 @@ export function MainWindow() {
   const recentConversationView = view === "sessions" && sessionMode === "standalone";
   const archivedConversationView = view === "sessions" && sessionMode === "archived";
   const organizeConversations = recentConversationView || (conversationView && workspaceView);
-  const conversationClock = agendaNow.getTime();
-  const nextConversationWake = organizeConversations
-    ? activeSessions.reduce((next, session) => {
-      const wakeAt = sessionSnoozedUntil(session);
-      return wakeAt > conversationClock ? Math.min(wakeAt, next) : next;
-    }, Infinity)
-    : Infinity;
   const conversationQueryText = conversationQuery.trim();
   const conversationLink = parseMessageLink(conversationQueryText);
   // The existing message index excludes archived sessions. The archive still has local title and link matching.
@@ -564,12 +538,6 @@ export function MainWindow() {
       window.removeEventListener("focus", updateClock);
     };
   }, []);
-
-  useEffect(() => {
-    if (!Number.isFinite(nextConversationWake)) return;
-    const timer = window.setTimeout(() => setAgendaNow(new Date()), Math.max(0, nextConversationWake - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [nextConversationWake]);
 
   const approvals = useMemo(
     () =>
@@ -1470,7 +1438,7 @@ export function MainWindow() {
                     workspaces={workspaceView ? undefined : bootstrap.workspaces}
                     onSelect={selectConversation}
                     onSessionMenu={setSessionMenu}
-                    organizeAt={organizeConversations && !conversationQueryText ? conversationClock : undefined}
+                    groupPinned={organizeConversations && !conversationQueryText}
                     emptyTitle={conversationQueryText ? undefined :
                       t(runningView ? "没有运行中的会话" : archivedConversationView ? "没有已归档的会话" : "还没有对话")}
                   />
@@ -1549,7 +1517,6 @@ export function MainWindow() {
       {sessionMenu && menuSession ? <StandaloneSessionMenu key={menuSession.id} session={menuSession} anchor={sessionMenu}
         disabled={connection !== "online" || sessionActionBusy} home={bootstrap.home}
         workspacePath={bootstrap.workspaces.find((workspace) => workspace.id === menuSession.workspaceId)?.path}
-        events={eventsBySession[menuSession.id]} now={conversationClock}
         onCopy={(value) => void copyTextWithFeedback(value, toast)}
         onClose={() => setSessionMenu(undefined)} onSelect={(action) => selectSessionAction(menuSession, action, sessionMenu.origin)} /> : null}
       {sessionPrompt ? <StandaloneSessionDialog session={sessionPrompt.session} kind={sessionPrompt.kind}

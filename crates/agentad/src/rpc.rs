@@ -2275,7 +2275,6 @@ pub(crate) async fn send_session_locked(
         ensure_runtime_started(state, &session).await?;
         let mut starting = session.clone();
         starting.status = SessionStatus::Starting;
-        starting.reactivate_sidebar();
         starting.updated_at = Utc::now();
         state
             .store

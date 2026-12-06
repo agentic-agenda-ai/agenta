@@ -813,8 +813,6 @@ pub struct ApprovalRequest {
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionSidebar {
     pub pinned: bool,
-    pub settled: bool,
-    pub snoozed_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -862,19 +860,6 @@ pub struct Session {
     /// override lives in the store, not here.
     #[serde(default)]
     pub default_approval_reviewer: ApprovalReviewer,
-}
-
-impl Session {
-    pub fn reactivate_sidebar(&mut self) {
-        if let Some(sidebar) = &mut self.sidebar {
-            if sidebar.pinned {
-                sidebar.settled = false;
-                sidebar.snoozed_until = None;
-            } else {
-                self.sidebar = None;
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2459,11 +2444,6 @@ pub enum SessionSidebarAction {
     Rename { title: String },
     Pin,
     Unpin,
-    Settle,
-    Unsettle,
-    SnoozeHour,
-    SnoozeDay,
-    Unsnooze,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

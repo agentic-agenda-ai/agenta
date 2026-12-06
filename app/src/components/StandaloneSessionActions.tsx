@@ -27,10 +27,9 @@
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { t } from "../lib/i18n";
 import { summarizeTodoTitle } from "../lib/todos";
-import type { Session, SessionEvent, SessionSidebarAction } from "../protocol";
+import type { Session, SessionSidebarAction } from "../protocol";
 import { canPromoteDirectory } from "./ConversationFiles";
 import { parseMessageLink } from "./ConversationSearch";
-import { findPendingQuestion } from "./conversation-composer-state";
 import { canStopConversation } from "./TodoConversation";
 import { Modal } from "./ui";
 
@@ -40,19 +39,6 @@ export function isIndependentSession(session: Session) {
 
 export function sessionTurnActive(session: Session) {
   return canStopConversation(session) || Boolean(session.turnId || session.pendingApproval);
-}
-
-export type ConversationBucket = "active" | "pinned" | "snoozed" | "settled";
-
-export function sessionSnoozedUntil(session: Session) {
-  return Date.parse(session.sidebar?.snoozedUntil ?? "");
-}
-
-export function conversationBucket(session: Session, now: number): ConversationBucket {
-  if (!isIndependentSession(session) || session.status === "archived") return "active";
-  if (sessionSnoozedUntil(session) > now) return "snoozed";
-  if (session.sidebar?.settled) return "settled";
-  return session.sidebar?.pinned ? "pinned" : "active";
 }
 
 export type SessionRowAction =
@@ -67,17 +53,16 @@ type MenuLeaf = { label: string; disabled?: boolean; separatorBefore?: boolean }
   | { id: SessionRowAction }
   | { id: ReferenceAction; value: string }
 );
-type Submenu = { id: "copy-reference" | "snooze"; label: string; children: MenuLeaf[]; disabled?: boolean; separatorBefore?: boolean };
+type Submenu = { id: "copy-reference"; label: string; children: MenuLeaf[]; disabled?: boolean; separatorBefore?: boolean };
 type MenuItem = MenuLeaf | Submenu;
 
 function buildSessionMenuItems(session: Session, {
-  disabled, home, workspacePath, awaitingInput, now,
+  disabled, home, workspacePath,
 }: {
-  disabled: boolean; home?: string; workspacePath?: string; awaitingInput: boolean; now: number;
+  disabled: boolean; home?: string; workspacePath?: string;
 }): MenuItem[] {
   const archived = session.status === "archived";
   const busy = sessionTurnActive(session);
-  const bucket = conversationBucket(session, now);
   const path = session.worktreePath || workspacePath;
   const link = `agenta://session/${encodeURIComponent(session.id)}`;
   const copyReferences: Submenu = {
@@ -103,20 +88,6 @@ function buildSessionMenuItems(session: Session, {
     session.sidebar?.pinned
       ? { id: "unpin", label: "取消置顶", disabled }
       : { id: "pin", label: "置顶", disabled },
-    bucket === "settled"
-      ? { id: "unsettle", label: "取消收尾", disabled }
-      : { id: "settle", label: "收尾会话", disabled: disabled || busy || awaitingInput },
-    bucket === "snoozed"
-      ? { id: "unsnooze", label: "唤醒会话", disabled }
-      : {
-        id: "snooze",
-        label: "暂缓",
-        disabled: disabled || awaitingInput,
-        children: [
-          { id: "snoozeHour", label: "1 小时" },
-          { id: "snoozeDay", label: "1 天" },
-        ],
-      },
     { id: "rename", label: "重命名会话…", disabled, separatorBefore: true },
     { id: "project", label: "转为项目…", disabled: disabled || (!session.workspaceId && !canPromoteDirectory(session, home)) },
     { id: "todo", label: "转为 Todo", disabled },
@@ -138,13 +109,11 @@ function placeMenu(menu: HTMLElement, left: number, top: number) {
   menu.style.top = `${Math.max(gap, Math.min(top, innerHeight - height - gap))}px`;
 }
 
-export function StandaloneSessionMenu({ session, anchor, disabled, home, workspacePath, events, now, onClose, onSelect, onCopy }: {
+export function StandaloneSessionMenu({ session, anchor, disabled, home, workspacePath, onClose, onSelect, onCopy }: {
   session: Session;
   anchor: SessionMenuAnchor;
   home?: string;
   workspacePath?: string;
-  events?: SessionEvent[];
-  now: number;
   disabled: boolean;
   onClose: () => void;
   onSelect: (action: SessionRowAction) => void;
@@ -155,9 +124,7 @@ export function StandaloneSessionMenu({ session, anchor, disabled, home, workspa
   const submenu = useRef<HTMLDivElement>(null);
   const submenuId = useId();
   const [open, setOpen] = useState<{ id: Submenu["id"]; focus: boolean }>();
-  const awaitingInput = session.status === "waiting_approval" || Boolean(session.pendingApproval) ||
-    (sessionTurnActive(session) && !!events && !!findPendingQuestion(events, session));
-  const options = buildSessionMenuItems(session, { disabled, home, workspacePath, awaitingInput, now });
+  const options = buildSessionMenuItems(session, { disabled, home, workspacePath });
   const activeSubmenu = options.find((item): item is Submenu => "children" in item && item.id === open?.id && !item.disabled);
 
   useLayoutEffect(() => {
