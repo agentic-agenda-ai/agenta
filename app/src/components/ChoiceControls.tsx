@@ -11,6 +11,7 @@ type ChoiceOption<Value extends string> = {
   value: Value;
   label: string;
   summary?: string;
+  detail?: string;
   disabled?: boolean;
 };
 
@@ -46,8 +47,13 @@ export function ChoiceSelect<Value extends string>({
       </button>
       {options.length === 0 ? <option value={value}>{t("暂无可选项")}</option> : null}
       {options.map((option) => (
-        <option key={option.value} value={option.value} disabled={option.disabled}>
-          {option.label}
+        <option key={option.value} value={option.value} disabled={option.disabled} title={option.detail}>
+          {option.detail ? (
+            <span className="choice-option-content">
+              <span>{option.label}</span>
+              <span className="choice-option-detail" dir="ltr">{option.detail}</span>
+            </span>
+          ) : option.label}
         </option>
       ))}
     </select>

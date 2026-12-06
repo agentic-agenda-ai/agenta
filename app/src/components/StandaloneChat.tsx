@@ -242,8 +242,8 @@ export default function StandaloneChat({
       options={[
         { value: "", label: t("临时工作区") },
         ...directoryOptions.map((entry) => ({
-          value: entry.id, label: entry.name === entry.path ? entry.name : `${entry.name} · ${entry.path}`,
-          summary: entry.name,
+          value: entry.id, label: entry.name,
+          detail: entry.name === entry.path ? undefined : entry.path,
           disabled: Boolean(group?.allowedWorkspaceIds.length && !group.allowedWorkspaceIds.includes(entry.id)),
         })),
         ...(workspaceChoice && !currentWorkspace ? [{ value: workspaceChoice, label: t("当前工作区不可用"), disabled: true }] : []),

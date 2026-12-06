@@ -50,7 +50,30 @@
   block-size: 5px;
   border-width: 0 1.25px 1.25px 0;
 }
+.standalone-directory.choice-select::picker(select) {
+  inline-size: min(320px, calc(100vw - 16px));
+}
 
+.standalone-directory option {
+  white-space: nowrap;
+}
+
+.standalone-directory .choice-option-content {
+  display: grid;
+  flex: 1;
+  min-inline-size: 0;
+  gap: 2px;
+}
+
+.standalone-directory .choice-option-content > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.standalone-directory .choice-option-detail {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
 
 .list-title-line > .conversation-list-mode-heading {
   min-inline-size: 0;
