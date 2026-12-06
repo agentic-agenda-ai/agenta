@@ -1015,7 +1015,6 @@ select {
 .todo-layout-switch button:focus-visible,
 .todo-filters button:focus-visible,
 .todo-filters select:focus-visible,
-.side-new-conversation:focus-visible,
 .titlebar-capture:focus-visible,
 .list-create-action:focus-visible {
   outline: 2px solid var(--accent);
@@ -4919,6 +4918,9 @@ label.field-label {
   -webkit-app-region: no-drag;
 }
 .desktop-environment-bar { padding-left: 84px; }
+
+/* Align the wordmark’s lowercase letters with the native window controls. */
+.desktop-environment-bar .brand { transform: translateY(1.5px); }
 .capture-environment-bar { min-height: 36px; }
 .environment-actions {
   display: flex;

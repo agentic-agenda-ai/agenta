@@ -1216,7 +1216,6 @@ export function MainWindow() {
           todayCount={todayBuckets.size}
           connected={connection === "online"}
           onView={browse}
-          onNewConversation={() => openNewConversation(false)}
           onShortcut={openScope}
           onPin={togglePin}
           onManage={manageScope}

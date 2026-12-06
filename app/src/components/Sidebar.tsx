@@ -4,7 +4,6 @@ import { temporaryWorkspaceId } from "../lib/todos";
 import type { Bootstrap, Project } from "../protocol";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import type { TodoShortcut, View } from "../types";
-import { ComposeIcon } from "./ui";
 import "./conversation-navigation.css";
 
 type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "conversation" | "schedule" | "archive";
@@ -158,7 +157,7 @@ export function Sidebar({
   bootstrap, view, scope, pins, inboxCount, needsMeCount, todayCount, connected,
   projects, projectLabels, onNewProject, spaces, spaceProjects, activeSpaceId, activeSpaceProjectId, managingSpaceId,
   spaceListStatus, onManageSpace, onSpaceProject, onNewSpace, onJoinSpace, onRefreshSpaces,
-  settingsMenu, onView, onNewConversation, onShortcut, onPin, onManage, onOpenSettings,
+  settingsMenu, onView, onShortcut, onPin, onManage, onOpenSettings,
 }: {
   bootstrap: Bootstrap;
   view: View;
@@ -184,7 +183,6 @@ export function Sidebar({
   onRefreshSpaces: () => void;
   settingsMenu?: ReactNode;
   onView: (view: View) => void;
-  onNewConversation: () => void;
   onShortcut: (shortcut: TodoShortcut) => void;
   onPin: (shortcut: TodoShortcut) => void;
   onManage: (kind: TodoShortcut["kind"]) => void;
@@ -219,25 +217,13 @@ export function Sidebar({
   const archivedProjects = projects?.filter((project) => project.archived) ?? [];
   const selectedArchivedId = view === "all" && scope?.kind === "project" &&
     archivedProjects.some((project) => project.id === scope.id) ? scope.id : undefined;
-  const newConversationLabel = t("新对话");
 
   return (
     <aside className="sidebar">
       {settingsMenu ?? <nav className="side-nav" aria-label={t("主导航")}>
         <div className="side-links">
-          <div className="side-entry">
-            <SideLink label={t("对话")} icon="conversation" active={view === "sessions"}
-              onClick={() => onView("sessions")} />
-            <button
-              className="side-new-conversation"
-              type="button"
-              aria-label={newConversationLabel}
-              data-tooltip={newConversationLabel}
-              onClick={onNewConversation}
-            >
-              <ComposeIcon />
-            </button>
-          </div>
+          <SideLink label={t("对话")} icon="conversation" active={view === "sessions"}
+            onClick={() => onView("sessions")} />
           <SideLink label={t("收件箱")} icon="inbox" active={view === "inbox"} count={inboxCount}
             onClick={() => onView("inbox")} />
           <SideLink label={t("需要我")} icon="attention" active={view === "needs_me"} count={needsMeCount}

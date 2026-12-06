@@ -923,7 +923,8 @@ async function run() {
 
     await click(".settings-back");
     window.setSize(850, 800);
-    await click(".side-new-conversation");
+    await click('.side-nav button[aria-label="对话"]');
+    await click(".list-create-action", "新对话");
     await click(".agenda-narrow-back button", "返回列表");
     await focused(".conversation-list-search input");
     verified("16", "returning from an empty conversation draft focuses conversation search");
