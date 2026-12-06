@@ -1,8 +1,8 @@
 # Agenta brand
 
-The lowercase **a** is made of a ring and a stem. The ring stands for the agenda: progress, and things coming back around. The warm node riding on the ring is the agent at work. A small gap is cut around the node so the ring stays continuous and does not read as an "i" with a dot.
+**Agentic agenda, in one letter.** The lowercase **a** is a ring plus a stem. The ring is the agenda, and the amber node travelling round it is the agent. The ring is drawn as the node's trail: solid behind it, fading into a faint track just ahead of it. It reads as an orbit, as progress, and as "working on it" all at once. On the app icon, a 60-tick dial around the letter turns the tile into a clock face (time, schedule).
 
-The wordmark is a geometric **agent** followed by that **a**. Everything is drawn as plain geometry, so nothing depends on a font.
+The wordmark is a geometric **agent** followed by that **a**. Everything is plain geometry, so nothing depends on a font.
 
 | File | Use |
 | --- | --- |
@@ -20,7 +20,7 @@ Colors:
 - Icon tile: white `#FFFFFF → #EEF1F5`, flat blue a and amber node
 - Agent node `#FFB01F`
 
-To regenerate, edit `scripts/brand/generate.py` (for example the `ORBIT` knobs: node angle, node size, gap) and run:
+To regenerate, edit `scripts/brand/generate.py` (for example `ORBIT` for the node's angle, size and gap, `TRAIL` for how the ring fades, and the `ticks` setting on each icon variant) and run:
 
 ```bash
 scripts/brand/build.sh

@@ -34,7 +34,8 @@ INK_DARK = "#F5F5F7"
 
 # ------------------------------------------------------------------ geometry knobs
 OS = 1.6                                   # optical overshoot of round forms
-ORBIT = dict(node_angle=225, node_r=0.66, halo=0.26)   # node position/size, gap around it
+ORBIT = dict(node_angle=152, node_r=0.70, halo=0.24)   # node position/size, gap around it
+TRAIL = dict(sweep=318, fade=0.30, floor=0.10, segments=120)   # trail length, share of it that fades in, track alpha
 WORD_STROKE = 17
 ICON_STROKE = 23
 ICON_SCALE = 3.95
@@ -113,30 +114,57 @@ def letter_t(x, s, c):
     return stroke(stem, s, c) + stroke(bar, s, c), sx + 34 - x
 
 
-def orbit_a(x, s, color, node, mask_id):
-    """The Agenta a: ring + stem, with the agent node cut into the ring."""
+def arc_d(cx, cy, r, a0, a1):
+    """Clockwise arc path from angle a0 to a1 (degrees)."""
+    x0, y0 = pt(cx, cy, r, a0)
+    x1, y1 = pt(cx, cy, r, a1)
+    return f"M{f(x0)},{f(y0)} A{f(r)},{f(r)} 0 {1 if a1 - a0 > 180 else 0} 1 {f(x1)},{f(y1)}"
+
+
+def orbit_a(x, s, color, node, mask_id, segments=None):
+    """The Agenta a. The agent node travels clockwise round the agenda ring and the ring
+    is its trail: solid right behind the node, fading to a faint track ahead of it.
+    The stem stays solid. The fade is a luminance mask, so it works on any background."""
     r = (100 - s) / 2 + OS
     cx, cy = x + 50, -50
+    na = ORBIT["node_angle"]
     nr, halo = s * ORBIT["node_r"], s * ORBIT["halo"]
-    dx, dy = pt(cx, cy, r, ORBIT["node_angle"])
-    out = (f'<mask id="{mask_id}" maskUnits="userSpaceOnUse" x="{f(x - 50)}" y="-200" width="300" height="300">'
-           f'<rect x="{f(x - 50)}" y="-200" width="300" height="300" fill="#fff"/>'
-           f'<circle cx="{f(dx)}" cy="{f(dy)}" r="{f(nr + halo)}" fill="#000"/></mask>')
-    out += f'<g mask="url(#{mask_id})">' + ring(cx, cy, r, s, color)
-    out += stroke(f"M{f(cx + r)},-100 V0", s, color) + "</g>"
+    dx, dy = pt(cx, cy, r, na)
+    n = segments or TRAIL["segments"]
+    sweep, floor, fade = TRAIL["sweep"], TRAIL["floor"], TRAIL["fade"]
+    w = f(s + 2)
+    box = f'x="{f(x - 50)}" y="-200" width="300" height="300"'
+
+    def grey(alpha):
+        v = round(255 * alpha)
+        return f"rgb({v},{v},{v})"
+
+    m = f'<rect {box} fill="#000"/>'
+    m += f'<circle cx="{f(cx)}" cy="{f(cy)}" r="{f(r)}" fill="none" stroke="{grey(floor)}" stroke-width="{w}"/>'
+    a0 = na - sweep
+    step = sweep / n
+    for i in range(n):
+        t = min(1.0, (i + 1) / n / fade)
+        alpha = floor + (1 - floor) * t * t * (3 - 2 * t)      # smoothstep: tail fades in, then solid
+        m += (f'<path d="{arc_d(cx, cy, r, a0 + i * step, min(na, a0 + (i + 1) * step + 1.2))}" fill="none" '
+              f'stroke="{grey(alpha)}" stroke-width="{w}"/>')
+    m += f'<circle cx="{f(dx)}" cy="{f(dy)}" r="{f(nr + halo)}" fill="#000"/>'
+    out = f'<mask id="{mask_id}" maskUnits="userSpaceOnUse" {box}>{m}</mask>'
+    out += f'<g mask="url(#{mask_id})">' + ring(cx, cy, r, s, color) + "</g>"
+    out += stroke(f"M{f(cx + r)},-100 V0", s, color)
     out += f'<circle cx="{f(dx)}" cy="{f(dy)}" r="{f(nr)}" fill="{node}"/>'
     return out, 100
 
 
 # ------------------------------------------------------------------ compositions
-def wordmark_body(ink, blue, node, mask_id, s=WORD_STROKE):
+def wordmark_body(ink, blue, node, mask_id, s=WORD_STROKE, segments=None):
     parts, x = [], 0
     # optical spacing after a, g, e, n, t
     for fn, gap in ((letter_a, 17), (letter_g, 16), (letter_e, 15), (letter_n, 18), (letter_t, 26)):
         g, w = fn(x, s, ink)
         parts.append(g)
         x += w + gap
-    g, w = orbit_a(x, s, blue, node, mask_id)
+    g, w = orbit_a(x, s, blue, node, mask_id, segments)
     parts.append(g)
     x += w
     pad = 4
@@ -172,10 +200,10 @@ ICON_VARIANTS = {
     # edge = hairline around the tile; shadow* = glyph lift; stroke/scale = glyph weight and size.
     "default": dict(bg=("#FFFFFF", "#F8F9FB", "#EEF1F5"), ring=(BLUE,), node=(NODE,), hl=0.0,
                     orbit=(BLUE, 0.0), edge=("#000000", 0.05), shadow="#000000", shadow_o=0.0,
-                    stroke=20, scale=3.75),
+                    stroke=20, scale=3.75, ticks=("#0A1F44", 0.18, 0.08)),
     "dark": dict(bg=("#34343A", "#1F1F23", "#111113"), ring=(BLUE_DARK,), node=(NODE,), hl=0.08,
                  orbit=("#FFFFFF", 0.0), edge=("#FFFFFF", 0.10), shadow="#000000", shadow_o=0.0,
-                 stroke=20, scale=3.75),
+                 stroke=20, scale=3.75, ticks=("#FFFFFF", 0.22, 0.09)),
 }
 
 
@@ -201,6 +229,17 @@ def icon_svg(variant="default"):
         f'stroke-opacity="{f(oo * k)}" stroke-width="3"/>'
         for rad, k in ((300, 1.0), (440, 0.75), (580, 0.5))) if oo else ""
     lift = ' filter="url(#lift)"' if v["shadow_o"] else ""
+    # agenda dial: 60 minute ticks round the letter, every fifth one longer
+    ticks = ""
+    if v.get("ticks"):
+        tc, major_o, minor_o = v["ticks"]
+        for i in range(60):
+            big = i % 5 == 0
+            r0, r1 = (316, 346) if big else (330, 342)
+            x0, y0 = pt(ocx, ocy, r0, i * 6)
+            x1, y1 = pt(ocx, ocy, r1, i * 6)
+            ticks += (f'<line x1="{f(x0)}" y1="{f(y0)}" x2="{f(x1)}" y2="{f(y1)}" stroke="{tc}" '
+                      f'stroke-opacity="{major_o if big else minor_o}" stroke-width="{7 if big else 4}" stroke-linecap="round"/>')
     ec, eo = v["edge"]
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
 <defs>
@@ -219,7 +258,7 @@ def icon_svg(variant="default"):
 <clipPath id="clip"><path d="{sq}"/></clipPath>
 </defs>
 <g filter="url(#shadow)"><path d="{sq}" fill="url(#bg)"/></g>
-<g clip-path="url(#clip)"><rect width="1024" height="1024" fill="url(#hl)"/>{orbits}
+<g clip-path="url(#clip)"><rect width="1024" height="1024" fill="url(#hl)"/>{orbits}{ticks}
 <path d="{sq}" fill="none" stroke="{ec}" stroke-opacity="{eo}" stroke-width="4"/></g>
 <g transform="translate({f(tx)},{f(ty)}) scale({scale})"{lift}>{glyph}</g>
 </svg>
@@ -234,8 +273,9 @@ def jsx(svg_body):
 
 
 def brand_tsx():
-    word, (bx, by, bw, bh) = wordmark_body("currentColor", "var(--brand-blue)", "var(--brand-node)", "__MASK__")
-    mark, mw = orbit_a(0, WORD_STROKE, "var(--brand-blue)", "var(--brand-node)", "__MASK__")
+    # UI sizes are small, so fewer trail segments keep the component light
+    word, (bx, by, bw, bh) = wordmark_body("currentColor", "var(--brand-blue)", "var(--brand-node)", "__MASK__", segments=40)
+    mark, mw = orbit_a(0, WORD_STROKE, "var(--brand-blue)", "var(--brand-node)", "__MASK__", segments=40)
     pad = 6
     return f"""// Generated by scripts/brand/generate.py. Do not edit by hand.
 import {{ useId, type SVGProps }} from "react";
