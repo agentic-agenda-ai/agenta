@@ -1742,6 +1742,7 @@ function SessionComposer(props: ConversationComposerProps) {
       {menu ? (
         <ComposerPalette anchor={promptWidth ? composerBox.current : popoverAnchor.current} id={commandsId} title={menu.title}
           promptWidth={promptWidth}
+          variant={panel === "permissions" && popoverAnchor.current?.matches(".composer-footer-permission") ? "footer" : undefined}
           items={options} activeIndex={optionIndex} onSelect={chooseItem}
           onBack={parentPanel ? goBack : undefined}
           search={searchablePanel ? (

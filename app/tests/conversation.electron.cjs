@@ -498,6 +498,17 @@ async function run() {
     });
     await shows(".composer-model-trigger", "Fixture model");
     await shows(".composer-footer-permission", "请求我审批");
+    await click(".composer-footer-permission");
+    const footerMenu = ".composer-palette--footer:popover-open";
+    await shows(footerMenu, "只读模式");
+    assert.equal(await page((selector) => {
+      const menu = document.querySelector(selector);
+      const anchor = document.querySelector(".composer-footer-permission");
+      return menu.getBoundingClientRect().top >= anchor.getBoundingClientRect().bottom &&
+        menu.querySelectorAll(".composer-palette__icon").length === 0 &&
+        menu.querySelector('[aria-selected="true"]').textContent.includes("请求我审批");
+    }, footerMenu), true);
+    await press("Escape");
     await fill(field, "/permissions");
     await press("Enter");
     await shows(".composer-palette:popover-open", "只读模式");

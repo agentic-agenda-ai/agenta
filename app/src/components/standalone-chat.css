@@ -50,9 +50,6 @@
   block-size: 5px;
   border-width: 0 1.25px 1.25px 0;
 }
-.standalone-directory.choice-select::picker(select) {
-  inline-size: min(320px, calc(100vw - 16px));
-}
 
 .standalone-directory option {
   white-space: nowrap;

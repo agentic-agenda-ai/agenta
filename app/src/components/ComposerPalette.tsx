@@ -35,7 +35,7 @@ export function ComposerPalette({ anchor, id, title, variant, promptWidth, items
   anchor: HTMLElement | null;
   id: string;
   title: string;
-  variant?: "models";
+  variant?: "models" | "footer";
   promptWidth?: boolean;
   items: ComposerPaletteItem[];
   activeIndex: number;
@@ -52,6 +52,7 @@ export function ComposerPalette({ anchor, id, title, variant, promptWidth, items
   const titleId = `${id}-title`;
   const emptyId = `${id}-empty`;
   const models = variant === "models";
+  const footer = variant === "footer";
 
   useLayoutEffect(() => {
     const list = listRef.current;
@@ -67,8 +68,8 @@ export function ComposerPalette({ anchor, id, title, variant, promptWidth, items
 
   return (
     <div ref={popover} popover="manual"
-      className={`composer-popover composer-palette${models ? " composer-palette--models" : ""}${promptWidth ? " composer-palette--prompt" : ""}`}>
-      <div className="composer-palette__header">
+      className={`composer-popover composer-palette${variant ? ` composer-palette--${variant}` : ""}${promptWidth ? " composer-palette--prompt" : ""}`}>
+      <div className={footer ? "composer-palette__hidden" : "composer-palette__header"}>
         {onBack ? (
           <button type="button" className="composer-palette__back" aria-label={t("返回")} title={t("返回")}
             onMouseDown={(event) => event.preventDefault()} onClick={onBack}>
@@ -99,14 +100,14 @@ export function ComposerPalette({ anchor, id, title, variant, promptWidth, items
             <button ref={active ? activeOption : undefined} type="button" role="option"
               className="composer-palette__option" tabIndex={-1} id={optionId}
               data-active={active || undefined}
-              aria-selected={models ? Boolean(item.checked) : active} aria-disabled={item.disabled || undefined}
+              aria-selected={models || footer ? Boolean(item.checked) : active} aria-disabled={item.disabled || undefined}
               aria-haspopup={item.submenu ? "listbox" : undefined}
               aria-labelledby={models && item.section ? undefined : `${optionId}-label`}
               aria-label={models && item.section ? `${item.title} · ${item.section}` : undefined}
               aria-describedby={descriptionIds || undefined}
               onMouseDown={(event) => event.preventDefault()}
               onClick={item.disabled ? undefined : () => onSelect(item)}>
-              {item.icon ? (
+              {item.icon && !footer ? (
                 <span className="composer-palette__icon" data-icon={item.icon} aria-hidden="true">
                   {iconSymbols[item.icon]}
                 </span>
