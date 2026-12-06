@@ -267,7 +267,7 @@ export default function StandaloneChat({
   ) : session && !events && !online ? <p role="status">{t("连接恢复后可用")}</p> : null;
   const title = session?.title.trim() || t("未命名会话");
   const heading = !session ? null : independent ? (
-    <header className="detail-header standalone-session-heading">
+    <header className="standalone-session-heading">
       <h1 className="todo-heading" title={title}>{title}</h1>
     </header>
   ) : (

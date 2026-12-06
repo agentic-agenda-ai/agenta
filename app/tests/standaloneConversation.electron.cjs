@@ -341,6 +341,20 @@ async function run() {
     await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
     await absent(`${pane} .conversation-overview-trigger`);
     assert.deepEqual(await page((tabs) => [...document.querySelectorAll(tabs)].map((node) => node.textContent), tabs), ["会话"]);
+    const header = await page((pane) => {
+      const heading = document.querySelector(`${pane} .conversation-workspace-heading`);
+      const strip = document.querySelector(`${pane} .conversation-navigator-tabs`);
+      const title = heading.querySelector("h1").getBoundingClientRect();
+      const overview = heading.querySelector("button").getBoundingClientRect();
+      const tab = strip.querySelector(".conversation-reader-tab").getBoundingClientRect();
+      return {
+        inset: title.left - tab.left,
+        center: (title.top + title.bottom - overview.top - overview.bottom) / 2,
+        sameBackground: getComputedStyle(heading).backgroundColor === getComputedStyle(strip).backgroundColor,
+        titleBackground: getComputedStyle(heading.querySelector("header")).backgroundColor,
+      };
+    }, pane);
+    assert.deepEqual(header, { inset: 0, center: 0, sameBackground: true, titleBackground: "rgba(0, 0, 0, 0)" });
 
     await page(() => window.fixture.pushActivity({ kind: "turn_started", data: { turnId: "live" } },
       { status: "running", turnId: "live" }));
@@ -381,6 +395,22 @@ async function run() {
     await page(() => {
       window.fixture.pushActivity({ kind: "tool_completed", tool: "bash", title: "fixture verify", status: "completed",
         data: { itemId: "second", exitCode: 0 } });
+      window.fixture.pushActivity({ kind: "assistant_message", text: "I will check the official release notes." });
+      window.fixture.pushActivity({ kind: "tool_started", tool: "web_search", title: "联网搜索",
+        data: { itemId: "search" } });
+    });
+    const searchWork = `${work}:last-of-type > summary`;
+    await shows(searchWork, "正在联网搜索…");
+    await page(() => {
+      window.fixture.pushActivity({ kind: "tool_completed", tool: "web_search", title: "联网搜索", status: "completed",
+        data: { itemId: "search", query: "Official release notes" } });
+      window.fixture.pushActivity({ kind: "tool_completed", tool: "web_search", title: "联网搜索", status: "completed",
+        data: { itemId: "changelog", query: "Project changelog" } });
+    });
+    await shows(searchWork, "联网搜索 2 次");
+    await shows(searchWork, "Project changelog");
+    assert.equal(await page((searchWork) => document.querySelector(searchWork).textContent.includes("其他操作"), searchWork), false);
+    await page(() => {
       window.fixture.pushActivity({ kind: "assistant_message", text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3)" });
       window.fixture.pushActivity({ kind: "turn_completed", status: "completed", data: { turnId: "live" } },
         { status: "waiting_input", turnId: null });
@@ -388,12 +418,27 @@ async function run() {
     await shows(`${pane} .transcript-rows`, "The fixture finished.");
     await absent(`${pane} .transcript-working`);
     await shows(`${thought}[open] > summary`, "思考过程");
-    assert.equal(await page(() => {
-      const message = Array.from(document.querySelectorAll(".transcript-message.assistant"))
-        .find((row) => row.textContent.includes("The fixture finished."));
-      return message?.lastElementChild?.matches('footer:has(button[aria-label="复制消息全文"]):has(time)');
-    }), true);
-    console.log("Live turn timing, expandable Thinking, compact actions, and message footer passed");
+    const assistant = `${pane} .transcript-message.assistant:last-child`;
+    const copyAction = `${assistant} footer button[aria-label="复制消息全文"]`;
+    const measureTime = () => page((assistant, pane) => {
+      const reply = document.querySelector(assistant);
+      const prompt = document.querySelector(`${pane} .transcript-message.user`);
+      return {
+        assistantTime: reply.querySelector("footer time").getBoundingClientRect().left,
+        assistantText: reply.querySelector(".md").getBoundingClientRect().left,
+        userTime: prompt.querySelector("footer time").getBoundingClientRect().right,
+        userBubble: prompt.querySelector(".user-message").getBoundingClientRect().right,
+      };
+    }, assistant, pane);
+    const beforeFocus = await measureTime();
+    assert.equal(beforeFocus.assistantTime, beforeFocus.assistantText);
+    assert.equal(beforeFocus.userTime, beforeFocus.userBubble);
+    await page((copyAction) => document.querySelector(copyAction).focus(), copyAction);
+    assert.equal(await page(() => getComputedStyle(document.activeElement.closest(".transcript-actions")).opacity), "1");
+    assert.deepEqual(await measureTime(), beforeFocus);
+    await click(copyAction);
+    assert.match(await page(() => window.fixture.clipboardWrites.at(-1)), /^The fixture finished\./);
+    console.log("Live timing, Thinking, grouped searches, header alignment, and stable message actions passed");
 
     const draft = "Keep the independent draft through both views";
     await fill(field, draft);

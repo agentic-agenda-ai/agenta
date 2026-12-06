@@ -1105,15 +1105,17 @@ impl CodexClient {
                 }
             }
             "webSearch" => {
-                if completed {
-                    let mut event =
-                        SessionEvent::new(session_id, 0, SessionEventKind::ToolCompleted);
-                    event.tool = Some("web_search".to_string());
-                    event.title = Some("联网搜索".to_string());
-                    event.status = Some("completed".to_string());
-                    event.data = Some(json!({"itemId": item_id, "query": item.get("query")}));
-                    emit(tx, event);
-                }
+                let (kind, status) = if completed {
+                    (SessionEventKind::ToolCompleted, "completed")
+                } else {
+                    (SessionEventKind::ToolStarted, "running")
+                };
+                let mut event = SessionEvent::new(session_id, 0, kind);
+                event.tool = Some("web_search".to_string());
+                event.title = Some("联网搜索".to_string());
+                event.status = Some(status.to_string());
+                event.data = Some(json!({"itemId": item_id, "query": item.get("query")}));
+                emit(tx, event);
             }
             "userMessage" | "enteredReviewMode" | "exitedReviewMode" | "contextCompaction" => {}
             _ => {
@@ -3027,6 +3029,43 @@ mod composer_tests {
         client.handle_notification("thread/status/changed", json!({
             "threadId": "thread", "status": {"type": "active", "activeFlags": []}
         }), &tx, &ctx).await.unwrap();
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn reports_web_search_before_and_after_the_query_is_known() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, _, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+
+        for (method, kind, status, query) in [
+            ("item/started", SessionEventKind::ToolStarted, "running", ""),
+            (
+                "item/completed",
+                SessionEventKind::ToolCompleted,
+                "completed",
+                "Official release notes",
+            ),
+        ] {
+            client
+                .handle_notification(
+                    method,
+                    json!({
+                        "threadId": "thread", "turnId": "turn", "item": {
+                            "type": "webSearch", "id": "search", "query": query
+                        }
+                    }),
+                    &tx,
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.kind, kind);
+            assert_eq!(event.tool.as_deref(), Some("web_search"));
+            assert_eq!(event.status.as_deref(), Some(status));
+            assert_eq!(event.data.unwrap(), json!({"itemId": "search", "query": query}));
+        }
         assert!(events.try_recv().is_err());
     }
 

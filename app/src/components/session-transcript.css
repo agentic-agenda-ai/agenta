@@ -30,6 +30,14 @@
 
 .transcript-message-footer { gap: 6px; margin-block-start: 3px; }
 
+.transcript-message.user .transcript-message-footer { flex-direction: row-reverse; }
+
+.transcript-message-footer > .event-time {
+  flex: none;
+  margin: 0;
+  white-space: nowrap;
+}
+
 .transcript-message-body {
   min-width: 0;
 }

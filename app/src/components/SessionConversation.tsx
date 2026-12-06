@@ -289,6 +289,7 @@ function MessageRow({
         </div>
       )}
       <footer className="transcript-message-footer">
+        <time className="event-time" dateTime={entry.at}>{clockTime(entry.at)}</time>
         <div className="transcript-actions" role="group" aria-label={t("消息操作")}>
           {copyText ? (
             <MessageAction glyph="⧉" label={t("复制消息全文")} onClick={() => void copyTextWithFeedback(copyText, toast)} />
@@ -307,7 +308,6 @@ function MessageRow({
             onClick={() => void copyTextWithFeedback(`agenta://session/${encodedSessionId}?seq=${entry.seq}`, toast, "已复制消息链接")}
           />
         </div>
-        <time className="event-time" dateTime={entry.at}>{clockTime(entry.at)}</time>
       </footer>
     </article>
   );
@@ -391,20 +391,25 @@ function isCurrentPlanStep(status: string) {
 }
 
 function ActionGroupRow({ group, onOpenFile }: { group: ActionGroup; onOpenFile?: OpenFile }) {
-  const { commands, files, other, states, currentTitle } = summarizeActions(group.entries);
+  const { commands, files, searches, other, states, currentTool, lastSearch } = summarizeActions(group.entries);
+  const searching = currentTool?.name === "web_search";
+  const searchLabel = searching ? t("正在联网搜索…") : t("联网搜索 {0} 次", searches);
+  const featuredTool = currentTool ?? lastSearch;
   const label = [
+    searches ? searchLabel : "",
     commands ? t("命令 {0}", commands) : "",
     files ? t("文件变更 {0}", files) : "",
     other ? t("其他操作 {0}", other) : "",
   ].filter(Boolean).join(" · ");
   return (
-    <Milestone className="transcript-action-group" label={label} subject={currentTitle} view="inline" state={
-      <span className="transcript-group-states">
-        {states.has("running") ? <ActivityStatus status="running" /> : null}
-        {states.has("failed") ? <ActivityStatus status="failed" /> : null}
-        {states.has("interrupted") ? <ActivityStatus status="interrupted" /> : null}
-      </span>
-    }>
+    <Milestone className="transcript-action-group" label={label}
+      subject={featuredTool && toolSubject(featuredTool)} view="inline" state={
+        <span className="transcript-group-states">
+          {!searching && states.has("running") ? <ActivityStatus status="running" /> : null}
+          {states.has("failed") ? <ActivityStatus status="failed" /> : null}
+          {states.has("interrupted") ? <ActivityStatus status="interrupted" /> : null}
+        </span>
+      }>
       {group.entries.map((entry) => <ActivityRow key={entry.seq} entry={entry} view="inline" onOpenFile={onOpenFile} />)}
     </Milestone>
   );
@@ -481,6 +486,12 @@ function ActivityStatus({ status, exitCode }: { status: keyof typeof toolStatusL
   );
 }
 
+function toolSubject(entry: Extract<ActivityEntry, { kind: "tool" }>) {
+  const title = entry.title.trim();
+  const label = toolLabels.get(entry.name) ?? entry.name;
+  return title && title !== entry.name && t(title) !== t(label) ? title : entry.changes?.[0]?.path;
+}
+
 function ToolActivity({ entry, view, onOpenFile }: {
   entry: Extract<ActivityEntry, { kind: "tool" }>;
   view: TimelineView;
@@ -490,8 +501,7 @@ function ToolActivity({ entry, view, onOpenFile }: {
   const label = t(toolLabels.get(entry.name) ?? entry.name);
   if (view === "inline") {
     const changes = entry.changes ?? [];
-    const title = entry.title.trim();
-    const subject = title && title !== entry.name && t(title) !== label ? title : changes[0]?.path;
+    const subject = toolSubject(entry);
     // ACP's diff-only output repeats the paths already listed under the tool call.
     const output = changes.length && entry.output.trim() === changes.map(({ path }) => path).join("\n") ? "" : entry.output;
     const fullTitle = subject && (subject.length > 90 || subject.includes("\n")) ? subject : undefined;

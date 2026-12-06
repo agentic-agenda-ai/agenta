@@ -181,19 +181,24 @@ export function formatWorkElapsed(startedAt: number, now: number) {
 
 export function summarizeActions(entries: readonly ActionEntry[]) {
   let commands = 0;
+  let searches = 0;
   let other = 0;
   const paths = new Set<string>();
   const states = new Set<ToolEntry["status"]>();
-  let currentTitle: string | undefined;
+  let currentTool: ToolEntry | undefined;
+  let lastSearch: ToolEntry | undefined;
   for (const entry of entries) {
     if (entry.status) states.add(entry.status);
     const changes = entry.changes?.filter(({ path }) => path) ?? [];
     for (const { path } of changes) paths.add(path);
-    if (entry.kind === "tool" && entry.status === "running") currentTitle = entry.title.trim() || currentTitle;
+    if (entry.kind === "tool" && entry.status === "running") currentTool = entry;
     if (entry.kind === "tool" && entry.name === "bash") commands++;
-    else if (!changes.length) other++;
+    else if (entry.kind === "tool" && entry.name === "web_search") {
+      searches++;
+      lastSearch = entry;
+    } else if (!changes.length) other++;
   }
-  return { commands, files: paths.size, other, states, currentTitle };
+  return { commands, files: paths.size, searches, other, states, currentTool, lastSearch };
 }
 
 export function compactInlineActivity(

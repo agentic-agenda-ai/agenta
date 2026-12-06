@@ -218,9 +218,10 @@ test("compact groups keep their first row through streaming and count distinct c
   const [expandedGroup] = project(events.slice(0, 8));
   assert.equal(initial.seq, 2);
   assert.equal(expandedGroup.seq, initial.seq);
-  assert.deepEqual(summarizeActions(expandedGroup.entries), {
-    commands: 1, files: 2, other: 1, states: new Set(["running", "completed", "failed"]), currentTitle: "npm test",
-  });
+  const { currentTool, lastSearch, ...counts } = summarizeActions(expandedGroup.entries);
+  assert.deepEqual(counts, { commands: 1, files: 2, searches: 1, other: 0, states: new Set(["running", "completed", "failed"]) });
+  assert.equal(currentTool?.title, "npm test");
+  assert.equal(lastSearch?.status, "failed");
   assert.equal(expandedGroup.entries[0].output, "running test\nstill running");
 
   const replay = project(events);
@@ -230,13 +231,37 @@ test("compact groups keep their first row through streaming and count distinct c
   ]);
   assert.deepEqual(replay[0].entries.map(({ seq }) => seq), [2, 6, 7, 8]);
   assert.equal(replay[0].entries[0].status, "completed");
-  assert.equal(summarizeActions(replay[0].entries).currentTitle, undefined);
+  assert.equal(summarizeActions(replay[0].entries).currentTool, undefined);
   assert.equal(summarizeActions(replay[3].entries).files, 0);
   assert.equal(summarizeActions(replay[3].entries).other, 1);
   assert.equal(summarizeActions([{ ...replay[3].entries[0], changes: [{ path: "actual-change.ts" }] }]).files, 1);
   assert.equal(replay[2].entries[0].status, "interrupted");
   assert.equal(replay[7].text, "已打断");
   assert.ok(buildTimeline(events, "conversation").some((row) => row.kind === "tool" && row.seq === 2));
+});
+
+test("web search shows its live and completed query in one group and counts older completion-only events", () => {
+  const started = event(1, "tool_started", { tool: "web_search", title: "联网搜索", data: { itemId: "search" } });
+  const done = event(2, "tool_completed", { tool: "web_search", title: "联网搜索", data: {
+    itemId: "search", query: "Official release notes",
+  } });
+  const older = event(3, "tool_completed", { tool: "web_search", title: "联网搜索", data: {
+    itemId: "other-search", query: "Project changelog",
+  } });
+  const project = (events) => compactInlineActivity(buildTimeline(events, "inline"), events);
+
+  const [live] = project([started]);
+  assert.equal(summarizeActions(live.entries).currentTool?.name, "web_search");
+  const [completed] = project([started, done]);
+  assert.equal(completed.seq, live.seq);
+  assert.equal(completed.entries.length, 1);
+  assert.equal(summarizeActions(completed.entries).lastSearch?.title, "Official release notes");
+  const [history] = project([started, done, older]);
+  const { searches, other, currentTool, lastSearch } = summarizeActions(history.entries);
+  assert.equal(searches, 2);
+  assert.equal(other, 0);
+  assert.equal(currentTool, undefined);
+  assert.equal(lastSearch?.title, "Project changelog");
 });
 
 test("only explicit reasons stream, replace their drafts on completion, and update one slot per span", () => {

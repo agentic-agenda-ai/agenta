@@ -1,4 +1,5 @@
 .detail-pane.conversation-workspace {
+  --conversation-header-gutter: 12px;
   display: grid;
   grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr);
   min-height: 0;
@@ -10,7 +11,18 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
+  gap: 12px;
   padding-inline-end: 12px;
+}
+
+.conversation-workspace-heading--tabbed:has(> .standalone-session-heading) {
+  padding: 8px var(--conversation-header-gutter) 4px;
+  background: var(--panel);
+}
+
+.conversation-workspace-heading--tabbed:has(> .standalone-session-heading) + .conversation-navigator-tabs {
+  padding-block-start: 3px;
+  background: var(--panel);
 }
 
 .conversation-navigator-trigger.ghost-button {
@@ -86,7 +98,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding: 6px 12px;
+  padding: 6px var(--conversation-header-gutter);
   border-bottom: 1px solid var(--border);
 }
 
