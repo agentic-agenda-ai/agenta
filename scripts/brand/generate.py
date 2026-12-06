@@ -29,7 +29,6 @@ TSX = os.path.join(REPO, "app", "src", "components", "Brand.tsx")
 BLUE = "#0A6CFF"        # mark on light surfaces
 BLUE_DARK = "#3B9BFF"   # mark on dark surfaces
 NODE = "#FFB01F"        # agent node on light/dark surfaces
-NODE_ICON = "#FFC53D"   # agent node on the blue icon
 INK = "#1D1D1F"
 INK_DARK = "#F5F5F7"
 
@@ -168,11 +167,21 @@ def template_svg(s=22):
 
 
 ICON_VARIANTS = {
-    "default": dict(bg=("#3E9CFF", "#0A5BE8", "#0640B8"), ring="#FFFFFF", hl=0.22,
-                    orbit=0.09, shadow="#062C80", shadow_o=0.28),
-    "dark": dict(bg=("#34343A", "#1F1F23", "#111113"), ring=BLUE_DARK, hl=0.10,
-                 orbit=0.045, shadow="#000000", shadow_o=0.45),
+    # Flat white tile with the blue a and amber node. Keys: bg = tile gradient stops; ring = glyph
+    # colour (or gradient stops); node = node colour(s); orbit = faint rings (colour, opacity);
+    # edge = hairline around the tile; shadow* = glyph lift; stroke/scale = glyph weight and size.
+    "default": dict(bg=("#FFFFFF", "#F8F9FB", "#EEF1F5"), ring=(BLUE,), node=(NODE,), hl=0.0,
+                    orbit=(BLUE, 0.0), edge=("#000000", 0.05), shadow="#000000", shadow_o=0.0,
+                    stroke=20, scale=3.75),
+    "dark": dict(bg=("#34343A", "#1F1F23", "#111113"), ring=(BLUE_DARK,), node=(NODE,), hl=0.08,
+                 orbit=("#FFFFFF", 0.0), edge=("#FFFFFF", 0.10), shadow="#000000", shadow_o=0.0,
+                 stroke=20, scale=3.75),
 }
+
+
+def stops(colors):
+    n = max(1, len(colors) - 1)
+    return "".join(f'<stop offset="{f(i / n)}" stop-color="{c}"/>' for i, c in enumerate(colors))
 
 
 def icon_svg(variant="default"):
@@ -180,38 +189,39 @@ def icon_svg(variant="default"):
     v = ICON_VARIANTS[variant]
     pad = (1024 - 824) / 2
     sq = squircle(pad, pad, 824)
-    glyph, w = orbit_a(0, ICON_STROKE, v["ring"], "url(#node)", "agenta-node-cut")
-    tx = 512 - (w * ICON_SCALE) / 2 + 4      # +4: the node weighs the left side
-    ty = 512 + 50 * ICON_SCALE
-    ocx, ocy = tx + 50 * ICON_SCALE, ty - 50 * ICON_SCALE
+    ring_fill = "url(#glyph)" if len(v["ring"]) > 1 else v["ring"][0]
+    scale = v.get("scale", ICON_SCALE)
+    glyph, w = orbit_a(0, v.get("stroke", ICON_STROKE), ring_fill, "url(#node)", "agenta-node-cut")
+    tx = 512 - (w * scale) / 2 + 4      # +4: the node weighs the left side
+    ty = 512 + 50 * scale
+    ocx, ocy = tx + 50 * scale, ty - 50 * scale
+    oc, oo = v["orbit"]
     orbits = "".join(
-        f'<circle cx="{f(ocx)}" cy="{f(ocy)}" r="{rad}" fill="none" stroke="#FFFFFF" '
-        f'stroke-opacity="{f(v["orbit"] * k)}" stroke-width="3"/>'
-        for rad, k in ((300, 1.0), (440, 0.75), (580, 0.5)))
-    a, b, c = v["bg"]
+        f'<circle cx="{f(ocx)}" cy="{f(ocy)}" r="{rad}" fill="none" stroke="{oc}" '
+        f'stroke-opacity="{f(oo * k)}" stroke-width="3"/>'
+        for rad, k in ((300, 1.0), (440, 0.75), (580, 0.5))) if oo else ""
+    lift = ' filter="url(#lift)"' if v["shadow_o"] else ""
+    ec, eo = v["edge"]
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
 <defs>
-<linearGradient id="bg" x1="0.2" y1="0" x2="0.8" y2="1">
-  <stop offset="0" stop-color="{a}"/><stop offset="0.55" stop-color="{b}"/><stop offset="1" stop-color="{c}"/>
-</linearGradient>
+<linearGradient id="bg" x1="0.2" y1="0" x2="0.8" y2="1">{stops(v["bg"])}</linearGradient>
+<linearGradient id="glyph" gradientUnits="userSpaceOnUse" x1="0" y1="-100" x2="0" y2="0">{stops(v["ring"])}</linearGradient>
 <radialGradient id="hl" cx="0.3" cy="0.18" r="0.75">
   <stop offset="0" stop-color="#FFFFFF" stop-opacity="{v['hl']}"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
 </radialGradient>
-<radialGradient id="node" cx="0.35" cy="0.3" r="0.8">
-  <stop offset="0" stop-color="#FFE08A"/><stop offset="0.6" stop-color="{NODE_ICON}"/><stop offset="1" stop-color="#FFA81F"/>
-</radialGradient>
+<radialGradient id="node" cx="0.35" cy="0.3" r="0.8">{stops(v["node"])}</radialGradient>
 <filter id="lift" x="-30%" y="-30%" width="160%" height="160%">
   <feDropShadow dx="0" dy="2.2" stdDeviation="2.6" flood-color="{v['shadow']}" flood-opacity="{v['shadow_o']}"/>
 </filter>
 <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
-  <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000" flood-opacity="0.28"/>
+  <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000" flood-opacity="0.24"/>
 </filter>
 <clipPath id="clip"><path d="{sq}"/></clipPath>
 </defs>
 <g filter="url(#shadow)"><path d="{sq}" fill="url(#bg)"/></g>
 <g clip-path="url(#clip)"><rect width="1024" height="1024" fill="url(#hl)"/>{orbits}
-<path d="{sq}" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="4"/></g>
-<g transform="translate({f(tx)},{f(ty)}) scale({ICON_SCALE})" filter="url(#lift)">{glyph}</g>
+<path d="{sq}" fill="none" stroke="{ec}" stroke-opacity="{eo}" stroke-width="4"/></g>
+<g transform="translate({f(tx)},{f(ty)}) scale({scale})"{lift}>{glyph}</g>
 </svg>
 """
 
@@ -279,7 +289,7 @@ if __name__ == "__main__":
             job("agenta-icon.svg", f"AppIcon.iconset/icon_{pt_}x{pt_}{'' if scale == 1 else '@2x'}.png", pt_ * scale, pt_ * scale)
 
     write(f"{ASSETS}/agenta-mark.svg", mark_svg(BLUE, NODE))
-    write(f"{ASSETS}/agenta-mark-white.svg", mark_svg("#FFFFFF", NODE_ICON))
+    write(f"{ASSETS}/agenta-mark-white.svg", mark_svg("#FFFFFF", NODE))
     write(f"{ASSETS}/menubar-template.svg", template_svg())
     job("menubar-template.svg", "trayTemplate.png", 18, 18)
     job("menubar-template.svg", "trayTemplate@2x.png", 36, 36)

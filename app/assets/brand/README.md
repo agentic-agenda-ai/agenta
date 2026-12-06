@@ -17,8 +17,8 @@ In the UI, use `AgentaMark` and `AgentaWordmark` from `app/src/components/Brand.
 
 Colors:
 - Brand blue `#0A6CFF` (on dark: `#3B9BFF`)
-- Icon gradient `#3E9CFF → #0A5BE8 → #0640B8`
-- Agent node `#FFB01F` (on the icon: `#FFC53D`)
+- Icon tile: white `#FFFFFF → #EEF1F5`, flat blue a and amber node
+- Agent node `#FFB01F`
 
 To regenerate, edit `scripts/brand/generate.py` (for example the `ORBIT` knobs: node angle, node size, gap) and run:
 
