@@ -1,3 +1,4 @@
+use agenta_protocol::CodexPermissionPreset;
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -14,6 +15,49 @@ pub(super) fn permission_modes(requirements: &Value) -> Value {
         .into_iter()
         .filter(|mode| allowed.is_none_or(|allowed| allowed.iter().any(|value| value == *mode)))
         .collect::<Vec<_>>())
+}
+
+pub(super) fn permission_profile(preset: CodexPermissionPreset, can_write: bool) -> &'static str {
+    if can_write && preset != CodexPermissionPreset::ReadOnly {
+        ":workspace"
+    } else {
+        ":read-only"
+    }
+}
+
+pub(super) fn permission_presets(
+    requirements: &Value,
+    profiles: &Value,
+    can_write: bool,
+) -> Vec<CodexPermissionPreset> {
+    use CodexPermissionPreset::{ApproveForMe, AskForApproval, ReadOnly};
+
+    let Some(requirements) = requirements
+        .get("requirements")
+        .filter(|value| value.is_null() || value.is_object())
+    else {
+        return Vec::new();
+    };
+    let allowed = |key: &str, choice: Value| match requirements.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(choices)) => choices.contains(&choice),
+        _ => false,
+    };
+    [AskForApproval, ApproveForMe, ReadOnly]
+        .into_iter()
+        .filter(|&preset| {
+            let profile = permission_profile(preset, can_write);
+            let sandbox = if profile == ":workspace" { "workspace-write" } else { "read-only" };
+            // Only the built-ins with bounded writes and no network can satisfy
+            // Agenta's sandbox. A custom profile summary does not describe its grants.
+            profiles.get("data").and_then(Value::as_array).is_some_and(|items| {
+                items.iter().any(|item| item["id"] == profile && item["allowed"] == true)
+            })
+                && allowed("allowedSandboxModes", json!(sandbox))
+                && allowed("allowedApprovalPolicies", json!(preset.approval_policy()))
+                && allowed("allowedApprovalsReviewers", json!(preset.reviewer()))
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]

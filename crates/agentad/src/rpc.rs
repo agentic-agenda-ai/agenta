@@ -66,6 +66,7 @@ async fn dispatch_inner(
         | "app.completeOnboarding"
         | "project.create"
         | "project.update"
+        | "todo.createFromSession"
         | "todo.update"
         | "background.setPaused"
         | "background.retry"
@@ -78,6 +79,7 @@ async fn dispatch_inner(
         | "session.getTodoContext"
         | "session.askUser"
         | "delegation.create"
+        | "delegation.steer"
         | "delegation.accept"
         | "pullRequest.link"
         | "memory.remember"
@@ -93,6 +95,11 @@ async fn dispatch_inner(
         | "session.finish"
         | "session.cleanup"
         | "session.archive"
+        | "session.copy"
+        | "session.restore"
+        | "session.delete"
+        | "session.updateSidebar"
+        | "session.promoteProject"
         | "session.send"
         | "session.interrupt"
         | "session.queueAdd"
@@ -496,7 +503,7 @@ async fn dispatch_inner(
             to_value(session)
         }
         "session.configureCodex" => {
-            let params: ConfigureCodexParams = parse(params)?;
+            let mut params: ConfigureCodexParams = parse(params)?;
             let _update = state.session_updates.lock().await;
             let mut session = state
                 .store
@@ -506,6 +513,14 @@ async fn dispatch_inner(
                 .ok_or_else(|| not_found("会话不存在"))?;
             if session.status == SessionStatus::Archived {
                 return Err(conflict("会话已归档"));
+            }
+            let saved_preset = session.codex_options.as_ref().and_then(|options| options.permission_preset);
+            if params.options.permission_preset.is_some() && params.options.permission_preset != saved_preset {
+                return Err(invalid_params("请通过会话权限配置切换权限"));
+            }
+            if saved_preset.is_some() {
+                params.options.permission_preset = saved_preset;
+                params.options.permission_mode = session.codex_options.as_ref().and_then(|options| options.permission_mode.clone());
             }
             validate_codex_options(state, session.runtime, &session.model, &params.options).await?;
             if let Some(model) = params
@@ -552,6 +567,7 @@ async fn dispatch_inner(
             #[serde(rename_all = "camelCase")]
             struct SkillScope {
                 session_id: Option<String>,
+                runtime_override: Option<RuntimeKind>,
                 #[serde(flatten)]
                 catalog: ConversationCatalogParams,
             }
@@ -570,7 +586,11 @@ async fn dispatch_inner(
                     workspace_id: catalog.workspace_id.as_deref(), group_id: catalog.group_id.as_deref(),
                     temporary_workspace: catalog.temporary_workspace, cwd: None,
                 }).await?;
-                (scope.agent, scope.workspace.map(|workspace| workspace.path))
+                let mut agent = scope.agent;
+                if let Some(runtime) = params.runtime_override {
+                    agent.runtime = runtime;
+                }
+                (agent, scope.workspace.map(|workspace| workspace.path))
             };
             let source = state.codex_source_home.clone();
             to_value(tokio::task::spawn_blocking(move || {
@@ -596,8 +616,8 @@ async fn dispatch_inner(
             #[serde(rename_all = "camelCase")]
             struct PermissionParams { session_id: String, mode: String }
             let params: PermissionParams = parse(params)?;
-            crate::conversation_interaction::configure_permissions(state, &params.session_id, params.mode).await?;
-            Ok(json!({"ok": true}))
+            let session = crate::conversation_interaction::configure_permissions(state, &params.session_id, params.mode).await?;
+            Ok(json!({"ok": true, "session": session}))
         }
         "session.runtimeActive" => {
             let params: SessionIdParams = parse(params)?;
@@ -794,8 +814,14 @@ async fn dispatch_inner(
         "session.artifacts" => {
             to_value(crate::conversation_artifacts::list(state, parse(params)?).await?)
         }
+        "session.resolveFile" => {
+            to_value(crate::conversation_artifacts::resolve_file(state, parse(params)?).await?)
+        }
         "session.artifactPreview" => {
             to_value(crate::conversation_artifacts::preview(state, parse(params)?).await?)
+        }
+        "session.artifactLocation" => {
+            to_value(crate::conversation_artifacts::location(state, parse(params)?).await?)
         }
         "session.diff" => {
             let params: SessionIdParams = parse(params)?;
@@ -955,10 +981,10 @@ async fn dispatch_inner(
             if session.status == SessionStatus::Archived {
                 return Err(conflict("会话已归档"));
             }
-            let path = managed_scratch_path(state, &session).await?;
+            let path = crate::standalone_session::managed_scratch_path(state, &session).await?;
             let candidate = service::workspace_for_scratch(path.clone(), name.to_string()).await;
             let _session_update = state.session_updates.lock().await;
-            if managed_scratch_path(state, &session).await? != path {
+            if crate::standalone_session::managed_scratch_path(state, &session).await? != path {
                 return Err(conflict("临时工作目录已变更"));
             }
             let (workspace, session, todo) = state
@@ -976,28 +1002,31 @@ async fn dispatch_inner(
             to_value(workspace)
         }
         "session.archive" => {
-            let params: SessionIdParams = parse(params)?;
-            let mut session = state
-                .store
-                .get_session(&params.session_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| not_found("会话不存在"))?;
-            let _ = state.runtime_manager.stop(&params.session_id).await;
-            session.status = SessionStatus::Archived;
-            session.turn_id = None;
-            session.updated_at = Utc::now();
-            state.store.save_session(&session).await.map_err(internal)?;
-            state.broadcast(ServerEvent::SessionUpserted {
-                session: session.clone(),
-            });
-            crate::agent_tools::expire_for_session(
+            let params: ArchiveSessionParams = parse(params)?;
+            to_value(crate::standalone_session::archive(
                 state,
                 &params.session_id,
-                "会话已归档，待批准动作已失效",
-            )
-            .await;
-            to_value(session)
+                params.stop_active,
+            ).await?)
+        }
+        "session.updateSidebar" => {
+            to_value(crate::standalone_session::update_sidebar(state, parse(params)?).await?)
+        }
+        "session.copy" => {
+            let params: SessionIdParams = parse(params)?;
+            to_value(crate::standalone_session::copy(state, &params.session_id).await?)
+        }
+        "session.restore" => {
+            let params: SessionIdParams = parse(params)?;
+            to_value(crate::standalone_session::restore(state, &params.session_id).await?)
+        }
+        "session.delete" => {
+            let params: SessionIdParams = parse(params)?;
+            crate::standalone_session::delete(state, &params.session_id).await?;
+            Ok(json!({"ok": true}))
+        }
+        "session.promoteProject" => {
+            to_value(crate::standalone_session::promote_project(state, parse(params)?).await?)
         }
         "project.list" => to_value(state.store.list_projects().await.map_err(internal)?),
         "project.create" | "project.update" => {
@@ -2113,6 +2142,32 @@ async fn dispatch_inner(
             to_value(runtime.models.clone())
         }
         "runtime.codexCommands" => to_value(agenta_runtime::codex::composer_commands(true)),
+        "runtime.codexPermissionPresets" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct PermissionScope {
+                session_id: Option<Id>,
+                agent_id: Option<Id>,
+                group_id: Option<Id>,
+                workspace_id: Option<Id>,
+                temporary_workspace: Option<bool>,
+            }
+            let params: PermissionScope = parse(params)?;
+            let session = match params.session_id.as_deref() {
+                Some(id) => Some(state.store.get_session(id).await.map_err(internal)?
+                    .ok_or_else(|| not_found("会话不存在"))?),
+                None => None,
+            };
+            to_value(crate::conversation_provider::codex_permission_presets(
+                state, session.as_ref(), crate::conversation_provider::SessionScopeParams {
+                    agent_id: params.agent_id.as_deref(),
+                    group_id: params.group_id.as_deref(),
+                    workspace_id: params.workspace_id.as_deref(),
+                    temporary_workspace: Some(params.temporary_workspace.unwrap_or(params.workspace_id.is_none())),
+                    ..Default::default()
+                },
+            ).await?)
+        }
         "runtime.codexReviewBranches" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -2220,6 +2275,7 @@ pub(crate) async fn send_session_locked(
         ensure_runtime_started(state, &session).await?;
         let mut starting = session.clone();
         starting.status = SessionStatus::Starting;
+        starting.reactivate_sidebar();
         starting.updated_at = Utc::now();
         state
             .store
@@ -2461,7 +2517,13 @@ pub(crate) async fn create_session_locked(
             });
     }
     let mut session_codex_options = params.codex_options.clone();
-    if let Some(options) = session_codex_options.as_ref() {
+    if let Some(options) = session_codex_options.as_mut() {
+        if let Some(preset) = options.permission_preset {
+            if shared || todo.is_some() {
+                return Err(invalid_params("权限配置仅适用于独立 Codex 对话"));
+            }
+            options.permission_mode = Some(preset.approval_policy().into());
+        }
         validate_codex_options(state, agent.runtime, &agent.model, options).await?;
         if let Some(model) = options.model.as_ref() {
             agent.model.clone_from(model);
@@ -2564,10 +2626,11 @@ pub(crate) async fn create_session_locked(
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        sidebar: None,
         default_approval_reviewer: agent.approval_reviewer,
     };
     let mut notes = Vec::new();
-    if !shared && state.mcp_bin.is_some() {
+    if !shared && todo.is_some() && state.mcp_bin.is_some() {
         // Only a lead can delegate, so only a lead is told about it.
         let is_lead = match session.group_id.as_deref() {
             Some(group_id) => state
@@ -2681,54 +2744,6 @@ pub(crate) async fn create_session_locked(
         return Err(internal(error));
     }
     Ok(session)
-}
-
-async fn managed_scratch_path(state: &AppState, session: &Session) -> Result<String, RpcError> {
-    let invalid = || invalid_params("会话的当前目录不是 Agenta 管理的临时工作区");
-    let cwd = Path::new(session.worktree_path.as_deref().ok_or_else(invalid)?);
-    if session.branch.is_some()
-        || !Path::new(&session.id)
-            .file_name()
-            .is_some_and(|id| id == session.id.as_str())
-    {
-        return Err(invalid());
-    }
-    let home = tokio::fs::canonicalize(&state.home)
-        .await
-        .map_err(internal)?;
-    // Linking a standalone chat to a Todo keeps its original scratch path.
-    let relative = [
-        state.home.join("scratch"),
-        state.worktrees.root().join("scratch"),
-    ]
-    .into_iter()
-    .find_map(|root| {
-        let expected = root.join(&session.id);
-        let relative = expected.strip_prefix(&state.home).ok()?;
-        (cwd == expected || cwd == home.join(relative)).then(|| relative.to_owned())
-    })
-    .ok_or_else(invalid)?;
-
-    let mut path = home;
-    for component in relative.components() {
-        path.push(component);
-        let metadata = tokio::fs::symlink_metadata(&path)
-            .await
-            .map_err(|_| invalid())?;
-        if !metadata.is_dir() {
-            return Err(invalid());
-        }
-    }
-    let canonical = tokio::fs::canonicalize(&path)
-        .await
-        .map_err(|_| invalid())?;
-    if canonical != path {
-        return Err(invalid());
-    }
-    canonical
-        .into_os_string()
-        .into_string()
-        .map_err(|_| invalid())
 }
 
 fn session_worktree_branch(session: &Session) -> Option<&str> {

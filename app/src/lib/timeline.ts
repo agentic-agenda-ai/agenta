@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import type { ApprovalRequest, SessionEvent, SessionStatus } from "../protocol";
+import type { ApprovalRequest, Session, SessionEvent, SessionStatus } from "../protocol";
 import { sessionStatusLabel } from "./format";
 
 export type FileChange = {
@@ -28,18 +28,29 @@ type ToolEntry = TimelineSource & {
   title: string;
   output: string;
   status: "running" | "completed" | "failed" | "interrupted";
+  exitCode?: number;
+  changes?: FileChange[];
 };
 
+type FileEntry = TimelineSource & { kind: "file"; changes: FileChange[]; output?: string; status?: ToolEntry["status"] };
 type PlanStep = { title: string; status: string };
-type PlanEntry = TimelineSource & { kind: "plan"; steps: PlanStep[] };
+type PlanEntry = TimelineSource & { kind: "plan"; steps: PlanStep[]; inactive?: boolean };
+type FeedbackEntry = TimelineSource & { kind: "notice" | "error" | "status"; text: string };
+
+export type TimelineView = "conversation" | "inline" | "execution";
+type ActionEntry = ToolEntry | FileEntry;
+export type ActionGroup = TimelineSource & { kind: "actions"; entries: ActionEntry[] };
+type ReasoningEntry = TimelineSource & { kind: "reasoning"; text: string; status: "running" | "completed" };
+type CompactEntry = TimelineEntry | ActionGroup | ReasoningEntry;
+const acpThoughtSource = "agent_thought_chunk";
 
 export type TimelineEntry =
   | TimelineMessage
   | ToolEntry
+  | FileEntry
   | PlanEntry
-  | (TimelineSource & { kind: "file"; changes: FileChange[] })
   | (TimelineSource & { kind: "approval"; request: ApprovalRequest })
-  | (TimelineSource & { kind: "notice" | "error" | "status"; text: string });
+  | FeedbackEntry;
 
 type AssistantItem = {
   entry: AssistantMessage;
@@ -79,6 +90,231 @@ function parseAttachments(value: unknown): TranscriptAttachment[] {
 function isIdleStatus(status: string | null | undefined) {
   return status === "waiting_input" || status === "completed" || status === "failed" ||
     status === "interrupted" || status === "archived";
+}
+
+function closesWork(event: SessionEvent) {
+  return event.kind === "turn_completed" ||
+    (event.kind === "status" && isIdleStatus(event.status)) ||
+    (event.kind === "notice" && asRecord(event.data).interruption === "daemonRestart");
+}
+
+function turnIdOf(event: SessionEvent) {
+  const data = asRecord(event.data);
+  const id = asRecord(data.turn).id ?? data.turnId;
+  return typeof id === "string" && id ? id : undefined;
+}
+
+function isForAnotherTurn(event: SessionEvent, activeTurnId: string | undefined) {
+  const reportedId = turnIdOf(event);
+  return Boolean(activeTurnId && reportedId && reportedId !== activeTurnId);
+}
+
+export function sessionWorkProgress(
+  events: readonly SessionEvent[],
+  session: Pick<Session, "status" | "pendingApproval" | "eventCount" | "updatedAt"> | undefined,
+  pendingSendAt?: number,
+): { startedAt?: number; beforeSeq?: number } | undefined {
+  if (session?.pendingApproval || session?.status === "waiting_approval" || session?.status === "archived") return;
+
+  let start: SessionEvent | undefined;
+  let opening: SessionEvent | undefined;
+  let prompt: SessionEvent | undefined;
+  let end: SessionEvent | undefined;
+  let waitingApproval = false;
+  for (const event of events) {
+    if (closesWork(event)) {
+      if (event.kind === "turn_completed" && isForAnotherTurn(event, start && turnIdOf(start))) continue;
+      end = event;
+      start = opening = prompt = undefined;
+      waitingApproval = false;
+    } else if (event.kind === "turn_started") {
+      start = event;
+      waitingApproval = false;
+    } else if (event.kind === "status" && (event.status === "running" || event.status === "starting")) {
+      opening ??= event;
+      waitingApproval = false;
+    } else if (event.kind === "user_message" && !start) {
+      prompt = event;
+    } else if (event.kind === "approval_requested" || (event.kind === "status" && event.status === "waiting_approval")) {
+      waitingApproval = true;
+    } else if (event.kind === "approval_resolved") {
+      waitingApproval = false;
+    }
+  }
+  if (waitingApproval) return;
+
+  const signal = start ?? opening;
+  const snapshotActive = session?.status === "starting" || session?.status === "running";
+  // The daemon publishes an event before updating the renderer's session snapshot.
+  const eventStarted = signal !== undefined && signal.seq > (session?.eventCount ?? 0);
+  const newStartup = session?.status === "starting" && end !== undefined && end.seq <= session.eventCount &&
+    Date.parse(session.updatedAt) > Date.parse(end.createdAt);
+  const active = eventStarted || (snapshotActive && (signal !== undefined || !end || newStartup));
+  const provisional = pendingSendAt !== undefined && (!end || pendingSendAt > Date.parse(end.createdAt))
+    ? pendingSendAt : undefined;
+  if (!active && provisional === undefined) return;
+
+  const observed = active ? start : undefined;
+  const sentAfterStartup = prompt && provisional !== undefined && Date.parse(prompt.createdAt) >= provisional;
+  const currentPrompt = active || sentAfterStartup ? prompt : undefined;
+  const recorded = currentPrompt ?? (active ? opening : undefined);
+  let startedAt = provisional;
+  if (observed) startedAt = Date.parse(observed.createdAt);
+  else if (startedAt === undefined) {
+    if (recorded) startedAt = Date.parse(recorded.createdAt);
+    else if (snapshotActive && (session.eventCount === 0 || newStartup)) startedAt = Date.parse(session.updatedAt);
+  }
+  return {
+    startedAt: Number.isFinite(startedAt) ? startedAt : undefined,
+    beforeSeq: observed?.seq ?? (currentPrompt ? currentPrompt.seq + 1 : active ? opening?.seq : undefined),
+  };
+}
+
+export function formatWorkElapsed(startedAt: number, now: number) {
+  const elapsed = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const hours = Math.floor(elapsed / 3600);
+  const minutes = Math.floor(elapsed / 60) % 60;
+  if (hours) return t("{0} 小时 {1} 分 {2} 秒", hours, minutes, elapsed % 60);
+  if (minutes) return t("{0} 分 {1} 秒", minutes, elapsed % 60);
+  return t("{0} 秒", elapsed);
+}
+
+export function summarizeActions(entries: readonly ActionEntry[]) {
+  let commands = 0;
+  let other = 0;
+  const paths = new Set<string>();
+  const states = new Set<ToolEntry["status"]>();
+  let currentTitle: string | undefined;
+  for (const entry of entries) {
+    if (entry.status) states.add(entry.status);
+    const changes = entry.changes?.filter(({ path }) => path) ?? [];
+    for (const { path } of changes) paths.add(path);
+    if (entry.kind === "tool" && entry.status === "running") currentTitle = entry.title.trim() || currentTitle;
+    if (entry.kind === "tool" && entry.name === "bash") commands++;
+    else if (!changes.length) other++;
+  }
+  return { commands, files: paths.size, other, states, currentTitle };
+}
+
+export function compactInlineActivity(
+  timeline: readonly TimelineEntry[], events: readonly SessionEvent[], sessionStatus?: SessionStatus,
+): CompactEntry[] {
+  type SummarySlot = { row: ReasoningEntry; itemId: string };
+  const rows: CompactEntry[] = [];
+  let actions: ActionGroup | undefined;
+  let summary: SummarySlot | undefined;
+  let thought: ReasoningEntry | undefined;
+  let activeTurnId: string | undefined;
+  const thoughtsByItem = new Map<string, ReasoningEntry>();
+  const summariesByItem = new Map<string, {
+    summary: SummarySlot;
+    parts: Map<number, string>;
+    complete: boolean;
+  }>();
+  let rowIndex = 0;
+
+  function finishThought() {
+    if (thought) thought.status = "completed";
+    thought = undefined;
+  }
+
+  function finishSummary() {
+    if (summary) summary.row.status = "completed";
+    summary = undefined;
+  }
+
+  for (const event of events) {
+    if (event.kind === "turn_started") activeTurnId = turnIdOf(event);
+    if (event.kind === "turn_completed" && isForAnotherTurn(event, activeTurnId)) continue;
+    if (event.kind === "turn_started" || closesWork(event) ||
+        event.kind === "approval_requested" || event.kind === "question_requested" || event.kind === "question_resolved") {
+      actions = undefined;
+      finishSummary();
+      finishThought();
+    }
+    if (event.kind === "reasoning_delta" || event.kind === "reasoning") {
+      const { source, isSummary, itemId, summaryIndex } = asRecord(event.data);
+      if (typeof itemId !== "string" || !itemId || isForAnotherTurn(event, activeTurnId)) continue;
+      const text = event.text ?? "";
+      if (source === acpThoughtSource) {
+        let row = thoughtsByItem.get(itemId);
+        if (event.kind === "reasoning") {
+          if (row && row === thought) finishThought();
+          continue;
+        }
+        if (!text || row?.status === "completed") continue;
+        if (!row) {
+          finishThought();
+          row = { kind: "reasoning", seq: event.seq, at: event.createdAt, text: "", status: "running" };
+          thoughtsByItem.set(itemId, row);
+          thought = row;
+          rows.push(row);
+        }
+        if (!row.text.trim() && text.trim()) {
+          finishSummary();
+          actions = undefined;
+        }
+        row.text += text;
+        continue;
+      }
+      if (isSummary !== true) continue;
+      let item = summariesByItem.get(itemId);
+      if (!item) {
+        if (!text.trim()) continue;
+        if (!summary) {
+          finishThought();
+          summary = {
+            row: { kind: "reasoning", seq: event.seq, at: event.createdAt, text: "", status: "running" }, itemId,
+          };
+          rows.push(summary.row);
+          actions = undefined;
+        }
+        summary.itemId = itemId;
+        summary.row.status = "running";
+        item = { summary, parts: new Map(), complete: false };
+        summariesByItem.set(itemId, item);
+      }
+      // A later item in the same span owns the row, even if this item's completion arrives later.
+      if (item.complete || item.summary.itemId !== itemId) continue;
+      if (event.kind === "reasoning") {
+        if (text.trim()) item.summary.row.text = text.trim();
+        item.complete = true;
+        item.summary.row.status = "completed";
+      } else {
+        const index = typeof summaryIndex === "number" ? summaryIndex : 0;
+        item.parts.set(index, (item.parts.get(index) ?? "") + text);
+        item.summary.row.text = [...item.parts]
+          .sort(([left], [right]) => left - right)
+          .map(([, part]) => part)
+          .join("\n")
+          .trim();
+      }
+      continue;
+    }
+
+    const row = timeline[rowIndex];
+    if (row?.seq !== event.seq) continue;
+    rowIndex++;
+    if (row.kind === "tool" || row.kind === "file") {
+      finishThought();
+      if (summary) summary.row.status = "completed";
+      if (!actions) {
+        actions = { kind: "actions", seq: row.seq, at: row.at, entries: [] };
+        rows.push(actions);
+      }
+      actions.entries.push(row);
+    } else {
+      if (row.kind === "plan" || isTimelineMessage(row)) finishThought();
+      actions = undefined;
+      if (row.kind !== "plan") finishSummary();
+      rows.push(row);
+    }
+  }
+  if (isIdleStatus(sessionStatus) || sessionStatus === "waiting_approval") {
+    finishSummary();
+    finishThought();
+  }
+  return rows.filter((row) => row.kind !== "reasoning" || row.text.trim());
 }
 
 function toolResult(event: SessionEvent, exitCode: unknown): ToolEntry["status"] {
@@ -126,29 +362,73 @@ export function findMessageAnchor(timeline: readonly TimelineEntry[], seq: numbe
 
 export function buildTimeline(
   events: readonly SessionEvent[],
-  view: "conversation" | "execution",
+  view: TimelineView,
   sessionStatus?: SessionStatus,
 ): TimelineEntry[] {
+  const inline = view === "inline";
   const entries: TimelineEntry[] = [];
   const assistantItems = new Map<string | undefined, AssistantItem>();
   const activeTools = new Map<string, ToolEntry>();
+  const toolsById = new Map<string, ToolEntry>();
+  const pendingOutput = new Map<string, string>();
+  const failureRows = new Map<string, FeedbackEntry>();
   const approvals = new Map<string, ApprovalRequest>();
   let activePlan: PlanEntry | undefined;
+  let activeTurnId: string | undefined;
   let lastDelta: AssistantItem | undefined;
+  let lastAcpThoughtSeq = 0;
+  let earlierAssistantText = "";
 
   function finishUnreportedTools() {
     for (const tool of activeTools.values()) tool.status = "interrupted";
     activeTools.clear();
   }
 
+  function finishInlinePlan() {
+    if (inline && activePlan) {
+      activePlan.inactive = true;
+      activePlan = undefined;
+    }
+  }
+
+  function showInlineFailure(source: TimelineSource, message?: string | null) {
+    const detail = message?.trim() ?? "";
+    if (failureRows.has(detail) || (!detail && failureRows.size)) return;
+    const fallback = failureRows.get("");
+    if (fallback) {
+      fallback.text = detail;
+      failureRows.delete("");
+      failureRows.set(detail, fallback);
+      return;
+    }
+    const entry: FeedbackEntry = { kind: "error", text: detail || t("回合失败"), ...source };
+    failureRows.set(detail, entry);
+    entries.push(entry);
+  }
+
   for (const event of events) {
     const source = { seq: event.seq, at: event.createdAt };
     const data = asRecord(event.data);
     const itemId = typeof data.itemId === "string" && data.itemId ? data.itemId : undefined;
+    if (inline && event.kind === "turn_started") activeTurnId = turnIdOf(event);
+    if (inline && event.kind === "turn_completed" && isForAnotherTurn(event, activeTurnId)) continue;
+    if (inline && event.kind === "reasoning_delta" && data.source === acpThoughtSource && itemId &&
+        event.text?.trim() && !isForAnotherTurn(event, activeTurnId)) {
+      lastAcpThoughtSeq = event.seq;
+    }
     if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
-      const text = event.text ?? "";
+      let text = event.text ?? "";
       const complete = event.kind === "assistant_message";
       let item = assistantItems.get(itemId);
+      if (inline && !itemId && item) {
+        // ACP sends one final message even when activity separates its reply segments.
+        if (!complete && text.trim() && (entries.at(-1) !== item.entry || lastAcpThoughtSeq > item.entry.seq)) {
+          earlierAssistantText += item.entry.text;
+          item = undefined;
+        } else if (complete && earlierAssistantText && text.startsWith(earlierAssistantText)) {
+          text = text.slice(earlierAssistantText.length);
+        }
+      }
       // Some runtimes stream with an ID and send the matching final text without one.
       if (!item && !itemId && complete) {
         const matches = (candidate: AssistantItem) => !candidate.complete && text.startsWith(candidate.entry.text);
@@ -167,24 +447,36 @@ export function buildTimeline(
         if (text.trim()) item.entry.text = text;
         item.entry.finalSeq = event.seq;
         item.complete = true;
-        if (!itemId) assistantItems.delete(undefined);
+        if (!itemId) {
+          assistantItems.delete(undefined);
+          earlierAssistantText = "";
+        }
       } else if (!item.complete) {
         item.entry.text += text;
         lastDelta = item;
       }
       continue;
     }
+    if (event.kind === "turn_started" || event.kind === "user_message") failureRows.clear();
     if (event.kind === "turn_started" || event.kind === "turn_completed") {
       assistantItems.clear();
+      earlierAssistantText = "";
+      finishInlinePlan();
       activePlan = undefined;
       lastDelta = undefined;
       finishUnreportedTools();
+      if (!inline || event.kind === "turn_started") {
+        toolsById.clear();
+        pendingOutput.clear();
+      }
     } else if (event.kind === "user_message") {
       // Codex can insert a user message while identified items are still streaming.
       if (lastDelta === assistantItems.get(undefined)) lastDelta = undefined;
       assistantItems.delete(undefined);
+      earlierAssistantText = "";
     } else if (event.kind === "status" && isIdleStatus(event.status)) {
       finishUnreportedTools();
+      finishInlinePlan();
     }
 
     switch (event.kind) {
@@ -200,24 +492,44 @@ export function buildTimeline(
       case "tool_output_delta":
       case "tool_completed": {
         const name = event.tool ?? "tool";
-        const title = event.title ?? "";
+        const query = inline && name === "web_search" && typeof data.query === "string" ? data.query.trim() : "";
+        const title = query || (event.title ?? "");
         const key = itemId ? `id:${itemId}` : JSON.stringify([name, title]);
-        const existing = activeTools.get(key);
         if (event.kind === "tool_output_delta") {
-          const tool = existing ?? (!itemId && activeTools.size === 1 ? activeTools.values().next().value : undefined);
+          const tool = activeTools.get(key) ?? (!itemId && activeTools.size === 1 ? activeTools.values().next().value : undefined);
           if (tool && event.text) tool.output += event.text;
-        } else if (event.kind === "tool_started") {
-          if (existing) break;
-          const tool: ToolEntry = { kind: "tool", name, title, output: event.text ?? "", status: "running", ...source };
+          else if (inline && itemId && !toolsById.has(itemId) && event.text) {
+            // Codex can send file change output before reporting the changed files.
+            pendingOutput.set(itemId, (pendingOutput.get(itemId) ?? "") + event.text);
+          }
+          break;
+        }
+
+        const existing = activeTools.get(key) ?? (inline && itemId ? toolsById.get(itemId) : undefined);
+        if (existing && event.kind === "tool_started") break;
+        const tool: ToolEntry = existing ?? { kind: "tool", name, title, output: "", status: "running", ...source };
+        if (!existing) {
           entries.push(tool);
+          if (inline && itemId) {
+            toolsById.set(itemId, tool);
+            tool.output = pendingOutput.get(itemId) ?? "";
+            pendingOutput.delete(itemId);
+          }
+        }
+        if (!tool.title || query) tool.title = title;
+        if (event.text) tool.output = event.text;
+        if (event.kind === "tool_started") {
           activeTools.set(key, tool);
-        } else if (existing) {
-          if (!existing.title) existing.title = title;
-          if (event.text) existing.output = event.text;
-          existing.status = toolResult(event, data.exitCode);
-          activeTools.delete(key);
         } else {
-          entries.push({ kind: "tool", name, title, output: event.text ?? "", status: toolResult(event, data.exitCode), ...source });
+          tool.status = toolResult(event, data.exitCode);
+          activeTools.delete(key);
+          if (inline) {
+            if (typeof data.exitCode === "number") tool.exitCode = data.exitCode;
+            const rawOutput = data.result ?? data.rawOutput;
+            if (!tool.output && rawOutput != null) {
+              tool.output = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput, null, 2);
+            }
+          }
         }
         break;
       }
@@ -225,7 +537,21 @@ export function buildTimeline(
         const changes = Array.isArray(data.changes)
           ? (data.changes as FileChange[])
           : [];
-        if (changes.length || view === "execution") entries.push({ kind: "file", changes, ...source });
+        if (inline) {
+          const tool = itemId ? toolsById.get(itemId) : undefined;
+          if (tool) {
+            if (changes.length) tool.changes = changes;
+          } else {
+            const output = event.text || (itemId && pendingOutput.get(itemId)) || "";
+            const status = toolResult(event, data.exitCode);
+            if (changes.length || output || status !== "completed") {
+              entries.push({ kind: "file", changes, output, status, ...source });
+            }
+            if (itemId) pendingOutput.delete(itemId);
+          }
+        } else if (changes.length || view === "execution") {
+          entries.push({ kind: "file", changes, ...source });
+        }
         break;
       }
       case "plan": {
@@ -234,8 +560,11 @@ export function buildTimeline(
           break;
         }
         const steps = parsePlan(data);
-        if (!steps.length) break;
-        if (view === "conversation" && activePlan) {
+        if (!steps.length) {
+          if (inline && activePlan && (Array.isArray(data.steps) || Array.isArray(data.plan))) activePlan.steps = [];
+          break;
+        }
+        if (view !== "execution" && activePlan) {
           activePlan.steps = steps;
         } else {
           activePlan = { kind: "plan", steps, ...source };
@@ -265,6 +594,8 @@ export function buildTimeline(
         const status = event.status as keyof typeof sessionStatusLabel;
         if (view === "execution" && status && sessionStatusLabel[status]) {
           entries.push({ kind: "status", text: t(sessionStatusLabel[status]), ...source });
+        } else if (inline && status === "failed") {
+          showInlineFailure(source, event.text);
         }
         break;
       }
@@ -272,6 +603,13 @@ export function buildTimeline(
         if (view === "execution") entries.push({ kind: "status", text: t("开始处理"), ...source });
         break;
       case "turn_completed":
+        if (inline && event.status === "failed") {
+          const { message } = asRecord(asRecord(data.turn).error);
+          showInlineFailure(source, typeof message === "string" ? message : event.text);
+        }
+        if (inline && (event.status === "interrupted" || event.status === "cancelled")) {
+          entries.push({ kind: "notice", text: t("已打断"), ...source });
+        }
         if (view === "execution") entries.push({
           kind: "status",
           text:
@@ -284,19 +622,38 @@ export function buildTimeline(
         });
         break;
       case "error":
-        entries.push({ kind: "error", text: event.text ?? t("未知错误"), ...source });
+        if (!inline) entries.push({ kind: "error", text: event.text ?? t("未知错误"), ...source });
+        else if (data.willRetry !== true) showInlineFailure(source, event.text);
         break;
       case "notice":
         if (view === "execution") entries.push({ kind: "notice", text: event.text ?? "", ...source });
+        if (inline) {
+          if (data.interruption === "daemonRestart") {
+            finishUnreportedTools();
+            finishInlinePlan();
+          }
+          if (event.text?.trim() && !data.interruptRequested && event.text !== "已请求打断当前回合。") {
+            entries.push({ kind: "notice", text: event.text, ...source });
+          }
+        }
         break;
       case "reasoning":
-        if (view === "execution" && event.text) entries.push({ kind: "notice", text: event.text, ...source });
+        if (view === "execution" && data.isSummary === true && itemId && event.text) {
+          entries.push({ kind: "notice", text: event.text, ...source });
+        }
         break;
       default:
         break;
     }
   }
   // Restart recovery updates the snapshot and writes a notice instead of a status event.
-  if (sessionStatus === "interrupted") finishUnreportedTools();
-  return entries.filter((entry) => entry.kind !== "assistant" || entry.text.trim());
+  if (sessionStatus === "interrupted" || (inline && isIdleStatus(sessionStatus))) {
+    finishUnreportedTools();
+    finishInlinePlan();
+  }
+  return entries.filter((entry) => {
+    if (entry.kind === "assistant") return entry.text.trim();
+    if (entry.kind === "plan") return entry.steps.length;
+    return true;
+  });
 }

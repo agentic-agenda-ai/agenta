@@ -497,7 +497,7 @@ export function ComposerModelPicker({
 
           {isSession && sessionRuntime && inspectedModel && inspectedModel.runtime !== sessionRuntime ? (
             <p className="picker-handoff-note">
-              {t("切换运行时后，下一轮将自动携带完整对话上下文")}
+              {t("切换后会保留对话。较长的历史会优先交接最初请求和近期消息。")}
             </p>
           ) : null}
         </div>

@@ -4,8 +4,8 @@ use crate::manager::{
 };
 use crate::RuntimeEvents;
 use agenta_protocol::{
-    ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalReviewer, CodexTurnOptions, SessionEvent,
-    SessionEventKind, SessionStatus,
+    ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalReviewer, CodexPermissionPreset,
+    CodexTurnOptions, SessionEvent, SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use chrono::Utc;
@@ -15,15 +15,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 mod interaction;
 use interaction::{
-    context_usage, permission_modes, rate_limit_bucket, runtime_limit, UserInputRequest,
-    DEFAULT_PERMISSION_MODE, PERMISSION_MODES,
+    context_usage, permission_modes, permission_presets, permission_profile, rate_limit_bucket,
+    runtime_limit, UserInputRequest, DEFAULT_PERMISSION_MODE, PERMISSION_MODES,
 };
+
+pub fn parse_permission_preset(mode: &str) -> Option<CodexPermissionPreset> {
+    serde_json::from_value(json!(mode)).ok()
+}
 
 fn emit(tx: &RuntimeEvents, event: SessionEvent) {
     tx.send(event);
@@ -327,30 +332,63 @@ impl CodexClient {
         tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
-        ensure!(
-            self.composer
-                .get("permissionModes")
-                .and_then(Value::as_array)
-                .is_some_and(|modes| modes.iter().any(|value| value == mode)),
-            "当前 Codex 会话不支持此权限模式"
-        );
         ensure!(self.idle(), "请等当前回合结束后再切换权限模式");
+        let preset = parse_permission_preset(mode);
+        let mut params = if let Some(preset) = preset {
+            ensure!(
+                self.discover_permission_presets(msg_rx, tx, ctx).await?.contains(&preset),
+                "当前 Codex 会话不支持此权限配置"
+            );
+            ensure!(self.idle(), "请等当前回合结束后再切换权限模式");
+            json!({
+                "permissions": permission_profile(preset, ctx.agent.permissions.can_write),
+                "approvalPolicy": preset.approval_policy(),
+                "approvalsReviewer": preset.reviewer(),
+            })
+        } else {
+            ensure!(
+                self.composer
+                    .get("permissionModes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|modes| modes.iter().any(|value| value == mode)),
+                "当前 Codex 会话不支持此权限模式"
+            );
+            json!({"approvalPolicy": mode})
+        };
+        let approval_policy = params["approvalPolicy"].clone();
         let thread_id = self
             .thread_id
             .as_deref()
             .ok_or_else(|| anyhow!("Codex thread 尚未创建"))?;
-        // Keep sandbox construction, workspace, network, and approval reviewer
-        // at the established thread policy. These modes only set when to ask.
-        self.request(
-            msg_rx,
-            "thread/settings/update",
-            json!({"threadId": thread_id, "approvalPolicy": mode}),
-            tx,
-            ctx,
-        )
-        .await?;
-        self.publish_interaction_field(tx, &ctx.session_id, "permissionMode", json!(mode));
+        params["threadId"] = json!(thread_id);
+        let confirmation = self
+            .request(msg_rx, "thread/settings/update", params, tx, ctx)
+            .await?;
+        ensure!(
+            preset.is_none() || confirmation.is_object(),
+            "Codex 未确认权限配置"
+        );
+        self.publish_interaction_field(tx, &ctx.session_id, "permissionMode", approval_policy);
         Ok(())
+    }
+
+    async fn discover_permission_presets(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+    ) -> Result<Vec<CodexPermissionPreset>> {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let profiles = self
+                .request(msg_rx, "permissionProfile/list", json!({"cwd": ctx.cwd}), tx, ctx)
+                .await?;
+            let requirements = self
+                .request(msg_rx, "configRequirements/read", Value::Null, tx, ctx)
+                .await?;
+            Ok(permission_presets(&requirements, &profiles, ctx.agent.permissions.can_write))
+        })
+        .await
+        .context("读取 Codex 权限配置超时")?
     }
 
     async fn request(
@@ -736,12 +774,13 @@ impl CodexClient {
                             }
                         }
                     }
-                    self.handle_item(item, false, tx, ctx);
+                    self.handle_item(item, false, None, tx, ctx);
                 }
             }
             "item/completed" => {
                 if let Some(item) = params.get("item") {
-                    self.handle_item(item, true, tx, ctx);
+                    let turn_id = params.get("turnId").and_then(Value::as_str);
+                    self.handle_item(item, true, turn_id, tx, ctx);
                 }
             }
             // Codex reviewed its own approval request. Surface the verdict in
@@ -783,6 +822,14 @@ impl CodexClient {
                     .unwrap_or_default();
                 let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ReasoningDelta);
                 event.text = Some(text.to_string());
+                if method == "item/reasoning/summaryTextDelta" {
+                    event.data = Some(json!({
+                        "isSummary": true,
+                        "itemId": params.get("itemId"),
+                        "turnId": params.get("turnId").and_then(Value::as_str).map(|id| self.event_turn_id(id)),
+                        "summaryIndex": params.get("summaryIndex"),
+                    }));
+                }
                 emit(tx, event);
             }
             "turn/plan/updated" => {
@@ -878,6 +925,7 @@ impl CodexClient {
         &mut self,
         item: &Value,
         completed: bool,
+        turn_id: Option<&str>,
         tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) {
@@ -1013,6 +1061,11 @@ impl CodexClient {
                         let mut event =
                             SessionEvent::new(session_id, 0, SessionEventKind::Reasoning);
                         event.text = Some(summary);
+                        event.data = Some(json!({
+                            "isSummary": true,
+                            "itemId": item_id,
+                            "turnId": turn_id.map(|id| self.event_turn_id(id)),
+                        }));
                         emit(tx, event);
                     }
                 }
@@ -1660,6 +1713,10 @@ fn apply_turn_options(
     composer: &Map<String, Value>,
     ctx: &RuntimeContext,
 ) {
+    if let Some(preset) = options.permission_preset {
+        params["permissions"] = json!(permission_profile(preset, ctx.agent.permissions.can_write));
+        params["approvalPolicy"] = json!(options.permission_mode.as_deref().unwrap_or(preset.approval_policy()));
+    }
     if let Some(model) = &options.model {
         params["model"] = json!(model);
     }
@@ -1718,11 +1775,19 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
         "cwd": ctx.cwd,
         "model": model,
         "config": {"model_reasoning_effort": effort},
-        "approvalPolicy": ctx.permission_mode.as_deref().unwrap_or(DEFAULT_PERMISSION_MODE),
+        "approvalPolicy": ctx
+            .permission_mode
+            .as_deref()
+            .or_else(|| options.and_then(|options| options.permission_preset.map(CodexPermissionPreset::approval_policy)))
+            .unwrap_or(DEFAULT_PERMISSION_MODE),
         "approvalsReviewer": ctx.approval_reviewer,
         "sandbox": sandbox,
         "ephemeral": false,
     });
+    if let Some(preset) = options.and_then(|options| options.permission_preset) {
+        params.as_object_mut().unwrap().remove("sandbox");
+        params["permissions"] = json!(permission_profile(preset, ctx.agent.permissions.can_write));
+    }
     if let Some(fast) = options.and_then(|options| options.fast) {
         params["serviceTier"] = json!(service_tier(fast));
     }
@@ -1932,43 +1997,16 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
     )
 }
 
-pub async fn run(
-    ctx: RuntimeContext,
-    mut cmd_rx: mpsc::Receiver<RuntimeCommand>,
-    tx: RuntimeEvents,
-) -> Result<()> {
-    let session_id = ctx.session_id.clone();
-    emit(&tx, status_event(&session_id, SessionStatus::Starting));
-    ensure!(
-        ctx.permission_mode
-            .as_deref()
-            .is_none_or(|mode| PERMISSION_MODES.contains(&mode)),
-        "当前 Codex 会话不支持已保存的权限模式"
-    );
-
+async fn launch_client(
+    ctx: &RuntimeContext,
+    codex_home: &Path,
+    tx: &RuntimeEvents,
+) -> Result<(tokio::process::Child, CodexClient, mpsc::UnboundedReceiver<Value>)> {
     let codex_bin = std::env::var("AGENTA_CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
-    let codex_home = ctx
-        .agenta_home
-        .join("runtimes/codex-sessions")
-        .join(&session_id);
-    let rollouts = ctx.agenta_home.join("runtimes/codex").join(&ctx.agent.id);
-    agenta_node::prepare_codex_home(
-        &ctx.codex_source_home,
-        &codex_home,
-        &rollouts,
-        &crate::skill_catalog::roots(
-            Some(agenta_protocol::RuntimeKind::Codex),
-            &ctx.codex_source_home,
-        ),
-        ctx.agent
-            .skill_isolation
-            .then_some(ctx.agent.skills.as_slice()),
-    )
-    .await?;
     let mut command = Command::new(&codex_bin);
     command.arg("app-server");
     if let Some(mcp) = &ctx.mcp {
-        command.args(["-c", &mcp_config(mcp, &ctx)]);
+        command.args(["-c", &mcp_config(mcp, ctx)]);
     }
     if ctx.agent.skill_isolation {
         if let Some(home) = dirs::home_dir() {
@@ -1980,7 +2018,7 @@ pub async fn run(
         }
     }
     let mut child = command
-        .env("CODEX_HOME", &codex_home)
+        .env("CODEX_HOME", codex_home)
         .current_dir(&ctx.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2043,8 +2081,8 @@ pub async fn run(
                     "requestAttestation": false,
                 }
             }),
-            &tx,
-            &ctx,
+            tx,
+            ctx,
         )
         .await?;
     tracing::info!(?init, "codex initialized");
@@ -2052,6 +2090,74 @@ pub async fn run(
         .write_message(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
         .await?;
 
+    Ok((child, client, msg_rx))
+}
+
+pub async fn probe_permission_presets(
+    ctx: &RuntimeContext,
+    dir: &Path,
+) -> Result<Vec<CodexPermissionPreset>> {
+    let home = dir.join("codex");
+    agenta_node::prepare_codex_home(
+        &ctx.codex_source_home,
+        &home,
+        &dir.join("rollouts"),
+        &[],
+        Some(&[]),
+    )
+    .await?;
+    let (events, _receiver) = mpsc::unbounded_channel();
+    let tx = RuntimeEvents::new(events, false, false);
+    let (mut child, mut client, mut messages) = launch_client(ctx, &home, &tx).await?;
+    let presets = client.discover_permission_presets(&mut messages, &tx, ctx).await;
+    let _ = child.kill().await;
+    presets
+}
+
+pub async fn run(
+    ctx: RuntimeContext,
+    mut cmd_rx: mpsc::Receiver<RuntimeCommand>,
+    tx: RuntimeEvents,
+) -> Result<()> {
+    let session_id = ctx.session_id.clone();
+    emit(&tx, status_event(&session_id, SessionStatus::Starting));
+    ensure!(
+        ctx.permission_mode
+            .as_deref()
+            .is_none_or(|mode| PERMISSION_MODES.contains(&mode)),
+        "当前 Codex 会话不支持已保存的权限模式"
+    );
+
+    let codex_home = ctx
+        .agenta_home
+        .join("runtimes/codex-sessions")
+        .join(&session_id);
+    let rollouts = ctx.agenta_home.join("runtimes/codex").join(&ctx.agent.id);
+    agenta_node::prepare_codex_home(
+        &ctx.codex_source_home,
+        &codex_home,
+        &rollouts,
+        &crate::skill_catalog::roots(
+            Some(agenta_protocol::RuntimeKind::Codex),
+            &ctx.codex_source_home,
+        ),
+        ctx.agent
+            .skill_isolation
+            .then_some(ctx.agent.skills.as_slice()),
+    )
+    .await?;
+    let (mut child, mut client, mut msg_rx) = launch_client(&ctx, &codex_home, &tx).await?;
+
+    let selected_preset = ctx.codex_options.as_ref().and_then(|options| options.permission_preset);
+    let presets = if ctx.todo.is_none() || selected_preset.is_some() {
+        client.discover_permission_presets(&mut msg_rx, &tx, &ctx).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    ensure!(
+        selected_preset.is_none_or(|preset| presets.contains(&preset)),
+        "当前 Codex 运行时不允许已保存的权限配置"
+    );
     let thread_params = thread_start_params(&ctx);
     let (thread, resumed) = if let Some(native_id) = ctx.resume_session_id.clone() {
         let mut resume_params = thread_params.clone();
@@ -2129,6 +2235,21 @@ pub async fn run(
             false,
         )
     };
+    if let Some(profile) = thread_params.get("permissions").and_then(Value::as_str) {
+        ensure!(
+            thread.pointer("/activePermissionProfile/id").and_then(Value::as_str) == Some(profile)
+                && thread.get("approvalPolicy") == thread_params.get("approvalPolicy")
+                && thread.get("approvalsReviewer") == thread_params.get("approvalsReviewer")
+                && thread.pointer("/sandbox/networkAccess").and_then(Value::as_bool) == Some(false)
+                && match profile {
+                    ":read-only" => thread.pointer("/sandbox/type").and_then(Value::as_str) == Some("readOnly"),
+                    ":workspace" => thread.pointer("/sandbox/type").and_then(Value::as_str) == Some("workspaceWrite")
+                        && thread.pointer("/sandbox/writableRoots").and_then(Value::as_array).is_some_and(Vec::is_empty),
+                    _ => false,
+                },
+            "Codex 未确认已保存的权限配置"
+        );
+    }
     let thread_id = thread
         .pointer("/thread/id")
         .and_then(Value::as_str)
@@ -2143,6 +2264,7 @@ pub async fn run(
     client.thread_id = Some(thread_id.clone());
     emit(&tx, native_session_event(&session_id, &thread_id));
     let mut composer = thread_composer_fields(&thread, &thread["thread"]);
+    composer.insert("permissionPresets".to_owned(), json!(presets));
     composer.insert(
         "permissionMode".to_owned(),
         thread
@@ -2784,6 +2906,88 @@ mod composer_tests {
         );
     }
 
+    #[test]
+    fn native_permission_presets_require_provider_offers_within_the_agent_sandbox() {
+        use CodexPermissionPreset::{ApproveForMe, AskForApproval, ReadOnly};
+        let profiles = json!({"data": [
+            {"id": ":workspace", "allowed": true},
+            {"id": ":read-only", "allowed": true},
+            {"id": ":danger-full-access", "allowed": true},
+            {"id": "custom", "allowed": true}
+        ]});
+        assert_eq!(
+            permission_presets(&json!({"requirements": null}), &profiles, true),
+            [AskForApproval, ApproveForMe, ReadOnly]
+        );
+        assert_eq!(
+            permission_presets(&json!({"requirements": {
+                "allowedApprovalsReviewers": ["user"],
+                "allowedSandboxModes": ["read-only"]
+            }}), &profiles, true),
+            [ReadOnly]
+        );
+        assert_eq!(
+            permission_presets(&json!({"requirements": {
+                "allowedApprovalPolicies": ["on-request"],
+                "allowedApprovalsReviewers": ["auto_review"]
+            }}), &profiles, false),
+            [ApproveForMe]
+        );
+        let denied = json!({"data": [{"id": ":read-only", "allowed": false}]});
+        assert!(permission_presets(&json!({"requirements": null}), &denied, false).is_empty());
+        assert!(permission_presets(&json!({}), &profiles, true).is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_permission_choice_applies_to_settings_resume_and_turn_start() {
+        let mut ctx = context(&std::env::temp_dir());
+        ctx.agent.permissions.can_write = false;
+        ctx.approval_reviewer = ApprovalReviewer::AutoReview;
+        let options = CodexTurnOptions {
+            permission_preset: Some(CodexPermissionPreset::ApproveForMe),
+            ..Default::default()
+        };
+        ctx.codex_options = Some(options.clone());
+        let start = thread_start_params(&ctx);
+        assert_eq!(start["permissions"], ":read-only");
+        assert!(start.get("sandbox").is_none());
+        assert_eq!(start["approvalPolicy"], "on-request");
+        assert_eq!(start["approvalsReviewer"], "auto_review");
+
+        let (mut client, mut wire, _child) = wire_client();
+        let (msgs, mut msg_rx) = mpsc::unbounded_channel();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        for (base, rejected) in [(1, true), (4, false)] {
+            msgs.send(json!({"id": base, "result": {"data": [{"id": ":read-only", "allowed": true}]}}))
+                .unwrap();
+            msgs.send(json!({"id": base + 1, "result": {"requirements": null}})).unwrap();
+            let acknowledgement = if rejected {
+                json!({"id": base + 2, "error": {"message": "Denied by managed policy"}})
+            } else {
+                json!({"id": base + 2, "result": {}})
+            };
+            msgs.send(acknowledgement).unwrap();
+            let result = client.configure_permissions(&mut msg_rx, "approve-for-me", &tx, &ctx).await;
+            assert_eq!(result.is_err(), rejected);
+            assert_eq!(read_wire(&mut wire).await["method"], "permissionProfile/list");
+            assert_eq!(read_wire(&mut wire).await["method"], "configRequirements/read");
+            let update = read_wire(&mut wire).await;
+            assert_eq!(update["method"], "thread/settings/update");
+            assert_eq!(update["params"], json!({
+                "threadId": "thread", "permissions": ":read-only",
+                "approvalPolicy": "on-request", "approvalsReviewer": "auto_review"
+            }));
+            assert_eq!(events.try_recv().is_err(), rejected);
+        }
+        client.send_composer("Continue", &[], Some(&options), ctx.approval_reviewer, &ctx).await.unwrap();
+        let next_turn = read_wire(&mut wire).await;
+        assert_eq!(next_turn["method"], "turn/start");
+        assert_eq!(next_turn["params"]["permissions"], ":read-only");
+        assert_eq!(next_turn["params"]["approvalPolicy"], "on-request");
+        assert_eq!(next_turn["params"]["approvalsReviewer"], "auto_review");
+        assert!(next_turn["params"].get("sandboxPolicy").is_none());
+    }
+
     #[tokio::test]
     async fn keeps_native_stream_disconnect_and_stop_scoped_to_the_turn() {
         let ctx = context(&std::env::temp_dir());
@@ -2824,6 +3028,36 @@ mod composer_tests {
             "threadId": "thread", "status": {"type": "active", "activeFlags": []}
         }), &tx, &ctx).await.unwrap();
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn only_provider_reasoning_summaries_are_marked_for_the_transcript() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, _, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        let params = json!({
+            "threadId": "thread", "turnId": "turn", "itemId": "reason", "summaryIndex": 1, "delta": "Inspecting files"
+        });
+
+        client.handle_notification("item/reasoning/textDelta", params.clone(), &tx, &ctx).await.unwrap();
+        assert!(events.try_recv().unwrap().data.is_none());
+
+        client.handle_notification("item/reasoning/summaryTextDelta", params, &tx, &ctx).await.unwrap();
+        let delta = events.try_recv().unwrap();
+        assert_eq!(delta.kind, SessionEventKind::ReasoningDelta);
+        assert_eq!(delta.data.unwrap(), json!({
+            "isSummary": true, "itemId": "reason", "turnId": "turn", "summaryIndex": 1
+        }));
+
+        client.handle_notification("item/completed", json!({
+            "threadId": "thread", "turnId": "turn", "item": {
+                "type": "reasoning", "id": "reason", "summary": ["Inspecting files"], "content": ["Unmarked text"]
+            }
+        }), &tx, &ctx).await.unwrap();
+        let summary = events.try_recv().unwrap();
+        assert_eq!(summary.kind, SessionEventKind::Reasoning);
+        assert_eq!(summary.text.as_deref(), Some("Inspecting files"));
+        assert_eq!(summary.data.unwrap(), json!({"isSummary": true, "itemId": "reason", "turnId": "turn"}));
     }
 
     #[tokio::test]
@@ -3100,6 +3334,7 @@ mod composer_tests {
             plan_mode: Some(true),
             fast: Some(true),
             permission_mode: None,
+            permission_preset: None,
         };
         ctx.codex_options = Some(options.clone());
         assert_eq!(

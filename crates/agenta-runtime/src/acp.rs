@@ -32,6 +32,7 @@ use tokio::sync::mpsc;
 const PROTOCOL_VERSION: u64 = 1;
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_UPDATE_WAIT: Duration = Duration::from_millis(1_500);
+const AGENT_THOUGHT_CHUNK: &str = "agent_thought_chunk";
 
 fn initialize_params() -> Value {
     json!({
@@ -1195,6 +1196,14 @@ async fn attachment_block(
     Some(json!({"type": "resource", "resource": resource}))
 }
 
+fn native_slash_prompt(text: &str) -> bool {
+    // T3 Code's ContextHandoffDelivery treats a second slash as part of a file path.
+    text.split_whitespace()
+        .next()
+        .and_then(|word| word.strip_prefix('/'))
+        .is_some_and(|command| !command.is_empty() && !command.contains('/'))
+}
+
 async fn prompt_params(
     session_id: &str,
     text: &str,
@@ -1210,7 +1219,7 @@ async fn prompt_params(
             fallback.push(attachment.clone());
         }
     }
-    if !fallback.is_empty() && text.starts_with('/') {
+    if !fallback.is_empty() && native_slash_prompt(text) {
         // Keep the native slash invocation verbatim in the first text block.
         let context = attachment_prompt("", &fallback).await;
         prompt.insert(0, json!({"type": "text", "text": context}));
@@ -1253,6 +1262,18 @@ pub struct AcpOptionConfirmation {
     pub selections: Vec<AcpOptionSelection>,
 }
 
+struct ThoughtBlock {
+    item_id: String,
+    native_message_id: Option<String>,
+}
+
+impl ThoughtBlock {
+    fn event(&self, session_id: &str, kind: SessionEventKind) -> SessionEvent {
+        SessionEvent::new(session_id, 0, kind)
+            .data(json!({"source": AGENT_THOUGHT_CHUNK, "itemId": self.item_id}))
+    }
+}
+
 struct AcpClient {
     stdin: ChildStdin,
     next_id: u64,
@@ -1267,7 +1288,7 @@ struct AcpClient {
     started_tools: HashSet<String>,
     tool_meta: HashMap<String, Value>,
     assistant_text: String,
-    thought_text: String,
+    thought: Option<ThoughtBlock>,
     /// `session/load` replays history. Suppress those updates so Agenta does
     /// not duplicate the timeline it already persisted.
     suppress_updates: bool,
@@ -1551,6 +1572,7 @@ impl AcpClient {
             let id_num = id.as_u64();
             if id_num.is_some() && id_num == self.pending_prompt_id {
                 self.pending_prompt_id = None;
+                self.finish_thought(tx, &ctx.session_id);
                 if let Some(error) = message.get("error") {
                     self.pending_queued_message = None;
                     let text = error
@@ -1598,10 +1620,52 @@ impl AcpClient {
             event.text = Some(std::mem::take(&mut self.assistant_text));
             emit(tx, event);
         }
-        if !self.thought_text.trim().is_empty() {
-            let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Reasoning);
-            event.text = Some(std::mem::take(&mut self.thought_text));
-            emit(tx, event);
+    }
+
+    fn append_thought(&mut self, update: &Value, tx: &RuntimeEvents, session_id: &str) {
+        let content = &update["content"];
+        if self.pending_prompt_id.is_none()
+            || content["type"] != "text"
+            || content["annotations"]["audience"]
+                .as_array()
+                .is_some_and(|roles| !roles.iter().any(|role| role == "user"))
+        {
+            return;
+        }
+        let Some(text) = content["text"].as_str().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        self.accept_queued_prompt(tx, session_id);
+        let message_id = update["messageId"].as_str().filter(|id| !id.is_empty());
+        let previous_id = self
+            .thought
+            .as_ref()
+            .and_then(|block| block.native_message_id.as_deref());
+        if previous_id
+            .zip(message_id)
+            .is_some_and(|(previous, next)| previous != next)
+        {
+            self.finish_thought(tx, session_id);
+        }
+        let block = self.thought.get_or_insert_with(|| ThoughtBlock {
+            item_id: uuid::Uuid::new_v4().to_string(),
+            native_message_id: None,
+        });
+        // ACP v1 may omit messageId, including on the first chunk of a block.
+        if block.native_message_id.is_none() {
+            block.native_message_id = message_id.map(str::to_owned);
+        }
+        emit(
+            tx,
+            block
+                .event(session_id, SessionEventKind::ReasoningDelta)
+                .text(text),
+        );
+    }
+
+    fn finish_thought(&mut self, tx: &RuntimeEvents, session_id: &str) {
+        if let Some(block) = self.thought.take() {
+            emit(tx, block.event(session_id, SessionEventKind::Reasoning));
         }
     }
 
@@ -1643,7 +1707,6 @@ impl AcpClient {
                     kind,
                     "user_message_chunk"
                         | "agent_message_chunk"
-                        | "agent_thought_chunk"
                         | "tool_call"
                         | "tool_call_update"
                         | "plan"
@@ -1653,6 +1716,7 @@ impl AcpClient {
                 }
                 match kind {
                     "agent_message_chunk" => {
+                        self.finish_thought(tx, session_id);
                         if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                         {
                             self.assistant_text.push_str(text);
@@ -1665,16 +1729,7 @@ impl AcpClient {
                             emit(tx, event);
                         }
                     }
-                    "agent_thought_chunk" => {
-                        if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
-                        {
-                            self.thought_text.push_str(text);
-                            let mut event =
-                                SessionEvent::new(session_id, 0, SessionEventKind::ReasoningDelta);
-                            event.text = Some(text.to_string());
-                            emit(tx, event);
-                        }
-                    }
+                    AGENT_THOUGHT_CHUNK => self.append_thought(update, tx, session_id),
                     "tool_call" => {
                         let id = update
                             .get("toolCallId")
@@ -1719,6 +1774,7 @@ impl AcpClient {
                         }
                     }
                     "plan" => {
+                        self.finish_thought(tx, session_id);
                         let steps = update
                             .get("entries")
                             .and_then(Value::as_array)
@@ -1740,6 +1796,7 @@ impl AcpClient {
                         emit(tx, event);
                     }
                     "compaction_update" => {
+                        self.finish_thought(tx, session_id);
                         let status = update
                             .get("status")
                             .and_then(Value::as_str)
@@ -1769,7 +1826,7 @@ impl AcpClient {
                     | "current_model_update"
                     | "available_commands_update"
                     | "current_mode_update" => {}
-                    "user_message_chunk" => {}
+                    "user_message_chunk" => self.finish_thought(tx, session_id),
                     other => tracing::debug!(other, "unhandled ACP session update"),
                 }
             }
@@ -1794,6 +1851,7 @@ impl AcpClient {
         if !self.started_tools.insert(id.to_string()) {
             return;
         }
+        self.finish_thought(tx, session_id);
         let title = update
             .get("title")
             .and_then(Value::as_str)
@@ -1873,6 +1931,7 @@ impl AcpClient {
             "session/request_permission" => {
                 if params["sessionId"].as_str() == self.session_id.as_deref() {
                     self.accept_queued_prompt(tx, session_id);
+                    self.finish_thought(tx, session_id);
                 }
                 let approval_id = id
                     .as_str()
@@ -2097,6 +2156,8 @@ impl AcpClient {
         let with_history = self
             .history_context
             .as_ref()
+            // The provider needs the native command at the start of the prompt.
+            .filter(|_| !native_slash_prompt(text))
             .map(|context| format!("{context}\n\n{text}"));
         let params = prompt_params(
             &session_id,
@@ -2106,10 +2167,11 @@ impl AcpClient {
         )
         .await;
         let id = self.send_request("session/prompt", params).await?;
-        self.history_context.take();
+        if with_history.is_some() {
+            self.history_context.take();
+        }
         self.pending_prompt_id = Some(id);
         self.assistant_text.clear();
-        self.thought_text.clear();
         match message {
             Some(message)
                 if message
@@ -2684,7 +2746,7 @@ pub async fn run(
         started_tools: HashSet::new(),
         tool_meta: HashMap::new(),
         assistant_text: String::new(),
-        thought_text: String::new(),
+        thought: None,
         suppress_updates: false,
     };
 
@@ -2910,6 +2972,7 @@ pub async fn run(
                         }
                     }
                     RuntimeCommand::Stop => {
+                        client.finish_thought(&tx, &session_id);
                         client.close().await;
                         let _ = child.kill().await;
                         emit(&tx, status_event(&session_id, SessionStatus::Interrupted));
@@ -2927,10 +2990,14 @@ pub async fn run(
                     // stdout closing is a provider crash, not a normal stop.
                     // Returning Ok here would let the manager treat the
                     // session as finished without emitting a terminal status.
-                    None => return Err(anyhow!("{} 已关闭输出", launch.label)),
+                    None => {
+                        client.finish_thought(&tx, &session_id);
+                        return Err(anyhow!("{} 已关闭输出", launch.label));
+                    }
                 }
             }
             status = child.wait() => {
+                client.finish_thought(&tx, &session_id);
                 let code = status.map(|s| s.code()).unwrap_or(None);
                 simple_event(
                     &tx,
@@ -2943,6 +3010,7 @@ pub async fn run(
             }
         }
     }
+    client.finish_thought(&tx, &session_id);
     Ok(())
 }
 
@@ -2994,6 +3062,167 @@ mod tests {
             codex_options: None,
             permission_mode: None,
         }
+    }
+
+    #[tokio::test]
+    async fn public_thought_blocks_keep_live_order_and_skip_native_history() -> Result<()> {
+        use SessionEventKind::*;
+
+        let launch = AcpLaunch::shell(
+            "ACP thought fixture",
+            r#"
+update() {
+    printf \
+        '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' \
+        "$1" \
+        "$2"
+}
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf \
+                '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' \
+                "$id"
+            ;;
+        *'"method":"session/load"'*)
+            update \
+                native \
+                '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Replayed thought"}}'
+            printf \
+                '{"jsonrpc":"2.0","id":%s,"result":{}}\n' \
+                "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            update \
+                other \
+                '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Other session"}}'
+            update \
+                native \
+                '{"sessionUpdate":"agent_thought_chunk","content":{"type":"resource","text":"Opaque content"}}'
+            update \
+                native \
+                '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Agent-only text","annotations":{"audience":["assistant"]}}}'
+            update \
+                native \
+                '{"sessionUpdate":"reasoning","content":{"type":"text","text":"Opaque reasoning"}}'
+            update \
+                native \
+                '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"First"}}'
+            update \
+                native \
+                '{"sessionUpdate":"agent_thought_chunk","messageId":"first","content":{"type":"text","text":" thought","annotations":{"audience":["user"]}}}'
+            update \
+                native \
+                '{"sessionUpdate":"agent_thought_chunk","messageId":"second","content":{"type":"text","text":"Second thought"}}'
+            update \
+                native \
+                '{"sessionUpdate":"tool_call_update","toolCallId":"read","kind":"read","status":"completed"}'
+            update \
+                native \
+                '{"sessionUpdate":"agent_thought_chunk","messageId":"second","content":{"type":"text","text":"After tool"}}'
+            update \
+                native \
+                '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reply"}}'
+            update \
+                native \
+                '{"sessionUpdate":"agent_thought_chunk","messageId":"second","content":{"type":"text","text":"After reply"}}'
+            printf \
+                '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' \
+                "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.resume_session_id = Some("native".into());
+        ctx.send_initial_prompt = false;
+        let (commands, rx) = mpsc::channel(1);
+        let (sink, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, rx, sink, launch));
+        let activity = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut activity = Vec::new();
+            let mut sent = false;
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    if sent {
+                        break;
+                    }
+                    commands
+                        .send(RuntimeCommand::Send {
+                            text: "Queued prompt".into(),
+                            attachments: vec![],
+                            codex_options: None,
+                            queue_id: Some("queue-id".into()),
+                            approval_reviewer: Default::default(),
+                        })
+                        .await?;
+                    sent = true;
+                }
+                if matches!(
+                    event.kind,
+                    UserMessage
+                        | TurnStarted
+                        | TurnCompleted
+                        | ReasoningDelta
+                        | Reasoning
+                        | ToolStarted
+                        | ToolCompleted
+                        | AssistantDelta
+                        | AssistantMessage
+                ) {
+                    activity.push(event);
+                }
+            }
+            commands.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<_, anyhow::Error>(activity)
+        })
+        .await??;
+
+        assert_eq!(
+            activity
+                .iter()
+                .map(|event| (event.kind, event.text.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (UserMessage, Some("Queued prompt")),
+                (TurnStarted, None),
+                (ReasoningDelta, Some("First")),
+                (ReasoningDelta, Some(" thought")),
+                (Reasoning, None),
+                (ReasoningDelta, Some("Second thought")),
+                (Reasoning, None),
+                (ToolStarted, None),
+                (ToolCompleted, Some("")),
+                (ReasoningDelta, Some("After tool")),
+                (Reasoning, None),
+                (AssistantDelta, Some("Reply")),
+                (ReasoningDelta, Some("After reply")),
+                (Reasoning, None),
+                (AssistantMessage, Some("Reply")),
+                (TurnCompleted, None),
+            ],
+        );
+        let ids: Vec<_> = activity
+            .iter()
+            .filter(|event| matches!(event.kind, ReasoningDelta | Reasoning))
+            .map(|event| {
+                let data = event.data.as_ref().unwrap();
+                assert_eq!(data["source"], "agent_thought_chunk");
+                data["itemId"].as_str().unwrap()
+            })
+            .collect();
+        let mut blocks = HashSet::new();
+        for block in [&ids[0..3], &ids[3..5], &ids[5..7], &ids[7..9]] {
+            assert!(block.iter().all(|id| *id == block[0]));
+            assert!(blocks.insert(block[0]));
+        }
+        Ok(())
     }
 
     #[test]
@@ -3557,6 +3786,12 @@ while IFS= read -r request; do
         *'"method":"session/set_mode"'*'"modeId":"review"'*)
             printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
             ;;
+        *'"method":"session/prompt"'*'"text":"/review HEAD"'*)
+            [ "$model/$effort/$mode" = quality/deep/plan ] || exit 1
+            printf \
+                '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' \
+                "$id"
+            ;;
         *'"method":"session/prompt"'*'"text":"Saved history\n\nFirst user message"'*)
             [ "$model/$effort/$mode" = quality/deep/plan ] || exit 1
             printf '%s\n' \
@@ -3594,11 +3829,25 @@ done
             },
         ];
         ctx.history_context = Some("Saved history".into());
-        ctx.initial_prompt = Some("First user message".into());
+        ctx.initial_prompt = Some("/review HEAD".into());
         let (cmd_tx, cmd_rx) = mpsc::channel(1);
         let (event_tx, mut events) = crate::lifecycle::test_channel();
         let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
         tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            cmd_tx
+                .send(RuntimeCommand::Send {
+                    text: "First user message".into(),
+                    attachments: vec![],
+                    codex_options: None,
+                    queue_id: None,
+                    approval_reviewer: Default::default(),
+                })
+                .await?;
             let mut usage = None;
             while let Some(event) = events.recv().await {
                 if let Some(data) = event

@@ -1,5 +1,7 @@
 const controlOrBackslash = /[\u0000-\u001f\u007f\\]/;
 const scheme = /^[a-z][a-z\d+.-]*:/i;
+// Location syntax from T3 Code's packages/shared/src/fileLinks.ts (docs/licenses/t3code.txt).
+const positionHash = /#L(\d+)(?:C(\d+)|-L?\d+)?$/i;
 
 export function externalConversationUrl(value: string): string | undefined {
   const target = value.trim();
@@ -9,18 +11,25 @@ export function externalConversationUrl(value: string): string | undefined {
 }
 
 export function conversationFileTarget(value: string, encoded = false): string | undefined {
-  const target = value.trim().replace(/#L\d+(?:-L\d+)?$/i, "");
+  const link = value.trim();
+  const position = positionHash.exec(link);
+  const target = position ? link.slice(0, position.index) : link;
+  const location = position?.[1] && Number(position[1]) > 0
+    ? `:${position[1]}${position[2] && Number(position[2]) > 0 ? `:${position[2]}` : ""}` : "";
   if (/^file:\/\/\/(?!\/)/i.test(target) && !controlOrBackslash.test(target)) {
     const url = URL.parse(target);
-    if (url && !url.host) return url.href;
+    if (url && !url.host) {
+      url.pathname += location;
+      return url.href;
+    }
     return;
   }
 
   let path = target;
   if (encoded) {
-    try { path = decodeURIComponent(path); } catch { /* A filename may include a literal percent sign. */ }
+    try { path = decodeURIComponent(path.replace(/%(?![0-9a-f]{2})/gi, "%25")); } catch { /* Keep an undecodable filename. */ }
   }
   const withoutLocation = path.replace(/:\d+(?::\d+)?$/, "");
   if (controlOrBackslash.test(path) || scheme.test(withoutLocation) || /^(?:\/\/|[?#])/.test(path)) return;
-  if (/[/.]/.test(withoutLocation)) return path.replace(/(:\d+):\d+$/, "$1");
+  if (/[/.]/.test(withoutLocation)) return `${path}${location}`;
 }

@@ -1,0 +1,499 @@
+use super::*;
+use tokio::fs;
+
+async fn temporary_session(state: &AppState) -> Session {
+    let (group, _) = team(state, "Standalone", Vec::new()).await;
+    launch(
+        state,
+        json!({"agentId": group.lead_agent_id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap()
+}
+
+async fn call<T: DeserializeOwned>(state: &AppState, method: &str, params: Value) -> T {
+    serde_json::from_value(dispatch(state, method, Some(params)).await.unwrap()).unwrap()
+}
+
+async fn delete_error(state: &AppState, session: &Session, reason: &str) {
+    let error = dispatch(
+        state,
+        "session.delete",
+        Some(json!({"sessionId": session.id})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, -32009);
+    assert!(error.message.contains(reason), "{}", error.message);
+    assert!(state
+        .store
+        .get_session(&session.id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn sidebar_metadata_survives_reload_and_does_not_follow_a_copy_or_conversion() {
+    let (state, events) = fixture_with_events().await;
+    let event_task = tokio::spawn(crate::events::consume(state.clone(), events));
+    let session = temporary_session(&state).await;
+    let params = |action| Some(json!({"sessionId": session.id, "action": action}));
+    assert!(serde_json::to_value(&session).unwrap().get("sidebar").is_none());
+
+    let (rename, pin) = tokio::join!(
+        dispatch(&state, "session.updateSidebar", params(json!({"type": "rename", "title": "  Project notes  "}))),
+        dispatch(&state, "session.updateSidebar", params(json!({"type": "pin"}))),
+    );
+    rename.unwrap();
+    pin.unwrap();
+    let reopened = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let saved = reopened.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.title, "Project notes");
+    assert!(saved.sidebar.unwrap().pinned);
+    assert_eq!(reopened.search_conversations("Project notes").await.unwrap()[0].session_id, session.id);
+    drop(reopened);
+
+    for title in [" ".to_string(), "长".repeat(121)] {
+        let error = dispatch(&state, "session.updateSidebar", params(json!({"type": "rename", "title": title})))
+            .await.unwrap_err();
+        assert_eq!(error.code, -32602);
+    }
+    let copy: Session = call(&state, "session.copy", json!({"sessionId": session.id})).await;
+    assert_eq!(copy.title, "Project notes（副本）");
+    assert!(copy.sidebar.is_none());
+
+    // Wait for the initial fake status to persist so settlement sees an idle conversation.
+    for _ in 0..100 {
+        if state.store.get_session(&session.id).await.unwrap().unwrap().status == SessionStatus::WaitingInput {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let settled: Session = call(&state, "session.updateSidebar", params(json!({"type": "settle"})).unwrap()).await;
+    let sidebar = settled.sidebar.unwrap();
+    assert!(sidebar.settled);
+    assert!(!sidebar.pinned);
+    call::<Value>(&state, "session.send", json!({"sessionId": session.id, "text": "Continue the conversation"})).await;
+    assert!(state.store.get_session(&session.id).await.unwrap().unwrap().sidebar.is_none());
+
+    call::<Session>(&state, "session.updateSidebar", params(json!({"type": "pin"})).unwrap()).await;
+    let todo: Todo = call(&state, "session.promote", json!({"sessionId": session.id})).await;
+    assert_eq!(todo.title, "Project notes");
+    let linked = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert!(linked.sidebar.is_none());
+    for (method, input) in [
+        ("session.updateSidebar", params(json!({"type": "pin"}))),
+        ("session.archive", Some(json!({"sessionId": session.id, "stopActive": true}))),
+    ] {
+        let error = dispatch(&state, method, input).await.unwrap_err();
+        assert!(error.message.contains("已关联 Todo"));
+    }
+    event_task.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn sidebar_snooze_keeps_a_running_turn_and_wakes_only_for_new_demand() {
+    let state = fixture().await;
+    let mut session = temporary_session(&state).await;
+    session.status = SessionStatus::Running;
+    session.turn_id = Some("current-turn".into());
+    state.store.save_session(&session).await.unwrap();
+    let action = |kind| json!({"sessionId": session.id, "action": {"type": kind}});
+
+    for (method, params) in [
+        ("session.updateSidebar", action("settle")),
+        ("session.archive", json!({"sessionId": session.id, "stopActive": false})),
+    ] {
+        let error = dispatch(&state, method, Some(params)).await.unwrap_err();
+        assert_eq!(error.code, -32009);
+    }
+    assert!(state.runtime_manager.is_running(&session.id).await);
+
+    let snoozed: Session = call(&state, "session.updateSidebar", action("snoozeHour")).await;
+    assert_eq!(snoozed.status, SessionStatus::Running);
+    let wake_at = snoozed.sidebar.unwrap().snoozed_until.unwrap();
+    assert!(wake_at > Utc::now() + chrono::Duration::minutes(59));
+    let apply = |mut event| {
+        let state = &state;
+        async move {
+            let _update = state.session_updates.lock().await;
+            crate::events::record_locked(state, &mut event, true).await.unwrap();
+            state.store.get_session(&event.session_id).await.unwrap().unwrap()
+        }
+    };
+    let make = |kind| SessionEvent::new(&session.id, 0, kind);
+    let updated = apply(make(SessionEventKind::AssistantMessage).text("Background output")).await;
+    assert_eq!(updated.sidebar.unwrap().snoozed_until, Some(wake_at));
+    let stale = apply(make(SessionEventKind::Error).data(json!({"turn": {"id": "old-turn"}}))).await;
+    assert_eq!(stale.sidebar.unwrap().snoozed_until, Some(wake_at));
+    let wake = apply(make(SessionEventKind::QuestionRequested).data(json!({"requestId": "question"}))).await;
+    assert!(wake.sidebar.is_none());
+    assert_eq!(wake.turn_id.as_deref(), Some("current-turn"));
+
+    let waiting = apply(make(SessionEventKind::Status).status("waiting_approval")).await;
+    assert_eq!(waiting.status, SessionStatus::WaitingApproval);
+    let error = dispatch(&state, "session.updateSidebar", Some(action("snoozeDay"))).await.unwrap_err();
+    assert!(error.message.contains("待审批或待回答"));
+    let archived: Session = call(&state, "session.archive", json!({"sessionId": session.id, "stopActive": true})).await;
+    assert_eq!(archived.status, SessionStatus::Archived);
+    let error = dispatch(&state, "session.updateSidebar", Some(action("pin"))).await.unwrap_err();
+    assert_eq!(error.code, -32009);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn copy_uses_committed_visible_history_and_keeps_attachment_lineage() {
+    use SessionEventKind::{AssistantMessage, Notice, UserMessage};
+
+    let state = fixture().await;
+    let mut source = temporary_session(&state).await;
+    source.status = SessionStatus::Running;
+    source.native_session_id = Some("original-thread".into());
+    source.turn_id = Some("current-turn".into());
+    state.store.save_session(&source).await.unwrap();
+
+    let upload = UploadAttachment {
+        name: "example.txt".into(),
+        mime_type: "text/plain".into(),
+        data: "c291cmNl".into(),
+    };
+    let staged = attachments::stage(
+        &state.home,
+        &source.id,
+        attachments::decode(vec![upload]).unwrap(),
+    )
+    .await
+    .unwrap();
+    let storage_key = staged[0]
+        .path
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let mut first = SessionEvent::new(&source.id, 0, UserMessage).text("First prompt");
+    first.data = Some(json!({
+        "attachments": [{"name": "example.txt", "mimeType": "text/plain", "storageKey": storage_key}],
+        "checkpointTurnId": "old-checkpoint",
+        "queueId": "old-queue"
+    }));
+    for mut event in [
+        first,
+        SessionEvent::new(&source.id, 0, AssistantMessage).text("First reply"),
+        SessionEvent::new(&source.id, 0, UserMessage).text("Superseded prompt"),
+        SessionEvent::new(&source.id, 0, Notice).data(json!({
+            "historyRewind": {"afterSeq": 2, "beforeSeq": 3}
+        })),
+        SessionEvent::new(&source.id, 0, UserMessage).text("Newest prompt without a reply"),
+    ] {
+        state.store.append_event(&mut event).await.unwrap();
+    }
+
+    let child: Session = call(&state, "session.copy", json!({"sessionId": source.id})).await;
+    assert_ne!(child.id, source.id);
+    assert_ne!(child.worktree_path, source.worktree_path);
+    assert_eq!(child.status, SessionStatus::WaitingInput);
+    assert!(child.native_session_id.is_none());
+    assert!(child.turn_id.is_none());
+    assert!(child.pending_approval.is_none());
+    assert!(state.runtime_manager.is_running(&source.id).await);
+    assert!(!state.runtime_manager.is_running(&child.id).await);
+    assert!(state
+        .store
+        .conversation_queue::<Value>(&child.id)
+        .await
+        .unwrap()
+        .is_none());
+
+    let copied: SessionEventsResult =
+        call(&state, "session.events", json!({"sessionId": child.id})).await;
+    assert_eq!(copied.session.event_count, 3);
+    assert_eq!(
+        copied
+            .events
+            .iter()
+            .map(|event| (event.seq, event.text.as_deref().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            (1, "First prompt"),
+            (2, "First reply"),
+            (3, "Newest prompt without a reply")
+        ]
+    );
+    let fields = copied.events[0].data.as_ref().unwrap();
+    assert_eq!(fields["attachmentOwner"], source.id);
+    assert!(fields.get("checkpointTurnId").is_none());
+    assert!(fields.get("queueId").is_none());
+    let attachment: Value = call(
+        &state,
+        "session.attachment",
+        json!({"sessionId": child.id, "seq": 1, "index": 0}),
+    )
+    .await;
+    assert_eq!(attachment["dataBase64"], "c291cmNl");
+
+    call::<Session>(&state, "session.archive", json!({"sessionId": source.id})).await;
+    delete_error(&state, &source, "其他会话仍引用此会话的附件").await;
+    assert!(staged[0].path.is_file());
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn restore_stays_stopped_and_deletion_preserves_files_and_self_contained_forks() {
+    let state = fixture().await;
+    let mut source = temporary_session(&state).await;
+    source.native_session_id = Some("retained-native-id".into());
+    source.status = SessionStatus::WaitingInput;
+    state.store.save_session(&source).await.unwrap();
+    let work_file = Path::new(source.worktree_path.as_deref().unwrap()).join("keep.txt");
+    fs::write(&work_file, b"content").await.unwrap();
+    let mut event = SessionEvent::new(&source.id, 0, SessionEventKind::AssistantMessage)
+        .text("Retained answer");
+    state.store.append_event(&mut event).await.unwrap();
+    let child: Session = call(
+        &state,
+        "session.fork",
+        json!({"sessionId": source.id, "seq": event.seq}),
+    )
+    .await;
+
+    delete_error(&state, &source, "请先归档会话").await;
+    let archived: Session = call(&state, "session.archive", json!({"sessionId": source.id})).await;
+    assert_eq!(archived.status, SessionStatus::Archived);
+    let active: Vec<Session> = call(&state, "session.list", json!({})).await;
+    assert!(active.iter().all(|session| session.id != source.id));
+
+    // Older archives could leave a queue entry marked in flight.
+    state.store.save_conversation_queue(&source.id, &json!({
+        "entries": [{"id": "queued", "text": "Pending", "attachments": [], "codex_options": null}],
+        "paused": false,
+        "sending_id": "queued"
+    })).await.unwrap();
+    let restored: Session = call(&state, "session.restore", json!({"sessionId": source.id})).await;
+    assert_eq!(restored.id, source.id);
+    assert_eq!(restored.native_session_id, source.native_session_id);
+    assert_eq!(restored.status, SessionStatus::WaitingInput);
+    assert!(!state.runtime_manager.is_running(&source.id).await);
+    let queue: ConversationQueue =
+        call(&state, "session.queue", json!({"sessionId": source.id})).await;
+    assert!(queue.paused);
+    assert!(queue.sending_id.is_none());
+    assert_eq!(queue.messages.len(), 1);
+
+    sqlx::query(
+        "CREATE TRIGGER reject_event_delete BEFORE DELETE ON session_events
+        BEGIN SELECT RAISE(ABORT, 'fixture history failure'); END",
+    )
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let error = dispatch(
+        &state,
+        "session.delete",
+        Some(json!({"sessionId": source.id})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, -32000);
+    assert!(state.store.get_session(&source.id).await.unwrap().is_some());
+    assert!(state
+        .store
+        .conversation_queue::<Value>(&source.id)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(state.store.event_count(&source.id).await.unwrap(), 1);
+    sqlx::query("DROP TRIGGER reject_event_delete")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+    let mut updates = state.broadcast_tx.subscribe();
+    let deleted: Value = call(&state, "session.delete", json!({"sessionId": source.id})).await;
+    assert_eq!(deleted, json!({"ok": true}));
+    let ServerEvent::Bootstrap { bootstrap } = updates.recv().await.unwrap() else {
+        panic!("expected a snapshot after deletion");
+    };
+    assert!(bootstrap
+        .sessions
+        .iter()
+        .all(|session| session.id != source.id));
+    let error = dispatch(
+        &state,
+        "session.events",
+        Some(json!({"sessionId": source.id})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, -32004);
+    assert_eq!(state.store.event_count(&source.id).await.unwrap(), 0);
+    assert!(state
+        .store
+        .conversation_queue::<Value>(&source.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(fs::read(work_file).await.unwrap(), b"content");
+    let kept: SessionEventsResult =
+        call(&state, "session.events", json!({"sessionId": child.id})).await;
+    assert_eq!(kept.events[0].text.as_deref(), Some("Retained answer"));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
+    let state = fixture().await;
+    let source = temporary_session(&state).await;
+    let mut source: Session =
+        call(&state, "session.archive", json!({"sessionId": source.id})).await;
+
+    source.todo_id = Some(new_id());
+    state.store.save_session(&source).await.unwrap();
+    delete_error(&state, &source, "已关联 Todo").await;
+    source.todo_id = None;
+
+    let shared = Session {
+        id: format!("{}-space-worker", new_id()),
+        ..source.clone()
+    };
+    state.store.save_session(&shared).await.unwrap();
+    delete_error(&state, &shared, "协作空间执行任务").await;
+    for method in ["session.copy", "session.restore", "session.promoteProject"] {
+        let error = dispatch(
+            &state,
+            method,
+            Some(json!({"sessionId": shared.id, "name": "Project"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, -32009);
+        assert!(error.message.contains("协作空间执行任务"));
+    }
+
+    source.turn_id = Some("pending-turn".into());
+    state.store.save_session(&source).await.unwrap();
+    delete_error(&state, &source, "结束当前回合").await;
+    source.turn_id = None;
+    source.status = SessionStatus::WaitingApproval;
+    state.store.save_session(&source).await.unwrap();
+    delete_error(&state, &source, "待审批请求").await;
+
+    source.status = SessionStatus::Archived;
+    state.store.save_session(&source).await.unwrap();
+    let memory: Memory = call(
+        &state,
+        "memory.remember",
+        json!({"sessionId": source.id, "scope": "agent", "content": "Fixture memory"}),
+    )
+    .await;
+    delete_error(&state, &source, "执行记录引用").await;
+    assert!(agenta_core::memory::delete(&state.store, &memory.id)
+        .await
+        .unwrap());
+    agenta_core::actions::request(
+        &state.store,
+        &source.id,
+        None,
+        "Fixture approval",
+        "Synthetic pending record",
+        &ApprovalAction::GithubComment {
+            url: "https://example.test".into(),
+            body: "Pending".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    delete_error(&state, &source, "待批准动作").await;
+    agenta_core::actions::expire_for_session(&state.store, &source.id, "Fixture closed")
+        .await
+        .unwrap();
+    delete_error(&state, &source, "执行记录引用").await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn promote_project_registers_the_scratch_directory_once() {
+    let state = fixture().await;
+    let source = temporary_session(&state).await;
+    let cwd = Path::new(source.worktree_path.as_deref().unwrap());
+    fs::write(cwd.join("draft.txt"), b"draft").await.unwrap();
+
+    // Fail the last write to prove no directory registration can commit alone.
+    sqlx::query(
+        "CREATE TRIGGER reject_project BEFORE INSERT ON entities WHEN new.kind='project'
+        BEGIN SELECT RAISE(ABORT, 'fixture project failure'); END",
+    )
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let params = json!({"sessionId": source.id, "name": "  Scratch project  "});
+    assert!(
+        dispatch(&state, "session.promoteProject", Some(params.clone()))
+            .await
+            .is_err()
+    );
+    assert!(state.store.list_workspaces().await.unwrap().is_empty());
+    assert!(state
+        .store
+        .get_session(&source.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .workspace_id
+        .is_none());
+    sqlx::query("DROP TRIGGER reject_project")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+    let promote = || call::<Project>(&state, "session.promoteProject", params.clone());
+    let (project, retry) = tokio::join!(promote(), promote());
+    assert_eq!(project.id, retry.id);
+    assert_eq!(project.name, "Scratch project");
+    assert!(!project.is_default);
+    let active: Vec<Project> = call(&state, "project.list", json!({})).await;
+    assert_eq!(active.iter().filter(|entry| !entry.is_default).count(), 1);
+    let workspaces = state.store.list_workspaces().await.unwrap();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(project.workspace_id.as_ref(), Some(&workspaces[0].id));
+    assert_eq!(
+        Path::new(&workspaces[0].path),
+        fs::canonicalize(cwd).await.unwrap()
+    );
+    let updated = state.store.get_session(&source.id).await.unwrap().unwrap();
+    assert_eq!(updated.workspace_id, project.workspace_id);
+    assert_eq!(updated.worktree_path, source.worktree_path);
+    call::<Session>(&state, "session.archive", json!({"sessionId": source.id})).await;
+    call::<Value>(&state, "session.delete", json!({"sessionId": source.id})).await;
+    let kept = state.store.get_project(&project.id).await.unwrap().unwrap();
+    assert_eq!(kept.workspace_id, project.workspace_id);
+    assert_eq!(fs::read(cwd.join("draft.txt")).await.unwrap(), b"draft");
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn promote_project_reuses_the_registered_directory_of_a_personal_session() {
+    let state = fixture().await;
+    let workspace = workspace(&state, "registered").await;
+    let (group, _) = team(&state, "Independent", vec![workspace.id.clone()]).await;
+    let session = launch(
+        &state,
+        json!({"workspaceId": workspace.id, "agentId": group.lead_agent_id}),
+    )
+    .await
+    .unwrap();
+    let project: Project = call(
+        &state,
+        "session.promoteProject",
+        json!({"sessionId": session.id, "name": "Registered project"}),
+    )
+    .await;
+    assert_eq!(project.workspace_id.as_ref(), Some(&workspace.id));
+    assert_eq!(project.name, "Registered project");
+    assert_eq!(state.store.list_workspaces().await.unwrap().len(), 1);
+    cleanup(state).await;
+}

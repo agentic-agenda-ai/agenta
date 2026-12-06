@@ -1,0 +1,700 @@
+const assert = require("node:assert/strict");
+const { mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join, resolve } = require("node:path");
+const { setTimeout: delay } = require("node:timers/promises");
+const { app, BrowserWindow } = require("electron");
+
+const profile = mkdtempSync(join(tmpdir(), "agenta-standalone-conversation-"));
+app.setPath("userData", profile);
+
+function installFixture() {
+  const at = "2026-12-04T08:00:00Z";
+  const workspace = { id: "repo", name: "Fixture repository", path: "/fixture/repo", kind: "repo" };
+  const agents = [
+    { id: "primary", name: "Primary fixture agent" },
+    { id: "alternate", name: "Alternate fixture agent" },
+  ].map((agent) => ({ ...agent, runtime: "fake", model: "fake-smart", effort: "medium" }));
+  const session = {
+    id: "standalone", title: "Independent fixture chat", todoId: null, agentId: "primary", workspaceId: workspace.id,
+    runtime: "fake", model: "fake-smart", effort: "medium", status: "waiting_input", worktreePath: "/fixture/worktree",
+    branch: "agenta/standalone", eventCount: 1, unread: false, createdAt: at, updatedAt: at,
+  };
+  const snapshot = {
+    settings: { onboarded: true, defaultAgentId: "primary" },
+    agents, workspaces: [workspace], projects: [{ id: "personal", name: "个人待办", isDefault: true, archived: false }],
+    sessions: [session], todos: [], groups: [], memberships: [], inbox: [], routines: [], memories: [], runtimes: [],
+    machines: [], sources: [], pendingActions: [], appVersion: "test", home: "/fixture",
+  };
+  const event = { kind: "user_message", text: "Seeded independent prompt", seq: 1, createdAt: at };
+  const activity = [];
+  const artifact = { source: "workspace", path: "report.md", title: "Fixture report", format: "markdown", updatedAt: at, sizeBytes: 22 };
+  const fixture = window.fixture = { calls: [], unexpected: [] };
+  fixture.clipboardWrites = [];
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { async writeText(text) { fixture.clipboardWrites.push(text); } },
+  });
+  window.agenta = {
+    ...window.agenta,
+    onOpenView(callback) {
+      fixture.openTarget = callback;
+      return () => { delete fixture.openTarget; };
+    },
+    async openSessionArtifact(sessionId, source, path, action) {
+      fixture.calls.push({ method: "openSessionArtifact", params: { sessionId, source, path, action } });
+    },
+  };
+  const search = fixture.search = {
+    id: "7a6a5edd-5cf7-4c88-9aa2-da1601f96619",
+    archivedId: "b27f9b2b-e339-4d56-8376-ec67b0b6f7ac",
+    pending: [],
+    seed() {
+      const idle = { ...session, todoId: null, status: "waiting_input", pendingApproval: null, turnId: null, eventCount: 1 };
+      snapshot.sessions.push(
+        { ...idle, id: this.id, title: "Searchable fixture chat" },
+        { ...idle, id: "search-other", title: "Other workspace fixture chat", workspaceId: null },
+        { ...idle, id: this.archivedId, title: "Archived fixture chat", status: "archived" },
+        { ...idle, id: "search-running", title: "Running fixture chat", status: "running" },
+        { ...idle, id: "search-failed", title: "Failed fixture chat", status: "failed" },
+        { ...idle, id: "search-question", title: "Question fixture chat", status: "running", turnId: "question-turn" },
+        { ...idle, id: "search-approval", title: "Approval fixture chat", status: "running",
+          pendingApproval: { id: "fixture-approval", title: "Confirm fixture approval" } },
+      );
+      // Expose the workspace navigation for the scoped search check.
+      delete snapshot.projects;
+      this.publish({ type: "bootstrap", bootstrap: snapshot });
+      this.question("question_requested", 2);
+    },
+    question(kind, seq) {
+      this.publish({ type: "sessionEvent", event: {
+        id: `question-${seq}`, sessionId: "search-question", seq, kind, createdAt: at,
+        data: { requestId: "fixture-question", turnId: "question-turn" },
+      } });
+    },
+  };
+
+  window.WebSocket = class {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    readyState = 0;
+
+    constructor() {
+      search.publish = (event) => this.onmessage?.({ data: JSON.stringify(event) });
+      fixture.pushActivity = (row, patch) => {
+        const seq = activity.length + 2;
+        const record = { id: `activity-${seq}`, sessionId: session.id, seq, createdAt: new Date().toISOString(), ...row };
+        activity.push(record);
+        this.onmessage?.({ data: JSON.stringify({ type: "sessionEvent", event: record }) });
+        Object.assign(session, patch, { eventCount: seq, updatedAt: new Date().toISOString() });
+        this.onmessage?.({ data: JSON.stringify({ type: "sessionUpserted", session }) });
+      };
+      queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
+    }
+
+    close() { this.readyState = 3; }
+
+    send(message) {
+      const { id, method, params } = JSON.parse(message);
+      const emit = (payload) => this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
+      const reply = (result) => emit({ result });
+      fixture.calls.push({ method, params });
+      if (method === "delivery.enqueue" && params.target === "search-approval") return reply(null);
+      const target = snapshot.sessions.find((entry) => entry.id === params.sessionId);
+      switch (method) {
+        case "app.bootstrap": return reply(snapshot);
+        case "space.list":
+        case "spaceWorker.list":
+        case "delivery.due":
+        case "approval.listForTodo":
+        case "todo.listCopies": return reply([]);
+        case "session.events": {
+          const first = target?.eventCount ? [{ ...event, sessionId: target.id, id: `${target.id}-prompt` }] : [];
+          const history = target?.id === session.id ? [...first, ...activity] : first;
+          return reply({ session: target, events: history.filter((entry) => entry.seq > (params.afterSeq ?? 0)) });
+        }
+        case "session.queue": return reply({ messages: [], paused: false, sendingId: null, error: null });
+        case "session.runtimeActive": return reply(false);
+        case "session.search":
+          search.pending.push({ query: params.query, reply });
+          return;
+        case "session.artifacts": return reply([artifact]);
+        case "session.resolveFile": return reply(params.path === "report.md:2:3" ? { ...artifact, line: 2, column: 3 } : artifact);
+        case "session.artifactPreview": return reply({ content: "Fixture report preview\nSecond line of fixture report", truncated: false });
+        case "session.changeSources": return reply({ git: true, baseBranch: "main", branches: ["main"], commits: [], turns: [] });
+        case "session.diff":
+        case "session.changes": return reply({
+          diff: "diff --git a/report.md b/report.md\n--- a/report.md\n+++ b/report.md\n@@ -0,0 +1 @@\n+Fixture changed line\n",
+          stat: "report.md | 1 +",
+        });
+        case "session.archive":
+        case "session.restore":
+          target.status = method === "session.archive" ? "archived" : "waiting_input";
+          delete target.sidebar;
+          return reply(target);
+        case "session.updateSidebar": {
+          const { type, title } = params.action;
+          const sidebar = { pinned: false, settled: false, snoozedUntil: null, ...target.sidebar };
+          if (type === "rename") target.title = title;
+          if (type === "pin") Object.assign(sidebar, { pinned: true, settled: false, snoozedUntil: null });
+          if (type === "unpin") sidebar.pinned = false;
+          if (type === "settle") Object.assign(sidebar, { pinned: false, settled: true, snoozedUntil: null });
+          if (type === "unsettle") sidebar.settled = false;
+          if (type === "unsnooze") sidebar.snoozedUntil = null;
+          if (type === "snoozeHour" || type === "snoozeDay") {
+            sidebar.settled = false;
+            const delay = fixture.snoozeForMs ?? (type === "snoozeHour" ? 3_600_000 : 86_400_000);
+            sidebar.snoozedUntil = new Date(Date.now() + delay).toISOString();
+          }
+          target.sidebar = sidebar.pinned || sidebar.settled || sidebar.snoozedUntil ? sidebar : undefined;
+          target.updatedAt = new Date().toISOString();
+          search.publish({ type: "sessionUpserted", session: target });
+          return reply(target);
+        }
+        case "session.copy": {
+          const copy = { ...target, id: "copy", title: `${target.title}（副本）`, sidebar: undefined };
+          snapshot.sessions.push(copy);
+          return reply(copy);
+        }
+        case "session.delete":
+          snapshot.sessions = snapshot.sessions.filter((entry) => entry.id !== params.sessionId);
+          return reply({ ok: true });
+        case "session.promoteProject": {
+          const project = { id: "promoted-project", name: params.name, workspaceId: target.workspaceId, archived: false, isDefault: false };
+          snapshot.projects.push(project);
+          return reply(project);
+        }
+        case "session.promote": {
+          const todo = {
+            id: "promoted-todo", projectId: "personal", title: target.title, status: "in_progress", priority: "medium",
+            quadrant: "not_urgent_important", description: "", doneWhen: "", workspaceIds: [workspace.id],
+            tags: [], plan: [], pullRequests: [], prerequisiteIds: [], progress: 0, createdAt: at, updatedAt: at,
+          };
+          target.todoId = todo.id;
+          snapshot.todos.push(todo);
+          return reply(todo);
+        }
+        case "session.create":
+          fixture.finishCreate = () => {
+            const created = { ...session, id: "created", title: params.title, todoId: null, agentId: params.agentId,
+              workspaceId: params.workspaceId, eventCount: 0 };
+            snapshot.sessions.push(created);
+            reply(created);
+          };
+          return;
+        default:
+          fixture.unexpected.push(method);
+          return emit({ error: { message: `Unexpected fixture RPC: ${method}` } });
+      }
+    }
+  };
+}
+
+async function run() {
+  app.dock?.hide();
+  const { build } = await import("vite");
+  const root = resolve(__dirname, "..");
+  const outDir = join(profile, "renderer");
+  await build({ root, logLevel: "error", build: { outDir } });
+  const preload = join(profile, "fixture.cjs");
+  writeFileSync(preload, `(${installFixture})()`);
+  const win = new BrowserWindow({ show: false, width: 1280, height: 850,
+    webPreferences: { preload, contextIsolation: false, backgroundThrottling: false } });
+  win.webContents.session.webRequest.onBeforeRequest(({ url }, respond) => {
+    respond({ cancel: /^(https?|wss?):/.test(url) });
+  });
+  const errors = [];
+  win.webContents.on("console-message", ({ level, message }) => {
+    if (level === "error") errors.push(message);
+  });
+
+  try {
+    await win.loadFile(join(outDir, "index.html"), { query: { port: "1" } });
+    const page = (fn, ...args) => win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
+    async function until(fn, ...args) {
+      for (let attempt = 0; attempt < 160; attempt++) {
+        if (await page(fn, ...args)) return;
+        await delay(25);
+      }
+      assert.fail(`Expected ${fn} ${JSON.stringify(args)}\n${await page(() => document.body.innerText)}\n${errors.join("\n")}`);
+    }
+    const click = (selector, label) => until((selector, label) => {
+      const button = [...document.querySelectorAll(selector)].find((entry) =>
+        entry.checkVisibility({ visibilityProperty: true }) && !entry.matches(":disabled") &&
+        (label == null || entry.textContent.includes(label)));
+      if (!button) return false;
+      button.click();
+      return true;
+    }, selector, label);
+    const shows = (selector, value) => until((selector, value) => [...document.querySelectorAll(selector)].some((entry) =>
+      entry.checkVisibility({ visibilityProperty: true }) && entry.textContent.includes(value)), selector, value);
+    const absent = (selector) => until((selector) => !document.querySelector(selector), selector);
+    const fill = async (selector, text) => {
+      await until((selector) => document.querySelector(selector)?.matches(":enabled"), selector);
+      await page((selector, text) => {
+        const input = document.querySelector(selector);
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, text);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }, selector, text);
+    };
+    const calls = (method) => page((method) => window.fixture.calls.filter((entry) => entry.method === method)
+      .map((entry) => entry.params), method);
+    const row = (title) => `.list-pane .todo-row:has(.todo-title[title="${title}"])`;
+    const chatTitle = "Independent fixture chat";
+    const chatRow = row(chatTitle);
+    const menu = '.conversation-row-menu:popover-open [role="menuitem"]';
+    const menuItem = (action) => `${menu}[data-item="${action}"]`;
+    const menuKey = (key) => page((key) => document.activeElement.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })), key);
+    const conversationMenuLabels = ["置顶", "收尾会话", "暂缓", "重命名会话…",
+      "转为项目…", "转为 Todo", "复制", "复制会话", "归档会话", "删除会话…"];
+    const sectionToggle = (bucket) => `button[data-conversation-section="${bucket}"]`;
+    const openMenu = async (row, keyboard = false) => {
+      await until((row) => document.querySelector(row)?.checkVisibility(), row);
+      await page((row, keyboard) => {
+        const button = document.querySelector(row);
+        button.focus();
+        const init = { bubbles: true, cancelable: true };
+        button.dispatchEvent(keyboard
+          ? new KeyboardEvent("keydown", { ...init, key: "F10", shiftKey: true })
+          : new MouseEvent("contextmenu", { ...init, button: 2 }));
+      }, row, keyboard);
+      await until((menu) => Boolean(document.querySelector(menu)), menu);
+    };
+    const menuLabels = () => page((menu) => [...document.querySelectorAll(`${menu}:enabled`)]
+      .map((item) => item.textContent), menu);
+    const recent = () => click('.side-nav button[aria-label="对话"]');
+    const listMode = '.list-pane h2 select[aria-label="对话列表"]';
+    const showsListMode = (value, title) => until((listMode, value, title) => {
+      const select = document.querySelector(listMode);
+      return select?.checkVisibility() && select.value === value && select.selectedOptions[0]?.label === title;
+    }, listMode, value, title);
+    const chooseListMode = (value) => page((listMode, value) => {
+      const select = document.querySelector(listMode);
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }, listMode, value);
+    const dialog = '.modal[role="dialog"]';
+    const pane = ".detail-pane.conversation-workspace";
+    const tabs = `${pane} .conversation-workspace-tabs button`;
+    const overview = `${pane} .conversation-navigator:popover-open`;
+    const field = `${pane} textarea[aria-label="发送消息"]`;
+    const samePane = () => page((pane) => document.querySelector(pane) === window.fixture.pane, pane);
+
+    await recent();
+    await showsListMode("standalone", "最近对话");
+    await absent(".list-toolbar .conversation-archive-switch");
+    await openMenu(chatRow);
+    assert.deepEqual(await menuLabels(), conversationMenuLabels);
+    await page((trigger) => document.querySelector(trigger).focus(), menuItem("copy-reference"));
+    await menuKey("ArrowRight");
+    await until((item) => document.activeElement.matches(item), menuItem("copy-path"));
+    await menuKey("End");
+    await until((item) => document.activeElement.matches(item), menuItem("copy-id"));
+    await menuKey("ArrowLeft");
+    await until((item) => document.activeElement.matches(`${item}[aria-expanded="false"]`), menuItem("copy-reference"));
+    await menuKey("ArrowRight");
+    await menuKey("ArrowDown");
+    await until((item) => document.activeElement.matches(item), menuItem("copy-branch"));
+    await click(menuItem("copy-branch"));
+    await absent(menu);
+    assert.equal(await page((row) => document.activeElement.matches(row), chatRow), true);
+    assert.deepEqual(await page(() => window.fixture.clipboardWrites), ["agenta/standalone"]);
+    await openMenu(chatRow, true);
+    await menuKey("Escape");
+    await absent(menu);
+    assert.equal(await page((row) => document.activeElement.matches(row), chatRow), true);
+
+    await openMenu(chatRow, true);
+    await click(menuItem("rename"));
+    await shows(`${dialog} h2`, "重命名会话");
+    const renamedTitle = "Renamed independent chat";
+    await fill(`${dialog} input`, "  ");
+    assert.equal(await page((dialog) => document.querySelector(`${dialog} button[type="submit"]`).disabled, dialog), true);
+    await fill(`${dialog} input`, `  ${renamedTitle}  `);
+    await click(`${dialog} button[type="submit"]`, "保存");
+    await shows(row(renamedTitle), renamedTitle);
+    assert.deepEqual((await calls("session.updateSidebar")).at(-1), {
+      sessionId: "standalone", action: { type: "rename", title: renamedTitle },
+    });
+    await openMenu(row(renamedTitle), true);
+    await click(menuItem("rename"));
+    await fill(`${dialog} input`, chatTitle);
+    await click(`${dialog} button[type="submit"]`, "保存");
+    await shows(chatRow, chatTitle);
+
+    await openMenu(chatRow, true);
+    await click(menuItem("pin"));
+    await shows(`${chatRow}[data-conversation-bucket="pinned"]`, chatTitle);
+    await openMenu(chatRow, true);
+    await click(menuItem("settle"));
+    await shows(sectionToggle("settled"), "已收尾");
+    await until((toggle) => document.activeElement.matches(`${toggle}[aria-expanded="false"]`), sectionToggle("settled"));
+    await until((row) => document.querySelector(`${row}[data-conversation-bucket="settled"]`)?.hidden, chatRow);
+    await click(sectionToggle("settled"));
+    await openMenu(chatRow, true);
+    await click(menuItem("unsettle"));
+    await shows(`${chatRow}[data-conversation-bucket="active"]`, chatTitle);
+
+    await openMenu(chatRow, true);
+    await click(menuItem("snooze"));
+    await click(menuItem("snoozeHour"));
+    await shows(sectionToggle("snoozed"), "已暂缓");
+    await click(sectionToggle("snoozed"));
+    await shows(chatRow, "暂缓至");
+    await openMenu(chatRow, true);
+    await click(menuItem("unsnooze"));
+    await absent(sectionToggle("snoozed"));
+    await page(() => { window.fixture.snoozeForMs = 1_000; });
+    await openMenu(chatRow, true);
+    await click(menuItem("snooze"));
+    await click(menuItem("snoozeDay"));
+    await shows(`${chatRow}[data-conversation-bucket="snoozed"]`, chatTitle);
+    await shows(`${chatRow}[data-conversation-bucket="active"]`, chatTitle);
+    assert.deepEqual((await calls("session.updateSidebar")).slice(-7).map(({ action }) => action.type),
+      ["rename", "pin", "settle", "unsettle", "snoozeHour", "unsnooze", "snoozeDay"]);
+    await page(() => { delete window.fixture.snoozeForMs; });
+    console.log("Keyboard copy submenu, rename validation, section focus, settlement, and snooze/wake passed");
+    await click(chatRow);
+    await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
+    await absent(`${pane} .conversation-overview-trigger`);
+    assert.deepEqual(await page((tabs) => [...document.querySelectorAll(tabs)].map((node) => node.textContent), tabs), ["会话"]);
+
+    await page(() => window.fixture.pushActivity({ kind: "turn_started", data: { turnId: "live" } },
+      { status: "running", turnId: "live" }));
+    await shows(`${pane} .transcript-working`, "已工作");
+    await page(() => window.fixture.pushActivity({ kind: "reasoning_delta", text: "**Inspecting report inputs**",
+      data: { source: "agent_thought_chunk", itemId: "thought", turnId: "live" } }));
+    const thought = `${pane} .transcript-reasoning`;
+    await shows(`${thought} > summary`, "思考中…");
+    await click(`${thought} > summary`);
+    await page(() => window.fixture.pushActivity({ kind: "reasoning_delta", text: "\n\nChecking the second source.",
+      data: { source: "agent_thought_chunk", itemId: "thought", turnId: "live" } }));
+    await shows(`${thought}[open] .md`, "Checking the second source.");
+    await page(() => {
+      window.fixture.pushActivity({ kind: "reasoning_delta", text: "Renderer fixture checking its workspace",
+        data: { isSummary: true, itemId: "summary", turnId: "live" } });
+      window.fixture.pushActivity({ kind: "reasoning_delta", text: "Hidden raw provider text" });
+      window.fixture.pushActivity({ kind: "plan", data: { plan: [
+        { step: "Inspect files", status: "completed" }, { step: "Verify result", status: "inProgress" },
+      ] } });
+      window.fixture.pushActivity({ kind: "tool_started", tool: "bash", title: "fixture read", data: { itemId: "first" } });
+    });
+    await shows(`${pane} .transcript-rows`, "Renderer fixture checking its workspace");
+    await shows(`${pane} .transcript-rows`, "任务 1/2");
+    await shows(`${pane} .transcript-rows`, "Verify result");
+    const work = `${pane} .transcript-action-group`;
+    await shows(`${work} > summary`, "fixture read");
+    assert.equal(await page((pane) => document.querySelector(`${pane} .transcript-rows`).innerText.includes("Hidden raw provider text"), pane), false);
+    await click(`${work} > summary`);
+    await page(() => {
+      window.fixture.pushActivity({ kind: "tool_output_delta", text: "Streaming fixture log", data: { itemId: "first" } });
+      window.fixture.pushActivity({ kind: "tool_completed", tool: "bash", title: "fixture read", status: "completed",
+        text: "Streaming fixture log", data: { itemId: "first", exitCode: 0 } });
+      window.fixture.pushActivity({ kind: "file_change", status: "completed", data: { changes: [{ path: "report.md" }] } });
+      window.fixture.pushActivity({ kind: "tool_started", tool: "bash", title: "fixture verify", data: { itemId: "second" } });
+    });
+    await shows(`${work}[open] > summary`, "fixture verify");
+    assert.equal(await page((work) => document.querySelectorAll(work).length, work), 1);
+    await page(() => {
+      window.fixture.pushActivity({ kind: "tool_completed", tool: "bash", title: "fixture verify", status: "completed",
+        data: { itemId: "second", exitCode: 0 } });
+      window.fixture.pushActivity({ kind: "assistant_message", text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3)" });
+      window.fixture.pushActivity({ kind: "turn_completed", status: "completed", data: { turnId: "live" } },
+        { status: "waiting_input", turnId: null });
+    });
+    await shows(`${pane} .transcript-rows`, "The fixture finished.");
+    await absent(`${pane} .transcript-working`);
+    await shows(`${thought}[open] > summary`, "思考过程");
+    assert.equal(await page(() => {
+      const message = Array.from(document.querySelectorAll(".transcript-message.assistant"))
+        .find((row) => row.textContent.includes("The fixture finished."));
+      return message?.lastElementChild?.matches('footer:has(button[aria-label="复制消息全文"]):has(time)');
+    }), true);
+    console.log("Live turn timing, expandable Thinking, compact actions, and message footer passed");
+
+    const draft = "Keep the independent draft through both views";
+    await fill(field, draft);
+    await page((pane) => { window.fixture.pane = document.querySelector(pane); }, pane);
+    await click(`${pane} .transcript-message .conversation-file-link`, "Generated report");
+    await shows(`${pane} .conversation-artifact-content`, "Fixture report preview");
+    assert.deepEqual(await calls("openSessionArtifact"), []);
+    await click(`${pane} .conversation-artifact-open`, "打开方式");
+    await click(".conversation-artifact-open-options:popover-open button", "选择其他应用…");
+    assert.deepEqual(await calls("openSessionArtifact"), [{ sessionId: "standalone", source: "workspace", path: "report.md", action: "choose" }]);
+    await click(tabs, "会话");
+    await click(`${pane} .transcript-message .conversation-file-link`, "Report line");
+    await shows(`${pane} .conversation-artifact-content mark`, "Second line of fixture report");
+    assert.deepEqual(await calls("session.resolveFile"), [
+      { sessionId: "standalone", path: "report.md" }, { sessionId: "standalone", path: "report.md:2:3" },
+    ]);
+    await click(`${pane} .conversation-navigator-trigger`);
+    await shows(overview, chatTitle);
+    await click(`${overview} button`, "Fixture report");
+    await shows(`${tabs}[aria-pressed="true"]`, "Fixture report");
+    await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
+    await click(`${pane} .conversation-navigator-trigger`);
+    await click(`${overview} button`, "查看全部产物");
+    await shows(`${pane} .conversation-artifact-index`, "Fixture report");
+    await click(`${pane} .conversation-artifact-index li button`, "Fixture report");
+    await shows(`${tabs}[aria-pressed="true"]`, "Fixture report");
+    await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
+    assert.equal(await page((tabs) => document.querySelectorAll(`${tabs}[title="Fixture report"]`).length, tabs), 1);
+    assert.equal(await samePane(), true);
+    assert.deepEqual(await calls("session.artifactPreview"), [{ sessionId: "standalone", source: "workspace", path: "report.md" }]);
+    await click(`${pane} .conversation-navigator-trigger`);
+    await click(`${overview} button`, "变更");
+    await shows(`${tabs}[aria-pressed="true"]`, "变更");
+    await shows(`${pane} .conversation-workspace-changes .diff-file`, "report.md");
+    await shows(`${pane} .conversation-workspace-changes .diff-file`, "Fixture changed line");
+    assert.deepEqual((await calls("session.changes")).at(-1), { sessionId: "standalone", source: { kind: "base", branch: "main" } });
+    assert.equal(await samePane(), true);
+    await absent(`.modal[role="dialog"], ${overview}`);
+    await click(`${tabs}[aria-label="关闭标签 变更"]`);
+    await absent(`${tabs}[title="变更"]`);
+    await click(tabs, "会话");
+    await until((field, draft) => document.querySelector(field)?.value === draft &&
+      document.querySelector(field).checkVisibility({ visibilityProperty: true }), field, draft);
+    console.log("Overview opens in-pane artifact and changes tabs, deduplicates them, and preserves the draft");
+
+    await openMenu(chatRow, true);
+    assert.deepEqual(await menuLabels(), conversationMenuLabels);
+    await click(menu, "归档会话");
+    await absent(chatRow);
+    assert.deepEqual(await calls("session.archive"), [{ sessionId: "standalone", stopActive: false }]);
+    await chooseListMode("archived");
+    await showsListMode("archived", "已归档会话");
+    await click(chatRow);
+    await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
+    await shows(`${pane} .standalone-archive-message[role="status"]`, "已归档，恢复后可继续对话。");
+    await absent(field);
+    await chooseListMode("standalone");
+    await showsListMode("standalone", "最近对话");
+    await absent(chatRow);
+    await chooseListMode("archived");
+    await showsListMode("archived", "已归档会话");
+    await openMenu(chatRow, true);
+    assert.deepEqual(await menuLabels(), ["恢复会话", "复制", "复制会话", "删除会话…"]);
+    await click(menu, "恢复会话");
+    await showsListMode("standalone", "最近对话");
+    await shows(`${chatRow}[aria-current="true"]`, chatTitle);
+    await until((field) => document.querySelector(field)?.matches(":enabled"), field);
+    assert.deepEqual(await calls("session.restore"), [{ sessionId: "standalone" }]);
+
+    const copyTitle = `${chatTitle}（副本）`;
+    const copyRow = row(copyTitle);
+    await openMenu(chatRow);
+    await click(menu, "复制会话");
+    await shows(`${copyRow}[aria-current="true"]`, copyTitle);
+    assert.deepEqual(await calls("session.copy"), [{ sessionId: "standalone" }]);
+    await openMenu(copyRow);
+    await click(menu, "删除会话");
+    await shows(`${dialog} h2`, "删除会话");
+    assert.deepEqual(await calls("session.delete"), []);
+    await click(`${dialog} button[type="submit"]`, "删除会话");
+    await absent(copyRow);
+    assert.deepEqual(await calls("session.delete"), [{ sessionId: "copy" }]);
+
+    await openMenu(chatRow);
+    await click(menu, "转为项目");
+    await fill(`${dialog} input`, "Promoted fixture project");
+    await click(`${dialog} button[type="submit"]`, "添加项目");
+    await shows('.side-collection[aria-label="个人空间"] button', "Promoted fixture project");
+    assert.deepEqual(await calls("session.promoteProject"), [{ sessionId: "standalone", name: "Promoted fixture project" }]);
+    await openMenu(chatRow);
+    await click(menu, "转为 Todo");
+    await shows('.todo-row[data-todo-id="promoted-todo"][aria-current="true"]', chatTitle);
+    assert.deepEqual(await calls("session.promote"), [{ sessionId: "standalone" }]);
+    console.log("Recent and archived list menus, restore, copy, confirmed deletion, and Todo/Project actions passed");
+
+    await recent();
+    await click(".list-create-action", "新对话");
+    const directory = `${pane} .composer-footer-bar select[aria-label="执行目录"]`;
+    await until((directory) => document.querySelector(directory)?.value === "", directory);
+    await page((directory) => {
+      const select = document.querySelector(directory);
+      select.value = "repo";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }, directory);
+    const prompt = "Start one independent chat";
+    await fill(field, prompt);
+    await click(".composer-agent-trigger", "Primary fixture agent");
+    await click('.composer-agent-picker [role="option"]', "Alternate fixture agent");
+    await shows(".composer-agent-trigger", "Alternate fixture agent");
+    assert.deepEqual(await page((field, directory) => [document.querySelector(field).value,
+      document.querySelector(directory).value], field, directory), [prompt, "repo"]);
+
+    const send = `${pane} .send-button`;
+    await until((send) => document.querySelector(send)?.matches(":enabled"), send);
+    await page((send, field) => {
+      document.querySelector(send).click();
+      document.querySelector(field).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    }, send, field);
+    await until(() => Boolean(window.fixture.finishCreate));
+    const [create] = await calls("session.create");
+    assert.deepEqual({ agentId: create.agentId, workspaceId: create.workspaceId, temporaryWorkspace: create.temporaryWorkspace,
+      todoId: create.todoId, initialPrompt: create.initialPrompt }, {
+      agentId: "alternate", workspaceId: "repo", temporaryWorkspace: false, todoId: null, initialPrompt: prompt,
+    });
+    assert.ok(create.requestId);
+    await page(() => window.fixture.finishCreate());
+    await shows(`${row(prompt)}[aria-current="true"]`, prompt);
+    assert.equal((await calls("session.create")).length, 1);
+    assert.deepEqual(await calls("session.send"), []);
+    assert.deepEqual(await page(() => window.fixture.unexpected), []);
+    console.log("New draft directory placement, preserved Agent switch, and single create request passed");
+
+    // Deferred replies exercise changes to the query and the active list.
+    const searchField = ".conversation-list-search input[type=search]";
+    const messageRow = ".list-scroll .todo-row:has(.conversation-search-excerpt)";
+    const searchDialog = ".conversation-search-dialog";
+    const searchable = row("Searchable fixture chat");
+    const archived = row("Archived fixture chat");
+    const question = row("Question fixture chat");
+    const key = (key, options = {}) => page((key, options) => document.activeElement.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })), key, options);
+    const focusIs = (selector) => until((selector) => document.activeElement.matches(selector), selector);
+    async function searchReply(query, index = 0) {
+      await until((query, index) => window.fixture.search.pending.filter((request) => request.query === query).length > index,
+        query, index);
+      return (hits) => page((query, index, hits) => {
+        window.fixture.search.pending.filter((request) => request.query === query)[index].reply(hits);
+      }, query, index, hits);
+    }
+    const sessionId = await page(() => {
+      window.fixture.search.seed();
+      return window.fixture.search.id;
+    });
+    const archivedId = await page(() => window.fixture.search.archivedId);
+    const hit = (sessionId, excerpt, seq = 1) => ({ sessionId, seq, title: "Stored hit title", excerpt });
+    await shows(searchable, "Searchable fixture chat");
+    await absent(`${searchable} .chip`);
+    await shows(`${row("Running fixture chat")} .chip`, "运行中");
+    await shows(`${row("Failed fixture chat")} .chip`, "失败");
+    await shows(`${row("Approval fixture chat")} .chip`, "等你批准");
+    await shows(`${question} .chip`, "等待你的回答");
+    await openMenu(question, true);
+    for (const action of ["settle", "snooze", "delete"]) {
+      assert.equal(await page((item) => document.querySelector(item).disabled, menuItem(action)), true);
+    }
+    await click(menuItem("archive"));
+    await shows(`${dialog} h2`, "归档会话");
+    assert.equal((await calls("session.archive")).length, 1);
+    await click(`${dialog} button[data-cancel]`);
+    await absent(dialog);
+    await page(() => window.fixture.search.question("question_resolved", 3));
+    await shows(`${question} .chip`, "运行中");
+    await openMenu(searchable, true);
+    await click(menuItem("copy-reference"));
+    await click(menuItem("copy-link"));
+    assert.equal(await page(() => window.fixture.clipboardWrites.at(-1)), `agenta://session/${sessionId}`);
+
+    await key("k", { metaKey: true });
+    await focusIs(searchField);
+    await absent(searchDialog);
+    await fill(searchField, "sEaRcHaBlE");
+    await shows(searchable, "Searchable fixture chat");
+    await absent(row("Other workspace fixture chat"));
+    await key("Enter");
+    await shows(`${pane} h1`, "Searchable fixture chat");
+    await focusIs(field);
+    await key("k", { ctrlKey: true });
+    await focusIs(searchField);
+    await key("Escape");
+    await focusIs(searchField);
+    await until((selector) => document.querySelector(selector)?.value === "", searchField);
+    await shows(row("Other workspace fixture chat"), "Other workspace fixture chat");
+
+    await fill(searchField, "seeded independent");
+    const firstMessageReply = await searchReply("seeded independent");
+    await firstMessageReply([
+      hit(sessionId, "Seeded independent prompt"),
+      hit("standalone", "Linked Todo match"),
+      hit(archivedId, "Archived message match"),
+      hit("removed", "Removed conversation match"),
+      hit("search-other", "", null),
+    ]);
+    await shows(messageRow, "Seeded independent prompt");
+    await shows(".list-count", "1 项");
+    await key("ArrowDown");
+    await focusIs(messageRow);
+    await key("Escape");
+    await focusIs(searchField);
+    await absent(messageRow);
+    await fill(searchField, "seeded independent");
+    const secondMessageReply = await searchReply("seeded independent", 1);
+    await absent(messageRow);
+    await secondMessageReply([hit(sessionId, "Seeded independent prompt")]);
+    await shows(messageRow, "Seeded independent prompt");
+    await key("Enter");
+    const message = `${pane} [data-message-seq="1"]`;
+    await focusIs(message);
+    await key("k", { metaKey: true });
+    await focusIs(searchField);
+    await click(messageRow);
+    await focusIs(message);
+
+    await key("k", { metaKey: true });
+    await focusIs(searchField);
+    await fill(searchField, "old search");
+    const oldReply = await searchReply("old search");
+    await fill(searchField, "new search");
+    const newReply = await searchReply("new search");
+    await newReply([hit(sessionId, "New query excerpt")]);
+    await shows(messageRow, "New query excerpt");
+    await oldReply([hit(sessionId, "Old query excerpt")]);
+    await delay(30);
+    await shows(messageRow, "New query excerpt");
+    await click(".conversation-list-search .search-clear");
+    await focusIs(searchField);
+    await absent(messageRow);
+
+    await fill(searchField, "archived fixture");
+    const recentReply = await searchReply("archived fixture");
+    await chooseListMode("archived");
+    await showsListMode("archived", "已归档会话");
+    await shows(archived, "Archived fixture chat");
+    await absent(searchable);
+    await recentReply([hit(archivedId, "Stale archived message")]);
+    await until((selector) => document.querySelector(selector)?.getAttribute("aria-label") === "搜索对话标题", searchField);
+    assert.deepEqual((await calls("session.search")).filter(({ query }) => query === "archived fixture"),
+      [{ query: "archived fixture" }]);
+    await absent(messageRow);
+    await page((sessionId) => window.fixture.openTarget({ view: "sessions", sessionId }), archivedId);
+    await shows(`${archived}[aria-current="true"]`, "Archived fixture chat");
+    await shows(`${pane} .standalone-archive-message`, "已归档，恢复后可继续对话。");
+    await absent(field);
+
+    await click('.side-collection[aria-label="工作区"] button', "Fixture repository");
+    await click(".workspace-view-switch button", "对话");
+    await until((selector) => document.querySelector(selector)?.value === "", searchField);
+    await fill(searchField, "workspace message");
+    const workspaceReply = await searchReply("workspace message");
+    await workspaceReply([hit(sessionId, "In this directory"), hit("search-other", "Outside this directory")]);
+    await shows(messageRow, "In this directory");
+    await shows(".list-count", "1 项");
+    await click(messageRow);
+    await focusIs(message);
+    await shows('.workspace-view-switch button[aria-pressed="true"]', "对话");
+
+    win.setSize(850, 850);
+    await until((selector) => innerWidth < 920 && !document.querySelector(selector).checkVisibility(), searchField);
+    await key("k", { metaKey: true });
+    await focusIs(searchField);
+    await absent(searchDialog);
+    await click('.side-nav button[aria-label="全部 Todo"]');
+    await key("k", { ctrlKey: true });
+    await shows(`${searchDialog} label`, "搜索对话");
+    await key("Escape");
+    await absent(searchDialog);
+    assert.deepEqual(await page(() => window.fixture.unexpected), []);
+    console.log("Inline title and message search, stale replies, scope, keyboard navigation, and independent row statuses passed");
+  } finally {
+    win.destroy();
+  }
+}
+
+app.whenReady().then(run).then(
+  () => { rmSync(profile, { recursive: true, force: true }); app.exit(0); },
+  (error) => { console.error(error); rmSync(profile, { recursive: true, force: true }); app.exit(1); },
+);

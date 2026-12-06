@@ -31,7 +31,6 @@
   padding: 5px 10px;
   text-align: start;
 }
-
 .conversation-file-row + .conversation-file-row { border-top: 1px solid var(--border); }
 .conversation-file-row:is(:hover, :focus-visible) { background: var(--accent-soft); }
 .conversation-file-message:not(:empty) { color: var(--muted); padding: 12px; }
@@ -51,17 +50,4 @@
   text-underline-offset: 2px;
   overflow-wrap: anywhere;
   text-align: start;
-}
-
-.conversation-draft-context {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 8px;
-  max-inline-size: 448px;
-}
-
-.conversation-draft-context .field-label {
-  display: block;
-  margin-bottom: 4px;
 }

@@ -197,6 +197,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            sidebar: None,
             default_approval_reviewer: Default::default(),
         };
         store.save_session(&session).await.unwrap();

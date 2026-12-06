@@ -1,6 +1,7 @@
 use agenta_protocol::{
-    Agent, AppSettings, ApprovalReviewer, ConversationSearchHit, Group, Id, InboxItem, Membership,
-    Project, RouterRole, Session, SessionEvent, SessionStatus, Todo, Workspace,
+    Agent, AppSettings, ApprovalReviewer, ConversationSearchHit, CreateProjectParams, Group, Id,
+    InboxItem, Membership, Project, RouterRole, Session, SessionEvent, SessionStatus, Todo,
+    Workspace,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
@@ -44,6 +45,10 @@ impl std::fmt::Display for CreateReplayError {
 }
 
 impl std::error::Error for CreateReplayError {}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct SessionDeletionBlocked(pub &'static str);
 
 // Older Todo rows used the default Agent as a prefill, so the stored id alone
 // cannot tell us whether a nonmember was selected deliberately.
@@ -668,6 +673,14 @@ impl Store {
     }
 
     pub async fn session_approval_reviewer(&self, session: &Session) -> Result<ApprovalReviewer> {
+        if let Some(preset) = session
+            .codex_options
+            .as_ref()
+            .and_then(|options| options.permission_preset)
+            .filter(|_| session.todo_id.is_none())
+        {
+            return Ok(preset.reviewer());
+        }
         match self
             .kv_get(&session_approval_reviewer_key(&session.id))
             .await?
@@ -738,21 +751,31 @@ impl Store {
         candidate: &Workspace,
     ) -> Result<(Workspace, Session, Option<Todo>)> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let mut session: Session = Self::get_on(&mut *tx, "session", &checked_session.id)
+        let session: Session = Self::get_on(&mut *tx, "session", &checked_session.id)
             .await?
             .context("会话不存在")?;
         ensure!(
             session.worktree_path == checked_session.worktree_path && session.branch.is_none(),
             "会话工作目录已变更"
         );
+        let result = Self::attach_scratch_workspace_on(&mut tx, session, candidate).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn attach_scratch_workspace_on(
+        conn: &mut SqliteConnection,
+        mut session: Session,
+        candidate: &Workspace,
+    ) -> Result<(Workspace, Session, Option<Todo>)> {
         ensure!(session.status != SessionStatus::Archived, "会话已归档");
 
         let workspace = if let Some(id) = session.workspace_id.as_deref() {
-            Self::get_on(&mut *tx, "workspace", id)
+            Self::get_on(&mut *conn, "workspace", id)
                 .await?
                 .context("会话原有工作区不存在")?
         } else {
-            Self::register_workspace_on(&mut tx, candidate).await?
+            Self::register_workspace_on(conn, candidate).await?
         };
         ensure!(
             workspace.path == candidate.path,
@@ -760,7 +783,7 @@ impl Store {
         );
 
         let parent = match session.todo_id.as_deref() {
-            Some(id) => Self::get_on::<StoredTodo<Todo>>(&mut *tx, "todo", id)
+            Some(id) => Self::get_on::<StoredTodo<Todo>>(&mut *conn, "todo", id)
                 .await?
                 .map(StoredTodo::into_todo),
             None => None,
@@ -771,7 +794,7 @@ impl Store {
             .into_iter()
             .flatten()
         {
-            let group: Group = Self::get_on(&mut *tx, "group", group_id)
+            let group: Group = Self::get_on(&mut *conn, "group", group_id)
                 .await?
                 .context("会话或 Todo 所属小组不存在")?;
             ensure!(
@@ -785,24 +808,142 @@ impl Store {
         if session.workspace_id.is_none() {
             session.workspace_id = Some(workspace.id.clone());
             session.updated_at = now;
-            Self::put_on(&mut *tx, "session", &session.id, &session).await?;
+            Self::put_on(&mut *conn, "session", &session.id, &session).await?;
         }
         if let Some(todo) = todo.as_mut() {
             todo.workspace_ids.push(workspace.id.clone());
             todo.temporary_workspace = false;
             todo.updated_at = now;
-            Self::save_todo_on(&mut tx, todo).await?;
+            Self::save_todo_on(conn, todo).await?;
         }
-        tx.commit().await?;
         Ok((workspace, session, todo))
     }
 
+    pub async fn promote_session_project(
+        &self,
+        checked_session: &Session,
+        scratch: Option<&Workspace>,
+        name: String,
+    ) -> Result<Project> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let session: Session = Self::get_on(&mut *tx, "session", &checked_session.id)
+            .await?
+            .context("会话不存在")?;
+        ensure!(
+            session.updated_at == checked_session.updated_at,
+            "会话已变更，请刷新后重试"
+        );
+        ensure!(session.todo_id.is_none(), "此会话已关联 Todo");
+        ensure!(session.status != SessionStatus::Archived, "会话已归档");
+        let workspace_id = if let Some(candidate) = scratch {
+            let (workspace, _, _) =
+                Self::attach_scratch_workspace_on(&mut tx, session, candidate).await?;
+            workspace.id
+        } else {
+            session.workspace_id.context("会话没有执行目录")?
+        };
+        // A workspace may host multiple projects. Retry the promotion of this
+        // session without picking or renaming an unrelated project.
+        let id = format!("session:{}", checked_session.id);
+        let project = if let Some(project) = Self::get_on::<Project>(&mut *tx, "project", &id).await?
+        {
+            ensure!(
+                !project.archived && project.workspace_id.as_deref() == Some(workspace_id.as_str()),
+                "此前创建的项目已归档或已更换执行目录"
+            );
+            project
+        } else {
+            crate::projects::create_on(
+                &mut tx,
+                id,
+                CreateProjectParams {
+                    name,
+                    workspace_id: Some(workspace_id),
+                    default_group_id: None,
+                },
+            )
+            .await?
+        };
+        tx.commit().await?;
+        Ok(project)
+    }
+
+    pub async fn delete_independent_session(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let session: Session = Self::get_on(&mut *tx, "session", id)
+            .await?
+            .context("会话不存在")?;
+        ensure!(
+            session.todo_id.is_none(),
+            SessionDeletionBlocked("此会话已关联 Todo")
+        );
+        ensure!(
+            session.pending_approval.is_none() && session.status != SessionStatus::WaitingApproval,
+            SessionDeletionBlocked("请先处理会话的待审批请求")
+        );
+        ensure!(
+            session.turn_id.is_none()
+                && !matches!(session.status, SessionStatus::Starting | SessionStatus::Running),
+            SessionDeletionBlocked("请先停止会话并结束当前回合")
+        );
+
+        // Evidence can still refer to a session after its original Todo is deleted.
+        let (pending, evidence, attachment_references): (bool, bool, bool) = sqlx::query_as(
+            "SELECT
+                EXISTS(SELECT 1 FROM pending_actions WHERE session_id=?1 AND status='pending'),
+                EXISTS(
+                    SELECT 1 FROM pending_actions WHERE session_id=?1
+                    UNION ALL SELECT 1 FROM memories WHERE source_session_id=?1
+                    UNION ALL SELECT 1 FROM routines WHERE json_extract(data,'$.originSessionId')=?1
+                    UNION ALL SELECT 1 FROM event_queue WHERE session_id=?1 OR origin_session_id=?1
+                        OR json_extract(payload,'$.sessionId')=?1
+                        OR json_extract(payload,'$.retrySessionId')=?1
+                    UNION ALL SELECT 1 FROM entities WHERE kind='todo'
+                        AND (json_extract(data,'$.progressReport.sessionId')=?1
+                            OR (json_extract(data,'$.source.kind')='agent'
+                                AND json_extract(data,'$.source.detail')=?1))
+                ),
+                EXISTS(SELECT 1 FROM session_events AS event
+                    JOIN entities AS session ON session.kind='session' AND session.id=event.session_id
+                    WHERE event.session_id<>?1 AND json_extract(event.data,'$.data.attachmentOwner')=?1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(!pending, SessionDeletionBlocked("此会话仍有待批准动作"));
+        ensure!(
+            !evidence,
+            SessionDeletionBlocked("此会话被审批、记忆或 Todo 执行记录引用")
+        );
+        ensure!(
+            !attachment_references,
+            SessionDeletionBlocked("其他会话仍引用此会话的附件")
+        );
+
+        Self::delete_session_on(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn delete_session(&self, id: &str) -> Result<()> {
-        self.delete("session", id).await?;
-        self.remove_conversation_queue(id).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::delete_session_on(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_session_on(conn: &mut SqliteConnection, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM entities WHERE id = ? AND kind IN ('session', 'conversation_queue')")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM kv WHERE key = ?")
+            .bind(session_approval_reviewer_key(id))
+            .execute(&mut *conn)
+            .await?;
         sqlx::query("DELETE FROM session_events WHERE session_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(conn)
             .await?;
         Ok(())
     }

@@ -413,6 +413,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         let was_waiting_for_approval = session.status == SessionStatus::WaitingApproval;
         let lost_approval = session.pending_approval.take();
         session.status = SessionStatus::Interrupted;
+        session.reactivate_sidebar();
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
         event.data = Some(serde_json::json!({
             "turnId": session.turn_id.take(),
@@ -511,6 +512,7 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
     .await?;
 
     session.todo_id = Some(todo.id.clone());
+    session.sidebar = None;
     session.updated_at = Utc::now();
     store.save_session(&session).await?;
     Ok(todo)
@@ -1124,6 +1126,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            sidebar: None,
             default_approval_reviewer: Default::default(),
         };
         store.save_session(&session).await.unwrap();
@@ -1248,6 +1251,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            sidebar: None,
             default_approval_reviewer: Default::default(),
         };
         let mut todo = Todo::new("恢复中的 Todo");

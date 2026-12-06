@@ -366,21 +366,26 @@ pub(crate) async fn after_event(
     Ok(())
 }
 
+/// Recover delivery state after the old runtime can no longer acknowledge it.
+pub(crate) async fn pause_stopped(state: &AppState, session_id: &str) -> anyhow::Result<()> {
+    let Some(mut queue) = state.store.conversation_queue::<Queue>(session_id).await? else {
+        return Ok(());
+    };
+    if let Some(id) = queue.sending_id.take() {
+        let events = state.store.list_events(session_id, None).await?;
+        if events.iter().any(|event| accepted_id(event) == Some(id.as_str())) {
+            queue.complete(&id);
+        } else {
+            queue.error = Some("上次发送未收到确认，请检查对话后恢复队列。".into());
+        }
+    }
+    queue.paused = true;
+    save(state, session_id, &queue).await.map_err(|error| anyhow::anyhow!(error.message))
+}
+
 pub(crate) async fn recover(state: &AppState) -> anyhow::Result<()> {
     for session in state.store.list_sessions().await? {
-        let Some(mut queue) = state.store.conversation_queue::<Queue>(&session.id).await? else {
-            continue;
-        };
-        if let Some(id) = queue.sending_id.take() {
-            let events = state.store.list_events(&session.id, None).await?;
-            if events.iter().any(|event| accepted_id(event) == Some(id.as_str())) {
-                queue.complete(&id);
-            } else {
-                queue.error = Some("上次发送未收到确认，请检查对话后恢复队列。".into());
-            }
-        }
-        queue.paused = true;
-        save(state, &session.id, &queue).await.map_err(|error| anyhow::anyhow!(error.message))?;
+        pause_stopped(state, &session.id).await?;
     }
     Ok(())
 }

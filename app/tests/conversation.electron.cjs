@@ -22,9 +22,18 @@ function installFixture() {
     agents: [
       { id: "member", name: "Team agent", runtime: "codex", model: "fixture-model", effort: "medium" },
       { id: "outsider", name: "Outside agent", runtime: "fake", model: "fake-smart", effort: "medium" },
+      { id: "secondary", name: "Second agent", runtime: "codex", model: "fixture-alt", effort: "low" },
     ],
     groups: [{ id: "team", leadAgentId: "member", allowedWorkspaceIds: ["repo"] }],
-    memberships: [], workspaces: [workspace], inbox: [], routines: [], memories: [], runtimes: [],
+    memberships: [{ groupId: "team", agentId: "secondary" }], workspaces: [workspace], inbox: [], routines: [], memories: [],
+    runtimes: [{
+      kind: "codex", name: "Codex", available: true, adapterReady: true, loggedIn: true, capabilities: { images: true },
+      models: [
+        { id: "fixture-model", name: "Fixture model", efforts: ["medium"], isDefault: true },
+        { id: "fixture-alt", name: "Alternative model", efforts: ["low"] },
+        { id: "fixture-extra", name: "Extra model", efforts: ["medium"] },
+      ],
+    }],
     machines: [], sources: [], todos: [{ id: "todo", status: "in_progress", title: "Original Todo", updatedAt: at }],
     sessions: [project, other], pendingActions: [], appVersion: "test", home: "/fixture",
   };
@@ -52,6 +61,7 @@ function installFixture() {
     calls: [], delayed: {}, hold: {}, fail: {}, opens: [], inspections: {}, sources, lastSequence: events.project.length,
     queue: { messages: [], paused: false, sendingId: null, error: null },
     fileFailure: false, clipboard: "", clipboardBlocked: false,
+    permissionPresets: ["ask-for-approval", "approve-for-me", "read-only"],
   };
   Object.defineProperty(navigator, "clipboard", { value: {
     async writeText(text) {
@@ -122,7 +132,9 @@ function installFixture() {
         case "session.artifacts": return respond([report]);
         case "session.artifactPreview": return respond({ content: "Report contents", truncated: false });
         case "conversation.searchFiles": return respond([]);
-        case "runtime.codexCommands": return respond([]);
+        case "runtime.codexCommands": return respond([{ name: "compact", description: "Compact the current context" }]);
+        case "runtime.codexPermissionPresets": return respond(params.sessionId === other.id ? [] : fixture.permissionPresets);
+        case "runtime.conversationSkills": return respond([{ name: "fixture-skill", description: "An installed skill" }]);
         case "session.getApprovalReviewer": return respond("user");
         case "session.contextExcerpt": return respond({ title: "Other transcript", messages: [] });
         case "session.queueAdd":
@@ -211,6 +223,7 @@ async function run() {
     });
 
     await shows(".transcript-rows", "First project prompt");
+    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="对话操作"]'))), true);
     await click(".detail-header button", "返回原 Todo");
     await shows("#navigation", "todo:todo:project");
     await openTools();
@@ -396,16 +409,143 @@ async function run() {
     await shows(".todo-composer", "second.txt");
     log("CONV-17");
 
+    await click("nav button", "other");
+    await shows(".composer-shell--standalone > .todo-conversation-status", "会话已中断");
+    await until(() => window.fixture.calls.some((call) =>
+      call.method === "runtime.codexPermissionPresets" && call.params.sessionId === "other"));
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-permission"))), false);
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-right .todo-conversation-status"))), false);
+    log("COMPOSER-01");
+
     await click("nav button", "draft");
+    const press = (key) => page((key) => document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
+      key, bubbles: true, cancelable: true,
+    })), key);
+    const promptWidth = () => page(() => {
+      const field = document.querySelector(".todo-composer").getBoundingClientRect();
+      const list = document.querySelector(".composer-palette:popover-open")?.getBoundingClientRect();
+      return Boolean(list && Math.abs(field.width - list.width) < 2 && Math.abs(field.left - list.left) < 2);
+    });
+    await until(() => document.activeElement?.matches(".todo-composer textarea"));
+    assert.equal(await page(() => document.querySelectorAll(".composer-agent-trigger").length), 1);
+    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="对话操作"]'))), false);
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-left .standalone-directory"))), true);
+    const chooseDirectory = (directory) => page((directory) => {
+      const select = document.querySelector(".standalone-directory");
+      select.value = directory;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }, directory);
+    await chooseDirectory("");
+    await until(() => window.fixture.calls.some(({ method, params }) =>
+      method === "runtime.codexPermissionPresets" && params.temporaryWorkspace === true && !params.workspaceId));
+    await chooseDirectory("repo");
+    await fill(field, "/");
+    await shows(".composer-palette:popover-open", "/model");
+    assert.equal(await promptWidth(), true);
+    await fill(field, "/model");
+    await press("Enter");
+    await until(() => document.activeElement?.matches(".composer-model-picker input"));
+    await click('.composer-model-picker [role="tab"][aria-label="Codex"]');
+    await click(".picker-model-row [role=option]", "Extra model");
+    await shows(".composer-model-trigger", "Extra model");
+    await value(field, "");
+    await until(() => document.activeElement?.matches(".todo-composer textarea"));
+    await fill(field, "Use $fix");
+    await shows(".composer-palette:popover-open", "$fixture-skill");
+    assert.equal(await promptWidth(), true);
+    await press("Enter");
+    await value(field, "Use $fixture-skill ");
+    log("COMPOSER-02");
+
+    await page(() => {
+      const fileInput = document.querySelector('.todo-composer input[type="file"]');
+      const data = new DataTransfer();
+      data.items.add(new File(["draft attachment"], "draft.txt", { type: "text/plain" }));
+      fileInput.files = data.files;
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await shows(".composer-attachments", "draft.txt");
+    await click(".composer-agent-trigger");
+    await until(() => {
+      const button = [...document.querySelectorAll(".composer-agent-picker [role=option]")]
+        .find((entry) => entry.textContent.includes("Second agent"));
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    await shows(".composer-model-trigger", "Alternative model");
+    await value(field, "Use $fixture-skill ");
+    await shows(".composer-attachments", "draft.txt");
+    await until(() => document.activeElement?.matches(".todo-composer textarea"));
+    await click(".composer-attachments button[aria-label]");
+    log("COMPOSER-03");
+
     await click(".composer-agent-trigger");
     assert.equal(await page(() => document.body.innerText.includes("Outside agent")), false);
-    await page(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await until(() => {
+      const button = [...document.querySelectorAll(".composer-agent-picker [role=option]")]
+        .find((entry) => entry.textContent.includes("Team agent"));
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    await shows(".composer-model-trigger", "Fixture model");
+    await shows(".composer-footer-permission", "请求我审批");
+    await fill(field, "/permissions");
+    await press("Enter");
+    await shows(".composer-palette:popover-open", "只读模式");
+    assert.equal(await page(() => document.querySelectorAll(".composer-palette:popover-open [role=option]").length), 3);
+    await until(() => {
+      const option = [...document.querySelectorAll(".composer-palette:popover-open [role=option]")]
+        .find((entry) => entry.textContent.includes("只读模式"));
+      if (!option) return false;
+      option.click();
+      return true;
+    });
+    await shows(".composer-footer-permission", "只读模式");
+    await value(field, "");
+    await page(() => { window.fixture.hold["session.create"] = true; });
     await fill(field, "Start scoped conversation");
     await click(".composer-send-actions .send-button");
+    await waitCall("session.create");
+    await shows(".composer-shell--standalone > .todo-conversation-status", "发送中");
+    await release("session.create");
     await shows("#navigation", "started:created");
     assert.equal((await lastCall("session.create")).agentId, "member");
     assert.equal((await lastCall("session.create")).workspaceId, "repo");
+    assert.equal((await lastCall("session.create")).codexOptions.permissionPreset, "read-only");
     log("CONV-18");
+
+    await click("nav button", "multi");
+    await shows(".conversation-navigator-tabs", "Project transcript");
+    await shows(".transcript-rows", "First project prompt");
+    const sessionDraft = 'textarea[aria-label="Session draft fixture"]';
+    await value(sessionDraft, "");
+    await fill(sessionDraft, "first session draft");
+    const navigateConversation = () => click(".conversation-navigator-trigger");
+    const overviewOptions = ".conversation-navigator:popover-open button";
+    const openedTabs = ".conversation-navigator-tabs .conversation-reader-tab button:first-child";
+    const activeArtifact = ".conversation-reader-page:not([hidden]) .conversation-artifact-content";
+    await navigateConversation();
+    await click(overviewOptions, "Fixture report");
+    await shows(activeArtifact, "Report contents");
+    assert.equal((await lastCall("session.artifactPreview")).sessionId, "project");
+    await navigateConversation();
+    await click(overviewOptions, "Other transcript");
+    await shows(".transcript-rows", "Other prompt");
+    await value(sessionDraft, "");
+    await fill(sessionDraft, "second session draft");
+    await navigateConversation();
+    await click(overviewOptions, "Fixture report");
+    await shows(activeArtifact, "Report contents");
+    assert.equal((await lastCall("session.artifactPreview")).sessionId, "other");
+    assert.equal(await page((selector) => document.querySelectorAll(`${selector}[title="Fixture report"]`).length, openedTabs), 2);
+    await click(openedTabs, "Project transcript");
+    await shows(".transcript-rows", "First project prompt");
+    await value(sessionDraft, "first session draft");
+    await click(openedTabs, "Other transcript");
+    await value(sessionDraft, "second session draft");
+    log("CONV-MULTI");
   } finally {
     win.destroy();
   }

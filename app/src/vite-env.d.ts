@@ -56,6 +56,12 @@ interface AgentaBridge {
   openPath?(target: string): Promise<void>;
   listSessionFiles(sessionId: string, directory: string): Promise<Array<{ name: string; directory: boolean }>>;
   openSessionFile(sessionId: string, target: string): Promise<void>;
+  openSessionArtifact?(
+    sessionId: string,
+    source: import("./protocol").ArtifactSource,
+    path: string,
+    action: "default" | "choose" | "reveal",
+  ): Promise<void>;
   getPathForFile?(file: File): string;
   inspectLocalPath?(target: string): Promise<{ exists: boolean; isDirectory: boolean; isFile: boolean; name: string; path: string } | null>;
   pickDirectory?(): Promise<string | null>;

@@ -6,6 +6,14 @@
   min-width: 0;
 }
 
+.composer-shell--standalone > .todo-conversation-status {
+  padding: 0 4px 5px;
+}
+
+.composer-shell--standalone > .todo-conversation-status:empty {
+  display: none;
+}
+
 .composer-popover {
   position: fixed;
   inset: auto;

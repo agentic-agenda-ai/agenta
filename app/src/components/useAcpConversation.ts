@@ -49,6 +49,7 @@ export function useAcpConversation(
   const reportedOptions = useMemo(() => {
     if (!session) return undefined;
     for (const event of [...(events ?? [])].reverse()) {
+      if (event.sessionId !== session.id) continue;
       const data = event.data as { composer?: { options?: unknown } } | undefined;
       const options = data?.composer?.options;
       if (Array.isArray(options)) return options as NativeOption[];
@@ -100,7 +101,8 @@ export function useAcpConversation(
   }
 
   async function chooseOption(configId: string, value: string) {
-    if (pending) return;
+    if (pending || !nativeOptions.some((option) =>
+      option.id === configId && option.choices.some((choice) => choice.value === value))) return;
     const next = [...choices.filter((choice) => choice.configId !== configId), { configId, value }];
     if (!session) {
       setDraft({ key, choices: { model, options: next } });

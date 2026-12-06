@@ -498,6 +498,14 @@ impl RuntimeManager {
             .is_some_and(|h| !h.join.is_finished() && h.events.pending_approval())
     }
 
+    pub async fn awaits_user_input(&self, session_id: &str) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|h| !h.join.is_finished() && h.events.awaits_user_input())
+    }
+
     pub async fn quiet_turn(&self, session_id: &str) -> Option<String> {
         self.sessions
             .read()

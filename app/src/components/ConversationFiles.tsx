@@ -13,10 +13,11 @@ export function canPromoteDirectory(session: Session, home: string | undefined) 
   return [`${base}/scratch/${session.id}`, `${base}/worktrees/scratch/${session.id}`].includes(cwd);
 }
 
-export function ConversationFilesDialog({ session, close, onReference }: {
+export function ConversationFilesDialog({ session, close, onReference, onOpenFile }: {
   session: Session;
   close: () => void;
   onReference?: (path: string) => void;
+  onOpenFile?: (path: string) => void;
 }) {
   const { toast } = useApp();
   const [parts, setParts] = useState<string[]>([]);
@@ -62,9 +63,14 @@ export function ConversationFilesDialog({ session, close, onReference }: {
       </div>
       <div className="conversation-file-list" aria-busy={Boolean(bridge?.listSessionFiles && !current)}>
         {entries?.map(({ name, directory: folder }) => (
-          <button className="conversation-file-row" key={name} type="button" disabled={!folder && !onReference && !bridge?.openSessionFile} onClick={() => {
+          <button className="conversation-file-row" key={name} type="button"
+            disabled={!folder && !onReference && !onOpenFile && !bridge?.openSessionFile} onClick={() => {
             if (folder) setParts([...parts, name]);
             else if (onReference) onReference([...parts, name].join("/"));
+            else if (onOpenFile) {
+              onOpenFile([...parts, name].join("/"));
+              close();
+            }
             else openPath([...parts, name].join("/"));
           }}>
             <span className="side-icon" data-icon={folder ? "folder" : "tasks"} aria-hidden="true" />

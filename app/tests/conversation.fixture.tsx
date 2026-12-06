@@ -2,10 +2,32 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import StandaloneChat from "../src/components/StandaloneChat";
 import { ConversationFilesDialog } from "../src/components/ConversationFiles";
+import { ConversationArtifactWorkspace, useConversationTabs } from "../src/components/ConversationArtifacts";
 import { openMessage } from "../src/components/ConversationSearch";
+import { TodoConversation } from "../src/components/TodoConversation";
 import { conversationDraftKey, useConversationDraft } from "../src/lib/conversation-drafts";
+import type { Session } from "../src/protocol";
 import { AppProvider, useApp } from "../src/state";
 import "../src/styles.css";
+
+function MultiSessionFixture({ sessions }: { sessions: Session[] }) {
+  const { eventsBySession, loadEvents } = useApp();
+  const tabs = useConversationTabs(sessions[0].id);
+  const session = sessions.find((entry) => entry.id === tabs.active?.sessionId) ?? sessions[0];
+  const draft = useConversationDraft(conversationDraftKey("session", `multi:${session.id}`));
+  useEffect(() => { void loadEvents(session.id).catch(() => {}); }, [session.id, loadEvents]);
+
+  return (
+    <ConversationArtifactWorkspace session={session} navigation={{ sessions, tabs }} heading={<h1>Todo conversation fixture</h1>}>
+      <div className="detail-body todo-session-body">
+        <TodoConversation session={session} events={eventsBySession[session.id]} emptyTitle="Conversation"
+          pendingApprovalId={undefined} />
+        <textarea aria-label="Session draft fixture" value={draft.draft.text} disabled={!draft.ready}
+          onChange={(event) => draft.setDraft({ text: event.target.value })} />
+      </div>
+    </ConversationArtifactWorkspace>
+  );
+}
 
 function Fixture() {
   const { bootstrap, toasts } = useApp();
@@ -27,15 +49,16 @@ function Fixture() {
   return (
     <>
       <nav>
-        {["project", "other", "draft", "files"].map((id) =>
+        {["project", "other", "draft", "files", "multi"].map((id) =>
           <button key={id} onClick={() => { select(id); setTarget(undefined); }}>{id}</button>)}
         <button onClick={() => openMessage({ sessionId: "project", seq: 1 })}>Find prompt</button>
         <button onClick={() => draft.setDraft({ context: [{ kind: "thread", sessionId: "other", label: "Other transcript" }] })}>Seed reference</button>
         <output id="navigation">{navigation}</output>
       </nav>
       <main style={{ height: "92vh", display: "flex", flexDirection: "column" }}>
-        {selected === "files" ? <ConversationFilesDialog session={bootstrap.sessions[0]} close={() => select("project")} /> : (
-          <StandaloneChat key={selected} session={session}
+        {selected === "files" ? <ConversationFilesDialog session={bootstrap.sessions[0]} close={() => select("project")} /> :
+          selected === "multi" ? <MultiSessionFixture sessions={bootstrap.sessions.slice(0, 2)} /> : (
+          <StandaloneChat key={selected} session={session} independent={!session?.todoId}
             workspaceId={session ? undefined : "repo"} groupId={session ? undefined : "team"}
             onStarted={(started) => setNavigation(`started:${started.id}`)}
             onOpenTodo={(todo, sessionId) => setNavigation(`todo:${todo.id}:${sessionId}`)}

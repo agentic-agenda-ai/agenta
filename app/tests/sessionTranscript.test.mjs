@@ -21,7 +21,9 @@ const vite = await createServer({
       : undefined,
   }],
 });
-const { buildTimeline, findMessageAnchor } = await vite.ssrLoadModule("/src/lib/timeline.ts").finally(() => vite.close());
+const {
+  buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, sessionWorkProgress, summarizeActions,
+} = await vite.ssrLoadModule("/src/lib/timeline.ts").finally(() => vite.close());
 
 const event = (seq, kind, fields = {}) => ({
   id: `event-${seq}`,
@@ -57,7 +59,7 @@ test("streamed messages keep their first sequence through interleaving, replay, 
     event(13, "plan", { text: "Proposed plan" }),
   ];
 
-  for (const view of ["conversation", "execution"]) {
+  for (const view of ["conversation", "inline", "execution"]) {
     const live = buildTimeline(prefix, view);
     assert.equal(findMessageAnchor(live, 3), 3);
     assert.equal(findMessageAnchor(live, 8), undefined);
@@ -86,6 +88,40 @@ test("a fake-runtime final message without an item ID still resolves to the stre
   assert.equal(findMessageAnchor(timeline, 2), 1);
 });
 
+test("inline activity separates ACP commentary from the response and preserves message links", () => {
+  const working = [
+    event(1, "user_message", { text: "Run the tests" }),
+    event(2, "turn_started"),
+    event(3, "assistant_delta", { text: "I'll run the tests.\n", data: { messageId: null } }),
+    event(4, "tool_started", { tool: "bash", title: "npm test", data: { itemId: "test" } }),
+    event(5, "tool_completed", { data: { itemId: "test", exitCode: 0 }, text: "Passed" }),
+    event(6, "assistant_delta", { text: "All tests", data: { messageId: null } }),
+    event(7, "assistant_delta", { text: " passed.", data: { messageId: null } }),
+  ];
+  const replay = [
+    ...working,
+    event(8, "assistant_message", { text: "I'll run the tests.\nAll tests passed." }),
+    event(9, "turn_completed", { status: "end_turn" }),
+    event(10, "status", { status: "waiting_input" }),
+  ];
+
+  for (const events of [working, replay]) {
+    const timeline = buildTimeline(events, "inline");
+    assert.deepEqual(timeline.map(({ seq, kind }) => [seq, kind]), [
+      [1, "user"], [3, "assistant"], [4, "tool"], [6, "assistant"],
+    ]);
+    assert.deepEqual(timeline.filter(({ kind }) => kind === "assistant").map(({ text }) => text), [
+      "I'll run the tests.\n", "All tests passed.",
+    ]);
+    assert.equal(findMessageAnchor(timeline, 7), 6);
+  }
+  const inline = buildTimeline(replay, "inline");
+  assert.equal(findMessageAnchor(inline, 8), 6);
+  assert.equal(inline[1].finalSeq, undefined);
+  assert.equal(inline[3].finalSeq, 8);
+  assert.equal(findMessageAnchor(buildTimeline(replay, "conversation"), 8), 3);
+});
+
 test("parallel tool milestones update in place and keep streamed output across completion", () => {
   const running = [
     event(1, "tool_started", { tool: "bash", title: "first", data: { itemId: "first" } }),
@@ -101,13 +137,263 @@ test("parallel tool milestones update in place and keep streamed output across c
     event(4, "tool_completed", { data: { itemId: "first", exitCode: 1 }, status: "completed" }),
     event(5, "tool_completed", { data: { itemId: "second" }, text: "done" }),
   ];
-  for (const view of ["conversation", "execution"]) {
+  for (const view of ["conversation", "inline", "execution"]) {
     assert.deepEqual(buildTimeline(replay, view).map(({ seq, status, output }) => [seq, status, output]), [
       [1, "failed", "progress"],
       [2, "completed", "done"],
     ]);
   }
   assert.ok(buildTimeline(running, "conversation", "interrupted").every((row) => row.status === "interrupted"));
+});
+
+test("inline tool rows keep command details, raw output and related file changes together", () => {
+  const longOutput = "build output\n".repeat(180);
+  const changes = [{ path: "src/report.ts", additions: 3, deletions: 1 }];
+  const events = [
+    event(1, "tool_started", { tool: "bash", title: "npm test", data: { itemId: "test" } }),
+    event(2, "tool_output_delta", { text: longOutput, data: { itemId: "test" } }),
+    event(3, "tool_completed", { status: "completed", data: { itemId: "test", exitCode: 2 } }),
+    event(4, "tool_started", { tool: "edit", title: "Edit report", data: { itemId: "edit" } }),
+    event(5, "tool_completed", { text: changes[0].path, data: { itemId: "edit" } }),
+    event(6, "file_change", { data: { itemId: "edit", changes } }),
+    event(7, "tool_completed", { tool: "web_search", title: "联网搜索", data: { query: "TypeScript narrowing" } }),
+    event(8, "tool_output_delta", { text: "Patch could not be applied", data: { itemId: "patch" } }),
+    event(9, "file_change", { status: "failed", data: { itemId: "patch", changes: [] } }),
+  ];
+  const inline = buildTimeline(events, "inline");
+  assert.deepEqual(inline.map(({ seq, kind }) => [seq, kind]), [
+    [1, "tool"], [4, "tool"], [7, "tool"], [9, "file"],
+  ]);
+  assert.equal(inline[0].status, "failed");
+  assert.equal(inline[0].title, "npm test");
+  assert.equal(inline[0].exitCode, 2);
+  assert.equal(inline[0].output, longOutput);
+  assert.deepEqual(inline[1].changes, changes);
+  assert.equal(inline[2].title, "TypeScript narrowing");
+  assert.equal(inline[3].status, "failed");
+  assert.equal(inline[3].output, "Patch could not be applied");
+  assert.deepEqual(buildTimeline(events, "conversation").map(({ seq }) => seq), [1, 4, 6, 7]);
+  assert.deepEqual(buildTimeline(events, "execution").map(({ seq }) => seq), [1, 4, 6, 7, 9]);
+});
+
+test("inline tool results keep one row for repeated completion reports", () => {
+  const result = { content: [{ type: "text", text: "File contents" }] };
+  const completed = { tool: "files/read", title: "read", status: "completed", data: { itemId: "read", result } };
+  const [tool, ...duplicates] = buildTimeline([
+    event(1, "tool_started", { tool: "files/read", title: "read", data: { itemId: "read" } }),
+    event(2, "tool_completed", completed),
+    event(3, "tool_completed", completed),
+  ], "inline");
+  assert.equal(duplicates.length, 0);
+  assert.equal(tool.seq, 1);
+  assert.equal(tool.status, "completed");
+  assert.deepEqual(JSON.parse(tool.output), result);
+});
+
+test("compact groups keep their first row through streaming and count distinct completed work", () => {
+  const events = [
+    event(1, "turn_started", { data: { turn: { id: "current" } } }),
+    event(2, "tool_started", { tool: "bash", title: "npm test", data: { itemId: "test" } }),
+    event(3, "tool_output_delta", { text: "running test\n", data: { itemId: "test" } }),
+    event(4, "turn_completed", { data: { turn: { id: "older" } }, status: "failed" }),
+    event(5, "tool_output_delta", { text: "still running", data: { itemId: "test" } }),
+    event(6, "file_change", { data: { changes: [{ path: "a.ts" }, { path: "b.ts" }] } }),
+    event(7, "file_change", { data: { changes: [{ path: "a.ts" }] } }),
+    event(8, "tool_completed", { tool: "web_search", data: { itemId: "search" }, status: "failed" }),
+    event(9, "assistant_delta", { text: "Checking the result", data: { itemId: "assistant" } }),
+    event(10, "tool_completed", { data: { itemId: "test", exitCode: 0 } }),
+    event(11, "tool_started", { tool: "bash", title: "Confirm", data: { itemId: "confirm" } }),
+    event(12, "approval_requested", { data: { id: "approval", title: "Allow command?" } }),
+    event(13, "tool_completed", { tool: "read", title: "Read notes" }),
+    event(14, "question_requested", { data: { requestId: "question" } }),
+    event(15, "tool_completed", { tool: "bash", title: "Wait" }),
+    event(16, "error", { text: "Workspace unavailable" }),
+    event(17, "tool_completed", { tool: "bash", title: "Try again" }),
+    event(18, "turn_completed", { status: "interrupted", data: { turn: { id: "current" } } }),
+    event(19, "tool_completed", { tool: "other", title: "Cleanup" }),
+  ];
+  const project = (list) => compactInlineActivity(buildTimeline(list, "inline"), list);
+
+  const [initial] = project(events.slice(0, 3));
+  const [expandedGroup] = project(events.slice(0, 8));
+  assert.equal(initial.seq, 2);
+  assert.equal(expandedGroup.seq, initial.seq);
+  assert.deepEqual(summarizeActions(expandedGroup.entries), {
+    commands: 1, files: 2, other: 1, states: new Set(["running", "completed", "failed"]), currentTitle: "npm test",
+  });
+  assert.equal(expandedGroup.entries[0].output, "running test\nstill running");
+
+  const replay = project(events);
+  assert.deepEqual(replay.map(({ kind, seq }) => [kind, seq]), [
+    ["actions", 2], ["assistant", 9], ["actions", 11], ["actions", 13], ["actions", 15],
+    ["error", 16], ["actions", 17], ["notice", 18], ["actions", 19],
+  ]);
+  assert.deepEqual(replay[0].entries.map(({ seq }) => seq), [2, 6, 7, 8]);
+  assert.equal(replay[0].entries[0].status, "completed");
+  assert.equal(summarizeActions(replay[0].entries).currentTitle, undefined);
+  assert.equal(summarizeActions(replay[3].entries).files, 0);
+  assert.equal(summarizeActions(replay[3].entries).other, 1);
+  assert.equal(summarizeActions([{ ...replay[3].entries[0], changes: [{ path: "actual-change.ts" }] }]).files, 1);
+  assert.equal(replay[2].entries[0].status, "interrupted");
+  assert.equal(replay[7].text, "已打断");
+  assert.ok(buildTimeline(events, "conversation").some((row) => row.kind === "tool" && row.seq === 2));
+});
+
+test("only explicit reasons stream, replace their drafts on completion, and update one slot per span", () => {
+  const marked = (itemId, summaryIndex, turnId = "turn") => ({ isSummary: true, itemId, summaryIndex, turnId });
+  const events = [
+    event(1, "turn_started", { data: { turn: { id: "turn" } } }),
+    event(2, "reasoning_delta", { text: "Private delta", data: { itemId: "private" } }),
+    event(3, "reasoning", { text: "Unmarked ACP aggregate", data: { itemId: "private" } }),
+    event(4, "reasoning_delta", { text: "Second part", data: marked("one", 1) }),
+    event(5, "reasoning_delta", { text: "First", data: marked("one", 0) }),
+    event(6, "reasoning_delta", { text: " part", data: marked("one", 0) }),
+    event(7, "tool_started", { tool: "bash", data: { itemId: "tool" } }),
+    event(8, "reasoning", { text: "Less provisional summary", data: marked("one") }),
+    event(9, "reasoning_delta", { text: "Late delta", data: marked("one", 0) }),
+    event(10, "reasoning_delta", { text: "Next thought", data: marked("two", 0) }),
+    event(11, "reasoning", { text: "Late duplicate completion", data: marked("one") }),
+    event(12, "assistant_delta", { text: "Visible reply", data: { itemId: "answer" } }),
+    event(13, "reasoning", { text: "Final second summary", data: marked("two") }),
+    event(14, "reasoning", { text: "Obsolete turn summary", data: marked("stale", 0, "stale-turn") }),
+    event(15, "reasoning", { text: "Summary after the reply", data: marked("three") }),
+  ];
+  const project = (list) => compactInlineActivity(buildTimeline(list, "inline"), list);
+  assert.deepEqual(project(events.slice(0, 3)), []);
+  assert.deepEqual(buildTimeline(events.slice(0, 3), "execution").map(({ seq }) => seq), [1]);
+  const [live] = project(events.slice(0, 6));
+  assert.equal(live.text, "First part\nSecond part");
+  assert.equal(live.status, "running");
+  const [finished] = project(events.slice(0, 9));
+  assert.equal(finished.text, "Less provisional summary");
+  assert.equal(finished.status, "completed");
+  assert.deepEqual(project(events).map(({ kind, seq, text }) => [kind, seq, text]), [
+    ["reasoning", 4, "Final second summary"],
+    ["actions", 7, undefined],
+    ["assistant", 12, "Visible reply"],
+    ["reasoning", 15, "Summary after the reply"],
+  ]);
+});
+
+test("public ACP thoughts stream per block and keep their position between tools and replies", () => {
+  const source = (itemId) => ({ source: "agent_thought_chunk", itemId });
+  const events = [
+    event(1, "user_message", { text: "Run the checks" }),
+    event(2, "turn_started", { data: { turnId: "current" } }),
+    event(3, "assistant_delta", { text: "Let me check.\n" }),
+    event(4, "reasoning_delta", { text: "\n", data: source("first") }),
+    event(5, "reasoning_delta", { text: "**Checking**", data: source("first") }),
+    event(6, "reasoning_delta", { text: "\n\nLooking for tests.", data: source("first") }),
+    event(7, "reasoning", { data: source("first") }),
+    event(8, "assistant_delta", { text: "Found the tests.\n" }),
+    event(9, "reasoning_delta", { text: "Preparing tools.", data: source("second") }),
+    event(10, "reasoning", { data: source("second") }),
+    event(11, "tool_started", { title: "Read test config", data: { itemId: "read" } }),
+    event(12, "tool_started", { title: "Run tests", tool: "bash", data: { itemId: "test" } }),
+    event(13, "reasoning_delta", { text: "Reviewing", data: source("third") }),
+    event(14, "reasoning", { data: source("second") }),
+    event(15, "tool_completed", { text: "Passed", data: { itemId: "test" } }),
+    event(16, "turn_completed", { data: { turnId: "stale" } }),
+    event(17, "reasoning_delta", { text: " the result.", data: source("third") }),
+    event(18, "reasoning", { data: source("third") }),
+    event(19, "assistant_delta", { text: "Done." }),
+    event(20, "assistant_message", { text: "Let me check.\nFound the tests.\nDone." }),
+    event(21, "turn_completed", { status: "end_turn" }),
+  ];
+  const project = (list) => compactInlineActivity(buildTimeline(list, "inline"), list);
+  const thoughts = (list) => project(list).filter(({ kind }) => kind === "reasoning");
+  assert.deepEqual(thoughts(events.slice(0, 4)), []);
+  assert.deepEqual(thoughts(events.slice(0, 6)).map(({ seq, text, status }) => [seq, text, status]), [
+    [4, "\n**Checking**\n\nLooking for tests.", "running"],
+  ]);
+  assert.deepEqual(thoughts(events.slice(0, 17)).map(({ seq, text, status }) => [seq, text, status]), [
+    [4, "\n**Checking**\n\nLooking for tests.", "completed"],
+    [9, "Preparing tools.", "completed"],
+    [13, "Reviewing the result.", "running"],
+  ]);
+  const replay = project(events);
+  assert.deepEqual(replay.map(({ kind, seq, text }) => [kind, seq, text]), [
+    ["user", 1, "Run the checks"],
+    ["assistant", 3, "Let me check.\n"],
+    ["reasoning", 4, "\n**Checking**\n\nLooking for tests."],
+    ["assistant", 8, "Found the tests.\n"],
+    ["reasoning", 9, "Preparing tools."],
+    ["actions", 11, undefined],
+    ["reasoning", 13, "Reviewing the result."],
+    ["assistant", 19, "Done."],
+  ]);
+  assert.deepEqual(replay[5].entries.map(({ seq }) => seq), [11, 12]);
+  assert.equal(replay[5].entries[1].output, "Passed");
+  assert.equal(replay[7].finalSeq, 20);
+  assert.ok(thoughts(events).every(({ status }) => status === "completed"));
+});
+
+test("terminal events and a current idle snapshot settle an unfinished thought", () => {
+  const start = event(1, "turn_started");
+  const data = { source: "agent_thought_chunk", itemId: "thought" };
+  const delta = event(2, "reasoning_delta", { data, text: "Already visible." });
+  const project = (events, status) => compactInlineActivity(buildTimeline(events, "inline", status), events, status);
+  assert.equal(project([start, delta], "running")[0].status, "running");
+  assert.equal(project([start, delta], "archived")[0].status, "completed");
+  for (const boundary of [
+    event(3, "turn_completed", { status: "cancelled" }),
+    event(3, "status", { status: "failed" }),
+    event(3, "notice", { data: { interruption: "daemonRestart" } }),
+  ]) {
+    const rows = project([start, delta, boundary, event(4, "reasoning_delta", { data, text: " Late delta." })]);
+    assert.deepEqual(rows.filter(({ kind }) => kind === "reasoning").map(({ seq, text, status }) => [seq, text, status]), [
+      [2, "Already visible.", "completed"],
+    ]);
+  }
+});
+
+test("a streamed thought keeps its original position when a notice precedes its first visible text", () => {
+  const data = { source: "agent_thought_chunk", itemId: "thought" };
+  const prefix = [
+    event(1, "reasoning_delta", { data, text: "\n" }),
+    event(2, "notice", { text: "Background update" }),
+  ];
+  const project = (events) => compactInlineActivity(buildTimeline(events, "inline"), events);
+  assert.deepEqual(project(prefix).map(({ seq }) => seq), [2]);
+  assert.deepEqual(project([...prefix, event(3, "reasoning_delta", { data, text: "Thought" })]).map(({ seq }) => seq), [1, 2]);
+});
+
+test("work elapsed prefers the actual turn start, survives streaming, and ends before the matching snapshot", () => {
+  const date = (seconds) => new Date(Date.UTC(2026, 11, 1, 8, 0, seconds)).toISOString();
+  const snapshot = {
+    status: "waiting_input", pendingApproval: null, eventCount: 3, updatedAt: date(4),
+  };
+  const history = [
+    event(1, "user_message", { createdAt: date(1), text: "Earlier prompt" }),
+    event(2, "assistant_message", { createdAt: date(2), text: "Earlier reply" }),
+    event(3, "turn_completed", { createdAt: date(3), status: "completed" }),
+  ];
+  const pending = Date.parse(date(10));
+  const prompt = event(4, "user_message", { createdAt: date(11), text: "Next prompt" });
+  const start = event(5, "turn_started", { createdAt: date(12), data: { turn: { id: "turn" } } });
+  assert.equal(sessionWorkProgress(history, snapshot), undefined);
+  assert.deepEqual(sessionWorkProgress([], undefined, pending), { startedAt: pending, beforeSeq: undefined });
+  assert.deepEqual(sessionWorkProgress(history, snapshot, pending), { startedAt: pending, beforeSeq: undefined });
+  assert.deepEqual(sessionWorkProgress([...history, prompt], snapshot, pending), { startedAt: pending, beforeSeq: 5 });
+  const live = { startedAt: Date.parse(start.createdAt), beforeSeq: 5 };
+  const working = [...history, prompt, start];
+  assert.deepEqual(sessionWorkProgress(working, snapshot, pending), live);
+  const streaming = [
+    ...working,
+    event(6, "assistant_delta", { createdAt: date(13), text: "Working" }),
+    event(7, "user_message", { createdAt: date(14), text: "Steering" }),
+    event(8, "turn_completed", { createdAt: date(15), data: { turn: { id: "older" } } }),
+  ];
+  const running = { ...snapshot, status: "running", eventCount: 8 };
+  assert.deepEqual(sessionWorkProgress(streaming, running), live);
+  assert.equal(sessionWorkProgress([...streaming, event(9, "approval_requested")], running), undefined);
+  const reviewed = [...streaming, event(9, "approval_requested"), event(10, "approval_resolved")];
+  assert.deepEqual(sessionWorkProgress(reviewed, running), live);
+  const end = event(11, "turn_completed", { createdAt: date(16), data: { turn: { id: "turn" } } });
+  assert.equal(sessionWorkProgress([...reviewed, end], running, pending), undefined);
+  assert.equal(formatWorkElapsed(pending, pending + 253_000), "4 分 13 秒");
+  assert.equal(formatWorkElapsed(pending, pending + 6_787_000), "1 小时 53 分 7 秒");
+  assert.equal(formatWorkElapsed(pending, pending - 300), "0 秒");
 });
 
 test("compact plan updates reuse a row while execution mode retains each update and approval detail", () => {
@@ -122,6 +408,7 @@ test("compact plan updates reuse a row while execution mode retains each update 
   const compact = buildTimeline(saved, "conversation");
   assert.deepEqual(compact.map(({ seq }) => seq), [1, 4, 5, 6]);
   assert.equal(compact[0].steps[0].status, "completed");
+  assert.deepEqual(buildTimeline(saved, "inline"), compact);
   const execution = buildTimeline(saved, "execution");
   assert.deepEqual(execution.map(({ seq }) => seq), [1, 2, 3, 4, 5, 6]);
   assert.equal(execution[2].request.detail, "command details");
@@ -130,6 +417,51 @@ test("compact plan updates reuse a row while execution mode retains each update 
       "已批准本次会话", "已批准本次会话", "已拒绝",
     ]);
   }
+});
+
+test("inline plans keep native progress in place and clear their live step when the turn ends", () => {
+  const start = event(1, "turn_started");
+  const plan = event(2, "plan", { data: { plan: [
+    { step: "Inspect", status: "completed" },
+    { step: "Verify", status: "inProgress" },
+  ] } });
+  const updated = event(3, "plan", { data: { steps: [{ title: "Verify", status: "in_progress" }] } });
+  const [live] = buildTimeline([start, plan, updated], "inline");
+  assert.equal(live.seq, 2);
+  assert.deepEqual(live.steps, [{ title: "Verify", status: "in_progress" }]);
+  assert.equal(live.inactive, undefined);
+  assert.equal(buildTimeline([start, plan, updated, event(4, "turn_completed")], "inline")[0].inactive, true);
+  assert.equal(buildTimeline([start, plan, updated], "inline", "failed")[0].inactive, true);
+  assert.equal(buildTimeline([start, plan, updated], "conversation", "failed")[0].inactive, undefined);
+  assert.deepEqual(buildTimeline([start, plan, event(4, "plan", { data: { plan: [] } })], "inline"), []);
+});
+
+test("inline history keeps useful failure details without replaying lifecycle and retry events", () => {
+  const saved = [
+    event(1, "status", { status: "running" }),
+    event(2, "turn_started"),
+    event(3, "error", { text: "Lost connection", data: { willRetry: true } }),
+    event(4, "error", { text: "Workspace unavailable", data: { willRetry: false } }),
+    event(5, "turn_completed", { status: "failed", data: { turn: { error: { message: "Workspace unavailable" } } } }),
+    event(6, "status", { status: "failed" }),
+    event(7, "turn_started"),
+    event(8, "turn_completed", { status: "failed", data: { turn: { error: { message: "Permission denied" } } } }),
+    event(9, "status", { status: "failed" }),
+    event(10, "turn_started"),
+    event(11, "turn_completed", { status: "failed" }),
+    event(12, "status", { status: "failed" }),
+    event(13, "turn_started"),
+    event(14, "notice", { text: "Stopped by user request", data: { interruptRequested: true } }),
+    event(15, "notice", { text: "Daemon restarted", data: { interruption: "daemonRestart" } }),
+  ];
+  assert.deepEqual(buildTimeline(saved, "inline").map(({ seq, kind, text }) => [seq, kind, text]), [
+    [4, "error", "Workspace unavailable"],
+    [8, "error", "Permission denied"],
+    [11, "error", "回合失败"],
+    [15, "notice", "Daemon restarted"],
+  ]);
+  assert.deepEqual(buildTimeline(saved, "conversation").map(({ seq }) => seq), [3, 4]);
+  assert.ok(buildTimeline(saved, "execution").some(({ seq }) => seq === 3));
 });
 
 test("attachment metadata preserves its RPC index when replay skips malformed slots", () => {

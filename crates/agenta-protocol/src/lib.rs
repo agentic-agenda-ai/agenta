@@ -808,6 +808,15 @@ pub struct ApprovalRequest {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionSidebar {
+    pub pinned: bool,
+    pub settled: bool,
+    pub snoozed_until: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -834,6 +843,9 @@ pub struct Session {
     pub acp_options: Option<Vec<AcpOptionSelection>>,
     pub status: SessionStatus,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub sidebar: Option<SessionSidebar>,
     /// Provider-native conversation id. Codex stores a thread id; ACP stores
     /// an ACP session id. Kept generic because both are resumed the same way.
     #[serde(default, alias = "codexThreadId")]
@@ -850,6 +862,19 @@ pub struct Session {
     /// override lives in the store, not here.
     #[serde(default)]
     pub default_approval_reviewer: ApprovalReviewer,
+}
+
+impl Session {
+    pub fn reactivate_sidebar(&mut self) {
+        if let Some(sidebar) = &mut self.sidebar {
+            if sidebar.pinned {
+                sidebar.settled = false;
+                sidebar.snoozed_until = None;
+            } else {
+                self.sidebar = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2032,6 +2057,31 @@ pub struct ConfigureAcpOptionParams {
     pub value: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum CodexPermissionPreset {
+    AskForApproval,
+    ApproveForMe,
+    ReadOnly,
+}
+
+impl CodexPermissionPreset {
+    pub fn approval_policy(self) -> &'static str {
+        match self {
+            Self::AskForApproval | Self::ApproveForMe => "on-request",
+            Self::ReadOnly => "never",
+        }
+    }
+
+    pub fn reviewer(self) -> ApprovalReviewer {
+        match self {
+            Self::ApproveForMe => ApprovalReviewer::AutoReview,
+            Self::AskForApproval | Self::ReadOnly => ApprovalReviewer::User,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -2047,6 +2097,9 @@ pub struct CodexTurnOptions {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub permission_preset: Option<CodexPermissionPreset>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -2296,6 +2349,7 @@ pub enum ArtifactFormat {
     Markdown,
     Text,
     File,
+    Image,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -2307,6 +2361,12 @@ pub struct ConversationArtifact {
     pub path: String,
     pub title: String,
     pub updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub column: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -2329,6 +2389,14 @@ pub struct ListSessionArtifactsParams {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct ResolveSessionFileParams {
+    pub session_id: Id,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct ReadSessionArtifactParams {
     pub session_id: Id,
     pub source: ArtifactSource,
@@ -2339,6 +2407,7 @@ pub struct ReadSessionArtifactParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct ConversationArtifactPreview {
+    // UTF-8 text or a raster data URL for image artifacts.
     pub content: String,
     pub truncated: bool,
 }
@@ -2371,6 +2440,38 @@ pub struct SetTodoDoneParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionIdParams {
     pub session_id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ArchiveSessionParams {
+    pub session_id: Id,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub stop_active: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub enum SessionSidebarAction {
+    Rename { title: String },
+    Pin,
+    Unpin,
+    Settle,
+    Unsettle,
+    SnoozeHour,
+    SnoozeDay,
+    Unsnooze,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UpdateSessionSidebarParams {
+    pub session_id: Id,
+    pub action: SessionSidebarAction,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

@@ -130,14 +130,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const receiveSnapshot = useCallback(async (request: () => Promise<Bootstrap>) => {
-    // These records have no update revision. Replay socket changes received during
-    // bootstrap so a late reply cannot restore a deleted rule, routine or a snoozed badge.
+    // Preserve socket mutations received during bootstrap, including conversations
+    // created just before a late snapshot and deletions published as a new snapshot.
     const changes: InboxOrRoutineEvent[] = [];
+    const sessionChanges: Session[] = [];
     let pushed: Bootstrap | undefined;
     const stop = clientRef.current?.onEvent((event) => {
       if (event.type === "bootstrap") {
         pushed = event.bootstrap;
         changes.length = 0;
+        sessionChanges.length = 0;
+      } else if (event.type === "sessionUpserted") {
+        sessionChanges.push(event.session);
       } else if (
         event.type === "inboxUpserted" ||
         event.type === "routineUpserted" ||
@@ -154,6 +158,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const base = pushed
         ? {
             ...data,
+            sessions: pushed.sessions,
             router: pushed.router,
             inbox: pushed.inbox,
             routines: pushed.routines,
@@ -162,7 +167,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
         : data;
       const snapshot = changes.reduce(applyInboxOrRoutineEvent, base);
+      snapshot.sessions = sessionChanges.reduce((sessions, session) => upsert(sessions, session, latestWorkRecord), snapshot.sessions);
       setBootstrap((current) => mergeWorkSnapshot(current, snapshot));
+      return snapshot;
     } finally {
       stop?.();
     }
@@ -201,9 +208,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const resync = useCallback(async () => {
-    await receiveSnapshot(() => rpc<Bootstrap>("app.bootstrap", {}));
+    const snapshot = await receiveSnapshot(() => rpc<Bootstrap>("app.bootstrap", {}));
+    const sessionIds = new Set(snapshot.sessions.map((session) => session.id));
+    const cachedIds = Object.keys(eventsRef.current);
+    const removed = cachedIds.filter((id) => !sessionIds.has(id));
+    if (removed.length) setEventsBySession((current) => {
+      const active = { ...current };
+      for (const id of removed) delete active[id];
+      return active;
+    });
     await Promise.all(
-      Object.keys(eventsRef.current).map(async (sessionId) => {
+      cachedIds.filter((id) => sessionIds.has(id)).map(async (sessionId) => {
         const last = eventsRef.current[sessionId]?.at(-1)?.seq ?? 0;
         const result = await rpc<SessionEventsResult>("session.events", {
           sessionId,

@@ -12,6 +12,14 @@
   inline-size: 24rem;
 }
 
+.composer-popover.composer-palette--prompt {
+  position-area: block-start span-all;
+  justify-self: anchor-center;
+  position-try-fallbacks: --composer-center-below;
+  inline-size: anchor-size(width, 310px);
+  max-block-size: min(24rem, 48dvh);
+}
+
 .composer-palette__header {
   display: flex;
   flex: none;

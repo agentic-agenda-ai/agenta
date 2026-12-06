@@ -99,18 +99,27 @@ pub async fn assign_legacy_on(conn: &mut SqliteConnection, todo: &mut Todo) -> R
 }
 
 pub async fn create(store: &Store, params: CreateProjectParams) -> Result<Project> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let project = create_on(&mut tx, crate::new_id(), params).await?;
+    tx.commit().await?;
+    Ok(project)
+}
+
+pub(crate) async fn create_on(
+    conn: &mut SqliteConnection,
+    id: String,
+    params: CreateProjectParams,
+) -> Result<Project> {
     let project = Project {
-        id: crate::new_id(),
+        id,
         name: params.name.trim().into(),
         workspace_id: params.workspace_id,
         default_group_id: params.default_group_id,
         archived: false,
         is_default: false,
     };
-    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    validate_on(&mut tx, &project).await?;
-    Store::put_on(&mut *tx, "project", &project.id, &project).await?;
-    tx.commit().await?;
+    validate_on(conn, &project).await?;
+    Store::put_on(conn, "project", &project.id, &project).await?;
     Ok(project)
 }
 

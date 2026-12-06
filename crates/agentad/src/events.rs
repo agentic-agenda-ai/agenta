@@ -138,6 +138,33 @@ pub(crate) async fn record_locked(
             }
             _ => {}
         }
+        if current_turn && session.status != SessionStatus::Archived && session.sidebar.is_some() {
+            let reactivates = match event.kind {
+                SessionEventKind::UserMessage
+                | SessionEventKind::TurnStarted
+                | SessionEventKind::ApprovalRequested
+                | SessionEventKind::QuestionRequested => true,
+                SessionEventKind::Error => !event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("willRetry"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                SessionEventKind::Status | SessionEventKind::TurnCompleted => {
+                    previous_status != session.status
+                        && matches!(
+                            session.status,
+                            SessionStatus::WaitingApproval
+                                | SessionStatus::Failed
+                                | SessionStatus::Interrupted
+                        )
+                }
+                _ => false,
+            };
+            if reactivates {
+                session.reactivate_sidebar();
+            }
+        }
         session.event_count += 1;
         session.last_event_at = Some(event.created_at);
         session.updated_at = Utc::now();

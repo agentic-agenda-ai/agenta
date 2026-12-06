@@ -17,7 +17,7 @@ const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const { fileURLToPath } = require("url");
-const { spawn } = require("child_process");
+const { execFile, spawn } = require("child_process");
 const english = require("../src/lib/messages.en.json");
 const { authenticatedHealth, createEnvironment, sshTarget } = require("./ssh-environment.cjs");
 
@@ -640,21 +640,26 @@ ipcMain.handle("agenta:open-path", async (event, target) => {
     await shell.openPath(target);
   }
 });
+async function localFileRpc(method, params) {
+  const response = await fetch(`http://127.0.0.1:${agentPort}/rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${readAuthToken()}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error(text("文件不可用"));
+  const { error, result } = await response.json();
+  if (error || result === undefined) throw new Error(text("文件不可用"));
+  return result;
+}
+
 async function resolveSessionFile(sessionId, requestedPath) {
   if (typeof sessionId !== "string" || typeof requestedPath !== "string") {
     throw new Error(text("文件不可用"));
   }
-  const response = await fetch(`http://127.0.0.1:${agentPort}/rpc`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${readAuthToken()}` },
-    body: JSON.stringify({
-      jsonrpc: "2.0", id: 1, method: "session.list", params: { includeArchived: true },
-    }),
-    signal: AbortSignal.timeout(5000),
-  });
-  if (!response.ok) throw new Error(text("文件不可用"));
-  const { result } = await response.json();
-  const workspace = result?.find((session) => session.id === sessionId)?.worktreePath;
+  const sessions = await localFileRpc("session.list", { includeArchived: true });
+  const workspace = sessions?.find((session) => session.id === sessionId)?.worktreePath;
   if (!workspace) throw new Error(text("文件不可用"));
 
   const root = await fs.promises.realpath(workspace);
@@ -673,6 +678,11 @@ async function resolveSessionFile(sessionId, requestedPath) {
   return target;
 }
 
+function requiresReveal(target, stat) {
+  return (stat.isFile() && (stat.mode & 0o111) !== 0) ||
+    /\.(app|command|workflow|pkg|dmg|webloc|inetloc|url|terminal)$/i.test(target);
+}
+
 ipcMain.handle("agenta:list-session-files", async (event, sessionId, directory) => {
   if (!fromAppWindow(event) || environment.remote) throw new Error(text("文件不可用"));
   const target = await resolveSessionFile(sessionId, directory);
@@ -688,11 +698,64 @@ ipcMain.handle("agenta:open-session-file", async (event, sessionId, requestedPat
   const stat = await fs.promises.stat(target);
   if (environment.remote) throw new Error(text("文件不可用"));
   if (!stat.isDirectory() && !stat.isFile()) throw new Error(text("文件不可用"));
-  if ((stat.isFile() && (stat.mode & 0o111)) || /\.(app|command|workflow|pkg|dmg|webloc|inetloc|url)$/i.test(target)) {
+  if (requiresReveal(target, stat)) {
     shell.showItemInFolder(target);
     return;
   }
   if (await shell.openPath(target)) throw new Error(text("文件不可用"));
+});
+
+ipcMain.handle("agenta:open-session-artifact", async (event, sessionId, source, requestedPath, action) => {
+  const isLocalWindow = () => currentEnvironmentWindow(event) && !environment.remote;
+  if (!isLocalWindow() || typeof sessionId !== "string" || typeof requestedPath !== "string" ||
+      !["workspace", "antigravity"].includes(source) || !["default", "choose", "reveal"].includes(action)) {
+    throw new Error(text("文件不可用"));
+  }
+  async function resolveArtifact() {
+    const target = await localFileRpc("session.artifactLocation", { sessionId, source, path: requestedPath });
+    if (typeof target !== "string" || !path.isAbsolute(target) || await fs.promises.realpath(target) !== target) {
+      throw new Error(text("文件不可用"));
+    }
+    const stat = await fs.promises.lstat(target);
+    if (!isLocalWindow() || !stat.isFile()) throw new Error(text("文件不可用"));
+    return { target, stat };
+  }
+
+  const { target, stat } = await resolveArtifact();
+  if (action === "reveal" || requiresReveal(target, stat)) {
+    shell.showItemInFolder(target);
+    return;
+  }
+  if (action === "default") {
+    if (await shell.openPath(target)) throw new Error(text("文件不可用"));
+    return;
+  }
+
+  if (process.platform !== "darwin") throw new Error(text("文件不可用"));
+  const window = BrowserWindow.fromWebContents(event.sender);
+  const { canceled, filePaths: [application] } = await dialog.showOpenDialog(window, {
+    title: text("选择打开文件的应用"),
+    defaultPath: "/Applications",
+    filters: [{ name: "macOS", extensions: ["app"] }],
+    properties: ["openFile"],
+  });
+  if (canceled || !application) return;
+  if (!isLocalWindow() || !path.isAbsolute(application) || !/\.app$/i.test(application)) {
+    throw new Error(text("文件不可用"));
+  }
+  // The session or file may have changed while the native chooser was open.
+  const verified = await resolveArtifact();
+  if (verified.target !== target) throw new Error(text("文件不可用"));
+  if (requiresReveal(target, verified.stat)) {
+    shell.showItemInFolder(target);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    execFile("/usr/bin/open", ["-a", application, target], (error) => {
+      if (error) reject(new Error(text("文件不可用")));
+      else resolve();
+    });
+  });
 });
 ipcMain.handle("agenta:inspect-local-path", async (event, target) => {
   if (!fromAppWindow(event) || environment.remote || typeof target !== "string" || !target.trim()) return null;

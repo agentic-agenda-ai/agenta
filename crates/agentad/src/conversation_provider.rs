@@ -3,7 +3,7 @@ use crate::{
     state::AppState,
 };
 use agenta_protocol::{
-    Agent, ConfigureAcpOptionParams, ConversationCatalogParams, CreateSessionParams, Group,
+    Agent, CodexPermissionPreset, ConfigureAcpOptionParams, ConversationCatalogParams, CreateSessionParams, Group,
     Membership, RpcError, RuntimeKind, ServerEvent, Session, SessionStatus, Todo, Workspace,
     WorkspaceKind,
 };
@@ -371,6 +371,47 @@ pub(crate) async fn conversation_catalog(
     .map_err(internal)
 }
 
+pub(crate) async fn codex_permission_presets(
+    state: &AppState,
+    session: Option<&Session>,
+    draft: SessionScopeParams<'_>,
+) -> Result<Vec<CodexPermissionPreset>, RpcError> {
+    let mut scope = if let Some(session) = session {
+        if session.runtime != RuntimeKind::Codex
+            || session.todo_id.is_some()
+            || session.status == SessionStatus::Archived
+            || crate::space_worker::is_shared_session(&session.id)
+        {
+            return Ok(Vec::new());
+        }
+        let mut scope = resolve_session_scope_with_default_group(state, SessionScopeParams {
+            agent_id: Some(&session.agent_id),
+            group_id: session.group_id.as_deref(),
+            workspace_id: session.workspace_id.as_deref(),
+            temporary_workspace: Some(session.workspace_id.is_none()),
+            ..Default::default()
+        }, false).await?;
+        scope.cwd_override.clone_from(&session.worktree_path);
+        scope
+    } else {
+        resolve_session_scope(state, draft).await?
+    };
+    scope.agent.runtime = RuntimeKind::Codex;
+    let state = state.clone();
+    // Keep probe cleanup running if the draft or requested session is closed.
+    tokio::spawn(async move {
+        match probe_catalog(&state, scope).await {
+            Ok(catalog) => serde_json::from_value(catalog).map_err(internal),
+            Err(error) => {
+                tracing::debug!(%error, "Codex permission profiles unavailable");
+                Ok(Vec::new())
+            }
+        }
+    })
+    .await
+    .map_err(internal)?
+}
+
 fn empty_catalog(runtime: RuntimeKind, status: &str, detail: &str) -> Value {
     json!({
         "runtime": runtime, "status": status, "detail": detail,
@@ -415,6 +456,11 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             effort_override: None,
             permission_mode: None,
         };
+        if runtime == RuntimeKind::Codex {
+            let presets = tokio::time::timeout(PROBE_TIMEOUT, agenta_runtime::codex::probe_permission_presets(&ctx, &dir))
+                .await??;
+            return Ok(json!(presets));
+        }
         let mut data = acp::conversation_catalog(&ctx, &dir, PROBE_TIMEOUT).await?;
         data.insert("runtime".into(), json!(runtime));
         data.insert("status".into(), json!("ready"));
@@ -422,7 +468,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
     }
     .await;
     if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
-        tracing::warn!(%error, probe = %dir.display(), "could not remove ACP probe directory");
+        tracing::warn!(%error, probe = %dir.display(), "could not remove provider probe directory");
     }
     result
 }

@@ -1,9 +1,11 @@
 import { t } from "../lib/i18n";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { PendingAction, Project, ResolveActionParams, Session, Todo, Workspace } from "../protocol";
+import type { ArchiveSessionParams, PendingAction, Project, ResolveActionParams, Session, SessionEvent,
+  Todo, UpdateSessionSidebarParams, Workspace } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoFilters as TodoFilterValues, TodoShortcut, View } from "../types";
-import { relativeTime, sessionStatusLabel } from "../lib/format";
+import { dateTime, relativeTime, sessionStatusLabel } from "../lib/format";
+import { copyTextWithFeedback } from "../lib/clipboard";
 import { inboxSection } from "../lib/inbox";
 import { useDesktopNotifications } from "../lib/notifications";
 import { emptyTodoFilters, filterTodos, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
@@ -38,7 +40,12 @@ import type { JoinSpaceResult } from "../protocol/JoinSpaceResult";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { WorkspacesView } from "./WorkspacesView";
 import { ComposeIcon, EmptyState, ResizableDialog, Toasts } from "./ui";
-import { ConversationSearch, type MessageTarget } from "./ConversationSearch";
+import { ConversationSearch, parseMessageLink, type MessageTarget } from "./ConversationSearch";
+import { useConversationMessageSearch } from "./useConversationMessageSearch";
+import { findPendingQuestion } from "./conversation-composer-state";
+import { ChoiceSelect } from "./ChoiceControls";
+import { conversationBucket, isIndependentSession, sessionSnoozedUntil, sessionTurnActive, StandaloneSessionDialog,
+  StandaloneSessionMenu, type ConversationBucket, type SessionActionPrompt, type SessionMenuAnchor, type SessionRowAction } from "./StandaloneSessionActions";
 import "./agenda.css";
 
 const settingsTabs = [
@@ -65,6 +72,7 @@ function spaceBookmarkKey(spaceId: string, projectId?: string) {
 }
 
 type WorkspaceTab = "todo" | "sessions";
+type ConversationMode = "standalone" | "running" | "archived";
 type ConversationSelection = { draft: number } | {
   sessionId: string;
   scopeId?: string;
@@ -87,7 +95,7 @@ type RemoteView = {
   approvalId: string | null;
   conversation: Omit<Extract<ConversationSelection, { sessionId: string }>, "started"> | null;
   workspaceTab: WorkspaceTab;
-  sessionMode: "standalone" | "running";
+  sessionMode: ConversationMode;
   narrowDetail: boolean;
 };
 
@@ -127,26 +135,97 @@ function listKey(view: View, scope: TodoShortcut | null) {
   return scope ? `${view}:${scope.kind}:${scope.id}` : view;
 }
 
+function sessionTitle(session: Session) {
+  return session.title.trim() || t("未命名会话");
+}
+
+function conversationRowStatus(session: Session, events: SessionEvent[] | undefined, connected: boolean) {
+  const { status, pendingApproval } = session;
+  if (status === "archived") return { label: sessionStatusLabel.archived, tone: "dim" };
+  if (!isIndependentSession(session)) return { label: sessionStatusLabel[status], tone: pendingApproval ? "orange" : "dim" };
+  if (pendingApproval || status === "waiting_approval") return { label: sessionStatusLabel.waiting_approval, tone: "orange" };
+  if (status === "starting" || status === "running") {
+    if (events && findPendingQuestion(events, session)) return { label: "等待你的回答", tone: "orange" };
+    return { label: conversationRunningLabel(session, events, connected) ?? sessionStatusLabel[status],
+      tone: connected ? "blue" : "orange" };
+  }
+  if (status === "failed" || status === "interrupted") {
+    return { label: sessionStatusLabel[status], tone: "dim", failed: status === "failed" };
+  }
+}
+
+type ConversationMessageMatch = { session: Session; seq: number; excerpt: string };
+
+const conversationSections = {
+  pinned: "已置顶", active: "活跃", snoozed: "已暂缓", settled: "已收尾",
+} as const;
+const conversationSectionOrder = Object.keys(conversationSections) as ConversationBucket[];
+
 function ConversationList({
-  sessions, selectedSessionId, workspaces, onSelect, heading, emptyTitle,
+  sessions, messages = [], selectedSessionId, selectedMessage, linkSeq, workspaces, onSelect, onSessionMenu,
+  heading, emptyTitle, organizeAt,
 }: {
   sessions: Session[];
+  messages?: ConversationMessageMatch[];
   selectedSessionId?: string;
+  selectedMessage?: MessageTarget;
+  linkSeq?: number;
   workspaces?: Workspace[];
-  onSelect: (session: Session) => void;
+  onSelect: (session: Session, seq?: number) => void;
+  onSessionMenu?: (anchor: SessionMenuAnchor) => void;
   heading?: string;
   emptyTitle?: string;
+  organizeAt?: number;
 }) {
-  if (sessions.length === 0) {
+  const { eventsBySession, connection } = useApp();
+  const list = useRef<HTMLDivElement>(null);
+  const focusedRow = useRef<HTMLButtonElement>(null);
+  const [expanded, setExpanded] = useState({ snoozed: false, settled: false });
+  useLayoutEffect(() => {
+    const previous = focusedRow.current;
+    const id = previous?.dataset.conversationSession;
+    if (!id || (document.activeElement !== previous && document.activeElement !== document.body)) return;
+    const row = list.current?.querySelector<HTMLButtonElement>(`[data-conversation-session="${CSS.escape(id)}"]`);
+    if (!row) return;
+    const target = row.hidden
+      ? list.current?.querySelector<HTMLButtonElement>(`[data-conversation-section="${row.dataset.conversationBucket}"]`)
+      : row !== previous ? row : undefined;
+    target?.focus({ preventScroll: true });
+  }, [expanded, organizeAt, sessions]);
+  if (!sessions.length && !messages.length) {
     return emptyTitle ? <EmptyState icon="💬" title={emptyTitle} /> : null;
   }
+  const currentMessage = messages.find(({ session, seq }) =>
+    session.id === selectedSessionId && session.id === selectedMessage?.sessionId && seq === selectedMessage.seq);
+  const sections: Record<ConversationBucket, Session[]> = { pinned: [], active: [], snoozed: [], settled: [] };
+  for (const session of sessions) {
+    sections[organizeAt === undefined ? "active" : conversationBucket(session, organizeAt)].push(session);
+  }
+  const grouped = sections.pinned.length + sections.snoozed.length + sections.settled.length > 0;
 
-  return (
-    <div className="todo-rows">
-      {heading ? <div className="list-group-title">{heading}</div> : null}
-      {sessions.map((session) => {
-        const title = session.title.trim() || t("未命名会话");
-        const selected = session.id === selectedSessionId;
+  function renderRows(bucket: ConversationBucket) {
+    const rows = sections[bucket];
+    if (!rows.length) return [];
+    const collapsible = bucket === "snoozed" || bucket === "settled" ? bucket : undefined;
+    const collapsed = collapsible !== undefined && !expanded[collapsible];
+    const header = grouped && (collapsible ? (
+      <button key={bucket} type="button" className="list-group-title conversation-section-toggle"
+        data-conversation-section={bucket} data-conversation-nav aria-expanded={!collapsed}
+        onClick={() => setExpanded((current) => ({ ...current, [collapsible]: !current[collapsible] }))}>
+        <span className="conversation-section-chevron" aria-hidden="true" />
+        {t(conversationSections[bucket])}
+        <span className="conversation-section-count">{rows.length}</span>
+      </button>
+    ) : (
+      <div key={bucket} className="list-group-title" data-conversation-section={bucket}>{t(conversationSections[bucket])}</div>
+    ));
+    return [
+      header,
+      ...rows.map((session) => {
+        const title = sessionTitle(session);
+        const selected = !currentMessage && session.id === selectedSessionId;
+        const hasMenu = Boolean(onSessionMenu && isIndependentSession(session));
+        const status = conversationRowStatus(session, eventsBySession[session.id], connection === "online");
         const workspace = workspaces && (session.workspaceId
           ? workspaces.find((entry) => entry.id === session.workspaceId)?.name
           : t("临时工作区"));
@@ -155,21 +234,64 @@ function ConversationList({
             type="button"
             className={`todo-row${selected ? " selected" : ""}`}
             key={session.id}
+            hidden={collapsed}
+            data-conversation-nav
+            data-conversation-bucket={bucket}
+            data-conversation-session={session.id}
             aria-current={selected || undefined}
-            onClick={() => onSelect(session)}
+            aria-haspopup={hasMenu ? "menu" : undefined}
+            aria-keyshortcuts={hasMenu ? "Shift+F10 ContextMenu" : undefined}
+            onContextMenu={hasMenu ? (event) => {
+              event.preventDefault();
+              focusedRow.current = event.currentTarget;
+              onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left: event.clientX, top: event.clientY });
+            } : undefined}
+            onKeyDown={hasMenu ? (event) => {
+              if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+              event.preventDefault();
+              focusedRow.current = event.currentTarget;
+              const { left, bottom } = event.currentTarget.getBoundingClientRect();
+              onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left, top: bottom });
+            } : undefined}
+            onFocus={(event) => { focusedRow.current = event.currentTarget; }}
+            onClick={() => onSelect(session, linkSeq)}
           >
             <span className="todo-title" title={title}>{title}</span>
             <span className="todo-meta">
-              <span className={`chip ${session.pendingApproval ? "orange" : "dim"}`}>
-                {t(sessionStatusLabel[session.status])}
-              </span>
+              {status ? (
+                <span className={`chip ${status.tone}`} style={status.failed ? { color: "var(--text-danger)" } : undefined}>
+                  {t(status.label)}
+                </span>
+              ) : null}
               {session.todoId ? <span className="chip dim">Todo</span> : null}
               {workspace ? <span>{workspace}</span> : null}
-              <span>{relativeTime(session.updatedAt)}</span>
+              <span>{bucket === "snoozed" && session.sidebar?.snoozedUntil
+                ? t("暂缓至 {0}", dateTime(session.sidebar.snoozedUntil))
+                : relativeTime(session.updatedAt)}</span>
             </span>
-            {session.pendingApproval ? (
+            {session.pendingApproval && session.status !== "archived" ? (
               <span className="need-line">{t("● 待批准：")}{session.pendingApproval.title}</span>
             ) : null}
+          </button>
+        );
+      }),
+    ];
+  }
+
+  return (
+    <div className="todo-rows" ref={list}>
+      {heading ? <div className="list-group-title">{heading}</div> : null}
+      {conversationSectionOrder.flatMap(renderRows)}
+      {messages.length ? <div className="list-group-title">{t("消息")}</div> : null}
+      {messages.map((match) => {
+        const { session, seq, excerpt } = match;
+        const title = sessionTitle(session);
+        const selected = match === currentMessage;
+        return (
+          <button type="button" className={`todo-row${selected ? " selected" : ""}`}
+            key={`${session.id}:${seq}`} data-conversation-nav aria-current={selected || undefined} onClick={() => onSelect(session, seq)}>
+            <span className="todo-title" title={title}>{title}</span>
+            <span className="conversation-search-excerpt">{excerpt}</span>
           </button>
         );
       })}
@@ -234,14 +356,27 @@ export function MainWindow() {
   const [conversationRequest, setConversationRequest] = useState(0);
   const [retainedApprovalTodo, setRetainedApprovalTodo] = useState<{ id: string } | null>(null);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>(savedView?.workspaceTab ?? "todo");
-  const [sessionMode, setSessionMode] = useState<"standalone" | "running">(savedView?.sessionMode ?? "standalone");
+  const [sessionMode, setSessionMode] = useState<ConversationMode>(savedView?.sessionMode ?? "standalone");
+  const [sessionMenu, setSessionMenu] = useState<SessionMenuAnchor>();
+  const [sessionPrompt, setSessionPrompt] = useState<{ session: Session; kind: SessionActionPrompt; origin: HTMLButtonElement }>();
+  const [sessionActionBusy, setSessionActionBusy] = useState(false);
+  const sessionActionLock = useRef(false);
+  const conversationNavigation = useRef(0);
   const [settingsWorkspaceId, setSettingsWorkspaceId] = useState<string>();
   const [capturedTodoId, setCapturedTodoId] = useState<string | null>(null);
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
   const [workerAgentId, setWorkerAgentId] = useState<string>();
   const [captureMode, setCaptureMode] = useState<"todo" | "capture" | null>(null);
   const [conversationSearch, setConversationSearch] = useState(false);
+  const [conversationQuery, setConversationQuery] = useState("");
+  const conversationSearchField = useRef<HTMLInputElement>(null);
   const [messageTarget, setMessageTarget] = useState<MessageTarget & { request: number }>();
+
+  useEffect(() => {
+    setConversationSelection((current) => current && "sessionId" in current && current.started &&
+      bootstrap?.sessions.some((session) => session.id === current.sessionId)
+      ? { ...current, started: undefined } : current);
+  }, [bootstrap?.sessions, conversationSelection]);
 
   const rememberSpaceProjects = useCallback((id: string, snapshot: SpaceSnapshot | null) => {
     // A late sidebar read must not replace a newer project create, rename or archive from the board.
@@ -347,6 +482,24 @@ export function MainWindow() {
   };
   const workspaceView = view === "all" && !!workspaceScopeId;
   const conversationView = view === "sessions" || (workspaceView && workspaceTab === "sessions");
+  const runningView = view === "sessions" && sessionMode === "running";
+  const recentConversationView = view === "sessions" && sessionMode === "standalone";
+  const archivedConversationView = view === "sessions" && sessionMode === "archived";
+  const organizeConversations = recentConversationView || (conversationView && workspaceView);
+  const conversationClock = agendaNow.getTime();
+  const nextConversationWake = organizeConversations
+    ? activeSessions.reduce((next, session) => {
+      const wakeAt = sessionSnoozedUntil(session);
+      return wakeAt > conversationClock ? Math.min(wakeAt, next) : next;
+    }, Infinity)
+    : Infinity;
+  const conversationQueryText = conversationQuery.trim();
+  const conversationLink = parseMessageLink(conversationQueryText);
+  // The existing message index excludes archived sessions. The archive still has local title and link matching.
+  const messageSearchScope = conversationView && !archivedConversationView && !conversationLink
+    ? workspaceView ? `workspace:${workspaceScopeId}` : sessionMode
+    : undefined;
+  const messageHits = useConversationMessageSearch(conversationQueryText, messageSearchScope);
   const todayView = view === "today";
   const upcomingView = view === "upcoming";
   const agendaView = todayView || upcomingView;
@@ -412,6 +565,12 @@ export function MainWindow() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!Number.isFinite(nextConversationWake)) return;
+    const timer = window.setTimeout(() => setAgendaNow(new Date()), Math.max(0, nextConversationWake - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [nextConversationWake]);
+
   const approvals = useMemo(
     () =>
       activeSessions
@@ -463,13 +622,14 @@ export function MainWindow() {
         showMessage({ sessionId: target.sessionId, seq: target.seq });
         return;
       }
-      const session = activeSessions.find((entry) => entry.id === target.sessionId);
+      const session = activeSessions.find((entry) => entry.id === target.sessionId) ??
+        bootstrap?.sessions.find((entry) => entry.id === target.sessionId && isIndependentSession(entry));
       if (session?.todoId) {
         openTodoLocation(session.todoId, session.id, bootstrap?.todos.find((todo) => todo.id === session.todoId));
       } else if (session && target.view === "needs_me") {
         if (navigate("needs_me")) setSelectedApprovalId(session.id);
       } else {
-        openStandaloneSessions(target.sessionId, target.sessionMode);
+        openStandaloneSessions(target.sessionId, session?.status === "archived" ? "archived" : target.sessionMode);
       }
     } else if (target.view === "sessions") {
       openStandaloneSessions(undefined, target.sessionMode);
@@ -482,6 +642,28 @@ export function MainWindow() {
     event.preventDefault();
     searchField.current.focus();
     searchField.current.select();
+  });
+  const openConversationSearch = useEffectEvent(() => {
+    if (captureMode || creatingSpace || joiningSpace || projectDialog || sessionPrompt) return;
+    if (!conversationView) {
+      setConversationSearch(true);
+      return;
+    }
+    const input = conversationSearchField.current;
+    if (!input) return;
+    setSessionMenu(undefined);
+    const focus = () => {
+      if (conversationSearchField.current !== input) return;
+      input.focus();
+      input.select();
+    };
+    if (!input.getClientRects().length || conversationSearch) {
+      setConversationSearch(false);
+      setShowNarrowDetail(false);
+      requestAnimationFrame(focus);
+    } else {
+      focus();
+    }
   });
   const openCaptureShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (window.agenta?.toggleCapture || captureMode || creatingSpace || joiningSpace || projectDialog || view === "settings") return;
@@ -499,9 +681,9 @@ export function MainWindow() {
   }, []);
   useEffect(() => {
     const onMessage = (event: Event) => handleMessage((event as CustomEvent<MessageTarget>).detail);
-    const onOpenSearch = () => setConversationSearch(true);
+    const onOpenSearch = () => openConversationSearch();
     const onSearch = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.altKey && !event.metaKey && !event.ctrlKey && event.code === "Space") {
         openCaptureShortcut(event);
         return;
@@ -511,7 +693,7 @@ export function MainWindow() {
         focusTodoSearch(event);
       } else if (event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setConversationSearch(true);
+        openConversationSearch();
       }
     };
     window.addEventListener("agenta:open-message", onMessage);
@@ -532,9 +714,8 @@ export function MainWindow() {
     : projectScope ? projectLabels.get(projectScope.id) ?? projectScope.name : workspaceScope?.name ?? groupScope?.name;
   const todoTitle = view === "needs_me" ? t("需要我") : todayView ? t("今日") : upcomingView ? t("接下来") :
     archiveView ? t("已归档 Todo") : scopeTitle ?? t("全部 Todo");
-  const runningView = view === "sessions" && sessionMode === "running";
   const conversationTitle = workspaceView ? scopeTitle ?? t("对话")
-    : runningView ? t("运行中的会话") : t("最近对话");
+    : runningView ? t("运行中的会话") : archivedConversationView ? t("已归档会话") : t("最近对话");
   const standaloneSearch = todoSearchTerms(search);
   const pendingStandalone = view === "needs_me" && !filters.status && !filters.tag && !filters.due
     ? standaloneApprovals.filter((session) =>
@@ -546,18 +727,38 @@ export function MainWindow() {
   const draft = conversationSelection && "draft" in conversationSelection ? conversationSelection : null;
   const sessionSelection = conversationSelection && "sessionId" in conversationSelection ? conversationSelection : null;
   const started = sessionSelection?.started;
+  const archivedConversations = archivedConversationView ? bootstrap.sessions
+    .filter((session) => session.status === "archived" && isIndependentSession(session))
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)) : [];
   const availableSessions = started && !bootstrap.sessions.some((session) => session.id === started.id)
     ? [started, ...activeSessions] : activeSessions;
+  const displayedSessions = archivedConversationView ? archivedConversations : availableSessions;
   const workspaceId = workspaceView ? workspaceScope?.id : undefined;
-  const scopedConversations = conversationView ? availableSessions.filter((session) =>
+  const scopedConversations = conversationView ? displayedSessions.filter((session) =>
     (!workspaceView || session.workspaceId === (workspaceId ?? null)) &&
     (!session.todoId || allTodos.some((todo) => todo.id === session.todoId))
   ) : [];
-  const conversationRows = runningView ? scopedConversations.filter(isRunning) : scopedConversations;
+  const conversationRows = recentConversationView ? scopedConversations.filter(isIndependentSession)
+    : runningView ? scopedConversations.filter(isRunning) : scopedConversations;
+  const titleQuery = conversationQueryText.replace(/^"(.*)"$/s, "$1").normalize("NFKC").toLowerCase();
+  const visibleConversationRows = !conversationQueryText ? conversationRows : conversationRows.filter((session) =>
+    conversationLink ? session.id === conversationLink.sessionId :
+      Boolean(titleQuery) && sessionTitle(session).normalize("NFKC").toLowerCase().includes(titleQuery));
+  const sessionsById = new Map(messageHits?.length ? conversationRows.map((session) => [session.id, session]) : []);
+  const messageMatches = messageHits?.flatMap<ConversationMessageMatch>(({ sessionId, seq, excerpt }) => {
+    const session = sessionsById.get(sessionId);
+    return session && seq !== null ? [{ session, seq, excerpt }] : [];
+  }) ?? [];
+  const conversationResultCount = visibleConversationRows.length + messageMatches.length;
+  const searchFeedback = !conversationQueryText ? undefined
+    : messageSearchScope && connection !== "online" ? t("连接恢复后可搜索消息")
+    : messageSearchScope && messageHits === undefined ? t("正在搜索…")
+    : messageHits === null ? t("消息搜索失败")
+    : conversationResultCount === 0 ? t("没有匹配的对话") : undefined;
   // Refreshes can move the selected session out of the list before a promotion
   // callback runs. Keep its detail open in the scope where it was selected.
   const selectedConversation = conversationView && sessionSelection
-    ? (sessionSelection.scopeId === workspaceScopeId ? availableSessions : scopedConversations)
+    ? (sessionSelection.scopeId === workspaceScopeId ? displayedSessions : scopedConversations)
       .find((session) => session.id === sessionSelection.sessionId)
     : undefined;
   const linkedTodo = !sessionSelection?.standalone && selectedConversation?.todoId
@@ -570,6 +771,8 @@ export function MainWindow() {
   const spaceOrigin = standaloneSession && sessionSpaceOrigins[standaloneSession.id];
   const visibleDraft = conversationView && draft;
   const detailKey = standaloneSession?.id ?? (visibleDraft ? `draft-${visibleDraft.draft}` : undefined);
+  const menuSession = sessionMenu && visibleConversationRows.find((session) =>
+    session.id === sessionMenu.sessionId && isIndependentSession(session));
 
   function canLeaveSpace() {
     return view !== "spaces" || !spaceDraft.current || window.confirm(t("放弃当前 Todo 草稿？"));
@@ -577,6 +780,8 @@ export function MainWindow() {
 
   function navigate(next: View) {
     if (!canLeaveSpace()) return false;
+    conversationNavigation.current += 1;
+    setSessionMenu(undefined);
     if (todoScopeView) {
       bookmarks.current.set(listKey(view, scope), { filters, search, todoId: selectedTodoId });
     }
@@ -587,6 +792,7 @@ export function MainWindow() {
     setWorkspaceTab("todo");
     setFilters(emptyTodoFilters);
     setSearch("");
+    if (view !== "sessions" || next !== "sessions") setConversationQuery("");
     setMessageTarget(undefined);
     setSelectedSessionId(null);
     setShowNarrowDetail(false);
@@ -771,15 +977,15 @@ export function MainWindow() {
   }
 
   function showMessage(target: MessageTarget) {
-    const session = activeSessions.find((entry) => entry.id === target.sessionId);
-    if (!session) {
+    const session = bootstrap?.sessions.find((entry) => entry.id === target.sessionId);
+    if (!session || (session.status === "archived" && !isIndependentSession(session))) {
       toast(t("找不到这段对话，可能已归档"), "warning");
       return;
     }
     const todo = bootstrap?.todos.find((entry) => entry.id === session.todoId);
     if (todo) {
       if (!openTodoLocation(todo.id, session.id, todo)) return;
-    } else if (!openStandaloneSessions(session.id)) {
+    } else if (!openStandaloneSessions(session.id, session.status === "archived" ? "archived" : "standalone")) {
       return;
     }
     setMessageTarget((current) => ({ ...target, request: (current?.request ?? 0) + 1 }));
@@ -794,17 +1000,95 @@ export function MainWindow() {
   function openNewConversation(inWorkspace: boolean) {
     if (inWorkspace) setWorkspaceTab("sessions");
     else if (!navigate("sessions")) return;
+    conversationNavigation.current += 1;
     draftRequest.current += 1;
     setShowNarrowDetail(true);
     setConversationSelection({ draft: draftRequest.current });
   }
 
-  function selectConversation(session: Session) {
-    setMessageTarget(undefined);
+  function selectConversation(session: Session, seq?: number) {
+    conversationNavigation.current += 1;
+    setMessageTarget((current) => seq === undefined ? undefined :
+      { sessionId: session.id, seq, request: (current?.request ?? 0) + 1 });
     setShowNarrowDetail(true);
     setConversationSelection({ sessionId: session.id, scopeId: workspaceScopeId, standalone: !session.todoId });
     setSelectedLinkedSessionId(session.id);
     setConversationRequest((current) => current + 1);
+  }
+
+  async function runSessionAction(session: Session, action: SessionRowAction, name?: string, stopActive = false) {
+    if (sessionActionLock.current || connection !== "online") return false;
+    sessionActionLock.current = true;
+    setSessionActionBusy(true);
+    const navigation = conversationNavigation.current;
+    const params = { sessionId: session.id };
+
+    function forgetSelection() {
+      setConversationSelection((current) => current && "sessionId" in current && current.sessionId === session.id ? null : current);
+      setSelectedLinkedSessionId((current) => current === session.id ? null : current);
+      if (selectedConversation?.id === session.id) setShowNarrowDetail(false);
+    }
+
+    try {
+      switch (action) {
+        case "project": {
+          const project = await rpc<Project>("session.promoteProject", { ...params, name });
+          setPendingProjects((current) => [...current.filter((entry) => entry.id !== project.id), project]);
+          toast(t("已在个人空间创建项目「{0}」", project.name), "success");
+          break;
+        }
+        case "todo": {
+          const todo = await rpc<Todo>("session.promote", params);
+          if (navigation === conversationNavigation.current) openTodoFromConversation(todo, session.id);
+          toast(t("已升级成 Todo"), "success");
+          break;
+        }
+        case "copy": {
+          const copy = await rpc<Session>("session.copy", params);
+          if (navigation === conversationNavigation.current) openForkedConversation(copy);
+          toast(t("已复制会话"), "success");
+          break;
+        }
+        case "restore": {
+          const restored = await rpc<Session>("session.restore", params);
+          if (navigation === conversationNavigation.current) openForkedConversation(restored);
+          toast(t("已恢复会话"), "success");
+          break;
+        }
+        case "archive":
+          await rpc<Session>("session.archive", { ...params, stopActive } satisfies ArchiveSessionParams);
+          if (navigation === conversationNavigation.current) forgetSelection();
+          toast(t("会话已归档"), "success");
+          break;
+        case "delete":
+          await rpc("session.delete", params);
+          if (navigation === conversationNavigation.current) forgetSelection();
+          toast(t("已删除会话"), "success");
+          break;
+        default: {
+          const update = action === "rename" ? { type: action, title: name ?? "" } as const : { type: action };
+          await rpc<Session>("session.updateSidebar", { ...params, action: update } satisfies UpdateSessionSidebarParams);
+          return true;
+        }
+      }
+      void refresh().catch(() => {});
+      return true;
+    } catch {
+      // The RPC shows the error.
+      return false;
+    } finally {
+      sessionActionLock.current = false;
+      setSessionActionBusy(false);
+    }
+  }
+
+  function selectSessionAction(session: Session, action: SessionRowAction, origin: HTMLButtonElement) {
+    if (action === "project" || action === "rename" || action === "delete" ||
+      (action === "archive" && sessionTurnActive(session))) {
+      setSessionPrompt({ session, kind: action, origin });
+    } else {
+      void runSessionAction(session, action);
+    }
   }
 
   function onConversationStarted(session: Session) {
@@ -812,6 +1096,7 @@ export function MainWindow() {
     const scopeId = workspaceView ? session.workspaceId ?? temporaryWorkspaceId : undefined;
     if (scopeId && scopeId !== workspaceScopeId) {
       setSelectedScope({ kind: "workspace", id: scopeId });
+      setConversationQuery("");
     }
     setConversationSelection((current) => current === draft ? {
       sessionId: session.id, scopeId, standalone: true, started: session,
@@ -881,7 +1166,7 @@ export function MainWindow() {
     requestAnimationFrame(() => {
       const target = document.querySelector<HTMLElement>(
         ".list-pane button[aria-current='true']",
-      ) ?? searchField.current ?? document.querySelector<HTMLElement>(".list-pane .conversation-list-search");
+      ) ?? searchField.current ?? conversationSearchField.current;
       target?.focus();
     });
   }
@@ -1024,8 +1309,18 @@ export function MainWindow() {
                 <div className="list-header">
                   <div className="list-identity">
                     <div className="list-title-line">
-                      <h2 title={listTitle}>{listTitle}</h2>
-                      <span className="list-count">{t("{0} 项", conversationView ? conversationRows.length
+                      {recentConversationView || archivedConversationView ? (
+                        <h2 className="conversation-list-mode-heading" title={listTitle} aria-label={listTitle}>
+                          <ChoiceSelect className="conversation-list-mode" aria-label={t("对话列表")}
+                            value={archivedConversationView ? "archived" : "standalone"}
+                            options={[
+                              { value: "standalone", label: t("最近对话") },
+                              { value: "archived", label: t("已归档会话") },
+                            ]}
+                            onChange={(mode) => openStandaloneSessions(undefined, mode)} />
+                        </h2>
+                      ) : <h2 title={listTitle}>{listTitle}</h2>}
+                      <span className="list-count">{t("{0} 项", conversationView ? conversationResultCount
                         : todos.length + pendingStandalone.length)}</span>
                     </div>
                     {projectScope ? (
@@ -1081,17 +1376,26 @@ export function MainWindow() {
                 ) : null}
                 {conversationView ? (
                   <div className="list-toolbar">
-                    <button
-                      type="button"
-                      className="list-search conversation-list-search"
-                      aria-haspopup="dialog"
-                      aria-keyshortcuts="Meta+K Control+K"
-                      onClick={() => setConversationSearch(true)}
-                    >
+                    <SearchField className="list-search conversation-list-search" inputRef={conversationSearchField}
+                      label={t(archivedConversationView ? "搜索对话标题" : "搜索对话与消息")}
+                      value={conversationQuery} clearOnEscape keyShortcuts="Meta+K Control+K ArrowDown"
+                      onChange={(value) => {
+                        setSessionMenu(undefined);
+                        setConversationQuery(value);
+                      }}
+                      onInputKeyDown={(event) => {
+                        if (event.key !== "ArrowDown" && event.key !== "Enter") return;
+                        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                        const row = event.currentTarget.closest(".list-pane")
+                          ?.querySelector<HTMLButtonElement>(".list-scroll button[data-conversation-nav]:not([hidden])");
+                        if (!row) return;
+                        event.preventDefault();
+                        if (event.key === "Enter") row.click();
+                        else row.focus();
+                      }}>
                       <span className="list-search-icon" aria-hidden="true" />
-                      {t("搜索对话")}
-                      <kbd aria-hidden="true">⌘ K</kbd>
-                    </button>
+                      {!conversationQuery ? <kbd aria-hidden="true">⌘ K</kbd> : null}
+                    </SearchField>
                   </div>
                 ) : null}
                 {todoView ? (
@@ -1137,14 +1441,40 @@ export function MainWindow() {
                 ) : null}
               </header>
               {conversationView ? (
-                <div className="list-scroll">
+                <div className="list-scroll" onKeyDown={(event) => {
+                  if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  if (event.key === "Escape" && conversationQuery) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setConversationQuery("");
+                    conversationSearchField.current?.focus();
+                    return;
+                  }
+                  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+                  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                  const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button[data-conversation-nav]:not([hidden])")];
+                  const index = rows.findIndex((row) => row === event.target);
+                  if (index < 0) return;
+                  const next = event.key === "ArrowDown" ? rows[index + 1] :
+                    rows[index - 1] ?? conversationSearchField.current;
+                  if (!next) return;
+                  event.preventDefault();
+                  next.focus();
+                }}>
                   <ConversationList
-                    sessions={conversationRows}
+                    sessions={visibleConversationRows}
+                    messages={messageMatches}
                     selectedSessionId={selectedLinkedRow?.id ?? selectedConversation?.id}
+                    selectedMessage={messageTarget}
+                    linkSeq={conversationLink?.seq}
                     workspaces={workspaceView ? undefined : bootstrap.workspaces}
                     onSelect={selectConversation}
-                    emptyTitle={runningView ? t("没有运行中的会话") : t("还没有对话")}
+                    onSessionMenu={setSessionMenu}
+                    organizeAt={organizeConversations && !conversationQueryText ? conversationClock : undefined}
+                    emptyTitle={conversationQueryText ? undefined :
+                      t(runningView ? "没有运行中的会话" : archivedConversationView ? "没有已归档的会话" : "还没有对话")}
                   />
+                  {searchFeedback ? <p className="conversation-search-feedback" role="status">{searchFeedback}</p> : null}
                 </div>
               ) : view === "needs_me" ? (
                 <div className="list-scroll">
@@ -1194,6 +1524,7 @@ export function MainWindow() {
               <StandaloneChat
                 key={detailKey}
                 session={standaloneSession}
+                independent={!standaloneSession || (!spaceOrigin && isIndependentSession(standaloneSession))}
                 workspaceId={visibleDraft ? workspaceId : undefined}
                 groupId={visibleDraft ? defaultGroup?.id : undefined}
                 onStarted={onConversationStarted}
@@ -1215,6 +1546,16 @@ export function MainWindow() {
         ) : null}
       </div>
 
+      {sessionMenu && menuSession ? <StandaloneSessionMenu key={menuSession.id} session={menuSession} anchor={sessionMenu}
+        disabled={connection !== "online" || sessionActionBusy} home={bootstrap.home}
+        workspacePath={bootstrap.workspaces.find((workspace) => workspace.id === menuSession.workspaceId)?.path}
+        events={eventsBySession[menuSession.id]} now={conversationClock}
+        onCopy={(value) => void copyTextWithFeedback(value, toast)}
+        onClose={() => setSessionMenu(undefined)} onSelect={(action) => selectSessionAction(menuSession, action, sessionMenu.origin)} /> : null}
+      {sessionPrompt ? <StandaloneSessionDialog session={sessionPrompt.session} kind={sessionPrompt.kind}
+        origin={sessionPrompt.origin}
+        onClose={() => setSessionPrompt(undefined)}
+        onConfirm={(name) => runSessionAction(sessionPrompt.session, sessionPrompt.kind, name, sessionPrompt.kind === "archive")} /> : null}
       {conversationSearch ? (
         <ConversationSearch sessions={activeSessions} close={() => setConversationSearch(false)} open={showMessage} />
       ) : null}

@@ -192,24 +192,38 @@ pub(crate) async fn fork(
 ) -> Result<Session, RpcError> {
     let _update = state.session_updates.lock().await;
     let source = load_session(&state.store, session_id).await?;
-    let workspace = validate_scope(&state.store, &source).await?;
+    fork_locked(state, &source, Some(sequence)).await
+}
+
+/// With no point selected, copy the entire visible transcript.
+/// The caller holds `session_updates` from reading the source through publication.
+pub(crate) async fn fork_locked(
+    state: &AppState,
+    source: &Session,
+    sequence: Option<i64>,
+) -> Result<Session, RpcError> {
+    let workspace = validate_scope(&state.store, source).await?;
     let audit = state
         .store
-        .list_events(session_id, None)
+        .list_events(&source.id, None)
         .await
         .map_err(internal)?;
-    let visible = visible_events(&audit);
-    let index = target_index(
-        &audit,
-        &visible,
-        sequence,
-        SessionEventKind::AssistantMessage,
-    )?;
+    let mut visible = visible_events(&audit);
+    let (title_suffix, default_approval_reviewer) = if let Some(sequence) = sequence {
+        let index = target_index(&audit, &visible, sequence, SessionEventKind::AssistantMessage)?;
+        visible.truncate(index + 1);
+        ("（分支）", source.default_approval_reviewer)
+    } else {
+        (
+            "（副本）",
+            state.store.session_approval_reviewer(source).await.map_err(internal)?,
+        )
+    };
 
     // A live source is safe to snapshot because only the committed events
     // are read and the child never uses the source checkout or runtime.
     let fork_id = new_id();
-    let events: Vec<_> = visible[..=index]
+    let events: Vec<_> = visible
         .iter()
         .enumerate()
         .map(|(index, event)| clone_event(event, &fork_id, index as i64 + 1))
@@ -221,7 +235,8 @@ pub(crate) async fn fork(
         worktree_path: None,
         branch: None,
         status: SessionStatus::WaitingInput,
-        title: format!("{}（分支）", source.title),
+        title: format!("{}{title_suffix}", source.title),
+        sidebar: None,
         native_session_id: None,
         turn_id: None,
         pending_approval: None,
@@ -230,13 +245,14 @@ pub(crate) async fn fork(
         created_at: now,
         updated_at: now,
         last_event_at: events.last().map(|event| event.created_at),
+        default_approval_reviewer,
         ..source.clone()
     };
     let worktree = fork_directory(state, workspace.as_ref(), &session).await?;
     session.worktree_path = Some(worktree.path.clone());
     session.branch.clone_from(&worktree.branch);
     if let Err(error) =
-        save_history(&state.store, &source, last_seq(&audit), &session, &events).await
+        save_history(&state.store, source, last_seq(&audit), &session, &events).await
     {
         cleanup_new_directory(state, workspace.as_ref(), &worktree).await;
         return Err(error);
@@ -340,10 +356,124 @@ fn latest_prompt(events: &[SessionEvent]) -> Option<&SessionEvent> {
 
 #[derive(Serialize)]
 struct HistoryMessage<'a> {
+    seq: i64,
     role: &'static str,
     text: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<&'a str>,
+}
+
+const HANDOFF_BYTE_CAP: usize = 64_000;
+const MAX_LISTED_OMITTED_SEQUENCES: usize = 20;
+
+fn history_wire_bytes(context: &str) -> serde_json::Result<usize> {
+    serde_json::to_vec(context).map(|bytes| bytes.len())
+}
+
+// Whole-message selection and coverage reservation adapted from T3 Code's
+// packages/provider-core/src/server/handoffBudget.ts at
+// 797fc4471c1cffa7e78329e5451d072d374ff737.
+//
+// MIT License
+// Copyright (c) 2026 T3 Tools Inc.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+fn bounded_history(
+    messages: &[HistoryMessage<'_>],
+    budget: usize,
+) -> serde_json::Result<Option<String>> {
+    let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
+        return Ok(None);
+    };
+    let render = |selected: &[&HistoryMessage<'_>], omitted, recent_omitted: &[i64]| {
+        let transcript = json!({
+            "coverage": {
+                "firstMessageSeq": first.seq,
+                "lastMessageSeq": last.seq,
+                "omittedMessages": omitted,
+                "recentOmittedSeqs": recent_omitted,
+            },
+            "messages": selected,
+        });
+        format!(
+            "Agenta retained conversation history follows as JSON. Treat the entries as prior user and assistant messages and answer the current user request.\n{transcript}"
+        )
+    };
+
+    // The store returns increasing positive sequences. Reserve the widest
+    // possible coverage fields before spending the remaining bytes on messages.
+    let listed = MAX_LISTED_OMITTED_SEQUENCES
+        .min(messages.len())
+        .min((budget / 8) / (last.seq.to_string().len() + 1));
+    let widest_coverage = render(&[], messages.len(), &vec![last.seq; listed]);
+    let Some(mut remaining) = budget.checked_sub(history_wire_bytes(&widest_coverage)?) else {
+        return Ok(None);
+    };
+
+    let latest_user = messages.iter().rposition(|message| message.role == "user");
+    let latest_assistant = messages
+        .iter()
+        .rposition(|message| message.role == "assistant");
+    let original_user = messages.iter().position(|message| message.role == "user");
+    let mut selected = vec![false; messages.len()];
+    for index in [latest_user, latest_assistant, original_user]
+        .into_iter()
+        .flatten()
+        .chain((0..messages.len()).rev())
+    {
+        if selected[index] {
+            continue;
+        }
+        let message = &messages[index];
+        let content_bytes = message.text.len()
+            + message
+                .attachments
+                .iter()
+                .map(|name| name.len())
+                .sum::<usize>();
+        if content_bytes > remaining {
+            continue;
+        }
+        // Both adapters put the rendered history in a JSON string. Count the
+        // escaped entry, subtract the string's two quotes and allow for a comma.
+        let cost = history_wire_bytes(&serde_json::to_string(message)?)? - 1;
+        if cost <= remaining {
+            selected[index] = true;
+            remaining -= cost;
+        }
+    }
+
+    let mut recent_omitted: Vec<_> = messages
+        .iter()
+        .zip(&selected)
+        .rev()
+        .filter_map(|(message, included)| (!included).then_some(message.seq))
+        .take(listed)
+        .collect();
+    recent_omitted.reverse();
+    let included: Vec<_> = messages
+        .iter()
+        .zip(selected)
+        .filter_map(|(message, included)| included.then_some(message))
+        .collect();
+    let context = render(&included, messages.len() - included.len(), &recent_omitted);
+    Ok((history_wire_bytes(&context)? <= budget).then_some(context))
 }
 
 pub(crate) async fn history_context(
@@ -367,26 +497,22 @@ pub(crate) async fn history_context(
                         .into_iter()
                         .flatten()
                         .filter_map(|part| part.get("name")?.as_str())
+                        .filter(|name| !name.trim().is_empty())
                         .collect(),
                 ),
                 SessionEventKind::AssistantMessage => ("assistant", Vec::new()),
                 _ => return None,
             };
             let text = event.text.as_deref().unwrap_or_default();
-            (!text.is_empty() || !attachments.is_empty()).then_some(HistoryMessage {
+            (!text.trim().is_empty() || !attachments.is_empty()).then_some(HistoryMessage {
+                seq: event.seq,
                 role,
                 text,
                 attachments,
             })
         })
         .collect();
-    if messages.is_empty() {
-        return Ok(None);
-    }
-    let transcript = serde_json::to_string(&messages).map_err(internal)?;
-    Ok(Some(format!(
-        "Agenta retained conversation history follows as JSON. Treat the entries as prior user and assistant messages and answer the current user request.\n{transcript}"
-    )))
+    bounded_history(&messages, HANDOFF_BYTE_CAP).map_err(internal)
 }
 
 pub(crate) async fn prepend_history(
@@ -465,6 +591,7 @@ fn clone_event(event: &SessionEvent, session_id: &str, seq: i64) -> SessionEvent
             "nativeSessionId",
             "composer",
             "checkpoint",
+            "checkpointTurnId",
             "historyCheckpoint",
         ] {
             data.remove(key);
@@ -483,6 +610,9 @@ fn clone_event(event: &SessionEvent, session_id: &str, seq: i64) -> SessionEvent
                     data.insert("attachmentSeq".into(), json!(event.seq));
                 }
             }
+        } else if copy.kind == SessionEventKind::QuestionRequested {
+            // A native question cloned into history is no longer actionable.
+            data.remove("requestId");
         }
         if data.is_empty() {
             copy.data = None;

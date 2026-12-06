@@ -1,0 +1,112 @@
+.standalone-session-heading {
+  padding-block: 12px 8px;
+  border-block-end: 0;
+}
+
+.standalone-session-heading .todo-heading {
+  margin-block: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detail-body[data-standalone-draft] {
+  justify-content: safe center;
+  overflow: auto;
+  padding-block: 24px;
+}
+
+[data-standalone-draft] > .todo-empty-conversation,
+[data-standalone-draft] > .composer-shell {
+  flex: none;
+  width: min(100%, 760px);
+  margin: 0 auto;
+}
+
+[data-standalone-draft] > .todo-empty-conversation h2 { margin: 0 0 8px; }
+
+.standalone-directory.choice-select { max-inline-size: min(24ch, 100%); }
+
+.list-title-line > .conversation-list-mode-heading {
+  min-inline-size: 0;
+  overflow: visible;
+}
+
+.conversation-list-mode.choice-select {
+  field-sizing: content;
+  inline-size: auto;
+  max-inline-size: 100%;
+  min-block-size: var(--list-control-height);
+  padding: 0 3px 0 0;
+  border-color: transparent;
+  background: transparent;
+  font: inherit;
+}
+
+.conversation-list-search:has(.search-clear) input { padding-inline-end: 20px; }
+
+.conversation-list-search kbd { order: 1; }
+
+.conversation-search-excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 0.88rem;
+  line-height: 1.35;
+}
+
+.conversation-search-feedback {
+  margin: 10px var(--list-gutter);
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+.conversation-row-menu {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.conversation-row-menu .side-context-menu {
+  min-width: 150px;
+  max-width: calc(100vw - 12px);
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  pointer-events: auto;
+}
+
+.conversation-row-menu .side-context-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  white-space: nowrap;
+}
+
+.conversation-row-menu button[data-destructive] { color: var(--red); }
+.conversation-row-menu button:disabled { opacity: 0.5; background: transparent; }
+
+.conversation-row-menu button[data-separator] {
+  position: relative;
+  margin-block-start: 7px;
+}
+
+.conversation-row-menu button[data-separator]::before {
+  position: absolute;
+  inset: -4px 3px auto;
+  border-top: 1px solid var(--border);
+  content: "";
+}
+
+.standalone-archive-message {
+  flex: none;
+  margin: 0;
+  padding-block: 6px;
+  color: var(--muted);
+}

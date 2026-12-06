@@ -206,6 +206,11 @@ impl RuntimeEvents {
         !a.retired && a.approval
     }
 
+    pub(crate) fn awaits_user_input(&self) -> bool {
+        let a = self.activity.lock().unwrap();
+        !a.retired && (a.approval || a.questions != 0)
+    }
+
     /// The actor owns provider state and makes the final decision. If the
     /// watchdog has stopped waiting, leave the process available.
     pub(crate) fn hibernate(&self, reply: oneshot::Sender<()>) -> bool {

@@ -19,6 +19,7 @@ mod spaces;
 mod todo_copies;
 mod scheduler;
 mod space_worker;
+mod standalone_session;
 mod state;
 mod watchdog;
 mod weekly;

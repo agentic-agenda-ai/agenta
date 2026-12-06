@@ -14,6 +14,7 @@ mod queue;
 mod reviewer;
 mod router;
 mod spaces;
+mod standalone_session;
 mod todo;
 mod watchdog;
 mod weekly;

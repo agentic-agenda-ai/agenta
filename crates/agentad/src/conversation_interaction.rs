@@ -34,13 +34,21 @@ pub(crate) async fn configure_permissions(
     state: &AppState,
     session_id: &str,
     mode: String,
-) -> Result<(), RpcError> {
+) -> Result<Session, RpcError> {
     let mode = mode.trim().to_owned();
     if mode.is_empty() {
         return Err(rpc_error(-32602, "请选择权限模式"));
     }
     let _update = state.session_updates.lock().await;
     let mut session = open_session(state, session_id).await?;
+    let preset = agenta_runtime::codex::parse_permission_preset(&mode);
+    if preset.is_some()
+        && (session.runtime != RuntimeKind::Codex
+            || session.todo_id.is_some()
+            || crate::space_worker::is_shared_session(session_id))
+    {
+        return Err(rpc_error(-32009, "权限配置仅适用于独立 Codex 对话"));
+    }
     if let (Some(group_id), Some(workspace_id)) = (&session.group_id, &session.workspace_id) {
         let group = state
             .store
@@ -61,6 +69,13 @@ pub(crate) async fn configure_permissions(
             .configure_permissions(session_id, mode.clone())
             .await
             .map_err(|error| rpc_error(-32009, error))?;
+    } else if let Some(preset) = preset {
+        let available = crate::conversation_provider::codex_permission_presets(
+            state, Some(&session), Default::default(),
+        ).await?;
+        if !available.contains(&preset) {
+            return Err(rpc_error(-32009, "当前 Codex 会话不支持此权限配置"));
+        }
     } else {
         if session.runtime != RuntimeKind::Codex {
             return Err(rpc_error(-32009, "当前运行时不支持切换审批方式"));
@@ -99,15 +114,20 @@ pub(crate) async fn configure_permissions(
     }
 
     let options = session.codex_options.get_or_insert_with(Default::default);
-    options.permission_mode = Some(mode);
+    if let Some(preset) = preset {
+        options.permission_preset = Some(preset);
+        options.permission_mode = Some(preset.approval_policy().into());
+    } else {
+        options.permission_mode = Some(mode);
+    }
     session.updated_at = Utc::now();
     state
         .store
         .save_session(&session)
         .await
         .map_err(|error| rpc_error(-32000, error))?;
-    state.broadcast(ServerEvent::SessionUpserted { session });
-    Ok(())
+    state.broadcast(ServerEvent::SessionUpserted { session: session.clone() });
+    Ok(session)
 }
 
 async fn open_session(state: &AppState, session_id: &str) -> Result<Session, RpcError> {
@@ -194,6 +214,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            sidebar: None,
             default_approval_reviewer: Default::default(),
         };
         state.store.save_session(&session).await.unwrap();

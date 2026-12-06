@@ -79,6 +79,7 @@ async fn fixture() -> (AppState, Session) {
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        sidebar: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
@@ -124,6 +125,152 @@ async fn attached_prompt(state: &AppState, id: &str, text: &str) -> SessionEvent
 
 fn sequences(events: &[&SessionEvent]) -> Vec<i64> {
     events.iter().map(|event| event.seq).collect()
+}
+
+fn handoff_payload(context: &str) -> Value {
+    serde_json::from_str(context.split_once('\n').unwrap().1).unwrap()
+}
+
+#[test]
+fn bounded_history_prioritizes_original_and_recent_messages_by_wire_bytes() {
+    let budget = 1_024;
+    let medium = "x".repeat(330);
+    let escaping = "\0\\\"界🧪\n".repeat(36);
+    let original = "Original request\n\n  Keep the formatting.\n";
+    let messages = [
+        (101, "user", original),
+        (102, "assistant", medium.as_str()),
+        (103, "assistant", escaping.as_str()),
+        (104, "assistant", medium.as_str()),
+        (105, "user", "Latest request"),
+        (106, "assistant", "Latest outcome"),
+    ]
+    .map(|(seq, role, text)| HistoryMessage {
+        seq,
+        role,
+        text,
+        attachments: Vec::new(),
+    });
+
+    let oversized = bounded_history(&messages[2..3], 4_096).unwrap().unwrap();
+    assert!(oversized.len() < budget);
+    assert!(serde_json::to_vec(&oversized).unwrap().len() > budget);
+    let all_omitted = bounded_history(&messages[2..3], budget).unwrap().unwrap();
+    assert_eq!(handoff_payload(&all_omitted)["messages"], json!([]));
+    assert_eq!(
+        handoff_payload(&all_omitted)["coverage"]["omittedMessages"],
+        1
+    );
+
+    let context = bounded_history(&messages, budget).unwrap().unwrap();
+    assert!(serde_json::to_vec(&context).unwrap().len() <= budget);
+    assert_eq!(
+        handoff_payload(&context),
+        json!({
+            "coverage": {
+                "firstMessageSeq": 101,
+                "lastMessageSeq": 106,
+                "omittedMessages": 2,
+                "recentOmittedSeqs": [102, 103],
+            },
+            "messages": [
+                {"seq": 101, "role": "user", "text": original},
+                {"seq": 104, "role": "assistant", "text": medium},
+                {"seq": 105, "role": "user", "text": "Latest request"},
+                {"seq": 106, "role": "assistant", "text": "Latest outcome"},
+            ],
+        })
+    );
+}
+
+#[test]
+fn bounded_history_lists_only_the_latest_omitted_sequences() {
+    let oversized = "x".repeat(HANDOFF_BYTE_CAP);
+    let messages: Vec<_> = (975..=1_000)
+        .map(|seq| HistoryMessage {
+            seq,
+            role: "assistant",
+            text: &oversized,
+            attachments: Vec::new(),
+        })
+        .collect();
+    let context = bounded_history(&messages, HANDOFF_BYTE_CAP)
+        .unwrap()
+        .unwrap();
+    let coverage = &handoff_payload(&context)["coverage"];
+    assert_eq!(coverage["omittedMessages"], 26);
+    assert_eq!(
+        coverage["recentOmittedSeqs"],
+        json!((981..=1_000).collect::<Vec<_>>())
+    );
+}
+
+#[tokio::test]
+async fn history_context_uses_only_saved_message_fields_and_skips_native_codex() {
+    use SessionEventKind::{
+        AssistantDelta, AssistantMessage, Reasoning, ToolCompleted, UserMessage,
+    };
+
+    let (state, mut session) = fixture().await;
+    session.runtime = RuntimeKind::Codex;
+    append(&state, &session.id, UserMessage, " \n").await;
+    append(&state, &session.id, AssistantMessage, "  ").await;
+    append(&state, &session.id, AssistantDelta, "Streaming fragment").await;
+    append(&state, &session.id, Reasoning, "Private reasoning").await;
+    append(&state, &session.id, ToolCompleted, "Private tool output").await;
+    let mut request = SessionEvent::new(&session.id, 0, UserMessage).data(json!({
+        "attachments": [
+            {"name": "evidence.txt", "storageKey": "private-key", "path": "/private/raw.txt", "data": "file contents"},
+            {"name": "  "},
+        ],
+        "queueId": "private-queue-id",
+    }));
+    state.store.append_event(&mut request).await.unwrap();
+    let oversized = "\0\\\"界🧪\n".repeat(3_000);
+    let omitted = append(&state, &session.id, AssistantMessage, &oversized).await;
+    let reply = append(&state, &session.id, AssistantMessage, "Saved outcome").await;
+
+    let mut agent = state
+        .store
+        .get_agent(&session.agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    agent.system_prompt = "Original Codex instructions".into();
+    prepend_history(&state.store, &session, &mut agent)
+        .await
+        .unwrap();
+    assert_eq!(agent.system_prompt, "Original Codex instructions");
+
+    session.native_session_id = None;
+    let context = history_context(&state.store, &session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(serde_json::to_vec(&context).unwrap().len() <= HANDOFF_BYTE_CAP);
+    assert_eq!(
+        handoff_payload(&context),
+        json!({
+            "coverage": {
+                "firstMessageSeq": request.seq,
+                "lastMessageSeq": reply.seq,
+                "omittedMessages": 1,
+                "recentOmittedSeqs": [omitted.seq],
+            },
+            "messages": [
+                {"seq": request.seq, "role": "user", "text": "", "attachments": ["evidence.txt"]},
+                {"seq": reply.seq, "role": "assistant", "text": "Saved outcome"},
+            ],
+        })
+    );
+    let saved = state
+        .store
+        .get_session_event(&session.id, omitted.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.text.as_deref(), Some(oversized.as_str()));
+    cleanup(state).await;
 }
 
 #[test]

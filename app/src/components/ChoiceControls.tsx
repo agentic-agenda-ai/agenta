@@ -10,6 +10,7 @@ type ControlProps = Pick<AriaAttributes, "aria-label" | "aria-labelledby" | "ari
 type ChoiceOption<Value extends string> = {
   value: Value;
   label: string;
+  summary?: string;
   disabled?: boolean;
 };
 
@@ -41,7 +42,7 @@ export function ChoiceSelect<Value extends string>({
       onChange={(event) => onChange(event.currentTarget.value as Value)}
     >
       <button type="button">
-        <span className="choice-summary">{label}</span>
+        <span className="choice-summary">{selected?.summary ?? label}</span>
       </button>
       {options.length === 0 ? <option value={value}>{t("暂无可选项")}</option> : null}
       {options.map((option) => (

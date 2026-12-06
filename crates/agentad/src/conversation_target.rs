@@ -449,6 +449,7 @@ pub(crate) async fn configure_target(
                 plan_mode,
                 fast,
                 permission_mode,
+                permission_preset: previous_codex.and_then(|options| options.permission_preset),
             });
             session.acp_options = None;
         } else {
@@ -491,6 +492,7 @@ pub(crate) async fn configure_target(
                 "contextUsage": Value::Null,
                 "permissionMode": permission_mode_value,
                 "permissionModes": permission_modes_value,
+                "permissionPresets": Value::Null,
             }
         }));
         state
@@ -507,13 +509,13 @@ pub(crate) async fn configure_target(
             .unwrap_or_default();
         let notice_text = if target_agent.id != previous_agent_id {
             format!(
-                "已切换 Agent 为「{}」（{} · {model_label}{effort_suffix}），下一轮将携完整对话上下文继续。",
+                "已切换 Agent 为「{}」（{} · {model_label}{effort_suffix}）。已保留对话记录。",
                 target_agent.name,
                 target_runtime.display_name(),
             )
         } else {
             format!(
-                "已切换为 {} · {model_label}{effort_suffix}，下一轮将携完整对话上下文继续。",
+                "已切换为 {} · {model_label}{effort_suffix}。已保留对话记录。",
                 target_runtime.display_name(),
             )
         };
@@ -572,6 +574,7 @@ pub(crate) async fn configure_target(
             plan_mode: previous.plan_mode,
             fast: next_fast,
             permission_mode: previous.permission_mode,
+            permission_preset: previous.permission_preset,
         };
         validate_codex_options(state, RuntimeKind::Codex, &session.model, &next_options).await?;
         session.model = target_model;

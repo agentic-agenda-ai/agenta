@@ -31,11 +31,12 @@ const iconSymbols = {
   attachment: "+",
 } satisfies Record<NonNullable<ComposerPaletteItem["icon"]>, string>;
 
-export function ComposerPalette({ anchor, id, title, variant, items, activeIndex, onSelect, onBack, search, emptyLabel, note }: {
+export function ComposerPalette({ anchor, id, title, variant, promptWidth, items, activeIndex, onSelect, onBack, search, emptyLabel, note }: {
   anchor: HTMLElement | null;
   id: string;
   title: string;
   variant?: "models";
+  promptWidth?: boolean;
   items: ComposerPaletteItem[];
   activeIndex: number;
   onSelect: (item: ComposerPaletteItem) => void;
@@ -66,7 +67,7 @@ export function ComposerPalette({ anchor, id, title, variant, items, activeIndex
 
   return (
     <div ref={popover} popover="manual"
-      className={`composer-popover composer-palette${models ? " composer-palette--models" : ""}`}>
+      className={`composer-popover composer-palette${models ? " composer-palette--models" : ""}${promptWidth ? " composer-palette--prompt" : ""}`}>
       <div className="composer-palette__header">
         {onBack ? (
           <button type="button" className="composer-palette__back" aria-label={t("返回")} title={t("返回")}

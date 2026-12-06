@@ -2,4 +2,4 @@
 import type { ArtifactFormat } from "./ArtifactFormat";
 import type { ArtifactSource } from "./ArtifactSource";
 
-export type ConversationArtifact = { source: ArtifactSource, format: ArtifactFormat, path: string, title: string, updatedAt: string, };
+export type ConversationArtifact = { source: ArtifactSource, format: ArtifactFormat, path: string, title: string, updatedAt: string, line?: number, column?: number, };
