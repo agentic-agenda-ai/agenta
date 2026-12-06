@@ -66,6 +66,9 @@
 }
 
 .standalone-directory .choice-option-content > span {
+  min-inline-size: 0;
+  white-space: nowrap;
+  overflow-wrap: normal;
   overflow: hidden;
   text-overflow: ellipsis;
 }
