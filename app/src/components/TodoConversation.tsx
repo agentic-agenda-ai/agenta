@@ -79,7 +79,7 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
     label = recovery?.kind === "restart" ? "守护进程重启，会话已中断"
       : recovery?.kind === "stopped" ? "已停止" : "会话已中断";
   } else if (status === "completed" || lastTurn?.status === "completed" || lastTurn?.status === "end_turn") {
-    label = "本轮已完成";
+    if (!standalone) label = "本轮已完成";
   } else if (status && !(standalone && status === "waiting_input")) {
     label = sessionStatusLabel[status];
   }

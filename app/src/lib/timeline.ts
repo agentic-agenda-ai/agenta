@@ -36,13 +36,17 @@ type FileEntry = TimelineSource & { kind: "file"; changes: FileChange[]; output?
 type PlanStep = { title: string; status: string };
 type PlanEntry = TimelineSource & { kind: "plan"; steps: PlanStep[]; inactive?: boolean };
 type FeedbackEntry = TimelineSource & { kind: "notice" | "error" | "status"; text: string };
+type ApprovalReceipt = TimelineSource & { kind: "approvalReceipt"; text: string; title?: string };
 
 export type TimelineView = "conversation" | "inline" | "execution";
-type ActionEntry = ToolEntry | FileEntry;
+type ActionEntry = ToolEntry | FileEntry | ApprovalReceipt;
 export type ActionGroup = TimelineSource & { kind: "actions"; entries: ActionEntry[] };
 type ReasoningEntry = TimelineSource & { kind: "reasoning"; text: string; status: "running" | "completed" };
-type CompactEntry = TimelineEntry | ActionGroup | ReasoningEntry;
+type InlineEntry = TimelineEntry | ActionGroup | ReasoningEntry;
+type FinishedWork = TimelineSource & { kind: "finishedWork"; elapsed: string; entries: InlineEntry[] };
+export type CompactEntry = InlineEntry | FinishedWork;
 const acpThoughtSource = "agent_thought_chunk";
+const acceptedApprovalDecisions = new Set(["accept", "approved", "acceptForSession", "approved_for_session"]);
 
 export type TimelineEntry =
   | TimelineMessage
@@ -50,6 +54,7 @@ export type TimelineEntry =
   | FileEntry
   | PlanEntry
   | (TimelineSource & { kind: "approval"; request: ApprovalRequest })
+  | ApprovalReceipt
   | FeedbackEntry;
 
 type AssistantItem = {
@@ -182,12 +187,17 @@ export function formatWorkElapsed(startedAt: number, now: number) {
 export function summarizeActions(entries: readonly ActionEntry[]) {
   let commands = 0;
   let searches = 0;
+  let approvals = 0;
   let other = 0;
   const paths = new Set<string>();
   const states = new Set<ToolEntry["status"]>();
   let currentTool: ToolEntry | undefined;
   let lastSearch: ToolEntry | undefined;
   for (const entry of entries) {
+    if (entry.kind === "approvalReceipt") {
+      approvals++;
+      continue;
+    }
     if (entry.status) states.add(entry.status);
     const changes = entry.changes?.filter(({ path }) => path) ?? [];
     for (const { path } of changes) paths.add(path);
@@ -198,7 +208,27 @@ export function summarizeActions(entries: readonly ActionEntry[]) {
       lastSearch = entry;
     } else if (!changes.length) other++;
   }
-  return { commands, files: paths.size, searches, other, states, currentTool, lastSearch };
+  return { commands, files: paths.size, searches, approvals, other, states, currentTool, lastSearch };
+}
+
+export function messageTimeMarkers(timeline: readonly TimelineEntry[]) {
+  const markers = new Set<number>();
+  let laterMinute: number | undefined;
+  for (let index = timeline.length - 1; index >= 0; index--) {
+    const entry = timeline[index];
+    if (!isTimelineMessage(entry)) continue;
+    const minute = Math.floor(Date.parse(entry.at) / 60_000);
+    if (!Number.isFinite(minute)) continue;
+    if (minute !== laterMinute) markers.add(entry.seq);
+    laterMinute = minute;
+  }
+  return markers;
+}
+
+function canFoldWork(row: CompactEntry): row is InlineEntry {
+  return row.kind === "assistant" || row.kind === "reasoning" || row.kind === "plan" ||
+    (row.kind === "actions" && !row.entries.some((entry) => entry.kind !== "approvalReceipt" &&
+      (entry.status === "failed" || entry.status === "interrupted")));
 }
 
 export function compactInlineActivity(
@@ -210,6 +240,7 @@ export function compactInlineActivity(
   let summary: SummarySlot | undefined;
   let thought: ReasoningEntry | undefined;
   let activeTurnId: string | undefined;
+  let turnStart: { event: SessionEvent; firstRow: number } | undefined;
   const thoughtsByItem = new Map<string, ReasoningEntry>();
   const summariesByItem = new Map<string, {
     summary: SummarySlot;
@@ -228,12 +259,48 @@ export function compactInlineActivity(
     summary = undefined;
   }
 
+  function finishTurn(end: SessionEvent) {
+    const start = turnStart;
+    turnStart = undefined;
+    if (!start || end.kind !== "turn_completed" || (end.status !== "completed" && end.status !== "end_turn")) return;
+    const startedAt = Date.parse(start.event.createdAt);
+    const endedAt = Date.parse(end.createdAt);
+    if (!(endedAt - startedAt >= 1000)) return;
+
+    let answer = rows.length - 1;
+    for (; answer >= start.firstRow; answer--) {
+      const row = rows[answer];
+      if (row.kind === "proposedPlan" || (row.kind === "assistant" && row.finalSeq !== undefined)) break;
+    }
+    if (answer < start.firstRow) return;
+    const entries: InlineEntry[] = [];
+    // Keep user messages, failures, and other visible interruptions in their original order.
+    let next = start.firstRow;
+    for (; next < answer; next++) {
+      const row = rows[next];
+      if (!canFoldWork(row)) break;
+      if (row.kind !== "reasoning" || row.text.trim()) entries.push(row);
+    }
+    rows.splice(start.firstRow, next - start.firstRow, {
+      kind: "finishedWork",
+      seq: start.event.seq,
+      at: start.event.createdAt,
+      elapsed: formatWorkElapsed(startedAt, endedAt),
+      entries,
+    });
+  }
+
   for (const event of events) {
-    if (event.kind === "turn_started") activeTurnId = turnIdOf(event);
+    if (event.kind === "turn_started") {
+      activeTurnId = turnIdOf(event);
+      turnStart = { event, firstRow: rows.length };
+    }
     if (event.kind === "turn_completed" && isForAnotherTurn(event, activeTurnId)) continue;
-    if (event.kind === "turn_started" || closesWork(event) ||
-        event.kind === "approval_requested" || event.kind === "question_requested" || event.kind === "question_resolved") {
-      actions = undefined;
+    const end = closesWork(event);
+    const boundary = end || event.kind === "turn_started" || event.kind === "question_requested" || event.kind === "question_resolved";
+    if (end) finishTurn(event);
+    if (boundary) actions = undefined;
+    if (boundary || event.kind === "approval_requested") {
       finishSummary();
       finishThought();
     }
@@ -300,7 +367,7 @@ export function compactInlineActivity(
     const row = timeline[rowIndex];
     if (row?.seq !== event.seq) continue;
     rowIndex++;
-    if (row.kind === "tool" || row.kind === "file") {
+    if (row.kind === "tool" || row.kind === "file" || row.kind === "approvalReceipt") {
       finishThought();
       if (summary) summary.row.status = "completed";
       if (!actions) {
@@ -330,7 +397,7 @@ function toolResult(event: SessionEvent, exitCode: unknown): ToolEntry["status"]
   return "completed";
 }
 
-function approvalResult(decision: string, request: ApprovalRequest | undefined): string {
+function approvalResult(decision: string, optionLabel?: string): string {
   switch (decision) {
     case "acceptForSession":
     case "approved_for_session":
@@ -346,11 +413,8 @@ function approvalResult(decision: string, request: ApprovalRequest | undefined):
     case "cancelled":
     case "abort":
       return t("已取消审批");
-    default: {
-      const option = request?.options?.find((option) => option.id === decision);
-      if (option?.label) return t(option.label);
-      return t("审批已处理");
-    }
+    default:
+      return optionLabel ? t(optionLabel) : t("审批已处理");
   }
 }
 
@@ -588,11 +652,13 @@ export function buildTimeline(
       case "approval_resolved": {
         const decision = String(data.decision ?? event.status ?? "");
         const request = typeof data.approvalId === "string" ? approvals.get(data.approvalId) : undefined;
-        entries.push({
-          kind: "notice",
-          text: approvalResult(decision, request),
-          ...source,
-        });
+        const option = request?.options?.find((option) => option.id === decision);
+        const text = approvalResult(decision, option?.label);
+        if (inline && (acceptedApprovalDecisions.has(decision) || option?.tone === "primary")) {
+          entries.push({ kind: "approvalReceipt", text, title: request?.title, ...source });
+        } else {
+          entries.push({ kind: "notice", text, ...source });
+        }
         break;
       }
       case "status": {

@@ -9,8 +9,9 @@ import { clockTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
 import {
-  buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, isTimelineMessage, sessionWorkProgress,
-  summarizeActions, type ActionGroup, type FileChange, type TimelineEntry, type TimelineMessage, type TimelineView,
+  buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, isTimelineMessage, messageTimeMarkers,
+  sessionWorkProgress, summarizeActions, type ActionGroup, type CompactEntry, type FileChange, type TimelineEntry,
+  type TimelineMessage, type TimelineView,
 } from "../lib/timeline";
 import { useApp } from "../state";
 import { findPendingQuestion } from "./conversation-composer-state";
@@ -116,6 +117,7 @@ function ConversationLog({
     () => view === "inline" ? compactInlineActivity(timeline, events ?? emptyEvents, sessionStatus) : timeline,
     [events, timeline, view, sessionStatus],
   );
+  const visibleTimes = useMemo(() => view === "inline" ? messageTimeMarkers(timeline) : undefined, [timeline, view]);
   const work = useMemo(() => {
     if (!workProgressEnabled || view !== "inline" || connection !== "online") return;
     const history = events ?? emptyEvents;
@@ -158,6 +160,8 @@ function ConversationLog({
       const row = log?.querySelector<HTMLElement>(`[data-message-seq="${anchorSeq}"]`);
       if (!log || !row) return;
       followLatest.current = false;
+      const work = row.closest<HTMLDetailsElement>("details.transcript-finished-work");
+      if (work) work.open = true;
       log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top - 10;
       row.focus({ preventScroll: true });
       setShowJump(!isNearLatest(log));
@@ -171,7 +175,15 @@ function ConversationLog({
     scrollRef.current?.focus({ preventScroll: true });
   }
 
-  const renderedRows = rows.map((entry) => {
+  function renderRow(entry: CompactEntry): ReactNode {
+    if (entry.kind === "finishedWork") {
+      const label = t("已工作 {0}", entry.elapsed);
+      return (
+        <FinishedWorkRow key={entry.seq} label={label} initiallyOpen={!followLatest.current}>
+          {entry.entries.map(renderRow)}
+        </FinishedWorkRow>
+      );
+    }
     if (entry.kind === "actions") return <ActionGroupRow key={entry.seq} group={entry} onOpenFile={openFile} />;
     if (entry.kind === "reasoning") {
       const live = entry.status === "running" && Boolean(work);
@@ -189,13 +201,15 @@ function ConversationLog({
         entry={entry}
         sessionId={sessionId}
         isTarget={entry.seq === anchorSeq}
+        showTime={visibleTimes?.has(entry.seq) ?? true}
         onOpenFile={openFile}
         onEditMessage={onEditMessage}
         onForkMessage={onForkMessage}
         onQuote={onQuote}
       />
     ) : <TimelineRow key={entry.seq} entry={entry} view={view} onOpenFile={openFile} />;
-  });
+  }
+  const renderedRows = rows.map(renderRow);
   if (work) {
     const beforeSeq = work.beforeSeq ?? Infinity;
     const index = rows.findIndex((row) => row.seq >= beforeSeq);
@@ -203,7 +217,7 @@ function ConversationLog({
   }
 
   return (
-    <div className="session-conversation">
+    <div className="session-conversation" data-inline={view === "inline" ? "" : undefined}>
       <div
         className="event-log"
         ref={scrollRef}
@@ -235,11 +249,12 @@ function ConversationLog({
 }
 
 function MessageRow({
-  entry, sessionId, isTarget, onOpenFile, onEditMessage, onForkMessage, onQuote,
+  entry, sessionId, isTarget, showTime, onOpenFile, onEditMessage, onForkMessage, onQuote,
 }: MessageActions & {
   entry: TimelineMessage;
   sessionId: string;
   isTarget: boolean;
+  showTime: boolean;
   onOpenFile?: OpenFile;
 }) {
   const { toast } = useApp();
@@ -289,7 +304,7 @@ function MessageRow({
         </div>
       )}
       <footer className="transcript-message-footer">
-        <time className="event-time" dateTime={entry.at}>{clockTime(entry.at)}</time>
+        {showTime ? <time className="event-time" dateTime={entry.at}>{clockTime(entry.at)}</time> : null}
         <div className="transcript-actions" role="group" aria-label={t("消息操作")}>
           {copyText ? (
             <MessageAction glyph="⧉" label={t("复制消息全文")} onClick={() => void copyTextWithFeedback(copyText, toast)} />
@@ -310,6 +325,17 @@ function MessageRow({
         </div>
       </footer>
     </article>
+  );
+}
+
+function FinishedWorkRow({ label, initiallyOpen, children }: { label: string; initiallyOpen: boolean; children: ReactNode[] }) {
+  const [open, setOpen] = useState(initiallyOpen);
+  if (!children.length) return <div className="transcript-finished-work">{label}</div>;
+  return (
+    <details className="transcript-finished-work" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>{label}</summary>
+      <div className="transcript-finished-entries">{children}</div>
+    </details>
   );
 }
 
@@ -391,18 +417,19 @@ function isCurrentPlanStep(status: string) {
 }
 
 function ActionGroupRow({ group, onOpenFile }: { group: ActionGroup; onOpenFile?: OpenFile }) {
-  const { commands, files, searches, other, states, currentTool, lastSearch } = summarizeActions(group.entries);
+  const { commands, files, searches, approvals, other, states, currentTool, lastSearch } = summarizeActions(group.entries);
   const searching = currentTool?.name === "web_search";
   const searchLabel = searching ? t("正在联网搜索…") : t("联网搜索 {0} 次", searches);
+  const completed = states.size === 1 && states.has("completed");
   const featuredTool = currentTool ?? lastSearch;
   const label = [
     searches ? searchLabel : "",
-    commands ? t("命令 {0}", commands) : "",
-    files ? t("文件变更 {0}", files) : "",
-    other ? t("其他操作 {0}", other) : "",
+    commands ? t(completed ? "已运行 {0} 条命令" : "命令 {0} 条", commands) : "",
+    files ? t("变更 {0} 个文件", files) : "",
+    other ? t("工具调用 {0} 次", other) : "",
   ].filter(Boolean).join(" · ");
   return (
-    <Milestone className="transcript-action-group" label={label}
+    <Milestone className="transcript-action-group" label={label || t("已批准 {0} 项操作", approvals)}
       subject={featuredTool && toolSubject(featuredTool)} view="inline" state={
         <span className="transcript-group-states">
           {!searching && states.has("running") ? <ActivityStatus status="running" /> : null}
@@ -410,7 +437,11 @@ function ActionGroupRow({ group, onOpenFile }: { group: ActionGroup; onOpenFile?
           {states.has("interrupted") ? <ActivityStatus status="interrupted" /> : null}
         </span>
       }>
-      {group.entries.map((entry) => <ActivityRow key={entry.seq} entry={entry} view="inline" onOpenFile={onOpenFile} />)}
+      {group.entries.map((entry) => entry.kind === "approvalReceipt" ? (
+        <div className="transcript-approval-receipt" key={entry.seq}>
+          {entry.text}{entry.title ? <span>{entry.title}</span> : null}
+        </div>
+      ) : <ActivityRow key={entry.seq} entry={entry} view="inline" onOpenFile={onOpenFile} />)}
     </Milestone>
   );
 }
@@ -556,8 +587,7 @@ function TimelineRow({ entry, view, onOpenFile }: {
     const text = entry.text.trim();
     const label = text.split("\n", 1)[0];
     return (
-      <Milestone label={label} tone={entry.kind} view={view}
-        state={<time className="event-time" dateTime={entry.at}>{clockTime(entry.at)}</time>}>
+      <Milestone label={label} tone={entry.kind} view={view}>
         {text !== label || label.length > 90 ? <ActivityOutput text={text} label={label} /> : null}
       </Milestone>
     );

@@ -356,8 +356,12 @@ async function run() {
     }, pane);
     assert.deepEqual(header, { inset: 0, center: 0, sameBackground: true, titleBackground: "rgba(0, 0, 0, 0)" });
 
-    await page(() => window.fixture.pushActivity({ kind: "turn_started", data: { turnId: "live" } },
-      { status: "running", turnId: "live" }));
+    await page(() => {
+      const minute = Math.floor(Date.now() / 60_000) * 60_000;
+      window.fixture.turnTime = (seconds) => new Date(minute + seconds * 1000).toISOString();
+      window.fixture.pushActivity({ kind: "turn_started", createdAt: window.fixture.turnTime(0), data: { turnId: "live" } },
+        { status: "running", turnId: "live" });
+    });
     await shows(`${pane} .transcript-working`, "已工作");
     await page(() => window.fixture.pushActivity({ kind: "reasoning_delta", text: "**Inspecting report inputs**",
       data: { source: "agent_thought_chunk", itemId: "thought", turnId: "live" } }));
@@ -384,6 +388,8 @@ async function run() {
     assert.equal(await page((pane) => document.querySelector(`${pane} .transcript-rows`).innerText.includes("Hidden raw provider text"), pane), false);
     await click(`${work} > summary`);
     await page(() => {
+      window.fixture.pushActivity({ kind: "approval_requested", data: { id: "read-approval", title: "Allow fixture read?" } });
+      window.fixture.pushActivity({ kind: "approval_resolved", data: { approvalId: "read-approval", decision: "acceptForSession" } });
       window.fixture.pushActivity({ kind: "tool_output_delta", text: "Streaming fixture log", data: { itemId: "first" } });
       window.fixture.pushActivity({ kind: "tool_completed", tool: "bash", title: "fixture read", status: "completed",
         text: "Streaming fixture log", data: { itemId: "first", exitCode: 0 } });
@@ -392,10 +398,12 @@ async function run() {
     });
     await shows(`${work}[open] > summary`, "fixture verify");
     assert.equal(await page((work) => document.querySelectorAll(work).length, work), 1);
+    await shows(`${work}[open] .transcript-approval-receipt`, "已批准本次会话");
     await page(() => {
       window.fixture.pushActivity({ kind: "tool_completed", tool: "bash", title: "fixture verify", status: "completed",
         data: { itemId: "second", exitCode: 0 } });
-      window.fixture.pushActivity({ kind: "assistant_message", text: "I will check the official release notes." });
+      window.fixture.pushActivity({ kind: "assistant_message", createdAt: window.fixture.turnTime(20),
+        text: "I will check the official release notes." });
       window.fixture.pushActivity({ kind: "tool_started", tool: "web_search", title: "联网搜索",
         data: { itemId: "search" } });
     });
@@ -409,36 +417,48 @@ async function run() {
     });
     await shows(searchWork, "联网搜索 2 次");
     await shows(searchWork, "Project changelog");
-    assert.equal(await page((searchWork) => document.querySelector(searchWork).textContent.includes("其他操作"), searchWork), false);
+    assert.equal(await page((searchWork) => document.querySelector(searchWork).textContent.includes("工具调用"), searchWork), false);
     await page(() => {
-      window.fixture.pushActivity({ kind: "assistant_message", text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3)" });
-      window.fixture.pushActivity({ kind: "turn_completed", status: "completed", data: { turnId: "live" } },
+      window.fixture.pushActivity({ kind: "assistant_message", createdAt: window.fixture.turnTime(52),
+        text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3)" });
+      window.fixture.pushActivity({ kind: "turn_completed", status: "completed", createdAt: window.fixture.turnTime(55),
+        data: { turnId: "live" } },
         { status: "waiting_input", turnId: null });
     });
     await shows(`${pane} .transcript-rows`, "The fixture finished.");
     await absent(`${pane} .transcript-working`);
-    await shows(`${thought}[open] > summary`, "思考过程");
+    const worked = `${pane} .transcript-finished-work`;
+    await shows(`${worked}:not([open]) > summary`, "已工作 55 秒");
+    await absent(`${pane} .transcript-rows > .transcript-approval-receipt`);
+    await until((worked) => document.querySelector(worked).querySelectorAll(".transcript-message footer time").length === 0, worked);
     const assistant = `${pane} .transcript-message.assistant:last-child`;
     const copyAction = `${assistant} footer button[aria-label="复制消息全文"]`;
     const measureTime = () => page((assistant, pane) => {
       const reply = document.querySelector(assistant);
       const prompt = document.querySelector(`${pane} .transcript-message.user`);
+      const footer = reply.querySelector("footer");
       return {
-        assistantTime: reply.querySelector("footer time").getBoundingClientRect().left,
-        assistantText: reply.querySelector(".md").getBoundingClientRect().left,
+        assistantTime: footer.querySelector("time").getBoundingClientRect().left,
+        assistantActions: footer.querySelector(".transcript-actions").getBoundingClientRect().right,
         userTime: prompt.querySelector("footer time").getBoundingClientRect().right,
         userBubble: prompt.querySelector(".user-message").getBoundingClientRect().right,
       };
     }, assistant, pane);
     const beforeFocus = await measureTime();
-    assert.equal(beforeFocus.assistantTime, beforeFocus.assistantText);
+    assert.ok(beforeFocus.assistantTime > beforeFocus.assistantActions);
     assert.equal(beforeFocus.userTime, beforeFocus.userBubble);
+    const footerOpacity = () => page((assistant) => getComputedStyle(document.querySelector(`${assistant} footer`)).opacity, assistant);
+    assert.equal(await footerOpacity(), "0");
     await page((copyAction) => document.querySelector(copyAction).focus(), copyAction);
-    assert.equal(await page(() => getComputedStyle(document.activeElement.closest(".transcript-actions")).opacity), "1");
+    assert.equal(await footerOpacity(), "1");
     assert.deepEqual(await measureTime(), beforeFocus);
     await click(copyAction);
     assert.match(await page(() => window.fixture.clipboardWrites.at(-1)), /^The fixture finished\./);
-    console.log("Live timing, Thinking, grouped searches, header alignment, and stable message actions passed");
+    const progressSeq = await page((worked) => Number(document.querySelector(`${worked} .transcript-message`).dataset.messageSeq), worked);
+    await page((seq) => window.fixture.openTarget({ view: "sessions", sessionId: "standalone", seq }), progressSeq);
+    await shows(`${worked}[open] [data-target]`, "I will check");
+    await shows(`${thought} > summary`, "思考过程");
+    console.log("Live and completed timing, approval receipts, deep links, and quiet message actions passed");
 
     const draft = "Keep the independent draft through both views";
     await fill(field, draft);

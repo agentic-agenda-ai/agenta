@@ -35,8 +35,13 @@
 .transcript-message-footer > .event-time {
   flex: none;
   margin: 0;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+.session-conversation[data-inline] .transcript-message-footer { margin-block-start: 0; }
+.session-conversation[data-inline] .event-time { order: 1; }
+.session-conversation[data-inline] .transcript-message.user .transcript-message-footer { flex-direction: row; }
 
 .transcript-message-body {
   min-width: 0;
@@ -73,7 +78,8 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .transcript-message:not(:hover, :focus-within) .transcript-actions {
+  .session-conversation[data-inline] .transcript-message:not(:hover, :focus-within) .transcript-message-footer,
+  .session-conversation:not([data-inline]) .transcript-message:not(:hover, :focus-within) .transcript-actions {
     opacity: 0;
     pointer-events: none;
   }
@@ -111,6 +117,47 @@
 
 .transcript-working .todo-status-dot {
   background: var(--text-accent);
+}
+
+.transcript-finished-work {
+  min-width: 0;
+  padding-inline: 6px;
+  color: var(--muted);
+  font-size: 0.86rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.transcript-finished-work > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  min-height: 24px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.transcript-finished-work > summary::-webkit-details-marker { display: none; }
+
+.transcript-finished-work > summary::after {
+  width: 5px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: rotate(-45deg);
+  content: "";
+}
+
+.transcript-finished-work[open] > summary::after { transform: rotate(45deg); }
+.transcript-finished-work > summary:is(:hover, :focus-visible) { color: var(--text); }
+
+.transcript-finished-entries {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--border);
+  color: var(--text);
 }
 
 .transcript-milestone {
@@ -212,15 +259,28 @@
   white-space: nowrap;
 }
 
-.transcript-milestone[data-inline] :is(.transcript-milestone-state, .event-time) {
+.transcript-milestone[data-inline] .transcript-milestone-state {
   flex: none;
   margin-inline-start: auto;
   font-size: 0.78rem;
 }
 
 .transcript-action-group > summary > .transcript-milestone-label {
+  color: var(--muted);
+  font-weight: 500;
   white-space: normal;
 }
+
+.transcript-approval-receipt {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-height: 24px;
+  padding: 3px 6px;
+  color: var(--muted);
+}
+
+.transcript-approval-receipt > span { color: var(--text-soft); }
 
 .transcript-group-states {
   display: flex;

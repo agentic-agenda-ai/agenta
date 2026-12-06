@@ -22,7 +22,7 @@ const vite = await createServer({
   }],
 });
 const {
-  buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, sessionWorkProgress, summarizeActions,
+  buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, messageTimeMarkers, sessionWorkProgress, summarizeActions,
 } = await vite.ssrLoadModule("/src/lib/timeline.ts").finally(() => vite.close());
 
 const event = (seq, kind, fields = {}) => ({
@@ -219,24 +219,27 @@ test("compact groups keep their first row through streaming and count distinct c
   assert.equal(initial.seq, 2);
   assert.equal(expandedGroup.seq, initial.seq);
   const { currentTool, lastSearch, ...counts } = summarizeActions(expandedGroup.entries);
-  assert.deepEqual(counts, { commands: 1, files: 2, searches: 1, other: 0, states: new Set(["running", "completed", "failed"]) });
+  assert.deepEqual(counts, {
+    commands: 1, files: 2, searches: 1, approvals: 0, other: 0, states: new Set(["running", "completed", "failed"]),
+  });
   assert.equal(currentTool?.title, "npm test");
   assert.equal(lastSearch?.status, "failed");
   assert.equal(expandedGroup.entries[0].output, "running test\nstill running");
 
   const replay = project(events);
   assert.deepEqual(replay.map(({ kind, seq }) => [kind, seq]), [
-    ["actions", 2], ["assistant", 9], ["actions", 11], ["actions", 13], ["actions", 15],
+    ["actions", 2], ["assistant", 9], ["actions", 11], ["actions", 15],
     ["error", 16], ["actions", 17], ["notice", 18], ["actions", 19],
   ]);
   assert.deepEqual(replay[0].entries.map(({ seq }) => seq), [2, 6, 7, 8]);
   assert.equal(replay[0].entries[0].status, "completed");
   assert.equal(summarizeActions(replay[0].entries).currentTool, undefined);
-  assert.equal(summarizeActions(replay[3].entries).files, 0);
-  assert.equal(summarizeActions(replay[3].entries).other, 1);
-  assert.equal(summarizeActions([{ ...replay[3].entries[0], changes: [{ path: "actual-change.ts" }] }]).files, 1);
+  assert.deepEqual(replay[2].entries.map(({ seq }) => seq), [11, 13]);
+  assert.equal(summarizeActions(replay[2].entries).files, 0);
+  assert.equal(summarizeActions(replay[2].entries).other, 1);
+  assert.equal(summarizeActions([{ ...replay[2].entries[1], changes: [{ path: "actual-change.ts" }] }]).files, 1);
   assert.equal(replay[2].entries[0].status, "interrupted");
-  assert.equal(replay[7].text, "已打断");
+  assert.equal(replay[6].text, "已打断");
   assert.ok(buildTimeline(events, "conversation").some((row) => row.kind === "tool" && row.seq === 2));
 });
 
@@ -433,7 +436,11 @@ test("compact plan updates reuse a row while execution mode retains each update 
   const compact = buildTimeline(saved, "conversation");
   assert.deepEqual(compact.map(({ seq }) => seq), [1, 4, 5, 6]);
   assert.equal(compact[0].steps[0].status, "completed");
-  assert.deepEqual(buildTimeline(saved, "inline"), compact);
+  const inline = compactInlineActivity(buildTimeline(saved, "inline"), saved);
+  assert.deepEqual(inline.map(({ kind, seq }) => [kind, seq]), [["plan", 1], ["actions", 4], ["notice", 6]]);
+  assert.equal(summarizeActions(inline[1].entries).approvals, 2);
+  assert.equal(inline[1].entries[0].title, "Command");
+  assert.equal(inline[2].text, "已拒绝");
   const execution = buildTimeline(saved, "execution");
   assert.deepEqual(execution.map(({ seq }) => seq), [1, 2, 3, 4, 5, 6]);
   assert.equal(execution[2].request.detail, "command details");
@@ -442,6 +449,48 @@ test("compact plan updates reuse a row while execution mode retains each update 
       "已批准本次会话", "已批准本次会话", "已拒绝",
     ]);
   }
+});
+
+test("only the last message in each consecutive minute shows its time across activity and date changes", () => {
+  const replay = [
+    event(1, "user_message", { text: "Start", createdAt: "2026-12-01T08:00:11Z" }),
+    event(2, "assistant_message", { text: "Working", createdAt: "2026-12-01T08:00:23Z" }),
+    event(3, "approval_resolved", { status: "approved_for_session", createdAt: "2026-12-01T08:00:32Z" }),
+    event(4, "assistant_message", { text: "Finished", createdAt: "2026-12-01T08:00:54Z" }),
+    event(5, "user_message", { text: "Another minute", createdAt: "2026-12-01T08:01:01Z" }),
+    event(6, "user_message", { text: "Same wall clock on another date", createdAt: "2026-12-02T08:01:01Z" }),
+  ];
+  assert.deepEqual(messageTimeMarkers(buildTimeline(replay, "inline")), new Set([4, 5, 6]));
+});
+
+test("completed work folds routine progress and approval receipts without swallowing a failure or the answer", () => {
+  const history = [
+    event(1, "user_message", { text: "Check this" }),
+    event(2, "turn_started", { data: { turnId: "current" } }),
+    event(3, "assistant_message", { text: "I'll check." }),
+    event(4, "tool_started", { tool: "bash", title: "Run the check", data: { itemId: "check" } }),
+    event(5, "approval_requested", { data: { id: "check", title: "Run the check" } }),
+    event(6, "approval_resolved", { data: { approvalId: "check", decision: "acceptForSession" } }),
+    event(7, "tool_completed", { tool: "bash", data: { itemId: "check" } }),
+    event(8, "assistant_message", { text: "Checked once." }),
+    event(9, "turn_completed", { status: "completed", data: { turnId: "wrong" }, createdAt: "2026-12-01T08:00:12Z" }),
+    event(10, "tool_completed", { tool: "bash", title: "Second check", status: "failed" }),
+    event(11, "assistant_message", { text: "The second check failed." }),
+  ];
+  const project = (events) => compactInlineActivity(buildTimeline(events, "inline"), events);
+  const running = project(history);
+  assert.equal(running.some((row) => row.kind === "finishedWork"), false);
+  assert.deepEqual(running[2].entries.map(({ seq }) => seq), [4, 6]);
+  const settled = project([...history, event(12, "turn_completed", {
+    status: "completed", data: { turnId: "current" }, createdAt: "2026-12-01T08:00:25Z",
+  })]);
+  assert.deepEqual(settled.map(({ kind, seq }) => [kind, seq]), [
+    ["user", 1], ["finishedWork", 2], ["actions", 10], ["assistant", 11],
+  ]);
+  assert.equal(settled[1].elapsed, "25 秒");
+  assert.deepEqual(settled[1].entries.map(({ seq }) => seq), [3, 4, 8]);
+  assert.equal(settled[2].entries[0].status, "failed");
+  assert.equal(findMessageAnchor(buildTimeline(history, "inline"), 3), 3);
 });
 
 test("inline plans keep native progress in place and clear their live step when the turn ends", () => {
