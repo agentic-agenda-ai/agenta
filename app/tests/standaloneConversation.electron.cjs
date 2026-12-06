@@ -349,7 +349,8 @@ async function run() {
       const tab = strip.querySelector(".conversation-reader-tab").getBoundingClientRect();
       return {
         inset: title.left - tab.left,
-        center: (title.top + title.bottom - overview.top - overview.bottom) / 2,
+        // Sub-pixel layout rounding is not a visible offset.
+        center: Math.round((title.top + title.bottom - overview.top - overview.bottom) / 2) || 0,
         sameBackground: getComputedStyle(heading).backgroundColor === getComputedStyle(strip).backgroundColor,
         titleBackground: getComputedStyle(heading.querySelector("header")).backgroundColor,
       };

@@ -537,7 +537,7 @@ async function run() {
         await filter("归档");
         await click(action("later", "restore"));
         await until(() => focusIs(activeFilter), "Manual restore remains available");
-        await filter("消息列表");
+        await filter("全部");
         assert.equal(await text(`.inbox-item:has(${row("later")}) .inbox-outcome`), "已读");
         // Re-snooze the restored message so we can also test preserving a previous undo.
         await click(action("later", "snooze"));

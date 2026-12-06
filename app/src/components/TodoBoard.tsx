@@ -134,7 +134,7 @@ export function TodoBoard({
   }
 
   if (todos.length === 0) {
-    return <div className="list-scroll">{empty ?? <EmptyState icon="🗂" title={t("没有匹配的 Todo")} />}</div>;
+    return <div className="list-scroll">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>;
   }
 
   if (layout === "quadrant") {

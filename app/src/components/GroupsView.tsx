@@ -64,7 +64,7 @@ export function GroupsView() {
             <GroupDetails group={selected} />
           </SettingsEntityPanel>
         ) : (
-          <div className="settings-panel"><EmptyState icon="👥" title={t("还没有小组")} /></div>
+          <div className="settings-panel"><EmptyState icon="team" title={t("还没有小组")} /></div>
         )}
       </SettingsPage>
       {creating || editingGroup ? (

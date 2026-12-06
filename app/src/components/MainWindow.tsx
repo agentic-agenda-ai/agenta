@@ -188,7 +188,7 @@ function ConversationList({
     if (row && row !== previous) row.focus({ preventScroll: true });
   }, [groupPinned, sessions]);
   if (!sessions.length && !messages.length) {
-    return emptyTitle ? <EmptyState icon="💬" title={emptyTitle} /> : null;
+    return emptyTitle ? <EmptyState icon="conversation" title={emptyTitle} /> : null;
   }
   const currentMessage = messages.find(({ session, seq }) =>
     session.id === selectedSessionId && session.id === selectedMessage?.sessionId && seq === selectedMessage.seq);
@@ -1142,7 +1142,7 @@ export function MainWindow() {
   const detailOpen = Boolean(detailTodo || detailKey);
   const filtered = todoSearchTerms(search).length > 0 || Object.values(filters).some(Boolean);
   const firstTodo = view === "needs_me" && !filtered && bootstrap.todos.length === 0 && bootstrap.inbox.length === 0;
-  const empty = <EmptyState icon="🗂" title={t(filtered ? "没有匹配的 Todo" :
+  const empty = <EmptyState icon="tasks" title={t(filtered ? "没有匹配的 Todo" :
     archiveView ? "还没有归档的 Todo" : todayView ? "今天没有安排、到期或跟进事项" :
     upcomingView ? "接下来没有安排、到期或跟进事项" :
       view === "needs_me" && !firstTodo ? "暂时没有需要处理的个人事项" : "还没有 Todo")}
@@ -1314,7 +1314,7 @@ export function MainWindow() {
                       </div>
                     ) : null}
                   </div>
-                  {!archiveView && !projectScope?.archived ? <button className="list-create-action" type="button"
+                  {!archiveView && !projectScope?.archived && view !== "needs_me" ? <button className="list-create-action" type="button"
                     disabled={awaitingProjectScope} aria-haspopup={todoView ? "dialog" : undefined}
                     onClick={() => todoView ? setCaptureMode("todo") : openNewConversation(workspaceView)}>
                     <ComposeIcon />
@@ -1395,7 +1395,7 @@ export function MainWindow() {
                       scope={scope}
                       candidates={scopedCandidates}
                       resultCount={todos.length}
-                      showStatus={!archiveView}
+                      showStatus={!archiveView && view !== "needs_me"}
                       showDue={!agendaView && !archiveView}
                       sort={view === "all" ? sort : undefined}
                       onSort={setSort}
@@ -1460,9 +1460,11 @@ export function MainWindow() {
                 </div>
               ) : agendaView ? (
                 <div className="list-scroll">
-                  <SpaceAgenda key={view} spaces={spaces} spaceListStatus={spaceListStatus} now={agendaNow}
-                    upcoming={upcomingView} onOpenTodo={openSpace}
-                    onReloadSpaces={() => setSpaceListRequest((current) => current + 1)} />
+                  {spaces.length > 0 || spaceListStatus === "error" ? (
+                    <SpaceAgenda key={view} spaces={spaces} spaceListStatus={spaceListStatus} now={agendaNow}
+                      upcoming={upcomingView} onOpenTodo={openSpace}
+                      onReloadSpaces={() => setSpaceListRequest((current) => current + 1)} />
+                  ) : null}
                   {todoRows}
                 </div>
               ) : todoRows}

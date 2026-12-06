@@ -112,7 +112,7 @@ export function TodoList({
   groups = groups.filter((group) => group.items.length > 0);
 
   if (groups.length === 0) {
-    return <div className="list-scroll">{empty ?? <EmptyState icon="🗂" title={t("没有匹配的 Todo")} />}</div>;
+    return <div className="list-scroll">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>;
   }
 
   return (

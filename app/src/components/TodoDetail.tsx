@@ -580,6 +580,7 @@ export function TodoDetail({
                 ) : (todo.status === "done" ? tab !== "overview" : showStageLink) && !(evidence && tab === "sessions") ? (
                   <button type="button" className="primary-button" title={nextStepHint} onClick={openNextStep}>{stageLinkLabel}</button>
                 ) : null}
+                {onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
                 <button type="button" className="ghost-button todo-detail-edit" ref={editButton} onClick={() => setEditing(true)}>
                   {t("编辑")}
                 </button>
@@ -588,15 +589,16 @@ export function TodoDetail({
           </div>
         </div>
         <div className="detail-meta todo-detail-meta">
-          <span className={`chip ${todo.status === "done" ? "green" : archived ? "dim" : "blue"}`}>
-            {t(todoStatusLabel[todo.status])}
-          </span>
+          {!(todo.status === "needs_me" && nextStepText && nextStep) ? (
+            <span className={`chip ${todo.status === "done" ? "green" : archived ? "dim" : "blue"}`}>
+              {t(todoStatusLabel[todo.status])}
+            </span>
+          ) : null}
           {nextStepText && nextStep ? (
             <span className={`chip ${["approval", "review", "attention"].includes(nextStep.kind) ? "orange" :
               nextStep.kind === "running" ? "blue" : "dim"}`} title={nextStepHint}>{nextStepText}</span>
           ) : null}
           <span className="todo-detail-fact">{t("{0}优先级", t(priorityLabel[todo.priority]))}</span>
-          <span className="todo-detail-fact">{t(quadrantLabel[todo.quadrant])}</span>
           {group ? (
             <span className="todo-detail-fact">
               {group.emoji} {group.name}
@@ -609,14 +611,8 @@ export function TodoDetail({
           ) : null}
           {todo.plannedStartAt ? <span className="todo-detail-fact">{t("计划开始")} {dateTime(todo.plannedStartAt)}</span> : null}
           {todo.dueAt ? <span className="todo-detail-fact todo-detail-due">{t("截止")} {dateTime(todo.dueAt)}</span> : null}
-          {workspaces.map((workspace) => (
-            <span className="todo-detail-fact" key={workspace.id}>
-              {workspace.name}
-            </span>
-          ))}
-          <span className="todo-detail-fact">{sourceLabel(todo.source)}</span>
         </div>
-        {onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
+        {archived && onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
         {prerequisites.length > 0 ? (
           <div className="todo-prerequisites">
             <span className="field-label">{t("前置 Todo")}</span>
@@ -856,7 +852,7 @@ export function TodoDetail({
           <>
             {todo.plan.length === 0 ? (
               <EmptyState
-                icon="🧭"
+                icon="tasks"
                 title={t("还没有计划")}
                 action={!archived ? (
                   <button
@@ -913,11 +909,11 @@ export function TodoDetail({
               }} />
             ) : null}
             {!displayedSession ? (
-              <EmptyState icon="🌿" title={t("还没有会话")}>
+              <EmptyState icon="conversation" title={t("还没有会话")}>
                 {archived ? null : t("先开一个会话，Agent 的改动会出现在这里。")}
               </EmptyState>
             ) : !displayedSession.worktreePath ? (
-              <EmptyState icon="📁" title={t("这个会话没有独立工作目录")}>
+              <EmptyState icon="folder" title={t("这个会话没有独立工作目录")}>
                 {t("临时目录或非 git 工作区不支持 diff 合并。")}
               </EmptyState>
             ) : !online && !diff ? (

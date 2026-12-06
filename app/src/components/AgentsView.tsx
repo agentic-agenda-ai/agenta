@@ -88,7 +88,7 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
             ) : null}
           </SettingsEntityPanel>
         ) : (
-          <div className="settings-panel"><EmptyState icon="🤖" title={t("还没有 Agent")} /></div>
+          <div className="settings-panel"><EmptyState icon="agent" title={t("还没有 Agent")} /></div>
         )}
       </SettingsPage>
       {editingSkills ? (

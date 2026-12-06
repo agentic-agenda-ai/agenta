@@ -232,7 +232,9 @@ export function EmptyState({
 }) {
   return (
     <div className="empty-state">
-      <div className="big">{icon}</div>
+      <div className="big" aria-hidden="true">
+        {/^[a-z-]+$/.test(icon) ? <span className="ui-icon" data-icon={icon} /> : icon}
+      </div>
       <h3>{title}</h3>
       {children ? <p>{children}</p> : null}
       {action}

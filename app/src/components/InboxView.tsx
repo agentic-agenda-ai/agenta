@@ -34,7 +34,7 @@ function localizeReminder(item: InboxItem): InboxItem {
 }
 
 const filters = [
-  { id: "messages", label: "消息列表", empty: "收件箱是空的" },
+  { id: "messages", label: "全部", empty: "收件箱是空的" },
   { id: "pending", label: "待处理", empty: "没有待处理的消息" },
   { id: "snoozed", label: "稍后", empty: "没有稍后提醒的消息" },
   { id: "processed", label: "已处理", empty: "没有已处理的消息" },
@@ -616,7 +616,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
             </header>
             <div className="page-body inbox-list" ref={listRef}>
               {items.length === 0 ? (
-                <EmptyState icon="📥" title={t(emptyTitle)} action={emptyAction}>
+                <EmptyState icon="inbox" title={t(emptyTitle)} action={emptyAction}>
                   {!terms.length && sourceFilter === "all" && filter === "messages" && inbox.length === 0
                     ? t("接上飞书或 GitHub 后，新消息会先出现在这里；也可以先用「快速录入」记一条。")
                     : null}

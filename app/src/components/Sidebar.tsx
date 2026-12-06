@@ -6,7 +6,7 @@ import type { SpaceSummary } from "../protocol/SpaceSummary";
 import type { TodoShortcut, View } from "../types";
 import "./conversation-navigation.css";
 
-type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "conversation" | "schedule" | "archive";
+type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "conversation" | "schedule" | "today" | "upcoming" | "archive";
 
 function SideLink({
   label, icon, active, count, description, onClick,
@@ -228,9 +228,9 @@ export function Sidebar({
             onClick={() => onView("inbox")} />
           <SideLink label={t("需要我")} icon="attention" active={view === "needs_me"} count={needsMeCount}
             onClick={() => onView("needs_me")} />
-          <SideLink label={t("今日")} icon="schedule" active={view === "today"} count={todayCount}
+          <SideLink label={t("今日")} icon="today" active={view === "today"} count={todayCount}
             onClick={() => onView("today")} />
-          <SideLink label={t("接下来")} icon="schedule" active={view === "upcoming"}
+          <SideLink label={t("接下来")} icon="upcoming" active={view === "upcoming"}
             onClick={() => onView("upcoming")} />
           <SideLink label={t("全部 Todo")} icon="tasks" active={view === "all" && !scope}
             onClick={() => onView("all")} />
@@ -241,8 +241,9 @@ export function Sidebar({
           <section className="side-collection" aria-label={t("个人空间")}>
             <header className="side-section">
               <span>{t("个人空间")}</span>
-              <button type="button" className="side-manage" aria-label={t("新建个人项目")}
-                disabled={!connected} onClick={(event) => onNewProject(event.currentTarget)}>{t("新建")}</button>
+              <button type="button" className="side-manage side-icon-button" aria-label={t("新建个人项目")}
+                data-tooltip={t("新建个人项目")} disabled={!connected}
+                onClick={(event) => onNewProject(event.currentTarget)}><span className="ui-icon" data-icon="plus" aria-hidden="true" /></button>
             </header>
             <div className="side-links">
               {[...projects].filter((project) => !project.archived).sort((a, b) =>
@@ -303,13 +304,15 @@ export function Sidebar({
           <header className="side-section">
             <span>{t("协作空间")}</span>
             <div className="space-sidebar-actions">
-              <button type="button" className="side-manage" aria-label={t("刷新空间列表")}
+              <button type="button" className="side-manage side-icon-button" aria-label={t("刷新空间列表")}
                 data-tooltip={t("刷新空间列表")} disabled={!connected || spaceListStatus === "loading"}
-                onClick={onRefreshSpaces}>↻</button>
-              <button type="button" className="side-manage" aria-label={t("加入空间")}
-                disabled={!connected} onClick={(event) => onJoinSpace(event.currentTarget)}>{t("加入")}</button>
-              <button type="button" className="side-manage" aria-label={t("新建空间")}
-                disabled={!connected} onClick={(event) => onNewSpace(event.currentTarget)}>{t("新建")}</button>
+                onClick={onRefreshSpaces}><span className="ui-icon" data-icon="refresh" aria-hidden="true" /></button>
+              <button type="button" className="side-manage side-icon-button" aria-label={t("加入空间")}
+                data-tooltip={t("加入空间")} disabled={!connected}
+                onClick={(event) => onJoinSpace(event.currentTarget)}><span className="ui-icon" data-icon="join" aria-hidden="true" /></button>
+              <button type="button" className="side-manage side-icon-button" aria-label={t("新建空间")}
+                data-tooltip={t("新建空间")} disabled={!connected}
+                onClick={(event) => onNewSpace(event.currentTarget)}><span className="ui-icon" data-icon="plus" aria-hidden="true" /></button>
             </div>
           </header>
           <div className="side-links">
