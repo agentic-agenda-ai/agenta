@@ -406,6 +406,9 @@ pub fn build_todo(
     Ok(todo)
 }
 
+pub const RESTART_NEEDS_ME_REASON: &str = "后台服务已重启，会话已中断，发消息可继续";
+pub const LEGACY_RESTART_NEEDS_ME_REASON: &str = "agentad 重启，会话已中断，需要继续";
+
 /// Mark sessions that were mid-flight when agentad stopped as interrupted.
 /// Their native conversation id is kept, so sending a new message resumes the
 /// provider thread instead of replaying the original Todo prompt.
@@ -428,7 +431,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             "interruption": "daemonRestart",
         }));
         event.text = Some(
-            "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。"
+            "Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。"
                 .to_string(),
         );
         store.append_event(&mut event).await?;
@@ -449,7 +452,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
                     && (todo.status != TodoStatus::NeedsMe || lost_session_approval)
                 {
                     todo.status = TodoStatus::NeedsMe;
-                    todo.needs_me_reason = Some("agentad 重启，会话已中断，需要继续".to_string());
+                    todo.needs_me_reason = Some(RESTART_NEEDS_ME_REASON.to_string());
                     todo.updated_at = Utc::now();
                     store.save_todo(&todo).await?;
                 }
@@ -1292,10 +1295,15 @@ mod tests {
         assert_eq!(events[0].kind, SessionEventKind::Notice);
         assert_eq!(events[0].data.as_ref().unwrap()["turnId"], "active-turn");
         assert_eq!(events[0].data.as_ref().unwrap()["interruption"], "daemonRestart");
-        assert!(events[0].text.as_deref().unwrap().contains("不会重放"));
+        assert!(events[0].text.as_deref().unwrap().contains("后台服务已重启"));
+        assert!(events[0].text.as_deref().unwrap().contains("不会重复执行"));
+        assert!(!events[0].text.as_deref().unwrap().contains("agentad"));
         let todo = store.get_todo("todo-1").await.unwrap().unwrap();
         assert_eq!(todo.status, TodoStatus::NeedsMe);
-        assert!(todo.needs_me_reason.as_deref().unwrap().contains("重启"));
+        assert_eq!(
+            todo.needs_me_reason.as_deref(),
+            Some(RESTART_NEEDS_ME_REASON)
+        );
 
         let idle = store.get_session("idle").await.unwrap().unwrap();
         assert_eq!(idle.status, SessionStatus::WaitingInput);

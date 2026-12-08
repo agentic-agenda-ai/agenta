@@ -3,6 +3,7 @@ use agenta_core::{
     actions,
     automation::{self, Event},
     routines::{self, Changes},
+    service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON},
 };
 use agenta_protocol::{
     CreateSessionParams, RuntimeKind, SendMessageParams, ServerEvent, SessionStatus, TodoStatus,
@@ -15,8 +16,6 @@ use tokio::sync::watch;
 const MAX_DELIVERY_ATTEMPTS: u32 = 3;
 const INTERRUPTED_DISPATCH_REASON: &str = "后台任务提交时守护进程中断，请核对会话后继续";
 const UNCONFIRMED_DISPATCH_REASON: &str = "后台运行的交付结果未能确认，请核对会话";
-// The legacy, unattributed reason in service::recover_active_sessions.
-const RESTART_REASON: &str = "agentad 重启，会话已中断，需要继续";
 
 struct Limits {
     concurrent: i64,
@@ -320,7 +319,12 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
         let reason = todo.needs_me_reason.as_deref();
         let recovery_hold = matches!(
             reason,
-            Some(INTERRUPTED_DISPATCH_REASON | UNCONFIRMED_DISPATCH_REASON | RESTART_REASON)
+            Some(
+                INTERRUPTED_DISPATCH_REASON
+                    | UNCONFIRMED_DISPATCH_REASON
+                    | RESTART_NEEDS_ME_REASON
+                    | LEGACY_RESTART_NEEDS_ME_REASON
+            )
         );
         let Some(session) = previous.filter(|_| approval_outcome && recovery_hold) else {
             return defer(state, event, "等待处理 Todo 的「需要我」事项").await;

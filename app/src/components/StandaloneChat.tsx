@@ -5,6 +5,7 @@ import { summarizeTodoTitle } from "../lib/todos";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import type { CreateSessionParams, RuntimeKind, Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
+import { useAutoMarkSessionRead } from "../lib/notifications";
 import { AddDirectoryIcon, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 import { ChatHeader, type ChatHeaderMenuAction } from "./chat/ChatHeader";
@@ -77,6 +78,7 @@ export default function StandaloneChat({
   const actions = useConversationActions(session, currentId ? eventsBySession[currentId] : undefined, true, onForkedConversation);
   const events = actions.visible;
   const online = connection === "online";
+  useAutoMarkSessionRead(session, online && tabs.active?.kind === "session", rpc);
   const group = bootstrap?.groups.find((entry) => entry.id === (groupId ?? bootstrap.settings.defaultGroupId));
   const workspaces = bootstrap?.workspaces ?? [];
   const directoryOptions = mergeWorkspaces(workspaces);
@@ -117,11 +119,18 @@ export default function StandaloneChat({
     if ((!value && !attachments.length) || !online || submitLock.current ||
         (!session && (!agentId || !eligibleDirectory || addingDirectory))) return false;
     submitLock.current = true;
-    setSending(true);
+    if (!session) setSending(true);
     if (independent && session && !input.queue && !input.expectedTurnId) setPendingSendAt(Date.now());
     try {
       if (session) {
-        await rpc(input.queue ? "session.queueAdd" : input.expectedTurnId ? "session.steer" : "session.send", {
+        if (input.queue) {
+          const queue = await rpc<import("../protocol").ConversationQueue>("session.queueAdd", {
+            sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
+          });
+          void refresh().catch(() => {});
+          return { ok: true as const, queue };
+        }
+        await rpc(input.expectedTurnId ? "session.steer" : "session.send", {
           sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
         });
       } else {
@@ -152,15 +161,14 @@ export default function StandaloneChat({
         pendingCreate.current = undefined;
         if (active.current) onStarted(created);
       }
-      if (independent) void refresh().catch(() => {});
-      else await refresh().catch(() => {});
+      void refresh().catch(() => {});
       return true;
     } catch {
       // The RPC shows the error.
       return false;
     } finally {
       submitLock.current = false;
-      setSending(false);
+      if (!session) setSending(false);
       setPendingSendAt(undefined);
     }
   }

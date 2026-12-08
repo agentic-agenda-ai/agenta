@@ -151,6 +151,12 @@
     display: none;
   }
 
+  .todo-main[data-agenda-panel] .side-entry:is(:hover, :has(:focus-visible), :has(.side-more[aria-expanded="true"])) .side-badges,
+  .todo-main[data-agenda-panel] .side-entry .side-badges {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
   .todo-main[data-agenda-panel] .side-count {
     position: absolute;
     inset: 0 0 auto auto;

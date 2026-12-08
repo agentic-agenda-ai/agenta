@@ -55,11 +55,44 @@ export type TimelineView = "conversation" | "inline" | "execution";
 type ActionEntry = ToolEntry | FileEntry | ApprovalReceipt;
 export type ActionGroup = TimelineSource & { kind: "actions"; entries: ActionEntry[] };
 type ReasoningEntry = TimelineSource & { kind: "reasoning"; text: string; status: "running" | "completed" };
-type InlineEntry = TimelineEntry | ActionGroup | ReasoningEntry;
+export type InlineEntry = TimelineEntry | ActionGroup | ReasoningEntry;
 type FinishedWork = TimelineSource & { kind: "finishedWork"; elapsed: string; entries: InlineEntry[] };
 export type CompactEntry = InlineEntry | FinishedWork;
+export type TurnWorkSummary = {
+  reads: number;
+  files: number;
+  commands: number;
+  searches: number;
+  webSearches: number;
+  approvals: number;
+  other: number;
+  thoughts: number;
+  totalTools: number;
+  states: Set<ToolEntry["status"]>;
+  activeSearch?: ToolEntry;
+  lastSearch?: ToolEntry;
+};
+export type TurnWorkLive = {
+  plan?: PlanEntry;
+  reasoning?: ReasoningEntry;
+  action?: ToolEntry | FileEntry;
+};
+export type TurnWork = TimelineSource & {
+  kind: "turnWork";
+  live: boolean;
+  entries: InlineEntry[];
+  summary: TurnWorkSummary;
+  latest: TurnWorkLive;
+  hasTrailingAssistant?: boolean;
+};
+export type DisplayEntry = CompactEntry | TurnWork;
 const acpThoughtSource = "agent_thought_chunk";
 const acceptedApprovalDecisions = new Set(["accept", "approved", "acceptForSession", "approved_for_session"]);
+const legacyResumeNoticePattern = /^已恢复 .+ 会话，发消息继续。?$/;
+const legacyDaemonRestartNotice =
+  "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。";
+const friendlyDaemonRestartNotice =
+  "Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。";
 
 export type TimelineEntry =
   | TimelineMessage
@@ -222,6 +255,212 @@ export function summarizeActions(entries: readonly ActionEntry[]) {
     } else if (!changes.length) other++;
   }
   return { commands, files: paths.size, searches, approvals, other, states, currentTool, lastSearch };
+}
+
+function isCommandTool(name: string) {
+  return name === "bash" || name === "command" || name === "exec";
+}
+
+function isReadTool(name: string) {
+  return name === "read" || name === "files/read" || /^(?:read|view)_?file$/i.test(name);
+}
+
+function isSearchTool(name: string) {
+  return name === "search" || name === "grep" || name === "glob";
+}
+
+export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkSummary {
+  let reads = 0;
+  let commands = 0;
+  let searches = 0;
+  let webSearches = 0;
+  let approvals = 0;
+  let other = 0;
+  let thoughts = 0;
+  const changedPaths = new Set<string>();
+  const states = new Set<ToolEntry["status"]>();
+  let activeSearch: ToolEntry | undefined;
+  let lastSearch: ToolEntry | undefined;
+
+  const visitAction = (entry: ActionEntry) => {
+    if (entry.kind === "approvalReceipt") {
+      approvals++;
+      return;
+    }
+    if (entry.status) states.add(entry.status);
+    const changes = entry.changes?.filter(({ path }) => path) ?? [];
+    for (const { path } of changes) changedPaths.add(path);
+    if (entry.kind === "tool") {
+      if (isCommandTool(entry.name)) commands++;
+      else if (entry.name === "web_search") {
+        webSearches++;
+        lastSearch = entry;
+        if (entry.status === "running") activeSearch = entry;
+      } else if (isSearchTool(entry.name)) {
+        searches++;
+      } else if (!changes.length && isReadTool(entry.name)) {
+        reads++;
+      } else if (!changes.length) {
+        other++;
+      }
+    } else if (!changes.length) {
+      other++;
+    }
+  };
+
+  for (const entry of entries) {
+    if (entry.kind === "reasoning") {
+      if (entry.text.trim()) thoughts++;
+    } else if (entry.kind === "actions") {
+      for (const inner of entry.entries) visitAction(inner);
+    } else if (entry.kind === "tool" || entry.kind === "file" || entry.kind === "approvalReceipt") {
+      visitAction(entry);
+    }
+  }
+
+  const files = changedPaths.size;
+  const totalTools = reads + files + commands + searches + webSearches + other;
+  return {
+    reads,
+    files,
+    commands,
+    searches,
+    webSearches,
+    approvals,
+    other,
+    thoughts,
+    totalTools,
+    states,
+    activeSearch,
+    lastSearch,
+  };
+}
+
+export function formatWorkSummary(summary: TurnWorkSummary, english = false): string {
+  const parts: string[] = [];
+  if (summary.reads) parts.push(t("已读取 {0} 个文件", summary.reads));
+  if (summary.files) parts.push(t("变更 {0} 个文件", summary.files));
+  if (summary.commands) parts.push(t("已运行 {0} 条命令", summary.commands));
+  if (summary.webSearches) {
+    parts.push(summary.activeSearch ? t("正在联网搜索…") : t("联网搜索 {0} 次", summary.webSearches));
+  }
+  if (summary.searches) parts.push(t("已搜索 {0} 次", summary.searches));
+  if (summary.other) parts.push(t("已执行 {0} 项其他操作", summary.other));
+
+  if (!parts.length) {
+    if (summary.approvals) return t("已批准 {0} 项操作", summary.approvals);
+    if (summary.thoughts > 1) return t("已思考 {0} 次", summary.thoughts);
+    if (summary.thoughts === 1) return t("思考过程");
+    return "";
+  }
+  if (parts.length === 1) return parts[0];
+  const sep = english ? ", " : "，";
+  const lastSep = english ? (parts.length > 2 ? ", and " : " and ") : " 和 ";
+  return `${parts.slice(0, -1).join(sep)}${lastSep}${parts.at(-1)}`;
+}
+
+export function extractLatestWork(entries: readonly InlineEntry[]): TurnWorkLive {
+  let plan: PlanEntry | undefined;
+  let reasoning: ReasoningEntry | undefined;
+  let latestAction: ToolEntry | FileEntry | undefined;
+  let latestRunningAction: ToolEntry | FileEntry | undefined;
+
+  const visitAction = (entry: ActionEntry) => {
+    if (entry.kind === "approvalReceipt") return;
+    latestAction = entry;
+    if (entry.status === "running") latestRunningAction = entry;
+  };
+
+  for (const entry of entries) {
+    if (entry.kind === "plan" && entry.steps.length) {
+      plan = entry;
+    } else if (entry.kind === "reasoning" && entry.text.trim()) {
+      reasoning = entry;
+    } else if (entry.kind === "actions") {
+      for (const inner of entry.entries) visitAction(inner);
+    } else if (entry.kind === "tool" || entry.kind === "file") {
+      visitAction(entry);
+    }
+  }
+  return {
+    plan,
+    reasoning,
+    action: latestRunningAction ?? latestAction,
+  };
+}
+
+function isProcessSpanCandidate(row: CompactEntry): row is InlineEntry {
+  return (
+    row.kind === "actions" ||
+    row.kind === "reasoning" ||
+    row.kind === "plan" ||
+    row.kind === "tool" ||
+    row.kind === "file" ||
+    row.kind === "approvalReceipt" ||
+    row.kind === "assistant"
+  );
+}
+
+export function groupTurnWork(
+  rows: readonly CompactEntry[],
+  activeBeforeSeq?: number,
+): DisplayEntry[] {
+  const result: DisplayEntry[] = [];
+  let index = 0;
+
+  while (index < rows.length) {
+    const row = rows[index];
+    if (!isProcessSpanCandidate(row)) {
+      result.push(row);
+      index++;
+      continue;
+    }
+
+    const span: InlineEntry[] = [];
+    while (index < rows.length && isProcessSpanCandidate(rows[index])) {
+      if (
+        activeBeforeSeq !== undefined &&
+        span.length > 0 &&
+        span[0].seq < activeBeforeSeq &&
+        rows[index].seq >= activeBeforeSeq
+      ) {
+        break;
+      }
+      span.push(rows[index] as InlineEntry);
+      index++;
+    }
+
+    const trailingAssistants: InlineEntry[] = [];
+    while (span.length > 0 && span.at(-1)?.kind === "assistant") {
+      trailingAssistants.unshift(span.pop()!);
+    }
+
+    if (span.length > 0) {
+      const live = activeBeforeSeq !== undefined && span.some((entry) => entry.seq >= activeBeforeSeq);
+      if (!live && span.length === 1) {
+        result.push(span[0]);
+      } else {
+        const hasTrailingAssistant =
+          trailingAssistants.length > 0 || (index < rows.length && rows[index].kind === "assistant");
+        result.push({
+          kind: "turnWork",
+          seq: span[0].seq,
+          at: span[0].at,
+          live,
+          entries: span,
+          summary: summarizeWorkEntries(span),
+          latest: extractLatestWork(span),
+          hasTrailingAssistant,
+        });
+      }
+    }
+
+    for (const assistant of trailingAssistants) {
+      result.push(assistant);
+    }
+  }
+
+  return result;
 }
 
 export function messageTimeMarkers(timeline: readonly TimelineEntry[]) {
@@ -765,8 +1004,18 @@ function parseQuestionAnswer(
             finishUnreportedTools();
             finishInlinePlan();
           }
-          if (event.text?.trim() && !data.interruptRequested && event.text !== "已请求打断当前回合。") {
-            entries.push({ kind: "notice", text: event.text, kickoff, ...source });
+          const rawText = event.text?.trim();
+          if (
+            rawText &&
+            !data.interruptRequested &&
+            rawText !== "已请求打断当前回合。" &&
+            !legacyResumeNoticePattern.test(rawText)
+          ) {
+            const text =
+              rawText === legacyDaemonRestartNotice || rawText === friendlyDaemonRestartNotice
+                ? t(friendlyDaemonRestartNotice)
+                : event.text!;
+            entries.push({ kind: "notice", text, kickoff, ...source });
           }
         }
         break;

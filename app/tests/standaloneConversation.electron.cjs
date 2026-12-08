@@ -384,9 +384,12 @@ async function run() {
     await shows(`${pane} .transcript-rows`, "Renderer fixture checking its workspace");
     await shows(`${pane} .transcript-rows`, "任务 1/2");
     await shows(`${pane} .transcript-rows`, "Verify result");
-    const work = `${pane} .transcript-action-group`;
-    await shows(`${work} > summary`, "fixture read");
+    const rollup = `${pane} .transcript-turn-rollup`;
+    await shows(`${rollup} > summary`, "已运行 1 条命令");
+    await shows(`${pane} .transcript-live-status`, "fixture read");
     assert.equal(await page((pane) => document.querySelector(`${pane} .transcript-rows`).innerText.includes("Hidden raw provider text"), pane), false);
+    await click(`${rollup} > summary`);
+    const work = `${rollup} .transcript-action-group`;
     await click(`${work} > summary`);
     await page(() => {
       window.fixture.pushActivity({ kind: "approval_requested", data: { id: "read-approval", title: "Allow fixture read?" } });
@@ -398,6 +401,7 @@ async function run() {
       window.fixture.pushActivity({ kind: "tool_started", tool: "bash", title: "fixture verify", data: { itemId: "second" } });
     });
     await shows(`${work}[open] > summary`, "fixture verify");
+    await shows(`${pane} .transcript-live-status`, "fixture verify");
     assert.equal(await page((work) => document.querySelectorAll(work).length, work), 1);
     await shows(`${work}[open] .transcript-approval-receipt`, "已批准本次会话");
     await page(() => {
@@ -408,17 +412,16 @@ async function run() {
       window.fixture.pushActivity({ kind: "tool_started", tool: "web_search", title: "联网搜索",
         data: { itemId: "search" } });
     });
-    const searchWork = `${work}:last-of-type > summary`;
-    await shows(searchWork, "正在联网搜索…");
+    await shows(`${rollup} > summary`, "正在联网搜索…");
     await page(() => {
       window.fixture.pushActivity({ kind: "tool_completed", tool: "web_search", title: "联网搜索", status: "completed",
         data: { itemId: "search", query: "Official release notes" } });
       window.fixture.pushActivity({ kind: "tool_completed", tool: "web_search", title: "联网搜索", status: "completed",
         data: { itemId: "changelog", query: "Project changelog" } });
     });
-    await shows(searchWork, "联网搜索 2 次");
-    await shows(searchWork, "Project changelog");
-    assert.equal(await page((searchWork) => document.querySelector(searchWork).textContent.includes("工具调用"), searchWork), false);
+    await shows(`${rollup} > summary`, "联网搜索 2 次");
+    await shows(`${pane} .transcript-live-status`, "Project changelog");
+    assert.equal(await page((rollup) => document.querySelector(`${rollup} > summary`).textContent.includes("工具调用"), rollup), false);
     await page(() => {
       window.fixture.pushActivity({ kind: "assistant_message", createdAt: window.fixture.turnTime(52),
         text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3)" });

@@ -6,6 +6,7 @@ export type TodoNextStep =
   | { kind: "attention"; reason: string | null; actionId?: string }
   | { kind: "running"; sessionId: string; label?: string }
   | { kind: "followup"; at: string; timezone: string; prompt: string }
+  | { kind: "unread"; sessionId: string }
   | { kind: "continue" };
 
 export type TodoAttention = "approval" | "review" | "attention";
@@ -15,6 +16,7 @@ export const todoStepLabel: Record<Exclude<TodoNextStep["kind"], "followup">, st
   review: "待验收",
   attention: "待处理",
   running: "Agent 执行中",
+  unread: "有新回复",
   continue: "等待下一步",
 };
 
@@ -49,6 +51,7 @@ export function todoNextSteps(
   const questions = new Map<string, PendingAction>();
   const followups = new Map<string, Routine & { nextRunAt: string }>();
   const running = new Map<string, Session>();
+  const unread = new Map<string, Session>();
   for (const action of actions) {
     if (!action.todoId || action.status !== "pending") continue;
     if (isChiefReviewActive(action)) {
@@ -72,10 +75,17 @@ export function todoNextSteps(
     }
   }
   for (const session of sessions) {
-    if (!session.todoId || (session.status !== "starting" && session.status !== "running")) continue;
-    const previous = running.get(session.todoId);
-    if (!previous || Date.parse(session.updatedAt) > Date.parse(previous.updatedAt)) {
-      running.set(session.todoId, session);
+    if (!session.todoId) continue;
+    if (session.status === "starting" || session.status === "running") {
+      const previous = running.get(session.todoId);
+      if (!previous || Date.parse(session.updatedAt) > Date.parse(previous.updatedAt)) {
+        running.set(session.todoId, session);
+      }
+    } else if (session.unread && (session.status === "waiting_input" || session.status === "completed")) {
+      const previous = unread.get(session.todoId);
+      if (!previous || Date.parse(session.updatedAt) > Date.parse(previous.updatedAt)) {
+        unread.set(session.todoId, session);
+      }
     }
   }
 
@@ -88,6 +98,7 @@ export function todoNextSteps(
     const question = questions.get(todo.id);
     const executing = running.get(todo.id);
     const scheduled = followups.get(todo.id);
+    const unreadSession = unread.get(todo.id);
     if (runtime?.pendingApproval) {
       steps.set(todo.id, { kind: "approval", title: runtime.pendingApproval.title, sessionId: runtime.id });
     } else if (todo.status === "done" || todo.status === "archived") {
@@ -112,6 +123,8 @@ export function todoNextSteps(
       steps.set(todo.id, { kind: "running", sessionId: executing.id, ...(label ? { label } : {}) });
     } else if (scheduled) {
       steps.set(todo.id, { kind: "followup", at: scheduled.nextRunAt, timezone: scheduled.timezone, prompt: scheduled.prompt });
+    } else if (unreadSession) {
+      steps.set(todo.id, { kind: "unread", sessionId: unreadSession.id });
     } else if (todo.status === "in_progress") {
       steps.set(todo.id, { kind: "continue" });
     }

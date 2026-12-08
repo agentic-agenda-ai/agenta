@@ -13,7 +13,8 @@ import {
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { t } from "../lib/i18n";
 import { conversationRecovery } from "../lib/conversationRecovery";
-import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
+import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, ConversationQueue, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
+import { addOptimisticMessage, removeOptimisticMessage, updateOptimisticMessageText } from "../lib/optimisticSend";
 import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { useApp } from "../state";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
@@ -24,7 +25,7 @@ import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker"
 import { RuntimeIcon } from "./RuntimeIcon";
 import { codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodexComposer } from "./useCodexComposer";
 import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
-import { decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels } from "../lib/model-favorites";
+import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels } from "../lib/model-favorites";
 import { ConversationPrompt } from "./ConversationPrompt";
 import { ConversationContextStrip } from "./ConversationContextStrip";
 import { hasConversationDraft, useConversationDraft } from "../lib/conversation-drafts";
@@ -67,7 +68,7 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   let label: string | undefined;
   let tone = "idle";
   if (!connected) {
-    label = "与 Agenta 守护进程断开";
+    label = "与 Agenta 后台服务断开";
     tone = "attention";
   } else if (stopping) {
     label = "正在停止…";
@@ -93,7 +94,7 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
     label = "执行失败";
     tone = "error";
   } else if (status === "interrupted" || lastTurn?.status === "interrupted") {
-    label = recovery?.kind === "restart" ? "守护进程重启，会话已中断"
+    label = recovery?.kind === "restart" ? "后台服务已重启，会话已中断"
       : recovery?.kind === "stopped" ? "已停止" : "会话已中断";
   } else if (status === "completed" || lastTurn?.status === "completed" || lastTurn?.status === "end_turn") {
     if (!standalone) label = "本轮已完成";
@@ -252,7 +253,7 @@ function useConversationDetails({ session, draftAgent, events }: ConversationIde
   const acp = runtime === "dsh" || runtime === "antigravity";
   const effort = catalogModel?.efforts.length === 0
     ? undefined
-    : normalizeEffort(metadata.effort) ?? normalizeEffort(session?.reasoningEffort) ?? (!session || !acp ? configured?.effort : undefined);
+    : normalizeEffort(metadata.effort) ?? normalizeEffort(session?.reasoningEffort) ?? (!session || !acp ? configuredEffort(configured) : undefined);
   const name = catalogModel?.name || decoded.model;
   const model = runtime === "dsh" ? modelDisplayName(decoded.model, name, provider) : name;
   const identity = { runtime, model, provider, effort };
@@ -405,7 +406,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
   focusOnMount?: boolean;
   todoId?: string;
   groupId?: string;
-  onSend: (input: ComposerSendInput) => Promise<boolean>;
+  onSend: (input: ComposerSendInput) => Promise<boolean | { ok: boolean; queue?: ConversationQueue }>;
   onStop: (session: Session) => void;
   inputRef?: Ref<HTMLTextAreaElement>;
   canSubmit?: boolean;
@@ -443,7 +444,13 @@ function SessionComposer(props: ConversationComposerProps) {
   const effectiveAgent = session
     ? bootstrap?.agents.find((entry) => entry.id === session.agentId) ?? draftAgent
     : draftAgent;
-  const { queue, request: queueRequest } = useConversationQueue(session?.id, connected);
+  const {
+    queue,
+    request: queueRequest,
+    applyQueue,
+    addOptimisticEntry: addOptimisticQueueEntry,
+    removeOptimisticEntry: removeOptimisticQueueEntry,
+  } = useConversationQueue(session?.id, connected);
   const recovery = useMemo(() => session && conversationRecovery(session, events), [session, events]);
   const stopping = canStopConversation(session) && (stopRequested || recovery?.kind === "stopping");
   const { identity, metadata, modelId } = useConversationDetails({ session, draftAgent: effectiveAgent, events });
@@ -554,7 +561,7 @@ function SessionComposer(props: ConversationComposerProps) {
         : currentAcpEffort ?? normalizeEffort(session.reasoningEffort) ?? normalizeEffort(metadata.effort) ?? session.effort)
     : (activeDraftTarget
         ? activeDraftTarget.effort
-        : (codex ? normalizeEffort(settings.reasoningEffort) : rememberedAcpEffort) ?? draftAgent?.effort);
+        : (codex ? normalizeEffort(settings.reasoningEffort) : rememberedAcpEffort) ?? configuredEffort(draftAgent));
   const selectedEffort = activeModelEntry
     ? (activeModelEntry.efforts.length === 0
         ? undefined
@@ -727,7 +734,8 @@ function SessionComposer(props: ConversationComposerProps) {
   const draftAcpCommands = !standalone || acp ? acpSetup.catalog?.commands : undefined;
   const nativeCommands = metadata.commands ?? (codex ? codexCatalog : draftAcpCommands) ?? [];
   const runtimeBusy = canStopConversation(session) || Boolean(session?.pendingApproval);
-  const busy = submitting || sending || switchingTarget || codexSetup.saving || acpSetup.pending;
+  const editingLocked = submitting || switchingTarget || codexSetup.saving || acpSetup.pending;
+  const busy = editingLocked || sending;
   const canChooseModel = unifiedModels.length > 0;
   const canReferenceFile = Boolean(session?.worktreePath && window.agenta?.listSessionFiles);
   const providerName = effectiveRuntime ? runtimeLabel[effectiveRuntime] : undefined;
@@ -1150,7 +1158,7 @@ function SessionComposer(props: ConversationComposerProps) {
   useLayoutEffect(() => { latestFiles.current = draft.files; }, [draft.files]);
 
   function addFiles(files: File[]) {
-    if (!mounted.current || !draftReady || submitting || sendingNow.current || files.length === 0) return false;
+    if (!mounted.current || !draftReady || editingLocked || files.length === 0) return false;
     const next = [...latestFiles.current];
     let total = next.reduce((bytes, file) => bytes + file.size, 0);
     const errors = new Set<string>();
@@ -1171,7 +1179,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }
 
   async function handleDroppedFiles(dropped: File[]) {
-    if (!dropped.length || busy) return;
+    if (!dropped.length || editingLocked) return;
     const getPath = window.agenta?.getPathForFile;
     const inspect = window.agenta?.inspectLocalPath;
     if (!getPath || !inspect) {
@@ -1183,7 +1191,7 @@ function SessionComposer(props: ConversationComposerProps) {
       const nativePath = getPath(file);
       if (nativePath) {
         const info = await inspect(nativePath).catch(() => null);
-        if (!mounted.current || sendingNow.current) return;
+        if (!mounted.current) return;
         if (info?.isDirectory) {
           addReference({
             kind: "project",
@@ -1245,9 +1253,76 @@ function SessionComposer(props: ConversationComposerProps) {
     setSending(true);
     setPanel(null);
     setAttachmentError("");
-    let reading = !direct && pending.files.length > 0;
+
+    const snapshotDraft = {
+      text: draft.text,
+      context: [...draft.context],
+      files: [...draft.files],
+    };
+    const optimisticSessionId = session && !direct && !steer && !startFromTodo ? session.id : undefined;
+    let optimisticMessageId: string | undefined;
+    let optimisticQueueId: string | undefined;
+    let clearedOptimistically = false;
+
+    const cleanupOptimistic = () => {
+      if (optimisticSessionId && optimisticMessageId) {
+        removeOptimisticMessage(optimisticSessionId, optimisticMessageId);
+        optimisticMessageId = undefined;
+      }
+      if (optimisticQueueId) {
+        removeOptimisticQueueEntry(optimisticQueueId);
+        optimisticQueueId = undefined;
+      }
+    };
+    const restoreFailedDraft = () => {
+      if (!clearedOptimistically || !mounted.current) return;
+      let needsStash = false;
+      setDraft((current) => {
+        if (!hasConversationDraft(current)) return snapshotDraft;
+        needsStash = true;
+        return current;
+      });
+      if (needsStash && stash.ready && !hasConversationDraft(stash.draft)) {
+        stash.setDraft(snapshotDraft);
+      }
+    };
+
+    const initialPreview = appendConversationContext(value, snapshotDraft.context).trim();
+    const initialQueueState = liveSendState.current;
+    const optimisticWillQueue = optimisticSessionId
+      ? shouldQueueFollowup(initialQueueState.runtimeBusy, initialQueueState.queue, initialQueueState.status)
+      : false;
+    if (optimisticSessionId) {
+      clearedOptimistically = true;
+      setHistoryIndex(undefined);
+      clearDraft(snapshotDraft);
+      if (optimisticWillQueue) {
+        optimisticQueueId = `opt-queue-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        addOptimisticQueueEntry(optimisticSessionId, {
+          id: optimisticQueueId,
+          text: initialPreview,
+          attachmentNames: snapshotDraft.files.map((file) => file.name),
+        });
+      } else {
+        optimisticMessageId = addOptimisticMessage(optimisticSessionId, {
+          text: initialPreview,
+          attachments: snapshotDraft.files.map((file) => ({
+            name: file.name,
+            mimeType: file.type || "application/octet-stream",
+            previewUrl:
+              (file.type.startsWith("image/") || /\.(png|jpe?g|gif|webp)$/i.test(file.name)) &&
+              typeof URL.createObjectURL === "function"
+                ? URL.createObjectURL(file)
+                : undefined,
+          })),
+          afterSeq: events?.at(-1)?.seq ?? 0,
+        });
+      }
+    }
+
+    let reading = !direct && snapshotDraft.files.length > 0;
     try {
-      const attachments = reading ? await Promise.all(pending.files.map(readAttachment)) : [];
+      const attachments = reading ? await Promise.all(snapshotDraft.files.map(readAttachment)) : [];
       reading = false;
       const codexOptions = !session && codex && (Object.keys(settings).length || activeDraftTarget)
         ? {
@@ -1261,33 +1336,72 @@ function SessionComposer(props: ConversationComposerProps) {
       const acpOptions = !session && acp
         ? acpSetup.choices.filter((choice) => !activeDraftTarget || choice.configId !== liveAcpEffort?.id)
         : undefined;
-      let payload = direct ? value : appendConversationContext(value, draft.context);
-      for (const reference of direct ? [] : draft.context) {
+      let payload = direct ? value : appendConversationContext(value, snapshotDraft.context);
+      for (const reference of direct ? [] : snapshotDraft.context) {
         if (reference.kind !== "thread") continue;
         const excerpt = await rpc<{ title: string; messages: Array<{ role: string; text: string }> }>(
           "session.contextExcerpt", { sessionId: reference.sessionId },
         );
         payload += "\n\nReferenced conversation excerpt\n" + JSON.stringify(excerpt);
       }
+      if (optimisticSessionId && optimisticMessageId) {
+        updateOptimisticMessageText(optimisticSessionId, optimisticMessageId, payload);
+      }
       // A cold composer has not loaded the persisted queue yet.
       const beforeQueue = liveSendState.current;
       const currentQueue = !beforeQueue.queue && session && !direct && !steer && !beforeQueue.runtimeBusy
         ? await queueRequest("session.queue") : undefined;
-      if (!mounted.current) return;
+      if (!mounted.current) {
+        cleanupOptimistic();
+        return;
+      }
       const latest = liveSendState.current;
       if (steer && (!steerTurnId || latest.steerTurnId !== steerTurnId)) {
         setAttachmentError(t("当前回合已变更。请按 Enter 发送或排队。"));
         return;
       }
       if (latest.stopping) {
+        cleanupOptimistic();
+        restoreFailedDraft();
         setAttachmentError(t("正在停止…"));
         return;
       }
-      const sent = await onSend({
+      const willQueue = !direct && !steer && Boolean(session && shouldQueueFollowup(latest.runtimeBusy, latest.queue ?? currentQueue, latest.status));
+      if (optimisticSessionId && willQueue && optimisticMessageId) {
+        removeOptimisticMessage(optimisticSessionId, optimisticMessageId);
+        optimisticMessageId = undefined;
+        if (!optimisticQueueId) {
+          optimisticQueueId = `opt-queue-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          addOptimisticQueueEntry(optimisticSessionId, {
+            id: optimisticQueueId,
+            text: payload.trim(),
+            attachmentNames: snapshotDraft.files.map((file) => file.name),
+          });
+        }
+      } else if (optimisticSessionId && !willQueue && optimisticQueueId) {
+        removeOptimisticQueueEntry(optimisticQueueId);
+        optimisticQueueId = undefined;
+        if (!optimisticMessageId) {
+          optimisticMessageId = addOptimisticMessage(optimisticSessionId, {
+            text: payload,
+            attachments: snapshotDraft.files.map((file) => ({
+              name: file.name,
+              mimeType: file.type || "application/octet-stream",
+              previewUrl:
+                (file.type.startsWith("image/") || /\.(png|jpe?g|gif|webp)$/i.test(file.name)) &&
+                typeof URL.createObjectURL === "function"
+                  ? URL.createObjectURL(file)
+                  : undefined,
+            })),
+            afterSeq: events?.at(-1)?.seq ?? 0,
+          });
+        }
+      }
+      const result = await onSend({
         text: payload, attachments, codexOptions, startFromTodo, keepDraft: direct,
         agentId: effectiveAgent?.id,
         runtimeOverride: !session && effectiveRuntime && effectiveRuntime !== draftAgent?.runtime ? effectiveRuntime : undefined,
-        queue: !direct && !steer && Boolean(session && shouldQueueFollowup(latest.runtimeBusy, latest.queue ?? currentQueue, latest.status)),
+        queue: willQueue,
         expectedTurnId: steer ? steerTurnId : undefined,
         modelOverride: !session && activeModelId && (activeModelId !== draftAgent?.model || effectiveRuntime !== draftAgent?.runtime)
           ? activeModelId
@@ -1297,12 +1411,27 @@ function SessionComposer(props: ConversationComposerProps) {
         effortOverride: !session ? selectedEffort : undefined,
         acpOptions: acpOptions?.length ? acpOptions : undefined,
       });
-      if (!sent) {
+      const sentOk = typeof result === "boolean" ? result : Boolean(result?.ok);
+      if (!sentOk) {
+        cleanupOptimistic();
+        restoreFailedDraft();
         if (mounted.current) setAttachmentError(t("消息发送失败，请重试。"));
         return;
       }
-      if (!direct) clearDraft(draft);
-      else if (commandPrefix.test(text) || typed === value) {
+      if (optimisticQueueId) {
+        removeOptimisticQueueEntry(optimisticQueueId);
+        optimisticQueueId = undefined;
+      }
+      if (
+        optimisticSessionId &&
+        typeof result === "object" &&
+        result.queue &&
+        Array.isArray(result.queue.messages)
+      ) {
+        applyQueue(optimisticSessionId, result.queue);
+      }
+      if (!direct && !clearedOptimistically) clearDraft(snapshotDraft);
+      else if (direct && (commandPrefix.test(text) || typed === value)) {
         setDraft((current) => current.text === text ? { text: "" } : {});
       }
       if (mounted.current) {
@@ -1310,6 +1439,8 @@ function SessionComposer(props: ConversationComposerProps) {
         setHistoryIndex(undefined);
       }
     } catch (error) {
+      cleanupOptimistic();
+      restoreFailedDraft();
       if (mounted.current) {
         const message = reading && error instanceof Error ? error.message : t("消息发送失败，请重试。");
         setAttachmentError(message);
@@ -1813,8 +1944,8 @@ function SessionComposer(props: ConversationComposerProps) {
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();
-        event.dataTransfer.dropEffect = busy ? "none" : "copy";
-        setDraggingFiles(!busy);
+        event.dataTransfer.dropEffect = editingLocked ? "none" : "copy";
+        setDraggingFiles(!editingLocked);
       }}
       onDragLeave={(event) => {
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
@@ -1905,7 +2036,7 @@ function SessionComposer(props: ConversationComposerProps) {
               : standalone || session?.nativeSessionId ? "当前运行时尚未上报扩展操作" : "当前可使用 Agenta 操作，扩展操作由运行时提供。")
             : undefined} />
       ) : null}
-      <ConversationContextStrip context={draft.context} disabled={busy} onOpen={openReference}
+      <ConversationContextStrip context={draft.context} disabled={editingLocked} onOpen={openReference}
         onRemove={(reference) => setDraft((current) => ({
           context: current.context.filter((entry) => conversationContextKey(entry) !== conversationContextKey(reference)),
         }))} />
@@ -1915,7 +2046,7 @@ function SessionComposer(props: ConversationComposerProps) {
             <DraftAttachmentCard
               key={`${index}-${file.name}-${file.size}`}
               file={file}
-              disabled={busy}
+              disabled={editingLocked}
               onPreview={() => setDraftPreviewImage(file)}
               onRemove={() => {
                 textarea.current?.focus();
@@ -1930,7 +2061,7 @@ function SessionComposer(props: ConversationComposerProps) {
         ref={textarea}
         value={text}
         disabled={!draftReady}
-        editingDisabled={Boolean(panel) || busy}
+        editingDisabled={Boolean(panel) || editingLocked}
         previewOpen={previewOpen}
         onPreviewOpenChange={setPreviewOpen}
         onPasteFile={(file) => addFiles([file])}
@@ -1957,11 +2088,12 @@ function SessionComposer(props: ConversationComposerProps) {
         onCompositionEnd={() => { composing.current = false; }}
         onKeyDown={onKeyDown}
         onPaste={(event) => {
-          const isImage = (file: File) => file.type.startsWith("image/");
+          const isImage = (file: File) =>
+            file.type.startsWith("image/") || (!file.type && /\.(png|jpe?g|gif|webp)$/i.test(file.name));
           const files = Array.from(event.clipboardData.files).filter(isImage);
           const pasted = files.length ? files : Array.from(event.clipboardData.items)
             .map((item) => item.getAsFile()).filter((file): file is File => Boolean(file && isImage(file)));
-          if (!pasted.length || busy) return;
+          if (!pasted.length || editingLocked) return;
           if (addFiles(pasted)) event.preventDefault();
         }}
         placeholder={t(messagePlaceholder)}
@@ -1983,7 +2115,7 @@ function SessionComposer(props: ConversationComposerProps) {
         <div className="composer-controls-left">
           <button type="button" className="composer-icon-button"
             data-tooltip={t("添加文件或上下文")} data-tooltip-detail="@ · # · $"
-            aria-label={t("添加上下文")} aria-describedby={attachmentHelpId} disabled={busy}
+            aria-label={t("添加上下文")} aria-describedby={attachmentHelpId} disabled={editingLocked}
             aria-expanded={panel === "context"} aria-controls={panel === "context" ? commandsId : undefined}
             onClick={(event) => panel === "context" ? closePanel() : openPanel("context", undefined, event.currentTarget)}>
             <PlusIcon className="size-4" aria-hidden="true" />

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, Session } from "../protocol";
+import { configuredEffort } from "../lib/model-favorites";
 import { useApp } from "../state";
 import { readChoicePreferences, removeChoicePreferences, writeChoicePreferences } from "./useAcpConversation";
 
@@ -110,7 +111,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   function chooseModel(modelId: string) {
     const model = models.find((item) => item.id === modelId);
     if (!model) return;
-    const effort = options.reasoningEffort ?? (session ?? agent)?.effort;
+    const effort = options.reasoningEffort ?? configuredEffort(session ?? agent);
     const reasoningEffort = effort && model.efforts.includes(effort)
       ? effort
       : model.defaultEffort ?? model.efforts[0];

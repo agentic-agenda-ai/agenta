@@ -27,20 +27,32 @@ import { clockTime, truncate } from "../lib/format";
 import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
 import {
+  matchedOptimisticIds,
+  reconcileOptimisticMessages,
+  useOptimisticMessages,
+  type OptimisticMessage,
+} from "../lib/optimisticSend";
+import {
   buildTimeline,
   compactInlineActivity,
   findMessageAnchor,
   formatWorkElapsed,
+  formatWorkSummary,
+  groupTurnWork,
   isTimelineMessage,
   messageTimeMarkers,
   sessionWorkProgress,
   summarizeActions,
+  summarizeWorkEntries,
   type ActionGroup,
   type CompactEntry,
+  type DisplayEntry,
   type FileChange,
+  type InlineEntry,
   type TimelineEntry,
   type TimelineMessage,
   type TimelineView,
+  type TurnWork,
 } from "../lib/timeline";
 import { useApp } from "../state";
 import { findPendingQuestion } from "./conversation-composer-state";
@@ -88,7 +100,21 @@ const toolStatusLabels = {
 };
 const toolLabels = new Map([
   ["bash", "命令执行"],
+  ["command", "命令执行"],
+  ["exec", "命令执行"],
+  ["read", "读取文件"],
+  ["files/read", "读取文件"],
+  ["edit", "编辑文件"],
+  ["write", "写入文件"],
+  ["apply_patch", "修改文件"],
+  ["delete", "删除文件"],
+  ["move", "移动文件"],
+  ["search", "搜索内容"],
+  ["grep", "搜索内容"],
+  ["glob", "查找文件"],
+  ["fetch", "获取网页"],
   ["web_search", "联网搜索"],
+  ["think", "思考"],
   ["tool", "工具调用"],
 ]);
 
@@ -171,10 +197,24 @@ function ConversationLog({
     () => (view === "inline" ? messageTimeMarkers(timeline) : undefined),
     [timeline, view],
   );
+  const optimisticMessages = useOptimisticMessages(sessionId);
+  const unmatchedOptimistic = useMemo(() => {
+    if (!optimisticMessages.length) return [];
+    const matched = matchedOptimisticIds(optimisticMessages, events ?? emptyEvents);
+    return matched.size ? optimisticMessages.filter((entry) => !matched.has(entry.id)) : [...optimisticMessages];
+  }, [events, optimisticMessages]);
+  useEffect(() => {
+    if (events?.length && optimisticMessages.length) {
+      reconcileOptimisticMessages(sessionId, events);
+    }
+  }, [events, optimisticMessages.length, sessionId]);
+  const effectivePendingSendAt =
+    pendingSendAt ??
+    (unmatchedOptimistic[0] ? Date.parse(unmatchedOptimistic[0].createdAt) : undefined);
   const work = useMemo(() => {
     if (!workProgressEnabled || view !== "inline" || connection !== "online") return;
     const history = events ?? emptyEvents;
-    const progress = sessionWorkProgress(history, session, pendingSendAt);
+    const progress = sessionWorkProgress(history, session, effectivePendingSendAt);
     if (!progress || !session) return progress;
     const question = findPendingQuestion(history, session);
     const waitingForAnswer =
@@ -182,7 +222,11 @@ function ConversationLog({
       (progress.beforeSeq === undefined ? session.status === "running" : question.seq >= progress.beforeSeq);
     if (waitingForAnswer || conversationRecovery(session, history)?.kind === "stopping") return;
     return progress;
-  }, [connection, events, pendingSendAt, session, view, workProgressEnabled]);
+  }, [connection, effectivePendingSendAt, events, session, view, workProgressEnabled]);
+  const displayRows: readonly DisplayEntry[] = useMemo(
+    () => (view === "inline" ? groupTurnWork(rows, work?.beforeSeq) : rows),
+    [rows, view, work?.beforeSeq],
+  );
   const anchorSeq = targetSeq === undefined ? undefined : findMessageAnchor(timeline, targetSeq);
 
   useImperativeHandle(logRef, () => scrollRef.current!, []);
@@ -194,7 +238,7 @@ function ConversationLog({
     setShowJump(!isNearLatest(log));
   }, []);
 
-  useLayoutEffect(syncLatest, [syncLatest, rows, work]);
+  useLayoutEffect(syncLatest, [syncLatest, displayRows, unmatchedOptimistic, work]);
   useLayoutEffect(() => {
     const observer = new ResizeObserver(syncLatest);
     if (scrollRef.current) observer.observe(scrollRef.current);
@@ -212,7 +256,9 @@ function ConversationLog({
       const row = log?.querySelector<HTMLElement>(`[data-message-seq="${anchorSeq}"]`);
       if (!log || !row) return;
       followLatest.current = false;
-      const workGroup = row.closest<HTMLDetailsElement>("details.transcript-finished-work");
+      const workGroup = row.closest<HTMLDetailsElement>(
+        "details.transcript-finished-work, details.transcript-turn-rollup",
+      );
       if (workGroup) workGroup.open = true;
       log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top - 10;
       row.focus({ preventScroll: true });
@@ -232,8 +278,9 @@ function ConversationLog({
   function renderRow(entry: CompactEntry): ReactNode {
     if (entry.kind === "finishedWork") {
       const label = t("已工作 {0}", entry.elapsed);
+      const summaryText = formatWorkSummary(summarizeWorkEntries(entry.entries), language === "en");
       return (
-        <FinishedWorkRow key={entry.seq} label={label} initiallyOpen={!followLatest.current}>
+        <FinishedWorkRow key={entry.seq} label={label} summaryText={summaryText}>
           {entry.entries.map(renderRow)}
         </FinishedWorkRow>
       );
@@ -276,12 +323,34 @@ function ConversationLog({
     );
   }
 
-  const renderedRows = rows.map(renderRow);
+  function renderDisplayRow(entry: DisplayEntry): ReactNode {
+    if (entry.kind === "turnWork") {
+      return (
+        <TurnWorkRow
+          key={entry.seq}
+          entry={entry}
+          english={language === "en"}
+          onOpenFile={openFile}
+          renderInner={renderRow}
+        />
+      );
+    }
+    return renderRow(entry);
+  }
+
+  const renderedRows = displayRows.map(renderDisplayRow);
+  const hasUnmatchedOptimistic = unmatchedOptimistic.length > 0;
+  for (const pendingMessage of unmatchedOptimistic) {
+    renderedRows.push(<OptimisticMessageRow key={pendingMessage.id} entry={pendingMessage} />);
+  }
   if (work) {
     const beforeSeq = work.beforeSeq ?? Infinity;
-    const index = rows.findIndex((row) => row.seq >= beforeSeq);
+    const index =
+      work.beforeSeq === undefined && hasUnmatchedOptimistic
+        ? renderedRows.length
+        : displayRows.findIndex((row) => row.seq >= beforeSeq);
     renderedRows.splice(
-      index < 0 ? rows.length : index,
+      index < 0 ? renderedRows.length : index,
       0,
       <SessionWorkProgress key="working" startedAt={work.startedAt} />,
     );
@@ -472,26 +541,199 @@ function MessageRow({
   );
 }
 
+function OptimisticMessageRow({ entry }: { entry: OptimisticMessage }) {
+  return (
+    <article
+      className="event user transcript-message user is-optimistic"
+      aria-label={t("发送中…")}
+    >
+      {entry.text ? <div className="user-message">{entry.text}</div> : null}
+      {entry.attachments.length ? (
+        <div className="transcript-attachments" role="group" aria-label={t("附件")}>
+          {entry.attachments.map((attachment, index) => (
+            <div
+              className={`transcript-attachment${attachment.previewUrl ? " is-image" : ""}`}
+              key={`${index}-${attachment.name}`}
+            >
+              {attachment.previewUrl ? (
+                <div className="transcript-attachment-card">
+                  <img
+                    className="transcript-attachment-card-img"
+                    src={attachment.previewUrl}
+                    alt={attachment.name}
+                  />
+                </div>
+              ) : (
+                <span className="transcript-attachment-name" title={attachment.name}>
+                  {attachment.name}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : null}
+      <footer className="transcript-message-footer" aria-hidden="true">
+        <span className="transcript-sending-label">{t("发送中…")}</span>
+      </footer>
+    </article>
+  );
+}
+
 function FinishedWorkRow({
   label,
-  initiallyOpen,
+  summaryText,
   children,
 }: {
   label: string;
-  initiallyOpen: boolean;
+  summaryText: string;
   children: ReactNode[];
 }) {
-  const [open, setOpen] = useState(initiallyOpen);
-  if (!children.length) return <div className="transcript-finished-work">{label}</div>;
+  if (!children.length) return <div className="transcript-finished-work transcript-finished-work-plain">{label}</div>;
   return (
-    <details
-      className="transcript-finished-work"
-      open={open}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
-    >
-      <summary>{label}</summary>
+    <details className="transcript-finished-work">
+      <summary aria-label={summaryText ? `${label} · ${summaryText}` : label}>
+        <span className="transcript-finished-work-elapsed">{label}</span>
+        <span className="transcript-finished-work-summary">
+          <span className="transcript-milestone-icon">{workToolIcon("rollup")}</span>
+          <span className="transcript-milestone-label">{summaryText || t("查看过程细节")}</span>
+          <ChevronRightIcon className="transcript-milestone-chevron size-3.5" aria-hidden="true" />
+        </span>
+      </summary>
       <div className="transcript-finished-entries">{children}</div>
     </details>
+  );
+}
+
+function TurnWorkRow({
+  entry,
+  english,
+  onOpenFile,
+  renderInner,
+}: {
+  entry: TurnWork;
+  english: boolean;
+  onOpenFile?: OpenFile;
+  renderInner: (item: InlineEntry) => ReactNode;
+}) {
+  const summaryText = formatWorkSummary(entry.summary, english);
+  const stepCount = entry.summary.totalTools + entry.summary.thoughts + entry.summary.approvals;
+  const showRollup =
+    !entry.live || stepCount >= 2 || entry.entries.length >= 2 || Boolean(entry.hasTrailingAssistant);
+  const hasFailed = entry.summary.states.has("failed");
+  const hasInterrupted = entry.summary.states.has("interrupted");
+  const rollupState =
+    !entry.live || hasFailed ? (
+      <span className="transcript-group-states">
+        {hasFailed ? <ActivityStatus status="failed" /> : null}
+        {!entry.live && hasInterrupted ? <ActivityStatus status="interrupted" /> : null}
+      </span>
+    ) : null;
+
+  const livePlan =
+    entry.live && entry.latest.plan && (!entry.hasTrailingAssistant || !entry.latest.plan.inactive)
+      ? entry.latest.plan
+      : undefined;
+  const liveReasoning =
+    entry.live &&
+    entry.latest.reasoning &&
+    (!entry.hasTrailingAssistant || entry.latest.reasoning.status === "running")
+      ? entry.latest.reasoning
+      : undefined;
+  const liveAction =
+    entry.live &&
+    entry.latest.action &&
+    (!entry.hasTrailingAssistant || entry.latest.action.status === "running")
+      ? entry.latest.action
+      : undefined;
+  const hasLiveStrip = Boolean(livePlan || liveReasoning || liveAction);
+
+  return (
+    <div className="transcript-turn-work" data-live={entry.live ? "" : undefined}>
+      {showRollup ? (
+        <details className="transcript-milestone transcript-turn-rollup" data-inline="">
+          <summary>
+            <span className="transcript-milestone-icon">{workToolIcon("rollup")}</span>
+            <span className="transcript-milestone-label">{summaryText || t("执行过程")}</span>
+            {rollupState}
+            <ChevronRightIcon className="transcript-milestone-chevron size-3.5" aria-hidden="true" />
+          </summary>
+          <div className="transcript-activity-content transcript-turn-entries">
+            {entry.entries.map(renderInner)}
+          </div>
+        </details>
+      ) : null}
+      {hasLiveStrip ? (
+        <div className="transcript-live-status">
+          {livePlan ? (
+            <ActivityRow key={`plan-${livePlan.seq}`} entry={livePlan} view="inline" onOpenFile={onOpenFile} />
+          ) : null}
+          {liveReasoning ? (
+            <Milestone
+              key={`reasoning-${liveReasoning.seq}`}
+              className="transcript-reasoning"
+              iconName="reasoning"
+              label={t(liveReasoning.status === "running" ? "思考中…" : "思考过程")}
+              subject={liveReasoning.text.trimStart().split("\n", 1)[0].replace(/^\*\*(.+)\*\*$/, "$1")}
+              view="inline"
+              live={liveReasoning.status === "running"}
+            >
+              <Markdown text={liveReasoning.text} streaming={liveReasoning.status === "running"} />
+            </Milestone>
+          ) : null}
+          {liveAction ? (
+            <LiveActionRow key={`action-${liveAction.seq}`} entry={liveAction} onOpenFile={onOpenFile} />
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function LiveActionRow({
+  entry,
+  onOpenFile,
+}: {
+  entry: Extract<InlineEntry, { kind: "tool" | "file" }>;
+  onOpenFile?: OpenFile;
+}) {
+  if (entry.kind === "file") {
+    return <ActivityRow entry={entry} view="inline" onOpenFile={onOpenFile} />;
+  }
+  const changes = entry.changes ?? [];
+  const rawSubject = toolSubject(entry);
+  const compactSubject = rawSubject?.replace(/\s+/g, " ").trim();
+  const isSearch = entry.name === "web_search";
+  const label = isSearch
+    ? t(entry.status === "running" ? "正在联网搜索…" : "联网搜索")
+    : changes.length
+      ? t("文件变更（{0}）", changes.length)
+      : t(toolLabels.get(entry.name) ?? entry.name);
+  const subject = changes.length ? changes[0]?.path : compactSubject;
+  const iconName = changes.length ? "file" : entry.name;
+  const output =
+    changes.length && entry.output.trim() === changes.map(({ path }) => path).join("\n")
+      ? ""
+      : entry.output;
+  const fullTitle =
+    entry.command ||
+    (rawSubject && (rawSubject.length > 90 || rawSubject.includes("\n")) ? rawSubject : undefined);
+  return (
+    <Milestone
+      iconName={iconName}
+      label={label}
+      subject={subject}
+      view="inline"
+      live={entry.status === "running"}
+      state={entry.status !== "completed" ? <ActivityStatus status={entry.status} exitCode={entry.exitCode} /> : null}
+    >
+      <ToolDetailsBody
+        fullTitle={fullTitle}
+        cwd={entry.cwd}
+        changes={changes}
+        output={output}
+        onOpenFile={onOpenFile}
+      />
+    </Milestone>
   );
 }
 
@@ -817,6 +1059,34 @@ function toolSubject(entry: Extract<ActivityEntry, { kind: "tool" }>) {
     : entry.changes?.[0]?.path;
 }
 
+function ToolDetailsBody({
+  fullTitle,
+  cwd,
+  changes,
+  output,
+  onOpenFile,
+}: {
+  fullTitle?: string;
+  cwd?: string;
+  changes: FileChange[];
+  output: string;
+  onOpenFile?: OpenFile;
+}) {
+  if (!changes.length && !output && !fullTitle && !cwd) return null;
+  return (
+    <>
+      {fullTitle ? <pre className="transcript-tool-output">{fullTitle}</pre> : null}
+      {cwd ? (
+        <div className="transcript-tool-cwd">
+          {t("工作目录")} {cwd}
+        </div>
+      ) : null}
+      {changes.length ? <ChangedFiles changes={changes} onOpenFile={onOpenFile} inline /> : null}
+      {output ? <ActivityOutput text={output} /> : null}
+    </>
+  );
+}
+
 function ToolActivity({
   entry,
   view,
@@ -847,18 +1117,13 @@ function ToolActivity({
         live={entry.status === "running"}
         state={<ActivityStatus status={entry.status} exitCode={entry.exitCode} />}
       >
-        {changes.length || output || fullTitle || entry.cwd ? (
-          <>
-            {fullTitle ? <pre className="transcript-tool-output">{fullTitle}</pre> : null}
-            {entry.cwd ? (
-              <div className="transcript-tool-cwd">
-                {t("工作目录")} {entry.cwd}
-              </div>
-            ) : null}
-            {changes.length ? <ChangedFiles changes={changes} onOpenFile={onOpenFile} inline /> : null}
-            {output ? <ActivityOutput text={output} /> : null}
-          </>
-        ) : null}
+        <ToolDetailsBody
+          fullTitle={fullTitle}
+          cwd={entry.cwd}
+          changes={changes}
+          output={output}
+          onOpenFile={onOpenFile}
+        />
       </Milestone>
     );
   }

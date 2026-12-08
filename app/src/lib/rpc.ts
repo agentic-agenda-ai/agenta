@@ -156,7 +156,7 @@ export class RpcClient {
       if (this.ws === socket) this.ws = null;
       this.setStatus("offline");
       this.openPromise = null;
-      this.openReject?.(new Error(t("与 agentad 的连接已断开")));
+      this.openReject?.(new Error(t("与 Agenta 后台服务的连接已断开")));
       this.openResolve = null;
       this.openReject = null;
       if (this.openTimer) {
@@ -165,7 +165,7 @@ export class RpcClient {
       }
       for (const [id, pending] of this.pending) {
         window.clearTimeout(pending.timer);
-        pending.reject(new Error(t("与 agentad 的连接已断开")));
+        pending.reject(new Error(t("与 Agenta 后台服务的连接已断开")));
         this.pending.delete(id);
       }
       if (!this.remote || this.port) this.scheduleReconnect();
@@ -205,7 +205,7 @@ export class RpcClient {
         this.openResolve = resolve;
         this.openReject = reject;
         this.openTimer = window.setTimeout(() => {
-          this.openReject?.(new Error(t("连接 agentad 超时")));
+          this.openReject?.(new Error(t("连接 Agenta 后台服务超时")));
           this.openPromise = null;
           this.openResolve = null;
           this.openReject = null;
@@ -221,13 +221,13 @@ export class RpcClient {
     // Remote mutations must fail immediately offline instead of waiting to send
     // on whichever socket opens next. Bootstrap is a read, including at startup.
     if (this.remote && method !== "app.bootstrap" && this.ws?.readyState !== WebSocket.OPEN) {
-      throw new Error(t("agentad 未连接"));
+      throw new Error(t("Agenta 后台服务未连接"));
     }
     if (this.ws?.readyState !== WebSocket.OPEN) await this.ensureOpen();
     const id = this.nextId++;
     const socket = this.ws;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      throw new Error(t("agentad 未连接"));
+      throw new Error(t("Agenta 后台服务未连接"));
     }
     return new Promise<T>((resolve, reject) => {
       const timer = window.setTimeout(() => {
@@ -265,7 +265,7 @@ export class RpcClient {
     this.closed = true;
     this.offEnvironment?.();
     if (this.openTimer) window.clearTimeout(this.openTimer);
-    this.openReject?.(new Error(t("与 agentad 的连接已断开")));
+    this.openReject?.(new Error(t("与 Agenta 后台服务的连接已断开")));
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.ws?.close();

@@ -191,7 +191,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const rpc = useCallback(
     async <T,>(method: string, params?: unknown, options?: RpcOptions): Promise<T> => {
       const client = clientRef.current;
-      if (!client) throw new Error(t("agentad 客户端尚未初始化"));
+      if (!client) throw new Error(t("Agenta 后台服务客户端正在初始化"));
       try {
         return await client.rpc<T>(method, params);
       } catch (cause) {

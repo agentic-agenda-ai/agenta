@@ -73,7 +73,7 @@ export function conversationRecovery(
 
 
 export function conversationRunningLabel(session: Session, events: readonly SessionEvent[] | undefined, connected: boolean) {
-  if (!connected) return "与 Agenta 守护进程断开";
+  if (!connected) return "与 Agenta 后台服务断开";
   switch (conversationRecovery(session, events)?.kind) {
     case "stopping": return "正在停止…";
     case "reconnecting": return "模型正在重连…";

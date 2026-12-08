@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  configuredEffort,
   decodeModelIdentity,
   loadFavoriteModels,
   normalizeEffort,
@@ -95,6 +96,20 @@ test("pickEffortForModel respects preferred, falls back to defaultEffort, then f
   assert.equal(pickEffortForModel(codex, "ultra"), "medium");
   assert.equal(pickEffortForModel({ efforts: ["max"], defaultEffort: "" }, "low"), "max");
   assert.equal(pickEffortForModel({ efforts: [], defaultEffort: undefined }, "high"), undefined);
+});
+
+test("configuredEffort preserves granular reasoningEffort such as xhigh over coarse bucket effort", () => {
+  const agent = {
+    runtime: "antigravity",
+    model: "gemini-4-neon",
+    effort: "high",
+    reasoningEffort: "xhigh",
+  };
+  assert.equal(configuredEffort(agent), "xhigh");
+  assert.equal(configuredEffort({ effort: "high", reasoningEffort: "  " }), "high");
+  assert.equal(configuredEffort(undefined), undefined);
+  const neon = sampleRuntimes[1].models[0];
+  assert.equal(pickEffortForModel(neon, configuredEffort(agent)), "xhigh");
 });
 
 test("ACP's live effort choices apply only to its reported model", () => {

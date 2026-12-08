@@ -340,6 +340,16 @@
   background: var(--t3-warning);
 }
 
+.conversation-tab-unread-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  flex: none;
+  margin-inline-end: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
 .conversation-reader-tab[data-session-state="running"] {
   background: color-mix(in srgb, var(--accent) 10%, var(--t3-secondary));
   border-color: color-mix(in srgb, var(--accent) 36%, transparent);
@@ -517,12 +527,21 @@
 .conversation-artifact-preview > header {
   display: flex;
   flex: none;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 8px;
+  gap: 12px;
+  padding-bottom: 10px;
   border-bottom: 1px solid var(--t3-contrast-border);
   overflow-wrap: anywhere;
+}
+
+.conversation-artifact-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
 }
 
 .conversation-artifact-preview small {
@@ -531,12 +550,89 @@
   font-family: var(--font-mono);
 }
 
+.conversation-artifact-lang,
+.conversation-artifact-lines {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--t3-secondary);
+  border: 1px solid var(--t3-contrast-border);
+  color: var(--t3-contrast-muted-foreground);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.conversation-artifact-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.conversation-artifact-copy.ghost-button,
 .conversation-artifact-open.ghost-button {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--t3-contrast-border);
+  border-radius: 8px;
+  background: var(--t3-secondary);
+  color: var(--t3-contrast-foreground);
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
+}
+
+.conversation-artifact-copy.ghost-button:hover,
+.conversation-artifact-open.ghost-button:hover {
+  background: var(--t3-contrast-accent);
+}
+
+.conversation-artifact-open-group {
+  display: inline-flex;
+  align-items: stretch;
+  height: 28px;
+  border: 1px solid var(--t3-contrast-border);
+  border-radius: 8px;
+  background: var(--t3-secondary);
+  overflow: hidden;
+}
+
+.conversation-artifact-open-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  color: var(--t3-contrast-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.conversation-artifact-open.is-split {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  padding: 0;
+  border: 0;
+  border-inline-start: 1px solid var(--t3-contrast-border);
+  background: transparent;
+  color: var(--t3-contrast-muted-foreground);
+  cursor: pointer;
+}
+
+.conversation-artifact-open-primary:is(:hover, :focus-visible):not(:disabled),
+.conversation-artifact-open.is-split:is(:hover, :focus-visible):not(:disabled) {
+  background: var(--t3-contrast-accent);
+  color: var(--t3-contrast-foreground);
 }
 
 .conversation-artifact-open-options {
@@ -546,8 +642,9 @@
   align-self: start;
   justify-self: end;
   position-try-fallbacks: flip-block, flip-inline;
+  min-width: 204px;
   margin: 4px 0;
-  padding: 4px;
+  padding: 6px;
   border: 1px solid var(--t3-contrast-border);
   border-radius: 10px;
   color: var(--t3-contrast-popover-foreground);
@@ -555,14 +652,30 @@
   box-shadow: 0 12px 32px rgb(0 0 0 / 32%);
 }
 
+.conversation-artifact-open-section {
+  padding: 4px 8px 3px;
+  color: var(--t3-contrast-muted-foreground);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.conversation-artifact-open-divider {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--t3-contrast-border);
+}
+
 .conversation-artifact-open-options > button {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
   min-height: 30px;
-  padding: 4px 8px;
+  padding: 5px 8px;
   text-align: start;
-  border-radius: 6px;
-  font-size: 13px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  color: var(--t3-contrast-popover-foreground);
 }
 
 .conversation-artifact-open-options > button:is(:hover, :focus-visible) {
@@ -587,6 +700,42 @@
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.55;
+}
+
+.artifact-code {
+  display: table;
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.artifact-code-line {
+  display: table-row;
+}
+
+.artifact-code-line.is-highlighted {
+  background: color-mix(in srgb, var(--t3-primary) 12%, transparent);
+}
+
+.artifact-code-gutter {
+  display: table-cell;
+  width: 1%;
+  min-width: 38px;
+  padding: 0 12px 0 4px;
+  text-align: right;
+  color: var(--t3-contrast-muted-foreground);
+  opacity: 0.55;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  vertical-align: top;
+}
+
+.artifact-code-text {
+  display: table-cell;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-inline-end: 8px;
 }
 
 .conversation-artifact-content mark {

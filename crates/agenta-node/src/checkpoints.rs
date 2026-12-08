@@ -83,11 +83,17 @@ struct TurnCheckpoint {
     checkpoint: WorkspaceCheckpoint,
 }
 
+#[derive(Clone)]
 struct Repo {
     root: PathBuf,
     git_dir: PathBuf,
+    common_dir: PathBuf,
 }
 
+#[derive(Clone)]
+pub struct DiscoveredRepo(Repo);
+
+#[derive(Clone)]
 pub struct ReviewWorkspace {
     scope: Scope,
     repo: Option<Repo>,
@@ -100,6 +106,65 @@ pub struct GitBoundary<'a> {
 }
 
 impl WorktreeManager {
+    /// Verify the linked checkout against the location assigned by ensure()
+    /// and return its discovered repository metadata so callers can avoid a
+    /// duplicate `git rev-parse` pass.
+    pub async fn verify_checkout(
+        &self,
+        session: &Session,
+        workspace: &Workspace,
+        cwd: &Path,
+    ) -> Result<Option<DiscoveredRepo>> {
+        let Some(name) = session
+            .branch
+            .as_deref()
+            .and_then(|branch| branch.strip_prefix("agenta/"))
+        else {
+            return Ok(None);
+        };
+        let suffix = short_id(&session.id);
+        if workspace.kind != WorkspaceKind::Repo
+            || suffix.is_empty()
+            || !safe_component(name)
+            || !name.ends_with(&format!("-{suffix}"))
+        {
+            return Ok(None);
+        }
+        let workspace_path = Path::new(&workspace.path);
+        let Some(repo_name) = workspace_path.file_name() else {
+            return Ok(None);
+        };
+        let Ok(root) = fs::canonicalize(&self.root).await else {
+            return Ok(None);
+        };
+        if cwd != root.join(repo_name).join(name)
+            || !fs::symlink_metadata(cwd.join(".git"))
+                .await
+                .is_ok_and(|entry| entry.is_file())
+        {
+            return Ok(None);
+        }
+        let (checkout, original) =
+            tokio::try_join!(Repo::discover(cwd), Repo::discover(workspace_path))?;
+        let (Some(checkout), Some(original)) = (checkout, original) else {
+            return Ok(None);
+        };
+        let common = &original.common_dir;
+        if checkout.root != cwd
+            || checkout.git_dir.parent() != Some(common.join("worktrees").as_path())
+            || checkout.common_dir != *common
+        {
+            return Ok(None);
+        }
+        let backlink = fs::read(checkout.git_dir.join("gitdir")).await?;
+        let backlink = checkout.git_dir.join(path_from_output(&backlink)?);
+        if fs::canonicalize(backlink).await? == cwd.join(".git") {
+            Ok(Some(DiscoveredRepo(checkout)))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Verify the linked checkout against the location assigned by ensure().
     /// Checking the Git back pointer rules out an ordinary checkout or a copied
     /// .git pointer at that location.
@@ -109,50 +174,7 @@ impl WorktreeManager {
         workspace: &Workspace,
         cwd: &Path,
     ) -> Result<bool> {
-        let Some(name) = session
-            .branch
-            .as_deref()
-            .and_then(|branch| branch.strip_prefix("agenta/"))
-        else {
-            return Ok(false);
-        };
-        let suffix = short_id(&session.id);
-        if workspace.kind != WorkspaceKind::Repo
-            || suffix.is_empty()
-            || !safe_component(name)
-            || !name.ends_with(&format!("-{suffix}"))
-        {
-            return Ok(false);
-        }
-        let workspace_path = Path::new(&workspace.path);
-        let Some(repo_name) = workspace_path.file_name() else {
-            return Ok(false);
-        };
-        let Ok(root) = fs::canonicalize(&self.root).await else {
-            return Ok(false);
-        };
-        if cwd != root.join(repo_name).join(name)
-            || !fs::symlink_metadata(cwd.join(".git"))
-                .await
-                .is_ok_and(|entry| entry.is_file())
-        {
-            return Ok(false);
-        }
-        let (checkout, original) =
-            tokio::try_join!(Repo::discover(cwd), Repo::discover(workspace_path))?;
-        let (Some(checkout), Some(original)) = (checkout, original) else {
-            return Ok(false);
-        };
-        let common = original.common_dir().await?;
-        if checkout.root != cwd
-            || checkout.git_dir.parent() != Some(common.join("worktrees").as_path())
-            || checkout.common_dir().await? != common
-        {
-            return Ok(false);
-        }
-        let backlink = fs::read(checkout.git_dir.join("gitdir")).await?;
-        let backlink = checkout.git_dir.join(path_from_output(&backlink)?);
-        Ok(fs::canonicalize(backlink).await? == cwd.join(".git"))
+        Ok(self.verify_checkout(session, workspace, cwd).await?.is_some())
     }
 
     pub async fn owns_scratch(&self, session_id: &str, cwd: &Path) -> bool {
@@ -181,14 +203,27 @@ impl ReviewWorkspace {
         git_boundary: Option<GitBoundary<'_>>,
         allow_plain: bool,
     ) -> Result<Option<Self>> {
+        Self::open_with_repo(home, session_id, cwd, git_boundary, allow_plain, None).await
+    }
+
+    /// Open a review workspace, optionally reusing repository metadata from an
+    /// earlier checkout verification pass.
+    pub async fn open_with_repo(
+        home: &Path,
+        session_id: &str,
+        cwd: PathBuf,
+        git_boundary: Option<GitBoundary<'_>>,
+        allow_plain: bool,
+        discovered: Option<DiscoveredRepo>,
+    ) -> Result<Option<Self>> {
         ensure!(safe_component(session_id), "无效的会话 ID");
-        let mut repo = Repo::discover(&cwd).await?;
+        let mut repo = match discovered {
+            Some(DiscoveredRepo(repo)) => Some(repo),
+            None => Repo::discover(&cwd).await?,
+        };
         if let (Some(repo_info), Some(boundary)) = (repo.as_ref(), git_boundary) {
             let metadata_in_scope = repo_info.git_dir.starts_with(boundary.directory)
-                && repo_info
-                    .common_dir()
-                    .await?
-                    .starts_with(boundary.directory);
+                && repo_info.common_dir.starts_with(boundary.directory);
             if !repo_info.root.starts_with(boundary.directory)
                 || (!metadata_in_scope
                     && boundary.trusted_linked_root != Some(repo_info.root.as_path()))
@@ -227,7 +262,7 @@ impl ReviewWorkspace {
     pub async fn use_managed_checkout_identity(&mut self) -> Result<()> {
         let repo = self.repo.as_ref().context("会话没有 Git 仓库")?;
         ensure!(repo.root == self.scope.cwd, "需要独立 worktree 根目录");
-        self.scope.managed_repo = Some(repo.common_dir().await?);
+        self.scope.managed_repo = Some(repo.common_dir.clone());
         Ok(())
     }
 
@@ -324,17 +359,23 @@ impl ReviewWorkspace {
 
     pub async fn capture(&self) -> Result<WorkspaceCheckpoint> {
         let shadow = self.checkpoint_repo().await?;
-        let head = if self.repo.is_some() {
-            resolve_commit(&self.scope.cwd, "HEAD").await?
-        } else {
-            None
-        };
-        let index_clean = if self.repo.is_some() {
-            self.index_clean().await?
-        } else {
-            false
-        };
-        let tree = self.snapshot(&shadow).await?;
+        let (head, index_clean, tree) = tokio::try_join!(
+            async {
+                if self.repo.is_some() {
+                    resolve_commit(&self.scope.cwd, "HEAD").await
+                } else {
+                    Ok(None)
+                }
+            },
+            async {
+                if self.repo.is_some() {
+                    self.index_clean().await
+                } else {
+                    Ok(false)
+                }
+            },
+            self.snapshot(&shadow),
+        )?;
         Ok(WorkspaceCheckpoint {
             scope: self.scope.clone(),
             tree,
@@ -707,7 +748,33 @@ impl ReviewWorkspace {
 
     async fn snapshot(&self, shadow: &ShadowGit) -> Result<String> {
         let cwd = &self.scope.cwd;
-        let (tracked, untracked) = if self.repo.is_some() {
+        let temp = TempDirectory::create(shadow.path.parent().unwrap())?;
+        let temp_index = temp.0.join("index");
+        let persistent_index = self.storage.join("index");
+        let reused_index = if fs::symlink_metadata(&persistent_index)
+            .await
+            .is_ok_and(|entry| entry.is_file())
+        {
+            fs::copy(&persistent_index, &temp_index).await.is_ok()
+        } else {
+            false
+        };
+        let existing_index_fut = async {
+            if !reused_index {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            let mut command = shadow.worktree_command(cwd);
+            command.env("GIT_INDEX_FILE", &temp_index);
+            match run(command, &["ls-files", "-z"], None).await {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(_) => {
+                    let _ = fs::remove_file(&temp_index).await;
+                    Ok(None)
+                }
+            }
+        };
+
+        let (tracked, untracked, existing_index) = if self.repo.is_some() {
             tokio::try_join!(
                 run(git(cwd), &["ls-files", "--stage", "-z", "--", "."], None),
                 run(
@@ -721,11 +788,11 @@ impl ReviewWorkspace {
                         "."
                     ],
                     None
-                )
+                ),
+                existing_index_fut,
             )?
         } else {
-            (
-                Vec::new(),
+            let (untracked, existing_index) = tokio::try_join!(
                 run(
                     shadow.worktree_command(cwd),
                     &[
@@ -737,11 +804,13 @@ impl ReviewWorkspace {
                         ".",
                     ],
                     None,
-                )
-                .await?,
-            )
+                ),
+                existing_index_fut,
+            )?;
+            (Vec::new(), untracked, existing_index)
         };
         let mut paths = BTreeSet::new();
+        let mut gitlink_names = BTreeSet::new();
         let mut gitlinks = Vec::new();
         for entry in nul_records(&tracked) {
             let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
@@ -752,6 +821,7 @@ impl ReviewWorkspace {
                 .strip_prefix(b"160000 ")
                 .and_then(|oid| oid.strip_suffix(b" 0"))
             {
+                gitlink_names.insert(name);
                 gitlinks.extend_from_slice(b"160000 ");
                 gitlinks.extend_from_slice(link);
                 gitlinks.push(b'\t');
@@ -762,70 +832,121 @@ impl ReviewWorkspace {
             }
         }
         paths.extend(nul_records(&untracked));
+        let mut kept_files = BTreeSet::new();
         let mut files = Vec::new();
         for name in paths {
             let path = path_from_bytes(name)?;
             if !cwd.join(&path).starts_with(self.storage.parent().unwrap())
                 && snapshot_file(cwd, &path)?
             {
+                kept_files.insert(name);
                 files.extend_from_slice(name);
                 files.push(0);
             }
         }
-        let temp = TempDirectory::create(shadow.path.parent().unwrap())?;
-        let command = || {
-            let mut command = shadow.worktree_command(cwd);
-            command.env("GIT_INDEX_FILE", temp.0.join("index"));
-            command
+        let mut removed = Vec::new();
+        if let Some(existing_bytes) = existing_index.as_deref() {
+            for name in nul_records(existing_bytes) {
+                if !kept_files.contains(name) && !gitlink_names.contains(name) {
+                    removed.extend_from_slice(name);
+                    removed.push(0);
+                }
+            }
+        }
+        let tree = match build_snapshot_tree(shadow, cwd, &temp_index, &files, &gitlinks, &removed).await {
+            Ok(tree) => tree,
+            Err(_) if existing_index.is_some() => {
+                let _ = fs::remove_file(&temp_index).await;
+                build_snapshot_tree(shadow, cwd, &temp_index, &files, &gitlinks, &[]).await?
+            }
+            Err(error) => return Err(error),
         };
-        if !files.is_empty() {
-            run(
-                command(),
-                &[
-                    "--literal-pathspecs",
-                    "add",
-                    "--force",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ],
-                Some(&files),
-            )
-            .await?;
+        if fs::symlink_metadata(&temp_index).await.is_ok() {
+            let _ = fs::rename(&temp_index, &persistent_index).await;
         }
-        if !gitlinks.is_empty() {
-            run(
-                command(),
-                &["update-index", "-z", "--index-info"],
-                Some(&gitlinks),
-            )
-            .await?;
-        }
-        Ok(output_text(&run(command(), &["write-tree"], None).await?)
-            .trim()
-            .to_owned())
+        Ok(tree)
     }
 }
 
-impl Repo {
-    async fn common_dir(&self) -> Result<PathBuf> {
-        git_path(
-            &self.root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+async fn build_snapshot_tree(
+    shadow: &ShadowGit,
+    cwd: &Path,
+    index_file: &Path,
+    files: &[u8],
+    gitlinks: &[u8],
+    removed: &[u8],
+) -> Result<String> {
+    let command = || {
+        let mut command = shadow.worktree_command(cwd);
+        command.env("GIT_INDEX_FILE", index_file);
+        command
+    };
+    if !removed.is_empty() {
+        run(
+            command(),
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            Some(removed),
         )
-        .await
+        .await?;
     }
+    if !files.is_empty() {
+        run(
+            command(),
+            &[
+                "--literal-pathspecs",
+                "add",
+                "--force",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            Some(files),
+        )
+        .await?;
+    }
+    if !gitlinks.is_empty() {
+        run(
+            command(),
+            &["update-index", "-z", "--index-info"],
+            Some(gitlinks),
+        )
+        .await?;
+    }
+    Ok(output_text(&run(command(), &["write-tree"], None).await?)
+        .trim()
+        .to_owned())
+}
 
+impl Repo {
     async fn discover(cwd: &Path) -> Result<Option<Self>> {
         let output = git(cwd)
-            .args(["rev-parse", "--show-toplevel"])
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            ])
             .output()
             .await?;
         if !output.status.success() {
             return Ok(None);
         }
-        let root = fs::canonicalize(path_from_output(&output.stdout)?).await?;
-        let git_dir = git_path(cwd, &["rev-parse", "--absolute-git-dir"]).await?;
-        Ok(Some(Self { root, git_dir }))
+        let raw = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        let mut lines = raw.split(|byte| *byte == b'\n');
+        let (Some(top), Some(git_dir), Some(common)) = (lines.next(), lines.next(), lines.next())
+        else {
+            bail!("git rev-parse 输出格式无效");
+        };
+        let (root, git_dir, common_dir) = tokio::try_join!(
+            fs::canonicalize(path_from_bytes(top)?),
+            fs::canonicalize(path_from_bytes(git_dir)?),
+            fs::canonicalize(path_from_bytes(common)?),
+        )?;
+        Ok(Some(Self {
+            root,
+            git_dir,
+            common_dir,
+        }))
     }
 }
 

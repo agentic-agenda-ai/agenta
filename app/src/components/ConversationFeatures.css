@@ -2,6 +2,9 @@
 .conversation-queue { max-height: 240px; overflow: auto; font-size: 12px; }
 .conversation-queue ul { list-style: none; padding: 0; margin: 0; }
 .conversation-queue-preview { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.conversation-queue-attachments { display: inline-flex; flex-wrap: wrap; flex: 0 1 auto; align-items: center; gap: 4px; max-width: 52%; }
+.conversation-queue-attachment { display: inline-flex; align-items: center; gap: 3px; max-width: 148px; padding: 1px 6px; border: 1px solid var(--t3-contrast-border); border-radius: 6px; background: var(--t3-secondary); color: var(--t3-contrast-muted-foreground); font-size: 11px; line-height: 1.4; }
+.conversation-queue-attachment-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .conversation-queue-error { margin: 0; }
 .conversation-queue-edit { display: grid; gap: 6px; }
 .conversation-queue-edit .conversation-feature-actions { justify-content: flex-end; }

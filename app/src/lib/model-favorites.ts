@@ -71,6 +71,12 @@ export function normalizeEffort(value: string | null | undefined): string | unde
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+export function configuredEffort(
+  target: { effort?: string; reasoningEffort?: string | null } | undefined,
+): string | undefined {
+  return normalizeEffort(target?.reasoningEffort) ?? normalizeEffort(target?.effort);
+}
+
 export function runtimeIsUsable(info: RuntimeInfo | undefined): boolean {
   if (!info) return false;
   return info.kind === "fake" || (info.available && info.adapterReady);

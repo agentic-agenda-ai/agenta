@@ -1,5 +1,7 @@
 import {
   createContext,
+  lazy,
+  Suspense,
   useContext,
   useCallback,
   useEffect,
@@ -12,16 +14,24 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import {
+  AppWindowIcon,
   ArchiveIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  Code2Icon,
   CopyIcon,
+  ExternalLinkIcon,
+  FolderOpenIcon,
   FolderPlusIcon,
   PencilIcon,
   RotateCcwIcon,
   SearchIcon,
   Trash2Icon,
 } from "lucide-react";
+import { detectCodeLanguage } from "../lib/codeLanguage";
 import { workspaceArtifactReferences } from "../lib/conversation-artifacts";
 import {
   closeConversationTab,
@@ -309,6 +319,7 @@ function sessionVisualState(entry: Session, attentionSessionIds?: ReadonlySet<st
   if (attentionSessionIds?.has(entry.id)) return "waiting_question" as const;
   if (entry.status === "starting" || entry.status === "running") return "running" as const;
   if (entry.status === "archived") return "archived" as const;
+  if (entry.unread) return "unread" as const;
   return undefined;
 }
 
@@ -316,9 +327,10 @@ function sessionStatusText(entry: Session, attentionSessionIds?: ReadonlySet<str
   if (entry.pendingApproval || entry.status === "waiting_approval") return t(sessionStatusLabel.waiting_approval);
   if (attentionSessionIds?.has(entry.id)) return t("待回答");
   const status = entry.status;
-  return status === "starting" || status === "running" || status === "archived"
-    ? t(sessionStatusLabel[status])
-    : undefined;
+  if (status === "starting" || status === "running" || status === "archived") {
+    return t(sessionStatusLabel[status]);
+  }
+  return entry.unread ? t("有新回复") : undefined;
 }
 
 function placeFloatingMenu(menu: HTMLElement, left: number, top: number) {
@@ -681,6 +693,9 @@ function TabbedConversationWorkspace({
     }
     if (state === "waiting_approval" || state === "waiting_question") {
       return <span className="conversation-tab-attention-dot conversation-nav-dot" aria-hidden="true" />;
+    }
+    if (state === "unread") {
+      return <span className="conversation-tab-unread-dot conversation-nav-dot" aria-hidden="true" />;
     }
     return <span className="side-icon" data-icon="conversation" aria-hidden="true" />;
   };
@@ -1411,6 +1426,9 @@ function ConversationArtifactIndex({
   );
 }
 
+const ArtifactCodeLines = lazy(() => import("./ArtifactCodeLines"));
+const PREFERRED_OPEN_APP_KEY = "agenta:preferred-open-app";
+
 function ArtifactPreview({
   artifact,
   sessionId,
@@ -1424,8 +1442,15 @@ function ArtifactPreview({
   const [preview, setPreview] = useState<ConversationArtifactPreview>();
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | undefined>(undefined);
   const { format, path, source, line, column } = artifact;
   const location = line ? [path, line, column].filter((part) => part != null).join(":") : path;
+  const codeLanguage = format === "image" ? undefined : detectCodeLanguage(path);
+  const lineCount =
+    format !== "image" && preview?.content ? preview.content.split("\n").length : undefined;
+
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   useEffect(() => {
     if (format === "file" || connection !== "online" || preview) return;
@@ -1444,11 +1469,49 @@ function ArtifactPreview({
     };
   }, [connection, format, path, preview, retry, rpc, sessionId, source]);
 
+  async function copyContent() {
+    if (!preview?.content) return;
+    try {
+      await navigator.clipboard.writeText(preview.content);
+      window.clearTimeout(copyTimer.current);
+      setCopied(true);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 1200);
+    } catch {
+      setCopied(false);
+    }
+  }
+
   return (
     <article className="conversation-artifact-preview" aria-label={artifact.title}>
       <header>
-        <small title={location}>{location}</small>
-        <ArtifactOpenOptions artifact={artifact} sessionId={sessionId} />
+        <div className="conversation-artifact-meta">
+          <small title={location}>{location}</small>
+          {codeLanguage ? (
+            <span className="conversation-artifact-lang">{codeLanguage.label}</span>
+          ) : null}
+          {lineCount ? (
+            <span className="conversation-artifact-lines">{t("{0} 行", lineCount)}</span>
+          ) : null}
+        </div>
+        <div className="conversation-artifact-actions">
+          {format !== "image" && preview?.content ? (
+            <button
+              type="button"
+              className="ghost-button conversation-artifact-copy"
+              aria-label={t("复制文件内容")}
+              data-tooltip={t("复制文件内容")}
+              onClick={() => void copyContent()}
+            >
+              {copied ? (
+                <CheckIcon className="size-3.5" aria-hidden="true" />
+              ) : (
+                <CopyIcon className="size-3.5" aria-hidden="true" />
+              )}
+              <span>{copied ? t("已复制") : t("复制")}</span>
+            </button>
+          ) : null}
+          <ArtifactOpenOptions artifact={artifact} sessionId={sessionId} />
+        </div>
       </header>
       {format === "file" ? (
         <p className="conversation-artifact-unavailable">{t("此文件格式暂无应用内预览。")}</p>
@@ -1472,7 +1535,12 @@ function ArtifactPreview({
               ) : format === "markdown" && !line ? (
                 <Markdown text={preview.content} />
               ) : (
-                <ArtifactSource content={preview.content} line={line ?? undefined} active={active} />
+                <ArtifactSource
+                  content={preview.content}
+                  grammar={codeLanguage?.grammar}
+                  line={line ?? undefined}
+                  active={active}
+                />
               )}
               {preview.truncated ? <p role="status">{t("预览仅显示文件开头。")}</p> : null}
             </>
@@ -1498,17 +1566,15 @@ function ArtifactPreview({
   );
 }
 
-function ArtifactSource({
+function PlainArtifactSource({
   content,
   line,
-  active,
+  highlightedRef,
 }: {
   content: string;
   line?: number;
-  active: boolean;
+  highlightedRef: RefObject<HTMLElement | null>;
 }) {
-  const highlighted = useRef<HTMLElement>(null);
-  const lastLine = useRef<number | undefined>(undefined);
   const selection = useMemo(() => {
     if (!line) return;
     let start = 0;
@@ -1521,23 +1587,12 @@ function ArtifactSource({
     return { start, end: end < 0 ? content.length : end };
   }, [content, line]);
 
-  useLayoutEffect(() => {
-    const target = highlighted.current;
-    const scroll = target?.closest(".conversation-artifact-content");
-    if (!active || !target || !scroll || lastLine.current === line) return;
-    lastLine.current = line;
-    scroll.scrollTop +=
-      target.getBoundingClientRect().top -
-      scroll.getBoundingClientRect().top -
-      scroll.clientHeight / 3;
-  }, [active, line, selection]);
-
   return (
     <pre>
       {selection ? (
         <>
           {content.slice(0, selection.start)}
-          <mark ref={highlighted}>{content.slice(selection.start, selection.end) || " "}</mark>
+          <mark ref={highlightedRef}>{content.slice(selection.start, selection.end) || " "}</mark>
           {content.slice(selection.end)}
         </>
       ) : (
@@ -1547,11 +1602,67 @@ function ArtifactSource({
   );
 }
 
+function ArtifactSource({
+  content,
+  grammar,
+  line,
+  active,
+}: {
+  content: string;
+  grammar?: string;
+  line?: number;
+  active: boolean;
+}) {
+  const highlighted = useRef<HTMLElement>(null);
+  const lastLine = useRef<number | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    const target = highlighted.current;
+    const scroll = target?.closest(".conversation-artifact-content");
+    if (!active || !target || !scroll || lastLine.current === line) return;
+    lastLine.current = line;
+    scroll.scrollTop +=
+      target.getBoundingClientRect().top -
+      scroll.getBoundingClientRect().top -
+      scroll.clientHeight / 3;
+  }, [active, line, content, grammar]);
+
+  return (
+    <Suspense fallback={<PlainArtifactSource content={content} line={line} highlightedRef={highlighted} />}>
+      <ArtifactCodeLines
+        content={content}
+        grammar={grammar}
+        line={line}
+        active={active}
+        highlightedRef={highlighted}
+      />
+    </Suspense>
+  );
+}
+
+type OpenAppEntry = { id: string; name: string; path: string };
+
 const openArtifactOptions = [
   { action: "default", label: "使用默认应用打开" },
-  { action: "choose", label: "选择其他应用…" },
   { action: "reveal", label: "在 Finder 中显示" },
+  { action: "choose", label: "选择其他应用…" },
 ] as const;
+
+function readPreferredAppPath() {
+  try {
+    return localStorage.getItem(PREFERRED_OPEN_APP_KEY) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function savePreferredAppPath(appPath: string) {
+  try {
+    localStorage.setItem(PREFERRED_OPEN_APP_KEY, appPath);
+  } catch {
+    // Ignore storage unavailability in sandboxed browsers.
+  }
+}
 
 function ArtifactOpenOptions({
   artifact,
@@ -1565,23 +1676,86 @@ function ArtifactOpenOptions({
   const popover = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [launching, setLaunching] = useState(false);
+  const [apps, setApps] = useState<OpenAppEntry[]>([]);
+  const [preferredPath, setPreferredPath] = useState<string | undefined>(readPreferredAppPath);
   const bridge = window.agenta;
+
+  useEffect(() => {
+    if (!bridge?.listOpenApps || bridge.remoteId) return;
+    let active = true;
+    void bridge.listOpenApps().then((list) => {
+      if (active && Array.isArray(list)) setApps(list);
+    }).catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [bridge]);
+
   if (!bridge?.openSessionArtifact || bridge.remoteId) return null;
+
+  const preferredApp = apps.find((app) => app.path === preferredPath) ?? apps[0];
+
+  async function runOpen(action: "default" | "choose" | "reveal" | "app", appPath?: string) {
+    popover.current?.hidePopover();
+    setLaunching(true);
+    try {
+      if (action === "app" && appPath) {
+        savePreferredAppPath(appPath);
+        setPreferredPath(appPath);
+        await bridge?.openSessionArtifact?.(sessionId, artifact.source, artifact.path, "app", appPath);
+      } else {
+        await bridge?.openSessionArtifact?.(sessionId, artifact.source, artifact.path, action);
+      }
+    } catch {
+      toast(t("文件不可用"), "error");
+    } finally {
+      setLaunching(false);
+    }
+  }
 
   return (
     <>
-      <button
-        type="button"
-        className="ghost-button conversation-artifact-open"
-        popoverTarget={id}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-controls={id}
-        disabled={launching}
-      >
-        {t("打开方式")}
-        <span aria-hidden="true">⌄</span>
-      </button>
+      {preferredApp ? (
+        <div className="conversation-artifact-open-group">
+          <button
+            type="button"
+            className="conversation-artifact-open-primary"
+            disabled={launching}
+            data-tooltip={t("使用 {0} 打开", preferredApp.name)}
+            onClick={() => void runOpen("app", preferredApp.path)}
+          >
+            <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>{preferredApp.name}</span>
+          </button>
+          <button
+            type="button"
+            className="conversation-artifact-open is-split"
+            popoverTarget={id}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            aria-controls={id}
+            aria-label={t("打开方式")}
+            data-tooltip={t("打开方式")}
+            disabled={launching}
+          >
+            <ChevronDownIcon className="size-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="ghost-button conversation-artifact-open"
+          popoverTarget={id}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-controls={id}
+          disabled={launching}
+        >
+          <ExternalLinkIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>{t("打开方式")}</span>
+          <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        </button>
+      )}
       <div
         id={id}
         ref={popover}
@@ -1591,25 +1765,45 @@ function ArtifactOpenOptions({
         aria-label={t("打开方式")}
         onToggle={(event) => setOpen(event.newState === "open")}
       >
-        {openArtifactOptions.map(({ action, label }) => (
-          <button
-            type="button"
-            key={action}
-            onClick={async () => {
-              popover.current?.hidePopover();
-              setLaunching(true);
-              try {
-                await bridge.openSessionArtifact?.(sessionId, artifact.source, artifact.path, action);
-              } catch {
-                toast(t("文件不可用"), "error");
-              } finally {
-                setLaunching(false);
-              }
-            }}
-          >
-            {t(label)}
-          </button>
-        ))}
+        {apps.length > 0 ? (
+          <>
+            <div className="conversation-artifact-open-section">{t("本机编辑器")}</div>
+            {apps.map((app) => {
+              const chosen = preferredApp?.path === app.path;
+              return (
+                <button
+                  type="button"
+                  key={app.path}
+                  data-preferred={chosen ? "" : undefined}
+                  onClick={() => void runOpen("app", app.path)}
+                >
+                  <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="flex-1 truncate">{app.name}</span>
+                  {chosen ? <CheckIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" /> : null}
+                </button>
+              );
+            })}
+            <div className="conversation-artifact-open-divider" role="separator" />
+          </>
+        ) : null}
+        {openArtifactOptions.map(({ action, label }) => {
+          const Icon =
+            action === "reveal"
+              ? FolderOpenIcon
+              : action === "choose"
+                ? AppWindowIcon
+                : ExternalLinkIcon;
+          return (
+            <button
+              type="button"
+              key={action}
+              onClick={() => void runOpen(action)}
+            >
+              <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>{t(label)}</span>
+            </button>
+          );
+        })}
       </div>
     </>
   );

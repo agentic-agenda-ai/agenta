@@ -17,7 +17,7 @@ test("the Todo reports model retry only while the daemon is connected", () => {
   const step = (connected, history) => todoNextSteps(todos, [session], new Map(), [], [],
     (entry) => conversationRunningLabel(entry, history, connected)).get("todo");
   assert.equal(step(true, events).label, "模型正在重连…");
-  assert.equal(step(false, events).label, "与 Agenta 守护进程断开");
+  assert.equal(step(false, events).label, "与 Agenta 后台服务断开");
   assert.equal(step(true, [...events, stop]).label, "正在停止…");
   assert.equal(step(true, [start, event("error", null, retry.text)]).label, undefined);
   const quotaRetry = event("error", { turnId: "active", willRetry: true }, "Rate limit");

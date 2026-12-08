@@ -218,7 +218,7 @@ function ConversationList({
         return (
           <button
             type="button"
-            className={`todo-row${selected ? " selected" : ""}`}
+            className={`todo-row${selected ? " selected" : ""}${session.unread && !session.pendingApproval && !["starting", "running"].includes(session.status) ? " is-unread" : ""}`}
             key={session.id}
             data-conversation-nav
             data-conversation-bucket={bucket}
@@ -254,6 +254,8 @@ function ConversationList({
             </span>
             {session.pendingApproval && session.status !== "archived" ? (
               <span className="need-line">{t("● 待批准：")}{session.pendingApproval.title}</span>
+            ) : session.unread && !["starting", "running"].includes(session.status) ? (
+              <span className="todo-unread-line">{t("有新回复")}</span>
             ) : null}
           </button>
         );
@@ -283,7 +285,7 @@ function ConversationList({
 }
 
 export function MainWindow() {
-  const { bootstrap, connection, eventsBySession, rpc, refresh, toast } = useApp();
+  const { bootstrap, connection, eventsBySession, rpc, onEvent, refresh, toast } = useApp();
   const [savedView] = useState(readRemoteView);
   const [view, setView] = useState<View>(savedView?.view ?? "needs_me");
   const [spaceId, setSpaceId] = useState(savedView?.spaceId);
@@ -605,7 +607,7 @@ export function MainWindow() {
     });
   }, [activeSessions, approvals, bootstrap, inboxCount, needsMeCount]);
 
-  useDesktopNotifications(approvals, rpc);
+  useDesktopNotifications(approvals, rpc, { bootstrap, onEvent, toast });
 
   const handleTodoCreated = useEffectEvent((todoId: string) => {
     setCapturedTodoId(todoId);

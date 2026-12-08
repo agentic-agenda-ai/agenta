@@ -178,6 +178,7 @@ async fn strict_load_confirms_the_original_id_before_admission() {
         loop {
             let event = events.recv().await.unwrap();
             event.applied();
+            assert_ne!(event.event.kind, SessionEventKind::Notice);
             assert!(!matches!(
                 event.event.kind,
                 SessionEventKind::UserMessage | SessionEventKind::TurnStarted

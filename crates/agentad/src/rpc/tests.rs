@@ -1844,3 +1844,49 @@ async fn group_and_agent_delete_clean_router_bots_routines_and_memories() {
     let _ = (backup_group, backup_lead);
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn turn_completed_sets_unread_and_mark_read_clears_without_touching_updated_at() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let session = launch(
+        &state,
+        json!({
+            "agentId": group.lead_agent_id,
+            "groupId": group.id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!session.unread);
+
+    let mut prompt = SessionEvent::new(&session.id, 0, SessionEventKind::UserMessage);
+    prompt.text = Some("run task".into());
+    crate::events::record_locked(&state, &mut prompt, true)
+        .await
+        .unwrap();
+    assert!(!state.store.get_session(&session.id).await.unwrap().unwrap().unread);
+
+    let mut completed = SessionEvent::new(&session.id, 0, SessionEventKind::TurnCompleted);
+    completed.status = Some("end_turn".into());
+    crate::events::record_locked(&state, &mut completed, true)
+        .await
+        .unwrap();
+    let after_turn = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert!(after_turn.unread);
+    assert_eq!(after_turn.status, SessionStatus::WaitingInput);
+
+    dispatch(
+        &state,
+        "session.markRead",
+        Some(json!({ "sessionId": session.id })),
+    )
+    .await
+    .unwrap();
+    let after_read = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert!(!after_read.unread);
+    assert_eq!(after_read.updated_at, after_turn.updated_at);
+
+    cleanup(state).await;
+}

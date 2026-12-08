@@ -1,12 +1,14 @@
 use crate::{
-    conversation_changes::{capture_turn_checkpoint, capture_workspace_checkpoint, record_turn_checkpoint, CheckpointPhase, WorkspaceCheckpoint},
+    conversation_changes::{capture_session_checkpoint, CheckpointPhase, WorkspaceCheckpoint},
     state::AppState,
 };
+use agenta_node::checkpoints::ReviewWorkspace;
 use agenta_protocol::{Session, SessionEvent, SessionEventKind};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 struct Capture {
+    review: ReviewWorkspace,
     before: WorkspaceCheckpoint,
     prompt_id: Option<String>,
 }
@@ -20,9 +22,16 @@ fn captures() -> &'static Mutex<HashMap<String, Capture>> {
 // The daemon serializes dispatch and runtime event projection per checkout.
 pub(crate) async fn begin(state: &AppState, session: &Session) {
     discard(&session.id);
-    match capture_workspace_checkpoint(state, session).await {
-        Ok(Some(before)) => {
-            captures().lock().unwrap().insert(session.id.clone(), Capture { before, prompt_id: None });
+    match capture_session_checkpoint(state, session).await {
+        Ok(Some((review, before))) => {
+            captures().lock().unwrap().insert(
+                session.id.clone(),
+                Capture {
+                    review,
+                    before,
+                    prompt_id: None,
+                },
+            );
         }
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, session_id = session.id, "workspace checkpoint unavailable"),
@@ -40,19 +49,21 @@ fn mark(event: &mut SessionEvent, key: &str) {
     }
 }
 
-pub(crate) async fn on_event(state: &AppState, session: &Session, event: &mut SessionEvent) {
+pub(crate) async fn on_event(_state: &AppState, session: &Session, event: &mut SessionEvent) {
     let result = match event.kind {
         SessionEventKind::UserMessage => {
             let pending = {
                 let mut all = captures().lock().unwrap();
-                all.get_mut(&session.id).filter(|capture| capture.prompt_id.is_none()).map(|capture| {
-                    capture.prompt_id = Some(event.id.clone());
-                    capture.before.clone()
-                })
+                all.get_mut(&session.id)
+                    .filter(|capture| capture.prompt_id.is_none())
+                    .map(|capture| {
+                        capture.prompt_id = Some(event.id.clone());
+                        (capture.review.clone(), capture.before.clone())
+                    })
             };
-            let Some(before) = pending else { return; };
+            let Some((review, before)) = pending else { return; };
             let id = event.id.clone();
-            let saved = record_turn_checkpoint(state, session, &id, CheckpointPhase::Before, &before).await;
+            let saved = review.record(&id, CheckpointPhase::Before, &before).await;
             if matches!(saved, Ok(true)) { mark(event, &id); }
             saved
         }
@@ -61,11 +72,18 @@ pub(crate) async fn on_event(state: &AppState, session: &Session, event: &mut Se
             let Some(capture) = pending else { return; };
             let key = capture.prompt_id.unwrap_or_else(|| event.id.clone());
             async {
-                record_turn_checkpoint(state, session, &key, CheckpointPhase::Before, &capture.before).await?;
-                let saved = capture_turn_checkpoint(state, session, &key, CheckpointPhase::After).await?;
+                capture
+                    .review
+                    .record(&key, CheckpointPhase::Before, &capture.before)
+                    .await?;
+                let saved = capture
+                    .review
+                    .capture_turn(&key, CheckpointPhase::After)
+                    .await?;
                 if saved { mark(event, &key); }
                 Ok(saved)
-            }.await
+            }
+            .await
         }
         SessionEventKind::Status if matches!(event.status.as_deref(), Some("failed" | "interrupted")) => {
             discard(&session.id);

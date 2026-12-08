@@ -149,12 +149,16 @@ export function ChatTabStrip({
                 ? "running"
                 : status === "archived"
                   ? "archived"
-                  : undefined;
+                  : tabSession?.unread
+                    ? "unread"
+                    : undefined;
         const indicatorText = hasPendingQuestion && status !== "waiting_approval"
           ? t("待回答")
           : status && (status === "waiting_approval" || status === "starting" || status === "running" || status === "archived")
             ? t(sessionStatusLabel[status])
-            : undefined;
+            : tabSession?.unread
+              ? t("有新回复")
+              : undefined;
         const tabTitle = indicatorText ? `${label} · ${indicatorText}` : label;
         const renaming = Boolean(tabSession && activeRenamingId === tabSession.id);
         const editable = Boolean(tabSession && onRenameSession && (!canRenameSession || canRenameSession(tabSession)));
@@ -240,6 +244,8 @@ export function ChatTabStrip({
                   <span className="running-spinner conversation-tab-spinner" aria-hidden="true" />
                 ) : sessionState === "waiting_approval" || sessionState === "waiting_question" ? (
                   <span className="conversation-tab-attention-dot" aria-hidden="true" />
+                ) : sessionState === "unread" ? (
+                  <span className="conversation-tab-unread-dot" aria-hidden="true" />
                 ) : tab.kind === "artifact" || tab.kind === "artifacts" ? (
                   <FileTextIcon className="conversation-tab-icon" aria-hidden="true" />
                 ) : tab.kind === "changes" ? (
