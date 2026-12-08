@@ -154,7 +154,6 @@ impl Bridge {
             }
             "schedule_followup" => self.schedule_followup(&args)?,
             "cancel_followup" => self.cancel_followup()?,
-            "remember" => self.remember(&args)?,
             "recall" => self.recall(&args)?,
             "report_progress" => self.report_progress(&args)?,
             "request_approval" => self.request_approval(&args)?,
@@ -210,24 +209,6 @@ impl Bridge {
         } else {
             format!("已取消 {cancelled} 个跟进。")
         })
-    }
-
-    fn remember(&self, args: &Value) -> Result<String, RpcFailure> {
-        let content = string_arg(args, "content")?;
-        let mut params = json!({"sessionId": self.session_id, "content": content});
-        if let Some(scope) = args.get("scope").and_then(Value::as_str) {
-            params["scope"] = json!(scope);
-        }
-        let memory = self.rpc("memory.remember", params)?;
-        let scope = memory
-            .get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or("todo");
-        let content = memory
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        Ok(format!("已写入 {scope} 记忆：{content}"))
     }
 
     fn recall(&self, args: &Value) -> Result<String, RpcFailure> {
@@ -671,20 +652,8 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
-            "name": "remember",
-            "description": "把一条已验证的结论写入长期记忆，供之后的会话（包括别人接手时）使用。只写结论，不要写过程日志。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "content": {"type": "string", "description": "一句话结论，例如「CI 只在 Linux 上失败，原因是路径大小写」"},
-                    "scope": {"type": "string", "enum": ["todo", "group", "agent"], "description": "todo=这个 Todo 的进展（默认）；group=小组可复用的经验；agent=只属于你的偏好"}
-                },
-                "required": ["content"]
-            }
-        },
-        {
             "name": "recall",
-            "description": "检索此前会话写下的记忆。接手一个 Todo、或需要知道之前试过什么时先调用。",
+            "description": "只读检索用户记下的记忆（本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -840,7 +809,15 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 13);
+        assert!(
+            !tools
+                .iter()
+                .any(|tool| tool.get("name").and_then(Value::as_str) == Some("remember"))
+        );
+        assert!(tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("recall")));
         for tool in tools {
             assert!(tool.get("name").and_then(Value::as_str).is_some());
             assert!(tool

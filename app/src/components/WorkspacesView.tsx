@@ -82,6 +82,7 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
 
   return (
     <SettingsPage
+      wide
       title={t(projectNavigation ? "执行目录" : "工作区")}
       subtitle={t("管理 Git 仓库和普通目录。")}
       action={window.agenta?.pickDirectory && (

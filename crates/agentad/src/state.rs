@@ -1,11 +1,12 @@
 use agenta_core::service;
 use agenta_core::Store;
 use agenta_node::WorktreeManager;
-use agenta_protocol::{Bootstrap, Machine, RuntimeInfo, ServerEvent, SourceInfo};
+use agenta_protocol::{Bootstrap, Machine, RuntimeInfo, RuntimeKind, ServerEvent, SourceInfo};
 use agenta_runtime::{detect_runtimes, RuntimeManager};
 use agenta_source::{github, LarkBotConfig, PendingSourceEvent, SourceConfig, SourceManager};
 use anyhow::{Context, Result};
 use chrono::Utc;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -59,7 +60,12 @@ impl AppState {
         let (source_event_tx, source_event_rx) = mpsc::unbounded_channel();
         let (source_status_tx, source_status_rx) = mpsc::unbounded_channel();
 
-        let runtimes = detect_runtimes(&home).await;
+        let runtime_env = store
+            .settings(&home.to_string_lossy())
+            .await
+            .map(|settings| settings.runtime_env)
+            .unwrap_or_default();
+        let runtimes = detect_runtimes(&home, &runtime_env).await;
         for runtime in &runtimes {
             tracing::info!(
                 kind = runtime.kind.as_str(),
@@ -233,12 +239,29 @@ impl AppState {
     }
 
     pub async fn refresh_runtimes(&self) -> Vec<RuntimeInfo> {
-        let runtimes = detect_runtimes(&self.home).await;
+        let runtime_env = self
+            .store
+            .settings(&self.home.to_string_lossy())
+            .await
+            .map(|settings| settings.runtime_env)
+            .unwrap_or_default();
+        let runtimes = detect_runtimes(&self.home, &runtime_env).await;
         *self.runtimes.write().await = runtimes.clone();
         let _ = self.broadcast_tx.send(ServerEvent::Runtimes {
             runtimes: runtimes.clone(),
         });
         runtimes
+    }
+
+    pub async fn runtime_env_for(&self, runtime: RuntimeKind) -> BTreeMap<String, String> {
+        let Ok(settings) = self.store.settings(&self.home.to_string_lossy()).await else {
+            return BTreeMap::new();
+        };
+        settings
+            .runtime_env
+            .get(runtime.as_str())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn broadcast(&self, event: ServerEvent) {

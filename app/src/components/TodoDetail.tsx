@@ -1,15 +1,16 @@
-import { X } from "lucide-react";
+import { ArrowLeft, X } from "lucide-react";
 import { projectName, todoProject } from "../lib/personalProjects";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { TodoCopyActions } from "./TodoCopyActions";
 import { t } from "../lib/i18n";
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type {
   Priority,
   PendingAction,
   Quadrant,
   RenameSessionParams,
   ResolveActionParams,
+  RuntimeKind,
   Session,
   SessionDiff,
   SessionFinishParams,
@@ -144,6 +145,7 @@ export function TodoDetail({
   const [recentSessions, setRecentSessions] = useState<Session[]>([]);
   const [deletedSessionIds, setDeletedSessionIds] = useState<string[]>([]);
   const [draftAgents, setDraftAgents] = useState<Record<string, string>>({});
+  const [draftTargets, setDraftTargets] = useState<Record<string, { runtime?: RuntimeKind; modelId?: string }>>({});
   const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [evidence, setEvidence] = useState<EvidenceLocation>();
   const [transcriptError, setTranscriptError] = useState<string>();
@@ -168,6 +170,7 @@ export function TodoDetail({
   const editButton = useRef<HTMLButtonElement>(null);
   const composeRef = useRef<HTMLTextAreaElement>(null);
   const returnFromHistory = useRef<HTMLButtonElement>(null);
+  const focusBackButtonRef = useRef(false);
   const updatingTodo = useRef(false);
   const mounted = useRef(false);
   const title = summarizeTodoTitle(todo.title);
@@ -318,6 +321,18 @@ export function TodoDetail({
     ?? lead
     ?? composerAgents[0]
     ?? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId);
+  const draftTargetSlot = activeDraftId ?? "todo";
+  const updateDraftTarget = useCallback(
+    (target: { runtime?: RuntimeKind; modelId?: string }) => {
+      setDraftTargets((prev) => {
+        const existing = prev[draftTargetSlot];
+        if (existing?.runtime === target.runtime && existing?.modelId === target.modelId) return prev;
+        return { ...prev, [draftTargetSlot]: target };
+      });
+    },
+    [draftTargetSlot],
+  );
+  const heroRuntime = draftTargets[draftTargetSlot]?.runtime ?? draftAgent?.runtime;
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
   const activeWorkspaceId = displayedSession ? displayedSession.workspaceId ?? undefined : workspaces[0]?.id;
@@ -391,6 +406,7 @@ export function TodoDetail({
 
   const resetForSelection = useEffectEvent(() => {
     setDraftAgents({});
+    setDraftTargets({});
     setHistorySessionId(null);
     setEvidence(undefined);
     setTab(openingTab(todo, nextStep, selectedSessionId));
@@ -401,7 +417,10 @@ export function TodoDetail({
   }, [conversationRequest, todo.id]);
 
   useEffect(() => {
-    if ((evidenceSession || historySession) && tab === "sessions") returnFromHistory.current?.focus();
+    if ((evidenceSession || historySession) && tab === "sessions" && focusBackButtonRef.current) {
+      focusBackButtonRef.current = false;
+      returnFromHistory.current?.focus({ preventScroll: true });
+    }
   }, [evidenceSession?.id, historySession?.id, tab]);
 
   useEffect(() => {
@@ -450,6 +469,7 @@ export function TodoDetail({
   }
 
   function openEvidence(session: Session, from: EvidenceLocation["tab"], focusId: string) {
+    focusBackButtonRef.current = Boolean(document.activeElement?.matches(":focus-visible"));
     setEvidence({ sessionId: session.id, tab: from, focusId });
     setTab("sessions");
   }
@@ -973,10 +993,16 @@ export function TodoDetail({
 
       <div className="todo-detail-nav">
         <div className="tabs" role="group" aria-label={t("Todo 详情")}>
-          <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"} onClick={() => setTab("sessions")}>
+          <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"} onClick={() => {
+            if (tab === "sessions" && (evidence || historySession)) showCurrentConversation();
+            else setTab("sessions");
+          }}>
             {t("对话")}
           </button>
-          <button className={`tab${tab === "overview" ? " active" : ""}`} aria-pressed={tab === "overview"} onClick={() => setTab("overview")}>
+          <button className={`tab${tab === "overview" ? " active" : ""}`} aria-pressed={tab === "overview"} onClick={() => {
+            if (evidence?.tab === "overview") backFromEvidence();
+            else setTab("overview");
+          }}>
             {t("概览")}
           </button>
           <button className={`tab${tab === "plan" ? " active" : ""}`} aria-pressed={tab === "plan"} onClick={() => setTab("plan")}>
@@ -991,7 +1017,10 @@ export function TodoDetail({
           }}>
             {t("定时跟进")}
           </button>
-          <button className={`tab${tab === "memory" ? " active" : ""}`} aria-pressed={tab === "memory"} onClick={() => setTab("memory")}>
+          <button className={`tab${tab === "memory" ? " active" : ""}`} aria-pressed={tab === "memory"} onClick={() => {
+            if (evidence?.tab === "memory") backFromEvidence();
+            else setTab("memory");
+          }}>
             {t("记忆") + " "} {memoryCount > 0 ? `· ${memoryCount}` : ""}
           </button>
         </div>
@@ -1063,38 +1092,68 @@ export function TodoDetail({
             ) : null}
             {readOnly && displayedSession ? (
               <div className="todo-history-banner">
-                <button ref={returnFromHistory} type="button" className="ghost-button" onClick={() => {
-                  if (evidence) backFromEvidence();
-                  else if (archived || !activeSession) setTab("overview");
-                  else showCurrentConversation(undefined, true);
-                }}>
-                  {t(evidence ? evidence.tab === "memory" ? "返回记忆"
-                    : evidence.tab === "followups" ? "返回后台运行" : "返回审批与验收"
-                    : archived || !activeSession ? "返回概览" : "返回当前对话")}
-                </button>
-                <span>{displayedSession.title || t("未命名会话")} · {t(sessionStatusLabel[displayedSession.status])}
-                  {displayedSession.status === "archived" ? ` · ${dateTime(displayedSession.createdAt)}` : ""}</span>
-                {historySession && !archived ? (
-                  <div className="todo-history-banner-actions">
+                <div className="todo-history-banner-main">
+                  <button
+                    ref={returnFromHistory}
+                    type="button"
+                    className="todo-history-back"
+                    onClick={() => {
+                      if (evidence) backFromEvidence();
+                      else if (archived || !activeSession) setTab("overview");
+                      else showCurrentConversation(undefined, true);
+                    }}
+                  >
+                    <ArrowLeft size={14} aria-hidden="true" />
+                    <span>
+                      {t(evidence ? evidence.tab === "memory" ? "返回记忆"
+                        : evidence.tab === "followups" ? "返回后台运行" : "返回审批与验收"
+                        : archived || !activeSession ? "返回概览" : "返回当前对话")}
+                    </span>
+                  </button>
+                  <span className="todo-history-divider" aria-hidden="true" />
+                  <span className="todo-history-title" title={displayedSession.title || t("未命名会话")}>
+                    {displayedSession.title || t("未命名会话")}
+                  </span>
+                  <span className="todo-history-badge" data-status={displayedSession.status}>
+                    {t(sessionStatusLabel[displayedSession.status])}
+                    {displayedSession.status === "archived" ? ` · ${dateTime(displayedSession.createdAt)}` : ""}
+                  </span>
+                  {evidenceSession ? (
+                    <span className="todo-history-badge readonly">{t("只读回看")}</span>
+                  ) : null}
+                </div>
+                <div className="todo-history-banner-end">
+                  <ConversationIdentity session={displayedSession} events={events} />
+                  {evidenceSession && !archived && displayedSession.status !== "archived" && displayedSession.todoId === todo.id ? (
                     <button
                       type="button"
-                      className="ghost-button"
-                      disabled={!online || detailBusy}
-                      onClick={() => void restoreSession(displayedSession)}
+                      className="todo-history-continue"
+                      onClick={() => showCurrentConversation(displayedSession.id, true)}
                     >
-                      {t("恢复会话")}
+                      {t("进入继续对话")}
                     </button>
-                    <button
-                      type="button"
-                      className="settings-entity-delete"
-                      disabled={!online || detailBusy}
-                      onClick={() => void deleteSession(displayedSession)}
-                    >
-                      {t("删除会话")}
-                    </button>
-                  </div>
-                ) : null}
-                <ConversationIdentity session={displayedSession} events={events} />
+                  ) : null}
+                  {historySession && !archived ? (
+                    <div className="todo-history-banner-actions">
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        disabled={!online || detailBusy}
+                        onClick={() => void restoreSession(displayedSession)}
+                      >
+                        {t("恢复会话")}
+                      </button>
+                      <button
+                        type="button"
+                        className="settings-entity-delete"
+                        disabled={!online || detailBusy}
+                        onClick={() => void deleteSession(displayedSession)}
+                      >
+                        {t("删除会话")}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
               </div>
             ) : null}
             {transcriptError ? (
@@ -1118,11 +1177,11 @@ export function TodoDetail({
                   title={activeDraftId ? t("新会话") : t("开始对话")}
                   workspaceLabel={activeWorkspace?.name ?? t("临时工作区")}
                   subtitle={
-                    draftAgent
-                      ? draftAgent.name === runtimeLabel[draftAgent.runtime]
+                    draftAgent && heroRuntime
+                      ? draftAgent.name === runtimeLabel[heroRuntime]
                         ? draftAgent.name
-                        : `${draftAgent.name} · ${runtimeLabel[draftAgent.runtime]}`
-                      : undefined
+                        : `${draftAgent.name} · ${runtimeLabel[heroRuntime]}`
+                      : draftAgent?.name
                   }
                 />
               ) : undefined}
@@ -1410,7 +1469,9 @@ export function TodoDetail({
             onSelectDraftAgent={(agentId) => {
               if (!activeDraftId) return;
               setDraftAgents((prev) => ({ ...prev, [activeDraftId]: agentId }));
-            }} events={events} connected={online}
+            }}
+            onDraftTargetChange={updateDraftTarget}
+            events={events} connected={online}
             submitting={detailBusy} stopping={displayedSession !== undefined && stopping === displayedSession.id}
             draftKey={composerKey}
             draftPatch={actions.draftPatch} onDraftPatchApplied={actions.consumePatch}

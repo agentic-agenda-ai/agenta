@@ -1607,6 +1607,17 @@ async fn dispatch_inner(
             if let Some(value) = params.chief_review {
                 settings.chief_review = value;
             }
+            if let Some(patch) = params.runtime_env {
+                let normalized = agenta_runtime::runtime_env::normalize_runtime_env_patch(patch)
+                    .map_err(invalid_params)?;
+                for (runtime, vars) in normalized {
+                    if vars.is_empty() {
+                        settings.runtime_env.remove(&runtime);
+                    } else {
+                        settings.runtime_env.insert(runtime, vars);
+                    }
+                }
+            }
             state
                 .store
                 .save_settings(&settings)
@@ -2194,6 +2205,7 @@ pub(crate) async fn create_session_locked(
     }
     state.broadcast(ServerEvent::SessionUpserted { session: session.clone() });
 
+    let runtime_env = state.runtime_env_for(agent.runtime).await;
     let context = RuntimeContext {
         session_id: session.id.clone(),
         agent,
@@ -2217,6 +2229,7 @@ pub(crate) async fn create_session_locked(
             .as_ref()
             .and_then(|options| options.permission_mode.clone()),
         codex_options: session_codex_options,
+        runtime_env,
     };
     crate::conversation_checkpoints::begin(state, &session).await;
     if let Err(error) = state.runtime_manager.start(context).await {
@@ -2526,6 +2539,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
     let require_acp_model = matches!(session.runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity)
         && session.native_session_id.is_none()
         && !session.model.trim().is_empty();
+    let runtime_env = state.runtime_env_for(agent.runtime).await;
     state
         .runtime_manager
         .start_with_resume(
@@ -2554,6 +2568,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
                 context_notes,
                 permission_mode,
                 codex_options: session.codex_options.clone(),
+                runtime_env,
             },
             require_original
                 || (session.status == SessionStatus::WaitingInput

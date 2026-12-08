@@ -418,12 +418,42 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
 
     source.status = SessionStatus::Archived;
     state.store.save_session(&source).await.unwrap();
-    let memory: Memory = call(
+    let memory = agenta_core::memory::remember(
+        &state.store,
+        MemoryScope::Agent,
+        &source.agent_id,
+        "Fixture memory",
+        Some(&source.id),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let denied = dispatch(
         &state,
         "memory.remember",
-        json!({"sessionId": source.id, "scope": "agent", "content": "Fixture memory"}),
+        Some(json!({"sessionId": source.id, "scope": "agent", "content": "Disallowed agent write"})),
+    )
+    .await
+    .unwrap_err();
+    assert!(denied.message.contains("手动维护"), "{}", denied.message);
+    let manual: Memory = call(
+        &state,
+        "memory.add",
+        json!({"scope": "agent", "scopeId": source.agent_id, "content": "Manual note"}),
     )
     .await;
+    assert!(manual.source_session_id.is_none());
+    let recalled: Vec<Memory> = call(
+        &state,
+        "memory.recall",
+        json!({"sessionId": source.id, "scope": "agent", "query": "Manual"}),
+    )
+    .await;
+    assert_eq!(recalled.len(), 1);
+    assert_eq!(recalled[0].id, manual.id);
+    assert!(agenta_core::memory::delete(&state.store, &manual.id)
+        .await
+        .unwrap());
     delete_error(&state, &source, "执行记录引用").await;
     assert!(agenta_core::memory::delete(&state.store, &memory.id)
         .await

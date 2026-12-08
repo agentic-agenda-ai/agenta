@@ -464,6 +464,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
     builder.mode(0o700);
     builder.create(&dir).await?;
     let runtime = scope.agent.runtime;
+    let runtime_env = state.runtime_env_for(runtime).await;
     let result = async {
         let dir = tokio::fs::canonicalize(&dir).await?;
         let cwd = probe_cwd(&scope, &dir).await?;
@@ -490,6 +491,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             codex_options: None,
             effort_override: None,
             permission_mode: None,
+            runtime_env,
         };
         if runtime == RuntimeKind::Codex {
             let presets = tokio::time::timeout(PROBE_TIMEOUT, agenta_runtime::codex::probe_permission_presets(&ctx, &dir))

@@ -31,6 +31,10 @@ export function writeChoicePreferences(key: string, value: unknown) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Conversation options still apply. */ }
 }
 
+export function removeChoicePreferences(key: string) {
+  try { localStorage.removeItem(key); } catch { /* Ignore storage unavailability. */ }
+}
+
 export function useAcpConversation(
   session: Session | undefined, agent: Agent | undefined, events: SessionEvent[] | undefined,
   workspaceId: string | undefined, todoId: string | undefined, groupId: string | undefined, connected: boolean,
@@ -116,7 +120,7 @@ export function useAcpConversation(
     else choices[index] = selection;
   }
 
-  const shouldFetchCatalog = supported && (!session || !reportedOptions?.length);
+  const shouldFetchCatalog = supported && (!session || (events !== undefined && !reportedOptions?.length));
   useEffect(() => {
     if (!shouldFetchCatalog || !agentId || !connected) return;
     let active = true;
@@ -169,5 +173,6 @@ export function useAcpConversation(
     catalog, model, choices, nativeOptions, pending, chooseModel, chooseOption,
     resetDraft: () => setDraft(undefined),
     saveProjectDefault: (modelId: string | undefined) => writeChoicePreferences(projectKey, { model: modelId, options: choices }),
+    clearProjectDefault: () => removeChoicePreferences(projectKey),
   };
 }

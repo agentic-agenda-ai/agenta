@@ -7,6 +7,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
 use ts_rs::TS;
 
 mod collaboration;
@@ -1751,6 +1752,9 @@ pub struct AppSettings {
     /// Pre-review top-level Todo completion requests with the personal Chief of Staff (`default_agent_id`).
     #[serde(default = "default_true")]
     pub chief_review: bool,
+    /// Per-runtime environment overrides (e.g. `HTTPS_PROXY`, `NO_PROXY`), keyed by runtime kind (`antigravity`, `codex`, `dsh`).
+    #[serde(default)]
+    pub runtime_env: BTreeMap<String, BTreeMap<String, String>>,
     pub theme: String,
     pub capture_shortcut: String,
     pub agenta_home: String,
@@ -1769,6 +1773,7 @@ impl Default for AppSettings {
             quiet_hours: None,
             weekly_review: false,
             chief_review: false,
+            runtime_env: BTreeMap::new(),
             theme: "dark".to_string(),
             capture_shortcut: "Alt+Space".to_string(),
             agenta_home: String::new(),
@@ -2662,6 +2667,9 @@ pub struct UpdateSettingsParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub chief_review: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub runtime_env: Option<BTreeMap<String, BTreeMap<String, String>>>,
     pub theme: Option<String>,
     pub capture_shortcut: Option<String>,
 }

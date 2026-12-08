@@ -111,6 +111,7 @@ pub(crate) async fn deliver(state: &AppState, event: &automation::Event) -> Resu
         &prepared.review,
         evidence.as_deref(),
     );
+    let runtime_env = state.runtime_env_for(prepared.chief_agent.runtime).await;
     let ctx = RuntimeContext {
         session_id: format!("chief-review-{}", agenta_core::new_id()),
         agent: prepared.chief_agent.clone(),
@@ -132,6 +133,7 @@ pub(crate) async fn deliver(state: &AppState, event: &automation::Event) -> Resu
         context_notes: None,
         permission_mode: None,
         codex_options: None,
+        runtime_env,
     };
     let _ = &prepared.session;
 

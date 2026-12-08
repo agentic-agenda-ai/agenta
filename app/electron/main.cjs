@@ -20,6 +20,7 @@ const { fileURLToPath } = require("url");
 const { execFile, spawn } = require("child_process");
 const english = require("../src/lib/messages.en.json");
 const { authenticatedHealth, createEnvironment, sshTarget } = require("./ssh-environment.cjs");
+const { resolveShellEnv } = require("./shell-env.cjs");
 
 const appRoot = path.join(__dirname, "..");
 const isDev = Boolean(process.env.AGENTA_DEV_URL);
@@ -69,6 +70,17 @@ const TRAY_ICON = path.join(BRAND_DIR, "trayTemplate.png");
 const DOCK_ICON = path.join(BRAND_DIR, "icon.png");
 
 app.setName("Agenta");
+if (process.env.AGENTA_USER_DATA) {
+  app.setPath("userData", process.env.AGENTA_USER_DATA);
+}
+const gotSingleInstanceLock = app.isPackaged ? app.requestSingleInstanceLock() : true;
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else if (app.isPackaged) {
+  app.on("second-instance", () => {
+    showMain();
+  });
+}
 if (app.isPackaged) app.setAsDefaultProtocolClient("agenta");
 
 app.on("open-url", (event, url) => {
@@ -82,11 +94,16 @@ app.on("open-url", (event, url) => {
 });
 
 function agentadPath() {
-  const candidates = [
-    process.env.AGENTA_AGENTAD_BIN,
+  const packaged = app.isPackaged ? [path.join(process.resourcesPath || "", "agentad")] : [];
+  const dev = [
     path.join(appRoot, "..", "target", "debug", "agentad"),
     path.join(appRoot, "..", "target", "release", "agentad"),
-    path.join(process.resourcesPath || "", "agentad"),
+  ];
+  const candidates = [
+    process.env.AGENTA_AGENTAD_BIN,
+    ...packaged,
+    ...dev,
+    ...(!app.isPackaged ? [path.join(process.resourcesPath || "", "agentad")] : []),
   ].filter(Boolean);
   return candidates.find((candidate) => fs.existsSync(candidate));
 }
@@ -156,8 +173,12 @@ async function startAgentad() {
     return;
   }
 
+  const shellEnv = await resolveShellEnv();
+  if (shellEnv.PATH) {
+    process.env.PATH = shellEnv.PATH;
+  }
   const env = {
-    ...process.env,
+    ...shellEnv,
     AGENTA_HOME: home,
     AGENTA_PORT: String(DEFAULT_PORT),
     RUST_LOG: process.env.RUST_LOG || "agentad=info,agenta_runtime=info",
@@ -783,6 +804,7 @@ ipcMain.handle("agenta:pick-directory", async (event) => {
 });
 
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
   // A packaged build takes its icon from AppIcon.icns; unpackaged runs would show Electron's.
   if (process.platform === "darwin" && app.dock && !app.isPackaged) app.dock.setIcon(DOCK_ICON);
   nativeTheme.on("updated", () => {

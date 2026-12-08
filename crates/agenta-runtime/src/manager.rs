@@ -48,6 +48,8 @@ pub struct RuntimeContext {
     pub context_notes: Option<String>,
     pub permission_mode: Option<String>,
     pub codex_options: Option<CodexTurnOptions>,
+    /// Persisted per-runtime environment overrides from `AppSettings.runtime_env`.
+    pub runtime_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -835,7 +837,7 @@ pub fn agent_tools_hint(is_lead: bool) -> String {
          - ask_user：后台/定时/无人值守会话（或无原生提问工具的运行时）需要用户决定时，把明确问题持久保存到「需要我」；用户作答后答案回到原会话。前台在线互动且运行时支持原生提问工具（如 Codex 的 request_user_input）时，优先用原生提问原地等回答，不要随意结束当前回合。\n\
          - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前 Todo 安排一次自动跟进；到点会唤醒这段对话。同一 Todo 只保留一个跟进，再次调用会替换。\n\
          - cancel_followup：不再需要跟进时取消。\n\
-         - remember / recall：把已验证的结论写进长期记忆，或检索此前会话写下的结论。接手 Todo 前先 recall。\n\
+         - recall：只读检索用户记下的记忆（本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用；记忆由用户手动维护，阶段进展请用 report_progress。\n\
          - report_progress：达成阶段结果或遇到阻塞时，更新当前 Todo 的进度百分比和简短说明，供用户在列表和详情查看。\n\
          - request_approval：通过 Agenta 提交飞书最终结果、GitHub PR 评论或 Todo 验收。符合群触发策略的飞书结果可自动投递，其余动作需要用户批准。\n\
          - link_pull_request：用 gh 建好 PR 后，把 PR 记在当前 Todo 上；CI 失败、review 要求修改或合并时会回到这段对话。\n\
@@ -1113,6 +1115,7 @@ mod tests {
             context_notes: None,
             permission_mode: None,
             codex_options: None,
+            runtime_env: BTreeMap::new(),
         }
     }
 
@@ -1244,6 +1247,7 @@ done
             context_notes: Some("Agenta 记忆：\n- 历史结论".into()),
             permission_mode: None,
             codex_options: None,
+            runtime_env: BTreeMap::new(),
         };
         let codex_preview = kickoff_prompt_preview(&ctx, &todo);
         assert!(codex_preview.contains("排查空输出"));

@@ -1,4 +1,10 @@
-import { PlusIcon, XIcon } from "lucide-react";
+import {
+  FileTextIcon,
+  GitCompareArrowsIcon,
+  MessageSquareIcon,
+  PlusIcon,
+  XIcon,
+} from "lucide-react";
 import {
   useEffect,
   useRef,
@@ -234,8 +240,14 @@ export function ChatTabStrip({
                   <span className="running-spinner conversation-tab-spinner" aria-hidden="true" />
                 ) : sessionState === "waiting_approval" || sessionState === "waiting_question" ? (
                   <span className="conversation-tab-attention-dot" aria-hidden="true" />
-                ) : null}
-                {label}
+                ) : tab.kind === "artifact" || tab.kind === "artifacts" ? (
+                  <FileTextIcon className="conversation-tab-icon" aria-hidden="true" />
+                ) : tab.kind === "changes" ? (
+                  <GitCompareArrowsIcon className="conversation-tab-icon" aria-hidden="true" />
+                ) : (
+                  <MessageSquareIcon className="conversation-tab-icon" aria-hidden="true" />
+                )}
+                <span className="conversation-tab-label">{label}</span>
               </button>
             )}
             {closable && !renaming ? (

@@ -23,7 +23,7 @@ import { ComposerPalette, type ComposerPaletteItem } from "./ComposerPalette";
 import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker";
 import { RuntimeIcon } from "./RuntimeIcon";
 import { codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodexComposer } from "./useCodexComposer";
-import { readChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
+import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
 import { decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels } from "../lib/model-favorites";
 import { ConversationPrompt } from "./ConversationPrompt";
 import { ConversationContextStrip } from "./ConversationContextStrip";
@@ -394,6 +394,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
   contextControl?: ReactNode;
   availableAgents?: Agent[];
   onSelectDraftAgent?: (agentId: string) => void;
+  onDraftTargetChange?: (target: { runtime?: RuntimeKind; modelId?: string }) => void;
   preferAgentPreset?: boolean;
   connected: boolean;
   submitting: boolean;
@@ -425,7 +426,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
 }
 
 function SessionComposer(props: ConversationComposerProps) {
-  const { session: rawSession, draftAgent, onSelectDraftAgent, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
+  const { session: rawSession, draftAgent, onSelectDraftAgent, onDraftTargetChange, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
     onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, reviewWorkspaceId, onUseTemporary, onOpenChanges, bannerSlot,
     focusOnMount = true, preferAgentPreset = false, standalone = false, contextControl } = props;
   const { rpc, refresh, bootstrap, toast } = useApp();
@@ -459,13 +460,14 @@ function SessionComposer(props: ConversationComposerProps) {
     fast?: boolean;
   };
   const [draftOverride, setDraftOverride] = useState<DraftTargetOverride>();
+  const [workspaceDefaultVersion, setWorkspaceDefaultVersion] = useState(0);
   const workspaceTargetDefaultKey = allowedWorkspaceId && effectiveAgent?.id
     ? `agenta.workspace.targetDefault:${effectiveAgent.id}:${allowedWorkspaceId}`
     : undefined;
   const rememberedTargetDefault = useMemo(() => {
     if (session || preferAgentPreset || !workspaceTargetDefaultKey) return undefined;
     return readChoicePreferences<{ runtime: RuntimeKind; modelId: string; effort?: string }>(workspaceTargetDefaultKey);
-  }, [session, preferAgentPreset, workspaceTargetDefaultKey]);
+  }, [session, preferAgentPreset, workspaceTargetDefaultKey, workspaceDefaultVersion]);
   const activeDraftTarget = !session
     ? (draftOverride?.key === targetDraftKey
         ? draftOverride
@@ -480,7 +482,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const acp = effectiveRuntime === "dsh" || effectiveRuntime === "antigravity";
   const codexCatalogModels = bootstrap?.runtimes.find((entry) => entry.kind === "codex")?.models ?? [];
   const codexSetup = useCodexComposer(session, effectiveAgent, codexCatalogModels, reviewWorkspaceId, preferAgentPreset, {
-    standalone, discover: codex && connected && session?.status !== "starting", groupId,
+    standalone, discover: codex && connected && session?.status !== "starting" && (!session || events !== undefined), groupId,
     reported: session?.status === "interrupted" || session?.status === "failed" ? undefined : metadata.permissionPresets,
   });
   const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected, preferAgentPreset, effectiveRuntime);
@@ -539,6 +541,9 @@ function SessionComposer(props: ConversationComposerProps) {
     const candidate = decodeModelIdentity(effectiveRuntime, entry.id);
     return candidate.model === decoded.model;
   });
+  useEffect(() => {
+    if (!session) onDraftTargetChange?.({ runtime: effectiveRuntime, modelId: activeModelId });
+  }, [session, effectiveRuntime, activeModelId, onDraftTargetChange]);
   const selectedModel = activeModelEntry;
   const currentAcpEffort = liveAcpModelId === activeModelId ? normalizeEffort(liveAcpEffort?.currentValue) : undefined;
   const rememberedAcpEffort = liveAcpModelId === activeModelId
@@ -1469,7 +1474,22 @@ function SessionComposer(props: ConversationComposerProps) {
     }
     if (runtime === "codex") codexSetup.saveProjectDefault(modelId);
     else if (runtime === "dsh" || runtime === "antigravity") acpSetup.saveProjectDefault(modelId);
+    setWorkspaceDefaultVersion((v) => v + 1);
     toast(t("已保存工作区默认模型"), "success");
+  }
+
+  function handleResetWorkspaceDefault() {
+    if (!allowedWorkspaceId || !effectiveAgent?.id) return;
+    if (workspaceTargetDefaultKey) removeChoicePreferences(workspaceTargetDefaultKey);
+    codexSetup.clearProjectDefault();
+    acpSetup.clearProjectDefault();
+    removeChoicePreferences(`agenta.codex.default:${effectiveAgent.id}:${allowedWorkspaceId}`);
+    for (const rt of ["dsh", "antigravity"] as const) {
+      removeChoicePreferences(`agenta.acp.default:${rt}:${effectiveAgent.id}:${allowedWorkspaceId}`);
+    }
+    setDraftOverride(undefined);
+    setWorkspaceDefaultVersion((v) => v + 1);
+    toast(t("已恢复为 Agent 默认模型"), "success");
   }
 
   function handleSelectReviewer(value: string) {
@@ -1829,6 +1849,8 @@ function SessionComposer(props: ConversationComposerProps) {
           busy={busy}
           connected={connected}
           hasWorkspace={Boolean(allowedWorkspaceId)}
+          hasWorkspaceDefault={Boolean(rememberedTargetDefault)}
+          agentDefaultLabel={effectiveAgent ? `${runtimeLabel[effectiveAgent.runtime]} · ${effectiveAgent.model}` : undefined}
           effectivePermissions={legacyPermissions}
           activePermissionMode={activePermissionValue}
           permissionName={permissionName}
@@ -1838,6 +1860,7 @@ function SessionComposer(props: ConversationComposerProps) {
           permissionDisabled={permissionDisabled}
           onSelectTarget={(target) => void handleSelectTarget(target)}
           onSaveWorkspaceDefault={allowedWorkspaceId ? handleSaveWorkspaceDefault : undefined}
+          onResetWorkspaceDefault={allowedWorkspaceId && rememberedTargetDefault ? handleResetWorkspaceDefault : undefined}
           onSelectPermission={permissionOptions.length > 1 ? handleSelectUnifiedPermission : undefined}
           onClose={closePicker}
         />

@@ -212,12 +212,14 @@ def agent_tools_scenario(daemon):
         assert init["serverInfo"]["name"] == "agenta"
         names = {tool["name"] for tool in bridge.call("tools/list")["tools"]}
         assert names == {"get_todo_context", "ask_user", "report_progress",
-                         "schedule_followup", "cancel_followup", "remember", "recall",
+                         "schedule_followup", "cancel_followup", "recall",
                          "request_approval", "delegate", "check_delegations",
                          "steer_delegation", "accept_delegation",
                          "link_pull_request", "create_todo"}, names
 
-        assert "已写入" in bridge.tool("remember", content="冒烟结论：KV cache 命中率 92%")
+        denied = rpc_raw(daemon, "memory.remember", sessionId=session_id, content="不能自动写")
+        assert denied.get("error") and "手动维护" in denied["error"]["message"], denied
+        rpc("memory.add", scope="todo", scopeId=todo["id"], content="冒烟结论：KV cache 命中率 92%")
         assert "KV cache" in bridge.tool("recall", query="命中率")
         assert "没有找到" in bridge.tool("recall", query="不存在的关键词")
 

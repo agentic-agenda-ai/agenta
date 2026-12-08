@@ -10,4 +10,8 @@ weeklyReview: boolean,
 /**
  * Pre-review top-level Todo completion requests with the personal Chief of Staff (`default_agent_id`).
  */
-chiefReview: boolean, theme: string, captureShortcut: string, agentaHome: string, createdAt: string, };
+chiefReview: boolean, 
+/**
+ * Per-runtime environment overrides (e.g. `HTTPS_PROXY`, `NO_PROXY`), keyed by runtime kind (`antigravity`, `codex`, `dsh`).
+ */
+runtimeEnv: { [key in string]?: { [key in string]?: string } }, theme: string, captureShortcut: string, agentaHome: string, createdAt: string, };

@@ -71,6 +71,7 @@ export function GroupsView() {
   return (
     <>
       <SettingsPage
+        wide
         title={t("小组")}
         subtitle={t("小组 = 组长 + 成员 + 授予的技能 + 允许的工作区。技能取并集，权限取交集。")}
         action={

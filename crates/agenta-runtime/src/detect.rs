@@ -1,17 +1,24 @@
 use crate::acp;
+use crate::runtime_env::{resolve_runtime_env, ResolvedRuntimeEnv};
 use agenta_protocol::{ModelInfo, RuntimeCapabilities, RuntimeInfo, RuntimeKind};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-pub async fn detect_runtimes(home: &Path) -> Vec<RuntimeInfo> {
-    let codex = detect_codex().await;
-    let dsh = detect_dsh(home).await;
-    let antigravity = detect_antigravity(home).await;
+pub async fn detect_runtimes(
+    home: &Path,
+    runtime_env: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Vec<RuntimeInfo> {
+    let empty = BTreeMap::new();
+    let codex = detect_codex(runtime_env.get("codex").unwrap_or(&empty)).await;
+    let dsh = detect_dsh(home, runtime_env.get("dsh").unwrap_or(&empty)).await;
+    let antigravity =
+        detect_antigravity(home, runtime_env.get("antigravity").unwrap_or(&empty)).await;
     let fake = RuntimeInfo {
         kind: RuntimeKind::Fake,
         name: "Fake Agent".to_string(),
@@ -70,6 +77,19 @@ fn find_binary(name: &str, known: &[&str]) -> Option<PathBuf> {
         .find(|candidate| candidate.exists())
 }
 
+fn append_proxy_detail(detail: String, resolved: &ResolvedRuntimeEnv) -> String {
+    let Some(proxy) = resolved.proxy_display.as_deref() else {
+        return detail;
+    };
+    format!("{detail} 代理 {proxy}。")
+}
+
+fn apply_env(command: &mut Command, vars: &[(String, String)]) {
+    for (key, value) in vars {
+        command.env(key, value);
+    }
+}
+
 async fn command_version(bin: &PathBuf, args: &[&str]) -> Option<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(8),
@@ -89,7 +109,7 @@ async fn command_version(bin: &PathBuf, args: &[&str]) -> Option<String> {
     }
 }
 
-async fn detect_codex() -> RuntimeInfo {
+async fn detect_codex(configured: &BTreeMap<String, String>) -> RuntimeInfo {
     let Some(path) = find_binary(
         "codex",
         &["/opt/homebrew/bin/codex", "/usr/local/bin/codex"],
@@ -108,12 +128,20 @@ async fn detect_codex() -> RuntimeInfo {
         };
     };
 
+    let resolved = resolve_runtime_env(RuntimeKind::Codex, configured);
     let version = command_version(&path, &["--version"]).await;
-    let logged_in = check_codex_login(&path).await;
-    let models = query_codex_models(&path).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "failed to query codex models");
-        fallback_codex_models()
-    });
+    let logged_in = check_codex_login(&path, &resolved.vars).await;
+    let models = query_codex_models(&path, &resolved.vars)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "failed to query codex models");
+            fallback_codex_models()
+        });
+    let detail = if logged_in {
+        "已登录，使用 app-server 协议，支持流式输出、审批和打断。".to_string()
+    } else {
+        "已安装，但还没有登录。先在终端运行 codex login。".to_string()
+    };
     RuntimeInfo {
         kind: RuntimeKind::Codex,
         name: "Codex".to_string(),
@@ -122,11 +150,7 @@ async fn detect_codex() -> RuntimeInfo {
         adapter_ready: true,
         path: Some(path.to_string_lossy().to_string()),
         version,
-        detail: if logged_in {
-            "已登录，使用 app-server 协议，支持流式输出、审批和打断。".to_string()
-        } else {
-            "已安装，但还没有登录。先在终端运行 codex login。".to_string()
-        },
+        detail: append_proxy_detail(detail, &resolved),
         models,
         capabilities: RuntimeCapabilities {
             streaming: true,
@@ -140,13 +164,12 @@ async fn detect_codex() -> RuntimeInfo {
     }
 }
 
-async fn check_codex_login(bin: &PathBuf) -> bool {
+async fn check_codex_login(bin: &PathBuf, env_vars: &[(String, String)]) -> bool {
+    let mut command = Command::new(bin);
+    apply_env(&mut command, env_vars);
     let output = tokio::time::timeout(
         Duration::from_secs(8),
-        Command::new(bin)
-            .args(["login", "status"])
-            .stdin(Stdio::null())
-            .output(),
+        command.args(["login", "status"]).stdin(Stdio::null()).output(),
     )
     .await;
     match output {
@@ -162,9 +185,11 @@ async fn check_codex_login(bin: &PathBuf) -> bool {
     }
 }
 
-async fn query_codex_models(bin: &PathBuf) -> Result<Vec<ModelInfo>> {
+async fn query_codex_models(bin: &PathBuf, env_vars: &[(String, String)]) -> Result<Vec<ModelInfo>> {
     tokio::time::timeout(Duration::from_secs(12), async {
-        let mut child = Command::new(bin)
+        let mut command = Command::new(bin);
+        apply_env(&mut command, env_vars);
+        let mut child = command
             .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -316,7 +341,7 @@ fn fallback_codex_models() -> Vec<ModelInfo> {
     ]
 }
 
-async fn detect_dsh(home: &Path) -> RuntimeInfo {
+async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
     let path = acp::dsh_binary();
     let version = match &path {
         Some(path) => command_version(path, &["--version"]).await,
@@ -361,7 +386,8 @@ async fn detect_dsh(home: &Path) -> RuntimeInfo {
         mcp: false,
         images: false,
     };
-    let detail = match acp::dsh_descriptor(home, None).await {
+    let resolved = resolve_runtime_env(RuntimeKind::Dsh, configured);
+    let detail = match acp::dsh_descriptor(home, None, configured).await {
         Ok(launch) => match acp::probe(&launch, home, Duration::from_secs(18)).await {
             Ok(probe) => {
                 adapter_ready = true;
@@ -387,6 +413,7 @@ async fn detect_dsh(home: &Path) -> RuntimeInfo {
         },
         Err(error) => format!("找到 dsh CLI，但无法准备 ACP 运行环境：{error:#}"),
     };
+    let detail = append_proxy_detail(detail, &resolved);
 
     RuntimeInfo {
         kind: RuntimeKind::Dsh,
@@ -402,7 +429,7 @@ async fn detect_dsh(home: &Path) -> RuntimeInfo {
     }
 }
 
-async fn detect_antigravity(home: &Path) -> RuntimeInfo {
+async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
     let path = acp::antigravity_binary();
     let fallback = vec![ModelInfo {
         id: "gemini-pro".to_string(),
@@ -413,10 +440,14 @@ async fn detect_antigravity(home: &Path) -> RuntimeInfo {
         default_effort: None,
         codex_fast: false,
     }];
-    let descriptor = acp::antigravity_descriptor(home).await;
+    let descriptor = acp::antigravity_descriptor(home, configured).await;
+    let resolved = resolve_runtime_env(RuntimeKind::Antigravity, configured);
     let Ok(Some(launch)) = descriptor else {
         let detail = match descriptor {
-            Err(error) => format!("找到 Antigravity ACP，但无法准备运行环境：{error:#}"),
+            Err(error) => append_proxy_detail(
+                format!("找到 Antigravity ACP，但无法准备运行环境：{error:#}"),
+                &resolved,
+            ),
             _ if path.is_some() => "找到 Antigravity App，但它没有暴露 ACP 入口。设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge 后即可接入。".to_string(),
             _ => "没有找到 Antigravity CLI / ACP 入口。".to_string(),
         };
@@ -443,7 +474,10 @@ async fn detect_antigravity(home: &Path) -> RuntimeInfo {
             adapter_ready: true,
             path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
             version: Some(probe.agent_version.clone()).filter(|version| !version.is_empty()),
-            detail: format!("已通过 ACP 验证（{}）。", probe.agent_name),
+            detail: append_proxy_detail(
+                format!("已通过 ACP 验证（{}）。", probe.agent_name),
+                &resolved,
+            ),
             models: if probe.models.is_empty() {
                 fallback
             } else {
@@ -467,7 +501,10 @@ async fn detect_antigravity(home: &Path) -> RuntimeInfo {
             adapter_ready: false,
             path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
             version: None,
-            detail: format!("找到 ACP 入口，但探测失败：{error:#}"),
+            detail: append_proxy_detail(
+                format!("找到 ACP 入口，但探测失败：{error:#}"),
+                &resolved,
+            ),
             models: fallback,
             capabilities: RuntimeCapabilities::default(),
         },

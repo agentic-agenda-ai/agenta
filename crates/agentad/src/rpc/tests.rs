@@ -852,6 +852,71 @@ async fn global_commands_migrate_validate_and_persist() {
 }
 
 #[tokio::test]
+async fn settings_update_validates_merges_and_clears_runtime_env() {
+    let state = fixture().await;
+
+    let first = dispatch(
+        &state,
+        "settings.update",
+        Some(json!({
+            "runtimeEnv": {
+                "antigravity": {
+                    "HTTPS_PROXY": " http://127.0.0.1:17890 ",
+                    "NO_PROXY": "127.0.0.1,localhost,::1"
+                },
+                "codex": {
+                    "HTTP_PROXY": "http://127.0.0.1:8888"
+                }
+            }
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first["runtimeEnv"]["antigravity"]["HTTPS_PROXY"],
+        "http://127.0.0.1:17890"
+    );
+    assert_eq!(
+        first["runtimeEnv"]["codex"]["HTTP_PROXY"],
+        "http://127.0.0.1:8888"
+    );
+
+    // Partial update merges per runtime key and empty map clears that runtime only.
+    let updated = dispatch(
+        &state,
+        "settings.update",
+        Some(json!({
+            "runtimeEnv": {
+                "codex": {}
+            }
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        updated["runtimeEnv"]["antigravity"]["HTTPS_PROXY"],
+        "http://127.0.0.1:17890"
+    );
+    assert!(updated["runtimeEnv"].get("codex").is_none());
+
+    for invalid in [
+        json!({"runtimeEnv": {"fake": {"HTTPS_PROXY": "http://127.0.0.1:1"}}}),
+        json!({"runtimeEnv": {"antigravity": {"1BAD": "x"}}}),
+        json!({"runtimeEnv": {"codex": {"CODEX_HOME": "/tmp/evil"}}}),
+    ] {
+        assert_eq!(
+            dispatch(&state, "settings.update", Some(invalid))
+                .await
+                .unwrap_err()
+                .code,
+            -32602
+        );
+    }
+
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn local_capture_saves_an_inbox_item_only() {
     let state = fixture().await;
     let repo = workspace(&state, "repo").await;

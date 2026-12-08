@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import { groupAllowsWorkspace, groupIsWorkspaceRestricted, runtimeLabel } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
-import type { CreateSessionParams, Session, Todo, Workspace } from "../protocol";
+import type { CreateSessionParams, RuntimeKind, Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { AddDirectoryIcon, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -55,6 +55,10 @@ export default function StandaloneChat({
   const targetSeq = messageTarget?.sessionId === currentId ? messageTarget?.seq : undefined;
   const [workspaceChoice, setWorkspaceChoice] = useState(workspaceId ?? "");
   const [agentChoice, setAgentChoice] = useState("");
+  const [draftTarget, setDraftTarget] = useState<{ runtime?: RuntimeKind; modelId?: string }>();
+  const updateDraftTarget = useCallback((target: { runtime?: RuntimeKind; modelId?: string }) => {
+    setDraftTarget((prev) => (prev?.runtime === target.runtime && prev?.modelId === target.modelId ? prev : target));
+  }, []);
   const [sending, setSending] = useState(false);
   const [pendingSendAt, setPendingSendAt] = useState<number>();
   const submitLock = useRef(false);
@@ -87,6 +91,7 @@ export default function StandaloneChat({
   const agentId = session?.agentId ?? (options.find((entry) => entry.id === agentChoice)?.id ||
     options.find((entry) => entry.id === defaultAgentId)?.id || options[0]?.id);
   const agent = agents.find((entry) => entry.id === agentId);
+  const heroRuntime = draftTarget?.runtime ?? agent?.runtime;
   const workspaceAllowed = !workspaceChoice || groupAllowsWorkspace(group, workspaceChoice);
   const eligibleDirectory = workspaceAllowed && (!workspaceChoice || Boolean(currentWorkspace) || !independent);
   const canBrowse = Boolean(canAddDirectory && !groupIsWorkspaceRestricted(group));
@@ -353,11 +358,11 @@ export default function StandaloneChat({
                   title={t("开始新对话")}
                   workspaceLabel={currentWorkspace?.name ?? t("临时工作区")}
                   subtitle={
-                    agent
-                      ? agent.name === runtimeLabel[agent.runtime]
+                    agent && heroRuntime
+                      ? agent.name === runtimeLabel[heroRuntime]
                         ? agent.name
-                        : `${agent.name} · ${runtimeLabel[agent.runtime]}`
-                      : undefined
+                        : `${agent.name} · ${runtimeLabel[heroRuntime]}`
+                      : agent?.name
                   }
                 />
               ) : undefined}
@@ -374,6 +379,7 @@ export default function StandaloneChat({
         {archived ? <p className="standalone-archive-message" role="status">{t("已归档，恢复后可继续对话。")}</p> : <ConversationComposer
           standalone={independent} contextControl={directoryControl}
           session={session} draftAgent={agent} availableAgents={session ? agents : options} onSelectDraftAgent={setAgentChoice}
+          onDraftTargetChange={updateDraftTarget}
           preferAgentPreset={Boolean(agentChoice)}
           events={events} connected={online} submitting={sending} stopping={stopping}
           draftKey={session ? conversationDraftKey("session", session.id) : conversationDraftKey("standalone", workspaceId ?? groupId)}

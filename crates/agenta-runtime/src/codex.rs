@@ -1982,7 +1982,6 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         "ask_user",
         "schedule_followup",
         "cancel_followup",
-        "remember",
         "recall",
         "report_progress",
         "request_approval",
@@ -2009,6 +2008,13 @@ async fn launch_client(
 ) -> Result<(tokio::process::Child, CodexClient, mpsc::UnboundedReceiver<Value>)> {
     let codex_bin = std::env::var("AGENTA_CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
     let mut command = Command::new(&codex_bin);
+    let resolved_env = crate::runtime_env::resolve_runtime_env(
+        agenta_protocol::RuntimeKind::Codex,
+        &ctx.runtime_env,
+    );
+    for (key, value) in resolved_env.vars {
+        command.env(key, value);
+    }
     command.arg("app-server");
     if let Some(mcp) = &ctx.mcp {
         command.args(["-c", &mcp_config(mcp, ctx)]);
@@ -2533,6 +2539,7 @@ mod composer_tests {
             effort_override: None,
             history_context: None,
             context_notes: None,
+            runtime_env: BTreeMap::new(),
         }
     }
 
@@ -2566,7 +2573,6 @@ mod composer_tests {
             "ask_user",
             "schedule_followup",
             "cancel_followup",
-            "remember",
             "recall",
             "request_approval",
             "delegate",

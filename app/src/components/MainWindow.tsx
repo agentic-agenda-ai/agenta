@@ -24,6 +24,7 @@ import { InboxView } from "./InboxView";
 import { AgentsView } from "./AgentsView";
 import { GroupsView } from "./GroupsView";
 import { SettingsView } from "./SettingsView";
+import { RuntimesView } from "./RuntimesView";
 import { RoutinesView } from "./RoutinesView";
 import { AppearanceSettings } from "./InterfaceSettings";
 import StandaloneChat from "./StandaloneChat";
@@ -51,6 +52,7 @@ import "./agenda.css";
 const settingsTabs = [
   { id: "general", label: "通用", icon: "settings" },
   { id: "appearance", label: "外观", icon: "appearance" },
+  { id: "runtimes", label: "运行时", icon: "runtime" },
   { id: "agents", label: "Agent 库", icon: "agent" },
   { id: "groups", label: "小组", icon: "team" },
   { id: "workspaces", label: "执行目录", icon: "folder" },
@@ -1309,7 +1311,8 @@ export function MainWindow() {
           resultDraftForRun={spaceResultDraft}
           onDraftChange={setSpaceDraft} onOpenSession={openSpaceSession} /> : null}
         {view === "settings" ? (
-          settingsTab === "agents" ? <AgentsView initialWorkerAgentId={workerAgentId} onOpenSession={openStandaloneSessions} />
+          settingsTab === "runtimes" ? <RuntimesView />
+            : settingsTab === "agents" ? <AgentsView initialWorkerAgentId={workerAgentId} onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />
             : settingsTab === "workspaces" ? <WorkspacesView initialWorkspaceId={settingsWorkspaceId} />
             : settingsTab === "routines" ? <RoutinesView onOpenTodo={openCreatedTodo} />

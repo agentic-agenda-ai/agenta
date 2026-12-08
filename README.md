@@ -47,7 +47,17 @@ env \
   ./scripts/dev.sh
 ```
 
-启动脚本检查 `target/debug/agentad`，默认用 `.data/` 保存 Agenta 数据、用 `.probe/codex-home/` 作为 Codex 配置来源。已有 `AGENTA_HOME` 或 `CODEX_HOME` 设置会保留。Vite 使用 `127.0.0.1:5173`。Electron 会复用 `AGENTA_PORT`（默认 `4719`）上已有的本机守护进程，并从 `AGENTA_HOME` 读取令牌。要用独立的数据目录，请选空闲端口。
+启动脚本检查 `target/debug/agentad`，默认用 `AGENTA_PORT=4729`、`.data/` 保存 Agenta 数据、`.data/electron-profile/` 保存窗口配置，并用 `.probe/codex-home/` 作为 Codex 配置来源；已有环境变量设置会保留。Vite 使用 `127.0.0.1:5173`。这样你可以一边开发，一边把独立安装的正式版留在默认端口 `4719` 与 `~/.agenta` 数据目录。
+
+如果想把 Agenta 装到本机「应用程序」（使用日常 `~/.agenta` 数据目录和 `4719` 端口），或打一份可发给别人试用的 `.dmg` 安装包：
+
+```bash
+# 安装 / 增量更新本机 /Applications/Agenta.app
+./scripts/install-local-app.sh
+
+# 打包 release 版 Agenta.app 与 .dmg（输出在 dist-mac/）
+./scripts/package-mac.sh
+```
 
 首次配置选择 **Fake → Fake Smart**，工作目录可以留空。在「个人待办」新建一条 Todo，在「交给谁」选择「默认组」，然后点「创建并开始」。打开会话查看并批准模拟请求，再回到 Todo 标记完成。数据目录还没有 Todo 时，也可以在「设置 → 通用 → 本地数据」载入演示数据。
 

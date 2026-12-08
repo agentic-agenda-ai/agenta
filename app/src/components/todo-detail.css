@@ -114,7 +114,195 @@
   outline-offset: -2px;
 }
 
-.todo-workflow-body .todo-history-banner > span { overflow-wrap: anywhere; }
+.todo-workflow-body .todo-history-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 22px;
+  min-height: 40px;
+  background: color-mix(in srgb, var(--panel-2) 70%, var(--panel));
+  border-bottom: 1px solid var(--border);
+  box-sizing: border-box;
+}
+
+.todo-history-banner-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.todo-history-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px 4px 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 0.86rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.todo-history-back:hover {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.todo-history-back:focus {
+  outline: none;
+}
+
+.todo-history-back:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.todo-history-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+  flex: none;
+}
+
+.todo-history-title {
+  color: var(--text);
+  font-size: 0.88rem;
+  font-weight: 600;
+  min-width: 0;
+  max-width: min(360px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.todo-history-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.todo-history-badge:is([data-status="starting"], [data-status="running"]) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-accent);
+}
+
+.todo-history-badge.readonly {
+  background: var(--panel-3);
+  color: var(--text-subtle);
+}
+
+.todo-history-banner-end {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-inline-start: auto;
+  min-width: 0;
+}
+
+.todo-history-banner-end .conversation-identity {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.todo-history-continue {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-accent);
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.todo-history-continue:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-color: var(--accent);
+}
+
+.todo-history-continue:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.t3-chat-scope .detail-body.todo-session-body > .todo-sessions-pending-banner {
+  margin: 10px 20px 0;
+}
+
+.memory-origin-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.memory-origin-badge.agent {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-accent);
+}
+
+.memory-origin-badge.manual {
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.memory-source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-accent);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.memory-source-link:hover {
+  background: var(--accent-soft);
+}
+
+.memory-source-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (max-width: 720px) {
+  .todo-workflow-body .todo-history-banner {
+    padding-inline: 12px;
+  }
+}
 
 .todo-archived-followups {
   min-inline-size: 0;

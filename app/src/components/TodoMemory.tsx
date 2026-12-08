@@ -1,3 +1,4 @@
+import { ArrowUpRight } from "lucide-react";
 import { useRef, useState } from "react";
 import type { Memory, MemoryScope, Session, Todo } from "../protocol";
 import { useApp } from "../state";
@@ -7,7 +8,7 @@ import { t } from "../lib/i18n";
 
 /**
  * Conclusions that outlive a single conversation across Todo, Agent, and Group scopes.
- * The Agent writes these through its MCP tools; a person can inspect, add, or remove all three layers here.
+ * Maintained by the user here; Agents read them in initial session context and via `recall`.
  */
 export function TodoMemory({ todo, onOpenSession }: {
   todo: Todo;
@@ -98,15 +99,26 @@ export function TodoMemory({ todo, onOpenSession }: {
     const anchor = `todo-memory-${memory.id}`;
     const session = memory.sourceSessionId
       ? bootstrap?.sessions.find((entry) => entry.id === memory.sourceSessionId) : undefined;
+    const sourceAgent = session
+      ? bootstrap?.agents.find((entry) => entry.id === session.agentId)
+      : undefined;
     return (
       <div key={memory.id} id={anchor} tabIndex={-1} className="memory-row">
         <div className="memory-copy">
           <span>{memory.content}</span>
           <div className="todo-memory-source">
+            {memory.sourceSessionId ? (
+              <span className="memory-origin-badge agent">
+                {sourceAgent ? t("Agent 记录 · {0}", sourceAgent.name) : t("Agent 记录")}
+              </span>
+            ) : (
+              <span className="memory-origin-badge manual">{t("手动记录")}</span>
+            )}
             <span className="settings-row-meta">{dateTime(memory.updatedAt)}</span>
             {session ? (
-              <button type="button" className="ghost-button" onClick={() => onOpenSession(session, anchor)}>
-                {t("查看来源会话")}
+              <button type="button" className="memory-source-link" onClick={() => onOpenSession(session, anchor)}>
+                <span>{t("查看来源会话")}</span>
+                <ArrowUpRight size={13} aria-hidden="true" />
               </button>
             ) : memory.sourceSessionId ? <span className="settings-row-meta">{t("来源会话不可用")}</span> : null}
           </div>
@@ -191,11 +203,11 @@ export function TodoMemory({ todo, onOpenSession }: {
       <div className="memory-layer-section">
         <div className="memory-layer-head">
           <h3>{t("本 Todo 记忆 · {0}", String(memories.length))}</h3>
-          <span className="settings-row-meta">{t("仅对当前 Todo 生效")}</span>
+          <span className="settings-row-meta">{t("仅对当前 Todo 生效 · 由你手动维护，Agent 只读读取")}</span>
         </div>
         <div className="settings-panel">
           {memories.length === 0 ? (
-            <p className="settings-empty">{t("还没有记忆。Agent 会在推进过程中写入结论。")}</p>
+            <p className="settings-empty">{t("还没有记忆。在这里手动记下的背景与结论会自动带给后续会话。")}</p>
           ) : (
             memories.map((memory) => memoryRow(memory, todo.status !== "archived"))
           )}

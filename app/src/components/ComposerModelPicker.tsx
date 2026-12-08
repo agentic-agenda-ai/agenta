@@ -45,6 +45,8 @@ export function ComposerModelPicker({
   busy = false,
   connected = true,
   hasWorkspace = false,
+  hasWorkspaceDefault = false,
+  agentDefaultLabel,
   effectivePermissions = [],
   activePermissionMode = "on-request",
   permissionName,
@@ -54,6 +56,7 @@ export function ComposerModelPicker({
   permissionDisabled,
   onSelectTarget,
   onSaveWorkspaceDefault,
+  onResetWorkspaceDefault,
   onSelectPermission,
   onClose,
 }: {
@@ -71,6 +74,8 @@ export function ComposerModelPicker({
   connected?: boolean;
   agentName?: string;
   hasWorkspace?: boolean;
+  hasWorkspaceDefault?: boolean;
+  agentDefaultLabel?: string;
   effectivePermissions?: string[];
   activePermissionMode?: string;
   permissionName?: (mode: string) => string;
@@ -85,6 +90,7 @@ export function ComposerModelPicker({
     fast?: boolean;
   }) => void;
   onSaveWorkspaceDefault?: (runtime: RuntimeKind, modelId: string, effort?: string) => void;
+  onResetWorkspaceDefault?: () => void;
   onSelectPermission?: (mode: string) => void;
   onClose: () => void;
 }) {
@@ -640,12 +646,25 @@ export function ComposerModelPicker({
               type="button"
               className="picker-footer-action"
               disabled={!connected}
-              title={t("将当前模型设为此工作区默认")}
+              title={t("将当前模型设为当前工作区下此 Agent 的默认模型")}
               onClick={() => {
                 onSaveWorkspaceDefault(activeModel.runtime, activeModel.id, selectedOrDefaultEffort);
               }}
             >
-              {t("设为默认")}
+              {t("设为工作区默认")}
+            </button>
+          ) : null}
+          {hasWorkspaceDefault && onResetWorkspaceDefault ? (
+            <button
+              type="button"
+              className="picker-footer-action"
+              disabled={!connected}
+              title={agentDefaultLabel
+                ? t("清除此工作区覆盖，恢复使用 Agent 默认配置（{0}）", agentDefaultLabel)
+                : t("清除此工作区覆盖，恢复使用 Agent 默认配置")}
+              onClick={onResetWorkspaceDefault}
+            >
+              {t("恢复 Agent 默认")}
             </button>
           ) : null}
         </div>

@@ -7,7 +7,7 @@ import type {
   UpdateSettingsParams,
 } from "../protocol";
 import { useApp } from "../state";
-import { runtimeLabel, sourceKindLabel } from "../lib/format";
+import { sourceKindLabel } from "../lib/format";
 import { interfaceLanguage } from "../lib/preferences";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { AddDirectoryIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
@@ -222,62 +222,8 @@ function QuietHoursSetting() {
   );
 }
 
-function runtimeReady(runtime: Bootstrap["runtimes"][number]) {
-  return runtime.available && runtime.adapterReady && (runtime.loggedIn || runtime.kind === "fake");
-}
-
 function isFallbackRule(rule: RouterRule) {
   return rule.matchKind === "keyword" && rule.matchValue.trim() === "*";
-}
-
-function RuntimeSettings({ runtimes, detecting, onDetect }: {
-  runtimes: Bootstrap["runtimes"];
-  detecting: boolean;
-  onDetect: () => void;
-}) {
-  return (
-    <section aria-labelledby="settings-runtime-title">
-      <div className="settings-section-heading">
-        <h2 className="settings-section-title" id="settings-runtime-title">{t("运行时")}</h2>
-        <button className="ghost-button" type="button" disabled={detecting} onClick={onDetect}>
-          {detecting ? t("检测中…") : t("重新检测运行时")}
-        </button>
-      </div>
-      <div className="settings-panel">
-        {runtimes.length === 0 ? <p className="settings-empty">{t("暂无运行时信息")}</p> : null}
-        {runtimes.map((runtime) => {
-          const status = !runtime.available ? "未安装"
-            : !runtime.adapterReady ? "待接入"
-              : runtime.kind === "fake" ? "可用"
-                : runtime.loggedIn ? "已登录" : "未登录";
-          const version = runtime.version?.replace(/^codex-cli\s+/, "");
-          return (
-            <SettingsDisclosure
-              key={runtime.kind}
-              label={
-                <span className="settings-row-info">
-                  <strong>{runtimeLabel[runtime.kind]}</strong>
-                  <span className="settings-row-meta">
-                    {version ? `${version.startsWith("v") ? "" : "v"}${version} · ` : ""}
-                    {t("{0} 个模型", runtime.models.length)}
-                  </span>
-                </span>
-              }
-              summary={<SettingsStatus tone={!runtime.available ? "off" : runtimeReady(runtime) ? "ok" : "warn"}>{t(status)}</SettingsStatus>}
-            >
-              <div className="settings-detail-text">{runtime.detail}</div>
-              {runtime.path ? (
-                <dl className="settings-data">
-                  <dt>{t("路径")}</dt>
-                  <dd><code>{runtime.path}</code></dd>
-                </dl>
-              ) : null}
-            </SettingsDisclosure>
-          );
-        })}
-      </div>
-    </section>
-  );
 }
 
 export function SettingsView({ section }: { section: SettingsSection }) {
@@ -299,7 +245,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   const [saving, setSaving] = useState(false);
   const [savingRule, setSavingRule] = useState(false);
   const [editingRuleId, setEditingRuleId] = useState<string | null>();
-  const [detecting, setDetecting] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
   const rules = [...(bootstrap?.router?.rules ?? [])].sort((a, b) =>
@@ -352,19 +297,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
       // rpc shows the error. Keep any open draft for a retry.
     } finally {
       setSavingRule(false);
-    }
-  }
-
-  async function detectRuntimes() {
-    setDetecting(true);
-    try {
-      const runtimes = await rpc<Bootstrap["runtimes"]>("app.detectRuntimes", {});
-      toast(t("检测完成：{0} 个可用", runtimes.filter(runtimeReady).length), "success");
-      await refresh();
-    } catch {
-      // handled by rpc
-    } finally {
-      setDetecting(false);
     }
   }
 
@@ -475,7 +407,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
             <ChiefReviewSetting />
             <WeeklyReviewSetting />
             <QuietHoursSetting />
-            <RuntimeSettings runtimes={bootstrap?.runtimes ?? []} detecting={detecting} onDetect={() => void detectRuntimes()} />
             <div className="settings-panel">
               <SettingsDisclosure label={<strong>{t(window.agenta?.remoteId ? "远端数据" : "本地数据")}</strong>} summary={bootstrap?.appVersion}>
                 <dl className="settings-data">

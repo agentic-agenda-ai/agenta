@@ -286,28 +286,10 @@ fn resolve_scope_id(
 }
 
 pub(crate) async fn remember(
-    state: &AppState,
-    params: RememberParams,
+    _state: &AppState,
+    _params: RememberParams,
 ) -> Result<Memory, RpcError> {
-    let scope = load_scope(state, &params.session_id).await?;
-    // A Todo-scoped memory is the default because that is what the next
-    // follow-up needs; personal notes must be asked for explicitly.
-    let requested = params.scope.unwrap_or(MemoryScope::Todo);
-    let (scope, scope_id) = resolve_scope_id(&scope, requested)?;
-    let memory = memory::remember(
-        &state.store,
-        scope,
-        &scope_id,
-        &params.content,
-        Some(&params.session_id),
-        Utc::now(),
-    )
-    .await
-    .map_err(invalid_params)?;
-    state.broadcast(ServerEvent::MemoryUpserted {
-        memory: memory.clone(),
-    });
-    Ok(memory)
+    Err(conflict("记忆仅支持由用户手动维护，Agent 仅可只读检索（recall）"))
 }
 
 pub(crate) async fn recall(state: &AppState, params: RecallParams) -> Result<Vec<Memory>, RpcError> {

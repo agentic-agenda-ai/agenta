@@ -1,15 +1,16 @@
 import { useId, type ReactNode } from "react";
 
-export function SettingsPage({ title, subtitle, action, children }: {
+export function SettingsPage({ title, subtitle, action, wide = false, children }: {
   title: string;
   subtitle?: string;
   action?: ReactNode;
+  wide?: boolean;
   children: ReactNode;
 }) {
   return (
     <div className="page">
       <main className="page-body settings-page-scroll">
-        <div className="settings-page-content">
+        <div className={wide ? "settings-page-content settings-page-content-wide" : "settings-page-content"}>
           <header className="settings-heading">
             <div className="settings-heading-copy">
               <h1>{title}</h1>
@@ -28,13 +29,13 @@ export function SettingsEntityPanel({
   listLabel, items, selectedId, onSelect, title, subtitle, action, footer, children,
 }: {
   listLabel: string;
-  items: { id: string; name: string; subtitle: string; icon: ReactNode }[];
+  items: { id: string; name: string; subtitle: string; icon: ReactNode; badge?: ReactNode }[];
   selectedId: string;
   onSelect: (id: string) => void;
   title: string;
   subtitle?: string;
-  action: ReactNode;
-  footer: ReactNode;
+  action?: ReactNode;
+  footer?: ReactNode;
   children: ReactNode;
 }) {
   const detailId = useId();
@@ -47,6 +48,7 @@ export function SettingsEntityPanel({
           <li key={item.id}>
             <button
               className="settings-entity-row"
+              data-has-badge={item.badge ? "" : undefined}
               type="button"
               aria-pressed={item.id === selectedId}
               aria-controls={detailId}
@@ -57,6 +59,7 @@ export function SettingsEntityPanel({
                 <strong title={item.name}>{item.name}</strong>
                 <span className="settings-row-meta" title={item.subtitle}>{item.subtitle}</span>
               </span>
+              {item.badge ? <span className="settings-entity-badge">{item.badge}</span> : null}
             </button>
           </li>
         ))}
@@ -71,7 +74,7 @@ export function SettingsEntityPanel({
         </header>
         <div className="settings-entity-body">
           {children}
-          <footer className="settings-entity-footer">{footer}</footer>
+          {footer ? <footer className="settings-entity-footer">{footer}</footer> : null}
         </div>
       </article>
     </div>

@@ -10,7 +10,12 @@ use axum::{Json, Router};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use tokio::sync::{broadcast, mpsc};
+use std::future::Future;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc, Semaphore};
+use tokio::task::JoinSet;
+
+const MAX_INFLIGHT_RPC_REQUESTS: usize = 64;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -110,6 +115,29 @@ async fn ws_handler(
         .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
+fn spawn_rpc_task<F, Fut>(
+    inflight: &mut JoinSet<()>,
+    semaphore: &Arc<Semaphore>,
+    out_tx: &mpsc::UnboundedSender<String>,
+    request: RpcRequest,
+    handler: F,
+) where
+    F: FnOnce(RpcRequest) -> Fut + Send + 'static,
+    Fut: Future<Output = RpcResponse> + Send,
+{
+    let semaphore = Arc::clone(semaphore);
+    let out_tx = out_tx.clone();
+    inflight.spawn(async move {
+        let Ok(_permit) = semaphore.acquire_owned().await else {
+            return;
+        };
+        let response = handler(request).await;
+        if let Ok(text) = serde_json::to_string(&response) {
+            let _ = out_tx.send(text);
+        }
+    });
+}
+
 async fn handle_socket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -152,43 +180,52 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     });
 
-    while let Some(message) = receiver.next().await {
-        match message {
-            Ok(Message::Text(text)) => {
-                let request = match serde_json::from_str::<RpcRequest>(&text) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        let response = RpcResponse {
-                            jsonrpc: "2.0".to_string(),
-                            id: Value::Null,
-                            result: None,
-                            error: Some(RpcError {
-                                code: -32700,
-                                message: format!("无法解析 JSON-RPC 请求：{error}"),
-                                data: None,
-                            }),
+    let semaphore = Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_REQUESTS));
+    let mut inflight = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            _ = inflight.join_next(), if !inflight.is_empty() => {}
+            message = receiver.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        let request = match serde_json::from_str::<RpcRequest>(&text) {
+                            Ok(request) => request,
+                            Err(error) => {
+                                let response = RpcResponse {
+                                    jsonrpc: "2.0".to_string(),
+                                    id: Value::Null,
+                                    result: None,
+                                    error: Some(RpcError {
+                                        code: -32700,
+                                        message: format!("无法解析 JSON-RPC 请求：{error}"),
+                                        data: None,
+                                    }),
+                                };
+                                if let Ok(text) = serde_json::to_string(&response) {
+                                    let _ = out_tx.send(text);
+                                }
+                                continue;
+                            }
                         };
-                        if let Ok(text) = serde_json::to_string(&response) {
-                            let _ = out_tx.send(text);
-                        }
-                        continue;
+                        let state = state.clone();
+                        spawn_rpc_task(&mut inflight, &semaphore, &out_tx, request, move |req| async move {
+                            handle_request(&state, req).await
+                        });
                     }
-                };
-                let response = handle_request(&state, request).await;
-                if let Ok(text) = serde_json::to_string(&response) {
-                    if out_tx.send(text).is_err() {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(_)))
+                    | Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Binary(_))) => {}
+                    Some(Err(error)) => {
+                        tracing::debug!(%error, "websocket receive error");
                         break;
                     }
                 }
             }
-            Ok(Message::Close(_)) => break,
-            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Binary(_)) => {}
-            Err(error) => {
-                tracing::debug!(%error, "websocket receive error");
-                break;
-            }
         }
     }
+    inflight.abort_all();
     drop(out_tx);
     writer.abort();
 }
@@ -231,5 +268,63 @@ mod tests {
         );
         assert!(authorized(&headers, "secret"));
         assert!(!authorized(&headers, "other"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_rpc_dispatch_does_not_head_of_line_block_fast_requests() {
+        let semaphore = Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_REQUESTS));
+        let mut inflight = JoinSet::new();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_slow = Arc::clone(&gate);
+
+        let slow_req = RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(1),
+            method: "runtime.conversationCatalog".to_string(),
+            params: None,
+        };
+        let fast_req = RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(2),
+            method: "session.events".to_string(),
+            params: None,
+        };
+
+        spawn_rpc_task(&mut inflight, &semaphore, &out_tx, slow_req, move |req| async move {
+            gate_slow.notified().await;
+            RpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: req.id,
+                result: Some(json!({"slow": true})),
+                error: None,
+            }
+        });
+        spawn_rpc_task(&mut inflight, &semaphore, &out_tx, fast_req, move |req| async move {
+            RpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: req.id,
+                result: Some(json!({"fast": true})),
+                error: None,
+            }
+        });
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("fast RPC must not wait behind slow RPC")
+            .unwrap();
+        let first_val: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first_val["id"], 2);
+        assert_eq!(first_val["result"]["fast"], true);
+
+        gate.notify_one();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second_val: Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(second_val["id"], 1);
+        assert_eq!(second_val["result"]["slow"], true);
+        while inflight.join_next().await.is_some() {}
     }
 }

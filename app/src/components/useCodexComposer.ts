@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, Session } from "../protocol";
 import { useApp } from "../state";
-import { readChoicePreferences, writeChoicePreferences } from "./useAcpConversation";
+import { readChoicePreferences, removeChoicePreferences, writeChoicePreferences } from "./useAcpConversation";
 
 export function reasoningName(value: string) {
   const labels: Record<string, string> = {
@@ -131,5 +131,6 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
       ...options, model, planMode: undefined, permissionPreset: undefined,
       ...(permissions.standalone ? { permissionMode: undefined } : {}),
     }),
+    clearProjectDefault: () => removeChoicePreferences(projectKey),
   };
 }

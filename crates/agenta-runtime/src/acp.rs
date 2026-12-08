@@ -20,7 +20,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -91,6 +91,24 @@ impl AcpLaunch {
             label: label.into(),
         }
     }
+}
+
+fn prepend_env(launch: &mut AcpLaunch, vars: Vec<(String, String)>) {
+    if vars.is_empty() {
+        return;
+    }
+    let mut merged = vars;
+    merged.append(&mut launch.env);
+    launch.env = merged;
+}
+
+fn apply_runtime_env(
+    launch: &mut AcpLaunch,
+    runtime: RuntimeKind,
+    configured: &BTreeMap<String, String>,
+) {
+    let resolved = crate::runtime_env::resolve_runtime_env(runtime, configured);
+    prepend_env(launch, resolved.vars);
 }
 
 pub fn dsh_binary() -> Option<PathBuf> {
@@ -169,10 +187,16 @@ pub fn antigravity_binary() -> Option<PathBuf> {
 /// DSH writes a composed `cordis.yml` into `$DSH_HOME/profiles/acp` on every
 /// boot. We therefore give it an Agenta-owned, writable DSH home and symlink
 /// the user's credentials into it instead of mutating `~/.dsh`.
-pub async fn dsh_descriptor(agenta_home: &Path, agent_id: Option<&str>) -> Result<AcpLaunch> {
+pub async fn dsh_descriptor(
+    agenta_home: &Path,
+    agent_id: Option<&str>,
+    configured_env: &BTreeMap<String, String>,
+) -> Result<AcpLaunch> {
     let binary = dsh_binary().ok_or_else(|| anyhow!("没有找到 dsh CLI"))?;
     let home = prepare_dsh_home(agenta_home, agent_id).await?;
-    Ok(dsh_command(&binary, &home))
+    let mut launch = dsh_command(&binary, &home);
+    apply_runtime_env(&mut launch, RuntimeKind::Dsh, configured_env);
+    Ok(launch)
 }
 
 fn dsh_command(binary: &Path, home: &Path) -> AcpLaunch {
@@ -253,7 +277,10 @@ fn antigravity_entry() -> Option<(AcpLaunch, bool)> {
     ))
 }
 
-pub(crate) async fn antigravity_descriptor(agenta_home: &Path) -> Result<Option<AcpLaunch>> {
+pub(crate) async fn antigravity_descriptor(
+    agenta_home: &Path,
+    configured_env: &BTreeMap<String, String>,
+) -> Result<Option<AcpLaunch>> {
     let Some((mut launch, native)) = antigravity_entry() else {
         return Ok(None);
     };
@@ -269,6 +296,7 @@ pub(crate) async fn antigravity_descriptor(agenta_home: &Path) -> Result<Option<
         )
         .await?;
     }
+    apply_runtime_env(&mut launch, RuntimeKind::Antigravity, configured_env);
     Ok(Some(launch))
 }
 
@@ -2729,7 +2757,7 @@ pub async fn run_dsh(
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
     tx: RuntimeEvents,
 ) -> Result<()> {
-    let mut launch = dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id)).await?;
+    let mut launch = dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id), &ctx.runtime_env).await?;
     if !ctx.agent.skill_isolation {
         return run(ctx, cmd_rx, tx, launch).await;
     }
@@ -2792,6 +2820,7 @@ async fn antigravity_launch(ctx: &RuntimeContext, target: PathBuf) -> Result<(Ac
         )
         .await?;
     }
+    apply_runtime_env(&mut launch, RuntimeKind::Antigravity, &ctx.runtime_env);
     Ok((launch, native))
 }
 
@@ -2816,6 +2845,7 @@ pub async fn conversation_catalog(
             let target = probe_dir.join("dsh");
             populate_dsh_home(&source, &target, Some(&agent_home)).await?;
             let mut launch = dsh_command(&binary, &target);
+            apply_runtime_env(&mut launch, RuntimeKind::Dsh, &ctx.runtime_env);
             if ctx.agent.skill_isolation {
                 add_dsh_skill_patch(ctx, &mut launch, probe_dir.join("dsh-skills")).await?;
             }
@@ -3252,6 +3282,7 @@ mod tests {
             context_notes: None,
             codex_options: None,
             permission_mode: None,
+            runtime_env: BTreeMap::new(),
         }
     }
 
@@ -4248,5 +4279,48 @@ done
         assert!(antigravity_auto_allow(ApprovalKind::FileChange, true, false, &perms));
         assert!(!antigravity_auto_allow(ApprovalKind::Command, true, false, &perms));
         assert!(!antigravity_auto_allow(ApprovalKind::Other, true, false, &perms));
+    }
+
+    #[tokio::test]
+    async fn antigravity_native_launch_keeps_gemini_dir_when_injecting_proxy_env() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("agenta-acp-proxy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let result = async {
+            let mut launch = AcpLaunch {
+                program: "/Users/test/.t3/tools/antigravity-acp/darwin-arm64/versions/1.0/antigravity".into(),
+                args: Vec::new(),
+                env: Vec::new(),
+                label: "Antigravity ACP".into(),
+            };
+            let target = root.join("gemini");
+            prepare_antigravity_launch(
+                &mut launch,
+                &root,
+                target,
+                Some("agent-1"),
+                false,
+                Some(&[]),
+                Vec::new(),
+            )
+            .await?;
+
+            let mut configured = BTreeMap::new();
+            configured.insert("HTTPS_PROXY".to_string(), "http://127.0.0.1:17890".to_string());
+            let resolved = crate::runtime_env::resolve_runtime_env_with_env(
+                RuntimeKind::Antigravity,
+                &configured,
+                &|_| None,
+            );
+            prepend_env(&mut launch, resolved.vars);
+
+            assert_eq!(launch.args.first().map(String::as_str), Some("acp"));
+            assert!(launch.args.iter().any(|arg| arg == "--gemini-dir"));
+            assert!(launch.env.iter().any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:17890"));
+            assert!(launch.env.iter().any(|(k, v)| k == "NO_PROXY" && v == "127.0.0.1,localhost,::1"));
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&root);
+        result
     }
 }

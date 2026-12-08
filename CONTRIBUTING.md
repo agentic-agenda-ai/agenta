@@ -22,12 +22,13 @@ npm --prefix app ci
 env -u ELECTRON_RUN_AS_NODE ./scripts/dev.sh
 ```
 
-### 数据隔离与端口说明
+### 数据隔离、自用 App 与多实例并行
 
-- `scripts/dev.sh` 默认把开发数据写到仓库内的 `.data/`，把 Codex 配置目录设在 `.probe/codex-home/`，不会污染你的 `~/.agenta` 日常使用数据。
-- 若本机已经有正式版或另一套 `agentad` 正在占用默认端口 `4719`，请指定独立端口和隔离目录启动，以免 Electron 连到旧实例：
+- `scripts/dev.sh` 默认使用独立端口 `AGENTA_PORT=4729`、仓库内数据目录 `.data/`、独立 Electron profile `.data/electron-profile/`，以及 `.probe/codex-home/`，不会影响日常安装版 `~/.agenta` 与 `4719` 端口，你可以一边开着 `/Applications/Agenta.app` 一边热更新开发。
+- 若要把改动安装或更新到本机 `/Applications/Agenta.app` 日常使用，执行 `./scripts/install-local-app.sh`；若要打出 `release` 版可分发 `.dmg`，执行 `./scripts/package-mac.sh`。
+- 若需要并行再起一套测试实例，可覆盖 `AGENTA_PORT` 与 `AGENTA_HOME`：
   ```bash
-  AGENTA_PORT=4729 AGENTA_HOME="$PWD/.data-dev" env -u ELECTRON_RUN_AS_NODE ./scripts/dev.sh
+  AGENTA_PORT=4731 AGENTA_HOME="$PWD/.data-test" AGENTA_USER_DATA="$PWD/.data-test/profile" env -u ELECTRON_RUN_AS_NODE ./scripts/dev.sh
   ```
 - 改 UI 或排查通用交互时，优先在「设置 / 首次引导」里使用内置 **Fake → Fake Smart** 运行时，无需配置真实模型账号也不会消耗额度。
 

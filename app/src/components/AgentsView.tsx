@@ -9,6 +9,7 @@ import { EditAgentSkillsModal } from "./EditAgentSkillsModal";
 import { EditBotModal } from "./EditBotModal";
 import { GroupFormModal } from "./GroupsView";
 import { SkillPicker } from "./SkillPicker";
+import { RuntimeIcon } from "./RuntimeIcon";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { SettingsDisclosure, SettingsEntityPanel, SettingsPage } from "./SettingsPage";
 import { SpaceWorkerSettings } from "./SpaceWorkerSettings";
@@ -104,6 +105,7 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
   return (
     <>
       <SettingsPage
+        wide
         title={t("Agent 库")}
         subtitle={t("Agent = 运行时 + 模型 + 人设 + 技能 + 权限。小组和 Bot 都只是引用它。")}
         action={(
@@ -122,7 +124,7 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
             selectedId={selected.id}
             onSelect={setSelectedId}
             title={selected.name}
-            subtitle={[selected.title, runtimeLabel[selected.runtime], selected.model, formatEffortLabel(selected.reasoningEffort ?? selected.effort)].filter(Boolean).join(" · ")}
+            subtitle={selected.title || undefined}
             action={<button className="ghost-button" type="button" onClick={() => setEditingAgentId(selected.id)}>{t("编辑")}</button>}
             footer={<button className="settings-entity-delete" type="button" onClick={() => void deleteAgent(selected)}>{t("删除 Agent")}</button>}
           >
@@ -248,13 +250,31 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
         <h3>{t("人设")}</h3>
         <div className="settings-detail-text">{agent.description || t("还没有描述。")}</div>
       </div>
-      {agent.runtime === "codex" ? (
-        <div className="settings-entity-block">
-          <h3>{t("命令审批方式")}</h3>
-          <div className="settings-detail-text">{t(approvalReviewerLabel[agent.approvalReviewer])}</div>
-          <p className="settings-row-meta">{t("控制 Codex 执行命令时的审批方式；新建会话时沿用，单个会话可在对话里改。")}</p>
-        </div>
-      ) : null}
+      <div className="settings-entity-block">
+        <h3>{t("运行时与模型")}</h3>
+        <dl className="settings-data">
+          <dt>{t("运行时")}</dt>
+          <dd>
+            <span className="agent-runtime-inline">
+              <RuntimeIcon runtime={agent.runtime} size={14} />
+              <span>{runtimeLabel[agent.runtime]}</span>
+            </span>
+          </dd>
+          <dt>{t("模型")}</dt>
+          <dd><code>{agent.model}</code></dd>
+          <dt>{t("思考强度")}</dt>
+          <dd>{formatEffortLabel(agent.reasoningEffort ?? agent.effort)}</dd>
+          {agent.runtime === "codex" ? (
+            <>
+              <dt>{t("命令审批")}</dt>
+              <dd>{t(approvalReviewerLabel[agent.approvalReviewer])}</dd>
+            </>
+          ) : null}
+        </dl>
+        {agent.runtime === "codex" ? (
+          <p className="agent-permission-note settings-row-meta">{t("控制 Codex 执行命令时的审批方式；新建会话时沿用，单个会话可在对话里改。")}</p>
+        ) : null}
+      </div>
       {agent.systemPrompt ? (
         <SettingsDisclosure label={t("系统提示词")}>
           <div className="settings-detail-text">{agent.systemPrompt}</div>
