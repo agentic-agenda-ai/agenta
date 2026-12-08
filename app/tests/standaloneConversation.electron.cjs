@@ -101,7 +101,12 @@ function installFixture() {
       const emit = (payload) => this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
       const reply = (result) => emit({ result });
       fixture.calls.push({ method, params });
-      if (method === "delivery.enqueue" && params.target === "search-approval") return reply(null);
+      if (
+        method === "delivery.enqueue" &&
+        (params.target === "search-approval" || (params.kind === "turn_completed" && params.target === session.id))
+      ) {
+        return reply(null);
+      }
       const target = snapshot.sessions.find((entry) => entry.id === params.sessionId);
       switch (method) {
         case "app.bootstrap": return reply(snapshot);
