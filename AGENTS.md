@@ -53,13 +53,11 @@ inherited, unset it first (`env -u ELECTRON_RUN_AS_NODE ...`).
 
 ## Protocol changes
 
-1. Edit `crates/agenta-protocol/src/lib.rs`.
-2. Run `cargo test -p agenta-protocol` to regenerate
-   `crates/agenta-protocol/bindings`.
-3. Copy the generated files to `app/src/protocol/`.
-4. Update `app/src/protocol/index.ts` for new types.
-5. Update the RPC dispatcher in `crates/agentad/src/rpc.rs`.
-6. Run `cargo check --workspace` and `cd app && npx tsc --noEmit`.
+1. Edit `crates/agenta-protocol/src/lib.rs` (or the relevant submodule under `crates/agenta-protocol/src/`).
+2. Run `./scripts/check-protocol.sh --sync` to regenerate `crates/agenta-protocol/bindings` and sync `app/src/protocol/`.
+3. Update `app/src/protocol/index.ts` for new top-level types, and verify with `./scripts/check-protocol.sh`.
+4. Update the RPC dispatcher in `crates/agentad/src/rpc.rs`.
+5. Run `cargo check --workspace` and `cd app && npx tsc --noEmit`.
 
 Do not hand-write a second copy of a protocol type in the UI.
 

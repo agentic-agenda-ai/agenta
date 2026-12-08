@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend build & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install frontend dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm --prefix app ci
+      - name: Build frontend
+        run: npm --prefix app run build
+      - name: Run frontend unit tests
+        run: node --experimental-strip-types --test app/tests/*.test.mjs app/tests/*.test.cjs
+
+  rust:
+    name: Rust, protocol sync & smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure Git identity for workspace tests
+        run: |
+          git config --global user.name "Agenta CI"
+          git config --global user.email "ci@agenta.local"
+          git config --global init.defaultBranch main
+      - name: Verify protocol bindings
+        run: ./scripts/check-protocol.sh
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+      - name: Build daemon and MCP bridge
+        run: cargo build --locked -p agentad -p agenta-mcp
+      - name: Run smoke test
+        run: ./scripts/smoke.sh
+      - name: Run source smoke test
+        run: ./scripts/source-smoke.sh
+      - name: Run always-on smoke test
+        run: python3 scripts/always-on-smoke.py

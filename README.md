@@ -110,11 +110,13 @@ Electron + React 提供桌面界面。Rust 守护进程 `agentad` 通过本机 J
 
 ## 参与贡献
 
-欢迎提交 GitHub Issue 或 PR。报问题时请带上系统版本、运行时、复现步骤和预期结果。修复或新增能力时，请在 PR 里说明验证了哪些流程。 [仓库开发约定](AGENTS.md)
+欢迎提交 GitHub Issue 或 PR。报问题时请带上系统版本、运行时、复现步骤和预期结果。修复或新增能力时，请在 PR 里说明验证了哪些流程。 [协作开发指南](CONTRIBUTING.md) · [仓库开发约定](AGENTS.md)
 
 安装前端依赖并构建 `agentad` 和 `agenta-mcp` 后，在仓库根目录运行检查。两个 shell 冒烟脚本需要 `curl` 和 `jq`，后台冒烟脚本使用 Python 3。
 
 ```bash
+./scripts/check-protocol.sh
+
 cargo \
   test \
   --workspace \
