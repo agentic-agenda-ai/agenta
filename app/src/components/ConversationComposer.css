@@ -79,7 +79,8 @@
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--t3-contrast-foreground) 14%, transparent);
 }
 
-.t3-chat-scope .composer-shell .compose.todo-composer .conversation-prompt > textarea {
+.t3-chat-scope .composer-shell .compose.todo-composer .conversation-prompt > textarea,
+.t3-chat-scope .composer-shell .compose.todo-composer .conversation-prompt .ProseMirror {
   min-height: 44px;
   max-height: min(260px, 36vh);
   padding: 2px 4px;
@@ -88,7 +89,8 @@
   color: var(--t3-contrast-foreground);
 }
 
-.t3-chat-scope .composer-shell .compose.todo-composer .conversation-prompt > textarea::placeholder {
+.t3-chat-scope .composer-shell .compose.todo-composer .conversation-prompt > textarea::placeholder,
+.t3-chat-scope .composer-shell .compose.todo-composer .conversation-prompt .ProseMirror.is-empty::before {
   color: var(--t3-contrast-placeholder);
 }
 

@@ -10,7 +10,26 @@ export type PromptEdit = {
 
 const indent = "    ";
 const listMarker = /^([ \t]*)([-+*]|\d{1,9}[.)])([ \t]+|$)(?:\[([ xX])\]([ \t]+|$))?/;
+const orderedListLine = /^([ \t]*)(\d{1,9})([.)])([ \t]+|$)(.*)$/;
 const fenceMarker = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+
+function previousOrdinalAtIndent(lines: string[], beforeLineIndex: number, targetIndent: string): number {
+  for (let i = beforeLineIndex - 1; i >= 0; i -= 1) {
+    const match = orderedListLine.exec(lines[i]);
+    if (match) {
+      if (match[1] === targetIndent) return Number(match[2]);
+      if (match[1].length < targetIndent.length) break;
+      continue;
+    }
+    const generic = listMarker.exec(lines[i]);
+    if (generic) {
+      if (generic[1].length < targetIndent.length) break;
+      continue;
+    }
+    break;
+  }
+  return 0;
+}
 
 function lineStart(text: string, position: number): number {
   return position > 0 ? text.lastIndexOf("\n", position - 1) + 1 : 0;
@@ -93,16 +112,40 @@ export function indentMarkdownSelection(selection: Selection, deindent: boolean)
     if (!list) return;
   }
 
+  const workingLines = text.split("\n");
+  const startLineIndex = first > 0 ? text.slice(0, first).split("\n").length - 1 : 0;
   let lineOffset = first;
   let nextStart = start;
   let nextEnd = end;
-  const replacement = lines.map((line) => {
+  const replacement = lines.map((line, relIdx) => {
+    const absIdx = startLineIndex + relIdx;
     const remove = deindent ? /^(?:\t| {1,4})/.exec(line)?.[0].length ?? 0 : 0;
     const add = deindent ? "" : indent;
+    let updated = add + line.slice(remove);
+    const ordered = orderedListLine.exec(updated);
+    if (ordered) {
+      const targetIndent = ordered[1];
+      const nextOrdinal = previousOrdinalAtIndent(workingLines, absIdx, targetIndent) + 1;
+      const nextNum = String(nextOrdinal).padStart(ordered[2].length, "0");
+      updated = `${targetIndent}${nextNum}${ordered[3]}${ordered[4]}${ordered[5]}`;
+      workingLines[absIdx] = updated;
+      const delta = updated.length - line.length;
+      if (start >= lineOffset) {
+        const rel = start - lineOffset;
+        nextStart += rel <= remove ? add.length - Math.min(remove, rel) : delta;
+      }
+      if (end >= lineOffset) {
+        const rel = end - lineOffset;
+        nextEnd += rel <= remove ? add.length - Math.min(remove, rel) : delta;
+      }
+      lineOffset += line.length + 1;
+      return updated;
+    }
+    workingLines[absIdx] = updated;
     if (start >= lineOffset) nextStart += add.length - Math.min(remove, start - lineOffset);
     if (end >= lineOffset) nextEnd += add.length - Math.min(remove, end - lineOffset);
     lineOffset += line.length + 1;
-    return add + line.slice(remove);
+    return updated;
   }).join("\n");
   if (replacement === text.slice(first, last)) return;
   return { from: first, to: last, insert: replacement, start: nextStart, end: nextEnd };

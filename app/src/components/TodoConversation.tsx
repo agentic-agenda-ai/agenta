@@ -10,11 +10,18 @@ import {
   SearchIcon,
   SquareIcon,
 } from "lucide-react";
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { t } from "../lib/i18n";
+import { usePreferences } from "../lib/preferences";
 import { conversationRecovery } from "../lib/conversationRecovery";
 import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, ConversationQueue, RuntimeKind, Session, SessionCheckoutMode, SessionEvent, UploadAttachment, WorkspaceBranchesResult } from "../protocol";
-import { addOptimisticMessage, removeOptimisticMessage, updateOptimisticMessageText } from "../lib/optimisticSend";
+import {
+  addOptimisticMessage,
+  hasUnmatchedOptimisticMessages,
+  removeOptimisticMessage,
+  updateOptimisticMessageText,
+  useOptimisticMessages,
+} from "../lib/optimisticSend";
 import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { useApp } from "../state";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
@@ -26,7 +33,7 @@ import { RuntimeIcon } from "./RuntimeIcon";
 import { codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodexComposer } from "./useCodexComposer";
 import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
 import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels } from "../lib/model-favorites";
-import { ConversationPrompt } from "./ConversationPrompt";
+import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
 import { ConversationContextStrip } from "./ConversationContextStrip";
 import { hasConversationDraft, useConversationDraft } from "../lib/conversation-drafts";
 import { appendConversationContext, conversationContextKey, type ConversationContextRef } from "../lib/conversation-context";
@@ -411,7 +418,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
   groupId?: string;
   onSend: (input: ComposerSendInput) => Promise<boolean | { ok: boolean; queue?: ConversationQueue }>;
   onStop: (session: Session) => void;
-  inputRef?: Ref<HTMLTextAreaElement>;
+  inputRef?: Ref<ConversationPromptHandle>;
   canSubmit?: boolean;
   submitBlock?: string;
   workspaceIsGit?: boolean;
@@ -468,8 +475,13 @@ function SessionComposer(props: ConversationComposerProps) {
     addOptimisticEntry: addOptimisticQueueEntry,
     removeOptimisticEntry: removeOptimisticQueueEntry,
   } = useConversationQueue(session?.id, connected);
+  const sessionId = session?.id;
+  const optimisticMessages = useOptimisticMessages(sessionId);
+  const optimisticBusy = Boolean(session) && hasUnmatchedOptimisticMessages(optimisticMessages, events);
+  const runtimeBusy = canStopConversation(session) || Boolean(session?.pendingApproval);
+  const displayBusy = runtimeBusy || optimisticBusy;
   const recovery = useMemo(() => session && conversationRecovery(session, events), [session, events]);
-  const stopping = canStopConversation(session) && (stopRequested || recovery?.kind === "stopping");
+  const stopping = displayBusy && (stopRequested || recovery?.kind === "stopping");
   const { identity, metadata, modelId } = useConversationDetails({ session, draftAgent: effectiveAgent, events });
   const question = activeQuestion(events, session);
   const allowedWorkspaceId = session?.workspaceId ?? reviewWorkspaceId;
@@ -514,7 +526,6 @@ function SessionComposer(props: ConversationComposerProps) {
   // The per-session override lives outside the session snapshot, so ask the
   // daemon once per session instead of trusting a stale value.
   const [approvalReviewer, setApprovalReviewer] = useState<ApprovalReviewer | undefined>(undefined);
-  const sessionId = session?.id;
   useEffect(() => {
     setApprovalReviewer(undefined);
     if (!sessionId || !codex) return;
@@ -622,7 +633,8 @@ function SessionComposer(props: ConversationComposerProps) {
   const [historyIndex, setHistoryIndex] = useState<number>();
   const composerShell = useRef<HTMLDivElement>(null);
   const composerBox = useRef<HTMLDivElement>(null);
-  const textarea = useRef<HTMLTextAreaElement>(null);
+  const textarea = useRef<ConversationPromptHandle>(null);
+  const promptElement = () => textarea.current?.getElement() ?? null;
   const modelTrigger = useRef<HTMLButtonElement>(null);
   const popoverAnchor = useRef<HTMLElement>(null);
   const paletteSearch = useRef<HTMLInputElement>(null);
@@ -646,7 +658,11 @@ function SessionComposer(props: ConversationComposerProps) {
   const mentionFilesLoading = Boolean(fileQueryKey && fileMatches?.queryKey !== fileQueryKey);
   const pending = { files: draft.files, error: attachmentError };
 
-  useImperativeHandle(inputRef, () => textarea.current!, []);
+  useImperativeHandle(inputRef, () => ({
+    focus: (options?: FocusOptions) => textarea.current?.focus(options),
+    setSelectionRange: (start: number, end: number) => textarea.current?.setSelectionRange(start, end),
+    getElement: () => textarea.current?.getElement() ?? null,
+  }), []);
   useEffect(() => {
     if (draftReady && focusOnMount && !composerShell.current?.contains(document.activeElement)) {
       textarea.current?.focus();
@@ -750,7 +766,6 @@ function SessionComposer(props: ConversationComposerProps) {
 
   const draftAcpCommands = !standalone || acp ? acpSetup.catalog?.commands : undefined;
   const nativeCommands = metadata.commands ?? (codex ? codexCatalog : draftAcpCommands) ?? [];
-  const runtimeBusy = canStopConversation(session) || Boolean(session?.pendingApproval);
   const editingLocked = submitting || switchingTarget || codexSetup.saving || acpSetup.pending;
   const busy = editingLocked || sending;
   const canChooseModel = unifiedModels.length > 0;
@@ -835,9 +850,10 @@ function SessionComposer(props: ConversationComposerProps) {
     const timer = window.setTimeout(() => setQuotaClock(Date.now()), Math.min(Math.max(resetAt - Date.now(), 0) + 20, 2_147_483_647));
     return () => window.clearTimeout(timer);
   }, [metadata.runtimeLimit?.kind, resetAt, quotaClock]);
-  const steerTurnId = codex && session?.status === "running" && !session.pendingApproval && !stopping
-    ? session.turnId ?? undefined
-    : undefined;
+  const { runningSendBehavior } = usePreferences();
+  const canSteerCodex = Boolean(codex && session?.status === "running" && !session.pendingApproval && !stopping && session.turnId);
+  const canSteerAcp = Boolean(acp && session?.status === "running" && !session.pendingApproval && !stopping);
+  const steerTurnId = canSteerCodex ? session!.turnId! : canSteerAcp ? "acp-interrupt" : undefined;
   const liveSendState = useRef({ steerTurnId, runtimeBusy, queue, status: session?.status, stopping });
   useLayoutEffect(() => {
     liveSendState.current = { steerTurnId, runtimeBusy, queue, status: session?.status, stopping };
@@ -1113,7 +1129,7 @@ function SessionComposer(props: ConversationComposerProps) {
     })) },
   };
   const menu = panel ? panels[panel] : null;
-  const promptWidth = standalone && popoverAnchor.current === textarea.current &&
+  const promptWidth = standalone && popoverAnchor.current === promptElement() &&
     (panel === "commands" || panel === "skills");
   const options = (menu?.items ?? []).filter((item) =>
     (panel === "mentions" && item.id.startsWith("file:")) ||
@@ -1147,12 +1163,21 @@ function SessionComposer(props: ConversationComposerProps) {
   const canSend = canCompose && hasDraft && typed !== "/" && !draftCompact;
   const showTodoStart = Boolean(todoId && !session && !hasDraft);
   const canStartTodo = showTodoStart && canCompose;
-  const sendLabel = t(queueNext ? (queue?.paused ? "加入消息队列" : "发送到下一轮") : "发送消息");
+  const sendLabel = t(
+    displayBusy && steerTurnId && !codexAction && runningSendBehavior === "immediate"
+      ? (canSteerCodex ? "追加到当前回合" : "打断当前回合，立即发送")
+      : queueNext ? (queue?.paused ? "加入消息队列" : "发送到下一轮") : "发送消息",
+  );
+  const runningPlaceholder = canSteerCodex
+    ? (runningSendBehavior === "immediate" ? "运行中：Enter 追加当前轮，⌘↵ 排队下一轮…" : "运行中：Enter 排队下一轮，⌘↵ 追加当前轮…")
+    : canSteerAcp
+      ? (runningSendBehavior === "immediate" ? "运行中：Enter 打断并立即发送，⌘↵ 排队下一轮…" : "运行中：Enter 排队下一轮，⌘↵ 打断并立即发送…")
+      : "运行中：发消息将排到下一轮…";
   const messagePlaceholder = !connected ? "连接恢复后可发消息"
     : stopping ? "正在停止…"
     : recovery?.kind === "reconnecting" ? "模型正在重连，发消息将排到下一轮…"
     : recovery?.kind === "retrying" ? "模型正在重试，发消息将排到下一轮…"
-    : runtimeBusy ? (steerTurnId ? "运行中：Enter 排队下一轮，⌘↵ 追加当前轮…" : "运行中：发消息将排到下一轮…")
+    : displayBusy ? runningPlaceholder
     : session?.status === "interrupted" ? "在此会话发新消息继续…"
     : queueNext ? "消息可排到下一轮…" : "发消息…（@ 引用文件或对话，/ 命令，$ 技能）";
   const footerWorkspace = bootstrap?.workspaces.find((entry) => entry.id === allowedWorkspaceId);
@@ -1276,7 +1301,7 @@ function SessionComposer(props: ConversationComposerProps) {
       context: [...draft.context],
       files: [...draft.files],
     };
-    const optimisticSessionId = session && !direct && !steer && !startFromTodo ? session.id : undefined;
+    const optimisticSessionId = session && !direct && (!steer || acp) && !startFromTodo ? session.id : undefined;
     let optimisticMessageId: string | undefined;
     let optimisticQueueId: string | undefined;
     let clearedOptimistically = false;
@@ -1306,7 +1331,7 @@ function SessionComposer(props: ConversationComposerProps) {
 
     const initialPreview = appendConversationContext(value, snapshotDraft.context).trim();
     const initialQueueState = liveSendState.current;
-    const optimisticWillQueue = optimisticSessionId
+    const optimisticWillQueue = optimisticSessionId && !steer
       ? shouldQueueFollowup(initialQueueState.runtimeBusy, initialQueueState.queue, initialQueueState.status)
       : false;
     if (optimisticSessionId) {
@@ -1374,6 +1399,8 @@ function SessionComposer(props: ConversationComposerProps) {
       }
       const latest = liveSendState.current;
       if (steer && (!steerTurnId || latest.steerTurnId !== steerTurnId)) {
+        cleanupOptimistic();
+        restoreFailedDraft();
         setAttachmentError(t("当前回合已变更。请按 Enter 发送或排队。"));
         return;
       }
@@ -1475,7 +1502,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }
 
   function openPanel(next: PalettePanel, parent?: PalettePanel, anchor = popoverAnchor.current) {
-    popoverAnchor.current = anchor ?? textarea.current;
+    popoverAnchor.current = anchor ?? promptElement();
     setPickerOpen(null);
     setPanel(next);
     setParentPanel(parent);
@@ -1489,7 +1516,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }
 
   function openPicker(next: "model" | "agent", anchor: HTMLElement | null = modelTrigger.current) {
-    popoverAnchor.current = anchor ?? textarea.current;
+    popoverAnchor.current = anchor ?? promptElement();
     setPanel(null);
     setPickerOpen(next);
   }
@@ -1505,7 +1532,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }
 
   function clearSlash() {
-    if (commandPrefix.test(text.trim()) && (!standalone || popoverAnchor.current === textarea.current)) {
+    if (commandPrefix.test(text.trim()) && (!standalone || popoverAnchor.current === promptElement())) {
       setDraft((current) => current.text === text ? { text: "" } : {});
     }
   }
@@ -1800,9 +1827,9 @@ function SessionComposer(props: ConversationComposerProps) {
     closePanel();
   }
 
-  function send(steer = false) {
+  function send(mode: "default" | "steer" | "queue" = "default") {
     if (!canSend) return;
-    if (steer) {
+    if (mode === "steer") {
       if (steerTurnId && !codexAction) void transmit(typed, "steer");
       else setAttachmentError(t("此消息无法追加到当前回合。请按 Enter 发送或排队。"));
       return;
@@ -1811,15 +1838,20 @@ function SessionComposer(props: ConversationComposerProps) {
       (item.id.startsWith("provider:") && item.title === typed));
     if (local && !(local.disabled && (runtimeBusy || queue?.sendingId) &&
         (local.id.startsWith("provider:") || local.id === "compact" || local.id === "review"))) {
-      if (standalone) popoverAnchor.current = textarea.current;
+      if (standalone) popoverAnchor.current = promptElement();
       chooseItem(local, "commands");
+    } else if (mode === "default" && steerTurnId && !codexAction && runningSendBehavior === "immediate") {
+      void transmit(typed, "steer");
     } else {
       void transmit(typed);
     }
   }
 
-  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>) {
-    if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+  function onKeyDown(event: ComposerKeyDownEvent) {
+    const isComposing = event.nativeEvent
+      ? Boolean(event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)
+      : Boolean(event.isComposing || event.keyCode === 229);
+    if (composing.current || isComposing) {
       if (event.key === "Escape") event.stopPropagation();
       return;
     }
@@ -1848,7 +1880,10 @@ function SessionComposer(props: ConversationComposerProps) {
         return;
       }
     }
-    if (!panel && event.currentTarget === textarea.current &&
+    const promptEl = promptElement();
+    const isPromptEvent = event.currentTarget !== paletteSearch.current &&
+      Boolean(promptEl && (event.currentTarget === promptEl || (event.target instanceof Node && promptEl.contains(event.target))));
+    if (!panel && isPromptEvent &&
         (event.key === "ArrowUp" || event.key === "ArrowDown") &&
         (historyIndex !== undefined || (!text && event.key === "ArrowUp")) &&
         unmodified) {
@@ -1863,9 +1898,17 @@ function SessionComposer(props: ConversationComposerProps) {
         return;
       }
     }
-    if (event.key === "Enter" && !event.shiftKey && !event.altKey && event.currentTarget === textarea.current) {
+    if (event.key === "Enter" && !event.shiftKey && !event.altKey && isPromptEvent) {
       event.preventDefault();
-      if (!event.repeat) send(event.metaKey || event.ctrlKey);
+      if (!event.repeat) {
+        const modified = event.metaKey || event.ctrlKey;
+        if (steerTurnId && !codexAction) {
+          const wantImmediate = runningSendBehavior === "immediate" ? !modified : modified;
+          send(wantImmediate ? "steer" : "queue");
+        } else {
+          send(modified ? "steer" : "default");
+        }
+      }
     }
   }
 
@@ -2089,12 +2132,10 @@ function SessionComposer(props: ConversationComposerProps) {
         onPreviewOpenChange={setPreviewOpen}
         onPasteFile={(file) => addFiles([file])}
         onFocus={() => { if (pickerOpen) setPickerOpen(null); }}
-        onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
-        onChange={(event) => {
+        onCursorChange={setCursor}
+        onValueChange={(value, cursor, anchor) => {
           if (pickerOpen) setPickerOpen(null);
-          popoverAnchor.current = event.currentTarget;
-          const value = event.currentTarget.value;
-          const cursor = event.currentTarget.selectionStart;
+          popoverAnchor.current = anchor;
           setCursor(cursor);
           onText(value);
           setHistoryIndex(undefined);
@@ -2113,8 +2154,8 @@ function SessionComposer(props: ConversationComposerProps) {
         onPaste={(event) => {
           const isImage = (file: File) =>
             file.type.startsWith("image/") || (!file.type && /\.(png|jpe?g|gif|webp)$/i.test(file.name));
-          const files = Array.from(event.clipboardData.files).filter(isImage);
-          const pasted = files.length ? files : Array.from(event.clipboardData.items)
+          const files = Array.from(event.clipboardData?.files ?? []).filter(isImage);
+          const pasted = files.length ? files : Array.from(event.clipboardData?.items ?? [])
             .map((item) => item.getAsFile()).filter((file): file is File => Boolean(file && isImage(file)));
           if (!pasted.length || editingLocked) return;
           if (addFiles(pasted)) event.preventDefault();
@@ -2259,10 +2300,16 @@ function SessionComposer(props: ConversationComposerProps) {
           ) : null}
           <div className="composer-send-actions">
             {steerTurnId && canSend && !codexAction ? (
-              <button type="button" className="ghost-button composer-steer" onClick={() => send(true)}
-                data-tooltip={t("追加到当前回合")} data-tooltip-detail="⌘↵">{t("追加")}</button>
+              runningSendBehavior === "immediate" ? (
+                <button type="button" className="ghost-button composer-steer" onClick={() => send("queue")}
+                  data-tooltip={t("排到下一轮发送")} data-tooltip-detail="⌘↵">{t("排队")}</button>
+              ) : (
+                <button type="button" className="ghost-button composer-steer" onClick={() => send("steer")}
+                  data-tooltip={canSteerCodex ? t("追加到当前回合") : t("打断当前回合，立即发送")}
+                  data-tooltip-detail="⌘↵">{t(canSteerCodex ? "追加" : "立即发送")}</button>
+              )
             ) : null}
-            {session && runtimeBusy ? (
+            {session && displayBusy ? (
               <button type="button" className="composer-stop"
                 data-tooltip={t("停止执行")} aria-label={t("停止执行")}
                 disabled={stopping || !connected} onClick={() => onStop(session)}>
@@ -2275,9 +2322,10 @@ function SessionComposer(props: ConversationComposerProps) {
                 onClick={() => void transmit("", "startTodo")}>
                 {t("按 Todo 开工")}
               </button>
-            ) : !runtimeBusy || hasDraft ? (
+            ) : !displayBusy || hasDraft ? (
               <button type="button" className="send-button" title={sendLabel} aria-label={sendLabel}
-                disabled={!canSend} onClick={() => send()}>
+                disabled={!canSend}
+                onClick={() => send(steerTurnId && !codexAction ? (runningSendBehavior === "immediate" ? "steer" : "queue") : "default")}>
                 <ArrowUpIcon className="size-4 stroke-[2.2]" aria-hidden="true" />
               </button>
             ) : null}
@@ -2353,7 +2401,7 @@ function SessionComposer(props: ConversationComposerProps) {
           </div>
           {!standalone ? (
             <div className="composer-footer-right">
-              <TodoConversationStatus {...{ session, events, connected, stopping, recovery }} submitting={submitting || sending} />
+              <TodoConversationStatus {...{ session, events, connected, stopping, recovery }} submitting={submitting || sending || optimisticBusy} />
               <button type="button" className="composer-footer-pill composer-footer-search"
                 data-tooltip={t("搜索对话与消息")} data-tooltip-detail="⌘K"
                 aria-label={t("搜索对话与消息")}

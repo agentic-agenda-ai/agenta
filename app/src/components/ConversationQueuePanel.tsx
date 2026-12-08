@@ -93,7 +93,11 @@ export function ConversationQueuePanel({
   const busy = ["starting", "running", "waiting_approval"].includes(session.status);
   const canSendNow =
     !session.pendingApproval &&
-    (!busy || (session.runtime === "codex" && session.status === "running" && Boolean(session.turnId)));
+    (!busy ||
+      (session.status === "running" &&
+        ((session.runtime === "codex" && Boolean(session.turnId)) ||
+          session.runtime === "antigravity" ||
+          session.runtime === "dsh")));
 
   async function apply(method: string, params?: Record<string, unknown>) {
     setSaving(true);

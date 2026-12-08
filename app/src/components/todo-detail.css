@@ -248,7 +248,8 @@
   outline-offset: 1px;
 }
 
-.t3-chat-scope .detail-body.todo-session-body > .todo-sessions-pending-banner {
+.t3-chat-scope .detail-body.todo-session-body > .todo-sessions-pending-banner,
+.t3-chat-scope .detail-body.todo-session-body > .todo-attention-banner {
   margin: 10px 20px 0;
 }
 

@@ -255,6 +255,15 @@ function installFixture() {
             emit({ type: "todoUpserted", todo: completed });
             return reply(completed);
           }
+          if (params.id === "stalled-todo-e2e") {
+            const stalled = snapshot.todos.find((entry) => entry.id === params.id);
+            if (!stalled) return fail("Todo 不存在");
+            if (params.status != null) stalled.status = params.status;
+            if (params.clearNeedsMe) stalled.needsMeReason = null;
+            stalled.updatedAt = new Date().toISOString();
+            emit({ type: "todoUpserted", todo: { ...stalled } });
+            return reply({ ...stalled });
+          }
           if (params.id !== editable.id) return fail("Unexpected Todo update");
           for (const key of ["title", "description", "doneWhen", "status", "groupId", "prerequisiteIds"]) {
             if (params[key] != null) editable[key] = params[key];
@@ -484,13 +493,40 @@ async function run() {
     const shows = (selector, label) => until((selector, label) =>
       document.querySelector(selector)?.innerText.includes(label), selector, label);
     const tab = (label) => click(".todo-detail-nav .tab", label);
-    const setField = (selector, value) => page((selector, value) => {
-      const input = document.querySelector(selector);
-      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
-      input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+    const fieldHas = (selector, value) => until((selector, value) => {
+      const el = document.querySelector(selector);
+      if (!el) return false;
+      return (el.hasAttribute("data-composer-input") ? el.getAttribute("data-markdown-value") : el.value) === value;
     }, selector, value);
-    const fieldHas = (selector, value) => until((selector, value) =>
-      document.querySelector(selector)?.value === value, selector, value);
+    const setField = async (selector, value) => {
+      const isComposer = await page(async (selector, value) => {
+        const input = document.querySelector(selector);
+        if (input.hasAttribute("data-composer-input")) {
+          input.focus();
+          const range = document.createRange();
+          range.selectNodeContents(input);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.dispatchEvent(new Event("selectionchange"));
+          await new Promise((r) => setTimeout(r, 10));
+          if (input.getAttribute("data-markdown-value")) {
+            input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+            if (!value && input.getAttribute("data-markdown-value")) {
+              document.execCommand("delete", false);
+            }
+          }
+          if (value) {
+            document.execCommand("insertText", false, value);
+          }
+          return true;
+        }
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
+        input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+        return false;
+      }, selector, value);
+      if (isComposer) await fieldHas(selector, value);
+    };
     const disabled = (selector, label) => until((selector, label) =>
       [...document.querySelectorAll(selector)].some((entry) =>
         entry.matches(":disabled") && entry.textContent.includes(label)), selector, label);
@@ -654,17 +690,17 @@ async function run() {
     assert.equal(await page(() => window.todoDetailFixture.clipboard), archivedCopy);
     await tab("对话");
     await shows(".todo-workflow-body", "Archived Todo transcript");
-    assert.equal(await page(() => Boolean(document.querySelector(".todo-detail-edit, .todo-new-session, .todo-session-body textarea"))), false);
+    assert.equal(await page(() => Boolean(document.querySelector('.todo-detail-edit, .todo-new-session, .todo-session-body [data-composer-input="true"]'))), false);
     await click(".todo-heading-actions button", "恢复 Todo");
     await shows(".todo-detail-meta", "待开始");
     await tab("变更");
     await shows(".conversation-changes", "Accepted receipt");
-    await page(() => {
-      const select = document.querySelector(".conversation-changes-controls select");
-      if (select.value !== "base:main" || [...select.options].some(o => o.value === "base:agenta/other")) throw Error("Unexpected branch choices");
-      select.value = "uncommitted";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await until(() => document.querySelector("[data-change-source-trigger]")?.dataset.sourceKey === "base:main");
+    await click("[data-change-source-trigger]", "");
+    await until(() => Boolean(document.querySelector("[data-change-source-menu]")));
+    assert.equal(await page(() => Boolean(document.querySelector('[data-change-source-option="base:agenta/other"]'))), false);
+    assert.equal(await page(() => Boolean(document.querySelector("[data-change-source-toggle-managed]"))), false);
+    await click('[data-change-source-option="uncommitted"]', "");
     await click(".conversation-changes-controls button", "刷新");
     await shows(".conversation-changes-message", "没有变更");
     await click(".conversation-changes-controls button", "本任务分支差异");
@@ -726,7 +762,7 @@ async function run() {
     await click(`${background} button`, "继续后台运行");
     await click(`${background} button`, "打开原会话");
     await shows(".todo-session-body", "Follow-up origin transcript");
-    assert.equal(await page(() => Boolean(document.querySelector(".todo-session-body textarea"))), false);
+    assert.equal(await page(() => Boolean(document.querySelector('.todo-session-body [data-composer-input="true"]'))), false);
     await click(".todo-history-banner button", "返回后台运行");
     await until(() => document.activeElement?.id === "background-source-followup-run");
     await click(".detail-pane summary", "Check fixture");
@@ -785,11 +821,11 @@ async function run() {
     }, sessionTabsSelector);
     await click(".todo-new-session", "新会话");
     await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-tab-kind="draft"][data-active]')));
-    await setField(".todo-session-body textarea", "Parallel draft note");
+    await setField('.todo-session-body [data-composer-input="true"]', "Parallel draft note");
     await click(`${sessionTabsSelector} button`, "Older session");
     await shows(".transcript-rows", "Older session");
     await click('.conversation-reader-tab[data-tab-kind="draft"] button', "新会话");
-    await fieldHas(".todo-session-body textarea", "Parallel draft note");
+    await fieldHas('.todo-session-body [data-composer-input="true"]', "Parallel draft note");
     await click(".todo-composer .send-button", "");
     await until(() => window.todoDetailFixture.calls.some((c) => c.method === "session.create"));
     await until(() =>
@@ -1204,7 +1240,7 @@ async function run() {
     await click('[data-composer-checkout-menu] [data-checkout-branch="feature/release"]', "feature/release");
     await until(() => !document.querySelector("[data-composer-checkout-menu]"));
     await shows('[data-composer-checkout-trigger][data-checkout-mode="worktree"]', "独立分支 · feature/release");
-    await setField(".todo-session-body textarea", "Custom base prompt");
+    await setField('.todo-session-body [data-composer-input="true"]', "Custom base prompt");
     await click(".todo-composer .send-button", "");
     await until(() =>
       window.todoDetailFixture.calls.some(
@@ -1220,7 +1256,7 @@ async function run() {
     await shows('[data-composer-checkout-trigger][data-checkout-mode="local"]', "本地目录");
     await page(() => document.querySelector("[data-composer-checkout-trigger]")?.click());
     await until(() => !document.querySelector("[data-composer-checkout-menu]"));
-    await setField(".todo-session-body textarea", "Local mode prompt");
+    await setField('.todo-session-body [data-composer-input="true"]', "Local mode prompt");
     await click(".todo-composer .send-button", "");
     await until(() =>
       window.todoDetailFixture.calls.some(
@@ -1239,6 +1275,63 @@ async function run() {
       await page(() => [...document.querySelectorAll(".todo-workflow-actions button")].map((b) => b.textContent.trim()).join("|")),
       "刷新",
     );
+
+    // TASK-STALLED-ATTENTION: Stalled NeedsMe todo opens Dialog tab directly with actionable banner
+    await page(() => {
+      const now = new Date().toISOString();
+      window.todoDetailFixture.pushEvent({
+        type: "sessionUpserted",
+        session: {
+          id: "stalled-session-e2e",
+          todoId: "stalled-todo-e2e",
+          title: "Stalled Antigravity turn",
+          status: "running",
+          runtime: "antigravity",
+          model: "gemini-4-neon",
+          effort: "high",
+          createdAt: "2026-12-04T12:00:00Z",
+          updatedAt: now,
+          unread: false,
+          eventCount: 1,
+          defaultApprovalReviewer: "user",
+        },
+      });
+      window.todoDetailFixture.pushEvent({
+        type: "todoUpserted",
+        todo: {
+          id: "stalled-todo-e2e",
+          title: "Stalled attention E2E",
+          status: "needs_me",
+          needsMeReason: "会话长时间没有新进展，请检查运行状态",
+          description: "Should land on sessions tab with recovery banner",
+          doneWhen: "Done",
+          priority: "high",
+          quadrant: "urgent_important",
+          progress: 0,
+          temporaryWorkspace: true,
+          tags: [],
+          workspaceIds: [],
+          plan: [],
+          pullRequests: [],
+          prerequisiteIds: [],
+          projectId: "personal",
+          createdAt: "2026-12-04T12:00:00Z",
+          updatedAt: now,
+        },
+      });
+    });
+    await click(".todo-row", "Stalled attention E2E");
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await shows(".todo-attention-banner", "会话长时间没有新进展，请检查运行状态");
+    await shows(".todo-attention-banner button", "停止当前回合");
+    await click(".todo-attention-banner button", "恢复进行中");
+    await until(() =>
+      window.todoDetailFixture.calls.some(
+        (c) => c.method === "todo.update" && c.params?.id === "stalled-todo-e2e" &&
+          c.params?.status === "in_progress" && c.params?.clearNeedsMe === true,
+      ),
+    );
+    await until(() => !document.querySelector(".todo-attention-banner"));
 
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");

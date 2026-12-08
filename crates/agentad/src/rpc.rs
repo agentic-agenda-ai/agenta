@@ -608,15 +608,15 @@ async fn dispatch_inner(
             to_value(conversation_queue::list(state, &params.session_id).await?)
         }
         "session.queueAdd" => to_value(conversation_queue::enqueue(state, parse(params)?).await?),
-        "session.queueEdit" | "session.queueRemove" | "session.queueSendNow" => {
-            to_value(conversation_queue::update_item(state, parse(params)?, method).await?)
-        }
+        "session.queueEdit" | "session.queueRemove" | "session.queueSendNow" => to_value(
+            Box::pin(conversation_queue::update_item(state, parse(params)?, method)).await?,
+        ),
         "session.queueResume" => {
             let params: SessionIdParams = parse(params)?;
-            to_value(conversation_queue::resume(state, &params.session_id).await?)
+            to_value(Box::pin(conversation_queue::resume(state, &params.session_id)).await?)
         }
         "session.send" => {
-            send_session_locked(state, parse(params)?).await?;
+            Box::pin(send_session_locked(state, parse(params)?)).await?;
             Ok(json!({"ok": true}))
         }
         "session.steer" => {
@@ -630,19 +630,23 @@ async fn dispatch_inner(
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("会话不存在"))?;
-            if session.runtime != RuntimeKind::Codex {
-                return Err(conflict("只有 Codex 会话支持追加消息"));
+            if !matches!(
+                session.runtime,
+                RuntimeKind::Codex | RuntimeKind::Antigravity | RuntimeKind::Dsh
+            ) {
+                return Err(conflict("只有 Codex 或 ACP 会话支持运行中立即发送"));
             }
             if session.pending_approval.is_some()
                 || session.status == SessionStatus::WaitingApproval
             {
                 return Err(conflict("请先处理当前回合的审批"));
             }
-            if session.status != SessionStatus::Running
-                || expected_turn_id.is_empty()
-                || session.turn_id.as_deref() != Some(expected_turn_id.as_str())
-            {
-                return Err(conflict("目标 Codex 回合已结束或不可追加消息"));
+            let invalid_turn = session.status != SessionStatus::Running
+                || (session.runtime == RuntimeKind::Codex
+                    && (expected_turn_id.is_empty()
+                        || session.turn_id.as_deref() != Some(expected_turn_id.as_str())));
+            if invalid_turn {
+                return Err(conflict("目标回合已结束或当前无法立即发送"));
             }
             let uploads = message_uploads(&params.text, params.attachments)?;
             let home = state.home.clone();
@@ -1789,6 +1793,17 @@ pub(crate) async fn send_session_with_metadata_locked(
     params: SendMessageParams,
     event_data: Option<serde_json::Value>,
 ) -> Result<(), RpcError> {
+    Box::pin(send_session_with_metadata_locked_inner(
+        state, params, event_data,
+    ))
+    .await
+}
+
+async fn send_session_with_metadata_locked_inner(
+    state: &AppState,
+    params: SendMessageParams,
+    event_data: Option<serde_json::Value>,
+) -> Result<(), RpcError> {
     let session = state
         .store
         .get_session(&params.session_id)
@@ -1813,22 +1828,29 @@ pub(crate) async fn send_session_with_metadata_locked(
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
         .map_err(internal)?;
+    let mut starting = session.clone();
+    starting.status = SessionStatus::Starting;
+    starting.updated_at = Utc::now();
+    if let Err(error) = state.store.save_session(&starting).await {
+        attachments::remove_turn(&staged).await;
+        return Err(internal(error));
+    }
+    state.broadcast(ServerEvent::SessionUpserted {
+        session: starting.clone(),
+    });
     let sent = async {
-        ensure_runtime_started(state, &session).await?;
-        let mut starting = session.clone();
-        starting.status = SessionStatus::Starting;
-        starting.updated_at = Utc::now();
-        state
-            .store
-            .save_session(&starting)
-            .await
-            .map_err(internal)?;
-        crate::conversation_checkpoints::begin(state, &session).await;
-        let reviewer = state
-            .store
-            .session_approval_reviewer(&session)
-            .await
-            .map_err(internal)?;
+        Box::pin(ensure_runtime_started(state, &session)).await?;
+        let (_, reviewer) = tokio::join!(
+            Box::pin(crate::conversation_checkpoints::begin(state, &session)),
+            async {
+                state
+                    .store
+                    .session_approval_reviewer(&session)
+                    .await
+                    .map_err(internal)
+            }
+        );
+        let reviewer = reviewer?;
         if let Err(error) = state
             .runtime_manager
             .send_with_metadata(
@@ -1843,14 +1865,16 @@ pub(crate) async fn send_session_with_metadata_locked(
             .await
         {
             crate::conversation_checkpoints::discard(&session.id);
-            state.store.save_session(&session).await.map_err(internal)?;
             return Err(internal(error));
         }
-        state.broadcast(ServerEvent::SessionUpserted { session: starting });
         Ok(())
     }
     .await;
     if sent.is_err() {
+        let mut restored = session.clone();
+        restored.updated_at = Utc::now().max(starting.updated_at);
+        state.store.save_session(&restored).await.map_err(internal)?;
+        state.broadcast(ServerEvent::SessionUpserted { session: restored });
         attachments::remove_turn(&staged).await;
     }
     sent
@@ -1957,7 +1981,7 @@ pub(crate) async fn create_session(
     params: CreateSessionParams,
 ) -> Result<Session, RpcError> {
     let _update = state.session_updates.lock().await;
-    create_session_locked(state, params, new_id()).await
+    Box::pin(create_session_locked(state, params, new_id())).await
 }
 
 pub(crate) async fn create_session_locked(

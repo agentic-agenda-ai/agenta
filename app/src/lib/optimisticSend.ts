@@ -131,6 +131,15 @@ export function matchedOptimisticIds(
   return matched;
 }
 
+export function hasUnmatchedOptimisticMessages(
+  optimistic: readonly OptimisticMessage[],
+  events: readonly SessionEvent[] | undefined,
+): boolean {
+  if (!optimistic.length) return false;
+  if (!events?.length) return true;
+  return matchedOptimisticIds(optimistic, events).size < optimistic.length;
+}
+
 export function reconcileOptimisticMessages(sessionId: string, events: readonly SessionEvent[]) {
   const current = messagesBySession.get(sessionId);
   if (!current?.length || !events.length) return;

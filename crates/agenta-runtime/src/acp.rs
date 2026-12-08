@@ -32,6 +32,7 @@ use tokio::sync::mpsc;
 const PROTOCOL_VERSION: u64 = 1;
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_UPDATE_WAIT: Duration = Duration::from_millis(1_500);
+const ACP_QUEUED_PROMPT_ACCEPT_DELAY: Duration = Duration::from_millis(300);
 const AGENT_THOUGHT_CHUNK: &str = "agent_thought_chunk";
 
 fn initialize_params() -> Value {
@@ -1324,6 +1325,12 @@ impl ThoughtBlock {
     }
 }
 
+struct PendingAcpSteer {
+    text: String,
+    attachments: Vec<RuntimeAttachment>,
+    queue_id: Option<String>,
+}
+
 struct AcpClient {
     stdin: ChildStdin,
     next_id: u64,
@@ -1333,6 +1340,8 @@ struct AcpClient {
     setup_composer_updates: Vec<(String, AcpComposerUpdate)>,
     pending_prompt_id: Option<u64>,
     pending_queued_message: Option<SessionEvent>,
+    pending_queued_deadline: Option<tokio::time::Instant>,
+    pending_steer: Option<PendingAcpSteer>,
     history_context: Option<String>,
     pending_permissions: HashMap<String, PendingPermission>,
     antigravity_full_access: bool,
@@ -1681,6 +1690,8 @@ impl AcpClient {
             let id_num = id.as_u64();
             if id_num.is_some() && id_num == self.pending_prompt_id {
                 self.pending_prompt_id = None;
+                self.pending_queued_deadline = None;
+                let next_steer = self.pending_steer.take();
                 self.finish_thought(tx, &ctx.session_id);
                 if let Some(error) = message.get("error") {
                     self.pending_queued_message = None;
@@ -1689,10 +1700,14 @@ impl AcpClient {
                         .and_then(Value::as_str)
                         .unwrap_or("ACP prompt 失败");
                     simple_event(tx, &ctx.session_id, SessionEventKind::Error, text);
-                    emit(
-                        tx,
-                        status_event(&ctx.session_id, SessionStatus::WaitingInput),
-                    );
+                    if let Some(steer) = next_steer {
+                        self.dispatch_steer(steer, tx, ctx).await;
+                    } else {
+                        emit(
+                            tx,
+                            status_event(&ctx.session_id, SessionStatus::WaitingInput),
+                        );
+                    }
                 } else {
                     self.accept_queued_prompt(tx, &ctx.session_id);
                     let stop = message
@@ -1704,13 +1719,19 @@ impl AcpClient {
                     let mut done =
                         SessionEvent::new(&ctx.session_id, 0, SessionEventKind::TurnCompleted);
                     done.status = Some(stop.clone());
-                    emit(tx, done);
-                    let status = if stop == "cancelled" {
-                        SessionStatus::Interrupted
+                    if let Some(steer) = next_steer {
+                        done.data = Some(json!({"superseded": true}));
+                        emit(tx, done);
+                        self.dispatch_steer(steer, tx, ctx).await;
                     } else {
-                        SessionStatus::WaitingInput
-                    };
-                    emit(tx, status_event(&ctx.session_id, status));
+                        emit(tx, done);
+                        let status = if stop == "cancelled" {
+                            SessionStatus::Interrupted
+                        } else {
+                            SessionStatus::WaitingInput
+                        };
+                        emit(tx, status_event(&ctx.session_id, status));
+                    }
                 }
             } else if let Some(error) = message.get("error") {
                 let text = error
@@ -2344,8 +2365,11 @@ impl AcpClient {
                     .as_ref()
                     .is_some_and(|data| data.get("queueId").is_some()) =>
             {
-                // ACP v1 acknowledges the prompt on its first activity or final result.
+                // ACP v1 acknowledges the prompt on its first activity, final result,
+                // or once the short transport error window elapses without failure.
                 self.pending_queued_message = Some(message);
+                self.pending_queued_deadline =
+                    Some(tokio::time::Instant::now() + ACP_QUEUED_PROMPT_ACCEPT_DELAY);
                 emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
             }
             message => {
@@ -2359,9 +2383,40 @@ impl AcpClient {
     }
 
     fn accept_queued_prompt(&mut self, tx: &RuntimeEvents, session_id: &str) {
+        self.pending_queued_deadline = None;
         if let Some(message) = self.pending_queued_message.take() {
             emit(tx, message);
             Self::emit_prompt_started(tx, session_id);
+        }
+    }
+
+    async fn dispatch_steer(
+        &mut self,
+        steer: PendingAcpSteer,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+    ) {
+        tx.begin_send();
+        let message = crate::manager::user_message_event_with_data(
+            &ctx.session_id,
+            &steer.text,
+            &steer.attachments,
+            steer.queue_id.as_deref(),
+            None,
+        );
+        if let Err(error) = self
+            .prompt(&steer.text, &steer.attachments, Some(message), tx, ctx)
+            .await
+        {
+            simple_event(
+                tx,
+                &ctx.session_id,
+                SessionEventKind::Error,
+                format!("发送失败：{error:#}"),
+            );
+            if self.pending_prompt_id.is_none() {
+                emit(tx, status_event(&ctx.session_id, SessionStatus::WaitingInput));
+            }
         }
     }
 
@@ -2950,6 +3005,8 @@ pub async fn run(
         setup_composer_updates: Vec::new(),
         pending_prompt_id: None,
         pending_queued_message: None,
+        pending_queued_deadline: None,
+        pending_steer: None,
         history_context: if ctx.resume_session_id.is_none() {
             // Memory belongs to the first message of a new session; a resumed
             // provider session already has its own transcript.
@@ -3120,6 +3177,7 @@ pub async fn run(
 
     tx.confirm_resume(Ok(()));
     loop {
+        let queued_deadline = client.pending_queued_deadline;
         tokio::select! {
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
@@ -3140,8 +3198,59 @@ pub async fn run(
                             }
                         }
                     }
-                    RuntimeCommand::Steer { reply, .. } => {
-                        let _ = reply.send(Err(anyhow!("只有 Codex 会话支持追加消息")));
+                    RuntimeCommand::Steer { text, attachments, queue_id, reply, .. } => {
+                        client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
+                        if !client.pending_permissions.is_empty() {
+                            let _ = reply.send(Err(anyhow!("请先处理当前回合的审批")));
+                            continue;
+                        }
+                        if client.pending_steer.is_some() {
+                            let _ = reply.send(Err(anyhow!("上一条立即发送消息正在打断当前回合，请稍候")));
+                            continue;
+                        }
+                        if client.pending_prompt_id.is_none() {
+                            tx.begin_send();
+                            let message = crate::manager::user_message_event_with_data(
+                                &session_id,
+                                &text,
+                                &attachments,
+                                queue_id.as_deref(),
+                                None,
+                            );
+                            let result = client
+                                .prompt(&text, &attachments, Some(message), &tx, &ctx)
+                                .await;
+                            if let Err(error) = result {
+                                if client.pending_prompt_id.is_none() {
+                                    emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+                                }
+                                let _ = reply.send(Err(error));
+                            } else {
+                                let _ = reply.send(Ok(json!({"ok": true})));
+                            }
+                            continue;
+                        }
+                        let Some(native_id) = client.session_id.clone() else {
+                            let _ = reply.send(Err(anyhow!("当前会话尚未就绪")));
+                            continue;
+                        };
+                        client.pending_steer = Some(PendingAcpSteer {
+                            text,
+                            attachments,
+                            queue_id,
+                        });
+                        match client
+                            .send_notification("session/cancel", json!({"sessionId": native_id}))
+                            .await
+                        {
+                            Ok(()) => {
+                                let _ = reply.send(Ok(json!({"ok": true})));
+                            }
+                            Err(error) => {
+                                client.pending_steer = None;
+                                let _ = reply.send(Err(error));
+                            }
+                        }
                     }
                     RuntimeCommand::ConfigureAcpModel { model_id, reply } => {
                         let result = client.configure_model(&mut msg_rx, &model_id, &tx, &ctx).await;
@@ -3168,6 +3277,7 @@ pub async fn run(
                         if !tx.permits_interrupt(expected_anchor.as_deref()) {
                             continue;
                         }
+                        client.pending_steer = None;
                         if let Err(error) = client.interrupt(&tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));
                         }
@@ -3188,12 +3298,24 @@ pub async fn run(
                         }
                     }
                     RuntimeCommand::Stop => {
+                        client.pending_steer = None;
                         client.finish_thought(&tx, &session_id);
                         client.close().await;
                         let _ = child.kill().await;
                         emit(&tx, status_event(&session_id, SessionStatus::Interrupted));
                         break;
                     }
+                }
+            }
+            _ = async {
+                if let Some(deadline) = queued_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if queued_deadline.is_some() => {
+                if client.pending_prompt_id.is_some() {
+                    client.accept_queued_prompt(&tx, &session_id);
+                } else {
+                    client.pending_queued_deadline = None;
                 }
             }
             message = msg_rx.recv() => {
@@ -4319,5 +4441,188 @@ done
         .await;
         let _ = std::fs::remove_dir_all(&root);
         result
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_accepts_before_slow_first_token() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "Slow ACP fixture",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            sleep 1
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let ctx = composer_context(std::env::temp_dir());
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            cmd_tx
+                .send(RuntimeCommand::Send {
+                    text: "Slow queued prompt".into(),
+                    attachments: vec![],
+                    codex_options: None,
+                    queue_id: Some("slow-q".into()),
+                    approval_reviewer: Default::default(),
+                    event_data: None,
+                })
+                .await?;
+            let accepted = tokio::time::timeout(Duration::from_millis(750), async {
+                loop {
+                    let event = events.recv().await.context("channel closed")?;
+                    if event.kind == SessionEventKind::UserMessage {
+                        return Ok::<_, anyhow::Error>(event);
+                    }
+                }
+            })
+            .await
+            .context("queued user_message should be accepted quickly before slow first token")??;
+            assert_eq!(accepted.data.unwrap()["queueId"], "slow-q");
+
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_steer_cancels_active_turn_and_starts_new_prompt() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "ACP steer fixture",
+            r#"
+first_prompt_id=""
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*'"text":"First slow turn"'*)
+            first_prompt_id="$id"
+            ;;
+        *'"method":"session/cancel"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$first_prompt_id"
+            ;;
+        *'"method":"session/prompt"'*'"text":"Steered prompt"'*)
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Handled steer"}}}}\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let ctx = composer_context(std::env::temp_dir());
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            cmd_tx
+                .send(RuntimeCommand::Send {
+                    text: "First slow turn".into(),
+                    attachments: vec![],
+                    codex_options: None,
+                    queue_id: None,
+                    approval_reviewer: Default::default(),
+                    event_data: None,
+                })
+                .await?;
+            while let Some(event) = events.recv().await {
+                if event.kind == SessionEventKind::TurnStarted {
+                    break;
+                }
+            }
+
+            let (reply, ack) = tokio::sync::oneshot::channel();
+            cmd_tx
+                .send(RuntimeCommand::Steer {
+                    expected_turn_id: "acp-interrupt".into(),
+                    text: "Steered prompt".into(),
+                    attachments: vec![],
+                    queue_id: None,
+                    reply,
+                })
+                .await?;
+            ack.await??;
+
+            let mut saw_superseded = false;
+            let mut saw_interrupted_status = false;
+            let mut saw_steered_user = false;
+            let mut saw_steered_reply = false;
+            while let Some(event) = events.recv().await {
+                match event.kind {
+                    SessionEventKind::TurnCompleted if event.status.as_deref() == Some("cancelled") => {
+                        assert_eq!(
+                            event.data.as_ref().and_then(|d| d.get("superseded")),
+                            Some(&json!(true))
+                        );
+                        saw_superseded = true;
+                    }
+                    SessionEventKind::Status if event.status.as_deref() == Some("interrupted") => {
+                        saw_interrupted_status = true;
+                    }
+                    SessionEventKind::UserMessage if event.text.as_deref() == Some("Steered prompt") => {
+                        saw_steered_user = true;
+                    }
+                    SessionEventKind::AssistantMessage if event.text.as_deref() == Some("Handled steer") => {
+                        saw_steered_reply = true;
+                    }
+                    SessionEventKind::Status if event.status.as_deref() == Some("waiting_input") && saw_steered_user => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_superseded);
+            assert!(!saw_interrupted_status);
+            assert!(saw_steered_user);
+            assert!(saw_steered_reply);
+
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
     }
 }

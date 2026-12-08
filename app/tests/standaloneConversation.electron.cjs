@@ -231,12 +231,43 @@ async function run() {
       entry.checkVisibility({ visibilityProperty: true }) && entry.textContent.includes(value)), selector, value);
     const absent = (selector) => until((selector) => !document.querySelector(selector), selector);
     const fill = async (selector, text) => {
-      await until((selector) => document.querySelector(selector)?.matches(":enabled"), selector);
-      await page((selector, text) => {
+      await until((selector) => {
+        const el = document.querySelector(selector);
+        if (!el) return false;
+        return el.hasAttribute("data-composer-input")
+          ? el.getAttribute("aria-disabled") !== "true"
+          : el.matches(":enabled");
+      }, selector);
+      const isComposer = await page(async (selector, text) => {
         const input = document.querySelector(selector);
+        if (input.hasAttribute("data-composer-input")) {
+          input.focus();
+          const range = document.createRange();
+          range.selectNodeContents(input);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.dispatchEvent(new Event("selectionchange"));
+          await new Promise((r) => setTimeout(r, 10));
+          if (input.getAttribute("data-markdown-value")) {
+            input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+            if (!text && input.getAttribute("data-markdown-value")) {
+              document.execCommand("delete", false);
+            }
+          }
+          if (text) {
+            document.execCommand("insertText", false, text);
+          }
+          return true;
+        }
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, text);
         input.dispatchEvent(new Event("input", { bubbles: true }));
+        return false;
       }, selector, text);
+      if (isComposer) {
+        await until((selector, text) =>
+          document.querySelector(selector)?.getAttribute("data-markdown-value") === text, selector, text);
+      }
     };
     const calls = (method) => page((method) => window.fixture.calls.filter((entry) => entry.method === method)
       .map((entry) => entry.params), method);
@@ -278,7 +309,7 @@ async function run() {
     const pane = ".detail-pane.conversation-workspace";
     const tabs = `${pane} .conversation-workspace-tabs button`;
     const overview = `${pane} .conversation-navigator:popover-open`;
-    const field = `${pane} textarea[aria-label="发送消息"]`;
+    const field = `${pane} [data-composer-input="true"][aria-label="发送消息"]`;
     const samePane = () => page((pane) => document.querySelector(pane) === window.fixture.pane, pane);
 
     await recent();
@@ -509,7 +540,7 @@ async function run() {
     await click(`${tabs}[aria-label="关闭标签 变更"]`);
     await absent(`${tabs}[title="变更"]`);
     await click(tabs, "会话");
-    await until((field, draft) => document.querySelector(field)?.value === draft &&
+    await until((field, draft) => document.querySelector(field)?.getAttribute("data-markdown-value") === draft &&
       document.querySelector(field).checkVisibility({ visibilityProperty: true }), field, draft);
     console.log("Overview opens in-pane artifact and changes tabs, deduplicates them, and preserves the draft");
 
@@ -534,7 +565,7 @@ async function run() {
     await click(menu, "恢复会话");
     await showsListMode("standalone", "最近对话");
     await shows(`${chatRow}[aria-current="true"]`, chatTitle);
-    await until((field) => document.querySelector(field)?.matches(":enabled"), field);
+    await until((field) => document.querySelector(field)?.getAttribute("aria-disabled") !== "true", field);
     assert.deepEqual(await calls("session.restore"), [{ sessionId: "standalone" }]);
 
     const copyTitle = `${chatTitle}（副本）`;
@@ -577,7 +608,7 @@ async function run() {
     await click(".composer-agent-trigger", "Primary fixture agent");
     await click('.composer-agent-picker [role="option"]', "Alternate fixture agent");
     await shows(".composer-agent-trigger", "Alternate fixture agent");
-    assert.deepEqual(await page((field, directory) => [document.querySelector(field).value,
+    assert.deepEqual(await page((field, directory) => [document.querySelector(field).getAttribute("data-markdown-value"),
       document.querySelector(directory).value], field, directory), [prompt, "repo"]);
 
     const send = `${pane} .send-button`;

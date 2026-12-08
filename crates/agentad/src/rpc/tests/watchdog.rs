@@ -418,3 +418,69 @@ async fn failed_native_wake_returns_the_send_error_and_keeps_the_original_id() {
         .any(|e| e.kind == SessionEventKind::UserMessage));
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn stalled_needs_me_clears_automatically_on_fresh_progress_and_preserves_manual_reasons() {
+    let (state, mut rx) = fixture_with_events().await;
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut todo = Todo::new("Auto-clear stalled attention");
+    todo.group_id = Some(group.id);
+    state.store.save_todo(&todo).await.unwrap();
+    let session = launch(&state, json!({"todoId": todo.id, "initialPrompt": "first"}))
+        .await
+        .unwrap();
+    through(&state, &mut rx, waiting).await;
+
+    let mut running = saved(&state, &session.id).await;
+    running.status = SessionStatus::Running;
+    running.turn_id = Some("turn-1".into());
+    state.store.save_session(&running).await.unwrap();
+    let mut active_todo = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    active_todo.status = TodoStatus::NeedsMe;
+    active_todo.needs_me_reason = Some(STALLED_REASON.into());
+    state.store.save_todo(&active_todo).await.unwrap();
+
+    // 1. Fresh model output clears STALLED_REASON -> InProgress.
+    let mut delta = SessionEvent::new(&session.id, 0, SessionEventKind::AssistantDelta)
+        .text("resumed output");
+    crate::events::record_locked(&state, &mut delta, true)
+        .await
+        .unwrap();
+    let updated = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(updated.status, TodoStatus::InProgress);
+    assert_eq!(updated.needs_me_reason, None);
+
+    // 2. Stopping or completing a stalled turn also clears STALLED_REASON.
+    let mut stalled_again = updated;
+    stalled_again.status = TodoStatus::NeedsMe;
+    stalled_again.needs_me_reason = Some(STALLED_REASON.into());
+    state.store.save_todo(&stalled_again).await.unwrap();
+    let mut interrupted = agenta_runtime::status_event(&session.id, SessionStatus::Interrupted);
+    crate::events::record_locked(&state, &mut interrupted, true)
+        .await
+        .unwrap();
+    let cleared = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(cleared.status, TodoStatus::InProgress);
+    assert_eq!(cleared.needs_me_reason, None);
+
+    // 3. Manual NeedsMe reasons are preserved across fresh output and turn completion.
+    let mut manual = cleared;
+    manual.status = TodoStatus::NeedsMe;
+    manual.needs_me_reason = Some("等用户确认".into());
+    state.store.save_todo(&manual).await.unwrap();
+    let mut more_delta =
+        SessionEvent::new(&session.id, 0, SessionEventKind::AssistantDelta).text("more");
+    crate::events::record_locked(&state, &mut more_delta, true)
+        .await
+        .unwrap();
+    let mut done = SessionEvent::new(&session.id, 0, SessionEventKind::TurnCompleted);
+    done.status = Some("end_turn".into());
+    crate::events::record_locked(&state, &mut done, true)
+        .await
+        .unwrap();
+    let preserved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(preserved.status, TodoStatus::NeedsMe);
+    assert_eq!(preserved.needs_me_reason.as_deref(), Some("等用户确认"));
+
+    cleanup(state).await;
+}

@@ -213,8 +213,9 @@ pub(crate) async fn update_item(
             if queue.sending_id.is_some() || session.pending_approval.is_some() {
                 return Err(conflict("当前会话暂时无法发送排队消息"));
             }
-            let steer = session.runtime == RuntimeKind::Codex
-                && session.status == SessionStatus::Running && session.turn_id.is_some();
+            let steer = session.status == SessionStatus::Running
+                && ((session.runtime == RuntimeKind::Codex && session.turn_id.is_some())
+                    || matches!(session.runtime, RuntimeKind::Antigravity | RuntimeKind::Dsh));
             if busy(&session) && !steer {
                 return Err(conflict("等当前回合结束后可以发送"));
             }
@@ -292,12 +293,17 @@ async fn deliver(
     } else {
         async {
             ensure_runtime_started_with_resume(state, session, entry.require_original).await?;
-            crate::conversation_checkpoints::begin(state, session).await;
-            let reviewer = state
-                .store
-                .session_approval_reviewer(session)
-                .await
-                .map_err(internal)?;
+            let (_, reviewer) = tokio::join!(
+                Box::pin(crate::conversation_checkpoints::begin(state, session)),
+                async {
+                    state
+                        .store
+                        .session_approval_reviewer(session)
+                        .await
+                        .map_err(internal)
+                }
+            );
+            let reviewer = reviewer?;
             let result = state.runtime_manager.send(
                 &session.id,
                 entry.text,
@@ -344,10 +350,16 @@ pub(crate) async fn after_event(
     let accepted = accepted_id(event);
     let status = event.status.as_deref();
     let finished = event.kind == SessionEventKind::TurnCompleted && current_turn;
+    let superseded = event
+        .data
+        .as_ref()
+        .and_then(|data| data.get("superseded"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let ready = event.kind == SessionEventKind::Status && status == Some("waiting_input");
     let failed = event.kind == SessionEventKind::Error
         || event.kind == SessionEventKind::Status && matches!(status, Some("interrupted" | "failed"))
-        || finished && !matches!(status, Some("completed" | "end_turn"));
+        || (finished && !superseded && !matches!(status, Some("completed" | "end_turn")));
     if accepted.is_none() && !ready && !failed {
         return Ok(());
     }

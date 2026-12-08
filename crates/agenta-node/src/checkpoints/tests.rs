@@ -380,3 +380,71 @@ async fn snapshot_reuses_shadow_index_and_handles_edits_and_deletions() -> Resul
     assert!(diff.diff.contains("--- a/drop.txt\n+++ /dev/null"));
     Ok(())
 }
+
+#[tokio::test]
+async fn review_sources_orders_base_and_regular_branches_before_remote_and_agenta_branches(
+) -> Result<()> {
+    let temp = TempDirectory::create(&std::env::temp_dir())?;
+    let repo = init_repo(&temp.0).await?;
+    fs::write(repo.join("file.txt"), b"init\n").await?;
+    git_text(&repo, &["add", "."]).await?;
+    git_text(&repo, &["commit", "-m", "init"]).await?;
+    let head = git_text(&repo, &["rev-parse", "HEAD"]).await?;
+
+    for branch in [
+        "master",
+        "backup/old",
+        "feat/release",
+        "agenta/todo-1",
+        "agenta/agenta-2",
+    ] {
+        git_text(&repo, &["branch", branch]).await?;
+    }
+    git_text(
+        &repo,
+        &["update-ref", "refs/remotes/origin/main", &head],
+    )
+    .await?;
+    git_text(
+        &repo,
+        &["update-ref", "refs/remotes/origin/feature", &head],
+    )
+    .await?;
+    git_text(
+        &repo,
+        &["update-ref", "refs/remotes/origin/agenta/todo-1", &head],
+    )
+    .await?;
+    git_text(
+        &repo,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+    )
+    .await?;
+
+    let review = ReviewWorkspace::open(&temp.0, "branch-order", repo.clone(), None, false)
+        .await?
+        .unwrap();
+
+    let default_sources = review.sources(None).await?;
+    assert_eq!(default_sources.base_branch.as_deref(), Some("main"));
+    assert_eq!(
+        default_sources.branches,
+        vec![
+            "main",
+            "master",
+            "backup/old",
+            "feat/release",
+            "origin/main",
+            "origin/feature",
+            "origin/agenta/todo-1",
+            "agenta/agenta-2",
+            "agenta/todo-1",
+        ]
+    );
+
+    let custom_sources = review.sources(Some("feat/release")).await?;
+    assert_eq!(custom_sources.base_branch.as_deref(), Some("feat/release"));
+    assert_eq!(custom_sources.branches[0], "feat/release");
+    assert_eq!(custom_sources.branches[1], "main");
+    Ok(())
+}

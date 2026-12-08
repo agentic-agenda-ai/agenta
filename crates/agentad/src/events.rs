@@ -131,19 +131,29 @@ pub(crate) async fn record_locked(
                 session.unread = false;
             }
             SessionEventKind::TurnCompleted if current_turn => {
-                match event.status.as_deref() {
-                    Some("failed") => {
-                        session.status = SessionStatus::Failed;
-                        session.unread = true;
+                let superseded = event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("superseded"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if superseded {
+                    session.status = SessionStatus::Starting;
+                } else {
+                    match event.status.as_deref() {
+                        Some("failed") => {
+                            session.status = SessionStatus::Failed;
+                            session.unread = true;
+                        }
+                        Some("interrupted" | "cancelled") => {
+                            session.status = SessionStatus::Interrupted
+                        }
+                        Some("completed" | "end_turn") => {
+                            session.status = SessionStatus::WaitingInput;
+                            session.unread = true;
+                        }
+                        _ => {}
                     }
-                    Some("interrupted" | "cancelled") => {
-                        session.status = SessionStatus::Interrupted
-                    }
-                    Some("completed" | "end_turn") => {
-                        session.status = SessionStatus::WaitingInput;
-                        session.unread = true;
-                    }
-                    _ => {}
                 }
                 session.pending_approval = None;
                 session.turn_id = None;
@@ -239,11 +249,52 @@ async fn sync_todo(
         return Ok(());
     }
 
-    let reason = todo.needs_me_reason.as_deref();
-    let resolving_approval = previous_approval_title.is_some_and(|title| reason == Some(title))
+    let stalled = todo.status == TodoStatus::NeedsMe
+        && todo.needs_me_reason.as_deref() == Some(crate::watchdog::STALLED_REASON);
+    let resolving_approval = previous_approval_title
+        .is_some_and(|title| todo.needs_me_reason.as_deref() == Some(title))
         || (previous_status == SessionStatus::WaitingApproval
-            && reason == Some(WAITING_APPROVAL_REASON));
+            && todo.needs_me_reason.as_deref() == Some(WAITING_APPROVAL_REASON));
     let mut changed = false;
+    let clears_stalled = matches!(
+        event.kind,
+        SessionEventKind::UserMessage
+            | SessionEventKind::TurnStarted
+            | SessionEventKind::AssistantMessage
+            | SessionEventKind::AssistantDelta
+            | SessionEventKind::ReasoningDelta
+            | SessionEventKind::Reasoning
+            | SessionEventKind::ToolStarted
+            | SessionEventKind::ToolOutputDelta
+            | SessionEventKind::ToolCompleted
+            | SessionEventKind::FileChange
+            | SessionEventKind::Plan
+    ) || (event.kind == SessionEventKind::TurnCompleted
+        && event.status.as_deref() != Some("failed"))
+        || (event.kind == SessionEventKind::Status
+            && matches!(
+                event.status.as_deref().and_then(parse_status),
+                Some(
+                    SessionStatus::Starting
+                        | SessionStatus::Running
+                        | SessionStatus::WaitingInput
+                        | SessionStatus::Interrupted
+                        | SessionStatus::Completed
+                )
+            ));
+    if stalled && clears_stalled {
+        if let Some(other) = other_pending_reason(state, todo_id, &session.id).await? {
+            if todo.needs_me_reason.as_deref() != Some(other.as_str()) {
+                todo.needs_me_reason = Some(other);
+                changed = true;
+            }
+        } else {
+            todo.status = TodoStatus::InProgress;
+            todo.needs_me_reason = None;
+            changed = true;
+        }
+    }
+    let reason = todo.needs_me_reason.as_deref();
     match event.kind {
         SessionEventKind::Status => {
             if let Some(status) = event.status.as_deref().and_then(parse_status) {
@@ -272,6 +323,7 @@ async fn sync_todo(
                                         FAILED_REASON
                                             | RESTART_NEEDS_ME_REASON
                                             | LEGACY_RESTART_NEEDS_ME_REASON
+                                            | crate::watchdog::STALLED_REASON
                                     )
                                 ))
                         {

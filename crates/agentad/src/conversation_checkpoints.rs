@@ -22,7 +22,7 @@ fn captures() -> &'static Mutex<HashMap<String, Capture>> {
 // The daemon serializes dispatch and runtime event projection per checkout.
 pub(crate) async fn begin(state: &AppState, session: &Session) {
     discard(&session.id);
-    match capture_session_checkpoint(state, session).await {
+    match Box::pin(capture_session_checkpoint(state, session)).await {
         Ok(Some((review, before))) => {
             captures().lock().unwrap().insert(
                 session.id.clone(),

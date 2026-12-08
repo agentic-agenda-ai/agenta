@@ -4,15 +4,23 @@ const themes = ["system", "light", "dark"] as const;
 const languages = ["system", "zh-CN", "en"] as const;
 const fonts = ["system", "serif", "mono"] as const;
 const textSizes = ["small", "default", "large"] as const;
+const runningSendBehaviors = ["queue", "immediate"] as const;
 
 export type Preferences = {
   theme: (typeof themes)[number];
   language: (typeof languages)[number];
   font: (typeof fonts)[number];
   textSize: (typeof textSizes)[number];
+  runningSendBehavior: (typeof runningSendBehaviors)[number];
 };
 
-const defaults: Preferences = { theme: "dark", language: "zh-CN", font: "system", textSize: "default" };
+const defaults: Preferences = {
+  theme: "dark",
+  language: "zh-CN",
+  font: "system",
+  textSize: "default",
+  runningSendBehavior: "queue",
+};
 const key = "agenta.interface-preferences";
 const listeners = new Set<() => void>();
 const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
@@ -30,6 +38,7 @@ function readPreferences(): Preferences | null {
       language: choice(data.language, languages, defaults.language),
       font: choice(data.font, fonts, defaults.font),
       textSize: choice(data.textSize, textSizes, defaults.textSize),
+      runningSendBehavior: choice(data.runningSendBehavior, runningSendBehaviors, defaults.runningSendBehavior),
     };
   } catch {
     return null;

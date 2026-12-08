@@ -73,4 +73,16 @@ test("indentMarkdownSelection indents lists and selections and returns undefined
 
   const deindent = indentMarkdownSelection({ text: "    - item", start: 10, end: 10 }, true);
   assert.equal(deindent?.insert, "- item");
+
+  const sublistRenumber = indentMarkdownSelection(
+    { text: "1. a\n2. b\n3. c\n4. ", start: 18, end: 18 },
+    false,
+  );
+  assert.equal(sublistRenumber?.insert, "    1. ");
+
+  const liftRenumber = indentMarkdownSelection(
+    { text: "1. a\n    1. b\n    2. ", start: 21, end: 21 },
+    true,
+  );
+  assert.equal(liftRenumber?.insert, "2. ");
 });

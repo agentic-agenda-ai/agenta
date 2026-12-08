@@ -102,9 +102,9 @@ function installFixture() {
         Object.assign(project, change, { updatedAt: new Date(Date.parse(at) + ++fixture.lastSequence * 1000).toISOString() });
         emit({ type: "sessionUpserted", session: project });
       };
-      fixture.event = (kind, data) => {
+      fixture.event = (kind, data, extra) => {
         const seq = ++fixture.lastSequence;
-        const event = { kind, data, sessionId: project.id, id: `event-${seq}`, seq, createdAt: at };
+        const event = { kind, data, sessionId: project.id, id: `event-${seq}`, seq, createdAt: at, ...extra };
         events.project.push(event);
         emit({ type: "sessionEvent", event });
       };
@@ -222,7 +222,7 @@ async function run() {
   try {
     await win.loadFile(join(outDir, "index.html"), { query: { port: "1" } });
     const page = (fn, ...args) => win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
-    const field = 'textarea[aria-label="发送消息"]';
+    const field = '[data-composer-input="true"][aria-label="发送消息"]';
     async function until(fn, ...args) {
       for (let attempt = 0; attempt < 120; attempt++) {
         if (await page(fn, ...args)) return;
@@ -241,9 +241,33 @@ async function run() {
     }, selector, label);
     const shows = (selector, text) => until((selector, text) =>
       document.querySelector(selector)?.innerText.includes(text), selector, text);
-    const value = (selector, text) => until((selector, text) => document.querySelector(selector)?.value === text, selector, text);
-    const fill = (selector, text) => page((selector, text) => {
+    const value = (selector, text) => until((selector, text) => {
+      const el = document.querySelector(selector);
+      if (!el) return false;
+      return (el.hasAttribute("data-composer-input") ? el.getAttribute("data-markdown-value") : el.value) === text;
+    }, selector, text);
+    const fill = (selector, text) => page(async (selector, text) => {
       const input = document.querySelector(selector);
+      if (input.hasAttribute("data-composer-input")) {
+        input.focus();
+        const range = document.createRange();
+        range.selectNodeContents(input);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        await new Promise((r) => setTimeout(r, 10));
+        if (input.getAttribute("data-markdown-value")) {
+          input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+          if (!text && input.getAttribute("data-markdown-value")) {
+            document.execCommand("delete", false);
+          }
+        }
+        if (text) {
+          document.execCommand("insertText", false, text);
+        }
+        return;
+      }
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, text);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     }, selector, text);
@@ -288,16 +312,66 @@ async function run() {
     await shows(".diff-file", "Report diff");
     log("CONV-03");
 
-    const selectSource = (source) => page((source) => {
-      const select = document.querySelector(".conversation-changes-controls select");
-      select.value = source;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    }, source);
-    await selectSource("base:obsolete");
-    await value(".conversation-changes-controls select", "base:obsolete");
+    const openSourcePicker = async () => {
+      await click("[data-change-source-trigger]");
+      await until(() => Boolean(document.querySelector("[data-change-source-menu]")));
+    };
+    const sourceKeyIs = (expected) => until(
+      (expected) => document.querySelector("[data-change-source-trigger]")?.dataset.sourceKey === expected,
+      expected,
+    );
+
+    await openSourcePicker();
+    await click('[data-change-source-option="base:obsolete"]');
+    await sourceKeyIs("base:obsolete");
     await page(() => { window.fixture.sources.branches = ["main"]; });
     await click(".conversation-changes-controls button", "刷新");
-    await value(".conversation-changes-controls select", "base:main");
+    await sourceKeyIs("base:main");
+
+    // Stress-test noisy agenta/* branches and long commit subjects in the custom popover.
+    await page(() => {
+      window.fixture.sources.branches = [
+        ...Array.from({ length: 15 }, (_, index) => `agenta/todo-${String(index + 1).padStart(2, "0")}`),
+        "main",
+      ];
+      window.fixture.sources.commits = Array.from({ length: 30 }, (_, index) => {
+        const suffix = String(index + 1).padStart(2, "0");
+        return {
+          id: `000000${suffix}`.padEnd(40, "0"),
+          summary: `feat(changes): long commit message #${suffix} `.padEnd(124, "x"),
+        };
+      });
+    });
+    await click(".conversation-changes-controls button", "刷新");
+    await until(() => document.querySelectorAll(".diff-file").length === 1);
+    const diffRect = await page(() => {
+      const rect = document.querySelector(".diff-view")?.getBoundingClientRect();
+      return rect ? { width: Math.round(rect.width), height: Math.round(rect.height) } : null;
+    });
+    await openSourcePicker();
+    const pickerMetrics = await page(() => {
+      const popup = document.querySelector(".change-source-popover");
+      const rect = popup?.getBoundingClientRect();
+      const branches = [...document.querySelectorAll('[data-change-source-option^="base:"]')]
+        .map((node) => node.getAttribute("data-change-source-option"));
+      return {
+        width: rect ? Math.round(rect.width) : 0,
+        height: rect ? Math.round(rect.height) : 0,
+        branches,
+      };
+    });
+    assert.ok(pickerMetrics.width > 0 && pickerMetrics.width <= 460, `Unexpected popover width: ${pickerMetrics.width}`);
+    assert.ok(pickerMetrics.height > 0 && pickerMetrics.height <= 520, `Unexpected popover height: ${pickerMetrics.height}`);
+    assert.equal(pickerMetrics.branches[0], "base:main");
+    assert.equal(pickerMetrics.branches.some((branch) => branch.startsWith("base:agenta/")), false);
+    await fill("[data-change-source-search]", "00000025");
+    await until(() => document.querySelectorAll("[data-change-source-option]").length === 1);
+    await click('[data-change-source-option^="commit:00000025"]');
+    await sourceKeyIs(`commit:${"00000025".padEnd(40, "0")}`);
+    await openSourcePicker();
+    await click('[data-change-source-option="base:main"]');
+    await sourceKeyIs("base:main");
+    process.stdout.write(`CONV-04 metrics popover=${pickerMetrics.width}x${pickerMetrics.height} diffView=${diffRect?.width}x${diffRect?.height}\n`);
     log("CONV-04");
 
     await click(".diff-review-line-number");
@@ -433,6 +507,180 @@ async function run() {
     log("CONV-16");
 
     await page(() => window.fixture.update({ status: "waiting_input", pendingApproval: null, turnId: null }));
+    await fill(field, "Test instant stop button");
+    await until(() => {
+      const btn = document.querySelector(".composer-send-actions .send-button");
+      return Boolean(btn && !btn.disabled);
+    });
+    await page(() => {
+      window.fixture.hold["session.send"] = true;
+      window.fixture.hold["session.interrupt"] = true;
+      window.__sendStartAt = performance.now();
+      document.querySelector(".composer-send-actions .send-button").click();
+    });
+    const stopElapsedMs = await page(() => new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error("Timed out waiting for instant .composer-stop")), 1000);
+      function check() {
+        const stopBtn = document.querySelector(".composer-stop");
+        const sendBtn = document.querySelector(".composer-send-actions .send-button");
+        const composer = document.querySelector('[data-composer-input="true"][aria-label="发送消息"]');
+        if (stopBtn && !stopBtn.disabled && !sendBtn && composer?.getAttribute("data-placeholder") === "运行中：发消息将排到下一轮…") {
+          clearTimeout(deadline);
+          resolve(Math.round((performance.now() - window.__sendStartAt) * 10) / 10);
+          return true;
+        }
+        return false;
+      }
+      if (check()) return;
+      const observer = new MutationObserver(() => {
+        if (check()) observer.disconnect();
+      });
+      observer.observe(document.body, { subtree: true, childList: true, attributes: true });
+    }));
+    assert.ok(stopElapsedMs < 250, `Expected instant stop button (< 250ms), got ${stopElapsedMs}ms`);
+    await waitCall("session.send");
+    // Verify .composer-stop, running placeholder, and optimistic bubble all show BEFORE session.send resolves.
+    await shows(".transcript-rows", "Test instant stop button");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-stop") && !document.querySelector(".composer-stop").disabled)), true);
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-send-actions .send-button"))), false);
+    const interruptCountBefore = await count("session.interrupt");
+    await click(".composer-stop");
+    await waitCall("session.interrupt");
+    assert.equal(await count("session.interrupt"), interruptCountBefore + 1);
+    assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("data-placeholder"), field), "正在停止…");
+    await release("session.interrupt");
+    await release("session.send");
+    await page(() => {
+      window.fixture.event("user_message", {}, { text: "Test instant stop button" });
+      window.fixture.event("turn_completed", { turnId: "opt-stop-turn" }, { status: "interrupted" });
+      window.fixture.update({ status: "waiting_input", pendingApproval: null, turnId: null });
+    });
+    await until(() => !document.querySelector(".composer-stop") && Boolean(document.querySelector(".composer-send-actions .send-button")));
+
+    // Verify failed session.send cleanly rolls back .composer-stop and restores draft.
+    await fill(field, "Will fail rollback");
+    await until(() => {
+      const btn = document.querySelector(".composer-send-actions .send-button");
+      return Boolean(btn && !btn.disabled);
+    });
+    await page(() => { window.fixture.fail["session.send"] = 1; });
+    await click(".composer-send-actions .send-button");
+    await shows(".composer-attachment-error", "消息发送失败，请重试。");
+    await value(field, "Will fail rollback");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-stop"))), false);
+    await fill(field, "");
+    process.stdout.write(`OPTIMISTIC_STOP_MS=${stopElapsedMs}\n`);
+    log("CONV-OPTIMISTIC-STOP");
+
+    // CONV-RICH-LIST: Codex-style WYSIWYG ordered list indentation and 1./2. sublist renumbering
+    await page((selector) => document.querySelector(selector)?.focus(), field);
+    await page(() => { document.execCommand("insertText", false, "1. "); });
+    await until(() => {
+      const ol = document.querySelector(".todo-composer .ProseMirror ol");
+      return Boolean(ol && ol.querySelector("li") && parseFloat(getComputedStyle(ol).paddingLeft) > 12);
+    });
+    await page(() => { document.execCommand("insertText", false, "first"); });
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    await page(() => { document.execCommand("insertText", false, "second"); });
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    await page(() => { document.execCommand("insertText", false, "third"); });
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    }, field);
+    await until(() => Boolean(document.querySelector(".todo-composer .ProseMirror ol ol > li")));
+    await page(() => { document.execCommand("insertText", false, "sub one"); });
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    await page(() => { document.execCommand("insertText", false, "sub two"); });
+    await shows(field, "sub two");
+    assert.equal(
+      await page((selector) => document.querySelector(selector)?.getAttribute("data-markdown-value"), field),
+      "1. first\n2. second\n3. third\n    1. sub one\n    2. sub two",
+    );
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    await page(() => { document.execCommand("insertText", false, "fourth"); });
+    await shows(field, "fourth");
+    assert.equal(
+      await page((selector) => document.querySelector(selector)?.getAttribute("data-markdown-value"), field),
+      "1. first\n2. second\n3. third\n    1. sub one\n    2. sub two\n4. fourth",
+    );
+    await fill(field, "");
+    await value(field, "");
+    log("CONV-RICH-LIST");
+
+    // CONV-ACP-STEER-PREF: Running ACP supports mid-turn immediate send + configurable Enter vs Cmd+Enter
+    await page(() => {
+      window.fixture.update({ runtime: "antigravity", status: "running", turnId: null, pendingApproval: null });
+    });
+    await until((selector) =>
+      document.querySelector(selector)?.getAttribute("data-placeholder")?.includes("Enter 排队下一轮，⌘↵ 打断并立即发送"),
+      field);
+    await fill(field, "Queue on default Enter");
+    const qBefore1 = await count("session.queueAdd");
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    }, field);
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.queueAdd").length > n, qBefore1);
+    assert.match((await lastCall("session.queueAdd")).text, /Queue on default Enter/);
+
+    await fill(field, "Steer ACP with Cmd+Enter");
+    const sBefore1 = await count("session.steer");
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.steer").length > n, sBefore1);
+    assert.equal((await lastCall("session.steer")).expectedTurnId, "acp-interrupt");
+    await page(() => {
+      window.fixture.event("user_message", {}, { text: "Steer ACP with Cmd+Enter" });
+    });
+
+    await page(() => {
+      const raw = JSON.parse(localStorage.getItem("agenta.interface-preferences") || "{}");
+      localStorage.setItem("agenta.interface-preferences", JSON.stringify({ ...raw, runningSendBehavior: "immediate" }));
+      window.dispatchEvent(new StorageEvent("storage", { key: "agenta.interface-preferences" }));
+    });
+    await until((selector) =>
+      document.querySelector(selector)?.getAttribute("data-placeholder")?.includes("Enter 打断并立即发送，⌘↵ 排队下一轮"),
+      field);
+    await fill(field, "Immediate ACP on Enter");
+    const sBefore2 = await count("session.steer");
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    }, field);
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.steer").length > n, sBefore2);
+    await page(() => {
+      window.fixture.event("user_message", {}, { text: "Immediate ACP on Enter" });
+    });
+
+    await fill(field, "Queue ACP on Cmd+Enter");
+    const qBefore2 = await count("session.queueAdd");
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.queueAdd").length > n, qBefore2);
+    assert.match((await lastCall("session.queueAdd")).text, /Queue ACP on Cmd\+Enter/);
+
+    await page(() => {
+      localStorage.removeItem("agenta.interface-preferences");
+      window.dispatchEvent(new StorageEvent("storage", { key: "agenta.interface-preferences" }));
+      window.fixture.update({ runtime: "codex", status: "waiting_input", turnId: null, pendingApproval: null });
+    });
+    await value(field, "");
+    log("CONV-ACP-STEER-PREF");
+
     await page(() => {
       for (const name of ["first.txt", "second.txt"]) {
         const dataTransfer = new DataTransfer();
@@ -467,7 +715,7 @@ async function run() {
       const list = document.querySelector(".composer-palette:popover-open")?.getBoundingClientRect();
       return Boolean(list && Math.abs(field.width - list.width) < 2 && Math.abs(field.left - list.left) < 2);
     });
-    await until(() => document.activeElement?.matches(".todo-composer textarea"));
+    await until(() => document.activeElement?.matches('.todo-composer [data-composer-input="true"]'));
     assert.equal(await page(() => document.querySelectorAll(".composer-agent-trigger").length), 1);
     assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="对话操作"]'))), false);
     assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-left .standalone-directory"))), true);
@@ -504,7 +752,7 @@ async function run() {
     await press("Escape");
     await until(() => !document.querySelector(".composer-model-picker:popover-open"));
     await value(field, "");
-    await until(() => document.activeElement?.matches(".todo-composer textarea"));
+    await until(() => document.activeElement?.matches('.todo-composer [data-composer-input="true"]'));
     await fill(field, "Use $fix");
     await shows(".composer-palette:popover-open", "$fixture-skill");
     assert.equal(await promptWidth(), true);
@@ -531,7 +779,7 @@ async function run() {
     await shows(".composer-model-trigger", "Alternative model");
     await value(field, "Use $fixture-skill ");
     await shows(".composer-attachments", "draft.txt");
-    await until(() => document.activeElement?.matches(".todo-composer textarea"));
+    await until(() => document.activeElement?.matches('.todo-composer [data-composer-input="true"]'));
     await click(".composer-attachments button[aria-label]");
     log("COMPOSER-03");
 

@@ -31,6 +31,35 @@ export function InterfaceLanguageSetting() {
   );
 }
 
+export function ComposerShortcutSetting() {
+  const preferences = usePreferences();
+  return (
+    <section aria-labelledby="settings-composer-shortcut-title">
+      <h2 className="settings-section-title" id="settings-composer-shortcut-title">{t("发送与快捷键")}</h2>
+      <div className="settings-panel">
+        <div className="setting-choice-row">
+          <div className="setting-copy">
+            <label htmlFor="settings-running-send-behavior">{t("运行中发消息")}</label>
+            <p id="settings-running-send-help">
+              {t("Agent 执行过程中，设置 Enter 和 ⌘↵ 分别用于排队还是立即发送（Shift+Enter 始终换行）。")}
+            </p>
+          </div>
+          <ChoiceSelect
+            id="settings-running-send-behavior"
+            aria-describedby="settings-running-send-help"
+            value={preferences.runningSendBehavior}
+            options={[
+              { value: "queue", label: t("Enter 排队下一轮 · ⌘↵ 立即发送") },
+              { value: "immediate", label: t("Enter 立即发送 · ⌘↵ 排队下一轮") },
+            ]}
+            onChange={(runningSendBehavior) => updatePreferences({ runningSendBehavior })}
+          />
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function AppearanceSettings() {
   const preferences = usePreferences();
   const themes: { value: Preferences["theme"]; label: string }[] = [

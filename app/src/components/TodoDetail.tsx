@@ -45,6 +45,7 @@ import { PendingQuestionBanner } from "./ConversationInteraction";
 import { ConversationOverview } from "./ConversationOverview";
 import { sessionTurnActive } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput } from "./TodoConversation";
+import type { ConversationPromptHandle } from "./ConversationPrompt";
 import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { DraftHero } from "./chat/DraftHero";
@@ -88,10 +89,18 @@ const quadrantOptions: Quadrant[] = [
   "not_urgent_not_important",
 ];
 
-function openingTab(todo: Todo, nextStep: TodoNextStep | undefined, sessionId: string | null): Tab {
+function openingTab(
+  todo: Todo,
+  nextStep: TodoNextStep | undefined,
+  sessionId: string | null,
+  hasActiveSession = false,
+): Tab {
   if (sessionId) return "sessions";
   if (todo.status === "done" || todo.status === "archived" || nextStep?.kind === "review" ||
-      nextStep?.kind === "attention" || (nextStep?.kind === "approval" && nextStep.actionId)) return "overview";
+      (nextStep?.kind === "approval" && nextStep.actionId)) return "overview";
+  if (nextStep?.kind === "attention") {
+    return nextStep.actionId || !hasActiveSession ? "overview" : "sessions";
+  }
   if (nextStep?.kind === "followup") return "followups";
   if (!nextStep && (todo.status === "unscheduled" || todo.status === "ready")) return "overview";
   return "sessions";
@@ -143,7 +152,13 @@ export function TodoDetail({
   onOpenSharedCopy?: (spaceId: string, projectId: string, todoId: string) => void;
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
-  const [tab, setTab] = useState<Tab>(() => openingTab(todo, nextStep, selectedSessionId));
+  const [tab, setTab] = useState<Tab>(() =>
+    openingTab(
+      todo,
+      nextStep,
+      selectedSessionId,
+      (bootstrap?.sessions ?? []).some((entry) => entry.todoId === todo.id && entry.status !== "archived"),
+    ));
   const [recentSessions, setRecentSessions] = useState<Session[]>([]);
   const [deletedSessionIds, setDeletedSessionIds] = useState<string[]>([]);
   const [draftAgents, setDraftAgents] = useState<Record<string, string>>({});
@@ -171,7 +186,7 @@ export function TodoDetail({
   const [updateError, setUpdateError] = useState<string>();
   const [actionInFlight, setActionInFlight] = useState(false);
   const editButton = useRef<HTMLButtonElement>(null);
-  const composeRef = useRef<HTMLTextAreaElement>(null);
+  const composeRef = useRef<ConversationPromptHandle>(null);
   const returnFromHistory = useRef<HTMLButtonElement>(null);
   const focusBackButtonRef = useRef(false);
   const updatingTodo = useRef(false);
@@ -416,7 +431,7 @@ export function TodoDetail({
     setDraftCheckouts({});
     setHistorySessionId(null);
     setEvidence(undefined);
-    setTab(openingTab(todo, nextStep, selectedSessionId));
+    setTab(openingTab(todo, nextStep, selectedSessionId, sortedActiveSessions.length > 0));
     if (selectedSessionId) sessionTabs.open({ kind: "session", sessionId: selectedSessionId });
   });
   useEffect(() => {
@@ -736,6 +751,23 @@ export function TodoDetail({
     }
   }
 
+  async function dismissAttention() {
+    if (!online || updatingTodo.current || actionInFlight || creating || sending ||
+        todo.status !== "needs_me") return;
+    updatingTodo.current = true;
+    setUpdating(true);
+    setUpdateError(undefined);
+    try {
+      await rpc<Todo>("todo.update", { id: todo.id, status: "in_progress", clearNeedsMe: true });
+      toast(t("已恢复为进行中"), "success");
+    } catch (error) {
+      setUpdateError(error instanceof Error ? t(error.message) : t("更新 Todo 状态失败"));
+    } finally {
+      updatingTodo.current = false;
+      setUpdating(false);
+    }
+  }
+
   async function resolveAction(action: PendingAction, params: ResolveActionParams) {
     if (updatingTodo.current || creating || sending) throw new Error(t("处理中…"));
     setActionInFlight(true);
@@ -844,7 +876,8 @@ export function TodoDetail({
   }
 
   const detailBusy = updating || actionInFlight || creating || sending;
-  const stageTab = openingTab(todo, nextStep, null);
+  const stageTab = openingTab(todo, nextStep, null, sortedActiveSessions.length > 0);
+  const showAttentionBanner = !closed && todo.status === "needs_me" && !pending && !pendingRequests.length;
   const stageSessionId = nextStep && "sessionId" in nextStep ? nextStep.sessionId : undefined;
   const showStageLink = nextStep && (tab !== stageTab ||
     (stageSessionId && (readOnly || stageSessionId !== displayedSessionId)));
@@ -1091,6 +1124,34 @@ export function TodoDetail({
         />
         {tab === "sessions" ? (
           <>
+            {!readOnly && showAttentionBanner ? (
+              <div className="todo-attention-banner" role="status">
+                <div className="todo-attention-banner-main">
+                  <span className="todo-attention-dot" aria-hidden="true" />
+                  <span>{formattedNeedsMeReason || t("需要你处理")}</span>
+                </div>
+                <div className="todo-attention-banner-actions">
+                  {displayedSession && canStopConversation(displayedSession) ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      disabled={!online || stopping === displayedSession.id}
+                      onClick={() => void interrupt(displayedSession)}
+                    >
+                      {t(stopping === displayedSession.id ? "正在停止…" : "停止当前回合")}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    disabled={!online || detailBusy}
+                    onClick={() => void dismissAttention()}
+                  >
+                    {t("恢复进行中")}
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {!readOnly && otherPendingRequests.length > 0 ? (
               <div className="todo-sessions-pending-banner" role="status">
                 <span>
@@ -1247,6 +1308,33 @@ export function TodoDetail({
 
         {tab === "overview" ? (
           <>
+            {showAttentionBanner ? (
+              <div className="todo-attention-banner" role="status">
+                <div className="todo-attention-banner-main">
+                  <span className="todo-attention-dot" aria-hidden="true" />
+                  <span>{formattedNeedsMeReason || t("需要你处理")}</span>
+                </div>
+                <div className="todo-attention-banner-actions">
+                  {activeSession ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      onClick={() => showCurrentConversation(activeSession.id, true)}
+                    >
+                      {t("进入对话")}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    disabled={!online || detailBusy}
+                    onClick={() => void dismissAttention()}
+                  >
+                    {t("恢复进行中")}
+                  </button>
+                </div>
+              </div>
+            ) : null}
             <div className="card todo-overview-content">
               <section>
                 <h3>{t("描述")}</h3>

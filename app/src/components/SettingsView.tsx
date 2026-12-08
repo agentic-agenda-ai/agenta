@@ -13,7 +13,7 @@ import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { AddDirectoryIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 import { Modal } from "./ui";
-import { InterfaceLanguageSetting } from "./InterfaceSettings";
+import { InterfaceLanguageSetting, ComposerShortcutSetting } from "./InterfaceSettings";
 import { formatRuleMatch, RouterRuleEditor } from "./RouterRuleEditor";
 import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage";
 import { TodoCommandsSettings } from "./TodoCommandsSettings";
@@ -330,6 +330,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
         {section === "general" ? (
           <>
             <InterfaceLanguageSetting />
+            <ComposerShortcutSetting />
             <section aria-labelledby="general-defaults-title">
               <h2 className="settings-section-title" id="general-defaults-title">{t("默认值")}</h2>
               <div className="settings-panel">

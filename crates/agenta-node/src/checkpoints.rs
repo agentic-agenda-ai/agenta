@@ -269,7 +269,7 @@ impl ReviewWorkspace {
     pub async fn sources(&self, configured_base: Option<&str>) -> Result<ChangeSources> {
         let cwd = &self.scope.cwd;
         let (branches, commits, base_branch) = if self.repo.is_some() {
-            let branches = review_branches(cwd).await?;
+            let mut branches = review_branches(cwd).await?;
             let base_branch = configured_base
                 .filter(|name| branches.iter().any(|branch| branch == *name))
                 .map(str::to_owned)
@@ -279,6 +279,14 @@ impl ReviewWorkspace {
                         .find(|name| branches.iter().any(|branch| branch == *name))
                         .map(str::to_owned)
                 });
+            if let Some(base) = base_branch.as_deref() {
+                if let Some(position) = branches.iter().position(|branch| branch == base) {
+                    if position > 0 {
+                        let promoted = branches.remove(position);
+                        branches.insert(0, promoted);
+                    }
+                }
+            }
             let commits = if resolve_commit(cwd, "HEAD").await?.is_some() {
                 git_text(
                     cwd,
@@ -369,12 +377,12 @@ impl ReviewWorkspace {
             },
             async {
                 if self.repo.is_some() {
-                    self.index_clean().await
+                    Box::pin(self.index_clean()).await
                 } else {
                     Ok(false)
                 }
             },
-            self.snapshot(&shadow),
+            Box::pin(self.snapshot(&shadow)),
         )?;
         Ok(WorkspaceCheckpoint {
             scope: self.scope.clone(),
@@ -550,28 +558,29 @@ impl ReviewWorkspace {
     async fn index_clean(&self) -> Result<bool> {
         // The destination has a full index. A sparse checkpoint cannot be
         // materialized as a full checkout without inventing missing files.
-        if git_optional(
+        let sparse_fut = git_optional(
             &self.scope.cwd,
             &["config", "--bool", "--get", "core.sparseCheckout"],
-        )
-        .await?
-        .as_deref()
-            == Some("true")
-        {
+        );
+        let diff_fut = async {
+            git(&self.scope.cwd)
+                .args([
+                    "diff",
+                    "--cached",
+                    "--quiet",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--",
+                    ".",
+                ])
+                .output()
+                .await
+                .map_err(anyhow::Error::from)
+        };
+        let (sparse, result) = tokio::try_join!(sparse_fut, diff_fut)?;
+        if sparse.as_deref() == Some("true") {
             return Ok(false);
         }
-        let result = git(&self.scope.cwd)
-            .args([
-                "diff",
-                "--cached",
-                "--quiet",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--",
-                ".",
-            ])
-            .output()
-            .await?;
         match result.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -810,53 +819,61 @@ impl ReviewWorkspace {
             )?;
             (Vec::new(), untracked, existing_index)
         };
-        let mut paths = BTreeSet::new();
-        let mut gitlink_names = BTreeSet::new();
-        let mut gitlinks = Vec::new();
-        for entry in nul_records(&tracked) {
-            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
-                bail!("无效的 Git 暂存区条目");
-            };
-            let (info, name) = (&entry[..tab], &entry[tab + 1..]);
-            if let Some(link) = info
-                .strip_prefix(b"160000 ")
-                .and_then(|oid| oid.strip_suffix(b" 0"))
-            {
-                gitlink_names.insert(name);
-                gitlinks.extend_from_slice(b"160000 ");
-                gitlinks.extend_from_slice(link);
-                gitlinks.push(b'\t');
-                gitlinks.extend_from_slice(name);
-                gitlinks.push(0);
-            } else {
-                paths.insert(name);
-            }
-        }
-        paths.extend(nul_records(&untracked));
-        let mut kept_files = BTreeSet::new();
-        let mut files = Vec::new();
-        for name in paths {
-            let path = path_from_bytes(name)?;
-            if !cwd.join(&path).starts_with(self.storage.parent().unwrap())
-                && snapshot_file(cwd, &path)?
-            {
-                kept_files.insert(name);
-                files.extend_from_slice(name);
-                files.push(0);
-            }
-        }
-        let mut removed = Vec::new();
-        if let Some(existing_bytes) = existing_index.as_deref() {
-            for name in nul_records(existing_bytes) {
-                if !kept_files.contains(name) && !gitlink_names.contains(name) {
-                    removed.extend_from_slice(name);
-                    removed.push(0);
+        let has_existing_index = existing_index.is_some();
+        let cwd_owned = cwd.to_path_buf();
+        let storage_parent = self.storage.parent().unwrap().to_path_buf();
+        let (files, gitlinks, removed) = tokio::task::spawn_blocking(move || {
+            let mut paths = BTreeSet::new();
+            let mut gitlink_names = BTreeSet::new();
+            let mut gitlinks = Vec::new();
+            for entry in nul_records(&tracked) {
+                let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                    bail!("无效的 Git 暂存区条目");
+                };
+                let (info, name) = (&entry[..tab], &entry[tab + 1..]);
+                if let Some(link) = info
+                    .strip_prefix(b"160000 ")
+                    .and_then(|oid| oid.strip_suffix(b" 0"))
+                {
+                    gitlink_names.insert(name);
+                    gitlinks.extend_from_slice(b"160000 ");
+                    gitlinks.extend_from_slice(link);
+                    gitlinks.push(b'\t');
+                    gitlinks.extend_from_slice(name);
+                    gitlinks.push(0);
+                } else {
+                    paths.insert(name);
                 }
             }
-        }
+            paths.extend(nul_records(&untracked));
+            let mut kept_files = BTreeSet::new();
+            let mut files = Vec::new();
+            let mut dir_cache = std::collections::HashMap::new();
+            for name in paths {
+                let path = path_from_bytes(name)?;
+                if !cwd_owned.join(&path).starts_with(&storage_parent)
+                    && snapshot_file(&cwd_owned, &path, &mut dir_cache)?
+                {
+                    kept_files.insert(name);
+                    files.extend_from_slice(name);
+                    files.push(0);
+                }
+            }
+            let mut removed = Vec::new();
+            if let Some(existing_bytes) = existing_index.as_deref() {
+                for name in nul_records(existing_bytes) {
+                    if !kept_files.contains(name) && !gitlink_names.contains(name) {
+                        removed.extend_from_slice(name);
+                        removed.push(0);
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>((files, gitlinks, removed))
+        })
+        .await??;
         let tree = match build_snapshot_tree(shadow, cwd, &temp_index, &files, &gitlinks, &removed).await {
             Ok(tree) => tree,
-            Err(_) if existing_index.is_some() => {
+            Err(_) if has_existing_index => {
                 let _ = fs::remove_file(&temp_index).await;
                 build_snapshot_tree(shadow, cwd, &temp_index, &files, &gitlinks, &[]).await?
             }
@@ -983,7 +1000,10 @@ impl ShadowGit {
 
     fn command(&self) -> Command {
         let mut command = private_git(&self.path);
-        command.arg("--git-dir").arg(&self.path);
+        command
+            .args(["-c", "core.compression=1", "-c", "core.looseCompression=1"])
+            .arg("--git-dir")
+            .arg(&self.path);
         command
     }
 
@@ -1077,7 +1097,11 @@ fn path_from_output(bytes: &[u8]) -> Result<PathBuf> {
     path_from_bytes(bytes.strip_suffix(b"\n").unwrap_or(bytes))
 }
 
-fn snapshot_file(cwd: &Path, relative: &Path) -> Result<bool> {
+fn snapshot_file(
+    cwd: &Path,
+    relative: &Path,
+    dir_cache: &mut std::collections::HashMap<PathBuf, bool>,
+) -> Result<bool> {
     let mut path = cwd.to_owned();
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
@@ -1088,15 +1112,26 @@ fn snapshot_file(cwd: &Path, relative: &Path) -> Result<bool> {
             return Ok(false);
         }
         path.push(name);
-        let entry = match std::fs::symlink_metadata(&path) {
-            Ok(entry) => entry,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
         if components.peek().is_none() {
+            let entry = match std::fs::symlink_metadata(&path) {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
             return Ok(entry.is_file() || entry.file_type().is_symlink());
         }
-        if !entry.is_dir() {
+        let is_dir = if let Some(&cached) = dir_cache.get(&path) {
+            cached
+        } else {
+            let is_dir = match std::fs::symlink_metadata(&path) {
+                Ok(entry) => entry.is_dir(),
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            dir_cache.insert(path.clone(), is_dir);
+            is_dir
+        };
+        if !is_dir {
             return Ok(false);
         }
     }
@@ -1214,6 +1249,31 @@ async fn resolve_commit(cwd: &Path, rev: &str) -> Result<Option<String>> {
 
 const BRANCH_NAMESPACES: [&str; 2] = ["refs/heads/", "refs/remotes/"];
 
+fn branch_sort_key(name: &str, is_remote: bool) -> (u8, &str) {
+    let tier = if !is_remote {
+        if name == "main" {
+            0
+        } else if name == "master" {
+            1
+        } else if !name.starts_with("agenta/") {
+            2
+        } else {
+            6
+        }
+    } else if matches!(name, "origin/main" | "origin/master") {
+        3
+    } else if name
+        .split_once('/')
+        .is_some_and(|(_, branch)| branch.starts_with("agenta/"))
+        || name.starts_with("agenta/")
+    {
+        5
+    } else {
+        4
+    };
+    (tier, name)
+}
+
 async fn review_branches(cwd: &Path) -> Result<Vec<String>> {
     let refs = git_text(
         cwd,
@@ -1225,22 +1285,29 @@ async fn review_branches(cwd: &Path) -> Result<Vec<String>> {
         ],
     )
     .await?;
-    let mut branches = refs
-        .lines()
-        .filter_map(|line| {
-            let (reference, symref) = line.split_once('\t')?;
-            if !symref.is_empty() {
-                return None;
+    let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for line in refs.lines() {
+        let Some((reference, symref)) = line.split_once('\t') else {
+            continue;
+        };
+        if !symref.is_empty() {
+            continue;
+        }
+        for (index, namespace) in BRANCH_NAMESPACES.iter().enumerate() {
+            let is_remote = index == 1;
+            if let Some(name) = reference.strip_prefix(namespace) {
+                seen.entry(name.to_owned())
+                    .and_modify(|existing_remote| *existing_remote &= is_remote)
+                    .or_insert(is_remote);
+                break;
             }
-            BRANCH_NAMESPACES
-                .iter()
-                .find_map(|namespace| reference.strip_prefix(namespace))
-                .map(str::to_owned)
-        })
-        .collect::<Vec<_>>();
-    branches.sort_unstable();
-    branches.dedup();
-    Ok(branches)
+        }
+    }
+    let mut entries = seen.into_iter().collect::<Vec<_>>();
+    entries.sort_by(|(a_name, a_remote), (b_name, b_remote)| {
+        branch_sort_key(a_name, *a_remote).cmp(&branch_sort_key(b_name, *b_remote))
+    });
+    Ok(entries.into_iter().map(|(name, _)| name).collect())
 }
 
 async fn branch_oid(cwd: &Path, branch: &str) -> Result<Option<String>> {

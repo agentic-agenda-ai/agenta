@@ -418,7 +418,9 @@ export default function StandaloneChat({
       </div>
       {actions.dialog}
       {session && changesOpen ? (
-        <div className="modal-backdrop" onMouseDown={() => setChangesOpen(false)}>
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setChangesOpen(false);
+        }}>
           <ResizableDialog className="conversation-changes-dialog" role="dialog" aria-modal aria-labelledby="chat-changes-label"
             onKeyDown={(event) => { if (event.key === "Escape" && !event.nativeEvent.isComposing) setChangesOpen(false); }}>
             <header>

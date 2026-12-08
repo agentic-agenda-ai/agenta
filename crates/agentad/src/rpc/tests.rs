@@ -2056,3 +2056,85 @@ async fn standalone_session_can_opt_into_worktree_checkout() {
 
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn session_send_broadcasts_starting_immediately_and_rolls_back_on_error() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = launch(
+        &state,
+        json!({"agentId": group.lead_agent_id, "groupId": group.id, "initialPrompt": "first"}),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+
+    while updates.try_recv().is_ok() {}
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "second"})),
+    )
+    .await
+    .unwrap();
+    let mut saw_starting = false;
+    while let Ok(event) = updates.try_recv() {
+        if let ServerEvent::SessionUpserted { session: upserted } = event {
+            if upserted.id == session.id && upserted.status == SessionStatus::Starting {
+                saw_starting = true;
+            }
+        }
+    }
+    assert!(saw_starting, "session.send should immediately broadcast Starting");
+    wait_for_input(&mut updates, &session.id).await;
+
+    // Force ensure_runtime_started to fail after admission and verify rollback broadcast.
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    let mut idle_session = state.store.get_session(&session.id).await.unwrap().unwrap();
+    idle_session.status = SessionStatus::WaitingInput;
+    state.store.save_session(&idle_session).await.unwrap();
+    state
+        .store
+        .delete_agent(&group.lead_agent_id)
+        .await
+        .unwrap();
+
+    while updates.try_recv().is_ok() {}
+    let err = dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "will fail"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, -32004);
+
+    let mut upserts = Vec::new();
+    while let Ok(event) = updates.try_recv() {
+        if let ServerEvent::SessionUpserted { session: upserted } = event {
+            if upserted.id == session.id {
+                upserts.push(upserted);
+            }
+        }
+    }
+    assert_eq!(upserts.len(), 2);
+    assert_eq!(upserts[0].status, SessionStatus::Starting);
+    assert_eq!(upserts[1].status, SessionStatus::WaitingInput);
+    assert!(upserts[1].updated_at >= upserts[0].updated_at);
+    assert_eq!(
+        state
+            .store
+            .get_session(&session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SessionStatus::WaitingInput
+    );
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}

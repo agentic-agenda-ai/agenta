@@ -4,6 +4,7 @@ import {
   addOptimisticMessage,
   clearOptimisticMessages,
   getOptimisticMessages,
+  hasUnmatchedOptimisticMessages,
   matchedOptimisticIds,
   reconcileOptimisticMessages,
   removeOptimisticMessage,
@@ -69,4 +70,27 @@ test("optimistic send lifecycle matches persisted user_message 1-to-1 and suppor
   });
   removeOptimisticMessage("sess-1", id3);
   assert.equal(getOptimisticMessages("sess-1").length, 0);
+});
+
+test("hasUnmatchedOptimisticMessages flips immediately on add and clears on match or rollback", () => {
+  clearOptimisticMessages("sess-2");
+  assert.equal(hasUnmatchedOptimisticMessages(getOptimisticMessages("sess-2"), undefined), false);
+
+  const id = addOptimisticMessage("sess-2", {
+    text: "hello world",
+    attachments: [],
+    afterSeq: 4,
+  });
+  assert.equal(hasUnmatchedOptimisticMessages(getOptimisticMessages("sess-2"), undefined), true);
+  assert.equal(
+    hasUnmatchedOptimisticMessages(getOptimisticMessages("sess-2"), [userEvent(4, "earlier")]),
+    true,
+  );
+  assert.equal(
+    hasUnmatchedOptimisticMessages(getOptimisticMessages("sess-2"), [userEvent(5, "hello world")]),
+    false,
+  );
+
+  removeOptimisticMessage("sess-2", id);
+  assert.equal(hasUnmatchedOptimisticMessages(getOptimisticMessages("sess-2"), []), false);
 });
