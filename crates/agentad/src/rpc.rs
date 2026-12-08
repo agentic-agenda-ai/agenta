@@ -990,6 +990,24 @@ async fn dispatch_inner(
             let workspaces = state.store.list_workspaces().await.map_err(internal)?;
             to_value(workspaces)
         }
+        "workspace.branches" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct WorkspaceBranchesParams {
+                workspace_id: Id,
+            }
+            let params: WorkspaceBranchesParams = parse(params)?;
+            let workspace = state
+                .store
+                .get_workspace(&params.workspace_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("工作区不存在"))?;
+            let result = agenta_node::list_workspace_branches(&workspace)
+                .await
+                .map_err(internal)?;
+            to_value(result)
+        }
         "workspace.add" => {
             let params: AddWorkspaceParams = parse(params)?;
             let workspace = service::workspace_from_path(&params.path, &state.store)
@@ -2101,10 +2119,26 @@ pub(crate) async fn create_session_locked(
             }
         }
     }
-    let worktree = if cwd_override.is_none() && (todo.is_some() || shared) {
+    let use_worktree = if cwd_override.is_some() {
+        false
+    } else if shared {
+        true
+    } else {
+        match params.checkout_mode {
+            Some(agenta_protocol::SessionCheckoutMode::Worktree) => true,
+            Some(agenta_protocol::SessionCheckoutMode::Local) => false,
+            None => todo.is_some(),
+        }
+    };
+    let worktree = if use_worktree {
         state
             .worktrees
-            .ensure(workspace.as_ref(), todo.as_ref(), &session_id)
+            .ensure_with_base(
+                workspace.as_ref(),
+                todo.as_ref(),
+                &session_id,
+                params.base_branch.as_deref(),
+            )
             .await
             .map_err(internal)?
     } else {
@@ -2122,6 +2156,7 @@ pub(crate) async fn create_session_locked(
         agenta_node::WorktreeInfo {
             path: cwd,
             branch: None,
+            base_branch: None,
             is_worktree: false,
         }
     };
@@ -2140,6 +2175,7 @@ pub(crate) async fn create_session_locked(
         workspace_id: workspace.as_ref().map(|workspace| workspace.id.clone()),
         worktree_path: Some(cwd.clone()),
         branch: worktree.branch,
+        base_branch: worktree.base_branch,
         runtime: agent.runtime,
         model: agent.model.clone(),
         effort: agent.effort,
@@ -2288,6 +2324,15 @@ async fn cleanup_session_worktree(state: &AppState, session: &Session) -> Result
     else {
         return Ok(false);
     };
+    if Path::new(path) == Path::new(&workspace.path)
+        || tokio::fs::canonicalize(path)
+            .await
+            .ok()
+            .zip(tokio::fs::canonicalize(&workspace.path).await.ok())
+            .is_some_and(|(a, b)| a == b)
+    {
+        return Ok(false);
+    }
     state
         .worktrees
         .cleanup(&workspace, path, Some(branch))

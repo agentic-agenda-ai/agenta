@@ -8,7 +8,7 @@ import type { RuntimeKind } from "./RuntimeKind";
 import type { SessionSidebar } from "./SessionSidebar";
 import type { SessionStatus } from "./SessionStatus";
 
-export type Session = { id: string, todoId: string | null, agentId: string, groupId: string | null, membershipId: string | null, workspaceId: string | null, worktreePath: string | null, branch: string | null, runtime: RuntimeKind, model: string, effort: Effort, reasoningEffort?: string | null, codexOptions?: CodexTurnOptions | null, acpOptions?: Array<AcpOptionSelection> | null, status: SessionStatus, title: string, sidebar?: SessionSidebar | null, 
+export type Session = { id: string, todoId: string | null, agentId: string, groupId: string | null, membershipId: string | null, workspaceId: string | null, worktreePath: string | null, branch: string | null, baseBranch?: string | null, runtime: RuntimeKind, model: string, effort: Effort, reasoningEffort?: string | null, codexOptions?: CodexTurnOptions | null, acpOptions?: Array<AcpOptionSelection> | null, status: SessionStatus, title: string, sidebar?: SessionSidebar | null, 
 /**
  * Provider-native conversation id. Codex stores a thread id; ACP stores
  * an ACP session id. Kept generic because both are resumed the same way.

@@ -105,6 +105,6 @@ touch "$DEST_APP"
 
 echo "Installed: $DEST_APP ($PROFILE)"
 if [[ "$NO_OPEN" -eq 0 ]]; then
-  open -a "$DEST_APP"
+  env -u ELECTRON_RUN_AS_NODE open -a "$DEST_APP"
   echo "Launched: $DEST_APP"
 fi

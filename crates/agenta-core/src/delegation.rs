@@ -181,6 +181,7 @@ mod tests {
             workspace_id: None,
             worktree_path: None,
             branch: None,
+            base_branch: None,
             runtime: RuntimeKind::Fake,
             model: "fake-smart".into(),
             effort: Effort::Medium,

@@ -2,9 +2,10 @@
 import type { AcpOptionSelection } from "./AcpOptionSelection";
 import type { CodexTurnOptions } from "./CodexTurnOptions";
 import type { RuntimeKind } from "./RuntimeKind";
+import type { SessionCheckoutMode } from "./SessionCheckoutMode";
 import type { UploadAttachment } from "./UploadAttachment";
 
-export type CreateSessionParams = { todoId: string | null, agentId: string | null, groupId: string | null, workspaceId: string | null, temporaryWorkspace?: boolean | null, cwd: string | null, title: string | null, 
+export type CreateSessionParams = { todoId: string | null, agentId: string | null, groupId: string | null, workspaceId: string | null, temporaryWorkspace?: boolean | null, checkoutMode?: SessionCheckoutMode | null, baseBranch?: string | null, cwd: string | null, title: string | null, 
 /**
  * First user message. When present it replaces the generated Todo prompt,
  * so creating a session from the composer starts exactly one turn.

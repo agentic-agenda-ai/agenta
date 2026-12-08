@@ -538,6 +538,15 @@ pub struct Workspace {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct WorkspaceBranchesResult {
+    pub current: Option<String>,
+    pub default_branch: Option<String>,
+    pub branches: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Todos
 // ---------------------------------------------------------------------------
@@ -868,6 +877,14 @@ pub struct SessionSidebar {
     pub pinned: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum SessionCheckoutMode {
+    Worktree,
+    Local,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -880,6 +897,9 @@ pub struct Session {
     pub workspace_id: Option<Id>,
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub base_branch: Option<String>,
     pub runtime: RuntimeKind,
     pub model: String,
     pub effort: Effort,
@@ -2104,6 +2124,12 @@ pub struct CreateSessionParams {
     pub workspace_id: Option<Id>,
     #[ts(optional = nullable)]
     pub temporary_workspace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub checkout_mode: Option<SessionCheckoutMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub base_branch: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
     /// First user message. When present it replaces the generated Todo prompt,

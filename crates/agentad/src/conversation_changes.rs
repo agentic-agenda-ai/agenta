@@ -221,13 +221,21 @@ async fn scoped_review(state: &AppState, session: &Session) -> Result<Option<Sco
         review.use_managed_checkout_identity().await?;
     }
 
-    let configured_base = workspace
-        .as_ref()
-        .filter(|workspace| {
-            workspace.kind == agenta_protocol::WorkspaceKind::Repo
-                && (owned_checkout || workspace_path.as_deref() == review.git_root())
-        })
-        .and_then(|workspace| workspace.default_branch.clone());
+    let configured_base = session
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            workspace
+                .as_ref()
+                .filter(|workspace| {
+                    workspace.kind == agenta_protocol::WorkspaceKind::Repo
+                        && (owned_checkout || workspace_path.as_deref() == review.git_root())
+                })
+                .and_then(|workspace| workspace.default_branch.clone())
+        });
     Ok(Some(ScopedReview {
         review,
         owned_checkout,

@@ -542,6 +542,7 @@ impl ReviewWorkspace {
         Ok(Some(WorktreeInfo {
             path: path_str.into(),
             branch: Some(branch),
+            base_branch: session.base_branch.clone(),
             is_worktree: true,
         }))
     }

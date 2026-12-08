@@ -15,6 +15,7 @@ import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFi
 import { ConversationOverview, type ConversationToolAction } from "./ConversationOverview";
 import type { SessionRowAction } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, type ComposerSendInput } from "./TodoConversation";
+import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { conversationDraftKey } from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
 import type { MessageTarget } from "./ConversationSearch";
@@ -56,6 +57,10 @@ export default function StandaloneChat({
   const targetSeq = messageTarget?.sessionId === currentId ? messageTarget?.seq : undefined;
   const [workspaceChoice, setWorkspaceChoice] = useState(workspaceId ?? "");
   const [agentChoice, setAgentChoice] = useState("");
+  const [draftCheckout, setDraftCheckout] = useState<DraftCheckoutChoice>({ mode: "local" });
+  useEffect(() => {
+    setDraftCheckout({ mode: "local" });
+  }, [workspaceChoice]);
   const [draftTarget, setDraftTarget] = useState<{ runtime?: RuntimeKind; modelId?: string }>();
   const updateDraftTarget = useCallback((target: { runtime?: RuntimeKind; modelId?: string }) => {
     setDraftTarget((prev) => (prev?.runtime === target.runtime && prev?.modelId === target.modelId ? prev : target));
@@ -148,6 +153,8 @@ export default function StandaloneChat({
           modelOverride: input.modelOverride,
           effortOverride: input.effortOverride,
           acpOptions: input.acpOptions,
+          ...(input.checkoutMode ? { checkoutMode: input.checkoutMode } : {}),
+          ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
           todoId: null,
         };
         if (independent) {
@@ -399,6 +406,10 @@ export default function StandaloneChat({
           submitBlock={!session && workspaceChoice && !currentWorkspace && independent ? t("当前工作区不可用，请选择其他工作区。") : undefined}
           workspaceIsGit={currentWorkspace?.kind === "repo"}
           workspaceName={currentWorkspace?.name}
+          workspaceDefaultBranch={currentWorkspace?.defaultBranch}
+          defaultCheckoutMode="local"
+          checkoutChoice={draftCheckout}
+          onCheckoutChoiceChange={setDraftCheckout}
           reviewWorkspaceId={currentWorkspace?.id}
           groupId={groupId}
           onUseTemporary={!session ? () => setWorkspaceChoice("") : undefined}

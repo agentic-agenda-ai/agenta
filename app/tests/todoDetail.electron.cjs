@@ -201,6 +201,11 @@ function installFixture() {
           if (idx >= 0) snapshot.todos[idx] = event.todo;
           else snapshot.todos.push(event.todo);
         }
+        if (event.type === "workspaceUpserted" && event.workspace) {
+          const idx = snapshot.workspaces.findIndex((w) => w.id === event.workspace.id);
+          if (idx >= 0) snapshot.workspaces[idx] = event.workspace;
+          else snapshot.workspaces.push(event.workspace);
+        }
         emit(event);
       };
       const reply = (result) => emit({ jsonrpc: "2.0", id, result });
@@ -259,9 +264,32 @@ function installFixture() {
           return reply(editable);
         case "session.changeSources": return reply({ git: true, baseBranch: "main", branches: ["main", "agenta/other"], commits: [], turns: [] });
         case "session.changes": return reply({ diff: params.source.kind === "base" ? "diff --git a/receipt.txt b/receipt.txt\n--- a/receipt.txt\n+++ b/receipt.txt\n@@ -0,0 +1 @@\n+Accepted receipt" : "", stat: params.source.kind === "base" ? "receipt.txt | 1 +" : "" });
-        case "session.diff": return reply({ sessionId: archivedSession.id, path: archivedSession.worktreePath,
-          branch: "agenta/fixture", baseBranch: "main", remote: "git@github.com:example/repo.git",
-          github: true, ghAvailable: false, clean: true, hasChanges: true, aheadCommits: 1 });
+        case "session.diff": {
+          const target = snapshot.sessions.find((entry) => entry.id === params.sessionId);
+          if (target?.todoId === "checkout-todo-e2e" && !target.branch) {
+            return reply({
+              sessionId: target.id,
+              path: target.worktreePath,
+              branch: "main",
+              baseBranch: "main",
+              remote: null,
+              github: false,
+              ghAvailable: false,
+              clean: false,
+              hasChanges: true,
+              aheadCommits: 0,
+            });
+          }
+          return reply({ sessionId: archivedSession.id, path: archivedSession.worktreePath,
+            branch: "agenta/fixture", baseBranch: "main", remote: "git@github.com:example/repo.git",
+            github: true, ghAvailable: false, clean: true, hasChanges: true, aheadCommits: 1 });
+        }
+        case "workspace.branches":
+          return reply({
+            current: "main",
+            defaultBranch: "main",
+            branches: ["main", "feature/release"],
+          });
         case "session.finish": return reply({ mode: "merge", merged: true, pushed: false, message: "已合并到 main" });
         case "session.queue": return reply({ messages: [], sendingId: null, paused: false, error: null });
         case "session.events": {
@@ -351,9 +379,20 @@ function installFixture() {
           emit({ type: "routineUpserted", routine });
           return reply(routine);
         case "session.create": {
+          const seqId = `created-todo-session-${snapshot.sessions.length + 1}`;
+          const useLocal = params.checkoutMode === "local";
+          const isCheckoutE2e = params.todoId === "checkout-todo-e2e";
           const created = {
-            id: "created-todo-session",
+            id: isCheckoutE2e ? seqId : "created-todo-session",
             todoId: params.todoId,
+            ...(isCheckoutE2e
+              ? {
+                  workspaceId: "git-repo",
+                  worktreePath: useLocal ? "/fixture/git-repo" : `/fixture/worktree/${seqId}`,
+                  branch: useLocal ? null : `agenta/${seqId}`,
+                  baseBranch: useLocal ? null : (params.baseBranch || "main"),
+                }
+              : {}),
             title: params.initialPrompt || "新会话",
             status: "waiting_input",
             runtime: "fake",
@@ -1106,6 +1145,99 @@ async function run() {
     assert.equal(
       await page(() => document.body.innerText.includes("用户已回答你在这段会话提出的问题")),
       false,
+    );
+
+    // Optional checkout mode & custom base branch selection for Git-repo Todos
+    await page(() => {
+      const now = new Date().toISOString();
+      window.todoDetailFixture.pushEvent({
+        type: "workspaceUpserted",
+        workspace: {
+          id: "git-repo",
+          name: "Repo fixture",
+          path: "/fixture/git-repo",
+          kind: "repo",
+          gitRemote: null,
+          defaultBranch: "main",
+          defaultGroupId: null,
+          createdAt: now,
+        },
+      });
+      window.todoDetailFixture.pushEvent({
+        type: "todoUpserted",
+        todo: {
+          id: "checkout-todo-e2e",
+          title: "Checkout mode & base branch E2E",
+          status: "in_progress",
+          description: "Test custom base and local mode",
+          doneWhen: "Checks pass",
+          priority: "medium",
+          quadrant: "not_urgent_important",
+          progress: 0,
+          temporaryWorkspace: false,
+          tags: [],
+          workspaceIds: ["git-repo"],
+          plan: [],
+          pullRequests: [],
+          prerequisiteIds: [],
+          projectId: "personal",
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+    });
+    await click(".todo-row", "Checkout mode & base branch E2E");
+    await tab("对话");
+    await shows('[data-composer-checkout-trigger][data-checkout-mode="worktree"]', "独立分支 · main");
+    assert.equal(
+      await page(() => window.todoDetailFixture.calls.some((c) => c.method === "workspace.branches")),
+      false,
+    );
+    await click('[data-composer-checkout-trigger]', "");
+    await shows('[data-composer-checkout-menu] [data-checkout-branch="feature/release"]', "feature/release");
+    assert.equal(
+      await page(() => window.todoDetailFixture.calls.some(
+        (c) => c.method === "workspace.branches" && c.params?.workspaceId === "git-repo",
+      )),
+      true,
+    );
+    await click('[data-composer-checkout-menu] [data-checkout-branch="feature/release"]', "feature/release");
+    await until(() => !document.querySelector("[data-composer-checkout-menu]"));
+    await shows('[data-composer-checkout-trigger][data-checkout-mode="worktree"]', "独立分支 · feature/release");
+    await setField(".todo-session-body textarea", "Custom base prompt");
+    await click(".todo-composer .send-button", "");
+    await until(() =>
+      window.todoDetailFixture.calls.some(
+        (c) => c.method === "session.create" && c.params?.todoId === "checkout-todo-e2e" && c.params?.baseBranch === "feature/release",
+      ),
+    );
+
+    await click(".todo-new-session", "新会话");
+    await shows('[data-composer-checkout-trigger][data-checkout-mode="worktree"]', "独立分支 · main");
+    await click('[data-composer-checkout-trigger]', "");
+    await click('[data-composer-checkout-menu] [role="radio"]', "本地目录");
+    await shows('[data-composer-checkout-menu]', "当前本地分支：main");
+    await shows('[data-composer-checkout-trigger][data-checkout-mode="local"]', "本地目录");
+    await page(() => document.querySelector("[data-composer-checkout-trigger]")?.click());
+    await until(() => !document.querySelector("[data-composer-checkout-menu]"));
+    await setField(".todo-session-body textarea", "Local mode prompt");
+    await click(".todo-composer .send-button", "");
+    await until(() =>
+      window.todoDetailFixture.calls.some(
+        (c) => c.method === "session.create" && c.params?.todoId === "checkout-todo-e2e" && c.params?.checkoutMode === "local",
+      ),
+    );
+    await until(() =>
+      [...document.querySelectorAll(".composer-footer-left .composer-footer-pill")].some((el) =>
+        el.textContent.includes("本地目录"),
+      ),
+    );
+    await tab("变更");
+    await shows(".todo-workflow-body", "main（本地目录）");
+    await shows(".todo-workflow-body", "当前会话直接在本地主目录中修改，无需合并或清理 worktree。");
+    assert.equal(
+      await page(() => [...document.querySelectorAll(".todo-workflow-actions button")].map((b) => b.textContent.trim()).join("|")),
+      "刷新",
     );
 
     assert.deepEqual(errors, []);

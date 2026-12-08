@@ -197,6 +197,7 @@ mod tests {
             workspace_id: None,
             worktree_path: None,
             branch: None,
+            base_branch: None,
             runtime: RuntimeKind::Codex,
             model: "gpt-6.2-sol".into(),
             effort: Effort::Low,

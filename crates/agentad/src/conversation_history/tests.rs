@@ -63,6 +63,7 @@ async fn fixture() -> (AppState, Session) {
         workspace_id: Some(workspace.id),
         worktree_path: Some(workspace.path),
         branch: None,
+        base_branch: None,
         runtime: agent.runtime,
         model: agent.model,
         effort: agent.effort,

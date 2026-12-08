@@ -1,6 +1,9 @@
 pub mod checkpoints;
 
-use agenta_protocol::{Session, SessionDiff, SessionFinishResult, Todo, Workspace, WorkspaceKind};
+use agenta_protocol::{
+    Session, SessionDiff, SessionFinishResult, Todo, Workspace, WorkspaceBranchesResult,
+    WorkspaceKind,
+};
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -10,6 +13,7 @@ use std::process::{Output, Stdio};
 pub struct WorktreeInfo {
     pub path: String,
     pub branch: Option<String>,
+    pub base_branch: Option<String>,
     pub is_worktree: bool,
 }
 
@@ -37,12 +41,26 @@ impl WorktreeManager {
         todo: Option<&Todo>,
         session_id: &str,
     ) -> Result<WorktreeInfo> {
+        self.ensure_with_base(workspace, todo, session_id, None)
+            .await
+    }
+
+    /// Create an isolated worktree branched from an explicit `base_branch`
+    /// when supplied (falling back to the workspace default branch or `HEAD`).
+    pub async fn ensure_with_base(
+        &self,
+        workspace: Option<&Workspace>,
+        todo: Option<&Todo>,
+        session_id: &str,
+        base_branch: Option<&str>,
+    ) -> Result<WorktreeInfo> {
         let Some(workspace) = workspace else {
             let path = self.root.join("scratch").join(session_id);
             tokio::fs::create_dir_all(&path).await?;
             return Ok(WorktreeInfo {
                 path: path.to_string_lossy().to_string(),
                 branch: None,
+                base_branch: None,
                 is_worktree: false,
             });
         };
@@ -51,11 +69,30 @@ impl WorktreeManager {
             return Ok(WorktreeInfo {
                 path: workspace.path.clone(),
                 branch: workspace.default_branch.clone(),
+                base_branch: workspace.default_branch.clone(),
                 is_worktree: false,
             });
         }
 
+        let requested_base = base_branch
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty());
         let repo = PathBuf::from(&workspace.path);
+        if let Some(base) = requested_base {
+            if base.starts_with('-') {
+                return Err(anyhow!("无效的基线分支：{base}"));
+            }
+            let target_ref = format!("{base}^{{commit}}");
+            let verify = git_allow_failure(&repo, &["rev-parse", "--verify", "--quiet", &target_ref])
+                .await?;
+            if !verify.status.success() {
+                return Err(anyhow!("基线分支不存在：{base}"));
+            }
+        }
+
+        let resolved_base_branch = requested_base
+            .map(str::to_string)
+            .or_else(|| workspace.default_branch.clone());
         let repo_name = repo
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -71,13 +108,16 @@ impl WorktreeManager {
             return Ok(WorktreeInfo {
                 path: target.to_string_lossy().to_string(),
                 branch: Some(branch),
+                base_branch: resolved_base_branch,
                 is_worktree: true,
             });
         }
         tokio::fs::create_dir_all(target.parent().unwrap_or(&self.root)).await?;
 
         let target_str = target.to_string_lossy().to_string();
-        let base = workspace.default_branch.as_deref().unwrap_or("HEAD");
+        let base = requested_base
+            .or(workspace.default_branch.as_deref())
+            .unwrap_or("HEAD");
         let output = tokio::process::Command::new("git")
             .args(["worktree", "add", "-b", &branch, &target_str, base])
             .current_dir(&repo)
@@ -99,6 +139,7 @@ impl WorktreeManager {
                     return Ok(WorktreeInfo {
                         path: target_str,
                         branch: Some(branch),
+                        base_branch: resolved_base_branch,
                         is_worktree: true,
                     });
                 }
@@ -108,6 +149,7 @@ impl WorktreeManager {
         Ok(WorktreeInfo {
             path: target_str,
             branch: Some(branch),
+            base_branch: resolved_base_branch,
             is_worktree: true,
         })
     }
@@ -135,11 +177,30 @@ impl WorktreeManager {
             .unwrap_or_default();
         let clean = status.trim().is_empty();
 
-        let base_branch = match workspace {
-            Some(workspace) if workspace.kind == WorkspaceKind::Repo => {
-                workspace_base(workspace).await.ok()
+        let base_branch = match session
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+        {
+            Some(base) => Some(base.to_string()),
+            None => match workspace {
+                Some(workspace) if workspace.kind == WorkspaceKind::Repo => {
+                    workspace_base(workspace).await.ok()
+                }
+                _ => workspace.and_then(|workspace| workspace.default_branch.clone()),
+            },
+        };
+        let display_branch = match session.branch.clone() {
+            Some(branch) => Some(branch),
+            None if workspace.is_some_and(|ws| ws.kind == WorkspaceKind::Repo) => {
+                git_ok(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .await
+                    .ok()
+                    .map(|branch| branch.trim().to_string())
+                    .filter(|branch| !branch.is_empty() && branch != "HEAD")
             }
-            _ => workspace.and_then(|workspace| workspace.default_branch.clone()),
+            None => None,
         };
         let head = git_ok(cwd, &["rev-parse", "--verify", "HEAD"]).await.ok();
         let mut ahead_commits = 0;
@@ -204,7 +265,7 @@ impl WorktreeManager {
         Ok(SessionDiff {
             session_id: session.id.clone(),
             path: path.to_string(),
-            branch: session.branch.clone(),
+            branch: display_branch,
             base_branch,
             remote,
             github,
@@ -268,7 +329,15 @@ impl WorktreeManager {
         }
 
         let repo = Path::new(&workspace.path);
-        let base = workspace_base(workspace).await?;
+        let base = match session
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+        {
+            Some(base) => base.to_string(),
+            None => workspace_base(workspace).await?,
+        };
 
         let remote = match workspace.git_remote.clone() {
             Some(remote) => Some(remote),
@@ -550,6 +619,90 @@ async fn remote_url(repo: &Path) -> Option<String> {
         .ok()
         .map(|remote| remote.trim().to_string())
         .filter(|remote| !remote.is_empty())
+}
+
+/// List local branches for a Git repository workspace, prioritizing the
+/// configured default branch, live HEAD branch, and regular branches ahead
+/// of managed `agenta/*` branches.
+pub async fn list_workspace_branches(workspace: &Workspace) -> Result<WorkspaceBranchesResult> {
+    if workspace.kind != WorkspaceKind::Repo {
+        return Ok(WorkspaceBranchesResult {
+            current: None,
+            default_branch: None,
+            branches: Vec::new(),
+        });
+    }
+    let repo = Path::new(&workspace.path);
+    if !repo.exists() {
+        return Err(anyhow!("工作目录不存在：{}", workspace.path));
+    }
+
+    let current = git_ok(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .ok()
+        .map(|branch| branch.trim().to_string())
+        .filter(|branch| !branch.is_empty() && branch != "HEAD");
+
+    let raw_refs = git_ok(
+        repo,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)",
+            "refs/heads",
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    let local_refs: Vec<String> = raw_refs
+        .lines()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let default_branch = workspace
+        .default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_string)
+        .or_else(|| current.clone());
+
+    let mut seen = HashSet::new();
+    let mut branches = Vec::new();
+    let mut push_unique = |name: &str| {
+        if seen.insert(name.to_string()) {
+            branches.push(name.to_string());
+        }
+    };
+
+    if let Some(default) = default_branch.as_deref() {
+        if local_refs.iter().any(|branch| branch == default) {
+            push_unique(default);
+        }
+    }
+    if let Some(head) = current.as_deref() {
+        if local_refs.iter().any(|branch| branch == head) {
+            push_unique(head);
+        }
+    }
+    for branch in &local_refs {
+        if !branch.starts_with("agenta/") {
+            push_unique(branch);
+        }
+    }
+    for branch in &local_refs {
+        if branch.starts_with("agenta/") {
+            push_unique(branch);
+        }
+    }
+
+    Ok(WorkspaceBranchesResult {
+        current,
+        default_branch,
+        branches,
+    })
 }
 
 async fn workspace_base(workspace: &Workspace) -> Result<String> {
@@ -989,6 +1142,7 @@ mod tests {
             workspace_id: Some(workspace.id.clone()),
             worktree_path: Some(info.path.clone()),
             branch: info.branch.clone(),
+            base_branch: info.base_branch.clone(),
             runtime: RuntimeKind::Fake,
             model: "fake".to_string(),
             effort: Effort::Low,
@@ -1147,6 +1301,7 @@ mod tests {
             workspace_id: Some(workspace.id.clone()),
             worktree_path: Some(info.path.clone()),
             branch: info.branch.clone(),
+            base_branch: info.base_branch.clone(),
             runtime: RuntimeKind::Fake,
             model: "fake".to_string(),
             effort: Effort::Low,
@@ -1254,6 +1409,232 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
+
+        tokio::fs::remove_dir_all(&root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn ensure_with_base_branches_from_custom_branch_and_finish_merges_back_to_it() {
+        use agenta_protocol::{Effort, RuntimeKind, SessionStatus, Workspace, WorkspaceKind};
+        use chrono::Utc;
+
+        let root = std::env::temp_dir().join(format!("agenta-node-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let output = tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        }
+        tokio::fs::write(repo.join("base.txt"), "main\n")
+            .await
+            .unwrap();
+        git_ok(&repo, &["add", "."]).await.unwrap();
+        git_ok(&repo, &["commit", "-m", "init"]).await.unwrap();
+
+        git_ok(&repo, &["checkout", "-b", "feature/release"])
+            .await
+            .unwrap();
+        tokio::fs::write(repo.join("feature.txt"), "release-base\n")
+            .await
+            .unwrap();
+        git_ok(&repo, &["add", "."]).await.unwrap();
+        git_ok(&repo, &["commit", "-m", "feature commit"])
+            .await
+            .unwrap();
+
+        let workspace = Workspace {
+            id: "workspace".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            kind: WorkspaceKind::Repo,
+            git_remote: None,
+            default_branch: Some("main".to_string()),
+            default_group_id: None,
+            created_at: Utc::now(),
+        };
+        let todo = Todo::new("Feature work");
+        let manager = WorktreeManager::new(&root);
+        let info = manager
+            .ensure_with_base(Some(&workspace), Some(&todo), "session-custom", Some("feature/release"))
+            .await
+            .unwrap();
+        assert_eq!(info.base_branch.as_deref(), Some("feature/release"));
+        let wt = Path::new(&info.path);
+        assert!(wt.join("feature.txt").exists());
+
+        tokio::fs::write(wt.join("task.txt"), "from worktree\n")
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let session = Session {
+            id: "session-custom".to_string(),
+            todo_id: Some(todo.id.clone()),
+            agent_id: "agent".to_string(),
+            group_id: None,
+            membership_id: None,
+            workspace_id: Some(workspace.id.clone()),
+            worktree_path: Some(info.path.clone()),
+            branch: info.branch.clone(),
+            base_branch: info.base_branch.clone(),
+            runtime: RuntimeKind::Fake,
+            model: "fake".to_string(),
+            effort: Effort::Low,
+            reasoning_effort: None,
+            codex_options: None,
+            acp_options: None,
+            status: SessionStatus::WaitingInput,
+            title: "test".to_string(),
+            native_session_id: None,
+            turn_id: None,
+            pending_approval: None,
+            unread: false,
+            event_count: 0,
+            created_at: now,
+            updated_at: now,
+            last_event_at: None,
+            sidebar: None,
+            default_approval_reviewer: Default::default(),
+        };
+
+        let diff = manager.diff(&session, Some(&workspace)).await.unwrap();
+        assert_eq!(diff.base_branch.as_deref(), Some("feature/release"));
+        assert!(!diff.diff.contains("feature.txt"));
+        assert!(diff.diff.contains("task.txt"));
+
+        let finished = manager
+            .finish(&session, &workspace, Some(&todo), true)
+            .await
+            .unwrap();
+        assert!(finished.merged);
+        assert_eq!(finished.base_branch.as_deref(), Some("feature/release"));
+        assert!(repo.join("task.txt").exists());
+
+        git_ok(&repo, &["checkout", "main"]).await.unwrap();
+        assert!(!repo.join("task.txt").exists());
+        tokio::fs::remove_dir_all(&root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn ensure_with_base_rejects_missing_or_flag_like_branch() {
+        use agenta_protocol::{Workspace, WorkspaceKind};
+        use chrono::Utc;
+
+        let root = std::env::temp_dir().join(format!("agenta-node-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            assert!(tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap()
+                .status
+                .success());
+        }
+        tokio::fs::write(repo.join("README.md"), "hello\n")
+            .await
+            .unwrap();
+        git_ok(&repo, &["add", "."]).await.unwrap();
+        git_ok(&repo, &["commit", "-m", "init"]).await.unwrap();
+
+        let workspace = Workspace {
+            id: "workspace".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            kind: WorkspaceKind::Repo,
+            git_remote: None,
+            default_branch: Some("main".to_string()),
+            default_group_id: None,
+            created_at: Utc::now(),
+        };
+        let manager = WorktreeManager::new(&root);
+
+        let err_flag = manager
+            .ensure_with_base(Some(&workspace), None, "s1", Some("--orphan"))
+            .await
+            .unwrap_err();
+        assert!(err_flag.to_string().contains("无效的基线分支"));
+
+        let err_missing = manager
+            .ensure_with_base(Some(&workspace), None, "s2", Some("does-not-exist"))
+            .await
+            .unwrap_err();
+        assert!(err_missing.to_string().contains("基线分支不存在"));
+
+        tokio::fs::remove_dir_all(&root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn list_workspace_branches_orders_default_current_and_regular_before_agenta() {
+        use agenta_protocol::{Workspace, WorkspaceKind};
+        use chrono::Utc;
+
+        let root = std::env::temp_dir().join(format!("agenta-node-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            assert!(tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap()
+                .status
+                .success());
+        }
+        tokio::fs::write(repo.join("README.md"), "hello\n")
+            .await
+            .unwrap();
+        git_ok(&repo, &["add", "."]).await.unwrap();
+        git_ok(&repo, &["commit", "-m", "init"]).await.unwrap();
+
+        git_ok(&repo, &["branch", "agenta/temp-branch"])
+            .await
+            .unwrap();
+        git_ok(&repo, &["checkout", "-b", "feature/current"])
+            .await
+            .unwrap();
+        tokio::fs::write(repo.join("feat.txt"), "1\n")
+            .await
+            .unwrap();
+        git_ok(&repo, &["add", "."]).await.unwrap();
+        git_ok(&repo, &["commit", "-m", "feat"]).await.unwrap();
+
+        let workspace = Workspace {
+            id: "workspace".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            kind: WorkspaceKind::Repo,
+            git_remote: None,
+            default_branch: Some("main".to_string()),
+            default_group_id: None,
+            created_at: Utc::now(),
+        };
+
+        let listed = list_workspace_branches(&workspace).await.unwrap();
+        assert_eq!(listed.default_branch.as_deref(), Some("main"));
+        assert_eq!(listed.current.as_deref(), Some("feature/current"));
+        assert_eq!(listed.branches[0], "main");
+        assert_eq!(listed.branches[1], "feature/current");
+        assert_eq!(listed.branches.last().map(String::as_str), Some("agenta/temp-branch"));
 
         tokio::fs::remove_dir_all(&root).await.ok();
     }

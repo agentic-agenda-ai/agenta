@@ -2,6 +2,7 @@ use super::*;
 use agenta_core::Store;
 use agenta_node::WorktreeManager;
 use agenta_runtime::RuntimeManager;
+use std::path::PathBuf;
 use tokio::sync::{broadcast, mpsc};
 
 mod always_on;
@@ -1887,6 +1888,171 @@ async fn turn_completed_sets_unread_and_mark_read_clears_without_touching_update
     let after_read = state.store.get_session(&session.id).await.unwrap().unwrap();
     assert!(!after_read.unread);
     assert_eq!(after_read.updated_at, after_turn.updated_at);
+
+    cleanup(state).await;
+}
+
+async fn init_test_git_workspace(state: &AppState, name: &str) -> (Workspace, PathBuf) {
+    let repo = state.home.join(name);
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let run_git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "main\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+    run_git(&["checkout", "-b", "feature/release"]);
+    std::fs::write(repo.join("release.txt"), "release-only\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "release"]);
+    run_git(&["checkout", "main"]);
+
+    let workspace: Workspace = serde_json::from_value(
+        dispatch(
+            state,
+            "workspace.add",
+            Some(json!({ "path": repo.to_string_lossy() })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    (workspace, repo)
+}
+
+#[tokio::test]
+async fn todo_session_can_opt_into_local_checkout_without_worktree_or_cleanup_risk() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let (workspace, repo) = init_test_git_workspace(&state, "repo-local").await;
+    let mut todo = Todo::new("Local Todo");
+    todo.workspace_ids = vec![workspace.id.clone()];
+    todo.group_id = Some(group.id.clone());
+    todo.assignee_agent_id = Some(group.lead_agent_id.clone());
+    state.store.save_todo(&todo).await.unwrap();
+
+    let session = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": group.lead_agent_id,
+            "groupId": group.id,
+            "workspaceId": workspace.id,
+            "checkoutMode": "local",
+            "initialPrompt": "edit directly",
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        session.worktree_path.as_deref(),
+        Some(workspace.path.as_str())
+    );
+    assert!(session.branch.is_none());
+    assert!(session.base_branch.is_none());
+
+    // Local checkout must never treat the main workspace as an agenta worktree.
+    assert!(!cleanup_session_worktree(&state, &session).await.unwrap());
+    assert!(repo.exists());
+
+    let diff: SessionDiff = serde_json::from_value(
+        dispatch(&state, "session.diff", Some(json!({ "sessionId": session.id })))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(diff.branch.as_deref(), Some("main"));
+
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn todo_session_can_branch_worktree_from_custom_base_branch_and_list_workspace_branches() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let (workspace, _repo) = init_test_git_workspace(&state, "repo-custom-base").await;
+
+    let branches: WorkspaceBranchesResult = serde_json::from_value(
+        dispatch(
+            &state,
+            "workspace.branches",
+            Some(json!({ "workspaceId": workspace.id })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(branches.default_branch.as_deref(), Some("main"));
+    assert_eq!(branches.current.as_deref(), Some("main"));
+    assert!(branches.branches.contains(&"feature/release".to_string()));
+
+    let mut todo = Todo::new("Custom base Todo");
+    todo.workspace_ids = vec![workspace.id.clone()];
+    todo.group_id = Some(group.id.clone());
+    todo.assignee_agent_id = Some(group.lead_agent_id.clone());
+    state.store.save_todo(&todo).await.unwrap();
+
+    let session = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": group.lead_agent_id,
+            "groupId": group.id,
+            "workspaceId": workspace.id,
+            "checkoutMode": "worktree",
+            "baseBranch": "feature/release",
+            "initialPrompt": "work on release base",
+        }),
+    )
+    .await
+    .unwrap();
+
+    let wt_path = PathBuf::from(session.worktree_path.as_deref().unwrap());
+    assert!(wt_path.join("release.txt").exists());
+    assert!(session.branch.as_deref().unwrap().starts_with("agenta/"));
+    assert_eq!(session.base_branch.as_deref(), Some("feature/release"));
+
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn standalone_session_can_opt_into_worktree_checkout() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let (workspace, _repo) = init_test_git_workspace(&state, "repo-standalone-wt").await;
+
+    let session = launch(
+        &state,
+        json!({
+            "agentId": group.lead_agent_id,
+            "groupId": group.id,
+            "workspaceId": workspace.id,
+            "checkoutMode": "worktree",
+            "baseBranch": "feature/release",
+            "initialPrompt": "isolated standalone chat",
+        }),
+    )
+    .await
+    .unwrap();
+
+    let wt_path = PathBuf::from(session.worktree_path.as_deref().unwrap());
+    assert_ne!(wt_path, PathBuf::from(&workspace.path));
+    assert!(wt_path.join("release.txt").exists());
+    assert!(session.branch.as_deref().unwrap().starts_with("agenta/"));
+    assert_eq!(session.base_branch.as_deref(), Some("feature/release"));
 
     cleanup(state).await;
 }

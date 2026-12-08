@@ -45,6 +45,7 @@ import { PendingQuestionBanner } from "./ConversationInteraction";
 import { ConversationOverview } from "./ConversationOverview";
 import { sessionTurnActive } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput } from "./TodoConversation";
+import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { DraftHero } from "./chat/DraftHero";
 import { Avatar, EmptyState, Modal } from "./ui";
@@ -147,6 +148,7 @@ export function TodoDetail({
   const [deletedSessionIds, setDeletedSessionIds] = useState<string[]>([]);
   const [draftAgents, setDraftAgents] = useState<Record<string, string>>({});
   const [draftTargets, setDraftTargets] = useState<Record<string, { runtime?: RuntimeKind; modelId?: string }>>({});
+  const [draftCheckouts, setDraftCheckouts] = useState<Record<string, DraftCheckoutChoice>>({});
   const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [evidence, setEvidence] = useState<EvidenceLocation>();
   const [transcriptError, setTranscriptError] = useState<string>();
@@ -334,6 +336,7 @@ export function TodoDetail({
     [draftTargetSlot],
   );
   const heroRuntime = draftTargets[draftTargetSlot]?.runtime ?? draftAgent?.runtime;
+  const activeDraftCheckout = draftCheckouts[draftTargetSlot] ?? { mode: "worktree" as const };
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
   const activeWorkspaceId = displayedSession ? displayedSession.workspaceId ?? undefined : workspaces[0]?.id;
@@ -410,6 +413,7 @@ export function TodoDetail({
   const resetForSelection = useEffectEvent(() => {
     setDraftAgents({});
     setDraftTargets({});
+    setDraftCheckouts({});
     setHistorySessionId(null);
     setEvidence(undefined);
     setTab(openingTab(todo, nextStep, selectedSessionId));
@@ -533,16 +537,28 @@ export function TodoDetail({
   async function startTodo() {
     if (!canStart || startBlock || !draftAgent || creating || sending || actionInFlight || updatingTodo.current || !online) return;
     const submittingDraftId = activeDraftId;
+    const repoCheckout = activeWorkspace?.kind === "repo" && !temporaryWorkspace ? activeDraftCheckout : undefined;
     setCreating(true);
     try {
       const session = await rpc<Session>("session.create", {
         todoId: todo.id,
         agentId: draftAgentChoice || todo.assigneeAgentId || undefined,
         temporaryWorkspace,
+        ...(repoCheckout && repoCheckout.mode !== "worktree" ? { checkoutMode: repoCheckout.mode } : {}),
+        ...(repoCheckout && repoCheckout.mode === "worktree" && repoCheckout.baseBranch
+          ? { baseBranch: repoCheckout.baseBranch }
+          : {}),
       });
       if (mounted.current) {
         setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== session.id), session]);
-        if (submittingDraftId) sessionTabs.promoteDraft(submittingDraftId, session.id);
+        if (submittingDraftId) {
+          sessionTabs.promoteDraft(submittingDraftId, session.id);
+          setDraftCheckouts((prev) => {
+            if (!(submittingDraftId in prev)) return prev;
+            const { [submittingDraftId]: _, ...rest } = prev;
+            return rest;
+          });
+        }
         showCurrentConversation(session.id, true);
       }
       toast(t("会话已创建"), "success");
@@ -581,12 +597,19 @@ export function TodoDetail({
           modelOverride: input.modelOverride,
           effortOverride: input.effortOverride,
           acpOptions: input.acpOptions,
+          ...(input.checkoutMode ? { checkoutMode: input.checkoutMode } : {}),
+          ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
         });
         if (mounted.current) {
           setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== created.id), created]);
           if (submittingDraftId) {
             sessionTabs.promoteDraft(submittingDraftId, created.id);
             setDraftAgents((prev) => {
+              if (!(submittingDraftId in prev)) return prev;
+              const { [submittingDraftId]: _, ...rest } = prev;
+              return rest;
+            });
+            setDraftCheckouts((prev) => {
               if (!(submittingDraftId in prev)) return prev;
               const { [submittingDraftId]: _, ...rest } = prev;
               return rest;
@@ -1408,68 +1431,80 @@ export function TodoDetail({
                   {t("重试")}
                 </button>
               </div>
-            ) : diff ? (
-              <>
-                <div className="card">
-                  <h3>{t("工作区")}</h3>
-                  <div className="kv">
-                    <span className="k">{t("分支")}</span>
-                    <span>{diff.branch ?? "—"}</span>
-                    <span className="k">{t("基线")}</span>
-                    <span>{diff.baseBranch ?? "—"}</span>
-                    <span className="k">{t("远端")}</span>
-                    <span title={diff.remote ?? undefined}>
-                      {diff.remote
-                        ? `${diff.github ? "GitHub" : t("其他远端")} · ${diff.ghAvailable ? t("gh 已安装") : t("gh 未安装")}`
-                        : t("本地仓库")}
-                    </span>
-                    <span className="k">{t("状态")}</span>
-                    <span>
-                      {diff.aheadCommits > 0
-                        ? t("领先基线 {0} 个提交", diff.aheadCommits)
-                        : t("与基线一致")}
-                      {diff.clean ? "" : t("，有未提交变更")}
-                    </span>
+            ) : diff ? (() => {
+              const isManagedWorktree =
+                displayedSession?.branch !== null &&
+                Boolean((displayedSession?.branch ?? diff.branch)?.startsWith("agenta/"));
+              return (
+                <>
+                  <div className="card">
+                    <h3>{t("工作区")}</h3>
+                    <div className="kv">
+                      <span className="k">{t("分支")}</span>
+                      <span>
+                        {isManagedWorktree
+                          ? (diff.branch ?? "—")
+                          : (diff.branch ? t("{0}（本地目录）", diff.branch) : t("本地目录"))}
+                      </span>
+                      <span className="k">{t("基线")}</span>
+                      <span>{diff.baseBranch ?? "—"}</span>
+                      <span className="k">{t("远端")}</span>
+                      <span title={diff.remote ?? undefined}>
+                        {diff.remote
+                          ? `${diff.github ? "GitHub" : t("其他远端")} · ${diff.ghAvailable ? t("gh 已安装") : t("gh 未安装")}`
+                          : t("本地仓库")}
+                      </span>
+                      <span className="k">{t("状态")}</span>
+                      <span>
+                        {diff.aheadCommits > 0
+                          ? t("领先基线 {0} 个提交", diff.aheadCommits)
+                          : t("与基线一致")}
+                        {diff.clean ? "" : t("，有未提交变更")}
+                      </span>
+                    </div>
+                    <div className="step-sub" title={diff.path} style={{ marginTop: 8 }}>
+                      {diff.path}
+                    </div>
                   </div>
-                  <div className="step-sub" title={diff.path} style={{ marginTop: 8 }}>
-                    {diff.path}
+                  {worktreeError && !confirmMerge ? <p className="todo-inline-error" role="alert">{worktreeError}</p> : null}
+                  {!isManagedWorktree ? (
+                    <p className="todo-action-hint">{t("当前会话直接在本地主目录中修改，无需合并或清理 worktree。")}</p>
+                  ) : null}
+                  {!readOnly && isManagedWorktree && (changesBusy || !online) ? (
+                    <p id="todo-worktree-hint" className="todo-action-hint">
+                      {t(!online ? "连接恢复后可用" : finishing || cleaning ? "处理中…" : "当前回合结束后可用")}
+                    </p>
+                  ) : null}
+                  <div className="todo-workflow-actions">
+                    {!readOnly && isManagedWorktree ? (
+                      <button type="button" className="primary-button" disabled={!diff.hasChanges || !canChangeWorktree}
+                        aria-describedby={changesBusy || !online ? "todo-worktree-hint" : undefined}
+                        onClick={() => {
+                          setWorktreeError(undefined);
+                          setConfirmMerge(diff.github ? "remote" : "local");
+                        }}>
+                        {finishing ? t("处理中…") : diff.github ? t(diff.ghAvailable ? "创建 PR" : "推送分支")
+                          : t("合并到 {0}", diff.baseBranch ?? "主分支")}
+                      </button>
+                    ) : null}
+                    {!readOnly && isManagedWorktree && diff.github && (
+                      <button type="button" className="ghost-button" disabled={!diff.hasChanges || !canChangeWorktree}
+                        onClick={() => { setWorktreeError(undefined); setConfirmMerge("local"); }}>
+                        {t("仅本地合并到 {0}", diff.baseBranch ?? t("主分支"))}
+                      </button>
+                    )}
+                    <button type="button" className="ghost-button" disabled={!online || finishing || cleaning}
+                      onClick={() => setDiffNonce((value) => value + 1)}>{t("刷新")}</button>
+                    {!readOnly && isManagedWorktree ? (
+                      <button type="button" className="ghost-button" disabled={diff.hasChanges || !canChangeWorktree}
+                        title={diff.hasChanges ? t("先合并或清空改动，避免丢失工作") : t("删除 worktree 和已合并的 agenta 分支")}
+                        aria-describedby={changesBusy || !online ? "todo-worktree-hint" : undefined}
+                        onClick={() => void cleanup()}>{t(cleaning ? "清理中…" : "清理 worktree")}</button>
+                    ) : null}
                   </div>
-                </div>
-                {worktreeError && !confirmMerge ? <p className="todo-inline-error" role="alert">{worktreeError}</p> : null}
-                {!readOnly && (changesBusy || !online) ? (
-                  <p id="todo-worktree-hint" className="todo-action-hint">
-                    {t(!online ? "连接恢复后可用" : finishing || cleaning ? "处理中…" : "当前回合结束后可用")}
-                  </p>
-                ) : null}
-                <div className="todo-workflow-actions">
-                  {!readOnly ? (
-                    <button type="button" className="primary-button" disabled={!diff.hasChanges || !canChangeWorktree}
-                      aria-describedby={changesBusy || !online ? "todo-worktree-hint" : undefined}
-                      onClick={() => {
-                        setWorktreeError(undefined);
-                        setConfirmMerge(diff.github ? "remote" : "local");
-                      }}>
-                      {finishing ? t("处理中…") : diff.github ? t(diff.ghAvailable ? "创建 PR" : "推送分支")
-                        : t("合并到 {0}", diff.baseBranch ?? "主分支")}
-                    </button>
-                  ) : null}
-                  {!readOnly && diff.github && (
-                    <button type="button" className="ghost-button" disabled={!diff.hasChanges || !canChangeWorktree}
-                      onClick={() => { setWorktreeError(undefined); setConfirmMerge("local"); }}>
-                      {t("仅本地合并到 {0}", diff.baseBranch ?? t("主分支"))}
-                    </button>
-                  )}
-                  <button type="button" className="ghost-button" disabled={!online || finishing || cleaning}
-                    onClick={() => setDiffNonce((value) => value + 1)}>{t("刷新")}</button>
-                  {!readOnly ? (
-                    <button type="button" className="ghost-button" disabled={diff.hasChanges || !canChangeWorktree}
-                      title={diff.hasChanges ? t("先合并或清空改动，避免丢失工作") : t("删除 worktree 和已合并的 agenta 分支")}
-                      aria-describedby={changesBusy || !online ? "todo-worktree-hint" : undefined}
-                      onClick={() => void cleanup()}>{t(cleaning ? "清理中…" : "清理 worktree")}</button>
-                  ) : null}
-                </div>
-              </>
-            ) : null}
+                </>
+              );
+            })() : null}
           </>
         ) : null}
         {tab === "sessions" && !readOnly ? (
@@ -1489,8 +1524,14 @@ export function TodoDetail({
             focusOnMount={messageTarget?.sessionId !== displayedSessionId || messageTarget?.seq === undefined}
             onSend={send} submitBlock={startBlock} todoId={todo.id} groupId={todo.groupId ?? undefined}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
-            workspaceIsGit={activeWorkspace?.kind === "repo"}
+            workspaceIsGit={activeWorkspace?.kind === "repo" && (Boolean(displayedSession) || !temporaryWorkspace)}
             workspaceName={activeWorkspace?.name}
+            workspaceDefaultBranch={activeWorkspace?.defaultBranch}
+            defaultCheckoutMode="worktree"
+            checkoutChoice={activeDraftCheckout}
+            onCheckoutChoiceChange={(next) =>
+              setDraftCheckouts((prev) => ({ ...prev, [draftTargetSlot]: next }))
+            }
             reviewWorkspaceId={activeWorkspaceId}
             onOpenChanges={openChanges}
             bannerSlot={

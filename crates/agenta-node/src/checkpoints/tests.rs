@@ -215,6 +215,7 @@ async fn file_rewind_prepares_a_new_worktree_from_the_exact_start() -> Result<()
         workspace_id: Some(workspace.id.clone()),
         worktree_path: Some(info.path),
         branch: info.branch,
+        base_branch: info.base_branch,
         runtime: RuntimeKind::Fake,
         model: "fake".into(),
         effort: Effort::Low,

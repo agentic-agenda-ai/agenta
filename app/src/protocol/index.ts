@@ -124,6 +124,8 @@ export type { SendMessageParams } from "./SendMessageParams";
 export type { UploadAttachment } from "./UploadAttachment";
 export type { ServerEvent } from "./ServerEvent";
 export type { Session } from "./Session";
+export type { SessionCheckoutMode } from "./SessionCheckoutMode";
+export type { WorkspaceBranchesResult } from "./WorkspaceBranchesResult";
 export type { SessionSidebar } from "./SessionSidebar";
 export type { SessionSidebarAction } from "./SessionSidebarAction";
 export type { UpdateSessionSidebarParams } from "./UpdateSessionSidebarParams";

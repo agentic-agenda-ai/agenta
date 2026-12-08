@@ -13,7 +13,7 @@ import {
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { t } from "../lib/i18n";
 import { conversationRecovery } from "../lib/conversationRecovery";
-import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, ConversationQueue, RuntimeKind, Session, SessionEvent, UploadAttachment } from "../protocol";
+import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, ConversationQueue, RuntimeKind, Session, SessionCheckoutMode, SessionEvent, UploadAttachment, WorkspaceBranchesResult } from "../protocol";
 import { addOptimisticMessage, removeOptimisticMessage, updateOptimisticMessageText } from "../lib/optimisticSend";
 import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { useApp } from "../state";
@@ -38,6 +38,7 @@ import { findPendingQuestion, shouldQueueFollowup } from "./conversation-compose
 import { ChoiceSelect } from "./ChoiceControls";
 import { ApprovalBanner } from "./chat/ApprovalBanner";
 import { ComposerBanner } from "./chat/ComposerBanner";
+import { ComposerCheckoutMenu, type DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { ComposerPermissionsMenu, iconForPermissionMode, type PermissionOptionItem } from "./chat/ComposerPermissions";
 import { ComposerSurface, composerMainSurfaceClassName } from "./chat/ComposerSurface";
 import { FastBolt } from "./chat/EffortGlyph";
@@ -382,6 +383,8 @@ export type ComposerSendInput = {
   modelOverride?: string;
   effortOverride?: string;
   acpOptions?: AcpOptionSelection[];
+  checkoutMode?: SessionCheckoutMode;
+  baseBranch?: string;
 };
 
 export type ComposerDraftPatch = {
@@ -413,6 +416,10 @@ type ConversationComposerProps = ConversationIdentityProps & {
   submitBlock?: string;
   workspaceIsGit?: boolean;
   workspaceName?: string;
+  workspaceDefaultBranch?: string | null;
+  defaultCheckoutMode?: SessionCheckoutMode;
+  checkoutChoice?: DraftCheckoutChoice;
+  onCheckoutChoiceChange?: (choice: DraftCheckoutChoice) => void;
   reviewWorkspaceId?: string;
   onUseTemporary?: () => void;
   onOpenChanges?: () => void;
@@ -428,8 +435,18 @@ export function ConversationComposer(props: ConversationComposerProps) {
 
 function SessionComposer(props: ConversationComposerProps) {
   const { session: rawSession, draftAgent, onSelectDraftAgent, onDraftTargetChange, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
-    onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, reviewWorkspaceId, onUseTemporary, onOpenChanges, bannerSlot,
+    onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, workspaceDefaultBranch, defaultCheckoutMode, checkoutChoice, onCheckoutChoiceChange, reviewWorkspaceId, onUseTemporary, onOpenChanges, bannerSlot,
     focusOnMount = true, preferAgentPreset = false, standalone = false, contextControl } = props;
+  const resolvedDefaultCheckoutMode: SessionCheckoutMode = defaultCheckoutMode ?? (standalone ? "local" : "worktree");
+  const [internalCheckout, setInternalCheckout] = useState<DraftCheckoutChoice>(() => ({ mode: resolvedDefaultCheckoutMode }));
+  useEffect(() => {
+    setInternalCheckout({ mode: resolvedDefaultCheckoutMode });
+  }, [resolvedDefaultCheckoutMode, reviewWorkspaceId]);
+  const effectiveCheckout = checkoutChoice ?? internalCheckout;
+  const updateCheckout = (next: DraftCheckoutChoice) => {
+    if (onCheckoutChoiceChange) onCheckoutChoiceChange(next);
+    else setInternalCheckout(next);
+  };
   const { rpc, refresh, bootstrap, toast } = useApp();
   const { draft, setDraft, clearDraft, ready: draftReady, error: draftError } = useConversationDraft(draftKey);
   const stash = useConversationDraft(`${draftKey}:stash`);
@@ -1410,6 +1427,12 @@ function SessionComposer(props: ConversationComposerProps) {
               : undefined),
         effortOverride: !session ? selectedEffort : undefined,
         acpOptions: acpOptions?.length ? acpOptions : undefined,
+        checkoutMode: !session && workspaceIsGit && reviewWorkspaceId && effectiveCheckout.mode !== resolvedDefaultCheckoutMode
+          ? effectiveCheckout.mode
+          : undefined,
+        baseBranch: !session && workspaceIsGit && reviewWorkspaceId && effectiveCheckout.mode === "worktree"
+          ? effectiveCheckout.baseBranch
+          : undefined,
       });
       const sentOk = typeof result === "boolean" ? result : Boolean(result?.ok);
       if (!sentOk) {
@@ -2287,13 +2310,32 @@ function SessionComposer(props: ConversationComposerProps) {
                 <span>{footerWorkspaceLabel}</span>
               </span>
             )}
-            {session?.branch ? (
+            {!session && workspaceIsGit && reviewWorkspaceId ? (
+              <ComposerCheckoutMenu
+                workspaceId={reviewWorkspaceId}
+                defaultBranch={workspaceDefaultBranch}
+                value={effectiveCheckout}
+                disabled={editingLocked || !connected}
+                loadBranches={() => rpc<WorkspaceBranchesResult>("workspace.branches", { workspaceId: reviewWorkspaceId }, { quiet: true })}
+                onChange={updateCheckout}
+              />
+            ) : session?.branch ? (
               <button type="button" className="composer-footer-pill"
                 disabled={!onOpenChanges}
-                data-tooltip={onOpenChanges ? t("查看代码变更") : session.branch}
+                data-tooltip={onOpenChanges
+                  ? (session.baseBranch ? t("查看代码变更（基于 {0}）", session.baseBranch) : t("查看代码变更"))
+                  : session.branch}
                 onClick={() => onOpenChanges?.()}>
                 <GitBranchIcon className="size-3" aria-hidden="true" />
                 <span>{session.branch}</span>
+              </button>
+            ) : session && !session.branch && workspaceIsGit && session.worktreePath ? (
+              <button type="button" className="composer-footer-pill"
+                disabled={!onOpenChanges}
+                data-tooltip={onOpenChanges ? t("查看代码变更（本地目录）") : t("本地目录")}
+                onClick={() => onOpenChanges?.()}>
+                <FolderIcon className="size-3" aria-hidden="true" />
+                <span>{t("本地目录")}</span>
               </button>
             ) : null}
             {permissionOptions.length > 1 ? (

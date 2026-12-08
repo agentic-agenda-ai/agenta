@@ -251,6 +251,7 @@ pub(crate) async fn fork_locked(
     let worktree = fork_directory(state, workspace.as_ref(), &session).await?;
     session.worktree_path = Some(worktree.path.clone());
     session.branch.clone_from(&worktree.branch);
+    session.base_branch.clone_from(&worktree.base_branch);
     if let Err(error) =
         save_history(&state.store, source, last_seq(&audit), &session, &events).await
     {
@@ -642,6 +643,7 @@ async fn fork_directory(
     Ok(WorktreeInfo {
         path: path.to_string_lossy().into_owned(),
         branch: None,
+        base_branch: None,
         is_worktree: false,
     })
 }
