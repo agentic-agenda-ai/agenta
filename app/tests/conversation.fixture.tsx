@@ -3,17 +3,21 @@ import { createRoot } from "react-dom/client";
 import StandaloneChat from "../src/components/StandaloneChat";
 import { ConversationFilesDialog } from "../src/components/ConversationFiles";
 import { ConversationArtifactWorkspace, useConversationTabs } from "../src/components/ConversationArtifacts";
+import { TooltipProvider } from "../src/components/t3-ui/tooltip";
 import { openMessage } from "../src/components/ConversationSearch";
 import { TodoConversation } from "../src/components/TodoConversation";
 import { conversationDraftKey, useConversationDraft } from "../src/lib/conversation-drafts";
 import type { Session } from "../src/protocol";
 import { AppProvider, useApp } from "../src/state";
 import "../src/styles.css";
+import "../src/theme.css";
+import "../src/styles/t3-chat.css";
 
 function MultiSessionFixture({ sessions }: { sessions: Session[] }) {
   const { eventsBySession, loadEvents } = useApp();
   const tabs = useConversationTabs(sessions[0].id);
-  const session = sessions.find((entry) => entry.id === tabs.active?.sessionId) ?? sessions[0];
+  const activeSessionId = tabs.active && tabs.active.kind !== "draft" ? tabs.active.sessionId : undefined;
+  const session = sessions.find((entry) => entry.id === activeSessionId) ?? sessions[0];
   const draft = useConversationDraft(conversationDraftKey("session", `multi:${session.id}`));
   useEffect(() => { void loadEvents(session.id).catch(() => {}); }, [session.id, loadEvents]);
 
@@ -72,4 +76,10 @@ function Fixture() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<AppProvider><Fixture /></AppProvider>);
+createRoot(document.getElementById("root")!).render(
+  <AppProvider>
+    <TooltipProvider delay={350}>
+      <Fixture />
+    </TooltipProvider>
+  </AppProvider>,
+);

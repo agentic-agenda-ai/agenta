@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { Group, Routine, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { copyTextWithFeedback } from "../lib/clipboard";
-import { dateTime, todoStatusLabel } from "../lib/format";
+import { dateTime, formatNeedsMeReason, todoStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { cadenceLabel, routinePhase, routineScopeError } from "../lib/schedule";
 import { RoutineEditor } from "./RoutineEditor";
@@ -49,7 +49,7 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
   onEdit: (reschedule?: boolean) => void;
   onOpenTodo?: (todo: Todo) => void;
 }) {
-  const { rpc, toast } = useApp();
+  const { bootstrap, rpc, toast } = useApp();
   const [busy, setBusy] = useState<RowAction | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const { routine, linkedTodo, group, workspace, phase, targetError, waitingTodo, lastError, warning, attention } = row;
@@ -134,7 +134,7 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
       </dl>
       {targetNote ? <p className="routine-row-note settings-row-meta">{targetNote}</p> : null}
       {waitingTodo ? <p className="routine-row-note settings-row-meta">
-        {waitingTodo.needsMeReason ? `${waitingTodo.needsMeReason} · ` : ""}
+        {waitingTodo.needsMeReason ? `${formatNeedsMeReason(waitingTodo.needsMeReason, bootstrap?.pendingActions, waitingTodo.id)} · ` : ""}
         {t("请先处理关联 Todo 中需要你确认的事项。")}
       </p> : null}
       {manualFollowup ? <p className="routine-row-note settings-row-meta">

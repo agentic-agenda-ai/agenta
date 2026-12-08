@@ -363,3 +363,94 @@ async fn personal_projects_keep_legacy_launch_without_a_workspace() {
     assert!(cwd.starts_with(state.worktrees.root().join("scratch")));
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn personal_project_default_agent_assigns_todos_and_launches_without_group() {
+    let state = fixture().await;
+    let directory = workspace(&state, "solo-repo").await;
+    let (group, _) = team(&state, "Team", vec![directory.id.clone()]).await;
+    let solo = service::default_agent(RuntimeKind::Fake, "solo-model", Effort::Medium, "Solo");
+    state.store.save_agent(&solo).await.unwrap();
+
+    // Reject simultaneous group + agent default
+    assert!(dispatch(
+        &state,
+        "project.create",
+        Some(json!({
+            "name": "Conflict",
+            "workspaceId": directory.id,
+            "defaultGroupId": group.id,
+            "defaultAgentId": solo.id,
+        })),
+    )
+    .await
+    .is_err());
+
+    let project: Project = call(
+        &state,
+        "project.create",
+        json!({
+            "name": "Solo Project",
+            "workspaceId": directory.id,
+            "defaultAgentId": solo.id,
+        }),
+    )
+    .await;
+    assert_eq!(project.default_agent_id.as_ref(), Some(&solo.id));
+    assert!(project.default_group_id.is_none());
+
+    let ready: Todo = call(
+        &state,
+        "todo.create",
+        json!({"title": "Solo ready", "projectId": project.id}),
+    )
+    .await;
+    assert!(ready.group_id.is_none());
+    assert_eq!(ready.assignee_agent_id.as_ref(), Some(&solo.id));
+
+    let recorded: Todo = call(
+        &state,
+        "todo.create",
+        json!({"title": "Solo unscheduled", "projectId": project.id, "status": "unscheduled"}),
+    )
+    .await;
+    assert!(recorded.group_id.is_none());
+    assert!(recorded.assignee_agent_id.is_none());
+
+    for todo in [&ready, &recorded] {
+        let session = launch(&state, json!({"todoId": todo.id})).await.unwrap();
+        assert!(session.group_id.is_none());
+        assert_eq!(session.agent_id, solo.id);
+        assert_eq!(session.worktree_path.as_ref(), Some(&directory.path));
+    }
+
+    // Switching to defaultGroupId clears defaultAgentId and vice versa
+    let switched_group: Project = call(
+        &state,
+        "project.update",
+        json!({"id": project.id, "defaultGroupId": group.id}),
+    )
+    .await;
+    assert_eq!(switched_group.default_group_id.as_ref(), Some(&group.id));
+    assert!(switched_group.default_agent_id.is_none());
+
+    let switched_agent: Project = call(
+        &state,
+        "project.update",
+        json!({"id": project.id, "defaultAgentId": solo.id}),
+    )
+    .await;
+    assert_eq!(switched_agent.default_agent_id.as_ref(), Some(&solo.id));
+    assert!(switched_agent.default_group_id.is_none());
+
+    let cleared: Project = call(
+        &state,
+        "project.update",
+        json!({"id": project.id, "defaultAgentId": null}),
+    )
+    .await;
+    assert!(cleared.default_agent_id.is_none());
+    assert!(cleared.default_group_id.is_none());
+
+    cleanup(state).await;
+}

@@ -1,7 +1,10 @@
+import { ArrowUpIcon, Clock3Icon, PencilIcon, PlayIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import type { ConversationQueue, Session } from "../protocol";
 import { useApp } from "../state";
+import { ComposerBanner } from "./chat/ComposerBanner";
+import { Button } from "./t3-ui/button";
 import "./ConversationFeatures.css";
 
 export function useConversationQueue(sessionId: string | undefined, online: boolean) {
@@ -23,12 +26,17 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
 
   useEffect(() => {
     if (!sessionId || !online) return;
-    const load = () => { void request("session.queue").catch(() => {}); };
+    const load = () => {
+      void request("session.queue").catch(() => {});
+    };
     const dispose = onEvent((event) => {
       if (event.type === "conversationQueueChanged" && event.sessionId === sessionId) load();
     });
     load();
-    return () => { revision.current += 1; dispose(); };
+    return () => {
+      revision.current += 1;
+      dispose();
+    };
   }, [sessionId, online, onEvent, rpc]);
 
   return {
@@ -37,7 +45,12 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
   };
 }
 
-export function ConversationQueuePanel({ session, queue, request, online }: {
+export function ConversationQueuePanel({
+  session,
+  queue,
+  request,
+  online,
+}: {
   session: Session;
   queue: ConversationQueue;
   request: (method: string, values?: Record<string, unknown>) => Promise<ConversationQueue | undefined>;
@@ -46,8 +59,9 @@ export function ConversationQueuePanel({ session, queue, request, online }: {
   const [editing, setEditing] = useState<{ id: string; text: string }>();
   const [saving, setSaving] = useState(false);
   const busy = ["starting", "running", "waiting_approval"].includes(session.status);
-  const canSendNow = !session.pendingApproval && (!busy ||
-    session.runtime === "codex" && session.status === "running" && Boolean(session.turnId));
+  const canSendNow =
+    !session.pendingApproval &&
+    (!busy || (session.runtime === "codex" && session.status === "running" && Boolean(session.turnId)));
 
   async function apply(method: string, params?: Record<string, unknown>) {
     setSaving(true);
@@ -62,60 +76,148 @@ export function ConversationQueuePanel({ session, queue, request, online }: {
   }
 
   if (!queue.messages.length) return null;
+
   return (
-    <section className="conversation-queue" aria-label={t("消息队列")}>
-      <header>
-        <span className="conversation-queue-title">{t("消息队列")} <small>{queue.messages.length}</small></span>
-        {queue.paused ? (
-          <button type="button" className="ghost-button" disabled={!online || saving || Boolean(queue.sendingId)}
-            onClick={() => void apply("session.queueResume")}>{t("恢复队列")}</button>
-        ) : <small>{t("当前回合结束后依次发送")}</small>}
-      </header>
-      {queue.error ? <p className="conversation-queue-error" role="status">{t(queue.error)}</p> : null}
-      <ul>
-        {queue.messages.map((entry) => {
-          const sending = entry.id === queue.sendingId;
-          return (
-            <li key={entry.id}>
-              {editing?.id === entry.id ? (
-                <div className="conversation-queue-edit">
-                  <textarea className="textarea" aria-label={t("编辑排队消息")} autoFocus rows={3} value={editing.text}
-                    onChange={(event) => setEditing({ id: entry.id, text: event.target.value })}
-                    onKeyDown={(event) => {
-                      if (event.key === "Escape" && !event.nativeEvent.isComposing) setEditing(undefined);
-                    }} />
-                  <span className="dim">{entry.attachmentNames.join(" · ")}</span>
-                  <div className="conversation-feature-actions">
-                    <button type="button" className="ghost-button" onClick={() => setEditing(undefined)}>{t("取消")}</button>
-                    <button type="button" className="primary-button"
-                      disabled={!online || saving || sending || (!editing.text.trim() && !entry.attachmentNames.length)}
-                      onClick={() => void apply("session.queueEdit", { id: entry.id, text: editing.text })}>{t("保存")}</button>
-                  </div>
-                </div>
-              ) : (
-                <div className="conversation-queue-row">
-                  <span className="conversation-queue-preview" title={entry.text}>
-                    {entry.text || entry.attachmentNames.join(" · ")}
-                    {entry.text && entry.attachmentNames.length ? <small> · {entry.attachmentNames.join(" · ")}</small> : null}
-                  </span>
-                  {sending ? <small>{t("发送中")}</small> : (
-                    <div className="conversation-feature-actions">
-                      {canSendNow ? (
-                        <button type="button" className="ghost-button" disabled={!online || saving || Boolean(queue.sendingId)}
-                          onClick={() => void apply("session.queueSendNow", { id: entry.id })}>{t("立即发送")}</button>
-                      ) : null}
-                      <button type="button" className="ghost-button" disabled={!online || saving}
-                        onClick={() => setEditing({ id: entry.id, text: entry.text })}>{t("编辑")}</button>
-                      <button type="button" className="ghost-button" disabled={!online || saving}
-                        onClick={() => void apply("session.queueRemove", { id: entry.id })}>{t("移除")}</button>
+    <ComposerBanner.Attachment>
+      <ComposerBanner.Root
+        density="comfortable"
+        className="conversation-queue"
+        role="region"
+        aria-label={t("消息队列")}
+      >
+        <ComposerBanner.Row>
+          <ComposerBanner.Icon>
+            <Clock3Icon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+          </ComposerBanner.Icon>
+          <ComposerBanner.Content>
+            <span className="conversation-queue-title text-xs font-medium text-foreground">
+              {t("消息队列")} <small className="text-muted-foreground tabular-nums">{queue.messages.length}</small>
+            </span>
+            {!queue.paused ? (
+              <small className="text-xs text-muted-foreground">{t("当前回合结束后依次发送")}</small>
+            ) : null}
+          </ComposerBanner.Content>
+          {queue.paused ? (
+            <ComposerBanner.Actions>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={!online || saving || Boolean(queue.sendingId)}
+                onClick={() => void apply("session.queueResume")}
+              >
+                <PlayIcon className="size-3" />
+                <span>{t("恢复队列")}</span>
+              </Button>
+            </ComposerBanner.Actions>
+          ) : null}
+        </ComposerBanner.Row>
+        {queue.error ? (
+          <p className="conversation-queue-error mt-1 ps-7 text-xs text-error-foreground" role="status">
+            {t(queue.error)}
+          </p>
+        ) : null}
+        <ul className="mt-1.5 space-y-1 ps-7">
+          {queue.messages.map((entry) => {
+            const sending = entry.id === queue.sendingId;
+            return (
+              <li key={entry.id}>
+                {editing?.id === entry.id ? (
+                  <div className="conversation-queue-edit space-y-2 rounded-lg border border-border bg-background/70 p-2">
+                    <textarea
+                      className="textarea w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none focus:border-ring"
+                      aria-label={t("编辑排队消息")}
+                      autoFocus
+                      rows={3}
+                      value={editing.text}
+                      onChange={(event) => setEditing({ id: entry.id, text: event.target.value })}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                          setEditing(undefined);
+                        }
+                      }}
+                    />
+                    {entry.attachmentNames.length ? (
+                      <span className="dim block text-xs text-muted-foreground">
+                        {entry.attachmentNames.join(" · ")}
+                      </span>
+                    ) : null}
+                    <div className="conversation-feature-actions flex justify-end gap-1.5">
+                      <Button size="xs" variant="ghost" onClick={() => setEditing(undefined)}>
+                        {t("取消")}
+                      </Button>
+                      <Button
+                        size="xs"
+                        className="primary-button"
+                        disabled={
+                          !online ||
+                          saving ||
+                          sending ||
+                          (!editing.text.trim() && !entry.attachmentNames.length)
+                        }
+                        onClick={() =>
+                          void apply("session.queueEdit", { id: entry.id, text: editing.text })
+                        }
+                      >
+                        {t("保存")}
+                      </Button>
                     </div>
-                  )}
-                </div>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-    </section>
+                  </div>
+                ) : (
+                  <div className="conversation-queue-row flex items-center justify-between gap-2 rounded-md px-1.5 py-1 hover:bg-accent/50">
+                    <span
+                      className="conversation-queue-preview min-w-0 flex-1 truncate text-xs text-foreground"
+                      title={entry.text}
+                    >
+                      {entry.text || entry.attachmentNames.join(" · ")}
+                      {entry.text && entry.attachmentNames.length ? (
+                        <small className="text-muted-foreground">
+                          {" "}
+                          · {entry.attachmentNames.join(" · ")}
+                        </small>
+                      ) : null}
+                    </span>
+                    {sending ? (
+                      <small className="text-xs text-muted-foreground">{t("发送中")}</small>
+                    ) : (
+                      <div className="conversation-feature-actions flex shrink-0 items-center gap-1">
+                        {canSendNow ? (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={!online || saving || Boolean(queue.sendingId)}
+                            onClick={() => void apply("session.queueSendNow", { id: entry.id })}
+                          >
+                            <ArrowUpIcon className="size-3" />
+                            <span>{t("立即发送")}</span>
+                          </Button>
+                        ) : null}
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={!online || saving}
+                          onClick={() => setEditing({ id: entry.id, text: entry.text })}
+                        >
+                          <PencilIcon className="size-3" />
+                          <span>{t("编辑")}</span>
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost-destructive"
+                          disabled={!online || saving}
+                          onClick={() => void apply("session.queueRemove", { id: entry.id })}
+                        >
+                          <XIcon className="size-3" />
+                          <span>{t("移除")}</span>
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </ComposerBanner.Root>
+    </ComposerBanner.Attachment>
   );
 }

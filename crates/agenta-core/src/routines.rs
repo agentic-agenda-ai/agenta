@@ -217,6 +217,43 @@ pub async fn delete(store: &Store, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn clear_group(store: &Store, group_id: &str) -> Result<()> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM routines")
+        .fetch_all(&mut *tx)
+        .await?;
+    for row in rows {
+        let mut routine: Routine = serde_json::from_str(&row)?;
+        if routine.group_id.as_deref() == Some(group_id) {
+            routine.group_id = None;
+            put(&mut tx, &routine).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn delete_for_todo(store: &Store, todo_id: &str) -> Result<Vec<String>> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM routines")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut deleted = Vec::new();
+    for row in rows {
+        let routine: Routine = serde_json::from_str(&row)?;
+        if routine.todo_id.as_deref() == Some(todo_id) {
+            cancel_pending(&mut tx, &routine.id).await?;
+            sqlx::query("DELETE FROM routines WHERE id=?")
+                .bind(&routine.id)
+                .execute(&mut *tx)
+                .await?;
+            deleted.push(routine.id);
+        }
+    }
+    tx.commit().await?;
+    Ok(deleted)
+}
+
 /// An Agent may only schedule a follow-up for its own Todo, and only one at a
 /// time: calling again replaces the pending one instead of stacking timers.
 pub async fn save_followup(

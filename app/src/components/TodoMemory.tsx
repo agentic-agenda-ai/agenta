@@ -1,13 +1,13 @@
 import { useRef, useState } from "react";
-import type { Memory, Session, Todo } from "../protocol";
+import type { Memory, MemoryScope, Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
 
 /**
- * Conclusions that outlive a single conversation. The Agent writes these
- * through its MCP tools; a person can correct or remove them here.
+ * Conclusions that outlive a single conversation across Todo, Agent, and Group scopes.
+ * The Agent writes these through its MCP tools; a person can inspect, add, or remove all three layers here.
  */
 export function TodoMemory({ todo, onOpenSession }: {
   todo: Todo;
@@ -18,6 +18,8 @@ export function TodoMemory({ todo, onOpenSession }: {
   const changing = useRef(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
+  const [targetScope, setTargetScope] = useState<MemoryScope>("todo");
+
   const memories = (bootstrap?.memories ?? []).filter(
     (memory) => memory.scope === "todo" && memory.scopeId === todo.id,
   );
@@ -27,6 +29,30 @@ export function TodoMemory({ todo, onOpenSession }: {
         (memory) => memory.scope === "group" && memory.scopeId === group.id,
       )
     : [];
+  const latestSession = (bootstrap?.sessions ?? [])
+    .filter((session) => session.todoId === todo.id && session.status !== "archived")
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  const projectDefaultAgentId = todo.projectId
+    ? bootstrap?.projects?.find((project) => project.id === todo.projectId)?.defaultAgentId
+    : undefined;
+  const effectiveAgentId =
+    latestSession?.agentId ??
+    todo.assigneeAgentId ??
+    group?.leadAgentId ??
+    projectDefaultAgentId ??
+    bootstrap?.settings.defaultAgentId;
+  const agent = effectiveAgentId
+    ? bootstrap?.agents.find((entry) => entry.id === effectiveAgentId)
+    : undefined;
+  const agentMemories = agent
+    ? (bootstrap?.memories ?? []).filter(
+        (memory) => memory.scope === "agent" && memory.scopeId === agent.id,
+      )
+    : [];
+
+  const activeScope: MemoryScope =
+    targetScope === "group" && !group ? "todo" :
+    targetScope === "agent" && !agent ? "todo" : targetScope;
   const closed = todo.status === "done" || todo.status === "archived";
   const offline = connection !== "online";
 
@@ -36,11 +62,13 @@ export function TodoMemory({ todo, onOpenSession }: {
 
   async function add() {
     if (!content || tooLong || !ready || changing.current || closed || offline) return;
+    const scopeId = activeScope === "agent" ? agent?.id : activeScope === "group" ? group?.id : todo.id;
+    if (!scopeId) return;
     changing.current = true;
     setBusy(true);
     setFailure(undefined);
     try {
-      await rpc("memory.add", { scope: "todo", scopeId: todo.id, content });
+      await rpc("memory.add", { scope: activeScope, scopeId, content });
       clearDraft(draft);
       toast(t("已记下"), "success");
     } catch (error) {
@@ -97,44 +125,118 @@ export function TodoMemory({ todo, onOpenSession }: {
     <section aria-label={t("记忆")}>
       <div className="settings-section-heading">
         <h2 className="settings-section-title">{t("记忆")}</h2>
-        <span className="settings-row-meta">{t("跨会话保留的结论")}</span>
+        <span className="settings-row-meta">{t("三层作用域：本 Todo · Agent 个人 · 小组共享")}</span>
       </div>
       {!closed ? (
-        <form className="memory-composer" onSubmit={(event) => { event.preventDefault(); void add(); }}>
-          <textarea
-            aria-label={t("记一条结论")}
-            value={draft.text}
-            rows={2}
-            aria-invalid={tooLong}
-            aria-describedby={tooLong ? "todo-memory-length" : undefined}
-            placeholder={t("记一条结论，例如「CI 只在 Linux 上失败，因为路径大小写」")}
-            onChange={(event) => setDraft({ text: event.target.value })}
-          />
-          <button type="submit" className="primary-button" disabled={busy || !ready || offline || !content || tooLong}
-            title={offline ? t("连接恢复后可用") : undefined}>
-            {t(busy ? "处理中…" : "记下")}
-          </button>
-        </form>
+        <>
+          <div className="memory-scope-tabs" role="group" aria-label={t("写入层级")}>
+            <span className="settings-row-meta">{t("保存到")}</span>
+            <button
+              type="button"
+              className={`choice-pill${activeScope === "todo" ? " active" : ""}`}
+              aria-pressed={activeScope === "todo"}
+              onClick={() => setTargetScope("todo")}
+            >
+              {t("本 Todo")}
+            </button>
+            {agent ? (
+              <button
+                type="button"
+                className={`choice-pill${activeScope === "agent" ? " active" : ""}`}
+                aria-pressed={activeScope === "agent"}
+                onClick={() => setTargetScope("agent")}
+              >
+                {t("Agent 个人 · {0}", agent.name)}
+              </button>
+            ) : null}
+            {group ? (
+              <button
+                type="button"
+                className={`choice-pill${activeScope === "group" ? " active" : ""}`}
+                aria-pressed={activeScope === "group"}
+                onClick={() => setTargetScope("group")}
+              >
+                {t("小组共享 · {0}", group.name)}
+              </button>
+            ) : null}
+          </div>
+          <form className="memory-composer" onSubmit={(event) => { event.preventDefault(); void add(); }}>
+            <textarea
+              aria-label={t("记一条结论")}
+              value={draft.text}
+              rows={2}
+              aria-invalid={tooLong}
+              aria-describedby={tooLong ? "todo-memory-length" : undefined}
+              placeholder={
+                activeScope === "agent" && agent
+                  ? t("记给 {0} 的跨任务个人记忆，例如「排查问题不需要使用某类开发技能」", agent.name)
+                  : activeScope === "group" && group
+                    ? t("记给小组「{0}」共享的工作规范或经验", group.name)
+                    : t("记一条结论，例如「CI 只在 Linux 上失败，因为路径大小写」")
+              }
+              onChange={(event) => setDraft({ text: event.target.value })}
+            />
+            <button type="submit" className="primary-button" disabled={busy || !ready || offline || !content || tooLong}
+              title={offline ? t("连接恢复后可用") : undefined}>
+              {t(busy ? "处理中…" : "记下")}
+            </button>
+          </form>
+        </>
       ) : null}
       {tooLong && !closed ? <p id="todo-memory-length" className="todo-inline-error" role="alert">
         {t("记忆最多可保存 {0} 个字符。", 2000)}
       </p> : null}
       {failure || error ? <p className="todo-inline-error" role="alert">{failure ?? error?.message}</p> : null}
-      <div className="settings-panel">
-        {memories.length === 0 ? (
-          <p className="settings-empty">{t("还没有记忆。Agent 会在推进过程中写入结论。")}</p>
-        ) : (
-          memories.map((memory) => memoryRow(memory, todo.status !== "archived"))
-        )}
+
+      <div className="memory-layer-section">
+        <div className="memory-layer-head">
+          <h3>{t("本 Todo 记忆 · {0}", String(memories.length))}</h3>
+          <span className="settings-row-meta">{t("仅对当前 Todo 生效")}</span>
+        </div>
+        <div className="settings-panel">
+          {memories.length === 0 ? (
+            <p className="settings-empty">{t("还没有记忆。Agent 会在推进过程中写入结论。")}</p>
+          ) : (
+            memories.map((memory) => memoryRow(memory, todo.status !== "archived"))
+          )}
+        </div>
       </div>
-      {groupMemories.length > 0 ? (
-        <details className="memory-group">
-          <summary>{t("小组共享经验 · {0}", String(groupMemories.length))}</summary>
-          <div className="settings-panel">
-            {groupMemories.map((memory) => memoryRow(memory))}
+
+      {agent ? (
+        <div className="memory-layer-section">
+          <div className="memory-layer-head">
+            <h3>{t("Agent 个人记忆（{0}）· {1}", agent.name, String(agentMemories.length))}</h3>
+            <span className="settings-row-meta">{t("跨所有 Todo 自动带给该 Agent")}</span>
           </div>
-        </details>
+          <div className="settings-panel">
+            {agentMemories.length === 0 ? (
+              <p className="settings-empty">{t("还没有个人记忆。该 Agent 在不同 Todo 间可复用的习惯与约束会显示在这里。")}</p>
+            ) : (
+              agentMemories.map((memory) => memoryRow(memory, todo.status !== "archived"))
+            )}
+          </div>
+        </div>
       ) : null}
+
+      {group ? (
+        <div className="memory-layer-section">
+          <div className="memory-layer-head">
+            <h3>{t("小组共享记忆（{0}）· {1}", group.name, String(groupMemories.length))}</h3>
+            <span className="settings-row-meta">{t("同组所有成员可见")}</span>
+          </div>
+          <div className="settings-panel">
+            {groupMemories.length === 0 ? (
+              <p className="settings-empty">{t("还没有小组记忆。小组成员共享的规范与结论会显示在这里。")}</p>
+            ) : (
+              groupMemories.map((memory) => memoryRow(memory, todo.status !== "archived"))
+            )}
+          </div>
+        </div>
+      ) : (
+        <p className="settings-row-meta memory-layer-note">
+          {t("当前 Todo 未分配小组（单 Agent 执行），启动会话时仅加载本 Todo 与 Agent 个人记忆。")}
+        </p>
+      )}
     </section>
   );
 }

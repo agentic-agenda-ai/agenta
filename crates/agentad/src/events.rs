@@ -84,6 +84,16 @@ pub(crate) async fn record_locked(
                     session.native_session_id = Some(native_id.to_string());
                 }
                 if current {
+                    if session.runtime == agenta_protocol::RuntimeKind::Antigravity {
+                        if let Some(mode) = event.data.as_ref()
+                            .and_then(|data| data.pointer("/composer/permissionMode"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            let options = session.acp_options.get_or_insert_with(Vec::new);
+                            options.retain(|selection| selection.config_id != "mode");
+                            options.push(agenta_protocol::AcpOptionSelection { config_id: "mode".into(), value: mode.into() });
+                        }
+                    }
                     if let Some(turn_id) = event.data.as_ref().and_then(|data| data.get("turnId")) {
                         session.turn_id = turn_id.as_str().map(str::to_owned);
                     }
@@ -109,9 +119,12 @@ pub(crate) async fn record_locked(
                 }
             }
             SessionEventKind::ApprovalResolved if current => {
-                session.pending_approval = None;
-                if session.status == SessionStatus::WaitingApproval {
-                    session.status = SessionStatus::Running;
+                let resolved_id = event.data.as_ref().and_then(|data| data.get("approvalId")).and_then(serde_json::Value::as_str);
+                if session.pending_approval.as_ref().is_none_or(|pending| resolved_id.is_none_or(|id| pending.id == id)) {
+                    session.pending_approval = None;
+                    if session.status == SessionStatus::WaitingApproval {
+                        session.status = SessionStatus::Running;
+                    }
                 }
             }
             SessionEventKind::TurnCompleted if current_turn => {

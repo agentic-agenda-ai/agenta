@@ -135,7 +135,10 @@ function installFixture() {
             ? emit({ jsonrpc: "2.0", id, error: { code: -32000, message: "Fixture bootstrap unavailable" } })
             : reply(snapshot);
         case "workspace.add": {
-          const entry = { id: "added", name: "Added", path: params.path, kind: "directory" };
+          const entryId = snapshot.workspaces.some((item) => item.id === "added")
+            ? `added-${snapshot.workspaces.length}`
+            : "added";
+          const entry = { id: entryId, name: "Added", path: params.path, kind: "directory" };
           snapshot.workspaces.push(entry);
           return reply(entry);
         }
@@ -346,6 +349,10 @@ async function run() {
     await find(".capture-project", projectName);
     assert.equal(await field("#capture-workspace"), expectedDirectory);
     assert.equal(await field("#capture-target"), expectedGroup);
+    assert.equal(await page(() => Boolean(
+      document.querySelector('#capture-target option[value="__choice_action__:create-group"]') &&
+      document.querySelector('#capture-target option[value="__choice_action__:create-agent"]')
+    )), true);
     await input(".capture-input textarea", title);
     await click(`${dialog} button.primary-button`, "创建 Todo");
     await find(".todo-row", title);
@@ -397,6 +404,21 @@ async function run() {
     await click(".todo-heading-actions button", "编辑");
     await find("#edit-todo-project");
     assert.equal(await field("#edit-todo-project"), "project-1");
+    const editTodoLayout = await page(() => {
+      const projectRect = document.querySelector("#edit-todo-project").getBoundingClientRect();
+      const titleInput = document.querySelector("#edit-todo-title");
+      const titleRect = titleInput.getBoundingClientRect();
+      const desc = document.querySelector("#edit-todo-description");
+      return {
+        titleBelowProject: titleRect.top >= projectRect.bottom - 1,
+        titleWidth: titleRect.width,
+        titleColor: getComputedStyle(titleInput).color,
+        descColor: getComputedStyle(desc).color,
+      };
+    });
+    assert(editTodoLayout.titleBelowProject, `Edit Todo fields should stack vertically: ${JSON.stringify(editTodoLayout)}`);
+    assert(editTodoLayout.titleWidth >= 400, `Edit Todo title input should not be squeezed: ${JSON.stringify(editTodoLayout)}`);
+    assert.equal(editTodoLayout.titleColor, editTodoLayout.descColor, "Text input color must not be overridden by Tailwind");
     await input("[aria-labelledby=edit-todo-group-label]", "maintenance");
     await click(`${dialog} button.primary-button`, "保存");
     await find(".app-main:not([inert])");
@@ -451,6 +473,47 @@ async function run() {
     await modalClosed();
     await focused(".list-create-action");
     window.setContentSize(1280, 850);
+    await click(".list-create-action", "新建 Todo");
+    await find("#capture-target");
+    await input("#capture-target", "__choice_action__:create-group");
+    await find(".modal h2", "新建小组");
+    const nestedBounds = await page(() => {
+      const backdrop = document.querySelector(".capture-dialog .modal-backdrop")?.getBoundingClientRect();
+      const modal = document.querySelector(".capture-dialog .modal")?.getBoundingClientRect();
+      return backdrop && modal ? {
+        backdrop: { width: backdrop.width, height: backdrop.height },
+        modal: { left: modal.left, top: modal.top, right: modal.right, bottom: modal.bottom, width: modal.width, height: modal.height },
+        innerWidth,
+        innerHeight,
+      } : null;
+    });
+    assert(nestedBounds, "Expected nested GroupFormModal backdrop and dialog");
+    assert(nestedBounds.backdrop.width >= nestedBounds.innerWidth - 1 && nestedBounds.backdrop.height >= nestedBounds.innerHeight - 1);
+    assert(nestedBounds.modal.width > 0 && nestedBounds.modal.height > 0 &&
+      nestedBounds.modal.left >= 0 && nestedBounds.modal.top >= 0 &&
+      nestedBounds.modal.right <= nestedBounds.innerWidth && nestedBounds.modal.bottom <= nestedBounds.innerHeight);
+    await key(".modal .close", { key: "Escape" });
+    await page(() => new Promise((resolve, reject) => {
+      const observer = new MutationObserver(check);
+      const timer = setTimeout(() => {
+        observer.disconnect();
+        reject(new Error("Nested modal did not close on Escape"));
+      }, 6000);
+      function check() {
+        if (document.querySelector(".modal")) return;
+        observer.disconnect();
+        clearTimeout(timer);
+        resolve(true);
+      }
+      observer.observe(document.body, { subtree: true, childList: true });
+      check();
+    }));
+    assert.deepEqual(await page(() => ({
+      modals: document.querySelectorAll(".modal").length,
+      captureOpen: Boolean(document.querySelector(".capture-dialog")),
+    })), { modals: 0, captureOpen: true });
+    await key(".todo-create .close", { key: "Escape" });
+    await modalClosed();
     await click(".todo-copy-actions button", "发布副本");
     await input("#publish-copy-space", "team");
     await input("#publish-copy-project", "feishu");
@@ -774,6 +837,10 @@ async function run() {
     await click(".side-manage", "新建个人项目");
     await find("#personal-project-directory-hint", "未关联目录，开工时使用临时目录。");
     assert.equal(await field("#personal-project-directory"), "");
+    assert.equal(await page(() => [...document.querySelectorAll("[role=dialog] button")].some((b) => b.textContent.includes("添加执行目录"))), false);
+    assert.equal(await page(() => Boolean(document.querySelector('#personal-project-directory option[value="__choice_action__:add-directory"]'))), true);
+    assert.equal(await page(() => Boolean(document.querySelector('#personal-project-group option[value="__choice_action__:create-group"]'))), true);
+    assert.equal(await page(() => Boolean(document.querySelector('#personal-project-group option[value="__choice_action__:create-agent"]'))), true);
     verified("01", "unbound project explains temporary execution");
     await input("#personal-project-name", "Agenta 发版");
     await input("#personal-project-directory", "repo");
@@ -939,6 +1006,20 @@ async function run() {
     verified("15", "repeated Add clicks open one picker and send one directory write");
 
     await click(".settings-back");
+    await click(".side-manage", "新建个人项目");
+    await input("#personal-project-directory", "__choice_action__:add-directory");
+    await page(() => new Promise((resolve) => {
+      const tick = () => {
+        if (window.projectFixture.pickerCalls === 2) resolve(true);
+        else setTimeout(tick, 10);
+      };
+      tick();
+    }));
+    await page(() => window.projectFixture.finishPicker("/fixture/inline-dir"));
+    await find("#personal-project-directory-hint", "/fixture/inline-dir");
+    assert.ok(await field("#personal-project-directory"));
+    await click(`${dialog} button`, "取消");
+    await modalClosed();
     window.setSize(850, 800);
     await click('.side-nav button[aria-label="对话"]');
     await click(".list-create-action", "新对话");

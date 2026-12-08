@@ -98,7 +98,12 @@ export function routinePhase(routine: Routine, now: number) {
 export function routineScopeError(groupId: string | null, workspaceId: string | null, group?: Group, workspace?: Workspace) {
   if (workspaceId && !workspace) return "定时任务的工作区已移除";
   if (groupId && !group) return "定时任务的小组已移除";
-  if (workspaceId && group?.allowedWorkspaceIds.length && !group.allowedWorkspaceIds.includes(workspaceId)) {
+  if (
+    workspaceId
+    && group
+    && (group.restrictWorkspaces || group.allowedWorkspaceIds.length > 0)
+    && !group.allowedWorkspaceIds.includes(workspaceId)
+  ) {
     return "小组没有此工作区的执行权限";
   }
   return null;

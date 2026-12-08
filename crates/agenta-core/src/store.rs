@@ -191,6 +191,7 @@ impl Store {
         for (name, definition) in [
             ("completion_snapshot", "TEXT"),
             ("auto_authorized", "INTEGER NOT NULL DEFAULT 0"),
+            ("chief_review", "TEXT"),
         ] {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_actions') WHERE name=?)",
@@ -677,7 +678,6 @@ impl Store {
             .codex_options
             .as_ref()
             .and_then(|options| options.permission_preset)
-            .filter(|_| session.todo_id.is_none())
         {
             return Ok(preset.reviewer());
         }
@@ -860,6 +860,7 @@ impl Store {
                     name,
                     workspace_id: Some(workspace_id),
                     default_group_id: None,
+                    default_agent_id: None,
                 },
             )
             .await?
@@ -869,14 +870,14 @@ impl Store {
     }
 
     pub async fn delete_independent_session(&self, id: &str) -> Result<()> {
+        self.delete_session_checked(id).await
+    }
+
+    pub async fn delete_session_checked(&self, id: &str) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let session: Session = Self::get_on(&mut *tx, "session", id)
             .await?
             .context("会话不存在")?;
-        ensure!(
-            session.todo_id.is_none(),
-            SessionDeletionBlocked("此会话已关联 Todo")
-        );
         ensure!(
             session.pending_approval.is_none() && session.status != SessionStatus::WaitingApproval,
             SessionDeletionBlocked("请先处理会话的待审批请求")

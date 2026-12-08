@@ -75,7 +75,7 @@ export function SharedProjectPicker({ idPrefix, selection, reload, busy, onSelec
 
   return (
     <>
-      <div className="row-2">
+      <div className="form-row-2">
         <div>
           <label className="field-label" htmlFor={`${idPrefix}-space`}>{t("协作空间")}</label>
           <ChoiceSelect id={`${idPrefix}-space`} value={space?.id ?? ""} disabled={busy || !spaceReady || !spaces.length}

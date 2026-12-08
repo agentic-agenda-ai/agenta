@@ -4,6 +4,12 @@ import { useApp } from "../state";
 import { initials } from "../lib/format";
 import { AgentaWordmark } from "./Brand";
 
+const modalStack: symbol[] = [];
+
+export function hasOpenModal() {
+  return modalStack.length > 0;
+}
+
 const resizeDirections: Partial<Record<string, [number, number]>> = {
   ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
 };
@@ -93,6 +99,7 @@ export function ResizableDialog({ className, width, children, initialFocus, retu
       style={{ width: size?.width ?? width, height: size?.height }}
       onMouseDown={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
+        if (event.target instanceof Element && event.target.closest('[role="dialog"]') !== event.currentTarget) return;
         onKeyDown?.(event);
         if (event.key !== "Tab" || event.defaultPrevented || event.currentTarget.querySelector(openChoice)) return;
         const controls = dialogControls(event.currentTarget);
@@ -155,25 +162,41 @@ export function Modal({
   returnFocus?: RefObject<HTMLButtonElement | null>;
 }) {
   const titleId = useId();
+  const modalIdRef = useRef<symbol | null>(null);
+  if (modalIdRef.current === null) modalIdRef.current = Symbol("modal");
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
+    const id = modalIdRef.current!;
+    modalStack.push(id);
     const onKey = (event: KeyboardEvent) => {
       if (
         event.key === "Escape" && !event.defaultPrevented && !event.isComposing &&
-        !document.querySelector(openChoice)
+        modalStack[modalStack.length - 1] === id && !document.querySelector(openChoice)
       ) {
-        onClose();
+        event.preventDefault();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      const index = modalStack.lastIndexOf(id);
+      if (index !== -1) modalStack.splice(index, 1);
+    };
+  }, []);
 
   return (
-    <div className="modal-backdrop" onMouseDown={(event) => {
-      if (initialFocus) event.preventDefault();
-      onClose();
-    }}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        event.stopPropagation();
+        if (event.target !== event.currentTarget) return;
+        if (initialFocus) event.preventDefault();
+        onCloseRef.current();
+      }}
+    >
       <ResizableDialog className="modal" width={width} initialFocus={initialFocus} returnFocus={returnFocus}
         role="dialog" aria-modal="true" aria-labelledby={titleId}>
         <div className="modal-head">

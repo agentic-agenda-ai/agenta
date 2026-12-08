@@ -53,10 +53,6 @@
   .capture-content .capture-context {
     grid-template-columns: minmax(0, 1fr);
   }
-
-  .capture-add-directory {
-    justify-self: start;
-  }
 }
 
 .capture-confirmation {

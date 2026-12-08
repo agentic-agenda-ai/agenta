@@ -1,7 +1,9 @@
 import { useRef, useState } from "react";
+import { groupAllowsWorkspace } from "../lib/format";
 import { t } from "../lib/i18n";
 import type { SetWorkspaceDefaultGroupParams, Workspace } from "../protocol";
 import { useApp } from "../state";
+import { GroupBadge, UnsetIcon } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 import { SettingsEntityPanel, SettingsPage } from "./SettingsPage";
 
@@ -22,7 +24,7 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
   const linkedProjects = bootstrap?.projects?.filter((project) => project.workspaceId === selected?.id) ?? [];
   const groupId = selected?.defaultGroupId ?? "";
   const groups = (bootstrap?.groups ?? []).filter((group) =>
-    group.allowedWorkspaceIds.length === 0 || (selected && group.allowedWorkspaceIds.includes(selected.id)),
+    !selected || groupAllowsWorkspace(group, selected.id),
   );
 
   async function changeWorkspace(action: () => Promise<void>) {
@@ -128,11 +130,15 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
               value={groupId}
               disabled={!canWrite}
               options={[
-                { value: "", label: t("未设置") },
+                { value: "", label: t("未设置"), icon: <UnsetIcon /> },
                 ...(groupId && !groups.some((group) => group.id === groupId)
                   ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }]
                   : []),
-                ...groups.map((group) => ({ value: group.id, label: `${group.emoji} ${group.name}` })),
+                ...groups.map((group) => ({
+                  value: group.id,
+                  label: group.name,
+                  icon: <GroupBadge emoji={group.emoji} />,
+                })),
               ]}
               onChange={(nextGroupId) => void setDefaultGroup(selected.id, nextGroupId)}
             />

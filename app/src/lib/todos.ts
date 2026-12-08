@@ -52,7 +52,9 @@ export function filterTodos(todos: Todo[], filters: TodoFilters, search: string,
     (!filters.status || todo.status === filters.status) &&
     (!filters.due || todoDueByEndOfDay(todo, now)) &&
     matchesWorkspace(todo, filters.workspaceId) &&
-    (!filters.groupId || todo.groupId === filters.groupId) &&
+    (!filters.groupId || (filters.groupId.startsWith("agent:")
+      ? todo.assigneeAgentId === filters.groupId.slice(6)
+      : todo.groupId === filters.groupId)) &&
     (!filters.tag || todo.tags.includes(filters.tag)) &&
     matchesTodoSearch(todo, terms)
   );

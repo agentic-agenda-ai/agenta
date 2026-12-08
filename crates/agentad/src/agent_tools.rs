@@ -113,6 +113,54 @@ pub(crate) async fn get_todo_context(
 ) -> Result<TodoContext, RpcError> {
     let scope = handoff_scope(state, &params.session_id).await?;
     let todo = require_todo(&scope)?;
+    let (group_name, group_rules, member_duty, group_members) =
+        if let Some(group_id) = scope.session.group_id.as_deref() {
+            if let Some(group) = state.store.get_group(group_id).await.map_err(internal)? {
+                let memberships = state.store.list_memberships().await.map_err(internal)?;
+                let my_duty = memberships
+                    .iter()
+                    .find(|m| m.group_id == group.id && m.agent_id == scope.session.agent_id)
+                    .map(|m| m.duty.trim().to_string())
+                    .filter(|d| !d.is_empty());
+                let members = if group.lead_agent_id == scope.session.agent_id {
+                    let agents = state.store.list_agents().await.map_err(internal)?;
+                    let list: Vec<String> = memberships
+                        .iter()
+                        .filter(|m| {
+                            m.group_id == group.id && m.agent_id != scope.session.agent_id
+                        })
+                        .filter_map(|m| {
+                            let agent = agents.iter().find(|a| a.id == m.agent_id)?;
+                            let duty = m.duty.trim();
+                            Some(if duty.is_empty() {
+                                agent.name.clone()
+                            } else {
+                                format!("{}（{}）", agent.name, duty)
+                            })
+                        })
+                        .collect();
+                    (!list.is_empty()).then_some(list)
+                } else {
+                    None
+                };
+                let rules: Vec<String> = group
+                    .rules
+                    .iter()
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())
+                    .collect();
+                (
+                    Some(group.name),
+                    (!rules.is_empty()).then_some(rules),
+                    my_duty,
+                    members,
+                )
+            } else {
+                (None, None, None, None)
+            }
+        } else {
+            (None, None, None, None)
+        };
     Ok(TodoContext {
         session_id: scope.session.id.clone(),
         todo_id: todo.id.clone(),
@@ -126,6 +174,10 @@ pub(crate) async fn get_todo_context(
         updated_at: todo.updated_at,
         agent_id: scope.session.agent_id.clone(),
         group_id: scope.session.group_id.clone(),
+        group_name,
+        group_rules,
+        member_duty,
+        group_members,
         workspace_id: scope.session.workspace_id.clone(),
         cwd: scope.session.worktree_path.clone(),
     })
@@ -410,7 +462,15 @@ pub(crate) async fn request_approval(
     let scope = load_scope(state, &params.session_id).await?;
     let todo = require_todo(&scope)?;
     validate_action(todo, &params.action)?;
-    let (action, reviewed_todo) = actions::request(
+    let initial_review = if matches!(params.action, ApprovalAction::TodoComplete) {
+        crate::chief_review::should_pre_review(state, todo)
+            .await
+            .map_err(internal)?
+            .map(|(agent, round)| crate::chief_review::initial_review(&agent, round))
+    } else {
+        None
+    };
+    let (action, reviewed_todo) = actions::request_with_chief_review(
         &state.store,
         &scope.session.id,
         Some(&todo.id),
@@ -418,6 +478,7 @@ pub(crate) async fn request_approval(
         &params.detail,
         &params.action,
         Utc::now(),
+        initial_review.as_ref(),
     )
     .await
     .map_err(invalid_params)?;
@@ -426,6 +487,36 @@ pub(crate) async fn request_approval(
             action: action.clone(),
         });
         return Ok(action);
+    }
+    if let Some(mut review) = initial_review {
+        if crate::chief_review::enqueue(state, &todo.id, &action.id)
+            .await
+            .is_ok()
+        {
+            state.broadcast(ServerEvent::PendingActionUpserted {
+                action: action.clone(),
+            });
+            state.broadcast(ServerEvent::BackgroundChanged {
+                todo_id: todo.id.clone(),
+            });
+            return Ok(action);
+        }
+        review.status = agenta_protocol::ChiefReviewStatus::Failed;
+        review.summary = "总管初审入队失败，已转交人工确认。".to_string();
+        review.updated_at = Utc::now();
+        if let Some((updated_action, updated_todo)) =
+            actions::set_chief_review(&state.store, &action.id, &review, true, Utc::now())
+                .await
+                .map_err(internal)?
+        {
+            if let Some(todo) = updated_todo {
+                state.broadcast(ServerEvent::TodoUpserted { todo });
+            }
+            state.broadcast(ServerEvent::PendingActionUpserted {
+                action: updated_action.clone(),
+            });
+            return Ok(updated_action);
+        }
     }
     let reason = format!("{APPROVAL_REASON}{}", action.title);
     // Keep an unrelated "needs me" reason: the person still owes that answer,
@@ -657,6 +748,11 @@ pub(crate) async fn resolve_action(
             state.broadcast(ServerEvent::PendingActionUpserted {
                 action: action.clone(),
             });
+            if let Some(todo_id) = action.todo_id.as_deref() {
+                state.broadcast(ServerEvent::BackgroundChanged {
+                    todo_id: todo_id.to_owned(),
+                });
+            }
             Ok(action)
         }
         _ if action.status == PendingActionStatus::Rejected => {
@@ -841,6 +937,13 @@ pub(crate) async fn delegate(
             workspace_ids: Some(workspace_ids),
             temporary_workspace: Some(temporary_workspace),
             parent_id: Some(parent.id.clone()),
+            source: Some(SourceRef {
+                kind: SourceKind::Agent,
+                label: format!("委派自 · {}", parent.title),
+                url: None,
+                external_id: Some(parent.id.clone()),
+                detail: None,
+            }),
             ..Default::default()
         },
     )

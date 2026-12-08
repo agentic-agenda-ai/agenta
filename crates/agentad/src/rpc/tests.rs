@@ -5,6 +5,7 @@ use agenta_runtime::RuntimeManager;
 use tokio::sync::{broadcast, mpsc};
 
 mod always_on;
+mod chief_review;
 mod handoff;
 mod delegation;
 mod delivery;
@@ -1497,5 +1498,284 @@ async fn capture_create_rolls_back_receipt_and_remembers_deleted_todo() {
     // Deletion leaves the receipt, so this retry cannot resurrect the Todo.
     assert_eq!(create().await.unwrap_err().code, -32004);
     assert_eq!(state.store.count("todo").await.unwrap(), 1);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn group_permissions_intersect_agent_permissions_and_inject_context_notes() {
+    let state = fixture().await;
+    let agent_value = dispatch(
+        &state,
+        "agent.create",
+        Some(json!({
+            "name": "Reviewer",
+            "runtime": "fake",
+            "model": "fake-smart",
+            "reasoningEffort": "high",
+            "color": "#0a84ff",
+            "permissions": {
+                "canWrite": true,
+                "canNetwork": true,
+                "canRunCommands": true,
+                "allowedMachines": ["local"],
+            },
+        })),
+    )
+    .await
+    .unwrap();
+    let agent: Agent = serde_json::from_value(agent_value).unwrap();
+    assert_eq!(agent.color, "#0a84ff");
+    assert_eq!(agent.reasoning_effort.as_deref(), Some("high"));
+
+    let member = service::default_agent(RuntimeKind::Fake, "Coder", Effort::Medium, "Coder");
+    state.store.save_agent(&member).await.unwrap();
+
+    let created_group: Group = serde_json::from_value(
+        dispatch(
+            &state,
+            "group.create",
+            Some(json!({
+                "name": "AuditTeam",
+                "leadAgentId": agent.id,
+                "leadDuty": "审查负责人：统筹拆分与验收",
+                "members": [{ "agentId": member.id, "duty": "负责单测验证" }],
+                "rules": ["只做只读审查，不得改文件", "先给风险排序"],
+                "permissions": { "canWrite": false, "canNetwork": false, "canRunCommands": true },
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!created_group.permissions.can_write);
+    assert!(!created_group.permissions.can_network);
+    assert!(created_group.permissions.can_run_commands);
+
+    let todo: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.create",
+            Some(json!({
+                "title": "Audit security",
+                "groupId": created_group.id,
+                "temporaryWorkspace": true,
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let session = launch(
+        &state,
+        json!({ "todoId": todo.id, "temporaryWorkspace": true, "initialPrompt": "Start check" }),
+    )
+    .await
+    .unwrap();
+    let notes = build_session_context_notes(
+        &state,
+        &session,
+        &recovery_agent(&state.store, &agent.id, Some(&created_group.id))
+            .await
+            .unwrap(),
+        Some(&todo),
+        false,
+        true,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(notes.contains("AuditTeam"));
+    assert!(notes.contains("审查负责人：统筹拆分与验收"));
+    assert!(notes.contains("只做只读审查，不得改文件"));
+    assert!(notes.contains("Coder（负责单测验证）"));
+    assert!(notes.contains("只读模式，禁止修改文件"));
+    assert!(notes.contains("禁止访问网络"));
+    assert!(notes.contains("Audit security"));
+
+    let recovered = recovery_agent(&state.store, &agent.id, Some(&created_group.id))
+        .await
+        .unwrap();
+    assert!(!recovered.permissions.can_write);
+    assert!(!recovered.permissions.can_network);
+    assert!(recovered.permissions.can_run_commands);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn removing_groups_last_workspace_fails_closed() {
+    let state = fixture().await;
+    let first = workspace(&state, "first-repo").await;
+    let second = workspace(&state, "second-repo").await;
+    let (group, lead) = team(&state, "RestrictedLead", vec![first.id.clone()]).await;
+
+    dispatch(&state, "workspace.remove", Some(json!({ "id": first.id })))
+        .await
+        .unwrap();
+    let saved_group = state.store.get_group(&group.id).await.unwrap().unwrap();
+    assert!(saved_group.allowed_workspace_ids.is_empty());
+    assert!(saved_group.restrict_workspaces);
+    assert!(!saved_group.allows_workspace(&second.id));
+
+    let err = dispatch(
+        &state,
+        "session.create",
+        Some(json!({
+            "agentId": lead.agent_id,
+            "groupId": group.id,
+            "workspaceId": second.id,
+            "initialPrompt": "Try forbidden workspace",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("小组无权访问"));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn group_and_agent_delete_clean_router_bots_routines_and_memories() {
+    let state = fixture().await;
+    let (backup_group, backup_lead) = team(&state, "Backup", Vec::new()).await;
+    let lead_agent = service::default_agent(RuntimeKind::Fake, "LeadA", Effort::Medium, "LeadA");
+    state.store.save_agent(&lead_agent).await.unwrap();
+    let member_agent = service::default_agent(RuntimeKind::Fake, "MemberB", Effort::Medium, "MemberB");
+    state.store.save_agent(&member_agent).await.unwrap();
+
+    let created_group: Group = serde_json::from_value(
+        dispatch(
+            &state,
+            "group.create",
+            Some(json!({
+                "name": "TempGroup",
+                "leadAgentId": lead_agent.id,
+                "members": [{ "agentId": member_agent.id, "duty": "OldDuty" }],
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let memberships = state.store.list_memberships().await.unwrap();
+    let member_membership = memberships
+        .iter()
+        .find(|m| m.group_id == created_group.id && m.agent_id == member_agent.id)
+        .unwrap();
+    let updated_membership: Membership = serde_json::from_value(
+        dispatch(
+            &state,
+            "membership.update",
+            Some(json!({ "membershipId": member_membership.id, "duty": "NewDuty" })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated_membership.duty, "NewDuty");
+
+    state
+        .store
+        .save_router(&RouterRole {
+            agent_id: member_agent.id.clone(),
+            rules: vec![RouterRule {
+                id: new_id(),
+                name: "route-temp".into(),
+                enabled: true,
+                priority: 1,
+                match_kind: MatchKind::Keyword,
+                match_value: "temp".into(),
+                group_id: created_group.id.clone(),
+            }],
+        })
+        .await
+        .unwrap();
+    let mut bot_agent = member_agent.clone();
+    bot_agent.bot = Some(BotBinding {
+        lark_profile: "default".into(),
+        route_to: BotRoute::Group,
+        group_id: Some(created_group.id.clone()),
+        owner_open_id: None,
+        disabled_command_ids: None,
+        group_trigger: None,
+    });
+    state.store.save_agent(&bot_agent).await.unwrap();
+    let routine = dispatch(
+        &state,
+        "routine.save",
+        Some(json!({
+            "title": "group check",
+            "prompt": "ping",
+            "firstRunAt": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            "timezone": "UTC",
+            "cadence": "daily",
+            "groupId": created_group.id,
+        })),
+    )
+    .await
+    .unwrap();
+    agenta_core::memory::remember(
+        &state.store,
+        MemoryScope::Group,
+        &created_group.id,
+        "Group memory",
+        None,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    agenta_core::memory::remember(
+        &state.store,
+        MemoryScope::Agent,
+        &member_agent.id,
+        "Agent memory",
+        None,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    dispatch(&state, "group.delete", Some(json!({ "groupId": created_group.id })))
+        .await
+        .unwrap();
+    assert!(state.store.router().await.unwrap().unwrap().rules.is_empty());
+    let reloaded_bot_agent = state.store.get_agent(&member_agent.id).await.unwrap().unwrap();
+    let bot = reloaded_bot_agent.bot.unwrap();
+    assert_eq!(bot.group_id, None);
+    assert_eq!(bot.route_to, BotRoute::Self_);
+    assert_eq!(
+        agenta_core::routines::find(&state.store, routine["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .group_id,
+        None
+    );
+    assert!(agenta_core::memory::list(&state.store, MemoryScope::Group, &created_group.id)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let renamed: Agent = serde_json::from_value(
+        dispatch(
+            &state,
+            "agent.update",
+            Some(json!({ "agentId": member_agent.id, "name": "Zed" })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(renamed.avatar, "Z");
+
+    dispatch(&state, "agent.delete", Some(json!({ "agentId": member_agent.id })))
+        .await
+        .unwrap();
+    assert!(agenta_core::memory::list(&state.store, MemoryScope::Agent, &member_agent.id)
+        .await
+        .unwrap()
+        .is_empty());
+    let router_after = state.store.router().await.unwrap().unwrap();
+    assert_ne!(router_after.agent_id, member_agent.id);
+    let _ = (backup_group, backup_lead);
     cleanup(state).await;
 }

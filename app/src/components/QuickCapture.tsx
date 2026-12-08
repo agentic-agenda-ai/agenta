@@ -2,9 +2,9 @@ import { SharedQuickCapture } from "./SharedQuickCapture";
 import { projectName } from "../lib/personalProjects";
 import { t } from "../lib/i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { Todo, TriageSuggestion, Workspace } from "../protocol";
+import type { Priority, Quadrant, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
-import { priorityLabel, quadrantLabel } from "../lib/format";
+import { groupAllowsWorkspace, priorityLabel, quadrantLabel, runtimeLabel } from "../lib/format";
 import { matchInputCommand, suggestInputCommands } from "../lib/inputCommands";
 import {
   captureDraftStore, sharedCaptureRejection, submitCapture, type CaptureSubmission, type SharedCaptureTarget,
@@ -14,7 +14,10 @@ import {
   firstCaptureLine, hasCaptureContent, suggestedCaptureDate, suggestedCaptureStart,
 } from "../lib/quickCaptureInput";
 import { summarizeTodoTitle, temporaryWorkspaceId } from "../lib/todos";
+import { AgentFormModal } from "./AgentsView";
+import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, ChatOnlyIcon, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
+import { GroupFormModal } from "./GroupsView";
 import "./QuickCapture.css";
 
 function draftDoneWhen(content: string, title: string): string {
@@ -57,6 +60,7 @@ export function QuickCapture({
   const { bootstrap, connection, rpc, refresh, toast } = useApp();
   const online = connection === "online";
   const groups = bootstrap?.groups ?? [];
+  const memberships = bootstrap?.memberships ?? [];
   const workspaces = bootstrap?.workspaces ?? [];
   const commands = bootstrap?.settings.inputCommands ?? [];
   const projects = bootstrap?.projects;
@@ -74,6 +78,7 @@ export function QuickCapture({
   const [sharedReload, setSharedReload] = useState(0);
   const [sharedFailure, setSharedFailure] = useState("");
   const [askedToStart, setAskedToStart] = useState(false);
+  const [creatingTarget, setCreatingTarget] = useState<"group" | "agent" | null>(null);
   const [triage, setTriage] = useState<{ text: string; workspaceId: string | null; suggestion: TriageSuggestion } | null>(null);
   const [showCommands, setShowCommands] = useState(false);
   const [caret, setCaret] = useState(-1);
@@ -106,9 +111,12 @@ export function QuickCapture({
   const sendToInbox = command?.action === "inbox";
   const startCommand = command?.action === "start";
   const allowsWorkspace = (group: (typeof groups)[number], id: string) =>
-    group.allowedWorkspaceIds.length === 0 || group.allowedWorkspaceIds.includes(id);
+    groupAllowsWorkspace(group, id);
+  const agents = bootstrap?.agents ?? [];
   const chosenGroup = command && groupChoice === "chat" ? null : groupChoice;
-  const chosenGroupInfo = groups.find((group) => group.id === chosenGroup);
+  const chosenGroupInfo = chosenGroup && !chosenGroup.startsWith("agent:")
+    ? groups.find((group) => group.id === chosenGroup)
+    : undefined;
   const wantsChat = !command && mode === "capture" && /^只开个会话/.test(trimmedText);
   const projectTodo = project && !sendToInbox && !(chosenGroup === "chat" || (chosenGroup === null && wantsChat));
   const inferredWorkspace = !manualTodo && !sendToInbox && !projectTodo
@@ -134,16 +142,25 @@ export function QuickCapture({
   const explicitRule = routedGroupId && bootstrap?.router?.rules.some((rule) =>
     rule.enabled && rule.groupId === routedGroupId && suggestion?.reason === `命中路由规则「${rule.name}」` &&
     !(rule.matchKind === "keyword" && rule.matchValue.trim() === "*"));
+  const projectDefaultAgentId = projectTodo && project.defaultAgentId &&
+    agents.some((agent) => agent.id === project.defaultAgentId)
+    ? project.defaultAgentId
+    : undefined;
   const suggestedGroupId = projectTodo
     ? (explicitRule ? routedGroupId : undefined) ?? eligible(project.defaultGroupId) ??
-      (workspace || (project.isDefault && !initialProjectId) ? routedGroupId : undefined) ??
-      eligible(workspace?.defaultGroupId)
+      (projectDefaultAgentId ? undefined
+        : (workspace || (project.isDefault && !initialProjectId) ? routedGroupId : undefined) ??
+          eligible(workspace?.defaultGroupId))
     : routedGroupId ?? eligible(workspace?.defaultGroupId) ?? eligible(bootstrap?.settings.defaultGroupId);
-  const target = chosenGroup ?? (wantsChat ? "chat" : suggestedGroupId ?? "");
+  const suggestedTarget = suggestedGroupId ?? (projectDefaultAgentId ? `agent:${projectDefaultAgentId}` : "");
+  const target = chosenGroup ?? (wantsChat ? "chat" : suggestedTarget);
   const chat = target === "chat";
-  const groupId = chat || !target ? null : target;
+  const directAgentId = !chat && target.startsWith("agent:") ? target.slice(6) : null;
+  const directAgent = directAgentId ? agents.find((agent) => agent.id === directAgentId) : undefined;
+  const groupId = chat || !target || directAgentId ? null : target;
   const targetGroup = groups.find((group) => group.id === groupId);
   const invalidGroup = !sendToInbox && !!groupId && (!targetGroup || !canUseWorkspace(targetGroup));
+  const invalidAgent = !sendToInbox && !!directAgentId && !directAgent;
   const content = command?.content ?? (chat
     ? trimmedText.replace(/^只开个会话[：:\s]*/u, "").trim()
     : trimmedText.replace(/^帮我[：:\s]*/u, "").trim());
@@ -164,9 +181,9 @@ export function QuickCapture({
   const choosingCommand = (!command && commandOptions.length > 0) || (commands.length > 0 && trimmedText === "/");
   const noEligibleGroups = !groups.some(canUseWorkspace);
   const needsCommandBody = !!command && !title;
-  const canStart = !!groupId && !invalidGroup && !saveOnly;
-  const needsGroup = !invalidGroup && !canStart && !!title && (startCommand || (!command && !chat && askedToStart));
-  const canSubmit = !!title && !invalidProject && !invalidWorkspace && !invalidGroup && !invalidDates &&
+  const canStart = (Boolean(groupId && !invalidGroup) || Boolean(directAgent && !invalidAgent)) && !saveOnly;
+  const needsGroup = !invalidGroup && !invalidAgent && !canStart && !!title && (startCommand || (!command && !chat && askedToStart));
+  const canSubmit = !!title && !invalidProject && !invalidWorkspace && !invalidGroup && !invalidAgent && !invalidDates &&
     !choosingCommand && (!startCommand || canStart)
     && !locked && online;
   const primaryLabel = command ? commandLabels[command.action]
@@ -268,6 +285,9 @@ export function QuickCapture({
         },
       };
     }
+    const parsedTags = Array.from(
+      new Set(draft.tagsText.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean)),
+    );
     return {
       method: "todo.create",
       start: startCommand || (start && !command),
@@ -276,14 +296,14 @@ export function QuickCapture({
         title,
         description: command?.content ?? trimmedText,
         doneWhen: doneWhen.trim() || null,
-        status: groupId ? "ready" : "unscheduled",
-        priority: suggestion?.priority ?? "medium",
-        quadrant: suggestion?.quadrant ?? "not_urgent_important",
+        status: groupId || directAgentId ? "ready" : "unscheduled",
+        priority: draft.priority ?? suggestion?.priority ?? "medium",
+        quadrant: draft.quadrant ?? suggestion?.quadrant ?? "not_urgent_important",
         dueAt,
         plannedStartAt,
         ...(project ? { projectId: project.id } : {}),
         groupId,
-        assigneeAgentId: null,
+        assigneeAgentId: directAgentId ?? null,
         workspaceIds: workspaceId ? [workspaceId] : [],
         temporaryWorkspace,
         source: {
@@ -293,7 +313,7 @@ export function QuickCapture({
           externalId: null,
           detail: null,
         },
-        tags: null,
+        tags: parsedTags.length ? parsedTags : null,
         parentId: null,
       },
     };
@@ -385,7 +405,11 @@ export function QuickCapture({
 
   function changeText(value: string) {
     const cleared = hasCaptureContent(text) && !hasCaptureContent(value);
-    store.edit(cleared ? { text: value, doneWhen: null, dueDate: null, plannedStart: "" } : { text: value });
+    store.edit(
+      cleared
+        ? { text: value, doneWhen: null, dueDate: null, plannedStart: "", priority: null, quadrant: null, tagsText: "" }
+        : { text: value },
+    );
     setTriage(null);
     setAskedToStart(false);
   }
@@ -413,7 +437,7 @@ export function QuickCapture({
   }
 
   function onPanelKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (creatingTarget || event.key !== "Escape" || event.defaultPrevented) return;
     event.stopPropagation();
     if (composing.current || captureIsComposing(event.nativeEvent)) return;
     event.preventDefault();
@@ -453,7 +477,8 @@ export function QuickCapture({
   }
 
   return (
-    <div className={manualTodo ? "capture-panel todo-create" : "capture-panel"} onKeyDown={onPanelKeyDown}>
+    <>
+      <div className={manualTodo ? "capture-panel todo-create" : "capture-panel"} onKeyDown={onPanelKeyDown}>
       {manualTodo ? (
         <div className="modal-head">
           <h2 id="todo-create-title">{t("新建 Todo")}</h2>
@@ -548,12 +573,21 @@ export function QuickCapture({
                 id="capture-workspace"
                 value={selectedWorkspaceId}
                 disabled={locked}
+                actions={window.agenta?.pickDirectory && !window.agenta.remoteId ? [{
+                  id: "add-directory",
+                  label: t(projectTodo ? "添加执行目录…" : "添加工作区…"),
+                  icon: <AddDirectoryIcon />,
+                  disabled: locked || !online,
+                  onSelect: () => void addWorkspace(),
+                }] : undefined}
                 options={[
-                  { value: temporaryWorkspaceId, label: t("临时工作区") },
+                  { value: temporaryWorkspaceId, label: t("临时工作区"), icon: <UnsetIcon /> },
                   ...(invalidWorkspace ? [{ value: selectedWorkspaceId, label: t("当前工作区不可用"), disabled: true }] : []),
                   ...workspaces.map((entry) => ({
                     value: entry.id,
                     label: entry.id === defaultDirectory?.id ? t("默认工作区 · {0}", entry.name) : entry.name,
+                    detail: entry.path,
+                    icon: <WorkspaceBadge name={entry.name} />,
                   })),
                 ]}
                 onChange={changeWorkspace}
@@ -565,27 +599,60 @@ export function QuickCapture({
                 id="capture-target"
                 value={target}
                 disabled={locked}
+                actions={[
+                  {
+                    id: "create-group",
+                    label: t("新建小组…"),
+                    icon: <AddGroupIcon />,
+                    disabled: locked || !online,
+                    onSelect: () => setCreatingTarget("group"),
+                  },
+                  {
+                    id: "create-agent",
+                    label: t("新建 Agent…"),
+                    icon: <AddAgentIcon />,
+                    disabled: locked || !online,
+                    onSelect: () => setCreatingTarget("agent"),
+                  },
+                ]}
                 options={[
-                  { value: "", label: t("未分配") },
-                  ...(chosenGroup !== null ? [{ value: "automatic", label: t("恢复自动选择小组") }] : []),
+                  { value: "", label: t("未分配"), icon: <UnsetIcon /> },
+                  ...(chosenGroup !== null ? [{ value: "automatic", label: t("恢复自动选择小组"), icon: <UnsetIcon /> }] : []),
                   ...(groupId && !targetGroup ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
-                  ...groups.map((group) => ({
-                    value: group.id,
-                    label: group.name + (projectTodo
-                      ? project.defaultGroupId === group.id ? t(" · 项目默认") : ""
-                      : workspace?.defaultGroupId === group.id ? t(" · 工作区默认") : ""),
-                    disabled: !canUseWorkspace(group),
-                  })),
-                  ...(!command && mode === "capture" ? [{ value: "chat", label: t("只开个会话") }] : []),
+                  ...(directAgentId && !directAgent ? [{ value: `agent:${directAgentId}`, label: t("当前 Agent 不可用"), disabled: true }] : []),
+                  ...groups.map((group) => {
+                    const memberCount = memberships.filter((entry) => entry.groupId === group.id).length || 1;
+                    const defaultNote = projectTodo
+                      ? (project.defaultGroupId === group.id ? t("项目默认") : "")
+                      : (workspace?.defaultGroupId === group.id ? t("工作区默认") : "");
+                    const countLabel = memberCount === 1 ? t("1 位成员") : t("{0} 位成员", memberCount);
+                    return {
+                      value: group.id,
+                      label: group.name,
+                      detail: [defaultNote, countLabel].filter(Boolean).join(" · "),
+                      icon: <GroupBadge emoji={group.emoji} />,
+                      section: t("小组"),
+                      disabled: !canUseWorkspace(group),
+                    };
+                  }),
+                  ...agents.map((agent) => {
+                    const roleDetail = agent.title || runtimeLabel[agent.runtime];
+                    const defaultNote = projectTodo && project.defaultAgentId === agent.id ? t("项目默认") : "";
+                    return {
+                      value: `agent:${agent.id}`,
+                      label: agent.name,
+                      detail: [defaultNote, roleDetail].filter(Boolean).join(" · "),
+                      icon: <AgentBadge name={agent.name} color={agent.color} />,
+                      section: t("单个 Agent"),
+                    };
+                  }),
+                  ...(!command && mode === "capture"
+                    ? [{ value: "chat", label: t("只开个会话"), icon: <ChatOnlyIcon />, dividerBefore: true }]
+                    : []),
                 ]}
                 onChange={(groupChoice) => store.edit({ groupChoice: groupChoice === "automatic" ? null : groupChoice })}
               />
             </div> : null}
-            {window.agenta?.pickDirectory ? (
-              <button type="button" className="ghost-button capture-add-directory" disabled={locked || !online} onClick={() => void addWorkspace()}>
-                {t(projectTodo ? "添加执行目录" : "＋ 添加工作区")}
-              </button>
-            ) : null}
             {invalidProject ? (
               <p className="capture-error" role="alert">{t("当前项目已不可用，请返回后选择其他项目。")}</p>
             ) : invalidWorkspace ? (
@@ -598,6 +665,8 @@ export function QuickCapture({
               <p className="capture-error" role="alert">{t(!targetGroup
                 ? "上次选择的小组已不可用，请重新选择。"
                 : "当前小组无法使用这个工作区，请更换小组或工作区。")}</p>
+            ) : invalidAgent ? (
+              <p className="capture-error" role="alert">{t("上次选择的 Agent 已不可用，请重新选择。")}</p>
             ) : needsGroup ? (
               <p className="capture-error" role="alert">{t(noEligibleGroups
                 ? "没有可在当前目录开工的小组，请更换执行目录或添加小组。"
@@ -608,6 +677,47 @@ export function QuickCapture({
           </div>
           {todoFields ? (
             <>
+              {manualTodo ? (
+                <div className="capture-dates">
+                  <div className="capture-due">
+                    <div className="field-label" id={`${dateId}-priority`}>{t("优先级")}</div>
+                    <ChoiceSelect
+                      aria-labelledby={`${dateId}-priority`}
+                      value={draft.priority ?? "medium"}
+                      disabled={locked}
+                      options={(["low", "medium", "high", "urgent"] as Priority[]).map((value) => ({
+                        value,
+                        label: t(priorityLabel[value]),
+                      }))}
+                      onChange={(priority) => store.edit({ priority })}
+                    />
+                  </div>
+                  <div className="capture-due">
+                    <div className="field-label" id={`${dateId}-quadrant`}>{t("象限")}</div>
+                    <ChoiceSelect
+                      aria-labelledby={`${dateId}-quadrant`}
+                      value={draft.quadrant ?? "not_urgent_important"}
+                      disabled={locked}
+                      options={(["urgent_important", "not_urgent_important", "urgent_not_important", "not_urgent_not_important"] as Quadrant[]).map((value) => ({
+                        value,
+                        label: t(quadrantLabel[value]),
+                      }))}
+                      onChange={(quadrant) => store.edit({ quadrant })}
+                    />
+                  </div>
+                  <div className="capture-due" style={{ gridColumn: "1 / -1" }}>
+                    <label htmlFor={`${dateId}-tags`} className="field-label">{t("标签（逗号分隔，可选）")}</label>
+                    <input
+                      id={`${dateId}-tags`}
+                      className="text-input"
+                      value={draft.tagsText}
+                      disabled={locked}
+                      onChange={(event) => store.edit({ tagsText: event.currentTarget.value })}
+                      placeholder={t("例如：前端, 紧急修复")}
+                    />
+                  </div>
+                </div>
+              ) : null}
               <div className="capture-dates">
                 <div className="capture-due">
                   <label htmlFor={`${dateId}-planned`} className="field-label">{t("计划开始")}</label>
@@ -756,5 +866,27 @@ export function QuickCapture({
         </div>
       </div>
     </div>
+    {creatingTarget === "group" ? (
+      <GroupFormModal
+        onClose={() => setCreatingTarget(null)}
+        onSaved={async (group) => {
+          await refresh();
+          setCreatingTarget(null);
+          store.edit({ groupChoice: group.id });
+          toast(t("小组已创建"), "success");
+        }}
+      />
+    ) : creatingTarget === "agent" ? (
+      <AgentFormModal
+        onClose={() => setCreatingTarget(null)}
+        onSaved={async (agent) => {
+          await refresh();
+          setCreatingTarget(null);
+          store.edit({ groupChoice: `agent:${agent.id}` });
+          toast(t("Agent 已创建"), "success");
+        }}
+      />
+    ) : null}
+  </>
   );
 }

@@ -11,7 +11,9 @@ import type {
   SpaceWorkerRunStatus,
   Workspace,
 } from "../protocol";
+import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { useApp } from "../state";
+import { AddDirectoryIcon, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 import { SettingsStatus } from "./SettingsPage";
 
@@ -151,19 +153,33 @@ export function SpaceWorkerDirectorySelect({ value, workspaces, onChange, disabl
   disabled: boolean;
 }) {
   const id = useId();
+  const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
+  const directoryOptions = mergeWorkspaces(workspaces);
   return (
     <>
       <label className="field-label" htmlFor={id}>{t("允许的工作目录")}</label>
       <ChoiceSelect
         id={id}
         value={value}
+        actions={canAddDirectory ? [{
+          id: "add-directory",
+          label: t("添加执行目录…"),
+          icon: <AddDirectoryIcon />,
+          disabled: disabled || addingDirectory,
+          onSelect: () => void addWorkspace((workspace) => onChange(workspace.id)),
+        }] : undefined}
         options={[
-          { value: "", label: t("选择工作目录") },
-          { value: temporaryWorkerDirectory, label: t("为每次任务创建独立临时目录") },
-          ...workspaces.map((item) => ({ value: item.id, label: `${item.name} · ${item.path}` })),
+          { value: "", label: t("选择工作目录"), icon: <UnsetIcon /> },
+          { value: temporaryWorkerDirectory, label: t("为每次任务创建独立临时目录"), icon: <UnsetIcon /> },
+          ...directoryOptions.map((item) => ({
+            value: item.id,
+            label: item.name,
+            detail: item.path,
+            icon: <WorkspaceBadge name={item.name} />,
+          })),
         ]}
         onChange={onChange}
-        disabled={disabled}
+        disabled={disabled || addingDirectory}
       />
     </>
   );

@@ -85,6 +85,7 @@ pub enum RuntimeCommand {
         codex_options: Option<CodexTurnOptions>,
         queue_id: Option<String>,
         approval_reviewer: ApprovalReviewer,
+        event_data: Option<serde_json::Value>,
     },
     Steer {
         expected_turn_id: String,
@@ -210,6 +211,18 @@ impl RuntimeManager {
                     prompt,
                     &ctx.initial_attachments,
                 ));
+            } else if ctx.send_initial_prompt {
+                if let Some(todo) = ctx.todo.as_ref() {
+                    let mut kickoff = SessionEvent::new(
+                        &ctx.session_id,
+                        0,
+                        SessionEventKind::Notice,
+                    );
+                    kickoff.title = Some("自动开工指令".to_string());
+                    kickoff.text = Some(kickoff_prompt_preview(&ctx, todo));
+                    kickoff.data = Some(serde_json::json!({ "kickoffPrompt": true }));
+                    event_tx.send(kickoff);
+                }
             }
             let run = async {
                 #[cfg(test)]
@@ -286,6 +299,28 @@ impl RuntimeManager {
         queue_id: Option<String>,
         approval_reviewer: ApprovalReviewer,
     ) -> Result<()> {
+        self.send_with_metadata(
+            session_id,
+            text,
+            attachments,
+            codex_options,
+            queue_id,
+            approval_reviewer,
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_with_metadata(
+        &self,
+        session_id: &str,
+        text: String,
+        attachments: Vec<RuntimeAttachment>,
+        codex_options: Option<CodexTurnOptions>,
+        queue_id: Option<String>,
+        approval_reviewer: ApprovalReviewer,
+        event_data: Option<serde_json::Value>,
+    ) -> Result<()> {
         self.command(
             session_id,
             RuntimeCommand::Send {
@@ -294,6 +329,7 @@ impl RuntimeManager {
                 codex_options,
                 queue_id,
                 approval_reviewer,
+                event_data,
             },
         )
         .await
@@ -543,6 +579,180 @@ impl RuntimeManager {
         let _ = retired.join.await;
         true
     }
+
+    /// Run a single isolated, read-only, non-persisted turn (e.g. Chief-of-Staff delivery pre-review).
+    ///
+    /// Never registers in `self.sessions` or emits onto `self.event_tx`, forces read-only
+    /// permissions with `mcp = None`, and always cleans up the ephemeral runtime process on exit.
+    pub async fn run_oneshot(
+        &self,
+        mut ctx: RuntimeContext,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        let prompt_present = ctx
+            .initial_prompt
+            .as_deref()
+            .is_some_and(|prompt| !prompt.trim().is_empty());
+        anyhow::ensure!(prompt_present, "缺少一次性审查提示词");
+
+        ctx.agent.permissions.can_write = false;
+        ctx.agent.permissions.can_run_commands = false;
+        ctx.agent.permissions.can_network = false;
+        ctx.mcp = None;
+        ctx.resume_session_id = None;
+        ctx.send_initial_prompt = true;
+        ctx.todo = None;
+        ctx.permission_mode = None;
+        ctx.codex_options = None;
+        ctx.approval_reviewer = ApprovalReviewer::User;
+        ctx.require_acp_model = false;
+
+        let runtime_kind = ctx.agent.runtime;
+        let codex_session_dir = ctx
+            .agenta_home
+            .join("runtimes/codex-sessions")
+            .join(&ctx.session_id);
+
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let events = RuntimeEvents::new(local_tx, false, false);
+        let event_tx = events.clone();
+        let session_id = ctx.session_id.clone();
+        #[cfg(test)]
+        let test_acp_launch = self.acp_launch.clone();
+
+        let mut join = tokio::spawn(async move {
+            let run = async {
+                #[cfg(test)]
+                if let Some(launch) = test_acp_launch {
+                    return acp::run(ctx.clone(), cmd_rx, event_tx.clone(), launch).await;
+                }
+                match ctx.agent.runtime {
+                    agenta_protocol::RuntimeKind::Fake => {
+                        fake::run(ctx.clone(), cmd_rx, event_tx.clone()).await
+                    }
+                    agenta_protocol::RuntimeKind::Codex => {
+                        codex::run(ctx.clone(), cmd_rx, event_tx.clone()).await
+                    }
+                    agenta_protocol::RuntimeKind::Dsh => {
+                        acp::run_dsh(ctx.clone(), cmd_rx, event_tx.clone()).await
+                    }
+                    agenta_protocol::RuntimeKind::Antigravity => {
+                        acp::run_antigravity(ctx.clone(), cmd_rx, event_tx.clone()).await
+                    }
+                }
+            };
+            if let Err(error) = run.await {
+                let mut event = SessionEvent::new(&session_id, 0, SessionEventKind::Error);
+                event.text = Some(format!("运行时出错：{error:#}"));
+                event_tx.send(event);
+                let mut status = SessionEvent::new(&session_id, 0, SessionEventKind::Status);
+                status.status = Some("failed".to_string());
+                event_tx.send(status);
+            }
+        });
+
+        let collect = async {
+            let mut messages: Vec<String> = Vec::new();
+            let mut delta_buffer = String::new();
+            let mut last_error: Option<String> = None;
+
+            while let Some(envelope) = local_rx.recv().await {
+                let event = envelope.event;
+                match event.kind {
+                    SessionEventKind::AssistantDelta => {
+                        if let Some(text) = event.text.as_deref() {
+                            delta_buffer.push_str(text);
+                        }
+                    }
+                    SessionEventKind::AssistantMessage => {
+                        delta_buffer.clear();
+                        if let Some(text) = event.text.as_deref() {
+                            if !text.trim().is_empty() {
+                                messages.push(text.to_string());
+                            }
+                        }
+                    }
+                    SessionEventKind::Error => {
+                        if let Some(text) = event.text {
+                            last_error = Some(text);
+                        }
+                    }
+                    SessionEventKind::ApprovalRequested => {
+                        if let Some(approval_id) = event
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("id"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let _ = cmd_tx.try_send(RuntimeCommand::Approve {
+                                approval_id: approval_id.to_string(),
+                                decision: "decline".to_string(),
+                            });
+                        }
+                    }
+                    SessionEventKind::TurnCompleted => {
+                        if matches!(
+                            event.status.as_deref(),
+                            Some("failed" | "interrupted" | "cancelled")
+                        ) {
+                            return Err(anyhow!(
+                                "{}",
+                                last_error.unwrap_or_else(|| "审查回合未能完成".to_string())
+                            ));
+                        }
+                        break;
+                    }
+                    SessionEventKind::Status => match event.status.as_deref() {
+                        Some("failed" | "interrupted") => {
+                            return Err(anyhow!(
+                                "{}",
+                                last_error.unwrap_or_else(|| "审查会话异常中断".to_string())
+                            ));
+                        }
+                        Some("waiting_input" | "completed")
+                            if !messages.is_empty() || !delta_buffer.trim().is_empty() =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+
+            let output = if !messages.is_empty() {
+                messages.join("\n\n")
+            } else {
+                delta_buffer
+            };
+            if output.trim().is_empty() {
+                return Err(anyhow!(
+                    "{}",
+                    last_error.unwrap_or_else(|| "审查回合未返回内容".to_string())
+                ));
+            }
+            Ok(output)
+        };
+
+        let result = tokio::time::timeout(timeout, collect)
+            .await
+            .map_err(|_| anyhow!("总管初审超时"))
+            .and_then(|inner| inner);
+
+        let _ = cmd_tx.try_send(RuntimeCommand::Stop);
+        events.retire();
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut join)
+            .await
+            .is_err()
+        {
+            join.abort();
+        }
+        if runtime_kind == agenta_protocol::RuntimeKind::Codex {
+            let _ = tokio::fs::remove_dir_all(&codex_session_dir).await;
+        }
+        result
+    }
 }
 
 /// Build the first message for a brand-new Todo session.
@@ -594,6 +804,27 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
     prompt
 }
 
+/// Exact kickoff payload shown in the transcript when starting a Todo without a custom user prompt.
+pub fn kickoff_prompt_preview(ctx: &RuntimeContext, todo: &Todo) -> String {
+    let mut parts = Vec::new();
+    if matches!(
+        ctx.agent.runtime,
+        agenta_protocol::RuntimeKind::Dsh | agenta_protocol::RuntimeKind::Antigravity
+    ) && !ctx.agent.system_prompt.trim().is_empty()
+    {
+        parts.push(format!("[系统提示词]\n{}", ctx.agent.system_prompt.trim()));
+    }
+    parts.push(todo_prompt(todo, &ctx.cwd));
+    if let Some(notes) = ctx
+        .context_notes
+        .as_deref()
+        .filter(|notes| !notes.trim().is_empty())
+    {
+        parts.push(format!("--- 附带上下文（Agenta 记忆与工具说明） ---\n{}", notes.trim()));
+    }
+    parts.join("\n\n")
+}
+
 /// Tells the model which Agenta tools exist and when to reach for them. The
 /// MCP server also publishes schemas, but a model that never looks at its tool
 /// list still needs to know that time and memory are available.
@@ -601,7 +832,7 @@ pub fn agent_tools_hint(is_lead: bool) -> String {
     let mut hint = String::from(
         "Agenta 工具（MCP，服务名 agenta）：\n\
          - get_todo_context：每次接手或续跑时，读取当前 Todo 的最新目标、完成标准和状态，用户编辑后以工具返回的新值为准。\n\
-         - ask_user：需要用户补充信息或决定时，把明确问题持久保存到「需要我」；用户作答后答案回到原会话。\n\
+         - ask_user：后台/定时/无人值守会话（或无原生提问工具的运行时）需要用户决定时，把明确问题持久保存到「需要我」；用户作答后答案回到原会话。前台在线互动且运行时支持原生提问工具（如 Codex 的 request_user_input）时，优先用原生提问原地等回答，不要随意结束当前回合。\n\
          - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前 Todo 安排一次自动跟进；到点会唤醒这段对话。同一 Todo 只保留一个跟进，再次调用会替换。\n\
          - cancel_followup：不再需要跟进时取消。\n\
          - remember / recall：把已验证的结论写进长期记忆，或检索此前会话写下的结论。接手 Todo 前先 recall。\n\
@@ -649,8 +880,21 @@ pub fn queued_user_message_event(
     attachments: &[RuntimeAttachment],
     queue_id: Option<&str>,
 ) -> SessionEvent {
+    user_message_event_with_data(session_id, text, attachments, queue_id, None)
+}
+
+pub fn user_message_event_with_data(
+    session_id: &str,
+    text: &str,
+    attachments: &[RuntimeAttachment],
+    queue_id: Option<&str>,
+    extra_data: Option<&serde_json::Value>,
+) -> SessionEvent {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::UserMessage).text(text);
-    let mut data = serde_json::Map::new();
+    let mut data = match extra_data {
+        Some(serde_json::Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
     if !attachments.is_empty() {
         let files: Vec<_> = attachments
             .iter()
@@ -841,6 +1085,7 @@ mod tests {
                 runtime: agenta_protocol::RuntimeKind::Dsh,
                 model: String::new(),
                 effort: agenta_protocol::Effort::Medium,
+                reasoning_effort: None,
                 approval_reviewer: Default::default(),
                 system_prompt: String::new(),
                 skills: Vec::new(),
@@ -952,5 +1197,87 @@ done
             }
             manager.stop("session").await.unwrap();
         }
+    }
+
+    #[test]
+    fn kickoff_prompt_preview_includes_todo_prompt_and_context_notes() {
+        let mut todo = Todo::new("排查空输出");
+        todo.description = "核对网关日志与上游响应".into();
+        todo.done_when = "确认根因并验证".into();
+        let mut ctx = RuntimeContext {
+            session_id: "s1".into(),
+            agent: Agent {
+                id: "a1".into(),
+                avatar: "O".into(),
+                name: "Oncall bot".into(),
+                title: "排查助手".into(),
+                description: String::new(),
+                color: "#ff9f0a".into(),
+                runtime: agenta_protocol::RuntimeKind::Codex,
+                model: "gpt".into(),
+                effort: agenta_protocol::Effort::High,
+                reasoning_effort: None,
+                approval_reviewer: ApprovalReviewer::User,
+                system_prompt: String::new(),
+                skills: Vec::new(),
+                skill_isolation: false,
+                permissions: Default::default(),
+                bot: None,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            },
+            todo: Some(todo.clone()),
+            workspace: None,
+            cwd: "/tmp/maas".into(),
+            approval_reviewer: ApprovalReviewer::User,
+            codex_source_home: PathBuf::from("/tmp/codex"),
+            agenta_home: PathBuf::from("/tmp/agenta"),
+            mcp: None,
+            resume_session_id: None,
+            send_initial_prompt: true,
+            initial_prompt: None,
+            initial_attachments: Vec::new(),
+            require_acp_model: false,
+            acp_options: Vec::new(),
+            effort_override: None,
+            history_context: None,
+            context_notes: Some("Agenta 记忆：\n- 历史结论".into()),
+            permission_mode: None,
+            codex_options: None,
+        };
+        let codex_preview = kickoff_prompt_preview(&ctx, &todo);
+        assert!(codex_preview.contains("排查空输出"));
+        assert!(codex_preview.contains("确认根因并验证"));
+        assert!(codex_preview.contains("历史结论"));
+
+        ctx.agent.runtime = agenta_protocol::RuntimeKind::Antigravity;
+        ctx.agent.system_prompt = "你是一个专业排查助手。".into();
+        let acp_preview = kickoff_prompt_preview(&ctx, &todo);
+        assert!(acp_preview.contains("[系统提示词]\n你是一个专业排查助手。"));
+    }
+
+    #[test]
+    fn user_message_event_with_data_merges_question_answer_and_queue_id() {
+        let extra = serde_json::json!({
+            "questionAnswer": {
+                "actionId": "q1",
+                "question": "Use prod or canary?",
+                "answer": "Canary first",
+            }
+        });
+        let event = user_message_event_with_data(
+            "session-1",
+            "wrapped prompt",
+            &[],
+            Some("queue-1"),
+            Some(&extra),
+        );
+        assert_eq!(event.kind, SessionEventKind::UserMessage);
+        assert_eq!(event.text.as_deref(), Some("wrapped prompt"));
+        let data = event.data.unwrap();
+        assert_eq!(data["queueId"], "queue-1");
+        assert_eq!(data["questionAnswer"]["actionId"], "q1");
+        assert_eq!(data["questionAnswer"]["question"], "Use prod or canary?");
+        assert_eq!(data["questionAnswer"]["answer"], "Canary first");
     }
 }

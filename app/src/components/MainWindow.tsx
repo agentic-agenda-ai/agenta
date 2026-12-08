@@ -39,7 +39,7 @@ import { PersonalProjectDialog } from "./PersonalProjectDialog";
 import type { JoinSpaceResult } from "../protocol/JoinSpaceResult";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { WorkspacesView } from "./WorkspacesView";
-import { ComposeIcon, EmptyState, ResizableDialog, Toasts } from "./ui";
+import { ComposeIcon, EmptyState, hasOpenModal, ResizableDialog, Toasts } from "./ui";
 import { ConversationSearch, parseMessageLink, type MessageTarget } from "./ConversationSearch";
 import { useConversationMessageSearch } from "./useConversationMessageSearch";
 import { findPendingQuestion } from "./conversation-composer-state";
@@ -412,7 +412,20 @@ export function MainWindow() {
   }, [view, activeSpace, activeSpaceId, spaceId, spaceProjectId, selectedScope, filters, search, selectedTodoId, selectedSessionId, selectedLinkedSessionId,
     selectedApprovalId, workspaceTab, sessionMode, showNarrowDetail, conversationSelection]);
 
-  const { allTodos, archivedTodos, needsMeTodos, nextSteps, closureBlocks, activeSessions, standaloneApprovals, inboxCount } = useMemo(() => {
+  const {
+    allTodos,
+    archivedTodos,
+    needsMeTodos,
+    nextSteps,
+    closureBlocks,
+    activeSessions,
+    standaloneApprovals,
+    inboxCount,
+    runningTodoCount,
+    runningStandaloneCount,
+    runningByProject,
+    runningByGroup,
+  } = useMemo(() => {
     const activeSessions = (bootstrap?.sessions ?? [])
       .filter((session) => session.status !== "archived")
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -434,8 +447,36 @@ export function MainWindow() {
     }
     const needsMeTodos = allTodos.filter((todo) => todoAttention(nextSteps.get(todo.id)));
     const inboxCount = (bootstrap?.inbox ?? []).filter((item) => inboxSection(item) === "pending").length;
-    return { allTodos, archivedTodos, needsMeTodos, nextSteps, closureBlocks, activeSessions, standaloneApprovals, inboxCount };
-  }, [bootstrap, eventsBySession, connection]);
+    const runningByProject = new Map<string, number>();
+    const runningByGroup = new Map<string, number>();
+    let runningTodoCount = 0;
+    for (const todo of allTodos) {
+      if (nextSteps.get(todo.id)?.kind !== "running") continue;
+      runningTodoCount += 1;
+      const project = projects && todoProject(todo, projects);
+      if (project) {
+        runningByProject.set(project.id, (runningByProject.get(project.id) ?? 0) + 1);
+      }
+      if (todo.groupId) {
+        runningByGroup.set(todo.groupId, (runningByGroup.get(todo.groupId) ?? 0) + 1);
+      }
+    }
+    const runningStandaloneCount = activeSessions.filter((session) => !session.todoId && isRunning(session)).length;
+    return {
+      allTodos,
+      archivedTodos,
+      needsMeTodos,
+      nextSteps,
+      closureBlocks,
+      activeSessions,
+      standaloneApprovals,
+      inboxCount,
+      runningTodoCount,
+      runningStandaloneCount,
+      runningByProject,
+      runningByGroup,
+    };
+  }, [bootstrap, eventsBySession, connection, projects]);
   const workspaceShortcutId = selectedScope?.kind === "workspace" ? selectedScope.id : undefined;
   const workspaceScope = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceShortcutId);
   const workspaceScopeId = workspaceShortcutId === temporaryWorkspaceId ? temporaryWorkspaceId : workspaceScope?.id;
@@ -1216,6 +1257,10 @@ export function MainWindow() {
           inboxCount={inboxCount}
           needsMeCount={needsMeCount}
           todayCount={todayBuckets.size}
+          runningTodoCount={runningTodoCount}
+          runningStandaloneCount={runningStandaloneCount}
+          runningByProject={runningByProject}
+          runningByGroup={runningByGroup}
           connected={connection === "online"}
           onView={browse}
           onShortcut={openScope}
@@ -1316,7 +1361,7 @@ export function MainWindow() {
                       </div>
                     ) : null}
                   </div>
-                  {!archiveView && !projectScope?.archived && view !== "needs_me" ? <button className="list-create-action" type="button"
+                  {!archiveView && !projectScope?.archived ? <button className="list-create-action" type="button"
                     disabled={awaitingProjectScope} aria-haspopup={todoView ? "dialog" : undefined}
                     onClick={(event) => {
                       if (todoView) {
@@ -1509,6 +1554,8 @@ export function MainWindow() {
                 onProject={openSessionProject}
                 messageTarget={messageTarget}
                 onForkedConversation={openForkedConversation}
+                onRenameSession={(target, nextTitle) => runSessionAction(target, "rename", nextTitle)}
+                onSessionAction={(target, action) => { void runSessionAction(target, action); }}
               />
             ) : (
               <div className="detail-pane">
@@ -1580,7 +1627,7 @@ export function MainWindow() {
             aria-label={captureMode === "capture" ? t("快速录入") : undefined}
             aria-labelledby={captureMode === "todo" ? "todo-create-title" : undefined}
             onKeyDown={(event) => {
-              if (event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+              if (event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing && !hasOpenModal()) {
                 setCaptureMode(null);
               }
             }}

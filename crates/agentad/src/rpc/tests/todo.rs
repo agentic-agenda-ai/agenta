@@ -452,3 +452,102 @@ async fn prerequisites_reject_invalid_edges_and_gate_new_sessions() {
     assert!(update(b, vec![]).await.is_ok());
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn ask_user_reason_and_todo_complete_and_delete_cleanup() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Owner", Vec::new()).await;
+    let todo: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.create",
+            Some(json!({
+                "title": "Parent task",
+                "groupId": group.id,
+                "temporaryWorkspace": true,
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let child: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.create",
+            Some(json!({
+                "title": "Child task",
+                "groupId": group.id,
+                "parentId": todo.id,
+                "temporaryWorkspace": true,
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let session = launch(
+        &state,
+        json!({ "todoId": todo.id, "agentId": lead.agent_id, "temporaryWorkspace": true }),
+    )
+    .await
+    .unwrap();
+
+    let question = dispatch(
+        &state,
+        "session.askUser",
+        Some(json!({ "sessionId": session.id, "question": "Confirm API schema?\nMore details here" })),
+    )
+    .await
+    .unwrap();
+    let after_ask = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(
+        after_ask.needs_me_reason.as_deref(),
+        Some("等待回答：Confirm API schema?")
+    );
+    assert_ne!(
+        after_ask.needs_me_reason.as_deref(),
+        Some(format!("等待回答：{}", question["id"].as_str().unwrap()).as_str())
+    );
+
+    let followup = dispatch(
+        &state,
+        "session.followup",
+        Some(json!({ "sessionId": session.id, "delaySeconds": 60, "prompt": "Check again" })),
+    )
+    .await
+    .unwrap();
+    agenta_core::memory::remember(
+        &state.store,
+        MemoryScope::Todo,
+        &todo.id,
+        "Todo memory",
+        None,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let completed: Todo = serde_json::from_value(
+        dispatch(&state, "todo.complete", Some(json!({ "id": todo.id, "done": true })))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(completed.needs_me_reason, None);
+    assert!(agenta_core::routines::find(&state.store, followup["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .is_none());
+
+    dispatch(&state, "todo.delete", Some(json!({ "id": todo.id })))
+        .await
+        .unwrap();
+    assert!(agenta_core::memory::list(&state.store, MemoryScope::Todo, &todo.id)
+        .await
+        .unwrap()
+        .is_empty());
+    let detached_child = state.store.get_todo(&child.id).await.unwrap().unwrap();
+    assert_eq!(detached_child.parent_id, None);
+    cleanup(state).await;
+}

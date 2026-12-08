@@ -1,3 +1,4 @@
+import { CheckIcon, SearchIcon, StarIcon as LucideStarIcon, XIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { t } from "../lib/i18n";
 import { runtimeLabel } from "../lib/format";
@@ -14,41 +15,20 @@ import {
   type UnifiedModelChoice,
 } from "../lib/model-favorites";
 import type { Agent, RuntimeInfo, RuntimeKind } from "../protocol";
+import { cn } from "../lib/cn";
 import { reasoningName } from "./useCodexComposer";
-import { RuntimeIcon, StarIcon } from "./RuntimeIcon";
+import { RuntimeIcon } from "./RuntimeIcon";
 import { Avatar } from "./ui";
 import { useComposerPopover } from "./useComposerPopover";
+import { FastBolt } from "./chat/EffortGlyph";
+import { ComposerPermissionsMenu, type PermissionOptionItem } from "./chat/ComposerPermissions";
+import { Kbd } from "./t3-ui/kbd";
 import "./ComposerModelPicker.css";
 
 type RailTab = "favorites" | RuntimeKind;
 
 function modelKey(runtime: RuntimeKind, id: string) {
   return `${runtime}:${id}`;
-}
-
-function SearchLensIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="7.1" cy="7.1" r="4.5" stroke="currentColor" strokeWidth="1.5" />
-      <path d="m10.6 10.6 3.1 3.1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-    </svg>
-  );
-}
-
-function LightningIcon() {
-  return (
-    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M9.2 1.8 3.6 9.1h4.1l-1 5.1 5.7-7.3H8.3l.9-5.1Z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function ShieldSmallIcon() {
-  return (
-    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M8 2.1 13 4v3.8c0 3.1-2.1 5.1-5 6.1-2.9-1-5-3-5-6.1V4l5-1.9Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-    </svg>
-  );
 }
 
 export function ComposerModelPicker({
@@ -64,11 +44,14 @@ export function ComposerModelPicker({
   runtimeBusy = false,
   busy = false,
   connected = true,
-  agentName,
   hasWorkspace = false,
   effectivePermissions = [],
   activePermissionMode = "on-request",
   permissionName,
+  permissionTitle,
+  permissionOptions,
+  permissionSelectedLabel,
+  permissionDisabled,
   onSelectTarget,
   onSaveWorkspaceDefault,
   onSelectPermission,
@@ -91,6 +74,10 @@ export function ComposerModelPicker({
   effectivePermissions?: string[];
   activePermissionMode?: string;
   permissionName?: (mode: string) => string;
+  permissionTitle?: string;
+  permissionOptions?: readonly PermissionOptionItem[];
+  permissionSelectedLabel?: string;
+  permissionDisabled?: boolean;
   onSelectTarget: (target: {
     runtime: RuntimeKind;
     modelId: string;
@@ -103,19 +90,48 @@ export function ComposerModelPicker({
 }) {
   const searchInput = useRef<HTMLInputElement>(null);
   const modelList = useRef<HTMLDivElement>(null);
+  const effortColumnRef = useRef<HTMLDivElement>(null);
   const popover = useComposerPopover(anchor);
   const composing = useRef(false);
+  const [optimisticTarget, setOptimisticTarget] = useState<{
+    runtime: RuntimeKind;
+    modelId: string;
+    effort?: string;
+    fast?: boolean;
+  } | null>(null);
+  const prevBusyRef = useRef(busy);
+  useEffect(() => {
+    const wasBusy = prevBusyRef.current;
+    prevBusyRef.current = busy;
+    if (wasBusy && !busy) {
+      setOptimisticTarget(null);
+    }
+  }, [busy]);
+  useEffect(() => {
+    if (!optimisticTarget || busy) return;
+    if (
+      optimisticTarget.runtime === activeRuntime &&
+      optimisticTarget.modelId === activeModelId &&
+      normalizeEffort(optimisticTarget.effort) === normalizeEffort(activeEffort) &&
+      (optimisticTarget.fast === undefined || optimisticTarget.fast === codexFast)
+    ) {
+      setOptimisticTarget(null);
+    }
+  }, [optimisticTarget, busy, activeRuntime, activeModelId, activeEffort, codexFast]);
+
+  const effectiveRuntime = optimisticTarget?.runtime ?? activeRuntime;
+  const effectiveModelId = optimisticTarget?.modelId ?? activeModelId;
+  const effectiveEffort = normalizeEffort(optimisticTarget ? optimisticTarget.effort : activeEffort);
+  const effectiveFast = optimisticTarget?.fast ?? codexFast;
+
   const [favorites, setFavorites] = useState<FavoriteModelRef[]>(() => loadFavoriteModels(models));
   const [railTab, setRailTab] = useState<RailTab>(() => {
-    const activeKey = activeRuntime && activeModelId ? modelKey(activeRuntime, activeModelId) : undefined;
+    const activeKey = effectiveRuntime && effectiveModelId ? modelKey(effectiveRuntime, effectiveModelId) : undefined;
     const isFav = activeKey && favorites.some((fav) => modelKey(fav.runtime, fav.modelId) === activeKey);
-    return isFav ? "favorites" : activeRuntime ?? "favorites";
+    return isFav ? "favorites" : effectiveRuntime ?? "favorites";
   });
   const [search, setSearch] = useState("");
   const [highlightedIndex, setHighlightedIndex] = useState(0);
-  const [inspectedKey, setInspectedKey] = useState<string | undefined>(() =>
-    activeRuntime && activeModelId ? modelKey(activeRuntime, activeModelId) : undefined,
-  );
 
   const modelByKey = useMemo(
     () => new Map(models.map((entry) => [modelKey(entry.runtime, entry.id), entry])),
@@ -160,15 +176,13 @@ export function ComposerModelPicker({
 
   useLayoutEffect(() => {
     const activeIndex = visibleModels.findIndex(
-      (entry) => entry.runtime === activeRuntime && entry.id === activeModelId,
+      (entry) => entry.runtime === effectiveRuntime && entry.id === effectiveModelId,
     );
     const index = Math.max(0, activeIndex);
-    const entry = visibleModels[index];
     setHighlightedIndex(index);
-    setInspectedKey(entry && modelKey(entry.runtime, entry.id));
     if (modelList.current) modelList.current.scrollTop = 0;
     revealModel(index);
-  }, [railTab, query, activeRuntime, activeModelId]);
+  }, [railTab, query]);
 
   function revealModel(index: number) {
     const list = modelList.current;
@@ -180,29 +194,38 @@ export function ComposerModelPicker({
     else if (option.bottom > viewport.bottom) list.scrollTop += option.bottom - viewport.bottom;
   }
 
-  const inspectedModel = useMemo(() => {
-    if (inspectedKey) {
-      const fromVisible = visibleModels.find((entry) => modelKey(entry.runtime, entry.id) === inspectedKey);
-      if (fromVisible) return fromVisible;
-      const fromAll = modelByKey.get(inspectedKey);
-      if (fromAll && (query || railTab === "favorites" || fromAll.runtime === railTab)) {
-        return fromAll;
-      }
-    }
-    return visibleModels[highlightedIndex] ?? visibleModels[0] ?? (
-      activeRuntime && activeModelId ? modelByKey.get(modelKey(activeRuntime, activeModelId)) : undefined
+  function focusEffort(target: "levels" | "any" = "levels") {
+    const container = effortColumnRef.current;
+    if (!container) return;
+    const checkedLevel = container.querySelector<HTMLElement>(
+      '[data-effort-level][aria-checked="true"]:not(:disabled)',
     );
-  }, [activeModelId, activeRuntime, highlightedIndex, inspectedKey, modelByKey, query, railTab, visibleModels]);
+    const firstLevel = container.querySelector<HTMLElement>('[data-effort-level]:not(:disabled)');
+    const anyRow =
+      target === "any" ? container.querySelector<HTMLElement>('[data-effort-row]:not(:disabled)') : null;
+    const targetEl = checkedLevel ?? firstLevel ?? anyRow;
+    if (targetEl) {
+      targetEl.focus({ preventScroll: true });
+    } else {
+      popover.current?.focus({ preventScroll: true });
+    }
+  }
 
-  const isInspectingActive = Boolean(
-    inspectedModel && inspectedModel.runtime === activeRuntime && inspectedModel.id === activeModelId,
-  );
-  const normalizedActiveEffort = normalizeEffort(activeEffort);
-  const selectedOrDefaultEffort = inspectedModel ? pickEffortForModel(inspectedModel, normalizedActiveEffort) : undefined;
+  // Right Effort column + Footer always follow the active selected model (never pointer hover).
+  const activeModel = useMemo(() => {
+    if (effectiveRuntime && effectiveModelId) {
+      const exact = modelByKey.get(modelKey(effectiveRuntime, effectiveModelId));
+      if (exact) return exact;
+    }
+    return visibleModels[0] ?? models[0];
+  }, [effectiveModelId, effectiveRuntime, modelByKey, models, visibleModels]);
+
+  const selectedOrDefaultEffort = activeModel
+    ? pickEffortForModel(activeModel, effectiveEffort)
+    : undefined;
 
   function modelBlockedReason(model: UnifiedModelChoice): string | undefined {
     if (!connected) return t("连接恢复后可用");
-    if (busy) return t("请等待当前操作完成");
     if (isSession && runtimeBusy && model.runtime !== sessionRuntime) {
       return t("当前回合结束后可切换运行时");
     }
@@ -214,19 +237,43 @@ export function ComposerModelPicker({
 
   function handleSelectModel(model: UnifiedModelChoice, chosenEffort?: string) {
     if (modelBlockedReason(model)) return;
-    const effort = chosenEffort ?? pickEffortForModel(model, normalizedActiveEffort);
-    const nextFast = model.runtime === "codex"
-      ? (model.codexFast
-          ? (model.runtime === activeRuntime && model.id === activeModelId ? codexFast : false)
-          : false)
-      : undefined;
-    onSelectTarget({
+    const effort = chosenEffort ?? pickEffortForModel(model, effectiveEffort);
+    const nextFast =
+      model.runtime === "codex"
+        ? model.codexFast
+          ? effectiveRuntime === "codex"
+            ? effectiveFast
+            : false
+          : false
+        : undefined;
+    const nextTarget = {
       runtime: model.runtime,
       modelId: model.id,
       effort,
       fast: nextFast,
-    });
-    onClose();
+    };
+    setOptimisticTarget(nextTarget);
+    const visibleIndex = visibleModels.findIndex(
+      (entry) => entry.runtime === model.runtime && entry.id === model.id,
+    );
+    if (visibleIndex >= 0) setHighlightedIndex(visibleIndex);
+    onSelectTarget(nextTarget);
+    if (chosenEffort === undefined) {
+      requestAnimationFrame(() => focusEffort("levels"));
+    }
+  }
+
+  function handleSelectFast(nextFast: boolean) {
+    if (!activeModel || activeModel.runtime !== "codex" || modelBlockedReason(activeModel)) return;
+    if (nextFast === effectiveFast) return;
+    const nextTarget = {
+      runtime: activeModel.runtime,
+      modelId: activeModel.id,
+      effort: selectedOrDefaultEffort,
+      fast: nextFast,
+    };
+    setOptimisticTarget(nextTarget);
+    onSelectTarget(nextTarget);
   }
 
   function handleToggleFavorite(ref: FavoriteModelRef) {
@@ -259,14 +306,45 @@ export function ComposerModelPicker({
       }
       return;
     }
+
+    const insideEffort =
+      event.target instanceof Node && effortColumnRef.current?.contains(event.target);
+    if (insideEffort && effortColumnRef.current) {
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        searchInput.current?.focus({ preventScroll: true });
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        const rows = Array.from(
+          effortColumnRef.current.querySelectorAll<HTMLElement>('[data-effort-row="true"]:not(:disabled)'),
+        );
+        const index = rows.findIndex((row) => row === document.activeElement);
+        if (rows.length > 0 && index >= 0) {
+          event.preventDefault();
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          const next = rows[(index + step + rows.length) % rows.length];
+          next?.focus({ preventScroll: true });
+        }
+        return;
+      }
+    }
+
     if (event.target !== searchInput.current) return;
+    if (
+      event.key === "ArrowRight" &&
+      searchInput.current.selectionStart === searchInput.current.selectionEnd &&
+      searchInput.current.selectionEnd === search.length
+    ) {
+      event.preventDefault();
+      focusEffort("any");
+      return;
+    }
     if (visibleModels.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
       const step = event.key === "ArrowDown" ? 1 : -1;
       const next = (highlightedIndex + step + visibleModels.length) % visibleModels.length;
       setHighlightedIndex(next);
-      const nextModel = visibleModels[next];
-      if (nextModel) setInspectedKey(modelKey(nextModel.runtime, nextModel.id));
       revealModel(next);
       return;
     }
@@ -279,28 +357,39 @@ export function ComposerModelPicker({
     }
   }
 
-  const inspectedBlocked = inspectedModel ? modelBlockedReason(inspectedModel) : undefined;
-  const inspectedPermissionTarget = inspectedModel?.runtime === "codex" || railTab === "codex" || activeRuntime === "codex";
-  const nextPermissionMode = effectivePermissions.length > 1
-    ? effectivePermissions[(effectivePermissions.indexOf(activePermissionMode) + 1) % effectivePermissions.length]
-    : undefined;
+  const activeBlocked = activeModel ? modelBlockedReason(activeModel) : undefined;
+  const fallbackPermissionOptions: PermissionOptionItem[] = useMemo(() => {
+    if (permissionOptions?.length) return [...permissionOptions];
+    if (!effectivePermissions.length || !permissionName) return [];
+    return effectivePermissions.map((mode) => ({
+      value: mode,
+      label: permissionName(mode),
+      description: permissionName(mode),
+      icon: () => null,
+    }));
+  }, [effectivePermissions, permissionName, permissionOptions]);
+
+  const showSpeedControl =
+    activeModel?.runtime === "codex" && (activeModel.codexFast || effectiveFast);
 
   return (
     <div
       ref={popover}
       popover="manual"
-      className="composer-popover composer-model-picker"
+      tabIndex={-1}
+      data-composer-floating-layer="true"
+      className="t3-portal dropdown-glass composer-popover composer-model-picker"
       role="dialog"
       aria-label={t("选择模型与思考强度")}
       onKeyDown={handleKeyDown}
-      onMouseDown={(event) => {
-        if (event.target instanceof Element && event.target.closest("button")) {
-          event.preventDefault();
-        }
-      }}
     >
       <div className="composer-model-picker__body">
-        <div className="composer-model-picker__rail" role="tablist" aria-orientation="vertical" aria-label={t("运行时")}>
+        <div
+          className="composer-model-picker__rail"
+          role="tablist"
+          aria-orientation="vertical"
+          aria-label={t("运行时")}
+        >
           <button
             type="button"
             role="tab"
@@ -308,9 +397,12 @@ export function ComposerModelPicker({
             className={`picker-rail-btn${railTab === "favorites" && !query ? " is-active" : ""}`}
             data-tooltip={t("常用模型")}
             aria-label={t("常用模型")}
-            onClick={() => { setRailTab("favorites"); setSearch(""); }}
+            onClick={() => {
+              setRailTab("favorites");
+              setSearch("");
+            }}
           >
-            <StarIcon filled size={16} />
+            <LucideStarIcon className="size-4 fill-current" aria-hidden="true" />
           </button>
           <div className="picker-rail-divider" aria-hidden="true" />
           {RUNTIME_ORDER.map((kind) => {
@@ -325,12 +417,15 @@ export function ComposerModelPicker({
                 disabled={!usable}
                 aria-selected={selected}
                 className={`picker-rail-btn${selected ? " is-active" : ""}`}
-                title={!usable ? (info?.detail || t("运行时当前不可用")) : undefined}
+                title={!usable ? info?.detail || t("运行时当前不可用") : undefined}
                 data-tooltip={usable ? runtimeLabel[kind] : undefined}
                 aria-label={runtimeLabel[kind]}
-                onClick={() => { setRailTab(kind); setSearch(""); }}
+                onClick={() => {
+                  setRailTab(kind);
+                  setSearch("");
+                }}
               >
-                <RuntimeIcon runtime={kind} size={17} />
+                <RuntimeIcon runtime={kind} size={16} />
               </button>
             );
           })}
@@ -338,7 +433,7 @@ export function ComposerModelPicker({
 
         <div className="composer-model-picker__models">
           <div className="picker-search-wrap">
-            <SearchLensIcon />
+            <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             <input
               ref={searchInput}
               type="text"
@@ -350,17 +445,24 @@ export function ComposerModelPicker({
                 setSearch(event.currentTarget.value);
                 setHighlightedIndex(0);
               }}
-              onCompositionStart={() => { composing.current = true; }}
-              onCompositionEnd={() => { composing.current = false; }}
+              onCompositionStart={() => {
+                composing.current = true;
+              }}
+              onCompositionEnd={() => {
+                composing.current = false;
+              }}
             />
             {search ? (
               <button
                 type="button"
                 className="picker-search-clear"
                 aria-label={t("清空")}
-                onClick={() => { setSearch(""); searchInput.current?.focus(); }}
+                onClick={() => {
+                  setSearch("");
+                  searchInput.current?.focus();
+                }}
               >
-                ×
+                <XIcon className="size-3.5" aria-hidden="true" />
               </button>
             ) : null}
           </div>
@@ -377,23 +479,22 @@ export function ComposerModelPicker({
             ) : (
               visibleModels.map((entry, index) => {
                 const key = modelKey(entry.runtime, entry.id);
-                const isActive = entry.runtime === activeRuntime && entry.id === activeModelId;
+                const isActive = entry.runtime === effectiveRuntime && entry.id === effectiveModelId;
                 const isHighlighted = index === highlightedIndex;
-                const isInspected = inspectedModel && modelKey(inspectedModel.runtime, inspectedModel.id) === key;
                 const blocked = modelBlockedReason(entry);
                 const starred = favoriteSet.has(key);
                 const showShortcut = railTab === "favorites" && !query && index < 9;
-                const showCrossRuntime = isSession && sessionRuntime && entry.runtime !== sessionRuntime;
+                const showCrossRuntime =
+                  isSession && sessionRuntime && entry.runtime !== sessionRuntime;
                 return (
                   <div
                     key={key}
                     className="picker-model-row"
                     data-active={isActive || undefined}
-                    data-highlighted={isHighlighted || isInspected || undefined}
+                    data-highlighted={isHighlighted || undefined}
                     data-disabled={blocked ? true : undefined}
                     onPointerMove={() => {
                       setHighlightedIndex(index);
-                      setInspectedKey(key);
                     }}
                   >
                     <button
@@ -403,15 +504,22 @@ export function ComposerModelPicker({
                       aria-disabled={Boolean(blocked) || undefined}
                       disabled={Boolean(blocked)}
                       className="picker-model-main"
-                      title={blocked ?? (entry.name !== entry.rawName ? `${entry.name} (${entry.rawName})` : entry.description || entry.name)}
+                      title={
+                        blocked ??
+                        (entry.name !== entry.rawName
+                          ? `${entry.name} (${entry.rawName})`
+                          : entry.description || entry.name)
+                      }
                       onClick={() => handleSelectModel(entry)}
                     >
                       <RuntimeIcon runtime={entry.runtime} size={15} className="picker-model-icon" />
                       <span className="picker-model-name">{entry.name}</span>
-                      {(query || showCrossRuntime) ? (
+                      {query || showCrossRuntime ? (
                         <span className="picker-model-runtime-tag">{runtimeLabel[entry.runtime]}</span>
                       ) : null}
-                      {isActive ? <span className="picker-model-check" aria-hidden="true">✓</span> : null}
+                      {isActive ? (
+                        <CheckIcon className="picker-model-check size-3.5 shrink-0" aria-hidden="true" />
+                      ) : null}
                     </button>
                     <button
                       type="button"
@@ -423,9 +531,12 @@ export function ComposerModelPicker({
                         handleToggleFavorite({ runtime: entry.runtime, modelId: entry.id });
                       }}
                     >
-                      <StarIcon filled={starred} size={13} />
+                      <LucideStarIcon
+                        className={cn("size-3.5", starred && "fill-current")}
+                        aria-hidden="true"
+                      />
                     </button>
-                    {showShortcut ? <kbd className="picker-shortcut">⌘{index + 1}</kbd> : null}
+                    {showShortcut ? <Kbd className="picker-shortcut">⌘{index + 1}</Kbd> : null}
                   </div>
                 );
               })
@@ -433,69 +544,57 @@ export function ComposerModelPicker({
           </div>
         </div>
 
-        <div className="composer-model-picker__effort">
+        <div
+          ref={effortColumnRef}
+          className="composer-model-picker__effort"
+          data-model-picker-effort=""
+        >
           <div className="picker-effort-head">
             <span className="picker-effort-title">{t("推理强度")}</span>
-            {inspectedModel ? (
-              <span className="picker-effort-model" title={inspectedModel.name}>{inspectedModel.name}</span>
+            {activeModel ? (
+              <span className="picker-effort-model" title={activeModel.name}>
+                {activeModel.name}
+              </span>
             ) : null}
           </div>
 
-          <div className="picker-effort-list" role="listbox" aria-label={t("推理强度")}>
-            {!inspectedModel || inspectedModel.efforts.length === 0 ? (
+          <div className="picker-effort-list" role="radiogroup" aria-label={t("推理强度")}>
+            {!activeModel || activeModel.efforts.length === 0 ? (
               <div className="picker-effort-empty">{t("没有可选的推理强度")}</div>
             ) : (
-              inspectedModel.efforts.map((effort) => {
-                const selected = isInspectingActive
-                  ? normalizedActiveEffort === effort
-                  : selectedOrDefaultEffort === effort;
+              activeModel.efforts.map((effort) => {
+                const selected = selectedOrDefaultEffort === effort;
+                const isDefaultEffort = activeModel.defaultEffort === effort;
                 return (
                   <button
                     key={effort}
                     type="button"
-                    role="option"
-                    aria-selected={selected}
-                    disabled={Boolean(inspectedBlocked)}
-                    title={inspectedBlocked}
+                    role="radio"
+                    aria-checked={selected}
+                    data-effort-row="true"
+                    data-effort-level={effort}
+                    tabIndex={selected ? 0 : -1}
+                    disabled={Boolean(activeBlocked)}
+                    title={activeBlocked}
                     className={`picker-effort-option${selected ? " is-selected" : ""}`}
-                    onClick={() => handleSelectModel(inspectedModel, effort)}
+                    onClick={() => handleSelectModel(activeModel, effort)}
                   >
-                    <span>{reasoningName(effort)}</span>
-                    {selected ? <span className="picker-model-check" aria-hidden="true">✓</span> : null}
+                    <span className="min-w-0 flex-1 truncate">{reasoningName(effort)}</span>
+                    <span className="inline-flex shrink-0 items-center gap-1.5">
+                      {!selected && isDefaultEffort ? (
+                        <span className="picker-effort-default">{t("默认")}</span>
+                      ) : null}
+                      {selected ? (
+                        <CheckIcon className="picker-model-check size-3.5 shrink-0" aria-hidden="true" />
+                      ) : null}
+                    </span>
                   </button>
                 );
               })
             )}
           </div>
 
-          {inspectedModel?.runtime === "codex" && inspectedModel.codexFast ? (
-            <div className="picker-effort-extra">
-              <button
-                type="button"
-                className={`picker-fast-row${isInspectingActive && codexFast ? " is-active" : ""}`}
-                disabled={!connected || busy}
-                aria-pressed={isInspectingActive ? codexFast : false}
-                onClick={() => {
-                  const effort = isInspectingActive
-                    ? normalizedActiveEffort
-                    : pickEffortForModel(inspectedModel);
-                  onSelectTarget({
-                    runtime: inspectedModel.runtime,
-                    modelId: inspectedModel.id,
-                    effort,
-                    fast: isInspectingActive ? !codexFast : true,
-                  });
-                  onClose();
-                }}
-              >
-                <LightningIcon />
-                <span>{t("快速模式")}</span>
-                <span className="picker-fast-badge">{isInspectingActive && codexFast ? "ON" : "OFF"}</span>
-              </button>
-            </div>
-          ) : null}
-
-          {isSession && sessionRuntime && inspectedModel && inspectedModel.runtime !== sessionRuntime ? (
+          {isSession && sessionRuntime && activeModel && activeModel.runtime !== sessionRuntime ? (
             <p className="picker-handoff-note">
               {t("切换后会保留对话。较长的历史会优先交接最初请求和近期消息。")}
             </p>
@@ -505,37 +604,64 @@ export function ComposerModelPicker({
 
       <div className="composer-model-picker__footer">
         <div className="picker-footer-left">
-          {agentName ? (
-            <span className="picker-footer-agent" title={agentName}>
-              {t("Agent")} · {agentName}
-            </span>
+          {showSpeedControl ? (
+            <div
+              role="radiogroup"
+              aria-label={t("响应速度")}
+              className="picker-speed-group flex rounded-lg bg-input/40 p-0.5"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!effectiveFast}
+                data-checked={!effectiveFast || undefined}
+                disabled={!connected || Boolean(activeBlocked)}
+                className="picker-speed-segment"
+                onClick={() => handleSelectFast(false)}
+              >
+                {t("标准")}
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={effectiveFast}
+                data-checked={effectiveFast || undefined}
+                disabled={!connected || Boolean(activeBlocked)}
+                className="picker-speed-segment"
+                onClick={() => handleSelectFast(true)}
+              >
+                <FastBolt filled={effectiveFast} />
+                <span>{t("快速")}</span>
+              </button>
+            </div>
           ) : null}
-          {hasWorkspace && onSaveWorkspaceDefault && activeRuntime && activeModelId ? (
+          {hasWorkspace && onSaveWorkspaceDefault && activeModel ? (
             <button
               type="button"
               className="picker-footer-action"
-              disabled={!connected || busy}
-              title={t("用于该 Agent 在此工作区的新会话")}
+              disabled={!connected}
+              title={t("将当前模型设为此工作区默认")}
               onClick={() => {
-                onSaveWorkspaceDefault(activeRuntime, activeModelId, normalizedActiveEffort);
+                onSaveWorkspaceDefault(activeModel.runtime, activeModel.id, selectedOrDefaultEffort);
               }}
             >
-              {t("设为此工作区默认")}
+              {t("设为默认")}
             </button>
           ) : null}
         </div>
-        {inspectedPermissionTarget && nextPermissionMode && onSelectPermission && permissionName ? (
-          <button
-            type="button"
-            className="picker-footer-permission"
-            data-mode={activePermissionMode}
-            disabled={!connected || busy || (isSession && runtimeBusy)}
-            title={isSession && runtimeBusy ? t("当前回合结束后可用") : t("点击切换此会话审批策略")}
-            onClick={() => onSelectPermission(nextPermissionMode)}
-          >
-            <ShieldSmallIcon />
-            <span>{permissionName(activePermissionMode)}</span>
-          </button>
+        {fallbackPermissionOptions.length > 1 && onSelectPermission ? (
+          <ComposerPermissionsMenu
+            variant="picker-footer"
+            title={permissionTitle ?? t("权限")}
+            value={activePermissionMode}
+            selectedLabel={
+              permissionSelectedLabel ?? permissionName?.(activePermissionMode) ?? activePermissionMode
+            }
+            options={fallbackPermissionOptions}
+            disabled={permissionDisabled ?? (!connected || (isSession && runtimeBusy))}
+            disabledTitle={isSession && runtimeBusy ? t("当前回合结束后可用") : undefined}
+            onChange={onSelectPermission}
+          />
         ) : null}
       </div>
     </div>
@@ -570,7 +696,8 @@ export function ComposerAgentPicker({
     <div
       ref={popover}
       popover="manual"
-      className="composer-popover composer-agent-picker"
+      data-composer-floating-layer="true"
+      className="t3-portal dropdown-glass composer-popover composer-agent-picker"
       tabIndex={-1}
       role="dialog"
       aria-label={t("选择 Agent")}
@@ -589,8 +716,11 @@ export function ComposerAgentPicker({
       <div className="composer-agent-picker__list" role="listbox" aria-label={t("承担 Agent")}>
         {agents.map((agent) => {
           const active = agent.id === activeAgentId;
-          const catalogEntry = models?.find((entry) => entry.runtime === agent.runtime && entry.id === agent.model);
-          const modelTitle = catalogEntry?.name ?? formatModelTitle(agent.runtime, agent.model, agent.model).title;
+          const catalogEntry = models?.find(
+            (entry) => entry.runtime === agent.runtime && entry.id === agent.model,
+          );
+          const modelTitle =
+            catalogEntry?.name ?? formatModelTitle(agent.runtime, agent.model, agent.model).title;
           const effort = catalogEntry ? pickEffortForModel(catalogEntry, agent.effort) : agent.effort;
           return (
             <button
@@ -612,10 +742,13 @@ export function ComposerAgentPicker({
                 <span className="composer-agent-picker__name">{agent.name}</span>
                 <span className="composer-agent-picker__meta">
                   <RuntimeIcon runtime={agent.runtime} size={12} />
-                  <span>{runtimeLabel[agent.runtime]} · {modelTitle}{effort ? ` · ${reasoningName(effort)}` : ""}</span>
+                  <span>
+                    {runtimeLabel[agent.runtime]} · {modelTitle}
+                    {effort ? ` · ${reasoningName(effort)}` : ""}
+                  </span>
                 </span>
               </span>
-              {active ? <span className="picker-model-check" aria-hidden="true">✓</span> : null}
+              {active ? <CheckIcon className="picker-model-check size-3.5 shrink-0" aria-hidden="true" /> : null}
             </button>
           );
         })}

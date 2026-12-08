@@ -139,7 +139,7 @@ export function resolveRuntimeModels(
     }
   }
 
-  if (liveEffort) {
+  if (liveEffort && liveEffort.efforts.length > 0) {
     const current = out.find((model) => model.runtime === activeRuntime && model.id === liveEffort.modelId);
     if (current) {
       current.efforts = liveEffort.efforts;

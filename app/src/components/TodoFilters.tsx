@@ -4,6 +4,7 @@ import type { TodoSort } from "../lib/todoAgenda";
 import type { TodoFilters as Filters, TodoShortcut } from "../types";
 import { todoStatusLabel } from "../lib/format";
 import { emptyTodoFilters, temporaryWorkspaceId, todoStages } from "../lib/todos";
+import { AllItemsIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 
 export function TodoFilters({
@@ -34,14 +35,9 @@ export function TodoFilters({
   const statuses = candidates.some((todo) => todo.status === "archived")
     ? [...todoStages, "archived" as const] : todoStages;
   const projectNavigation = bootstrap?.projects !== undefined;
-  const scopes = [
-    {
-      kind: "workspace", field: "workspaceId", label: t(projectNavigation ? "执行目录" : "工作区"),
-      allLabel: t(projectNavigation ? "所有执行目录" : "所有工作区"),
-      entries: [{ id: temporaryWorkspaceId, name: t("临时工作区") }, ...bootstrap.workspaces],
-    },
-    { kind: "group", field: "groupId", label: t("小组"), allLabel: t("所有小组"), entries: bootstrap.groups },
-  ] as const;
+  const showWorkspaceFilter = scope?.kind !== "workspace" && (bootstrap.workspaces.length > 0 || Boolean(filters.workspaceId));
+  const showAssigneeFilter = scope?.kind !== "group" && (bootstrap.groups.length > 0 || bootstrap.agents.length > 0);
+  const splitAssigneeSections = bootstrap.groups.length > 0 && bootstrap.agents.length > 0;
   const hasActiveFilters = Object.values(filters).some(Boolean);
 
   return (
@@ -57,22 +53,52 @@ export function TodoFilters({
         ]}
         onChange={(status) => onChange({ ...filters, status })}
       /> : null}
-      {scopes.filter(({ kind, entries }) => kind !== scope?.kind && entries.length).map(
-        ({ kind, field, label, allLabel, entries }) => (
-          <ChoiceSelect
-            key={kind}
-            className="todo-filter-choice"
-            emptyLabel={label}
-            aria-label={label}
-            value={filters[field]}
-            options={[
-              { value: "", label: allLabel },
-              ...entries.map((entry) => ({ value: entry.id, label: entry.name })),
-            ]}
-            onChange={(value) => onChange({ ...filters, [field]: value })}
-          />
-        ),
-      )}
+      {showWorkspaceFilter ? (
+        <ChoiceSelect
+          className="todo-filter-choice"
+          emptyLabel={t(projectNavigation ? "执行目录" : "工作区")}
+          aria-label={t(projectNavigation ? "执行目录" : "工作区")}
+          value={filters.workspaceId}
+          options={[
+            { value: "", label: t(projectNavigation ? "所有执行目录" : "所有工作区"), icon: <AllItemsIcon /> },
+            { value: temporaryWorkspaceId, label: t("临时工作区"), icon: <UnsetIcon /> },
+            ...bootstrap.workspaces.map((entry) => ({
+              value: entry.id,
+              label: entry.name,
+              icon: <WorkspaceBadge name={entry.name} />,
+            })),
+          ]}
+          onChange={(workspaceId) => onChange({ ...filters, workspaceId })}
+        />
+      ) : null}
+      {showAssigneeFilter ? (
+        <ChoiceSelect
+          className="todo-filter-choice"
+          emptyLabel={bootstrap.agents.length > 0 ? t("执行者") : t("小组")}
+          aria-label={t("小组")}
+          value={filters.groupId}
+          options={[
+            {
+              value: "",
+              label: bootstrap.agents.length > 0 ? t("全部执行者") : t("所有小组"),
+              icon: <AllItemsIcon />,
+            },
+            ...bootstrap.groups.map((entry) => ({
+              value: entry.id,
+              label: entry.name,
+              icon: <GroupBadge emoji={entry.emoji} />,
+              ...(splitAssigneeSections ? { section: t("小组") } : {}),
+            })),
+            ...bootstrap.agents.map((agent) => ({
+              value: `agent:${agent.id}`,
+              label: agent.name,
+              icon: <AgentBadge name={agent.name} color={agent.color} />,
+              ...(splitAssigneeSections ? { section: t("单个 Agent") } : {}),
+            })),
+          ]}
+          onChange={(groupId) => onChange({ ...filters, groupId })}
+        />
+      ) : null}
       {tags.length > 0 ? (
         <ChoiceSelect
           className="todo-filter-choice"
@@ -90,9 +116,11 @@ export function TodoFilters({
         type="button"
         className="todo-today"
         aria-pressed={filters.due}
+        aria-label={t("今天到期或已逾期")}
+        title={t("今天到期或已逾期")}
         onClick={() => onChange({ ...filters, due: !filters.due })}
       >
-        {t("今天到期或已逾期")}
+        {t("今日到期")}
       </button> : null}
       {sort && onSort ? <ChoiceSelect
         className="todo-filter-choice"

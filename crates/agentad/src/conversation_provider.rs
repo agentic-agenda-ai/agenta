@@ -4,7 +4,7 @@ use crate::{
 };
 use agenta_protocol::{
     Agent, CodexPermissionPreset, ConfigureAcpOptionParams, ConversationCatalogParams, CreateSessionParams, Group,
-    Membership, RpcError, RuntimeKind, ServerEvent, Session, SessionStatus, Todo, Workspace,
+    Membership, RpcError, RuntimeKind, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
     WorkspaceKind,
 };
 use agenta_runtime::{acp, RuntimeContext};
@@ -96,10 +96,22 @@ pub(crate) async fn resolve_session_scope_with_default_group(
         return Err(conflict("项目已归档"));
     }
     let project_group = project.as_ref().and_then(|project| project.default_group_id.as_ref());
+    let project_agent = project.as_ref().and_then(|project| project.default_agent_id.as_ref());
+    let todo_unassigned = todo
+        .as_ref()
+        .is_some_and(|todo| {
+            todo.group_id.is_none()
+                && todo.assignee_agent_id.is_none()
+                && !todo.assignee_is_explicit
+        });
     let inherited_project_group = project_group.is_some()
         && params.group_id.is_none()
         && params.agent_id.is_none()
-        && todo.as_ref().is_some_and(|todo| todo.group_id.is_none() && !todo.assignee_is_explicit);
+        && todo_unassigned;
+    let inherited_project_agent = project_agent.is_some()
+        && params.group_id.is_none()
+        && params.agent_id.is_none()
+        && todo_unassigned;
     let group_id = params.group_id.map(str::to_owned).or_else(|| match &todo {
         Some(_) if inherited_project_group => project_group.cloned(),
         Some(todo) => todo.group_id.clone(),
@@ -145,7 +157,9 @@ pub(crate) async fn resolve_session_scope_with_default_group(
                         .map_err(internal)?;
                 Some(if honor_saved { saved_id } else { lead_id })
             }
-            _ => saved_id.or(lead_id),
+            _ => saved_id
+                .or(lead_id)
+                .or_else(|| if inherited_project_agent { project_agent.map(String::as_str) } else { None }),
         }
     } else {
         None
@@ -160,7 +174,7 @@ pub(crate) async fn resolve_session_scope_with_default_group(
         .ok_or_else(|| not_found("Agent 不存在"))?;
     let membership = membership(agent_id);
     let membership_id = membership.map(|membership| membership.id.clone());
-    merge_skill_grants(&mut agent, group.as_ref(), membership);
+    apply_group_policy(&mut agent, group.as_ref(), membership);
 
     let temporary_workspace = params.temporary_workspace.unwrap_or_else(|| {
         params.workspace_id.is_none()
@@ -212,7 +226,9 @@ async fn resolve_workspace(
     default_workspace_id: Option<&str>,
     cwd: Option<&str>,
 ) -> Result<(Option<Workspace>, Option<String>), RpcError> {
-    let restricted = group.filter(|group| !group.allowed_workspace_ids.is_empty());
+    let restricted = group.filter(|group| {
+        group.restrict_workspaces || !group.allowed_workspace_ids.is_empty()
+    });
     let mut workspace = match workspace_id {
         Some(id) => Some(
             state
@@ -263,6 +279,20 @@ async fn resolve_workspace(
     Ok((workspace, Some(path.to_string_lossy().into_owned())))
 }
 
+pub(crate) fn apply_group_policy(
+    agent: &mut Agent,
+    group: Option<&Group>,
+    membership: Option<&Membership>,
+) {
+    if let Some(group) = group {
+        // Group permissions form an intersection ceiling: they can only restrict, never widen.
+        agent.permissions.can_write &= group.permissions.can_write;
+        agent.permissions.can_run_commands &= group.permissions.can_run_commands;
+        agent.permissions.can_network &= group.permissions.can_network;
+    }
+    merge_skill_grants(agent, group, membership);
+}
+
 pub(crate) fn merge_skill_grants(
     agent: &mut Agent,
     group: Option<&Group>,
@@ -294,7 +324,7 @@ pub(crate) async fn conversation_catalog(
     state: &AppState,
     params: ConversationCatalogParams,
 ) -> Result<Value, RpcError> {
-    let scope = resolve_session_scope(
+    let mut scope = resolve_session_scope(
         state,
         SessionScopeParams {
             agent_id: Some(&params.agent_id),
@@ -306,6 +336,12 @@ pub(crate) async fn conversation_catalog(
         },
     )
     .await?;
+    if let Some(override_runtime) = params.runtime_override {
+        if override_runtime != scope.agent.runtime {
+            scope.agent.runtime = override_runtime;
+            scope.agent.model.clear();
+        }
+    }
     let runtime = scope.agent.runtime;
     if !is_acp(runtime) {
         return Ok(empty_catalog(
@@ -378,7 +414,6 @@ pub(crate) async fn codex_permission_presets(
 ) -> Result<Vec<CodexPermissionPreset>, RpcError> {
     let mut scope = if let Some(session) = session {
         if session.runtime != RuntimeKind::Codex
-            || session.todo_id.is_some()
             || session.status == SessionStatus::Archived
             || crate::space_worker::is_shared_session(&session.id)
         {
@@ -562,22 +597,54 @@ pub(crate) async fn configure_acp_option(
         if !is_acp(previous.runtime) {
             return Err(conflict("只有 ACP 会话支持此配置"));
         }
-        if previous.native_session_id.is_none()
-            || !state.runtime_manager.is_running(&previous.id).await
-        {
+        if previous.status == SessionStatus::Archived {
+            return Err(conflict("会话已归档"));
+        }
+        let antigravity_mode = previous.runtime == RuntimeKind::Antigravity && params.config_id == "mode";
+        let active = previous.native_session_id.is_some() && state.runtime_manager.is_running(&previous.id).await;
+        if !active && !antigravity_mode {
             return Err(conflict("ACP 会话当前未运行"));
         }
         if !matches!(
             previous.status,
             SessionStatus::WaitingInput | SessionStatus::Interrupted
-        ) {
+        ) && !antigravity_mode {
             return Err(conflict("ACP 会话正忙，无法修改配置"));
         }
-        let confirmed = state
-            .runtime_manager
-            .configure_acp_option(&previous.id, params.config_id.clone(), params.value)
-            .await
-            .map_err(conflict)?;
+        let confirmed = if active {
+            state.runtime_manager
+                .configure_acp_option(&previous.id, params.config_id.clone(), params.value.clone())
+                .await.map_err(conflict)?
+        } else {
+            let events = state.store.list_events(&previous.id, None).await.map_err(internal)?;
+            let recorded_mode = events
+                .iter()
+                .rev()
+                .find_map(|event| event.data.as_ref()?.pointer("/composer/options")?.as_array())
+                .and_then(|options| options.iter().find(|option| option["id"] == params.config_id));
+            if let Some(mode) = recorded_mode {
+                let native_value = if params.value == "full-access" {
+                    "default"
+                } else {
+                    &params.value
+                };
+                if !mode["choices"]
+                    .as_array()
+                    .is_some_and(|choices| choices.iter().any(|choice| choice["value"] == native_value))
+                {
+                    return Err(conflict("此会话不支持所选权限模式"));
+                }
+            } else if !matches!(
+                params.value.as_str(),
+                "default" | "accept-edits" | "auto" | "full-access"
+            ) {
+                return Err(conflict("此会话不支持所选权限模式"));
+            }
+            let mut selections = previous.acp_options.clone().unwrap_or_default();
+            selections.retain(|selection| selection.config_id != params.config_id);
+            selections.push(agenta_protocol::AcpOptionSelection { config_id: params.config_id.clone(), value: params.value.clone() });
+            agenta_runtime::acp::AcpOptionConfirmation { model_id: None, selections }
+        };
 
         let _update = state.session_updates.lock().await;
         let mut session = state
@@ -620,6 +687,14 @@ pub(crate) async fn configure_acp_option(
             })
             .collect();
         session.acp_options = (!selections.is_empty()).then_some(selections);
+        if !active {
+            let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+            event.data = Some(json!({"composer": {"permissionMode": params.value}}));
+            state.store.append_event(&mut event).await.map_err(internal)?;
+            session.event_count += 1;
+            session.last_event_at = Some(event.created_at);
+            state.broadcast(ServerEvent::SessionEvent { event });
+        }
         session.updated_at = Utc::now();
         state.store.save_session(&session).await.map_err(internal)?;
         state.broadcast(ServerEvent::SessionUpserted {

@@ -15,11 +15,22 @@ export type TranscriptAttachment = {
   mimeType?: string;
 };
 
+export type QuestionAnswerMeta = {
+  actionId?: string;
+  question: string;
+  answer: string;
+};
+
 type TimelineSource = { seq: number; at: string };
 type AssistantMessage = TimelineSource & { kind: "assistant"; text: string; sourceSeqs: number[]; finalSeq?: number };
 export type TimelineMessage =
   | AssistantMessage
-  | (TimelineSource & { kind: "user"; text: string; attachments: TranscriptAttachment[] })
+  | (TimelineSource & {
+      kind: "user";
+      text: string;
+      attachments: TranscriptAttachment[];
+      questionAnswer?: QuestionAnswerMeta;
+    })
   | (TimelineSource & { kind: "proposedPlan"; text: string });
 
 type ToolEntry = TimelineSource & {
@@ -27,6 +38,8 @@ type ToolEntry = TimelineSource & {
   name: string;
   title: string;
   output: string;
+  command?: string;
+  cwd?: string;
   status: "running" | "completed" | "failed" | "interrupted";
   exitCode?: number;
   changes?: FileChange[];
@@ -35,7 +48,7 @@ type ToolEntry = TimelineSource & {
 type FileEntry = TimelineSource & { kind: "file"; changes: FileChange[]; output?: string; status?: ToolEntry["status"] };
 type PlanStep = { title: string; status: string };
 type PlanEntry = TimelineSource & { kind: "plan"; steps: PlanStep[]; inactive?: boolean };
-type FeedbackEntry = TimelineSource & { kind: "notice" | "error" | "status"; text: string };
+type FeedbackEntry = TimelineSource & { kind: "notice" | "error" | "status"; text: string; kickoff?: boolean };
 type ApprovalReceipt = TimelineSource & { kind: "approvalReceipt"; text: string; title?: string };
 
 export type TimelineView = "conversation" | "inline" | "execution";
@@ -551,25 +564,63 @@ export function buildTimeline(
       finishInlinePlan();
     }
 
+const legacyQuestionAnswerPattern =
+  /^用户已回答你在这段会话提出的问题（([^）]+)）。\n\n问题\n([\s\S]*?)\n\n答复\n([\s\S]+)$/;
+
+function parseQuestionAnswer(
+  text: string,
+  data: Record<string, unknown>,
+): QuestionAnswerMeta | undefined {
+  const qa = asRecord(data.questionAnswer);
+  if (typeof qa.question === "string" && typeof qa.answer === "string" && qa.answer.trim()) {
+    return {
+      actionId: typeof qa.actionId === "string" ? qa.actionId : undefined,
+      question: qa.question.trim(),
+      answer: qa.answer,
+    };
+  }
+  const match = legacyQuestionAnswerPattern.exec(text);
+  if (!match) return undefined;
+  return {
+    actionId: match[1],
+    question: match[2].trim(),
+    answer: match[3],
+  };
+}
+
     switch (event.kind) {
-      case "user_message":
+      case "user_message": {
+        const text = event.text ?? "";
+        const questionAnswer = parseQuestionAnswer(text, data);
         entries.push({
           kind: "user",
-          text: event.text ?? "",
+          text,
           attachments: parseAttachments(data.attachments),
+          ...(questionAnswer ? { questionAnswer } : {}),
           ...source,
         });
         break;
+      }
       case "tool_started":
       case "tool_output_delta":
       case "tool_completed": {
-        const name = event.tool ?? "tool";
+        const input = asRecord(data.rawInput);
+        const raw = asRecord(data.rawOutput);
+        const item = asRecord(data.item);
+        const command = data.command ?? item.command ?? input.CommandLine ?? input.command_line ?? input.commandLine ?? input.command;
+        const cwd = data.cwd ?? item.cwd ?? input.Cwd ?? input.WorkingDirectory ?? input.working_dir ?? input.workingDir ?? input.cwd;
+        const exitCode = data.exitCode ?? item.exitCode ?? raw.exitCode ?? raw.exit_code;
+        const name = event.tool === "tool" && typeof command === "string" ? "bash" : event.tool ?? "tool";
         const query = inline && name === "web_search" && typeof data.query === "string" ? data.query.trim() : "";
-        const title = query || (event.title ?? "");
+        const title = query || (typeof command === "string" ? command : event.title ?? "");
         const key = itemId ? `id:${itemId}` : JSON.stringify([name, title]);
         if (event.kind === "tool_output_delta") {
           const tool = activeTools.get(key) ?? (!itemId && activeTools.size === 1 ? activeTools.values().next().value : undefined);
-          if (tool && event.text) tool.output += event.text;
+          if (tool) {
+            if (typeof command === "string") { tool.command = command; tool.title = command; }
+            if (typeof cwd === "string") tool.cwd = cwd;
+            if (event.text != null) tool.output = data.outputSnapshot ? event.text : tool.output + event.text;
+          }
           else if (inline && itemId && !toolsById.has(itemId) && event.text) {
             // Codex can send file change output before reporting the changed files.
             pendingOutput.set(itemId, (pendingOutput.get(itemId) ?? "") + event.text);
@@ -578,8 +629,11 @@ export function buildTimeline(
         }
 
         const existing = activeTools.get(key) ?? (inline && itemId ? toolsById.get(itemId) : undefined);
-        if (existing && event.kind === "tool_started") break;
         const tool: ToolEntry = existing ?? { kind: "tool", name, title, output: "", status: "running", ...source };
+        if (typeof command === "string") { tool.command = command; tool.title = command; tool.name = name; }
+        if (typeof cwd === "string") tool.cwd = cwd;
+        if (typeof exitCode === "number") tool.exitCode = exitCode;
+        if (existing && event.kind === "tool_started") break;
         if (!existing) {
           entries.push(tool);
           if (inline && itemId) {
@@ -593,10 +647,11 @@ export function buildTimeline(
         if (event.kind === "tool_started") {
           activeTools.set(key, tool);
         } else {
-          tool.status = toolResult(event, data.exitCode);
+          tool.status = toolResult(event, exitCode);
           activeTools.delete(key);
+          const output = raw.combinedOutput ?? raw.combined_output ?? raw.output;
+          if (typeof output === "string" && !event.text) tool.output = output;
           if (inline) {
-            if (typeof data.exitCode === "number") tool.exitCode = data.exitCode;
             const rawOutput = data.result ?? data.rawOutput;
             if (!tool.output && rawOutput != null) {
               tool.output = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput, null, 2);
@@ -699,18 +754,23 @@ export function buildTimeline(
         if (!inline) entries.push({ kind: "error", text: event.text ?? t("未知错误"), ...source });
         else if (data.willRetry !== true) showInlineFailure(source, event.text);
         break;
-      case "notice":
-        if (view === "execution") entries.push({ kind: "notice", text: event.text ?? "", ...source });
+      case "notice": {
+        const kickoff = data.kickoffPrompt === true ? true : undefined;
+        if (view === "execution") entries.push({ kind: "notice", text: event.text ?? "", kickoff, ...source });
+        else if (view === "conversation" && kickoff && event.text?.trim()) {
+          entries.push({ kind: "notice", text: event.text, kickoff: true, ...source });
+        }
         if (inline) {
           if (data.interruption === "daemonRestart") {
             finishUnreportedTools();
             finishInlinePlan();
           }
           if (event.text?.trim() && !data.interruptRequested && event.text !== "已请求打断当前回合。") {
-            entries.push({ kind: "notice", text: event.text, ...source });
+            entries.push({ kind: "notice", text: event.text, kickoff, ...source });
           }
         }
         break;
+      }
       case "reasoning":
         if (view === "execution" && data.isSummary === true && itemId && event.text) {
           entries.push({ kind: "notice", text: event.text, ...source });

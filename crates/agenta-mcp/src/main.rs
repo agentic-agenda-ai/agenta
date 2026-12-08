@@ -645,7 +645,7 @@ fn tools() -> Value {
         },
         {
             "name": "ask_user",
-            "description": "向用户提出一个明确问题并持久保存到「需要我」。用户在 UI 作答后，答案回到原会话，重启后仍可处理。",
+            "description": "异步向用户提出明确问题并持久保存到「需要我」，适合后台、定时跟进或无人值守会话（以及无原生提问工具的运行时）。用户稍后作答时答案会回到原会话，重启后仍可处理；前台在线交互且运行时支持原生提问工具（如 request_user_input）时，优先使用原生提问。",
             "inputSchema": {
                 "type": "object",
                 "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 4000}},

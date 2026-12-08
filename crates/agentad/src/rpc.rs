@@ -1,6 +1,6 @@
 use crate::{
     attachments,
-    conversation_provider::{merge_skill_grants, resolve_session_scope, SessionScope},
+    conversation_provider::{apply_group_policy, resolve_session_scope, SessionScope},
     conversation_queue,
     state::AppState,
 };
@@ -98,6 +98,7 @@ async fn dispatch_inner(
         | "session.copy"
         | "session.restore"
         | "session.delete"
+        | "session.rename"
         | "session.updateSidebar"
         | "session.promoteProject"
         | "session.send"
@@ -108,11 +109,14 @@ async fn dispatch_inner(
         | "session.queueSendNow"
         | "session.queueResume"
         | "workspace.remove"
+        | "agent.create"
+        | "agent.update"
         | "agent.delete"
         | "agent.updateBot"
         | "group.create"
         | "group.update"
         | "group.addMember"
+        | "membership.update"
         | "group.delete" => Some(state.session_updates.lock().await),
         _ => None,
     };
@@ -401,91 +405,9 @@ async fn dispatch_inner(
         | "space.todoCancelFollowup" => {
             crate::spaces::desktop(state, method, params).await
         }
-        "todo.update" => {
-            let params: UpdateTodoParams = parse(params)?;
-            let todo = service::update_todo(&state.store, params)
-                .await
-                .map_err(internal)?;
-            if !todo.status.is_open() {
-                crate::agent_tools::expire_for_todo(
-                    state,
-                    &todo.id,
-                    "Todo 已结束，这个批准不再需要",
-                )
-                .await;
-            }
-            state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
-            to_value(todo)
-        }
-        "todo.complete" => {
-            let params: SetTodoDoneParams = parse(params)?;
-            let todo = service::update_todo(
-                &state.store,
-                UpdateTodoParams {
-                    id: params.id,
-                    status: Some(if params.done {
-                        TodoStatus::Done
-                    } else {
-                        TodoStatus::Ready
-                    }),
-                    progress: Some(if params.done { 100 } else { 0 }),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(internal)?;
-            state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
-            if params.done {
-                crate::agent_tools::expire_for_todo(
-                    state,
-                    &todo.id,
-                    "Todo 已完成，待批准动作已失效",
-                )
-                .await;
-            }
-            to_value(todo)
-        }
-        "todo.delete" => {
-            let params: DeleteTodoParams = parse(params)?;
-            crate::agent_tools::expire_for_todo(
-                state,
-                &params.id,
-                "Todo 已删除，待批准动作已失效",
-            )
-            .await;
-            let sessions = state
-                .store
-                .session_ids_for_todo(&params.id)
-                .await
-                .map_err(internal)?;
-            for session_id in sessions {
-                let _ = state.runtime_manager.stop(&session_id).await;
-                if let Ok(Some(mut session)) = state.store.get_session(&session_id).await {
-                    if cleanup_session_worktree(state, &session)
-                        .await
-                        .unwrap_or(false)
-                    {
-                        session.worktree_path = None;
-                        session.branch = None;
-                    }
-                    session.todo_id = None;
-                    session.status = SessionStatus::Interrupted;
-                    session.turn_id = None;
-                    session.pending_approval = None;
-                    session.updated_at = Utc::now();
-                    if state.store.save_session(&session).await.is_ok() {
-                        state.broadcast(ServerEvent::SessionUpserted { session });
-                    }
-                }
-            }
-            state
-                .store
-                .delete_todo(&params.id)
-                .await
-                .map_err(internal)?;
-            state.broadcast(ServerEvent::TodoRemoved { id: params.id });
-            Ok(json!({"ok": true}))
-        }
+        "todo.update" => Box::pin(handle_todo_update(state, params)).await,
+        "todo.complete" => Box::pin(handle_todo_complete(state, params)).await,
+        "todo.delete" => Box::pin(handle_todo_delete(state, params)).await,
         "session.list" => {
             let params: ListSessionsParams = parse_or_default(params)?;
             let mut sessions = state.store.list_sessions().await.map_err(internal)?;
@@ -1012,6 +934,9 @@ async fn dispatch_inner(
         "session.updateSidebar" => {
             to_value(crate::standalone_session::update_sidebar(state, parse(params)?).await?)
         }
+        "session.rename" => {
+            to_value(crate::standalone_session::rename(state, parse(params)?).await?)
+        }
         "session.copy" => {
             let params: SessionIdParams = parse(params)?;
             to_value(crate::standalone_session::copy(state, &params.session_id).await?)
@@ -1138,6 +1063,9 @@ async fn dispatch_inner(
                     .allowed_workspace_ids
                     .retain(|workspace_id| workspace_id != id);
                 if group.allowed_workspace_ids.len() != before {
+                    // Fail closed: removing the last allowed workspace must not silently
+                    // open this group up to every workspace.
+                    group.restrict_workspaces = true;
                     group.updated_at = Utc::now();
                     state.store.save_group(&group).await.map_err(internal)?;
                 }
@@ -1359,194 +1287,9 @@ async fn dispatch_inner(
             .map_err(internal)?;
             to_value(skills)
         }
-        "agent.create" => {
-            let params: CreateAgentParams = parse(params)?;
-            let now = Utc::now();
-            let name = params.name.trim().to_string();
-            if name.is_empty() {
-                return Err(invalid_params("Agent 名称不能为空"));
-            }
-            if params.model.trim().is_empty() {
-                return Err(invalid_params("模型不能为空"));
-            }
-            let reviewer = params.approval_reviewer.unwrap_or_default();
-            if params.runtime != RuntimeKind::Codex && reviewer == ApprovalReviewer::AutoReview {
-                return Err(invalid_params("自动审查仅适用于 Codex"));
-            }
-            let agent = Agent {
-                id: new_id(),
-                avatar: name.chars().next().unwrap_or('A').to_string(),
-                name,
-                title: params.title.unwrap_or_else(|| "Agent".to_string()),
-                description: params.description.unwrap_or_default(),
-                color: "#30d158".to_string(),
-                runtime: params.runtime,
-                model: params.model,
-                effort: params.effort.unwrap_or_default(),
-                approval_reviewer: reviewer,
-                system_prompt: params.system_prompt.unwrap_or_default(),
-                skill_isolation: params.skill_isolation.unwrap_or_else(|| {
-                    params
-                        .skills
-                        .as_ref()
-                        .is_some_and(|skills| !skills.is_empty())
-                }),
-                skills: params.skills.unwrap_or_default(),
-                permissions: AgentPermissions::default(),
-                bot: None,
-                created_at: now,
-                updated_at: now,
-            };
-            state.store.save_agent(&agent).await.map_err(internal)?;
-            state.broadcast(ServerEvent::AgentUpserted {
-                agent: agent.clone(),
-            });
-            to_value(agent)
-        }
-        "agent.update" => {
-            let params: UpdateAgentParams = parse(params)?;
-            let mut agent = state
-                .store
-                .get_agent(&params.agent_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| not_found("Agent 不存在"))?;
-            if let Some(name) = params.name {
-                let name = name.trim().to_string();
-                if name.is_empty() {
-                    return Err(invalid_params("Agent 名称不能为空"));
-                }
-                agent.name = name;
-            }
-            if let Some(title) = params.title {
-                agent.title = title;
-            }
-            if let Some(description) = params.description {
-                agent.description = description;
-            }
-            if let Some(runtime) = params.runtime {
-                agent.runtime = runtime;
-            }
-            if let Some(model) = params.model {
-                if model.trim().is_empty() {
-                    return Err(invalid_params("模型不能为空"));
-                }
-                agent.model = model;
-            }
-            if let Some(effort) = params.effort {
-                agent.effort = effort;
-            }
-            if let Some(reviewer) = params.approval_reviewer {
-                if agent.runtime != RuntimeKind::Codex && reviewer == ApprovalReviewer::AutoReview {
-                    return Err(invalid_params("自动审查仅适用于 Codex"));
-                }
-                agent.approval_reviewer = reviewer;
-            }
-            if agent.runtime != RuntimeKind::Codex {
-                // Switching away from Codex leaves no approval flow to review.
-                agent.approval_reviewer = ApprovalReviewer::User;
-            }
-            if let Some(system_prompt) = params.system_prompt {
-                agent.system_prompt = system_prompt;
-            }
-            if let Some(isolation) = params.skill_isolation {
-                agent.skill_isolation = isolation;
-            }
-            if let Some(skills) = params.skills {
-                agent.skills = skills;
-            }
-            agent.updated_at = Utc::now();
-            state.store.save_agent(&agent).await.map_err(internal)?;
-            state.broadcast(ServerEvent::AgentUpserted {
-                agent: agent.clone(),
-            });
-            to_value(agent)
-        }
-        "agent.delete" => {
-            let params: DeleteAgentParams = parse(params)?;
-            let agent = state
-                .store
-                .get_agent(&params.agent_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| not_found("Agent 不存在"))?;
-            let sessions = state.store.list_sessions().await.map_err(internal)?;
-            let agent_sessions: Vec<_> = sessions
-                .into_iter()
-                .filter(|session| session.agent_id == agent.id)
-                .collect();
-            if agent_sessions
-                .iter()
-                .any(|session| session.status != SessionStatus::Archived)
-            {
-                return Err(conflict("这个 Agent 还有未归档会话，先归档后再删除"));
-            }
-            let groups = state.store.list_groups().await.map_err(internal)?;
-            if groups.iter().any(|group| group.lead_agent_id == agent.id) {
-                return Err(conflict("这个 Agent 还是小组组长，先更换组长"));
-            }
-            for session in &agent_sessions {
-                let _ = state.runtime_manager.stop(&session.id).await;
-            }
-            for session in &agent_sessions {
-                cleanup_session_worktree(state, session).await?;
-            }
-            for session in &agent_sessions {
-                state
-                    .store
-                    .delete_session(&session.id)
-                    .await
-                    .map_err(internal)?;
-            }
-            for membership in state.store.list_memberships().await.map_err(internal)? {
-                if membership.agent_id == agent.id {
-                    state
-                        .store
-                        .delete_membership(&membership.id)
-                        .await
-                        .map_err(internal)?;
-                }
-            }
-            state
-                .store
-                .delete_agent(&agent.id)
-                .await
-                .map_err(internal)?;
-            for mut todo in state.store.list_todos().await.map_err(internal)? {
-                if todo.assignee_agent_id.as_deref() == Some(agent.id.as_str()) {
-                    todo.assignee_agent_id = None;
-                    todo.assignee_is_explicit = false;
-                    todo.updated_at = Utc::now();
-                    state.store.save_todo(&todo).await.map_err(internal)?;
-                }
-            }
-            let mut settings = state
-                .store
-                .settings(&state.home.to_string_lossy())
-                .await
-                .map_err(internal)?;
-            let clear_default = settings.default_agent_id.as_deref() == Some(agent.id.as_str());
-            let clear_router = settings.router_agent_id.as_deref() == Some(agent.id.as_str());
-            if clear_default {
-                settings.default_agent_id = None;
-            }
-            if clear_router {
-                settings.router_agent_id = None;
-            }
-            if clear_default || clear_router {
-                state
-                    .store
-                    .save_settings(&settings)
-                    .await
-                    .map_err(internal)?;
-            }
-            state.refresh_sources().await.map_err(internal)?;
-            let bootstrap = state.bootstrap().await.map_err(internal)?;
-            state.broadcast(ServerEvent::Bootstrap {
-                bootstrap: bootstrap.clone(),
-            });
-            to_value(bootstrap)
-        }
+        "agent.create" => Box::pin(handle_agent_create(state, params)).await,
+        "agent.update" => Box::pin(handle_agent_update(state, params)).await,
+        "agent.delete" => Box::pin(handle_agent_delete(state, params)).await,
         "lark.listBots" => {
             let mut result = LarkProfiles {
                 available: false,
@@ -1778,197 +1521,8 @@ async fn dispatch_inner(
             });
             to_value(agent)
         }
-        "group.create" => {
-            let params: CreateGroupParams = parse(params)?;
-            let name = params.name.trim().to_string();
-            if name.is_empty() {
-                return Err(invalid_params("小组名称不能为空"));
-            }
-            let member_ids = params.member_ids.unwrap_or_default();
-            validate_group_refs(
-                state,
-                &params.lead_agent_id,
-                &member_ids,
-                &params.allowed_workspace_ids.clone().unwrap_or_default(),
-            )
-            .await?;
-            let now = Utc::now();
-            let group = Group {
-                id: new_id(),
-                name,
-                emoji: params.emoji.unwrap_or_else(|| "👥".to_string()),
-                color: "#bf5af2".to_string(),
-                description: params.description.unwrap_or_default(),
-                lead_agent_id: params.lead_agent_id.clone(),
-                granted_skills: params.granted_skills.unwrap_or_default(),
-                allowed_workspace_ids: params.allowed_workspace_ids.unwrap_or_default(),
-                rules: vec!["组长负责拆解、派活和验收。".to_string()],
-                created_at: now,
-                updated_at: now,
-            };
-            state.store.save_group(&group).await.map_err(internal)?;
-            let lead = Membership {
-                id: new_id(),
-                agent_id: params.lead_agent_id.clone(),
-                group_id: group.id.clone(),
-                role: MembershipRole::Lead,
-                duty: "组长：拆解、执行、验收".to_string(),
-                extra_skills: Vec::new(),
-            };
-            state.store.save_membership(&lead).await.map_err(internal)?;
-            let mut seen = HashSet::new();
-            for member_id in member_ids {
-                if member_id == params.lead_agent_id || !seen.insert(member_id.clone()) {
-                    continue;
-                }
-                let membership = default_group_member(member_id, &group.id);
-                state
-                    .store
-                    .save_membership(&membership)
-                    .await
-                    .map_err(internal)?;
-            }
-            state.broadcast(ServerEvent::GroupUpserted {
-                group: group.clone(),
-            });
-            to_value(group)
-        }
-        "group.update" => {
-            let params: UpdateGroupParams = parse(params)?;
-            if let Some(lead) = params.lead_agent_id.as_deref() {
-                validate_group_refs(state, lead, &[], &[]).await?;
-            }
-            if let Some(members) = params.member_ids.as_deref() {
-                validate_group_refs(state, "", members, &[]).await?;
-            }
-            if let Some(workspaces) = params.allowed_workspace_ids.as_deref() {
-                validate_group_refs(state, "", &[], workspaces).await?;
-            }
-            let mut group = state
-                .store
-                .get_group(&params.group_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| not_found("小组不存在"))?;
-            if let Some(name) = params.name {
-                let name = name.trim().to_string();
-                if name.is_empty() {
-                    return Err(invalid_params("小组名称不能为空"));
-                }
-                group.name = name;
-            }
-            if let Some(emoji) = params.emoji {
-                group.emoji = emoji;
-            }
-            if let Some(description) = params.description {
-                group.description = description;
-            }
-            if let Some(granted_skills) = params.granted_skills {
-                group.granted_skills = granted_skills;
-            }
-            if let Some(allowed_workspace_ids) = params.allowed_workspace_ids {
-                group.allowed_workspace_ids = allowed_workspace_ids;
-            }
-            if let Some(rules) = params.rules {
-                group.rules = rules;
-            }
-            let old_lead_id = group.lead_agent_id.clone();
-            if let Some(lead_agent_id) = params.lead_agent_id {
-                if state
-                    .store
-                    .get_agent(&lead_agent_id)
-                    .await
-                    .map_err(internal)?
-                    .is_none()
-                {
-                    return Err(not_found("组长 Agent 不存在"));
-                }
-                group.lead_agent_id = lead_agent_id;
-            }
-            group.updated_at = Utc::now();
-            state.store.save_group(&group).await.map_err(internal)?;
-
-            let mut memberships = state.store.list_memberships().await.map_err(internal)?;
-            memberships.retain(|membership| membership.group_id == group.id);
-            if group.lead_agent_id != old_lead_id {
-                for membership in memberships
-                    .iter_mut()
-                    .filter(|membership| membership.agent_id == old_lead_id)
-                {
-                    membership.role = MembershipRole::Member;
-                    membership.duty = "成员".to_string();
-                    state
-                        .store
-                        .save_membership(membership)
-                        .await
-                        .map_err(internal)?;
-                }
-                if let Some(membership) = memberships
-                    .iter_mut()
-                    .find(|membership| membership.agent_id == group.lead_agent_id)
-                {
-                    membership.role = MembershipRole::Lead;
-                    membership.duty = "组长：拆解、执行、验收".to_string();
-                    state
-                        .store
-                        .save_membership(membership)
-                        .await
-                        .map_err(internal)?;
-                } else {
-                    let lead = Membership {
-                        id: new_id(),
-                        agent_id: group.lead_agent_id.clone(),
-                        group_id: group.id.clone(),
-                        role: MembershipRole::Lead,
-                        duty: "组长：拆解、执行、验收".to_string(),
-                        extra_skills: Vec::new(),
-                    };
-                    state.store.save_membership(&lead).await.map_err(internal)?;
-                }
-            }
-            if let Some(member_ids) = params.member_ids {
-                let mut seen = HashSet::new();
-                let member_ids: Vec<String> = member_ids
-                    .into_iter()
-                    .filter(|agent_id| {
-                        agent_id != &group.lead_agent_id && seen.insert(agent_id.clone())
-                    })
-                    .collect();
-                let mut current = state.store.list_memberships().await.map_err(internal)?;
-                current.retain(|membership| membership.group_id == group.id);
-                for membership in current
-                    .iter()
-                    .filter(|membership| membership.role == MembershipRole::Member)
-                {
-                    if !member_ids.contains(&membership.agent_id) {
-                        state
-                            .store
-                            .delete_membership(&membership.id)
-                            .await
-                            .map_err(internal)?;
-                    }
-                }
-                let existing: Vec<String> = current
-                    .iter()
-                    .map(|membership| membership.agent_id.clone())
-                    .collect();
-                for agent_id in member_ids {
-                    if !existing.contains(&agent_id) {
-                        let membership = default_group_member(agent_id, &group.id);
-                        state
-                            .store
-                            .save_membership(&membership)
-                            .await
-                            .map_err(internal)?;
-                    }
-                }
-            }
-            let bootstrap = state.bootstrap().await.map_err(internal)?;
-            state.broadcast(ServerEvent::Bootstrap {
-                bootstrap: bootstrap.clone(),
-            });
-            to_value(group)
-        }
+        "group.create" => Box::pin(handle_group_create(state, params)).await,
+        "group.update" => Box::pin(handle_group_update(state, params)).await,
         "group.addMember" => {
             let params: AddGroupMemberParams = parse(params)?;
             state
@@ -2008,80 +1562,8 @@ async fn dispatch_inner(
             state.broadcast(ServerEvent::Bootstrap { bootstrap });
             to_value(membership)
         }
-        "group.delete" => {
-            let params: DeleteGroupParams = parse(params)?;
-            let group = state
-                .store
-                .get_group(&params.group_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| not_found("小组不存在"))?;
-            let sessions = state.store.list_sessions().await.map_err(internal)?;
-            let group_sessions: Vec<_> = sessions
-                .into_iter()
-                .filter(|session| session.group_id.as_deref() == Some(group.id.as_str()))
-                .collect();
-            if group_sessions
-                .iter()
-                .any(|session| session.status != SessionStatus::Archived)
-            {
-                return Err(conflict("这个小组还有未归档会话，先归档后再删除"));
-            }
-            for mut session in group_sessions {
-                session.group_id = None;
-                session.membership_id = None;
-                session.updated_at = Utc::now();
-                state.store.save_session(&session).await.map_err(internal)?;
-            }
-            for membership in state.store.list_memberships().await.map_err(internal)? {
-                if membership.group_id == group.id {
-                    state
-                        .store
-                        .delete_membership(&membership.id)
-                        .await
-                        .map_err(internal)?;
-                }
-            }
-            for workspace in state.store.list_workspaces().await.map_err(internal)? {
-                if workspace.default_group_id.as_deref() == Some(group.id.as_str()) {
-                    state
-                        .store
-                        .set_workspace_default_group(&workspace.id, None)
-                        .await
-                        .map_err(internal)?;
-                }
-            }
-            state
-                .store
-                .delete_group(&group.id)
-                .await
-                .map_err(internal)?;
-            for mut todo in state.store.list_todos().await.map_err(internal)? {
-                if todo.group_id.as_deref() == Some(group.id.as_str()) {
-                    todo.group_id = None;
-                    todo.updated_at = Utc::now();
-                    state.store.save_todo(&todo).await.map_err(internal)?;
-                }
-            }
-            let mut settings = state
-                .store
-                .settings(&state.home.to_string_lossy())
-                .await
-                .map_err(internal)?;
-            if settings.default_group_id.as_deref() == Some(group.id.as_str()) {
-                settings.default_group_id = None;
-                state
-                    .store
-                    .save_settings(&settings)
-                    .await
-                    .map_err(internal)?;
-            }
-            let bootstrap = state.bootstrap().await.map_err(internal)?;
-            state.broadcast(ServerEvent::Bootstrap {
-                bootstrap: bootstrap.clone(),
-            });
-            to_value(bootstrap)
-        }
+        "membership.update" => Box::pin(handle_membership_update(state, params)).await,
+        "group.delete" => Box::pin(handle_group_delete(state, params)).await,
         "settings.update" => {
             let params: UpdateSettingsParams = parse(params)?;
             let mut settings = state
@@ -2121,6 +1603,9 @@ async fn dispatch_inner(
             }
             if let Some(value) = params.weekly_review {
                 settings.weekly_review = value;
+            }
+            if let Some(value) = params.chief_review {
+                settings.chief_review = value;
             }
             state
                 .store
@@ -2247,6 +1732,14 @@ pub(crate) async fn send_session_locked(
     state: &AppState,
     params: SendMessageParams,
 ) -> Result<(), RpcError> {
+    send_session_with_metadata_locked(state, params, None).await
+}
+
+pub(crate) async fn send_session_with_metadata_locked(
+    state: &AppState,
+    params: SendMessageParams,
+    event_data: Option<serde_json::Value>,
+) -> Result<(), RpcError> {
     let session = state
         .store
         .get_session(&params.session_id)
@@ -2289,13 +1782,14 @@ pub(crate) async fn send_session_locked(
             .map_err(internal)?;
         if let Err(error) = state
             .runtime_manager
-            .send(
+            .send_with_metadata(
                 &session.id,
                 params.text,
                 staged.clone(),
                 session.codex_options.clone(),
                 None,
                 reviewer,
+                event_data,
             )
             .await
         {
@@ -2345,7 +1839,9 @@ pub(crate) async fn validate_codex_options(
         return Err(invalid_params("这个模型没有提供快速模式"));
     }
     if let Some(mode) = options.permission_mode.as_deref() {
-        if !matches!(mode, "on-request" | "never") {
+        let valid = matches!(mode, "on-request" | "never")
+            || (options.permission_preset.is_some() && mode == "untrusted");
+        if !valid {
             return Err(invalid_params("不支持的审批方式"));
         }
     }
@@ -2518,8 +2014,8 @@ pub(crate) async fn create_session_locked(
     let mut session_codex_options = params.codex_options.clone();
     if let Some(options) = session_codex_options.as_mut() {
         if let Some(preset) = options.permission_preset {
-            if shared || todo.is_some() {
-                return Err(invalid_params("权限配置仅适用于独立 Codex 对话"));
+            if shared {
+                return Err(invalid_params("权限配置仅适用于非共享 Codex 对话"));
             }
             options.permission_mode = Some(preset.approval_policy().into());
         }
@@ -2554,9 +2050,13 @@ pub(crate) async fn create_session_locked(
         }
         Some(requested.clone())
     } else if let Some(ref model) = catalog_model {
-        crate::conversation_target::default_effort_for_model(model, Some(agent.effort.as_str()))
+        let preferred_effort = agent
+            .reasoning_effort
+            .as_deref()
+            .unwrap_or(agent.effort.as_str());
+        crate::conversation_target::default_effort_for_model(model, Some(preferred_effort))
     } else {
-        None
+        crate::conversation_target::normalize_effort(agent.reasoning_effort.as_deref())
     };
     if let Some(ref effort) = resolved_reasoning_effort {
         agent.effort = crate::conversation_target::effort_bucket(effort, agent.effort);
@@ -2628,38 +2128,25 @@ pub(crate) async fn create_session_locked(
         sidebar: None,
         default_approval_reviewer: agent.approval_reviewer,
     };
-    let mut notes = Vec::new();
-    if !shared && todo.is_some() && state.mcp_bin.is_some() {
-        // Only a lead can delegate, so only a lead is told about it.
-        let is_lead = match session.group_id.as_deref() {
-            Some(group_id) => state
-                .store
-                .get_group(group_id)
-                .await
-                .map_err(internal)?
-                .is_some_and(|group| group.lead_agent_id == agent.id),
-            None => false,
-        };
-        notes.push(agenta_runtime::agent_tools_hint(is_lead));
-    }
-    if !shared {
-        if let Some(memory) = agenta_core::memory::context(
-            &state.store,
-            todo.as_ref().map(|todo| todo.id.as_str()),
-            if inherited_project_group {
-                session.group_id.as_deref()
-            } else {
-                todo.as_ref().and_then(|todo| todo.group_id.as_deref())
-            },
-            Some(agent.id.as_str()),
-        )
-        .await
-        .map_err(internal)?
-        {
-            notes.push(memory);
-        }
-    }
-    let context_notes = (!notes.is_empty()).then(|| notes.join("\n\n"));
+    let has_custom_initial_prompt = params
+        .initial_prompt
+        .as_deref()
+        .is_some_and(|prompt| !prompt.trim().is_empty())
+        || !uploads.is_empty();
+    let context_notes = if shared {
+        None
+    } else {
+        Box::pin(build_session_context_notes(
+            state,
+            &session,
+            &agent,
+            todo.as_ref(),
+            inherited_project_group,
+            has_custom_initial_prompt,
+            has_custom_initial_prompt || todo.is_none(),
+        ))
+        .await?
+    };
     let approval_reviewer = state
         .store
         .session_approval_reviewer(&session)
@@ -2776,6 +2263,142 @@ async fn cleanup_session_worktree(state: &AppState, session: &Session) -> Result
     Ok(true)
 }
 
+async fn build_session_context_notes(
+    state: &AppState,
+    session: &Session,
+    agent: &Agent,
+    todo: Option<&Todo>,
+    inherited_project_group: bool,
+    has_custom_initial_prompt: bool,
+    include_acp_persona: bool,
+) -> Result<Option<String>, RpcError> {
+    let mut notes = Vec::new();
+    let group = match session.group_id.as_deref() {
+        Some(group_id) => state.store.get_group(group_id).await.map_err(internal)?,
+        None => None,
+    };
+    let is_lead = group
+        .as_ref()
+        .is_some_and(|group| group.lead_agent_id == agent.id);
+    if agent.runtime != RuntimeKind::Codex
+        && include_acp_persona
+        && !agent.system_prompt.trim().is_empty()
+    {
+        notes.push(format!("你的角色设定：\n{}", agent.system_prompt.trim()));
+    }
+    if let Some(group) = group.as_ref() {
+        let memberships = state.store.list_memberships().await.map_err(internal)?;
+        let my_membership = memberships
+            .iter()
+            .find(|m| m.group_id == group.id && m.agent_id == agent.id);
+        let role_label = if is_lead { "组长" } else { "成员" };
+        let mut group_lines = vec![format!("所在小组：{}（身份：{}）", group.name, role_label)];
+        if let Some(duty) = my_membership.map(|m| m.duty.trim()).filter(|d| !d.is_empty()) {
+            group_lines.push(format!("你的职责：{duty}"));
+        }
+        let clean_rules: Vec<&str> = group
+            .rules
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|rule| !rule.is_empty())
+            .collect();
+        if !clean_rules.is_empty() {
+            group_lines.push("小组规则：".to_string());
+            for rule in clean_rules {
+                group_lines.push(format!("- {rule}"));
+            }
+        }
+        if is_lead {
+            let agents = state.store.list_agents().await.map_err(internal)?;
+            let members: Vec<String> = memberships
+                .iter()
+                .filter(|m| m.group_id == group.id && m.agent_id != agent.id)
+                .filter_map(|m| {
+                    let member_agent = agents.iter().find(|a| a.id == m.agent_id)?;
+                    let duty = m.duty.trim();
+                    Some(if duty.is_empty() {
+                        format!("- {}", member_agent.name)
+                    } else {
+                        format!("- {}（{}）", member_agent.name, duty)
+                    })
+                })
+                .collect();
+            if !members.is_empty() {
+                group_lines
+                    .push("可委派的小组成员（使用 delegate 时可填写名字或 ID）：".to_string());
+                group_lines.extend(members);
+            }
+        }
+        notes.push(group_lines.join("\n"));
+    }
+    let mut restrictions = Vec::new();
+    if !agent.permissions.can_write {
+        restrictions.push("只读模式，禁止修改文件");
+    }
+    if !agent.permissions.can_run_commands {
+        restrictions.push("禁止执行命令");
+    }
+    if !agent.permissions.can_network {
+        restrictions.push("禁止访问网络");
+    }
+    if !restrictions.is_empty() {
+        notes.push(format!("当前会话权限限制：{}。", restrictions.join("；")));
+    }
+    if let Some(todo) = todo.filter(|_| has_custom_initial_prompt) {
+        let status_label = match todo.status {
+            TodoStatus::Unscheduled => "未安排",
+            TodoStatus::Ready => "待开始",
+            TodoStatus::InProgress => "进行中",
+            TodoStatus::NeedsMe => "需要我",
+            TodoStatus::Blocked => "阻塞",
+            TodoStatus::Done => "已完成",
+            TodoStatus::Archived => "已归档",
+        };
+        let mut todo_lines = vec![
+            "关联 Todo 背景：".to_string(),
+            format!("- 标题：{}", todo.title),
+            format!("- 状态：{status_label}"),
+        ];
+        if !todo.done_when.trim().is_empty() {
+            todo_lines.push(format!("- 完成标准：{}", todo.done_when.trim()));
+        }
+        if !todo.description.trim().is_empty() {
+            let desc = todo.description.trim();
+            let snippet = match desc.char_indices().nth(600) {
+                Some((idx, _)) => format!("{}…", desc[..idx].trim_end()),
+                None => desc.to_string(),
+            };
+            todo_lines.push(format!("- 描述：{snippet}"));
+        }
+        if let Some(due_at) = todo.due_at {
+            todo_lines.push(format!("- 截止时间：{}", due_at.to_rfc3339()));
+        }
+        notes.push(todo_lines.join("\n"));
+    }
+    if todo.is_some() && state.mcp_bin.is_some() && agent.runtime != RuntimeKind::Fake {
+        notes.push(agenta_runtime::agent_tools_hint(is_lead));
+    }
+    let memory_group_id = if inherited_project_group {
+        session.group_id.as_deref()
+    } else {
+        todo.and_then(|todo| todo.group_id.as_deref())
+            .or(session.group_id.as_deref())
+    };
+    if let Some(memory) = agenta_core::memory::context(
+        &state.store,
+        todo.map(|todo| todo.id.as_str()),
+        memory_group_id,
+        Some(agent.id.as_str()),
+    )
+    .await
+    .map_err(internal)?
+    {
+        notes.push(memory);
+    }
+    Ok((!notes.is_empty()).then(|| notes.join("\n\n")))
+}
+
 async fn recovery_agent(
     store: &agenta_core::Store,
     agent_id: &str,
@@ -2794,7 +2417,7 @@ async fn recovery_agent(
     let membership = memberships
         .iter()
         .find(|member| member.group_id == group_id && member.agent_id == agent_id);
-    merge_skill_grants(&mut agent, group.as_ref(), membership);
+    apply_group_policy(&mut agent, group.as_ref(), membership);
     Ok(agent)
 }
 
@@ -2837,6 +2460,21 @@ pub(crate) async fn ensure_runtime_started_with_resume(
             .await
             .map_err(internal)?,
         None => None,
+    };
+    let shared = crate::space_worker::is_shared_session(&session.id);
+    let context_notes = if !shared && session.native_session_id.is_none() {
+        Box::pin(build_session_context_notes(
+            state,
+            session,
+            &agent,
+            todo.as_ref(),
+            false,
+            false,
+            true,
+        ))
+        .await?
+    } else {
+        None
     };
     let history_context = if session.native_session_id.is_none() {
         if session.runtime == RuntimeKind::Codex {
@@ -2904,11 +2542,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
                     .map_err(internal)?,
                 codex_source_home: state.codex_source_home.clone(),
                 agenta_home: state.home.clone(),
-                mcp: if crate::space_worker::is_shared_session(&session.id) {
-                    None
-                } else {
-                    state.mcp_bridge()
-                },
+                mcp: if shared { None } else { state.mcp_bridge() },
                 resume_session_id: session.native_session_id.clone(),
                 send_initial_prompt: false,
                 initial_prompt: None,
@@ -2917,7 +2551,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
                 acp_options: session.acp_options.clone().unwrap_or_default(),
                 effort_override: session.reasoning_effort.clone(),
                 history_context,
-                context_notes: None,
+                context_notes,
                 permission_mode,
                 codex_options: session.codex_options.clone(),
             },
@@ -2981,6 +2615,920 @@ async fn acp_recovery_merges_only_the_sessions_group_and_membership_grants() {
 
     store.pool().close().await;
     tokio::fs::remove_dir_all(home).await.unwrap();
+}
+
+async fn handle_todo_update(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    let params: UpdateTodoParams = parse(params)?;
+    if let Some(ref group_id) = params.group_id {
+        if state
+            .store
+            .get_group(group_id)
+            .await
+            .map_err(internal)?
+            .is_none()
+        {
+            return Err(not_found("小组不存在"));
+        }
+    }
+    if let Some(ref workspace_ids) = params.workspace_ids {
+        for workspace_id in workspace_ids {
+            if state
+                .store
+                .get_workspace(workspace_id)
+                .await
+                .map_err(internal)?
+                .is_none()
+            {
+                return Err(not_found(format!("工作区不存在：{workspace_id}")));
+            }
+        }
+    }
+    let todo = service::update_todo(&state.store, params)
+        .await
+        .map_err(internal)?;
+    if !todo.status.is_open() {
+        crate::agent_tools::expire_for_todo(state, &todo.id, "Todo 已结束，这个批准不再需要").await;
+        let removed = agenta_core::routines::delete_for_todo(&state.store, &todo.id)
+            .await
+            .map_err(internal)?;
+        for id in removed {
+            state.broadcast(ServerEvent::RoutineRemoved { id });
+        }
+    }
+    state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+    to_value(todo)
+}
+
+async fn handle_todo_complete(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    let params: SetTodoDoneParams = parse(params)?;
+    let todo = service::update_todo(
+        &state.store,
+        UpdateTodoParams {
+            id: params.id,
+            status: Some(if params.done {
+                TodoStatus::Done
+            } else {
+                TodoStatus::Ready
+            }),
+            clear_needs_me: params.done.then_some(true),
+            progress: Some(if params.done { 100 } else { 0 }),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(internal)?;
+    state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+    if params.done {
+        crate::agent_tools::expire_for_todo(state, &todo.id, "Todo 已完成，待批准动作已失效")
+            .await;
+        let removed = agenta_core::routines::delete_for_todo(&state.store, &todo.id)
+            .await
+            .map_err(internal)?;
+        for id in removed {
+            state.broadcast(ServerEvent::RoutineRemoved { id });
+        }
+    }
+    to_value(todo)
+}
+
+async fn handle_todo_delete(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    let params: DeleteTodoParams = parse(params)?;
+    crate::agent_tools::expire_for_todo(state, &params.id, "Todo 已删除，待批准动作已失效").await;
+    let removed = agenta_core::routines::delete_for_todo(&state.store, &params.id)
+        .await
+        .map_err(internal)?;
+    for id in removed {
+        state.broadcast(ServerEvent::RoutineRemoved { id });
+    }
+    let sessions = state
+        .store
+        .session_ids_for_todo(&params.id)
+        .await
+        .map_err(internal)?;
+    for session_id in sessions {
+        let _ = state.runtime_manager.stop(&session_id).await;
+        crate::conversation_checkpoints::discard(&session_id);
+        let _ = conversation_queue::pause_stopped(state, &session_id).await;
+        if let Ok(Some(mut session)) = state.store.get_session(&session_id).await {
+            if cleanup_session_worktree(state, &session)
+                .await
+                .unwrap_or(false)
+            {
+                session.worktree_path = None;
+                session.branch = None;
+            }
+            session.todo_id = None;
+            session.status = SessionStatus::Interrupted;
+            session.turn_id = None;
+            session.pending_approval = None;
+            session.updated_at = Utc::now();
+            if state.store.save_session(&session).await.is_ok() {
+                state.broadcast(ServerEvent::SessionUpserted { session });
+            }
+        }
+    }
+    for mut child in state.store.list_todos().await.map_err(internal)? {
+        if child.parent_id.as_deref() == Some(params.id.as_str()) {
+            child.parent_id = None;
+            child.updated_at = Utc::now();
+            state.store.save_todo(&child).await.map_err(internal)?;
+            state.broadcast(ServerEvent::TodoUpserted { todo: child });
+        }
+    }
+    agenta_core::memory::delete_for_scope(&state.store, MemoryScope::Todo, &params.id)
+        .await
+        .map_err(internal)?;
+    state
+        .store
+        .delete_todo(&params.id)
+        .await
+        .map_err(internal)?;
+    state.broadcast(ServerEvent::TodoRemoved { id: params.id });
+    Ok(json!({"ok": true}))
+}
+
+async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    let params: CreateAgentParams = parse(params)?;
+    let now = Utc::now();
+    let name = params.name.trim().to_string();
+    if name.is_empty() {
+        return Err(invalid_params("Agent 名称不能为空"));
+    }
+    let model = params.model.trim().to_string();
+    if model.is_empty() {
+        return Err(invalid_params("模型不能为空"));
+    }
+    let reviewer = params.approval_reviewer.unwrap_or_default();
+    if params.runtime != RuntimeKind::Codex && reviewer == ApprovalReviewer::AutoReview {
+        return Err(invalid_params("自动审查仅适用于 Codex"));
+    }
+    let reasoning_effort =
+        crate::conversation_target::normalize_effort(params.reasoning_effort.as_deref());
+    let effort = reasoning_effort
+        .as_deref()
+        .map(|eff| {
+            crate::conversation_target::effort_bucket(eff, params.effort.unwrap_or_default())
+        })
+        .or(params.effort)
+        .unwrap_or_default();
+    let reasoning_effort =
+        reasoning_effort.or_else(|| params.effort.map(|eff| eff.as_str().to_string()));
+    let title = params
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Agent".to_string());
+    let color = params
+        .color
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "#30d158".to_string());
+    let agent = Agent {
+        id: new_id(),
+        avatar: name.chars().next().unwrap_or('A').to_string(),
+        name,
+        title,
+        description: params.description.unwrap_or_default(),
+        color,
+        runtime: params.runtime,
+        model,
+        effort,
+        reasoning_effort,
+        approval_reviewer: reviewer,
+        system_prompt: params.system_prompt.unwrap_or_default(),
+        skill_isolation: params.skill_isolation.unwrap_or_else(|| {
+            params
+                .skills
+                .as_ref()
+                .is_some_and(|skills| !skills.is_empty())
+        }),
+        skills: params.skills.unwrap_or_default(),
+        permissions: params.permissions.unwrap_or_default(),
+        bot: None,
+        created_at: now,
+        updated_at: now,
+    };
+    state.store.save_agent(&agent).await.map_err(internal)?;
+    state.broadcast(ServerEvent::AgentUpserted {
+        agent: agent.clone(),
+    });
+    to_value(agent)
+}
+
+async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    let params: UpdateAgentParams = parse(params)?;
+    let mut agent = state
+        .store
+        .get_agent(&params.agent_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Agent 不存在"))?;
+    if let Some(name) = params.name {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err(invalid_params("Agent 名称不能为空"));
+        }
+        agent.avatar = name.chars().next().unwrap_or('A').to_string();
+        agent.name = name;
+    }
+    if let Some(title) = params.title {
+        agent.title = title;
+    }
+    if let Some(description) = params.description {
+        agent.description = description;
+    }
+    if let Some(color) = params.color {
+        let color = color.trim().to_string();
+        if !color.is_empty() {
+            agent.color = color;
+        }
+    }
+    if let Some(runtime) = params.runtime {
+        agent.runtime = runtime;
+    }
+    if let Some(model) = params.model {
+        let model = model.trim().to_string();
+        if model.is_empty() {
+            return Err(invalid_params("模型不能为空"));
+        }
+        agent.model = model;
+    }
+    if let Some(raw_effort) = params.reasoning_effort {
+        let normalized = crate::conversation_target::normalize_effort(Some(&raw_effort));
+        if let Some(ref eff) = normalized {
+            agent.effort = crate::conversation_target::effort_bucket(eff, agent.effort);
+        }
+        agent.reasoning_effort = normalized;
+    }
+    if let Some(effort) = params.effort {
+        agent.effort = effort;
+        if agent
+            .reasoning_effort
+            .as_deref()
+            .is_none_or(|re| crate::conversation_target::effort_bucket(re, effort) != effort)
+        {
+            agent.reasoning_effort = Some(effort.as_str().to_string());
+        }
+    }
+    if let Some(reviewer) = params.approval_reviewer {
+        if agent.runtime != RuntimeKind::Codex && reviewer == ApprovalReviewer::AutoReview {
+            return Err(invalid_params("自动审查仅适用于 Codex"));
+        }
+        agent.approval_reviewer = reviewer;
+    }
+    if agent.runtime != RuntimeKind::Codex {
+        agent.approval_reviewer = ApprovalReviewer::User;
+    }
+    if let Some(system_prompt) = params.system_prompt {
+        agent.system_prompt = system_prompt;
+    }
+    if let Some(isolation) = params.skill_isolation {
+        agent.skill_isolation = isolation;
+    }
+    if let Some(skills) = params.skills {
+        agent.skills = skills;
+    }
+    if let Some(permissions) = params.permissions {
+        agent.permissions = permissions;
+    }
+    agent.updated_at = Utc::now();
+    state.store.save_agent(&agent).await.map_err(internal)?;
+    state.broadcast(ServerEvent::AgentUpserted {
+        agent: agent.clone(),
+    });
+    to_value(agent)
+}
+
+async fn handle_agent_delete(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    let params: DeleteAgentParams = parse(params)?;
+    let agent = state
+        .store
+        .get_agent(&params.agent_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Agent 不存在"))?;
+    let sessions = state.store.list_sessions().await.map_err(internal)?;
+    let agent_sessions: Vec<_> = sessions
+        .into_iter()
+        .filter(|session| session.agent_id == agent.id)
+        .collect();
+    if agent_sessions
+        .iter()
+        .any(|session| session.status != SessionStatus::Archived)
+    {
+        return Err(conflict("这个 Agent 还有未归档会话，先归档后再删除"));
+    }
+    let groups = state.store.list_groups().await.map_err(internal)?;
+    if groups.iter().any(|group| group.lead_agent_id == agent.id) {
+        return Err(conflict("这个 Agent 还是小组组长，先更换组长"));
+    }
+    for session in &agent_sessions {
+        let _ = state.runtime_manager.stop(&session.id).await;
+    }
+    for session in &agent_sessions {
+        cleanup_session_worktree(state, session).await?;
+    }
+    for session in &agent_sessions {
+        state
+            .store
+            .delete_session(&session.id)
+            .await
+            .map_err(internal)?;
+    }
+    for membership in state.store.list_memberships().await.map_err(internal)? {
+        if membership.agent_id == agent.id {
+            state
+                .store
+                .delete_membership(&membership.id)
+                .await
+                .map_err(internal)?;
+        }
+    }
+    state
+        .store
+        .delete_agent(&agent.id)
+        .await
+        .map_err(internal)?;
+    agenta_core::memory::delete_for_scope(&state.store, MemoryScope::Agent, &agent.id)
+        .await
+        .map_err(internal)?;
+    for mut todo in state.store.list_todos().await.map_err(internal)? {
+        if todo.assignee_agent_id.as_deref() == Some(agent.id.as_str()) {
+            todo.assignee_agent_id = None;
+            todo.assignee_is_explicit = false;
+            todo.updated_at = Utc::now();
+            state.store.save_todo(&todo).await.map_err(internal)?;
+        }
+    }
+    let mut settings = state
+        .store
+        .settings(&state.home.to_string_lossy())
+        .await
+        .map_err(internal)?;
+    let clear_default = settings.default_agent_id.as_deref() == Some(agent.id.as_str());
+    let clear_router = settings.router_agent_id.as_deref() == Some(agent.id.as_str());
+    if clear_default {
+        settings.default_agent_id = None;
+    }
+    if clear_router {
+        settings.router_agent_id = None;
+    }
+    if clear_default || clear_router {
+        state
+            .store
+            .save_settings(&settings)
+            .await
+            .map_err(internal)?;
+    }
+    if let Some(mut router) = state.store.router().await.map_err(internal)? {
+        if router.agent_id == agent.id {
+            let remaining_agents = state.store.list_agents().await.map_err(internal)?;
+            router.agent_id = settings
+                .default_agent_id
+                .clone()
+                .filter(|id| remaining_agents.iter().any(|a| a.id == *id))
+                .or_else(|| remaining_agents.first().map(|a| a.id.clone()))
+                .unwrap_or_default();
+            state.store.save_router(&router).await.map_err(internal)?;
+        }
+    }
+    state.refresh_sources().await.map_err(internal)?;
+    let bootstrap = state.bootstrap().await.map_err(internal)?;
+    state.broadcast(ServerEvent::Bootstrap {
+        bootstrap: bootstrap.clone(),
+    });
+    to_value(bootstrap)
+}
+
+async fn handle_group_create(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    let params: CreateGroupParams = parse(params)?;
+    let name = params.name.trim().to_string();
+    if name.is_empty() {
+        return Err(invalid_params("小组名称不能为空"));
+    }
+    let allowed_workspace_ids = params.allowed_workspace_ids.unwrap_or_default();
+    let member_inputs = params.members.unwrap_or_default();
+    let legacy_member_ids = params.member_ids.unwrap_or_default();
+    let mut ref_member_ids: Vec<String> = member_inputs
+        .iter()
+        .map(|member| member.agent_id.clone())
+        .collect();
+    ref_member_ids.extend(legacy_member_ids.iter().cloned());
+    validate_group_refs(
+        state,
+        &params.lead_agent_id,
+        &ref_member_ids,
+        &allowed_workspace_ids,
+    )
+    .await?;
+    let now = Utc::now();
+    let rules = params
+        .rules
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|| vec!["组长负责拆解、派活和验收。".to_string()]);
+    let restrict_workspaces = !allowed_workspace_ids.is_empty();
+    let group = Group {
+        id: new_id(),
+        name,
+        emoji: params.emoji.unwrap_or_else(|| "👥".to_string()),
+        color: "#bf5af2".to_string(),
+        description: params.description.unwrap_or_default(),
+        lead_agent_id: params.lead_agent_id.clone(),
+        granted_skills: params.granted_skills.unwrap_or_default(),
+        allowed_workspace_ids,
+        restrict_workspaces,
+        permissions: params.permissions.unwrap_or_default(),
+        rules,
+        created_at: now,
+        updated_at: now,
+    };
+    state.store.save_group(&group).await.map_err(internal)?;
+    let lead_from_members = member_inputs
+        .iter()
+        .find(|member| member.agent_id == params.lead_agent_id);
+    let lead_duty = params
+        .lead_duty
+        .as_deref()
+        .or_else(|| lead_from_members.and_then(|member| member.duty.as_deref()))
+        .map(str::trim)
+        .filter(|duty| !duty.is_empty())
+        .unwrap_or("组长：拆解、执行、验收")
+        .to_string();
+    let lead_extra_skills = params
+        .lead_extra_skills
+        .or_else(|| lead_from_members.and_then(|member| member.extra_skills.clone()))
+        .unwrap_or_default();
+    let lead = Membership {
+        id: new_id(),
+        agent_id: params.lead_agent_id.clone(),
+        group_id: group.id.clone(),
+        role: MembershipRole::Lead,
+        duty: lead_duty,
+        extra_skills: lead_extra_skills,
+    };
+    state.store.save_membership(&lead).await.map_err(internal)?;
+    let mut seen = HashSet::new();
+    for member in member_inputs {
+        if member.agent_id == params.lead_agent_id || !seen.insert(member.agent_id.clone()) {
+            continue;
+        }
+        let mut membership = default_group_member(member.agent_id, &group.id);
+        if let Some(duty) = member.duty.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            membership.duty = duty.to_string();
+        }
+        if let Some(extra_skills) = member.extra_skills {
+            membership.extra_skills = extra_skills;
+        }
+        state
+            .store
+            .save_membership(&membership)
+            .await
+            .map_err(internal)?;
+    }
+    for member_id in legacy_member_ids {
+        if member_id == params.lead_agent_id || !seen.insert(member_id.clone()) {
+            continue;
+        }
+        let membership = default_group_member(member_id, &group.id);
+        state
+            .store
+            .save_membership(&membership)
+            .await
+            .map_err(internal)?;
+    }
+    let bootstrap = state.bootstrap().await.map_err(internal)?;
+    state.broadcast(ServerEvent::Bootstrap { bootstrap });
+    to_value(group)
+}
+
+async fn handle_group_update(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    let params: UpdateGroupParams = parse(params)?;
+    if let Some(lead) = params.lead_agent_id.as_deref() {
+        validate_group_refs(state, lead, &[], &[]).await?;
+    }
+    if let Some(members) = params.members.as_deref() {
+        let ids: Vec<String> = members.iter().map(|m| m.agent_id.clone()).collect();
+        validate_group_refs(state, "", &ids, &[]).await?;
+    }
+    if let Some(members) = params.member_ids.as_deref() {
+        validate_group_refs(state, "", members, &[]).await?;
+    }
+    if let Some(workspaces) = params.allowed_workspace_ids.as_deref() {
+        validate_group_refs(state, "", &[], workspaces).await?;
+    }
+    let mut group = state
+        .store
+        .get_group(&params.group_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("小组不存在"))?;
+    if let Some(name) = params.name {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err(invalid_params("小组名称不能为空"));
+        }
+        group.name = name;
+    }
+    if let Some(emoji) = params.emoji {
+        group.emoji = emoji;
+    }
+    if let Some(description) = params.description {
+        group.description = description;
+    }
+    if let Some(granted_skills) = params.granted_skills {
+        group.granted_skills = granted_skills;
+    }
+    if let Some(allowed_workspace_ids) = params.allowed_workspace_ids {
+        group.restrict_workspaces = !allowed_workspace_ids.is_empty();
+        group.allowed_workspace_ids = allowed_workspace_ids;
+    }
+    if let Some(permissions) = params.permissions {
+        group.permissions = permissions;
+    }
+    if let Some(rules) = params.rules {
+        group.rules = rules
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    let old_lead_id = group.lead_agent_id.clone();
+    if let Some(lead_agent_id) = params.lead_agent_id {
+        if state
+            .store
+            .get_agent(&lead_agent_id)
+            .await
+            .map_err(internal)?
+            .is_none()
+        {
+            return Err(not_found("组长 Agent 不存在"));
+        }
+        group.lead_agent_id = lead_agent_id;
+    }
+    group.updated_at = Utc::now();
+    state.store.save_group(&group).await.map_err(internal)?;
+
+    let mut memberships = state.store.list_memberships().await.map_err(internal)?;
+    memberships.retain(|membership| membership.group_id == group.id);
+    if group.lead_agent_id != old_lead_id {
+        for membership in memberships
+            .iter_mut()
+            .filter(|membership| membership.agent_id == old_lead_id)
+        {
+            membership.role = MembershipRole::Member;
+            if membership.duty.trim().is_empty() || membership.duty == "组长：拆解、执行、验收"
+            {
+                membership.duty = "成员".to_string();
+            }
+            state
+                .store
+                .save_membership(membership)
+                .await
+                .map_err(internal)?;
+        }
+        if let Some(membership) = memberships
+            .iter_mut()
+            .find(|membership| membership.agent_id == group.lead_agent_id)
+        {
+            membership.role = MembershipRole::Lead;
+            if membership.duty.trim().is_empty() || membership.duty == "成员" {
+                membership.duty = "组长：拆解、执行、验收".to_string();
+            }
+            state
+                .store
+                .save_membership(membership)
+                .await
+                .map_err(internal)?;
+        } else {
+            let lead = Membership {
+                id: new_id(),
+                agent_id: group.lead_agent_id.clone(),
+                group_id: group.id.clone(),
+                role: MembershipRole::Lead,
+                duty: "组长：拆解、执行、验收".to_string(),
+                extra_skills: Vec::new(),
+            };
+            state.store.save_membership(&lead).await.map_err(internal)?;
+            memberships.push(lead);
+        }
+    }
+    if params.lead_duty.is_some() || params.lead_extra_skills.is_some() {
+        let mut current = state.store.list_memberships().await.map_err(internal)?;
+        if let Some(lead_membership) = current
+            .iter_mut()
+            .find(|m| m.group_id == group.id && m.agent_id == group.lead_agent_id)
+        {
+            if let Some(duty) = params.lead_duty.as_deref() {
+                let duty = duty.trim();
+                lead_membership.duty = if duty.is_empty() {
+                    "组长：拆解、执行、验收".to_string()
+                } else {
+                    duty.to_string()
+                };
+            }
+            if let Some(extra_skills) = params.lead_extra_skills.as_ref() {
+                lead_membership.extra_skills = extra_skills.clone();
+            }
+            state
+                .store
+                .save_membership(lead_membership)
+                .await
+                .map_err(internal)?;
+        }
+    }
+    if let Some(member_inputs) = params.members {
+        let mut seen = HashSet::new();
+        let mut non_lead = Vec::new();
+        let mut lead_input = None;
+        for member in member_inputs {
+            if member.agent_id == group.lead_agent_id {
+                lead_input = Some(member);
+                continue;
+            }
+            if seen.insert(member.agent_id.clone()) {
+                non_lead.push(member);
+            }
+        }
+        let mut current = state.store.list_memberships().await.map_err(internal)?;
+        current.retain(|membership| membership.group_id == group.id);
+        if let Some(lead_override) = lead_input {
+            if params.lead_duty.is_none() || params.lead_extra_skills.is_none() {
+                if let Some(lead_m) = current
+                    .iter_mut()
+                    .find(|m| m.agent_id == group.lead_agent_id)
+                {
+                    if params.lead_duty.is_none() {
+                        if let Some(duty) = lead_override.duty.as_deref() {
+                            let duty = duty.trim();
+                            lead_m.duty = if duty.is_empty() {
+                                "组长：拆解、执行、验收".to_string()
+                            } else {
+                                duty.to_string()
+                            };
+                        }
+                    }
+                    if params.lead_extra_skills.is_none() {
+                        if let Some(extra) = lead_override.extra_skills {
+                            lead_m.extra_skills = extra;
+                        }
+                    }
+                    state
+                        .store
+                        .save_membership(lead_m)
+                        .await
+                        .map_err(internal)?;
+                }
+            }
+        }
+        let wanted_ids: HashSet<String> = non_lead.iter().map(|m| m.agent_id.clone()).collect();
+        for membership in current
+            .iter()
+            .filter(|membership| membership.role == MembershipRole::Member)
+        {
+            if !wanted_ids.contains(&membership.agent_id) {
+                state
+                    .store
+                    .delete_membership(&membership.id)
+                    .await
+                    .map_err(internal)?;
+            }
+        }
+        for input in non_lead {
+            if let Some(mut existing) = current
+                .iter()
+                .find(|m| m.agent_id == input.agent_id)
+                .cloned()
+            {
+                let mut changed = false;
+                if let Some(duty) = input.duty {
+                    let duty = duty.trim();
+                    existing.duty = if duty.is_empty() {
+                        "成员".to_string()
+                    } else {
+                        duty.to_string()
+                    };
+                    changed = true;
+                }
+                if let Some(extra) = input.extra_skills {
+                    existing.extra_skills = extra;
+                    changed = true;
+                }
+                if changed {
+                    state
+                        .store
+                        .save_membership(&existing)
+                        .await
+                        .map_err(internal)?;
+                }
+            } else {
+                let mut membership = default_group_member(input.agent_id, &group.id);
+                if let Some(duty) = input.duty.as_deref().map(str::trim).filter(|d| !d.is_empty())
+                {
+                    membership.duty = duty.to_string();
+                }
+                if let Some(extra) = input.extra_skills {
+                    membership.extra_skills = extra;
+                }
+                state
+                    .store
+                    .save_membership(&membership)
+                    .await
+                    .map_err(internal)?;
+            }
+        }
+    } else if let Some(member_ids) = params.member_ids {
+        let mut seen = HashSet::new();
+        let member_ids: Vec<String> = member_ids
+            .into_iter()
+            .filter(|agent_id| agent_id != &group.lead_agent_id && seen.insert(agent_id.clone()))
+            .collect();
+        let mut current = state.store.list_memberships().await.map_err(internal)?;
+        current.retain(|membership| membership.group_id == group.id);
+        for membership in current
+            .iter()
+            .filter(|membership| membership.role == MembershipRole::Member)
+        {
+            if !member_ids.contains(&membership.agent_id) {
+                state
+                    .store
+                    .delete_membership(&membership.id)
+                    .await
+                    .map_err(internal)?;
+            }
+        }
+        let existing: Vec<String> = current
+            .iter()
+            .map(|membership| membership.agent_id.clone())
+            .collect();
+        for agent_id in member_ids {
+            if !existing.contains(&agent_id) {
+                let membership = default_group_member(agent_id, &group.id);
+                state
+                    .store
+                    .save_membership(&membership)
+                    .await
+                    .map_err(internal)?;
+            }
+        }
+    }
+    let bootstrap = state.bootstrap().await.map_err(internal)?;
+    state.broadcast(ServerEvent::Bootstrap {
+        bootstrap: bootstrap.clone(),
+    });
+    to_value(group)
+}
+
+async fn handle_membership_update(
+    state: &AppState,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    let params: UpdateMembershipParams = parse(params)?;
+    let mut membership = state
+        .store
+        .list_memberships()
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .find(|m| m.id == params.membership_id)
+        .ok_or_else(|| not_found("成员关系不存在"))?;
+    if let Some(duty) = params.duty {
+        let duty = duty.trim().to_string();
+        membership.duty = if duty.is_empty() {
+            if membership.role == MembershipRole::Lead {
+                "组长：拆解、执行、验收".to_string()
+            } else {
+                "成员".to_string()
+            }
+        } else {
+            duty
+        };
+    }
+    if let Some(extra_skills) = params.extra_skills {
+        membership.extra_skills = extra_skills;
+    }
+    state
+        .store
+        .save_membership(&membership)
+        .await
+        .map_err(internal)?;
+    let bootstrap = state.bootstrap().await.map_err(internal)?;
+    state.broadcast(ServerEvent::Bootstrap { bootstrap });
+    to_value(membership)
+}
+
+async fn handle_group_delete(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    let params: DeleteGroupParams = parse(params)?;
+    let group = state
+        .store
+        .get_group(&params.group_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("小组不存在"))?;
+    let sessions = state.store.list_sessions().await.map_err(internal)?;
+    let group_sessions: Vec<_> = sessions
+        .into_iter()
+        .filter(|session| session.group_id.as_deref() == Some(group.id.as_str()))
+        .collect();
+    if group_sessions
+        .iter()
+        .any(|session| session.status != SessionStatus::Archived)
+    {
+        return Err(conflict("这个小组还有未归档会话，先归档后再删除"));
+    }
+    for mut session in group_sessions {
+        session.group_id = None;
+        session.membership_id = None;
+        session.updated_at = Utc::now();
+        state.store.save_session(&session).await.map_err(internal)?;
+    }
+    for membership in state.store.list_memberships().await.map_err(internal)? {
+        if membership.group_id == group.id {
+            state
+                .store
+                .delete_membership(&membership.id)
+                .await
+                .map_err(internal)?;
+        }
+    }
+    for workspace in state.store.list_workspaces().await.map_err(internal)? {
+        if workspace.default_group_id.as_deref() == Some(group.id.as_str()) {
+            state
+                .store
+                .set_workspace_default_group(&workspace.id, None)
+                .await
+                .map_err(internal)?;
+        }
+    }
+    state
+        .store
+        .delete_group(&group.id)
+        .await
+        .map_err(internal)?;
+    if let Some(mut router) = state.store.router().await.map_err(internal)? {
+        let before = router.rules.len();
+        router.rules.retain(|rule| rule.group_id != group.id);
+        if router.rules.len() != before {
+            state.store.save_router(&router).await.map_err(internal)?;
+        }
+    }
+    let mut bots_changed = false;
+    for mut agent in state.store.list_agents().await.map_err(internal)? {
+        let points_to_group = agent
+            .bot
+            .as_ref()
+            .is_some_and(|bot| bot.group_id.as_deref() == Some(group.id.as_str()));
+        if points_to_group {
+            if let Some(ref mut bot) = agent.bot {
+                bot.group_id = None;
+                if bot.route_to == BotRoute::Group {
+                    bot.route_to = BotRoute::Self_;
+                }
+            }
+            agent.updated_at = Utc::now();
+            state.store.save_agent(&agent).await.map_err(internal)?;
+            bots_changed = true;
+        }
+    }
+    if bots_changed {
+        state.refresh_sources().await.map_err(internal)?;
+    }
+    agenta_core::routines::clear_group(&state.store, &group.id)
+        .await
+        .map_err(internal)?;
+    agenta_core::memory::delete_for_scope(&state.store, MemoryScope::Group, &group.id)
+        .await
+        .map_err(internal)?;
+    for mut todo in state.store.list_todos().await.map_err(internal)? {
+        if todo.group_id.as_deref() == Some(group.id.as_str()) {
+            todo.group_id = None;
+            todo.updated_at = Utc::now();
+            state.store.save_todo(&todo).await.map_err(internal)?;
+        }
+    }
+    let mut settings = state
+        .store
+        .settings(&state.home.to_string_lossy())
+        .await
+        .map_err(internal)?;
+    if settings.default_group_id.as_deref() == Some(group.id.as_str()) {
+        settings.default_group_id = None;
+        state
+            .store
+            .save_settings(&settings)
+            .await
+            .map_err(internal)?;
+    }
+    let bootstrap = state.bootstrap().await.map_err(internal)?;
+    state.broadcast(ServerEvent::Bootstrap {
+        bootstrap: bootstrap.clone(),
+    });
+    to_value(bootstrap)
 }
 
 pub(crate) fn message_uploads(

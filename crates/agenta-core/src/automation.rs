@@ -20,6 +20,8 @@ pub struct Start {
     pub session_id: Option<String>,
     pub routine_id: Option<String>,
     pub retry_session_id: Option<String>,
+    #[serde(default)]
+    pub question_answer: Option<Value>,
 }
 
 pub(crate) async fn migrate(store: &Store) -> Result<()> {

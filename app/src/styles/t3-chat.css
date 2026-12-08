@@ -1,0 +1,672 @@
+@import "tailwindcss/theme.css";
+@import "tailwindcss/utilities.css";
+
+@custom-variant dark (&:where(:root:not([data-color-scheme="light"]) *, :root[data-color-scheme="dark"] *));
+@custom-variant light (&:where(:root[data-color-scheme="light"] *));
+
+@custom-variant any-hover {
+  @media (any-hover: hover) {
+    &:hover {
+      @slot;
+    }
+  }
+}
+
+/*
+ * Calibrate spacing, typography, radius, and container scales in px so T3 Code
+ * Tailwind utilities render identically inside Agenta even though Agenta sets
+ * :root { font-size: 13px }.
+ */
+@theme {
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono:
+    ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --spacing: 4px;
+
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+
+  --container-xs: 320px;
+  --container-sm: 384px;
+  --container-md: 448px;
+  --container-lg: 512px;
+  --container-xl: 576px;
+  --container-2xl: 672px;
+  --container-3xl: 768px;
+}
+
+@theme inline {
+  --text-2xs: 11px;
+  --text-2xs--line-height: 16px;
+  --text-3xs: 10px;
+  --text-3xs--line-height: 14px;
+  --text-4xs: 8px;
+  --text-4xs--line-height: 1;
+  --text-5xs: 7px;
+  --text-5xs--line-height: 1;
+
+  --inset-shadow-control-highlight: 0 1px rgb(255 255 255 / 16%);
+  --inset-shadow-control-pressed: 0 1px rgb(0 0 0 / 8%);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  --shadow-composer: 0 1px 2px rgb(0 0 0 / 5%);
+  --shadow-composer-dark: 0 14px 32px -18px rgb(0 0 0 / 75%);
+  --spacing-composer-seam: 15px;
+
+  --background-image-composer-seam-below:
+    linear-gradient(
+      to bottom,
+      transparent 0 16px,
+      rgb(0 0 0 / 18%) 16px,
+      transparent 26px
+    ),
+    linear-gradient(rgb(255 255 255 / 1%), rgb(255 255 255 / 1%));
+  --background-image-composer-seam-above:
+    linear-gradient(var(--chat-composer-attached-tint), var(--chat-composer-attached-tint)),
+    linear-gradient(
+      to top,
+      transparent 0 var(--chat-composer-attachment-overlap),
+      var(--chat-composer-attached-seam, rgb(0 0 0 / 18%)) var(--chat-composer-attachment-overlap),
+      transparent calc(var(--chat-composer-attachment-overlap) + 10px)
+    );
+
+  --color-zinc-25: oklch(99.2% 0 0);
+
+  --animate-skeleton: skeleton 2.4s infinite;
+  --animate-status-pulse: status-pulse 2s infinite;
+  --animate-status-ping: status-ping 2s infinite;
+  --animate-stash-pulse-row: stash-pulse-row 1400ms;
+  --animate-stash-pulse-row-alt: stash-pulse-row-alt 1400ms;
+  --animate-stash-pulse-count: stash-pulse-count 1400ms step-start;
+  --animate-step-in: step-in 180ms ease-out;
+  --animate-step-ping: step-ping 520ms ease-out;
+  --animate-check-draw: check-draw 200ms ease-out;
+
+  --color-warning-foreground: var(--t3-warning-foreground);
+  --color-warning: var(--t3-warning);
+  --color-warning-surface: var(--t3-warning-surface);
+  --color-error-foreground: var(--t3-error-foreground);
+  --color-tool-error-icon: var(--t3-tool-error-icon);
+  --color-error: var(--t3-error);
+  --color-error-surface: var(--t3-error-surface);
+  --color-update-foreground: var(--t3-update-foreground);
+  --color-update: var(--t3-update);
+  --color-success-foreground: var(--t3-success-foreground);
+  --color-success: var(--t3-success);
+  --color-diff-addition: var(--t3-diff-addition, #22c55e);
+  --color-diff-deletion: var(--t3-diff-deletion, #ef4444);
+  --color-diff-addition-foreground: var(--t3-diff-addition-foreground, #15803d);
+  --color-diff-deletion-foreground: var(--t3-diff-deletion-foreground, #b91c1c);
+  --color-info-foreground: var(--t3-info-foreground);
+  --color-info: var(--t3-info);
+  --color-guest: var(--t3-guest);
+  --color-guest-foreground: var(--t3-guest-foreground);
+  --color-guest-surface: var(--t3-guest-surface);
+  --color-destructive-foreground: var(--t3-destructive-foreground);
+  --color-ring: var(--t3-contrast-ring);
+  --color-input: var(--t3-contrast-input);
+  --color-border: var(--t3-contrast-border);
+  --color-destructive: var(--t3-destructive);
+  --color-accent-foreground: var(--t3-contrast-accent-foreground);
+  --color-accent: var(--t3-contrast-accent);
+  --color-muted-foreground: var(--t3-contrast-muted-foreground);
+  --color-muted: var(--t3-muted);
+  --color-placeholder: var(--t3-contrast-placeholder);
+  --color-secondary-label: var(--t3-contrast-secondary-label);
+  --color-icon-muted: var(--t3-contrast-icon-muted);
+  --color-secondary-foreground: var(--t3-contrast-secondary-foreground);
+  --color-secondary: var(--t3-secondary);
+  --color-primary-foreground: var(--t3-primary-foreground);
+  --color-primary: var(--t3-primary);
+  --color-popover-foreground: var(--t3-contrast-popover-foreground);
+  --color-popover: var(--t3-popover);
+  --color-card-foreground: var(--t3-contrast-card-foreground);
+  --color-card: var(--t3-card);
+  --color-code: var(--t3-code-background);
+  --color-foreground: var(--t3-contrast-foreground);
+  --color-background: var(--t3-background);
+  --color-message: var(--t3-message-surface);
+  --color-message-foreground: var(--t3-contrast-message-foreground);
+  --color-message-action: var(--t3-message-action);
+  --color-message-action-foreground: var(--t3-message-action-foreground);
+  --color-message-action-hover: var(--t3-message-action-hover);
+
+  --radius-sm: calc(var(--t3-radius) - 4px);
+  --radius-md: calc(var(--t3-radius) - 2px);
+  --radius-lg: var(--t3-radius);
+  --radius-xl: calc(var(--t3-radius) + 4px);
+  --radius-2xl: calc(var(--t3-radius) + 8px);
+  --radius-3xl: calc(var(--t3-radius) + 12px);
+
+  @keyframes skeleton {
+    0%,
+    42% {
+      opacity: 1;
+      animation-timing-function: steps(4);
+    }
+    50%,
+    92% {
+      opacity: 0.55;
+      animation-timing-function: steps(4);
+    }
+    100% {
+      opacity: 1;
+    }
+  }
+  @keyframes stash-pulse-row {
+    from,
+    85.7% {
+      color: var(--color-foreground);
+    }
+  }
+  @keyframes stash-pulse-row-alt {
+    from,
+    85.7% {
+      color: var(--color-foreground);
+    }
+  }
+  @keyframes stash-pulse-count {
+    from,
+    85.7% {
+      color: var(--color-primary);
+    }
+  }
+  @keyframes status-pulse {
+    0%,
+    40% {
+      opacity: 1;
+      animation-timing-function: steps(6);
+    }
+    50%,
+    90% {
+      opacity: 0.5;
+      animation-timing-function: steps(6);
+    }
+    100% {
+      opacity: 1;
+    }
+  }
+  @keyframes step-in {
+    from {
+      opacity: 0;
+      translate: 0 4px;
+    }
+  }
+  @keyframes step-ping {
+    from {
+      opacity: 0.55;
+      scale: 0.7;
+    }
+    to {
+      opacity: 0;
+      scale: 1.45;
+    }
+  }
+  @keyframes check-draw {
+    from {
+      stroke-dashoffset: 12;
+    }
+  }
+  @keyframes status-ping {
+    0% {
+      opacity: 0.9;
+      scale: 0.75;
+      animation-timing-function: steps(8);
+    }
+    40%,
+    100% {
+      opacity: 0;
+      scale: 2;
+    }
+  }
+}
+
+@utility surface-glass {
+  background: color-mix(in srgb, var(--t3-background) var(--glass-opacity), transparent);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--t3-background) !important;
+  }
+}
+
+@utility alert-glass {
+  --alert-glass-tint: transparent;
+  background:
+    linear-gradient(
+      color-mix(in srgb, var(--alert-glass-tint) 4%, transparent),
+      color-mix(in srgb, var(--alert-glass-tint) 4%, transparent)
+    ),
+    color-mix(in srgb, var(--t3-background) var(--glass-opacity), transparent) !important;
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+
+  &[data-variant="error"] {
+    --alert-glass-tint: var(--t3-destructive);
+  }
+  &[data-variant="info"] {
+    --alert-glass-tint: var(--t3-info);
+  }
+  &[data-variant="success"] {
+    --alert-glass-tint: var(--t3-success);
+  }
+  &[data-variant="warning"] {
+    --alert-glass-tint: var(--t3-warning);
+  }
+
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--t3-background) !important;
+  }
+}
+
+@utility dialog-glass {
+  background: color-mix(in srgb, var(--t3-background) var(--glass-opacity), transparent);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  border-color: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--t3-contrast-foreground) 10%, transparent),
+    var(--t3-foreground) var(--t3-appearance-contrast-border-boost)
+  );
+  box-shadow: 0 24px 64px -24px rgb(0 0 0 / 65%);
+
+  @variant dark {
+    border-color: color-mix(
+      in srgb,
+      color-mix(in srgb, var(--color-white) 8%, transparent),
+      var(--t3-foreground) var(--t3-appearance-contrast-border-boost)
+    );
+    box-shadow:
+      inset 0 1px rgb(255 255 255 / 4%),
+      0 24px 72px -20px rgb(0 0 0 / 90%);
+  }
+
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--t3-popover) !important;
+  }
+}
+
+@utility dialog-backdrop {
+  background: color-mix(in srgb, var(--t3-background) 60%, transparent);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+
+  @variant dark {
+    background: color-mix(in srgb, var(--t3-background) 64%, transparent);
+  }
+}
+
+@utility dropdown-glass {
+  background: color-mix(
+    in srgb,
+    var(--t3-popover) 18%,
+    color-mix(in srgb, var(--t3-popover) var(--glass-opacity), transparent)
+  );
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  border: 1px solid
+    color-mix(
+      in srgb,
+      color-mix(in srgb, var(--t3-contrast-foreground) 10%, transparent),
+      var(--t3-foreground) var(--t3-appearance-contrast-border-boost)
+    );
+
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--t3-popover) !important;
+  }
+}
+
+@keyframes live-tool-shine {
+  from {
+    background-position:
+      -72px 0,
+      0 0;
+  }
+  to {
+    background-position:
+      calc(100% + 72px) 0,
+      0 0;
+  }
+}
+
+@utility live-tool-shine {
+  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    color: transparent;
+    background-image:
+      linear-gradient(to right, transparent, var(--t3-contrast-foreground), transparent),
+      linear-gradient(var(--t3-contrast-secondary-label), var(--t3-contrast-secondary-label));
+    background-size:
+      72px 100%,
+      100% 100%;
+    background-repeat: no-repeat;
+    background-clip: text;
+    animation: live-tool-shine 2.2s steps(30) infinite;
+    animation-play-state: var(--visible-animation-state, paused);
+  }
+}
+
+@utility visible-animate-spin {
+  animation: var(--animate-spin);
+  animation-play-state: var(--visible-animation-state, paused);
+  will-change: var(--visible-animation-will-change, auto);
+}
+
+/* Search highlight API highlights for in-thread find */
+::highlight(t3-thread-find) {
+  color: oklch(0.970151 0 0);
+  background-color: oklch(0.55 0.1 85);
+}
+
+:root[data-color-scheme="light"] ::highlight(t3-thread-find) {
+  color: oklch(0.216164 0.028283 77.423);
+  background-color: oklch(0.915 0.11 85);
+}
+
+::highlight(t3-thread-find-active) {
+  color: oklch(0.216164 0.028283 77.423);
+  background-color: oklch(0.774202 0.151946 74.331);
+}
+
+/*
+ * Prefixed T3 Code tokens inside .t3-chat-scope and .t3-portal so Agenta's
+ * unprefixed :root variables (--muted, --accent, --border, --bg, --panel) stay intact.
+ */
+.t3-chat-scope,
+.t3-portal {
+  color-scheme: dark;
+  --t3-appearance-contrast-base: 100%;
+  --t3-appearance-contrast-boost: 0%;
+  --t3-appearance-contrast-border-boost: 0%;
+  --t3-appearance-contrast-target: white;
+  --app-scrollbar-width: 6px;
+  --app-scrollbar-thumb: rgb(255 255 255 / 36%);
+  --app-scrollbar-thumb-hover: rgb(255 255 255 / 45%);
+  --control-radius: 8px;
+  --floating-content-inset: 12px;
+  --glass-blur: 16px;
+  --glass-opacity: 80%;
+  --glass-saturation: 1.08;
+  --chat-content-max-width: 736px;
+  --workspace-gutter: 12px;
+  --t3-radius: 8px;
+
+  /* T3 Code Dark Obsidian Tokens */
+  --t3-background: #131316;
+  --t3-surface-raised: #1c1c20;
+  --t3-foreground: var(--color-neutral-100);
+  --t3-card: #1a1a1e;
+  --t3-card-foreground: var(--color-neutral-100);
+  --t3-popover: #1b1b1f;
+  --t3-popover-foreground: var(--color-neutral-100);
+  --t3-primary: oklch(0.571 0.21 264);
+  --t3-primary-foreground: var(--color-white);
+  --t3-secondary: color-mix(in srgb, var(--color-white) 4%, transparent);
+  --t3-secondary-foreground: var(--color-neutral-100);
+  --t3-muted: color-mix(in srgb, var(--color-white) 4%, transparent);
+  --t3-muted-foreground: var(--color-neutral-400);
+  --t3-placeholder: var(--t3-muted-foreground);
+  --t3-secondary-label: var(--t3-muted-foreground);
+  --t3-icon-muted: var(--t3-muted-foreground);
+  --t3-accent: color-mix(in srgb, var(--color-white) 7%, transparent);
+  --t3-accent-foreground: var(--color-neutral-100);
+  --t3-message-surface: #232328;
+  --t3-message-foreground: var(--t3-foreground);
+  --t3-message-action: #f4f4f5;
+  --t3-message-action-foreground: #09090b;
+  --t3-message-action-hover: #ffffff;
+  --t3-error: color-mix(in srgb, var(--color-red-500) 90%, var(--color-white));
+  --t3-error-foreground: var(--color-red-400);
+  --t3-tool-error-icon: #fca5a5;
+  --t3-error-surface: color-mix(in srgb, var(--t3-error) 16%, transparent);
+  --t3-destructive: var(--t3-error);
+  --t3-destructive-foreground: var(--t3-error-foreground);
+  --t3-border: color-mix(in srgb, var(--color-white) 9%, transparent);
+  --t3-input: color-mix(in srgb, var(--color-white) 12%, transparent);
+  --t3-ring: var(--t3-primary);
+  --t3-info: var(--color-blue-500);
+  --t3-info-foreground: var(--color-blue-400);
+  --t3-guest: var(--color-fuchsia-500);
+  --t3-guest-foreground: var(--color-fuchsia-300);
+  --t3-guest-surface: color-mix(in srgb, var(--t3-guest) 14%, var(--t3-message-surface));
+  --t3-success: var(--color-emerald-500);
+  --t3-success-foreground: var(--color-emerald-400);
+  --t3-warning: var(--color-amber-500);
+  --t3-warning-foreground: var(--color-amber-400);
+  --t3-warning-surface: color-mix(in srgb, var(--t3-warning) 16%, transparent);
+  --t3-update: var(--t3-primary);
+  --t3-update-foreground: var(--color-blue-400);
+  --t3-code-background: color-mix(in srgb, var(--t3-card) 90%, var(--t3-background));
+  --t3-code-foreground: var(--t3-foreground);
+  --t3-diff-addition: var(--color-emerald-500);
+  --t3-diff-deletion: var(--color-red-500);
+  --t3-diff-addition-foreground: var(--color-emerald-400);
+  --t3-diff-deletion-foreground: var(--color-red-400);
+
+  @media (min-width: 640px) {
+    --workspace-gutter: 20px;
+  }
+}
+
+:root[data-color-scheme="light"] :is(.t3-chat-scope, .t3-portal) {
+  color-scheme: light;
+  --t3-appearance-contrast-target: black;
+  --app-scrollbar-thumb: rgb(217 217 217);
+  --app-scrollbar-thumb-hover: rgb(191 191 191);
+  --glass-blur: 12px;
+  --glass-saturation: 1.14;
+
+  /* T3 Code Light Tokens */
+  --t3-background: var(--color-zinc-25);
+  --t3-surface-raised: color-mix(in srgb, var(--t3-card) 20%, transparent);
+  --t3-foreground: var(--color-zinc-900);
+  --t3-card: var(--color-white);
+  --t3-card-foreground: var(--color-zinc-900);
+  --t3-popover: var(--color-white);
+  --t3-popover-foreground: var(--color-zinc-900);
+  --t3-primary: oklch(0.488 0.217 264);
+  --t3-primary-foreground: var(--color-white);
+  --t3-secondary: var(--color-zinc-50);
+  --t3-secondary-foreground: var(--color-zinc-800);
+  --t3-muted: var(--color-zinc-50);
+  --t3-muted-foreground: var(--color-zinc-500);
+  --t3-placeholder: var(--t3-muted-foreground);
+  --t3-secondary-label: var(--t3-muted-foreground);
+  --t3-icon-muted: var(--t3-muted-foreground);
+  --t3-message-surface: color-mix(in srgb, var(--color-zinc-200) 55%, var(--color-zinc-100));
+  --t3-message-foreground: var(--t3-foreground);
+  --t3-message-action: #18181b;
+  --t3-message-action-foreground: #ffffff;
+  --t3-message-action-hover: #27272a;
+  --t3-accent: var(--color-zinc-100);
+  --t3-accent-foreground: var(--color-zinc-900);
+  --t3-error: var(--color-red-500);
+  --t3-error-foreground: var(--color-red-700);
+  --t3-tool-error-icon: var(--t3-error);
+  --t3-error-surface: color-mix(in srgb, var(--t3-error) 8%, transparent);
+  --t3-destructive: var(--t3-error);
+  --t3-destructive-foreground: var(--t3-error-foreground);
+  --t3-border: var(--color-zinc-200);
+  --t3-input: var(--color-zinc-300);
+  --t3-ring: var(--t3-primary);
+  --t3-info: var(--color-blue-500);
+  --t3-info-foreground: var(--color-blue-700);
+  --t3-guest: var(--color-fuchsia-500);
+  --t3-guest-foreground: var(--color-fuchsia-600);
+  --t3-guest-surface: color-mix(in srgb, var(--t3-guest) 14%, var(--t3-message-surface));
+  --t3-success: var(--color-emerald-500);
+  --t3-success-foreground: var(--color-emerald-700);
+  --t3-warning: var(--color-amber-500);
+  --t3-warning-foreground: var(--color-amber-700);
+  --t3-warning-surface: color-mix(in srgb, var(--t3-warning) 8%, transparent);
+  --t3-update: var(--t3-primary);
+  --t3-update-foreground: var(--t3-primary);
+  --t3-code-background: color-mix(in srgb, var(--t3-card) 90%, var(--t3-background));
+  --t3-code-foreground: var(--t3-foreground);
+  --t3-diff-addition-foreground: var(--color-emerald-700);
+  --t3-diff-deletion-foreground: var(--color-red-700);
+}
+
+/* Recompute --t3-contrast-* tokens dynamically against each palette */
+.t3-chat-scope,
+.t3-portal {
+  --t3-contrast-input: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--t3-input) var(--t3-appearance-contrast-base), transparent),
+    var(--t3-foreground) var(--t3-appearance-contrast-border-boost)
+  );
+  --t3-contrast-accent: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--t3-accent) var(--t3-appearance-contrast-base), transparent),
+    var(--t3-foreground) var(--t3-appearance-contrast-border-boost)
+  );
+  --t3-contrast-ring: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--t3-ring) var(--t3-appearance-contrast-base), var(--t3-background)),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-border-boost)
+  );
+  --t3-contrast-command-selected: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--t3-contrast-foreground) 6%, transparent),
+    var(--t3-foreground) var(--t3-appearance-contrast-border-boost)
+  );
+  --t3-contrast-command-highlight: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--t3-contrast-foreground) 9%, transparent),
+    var(--t3-foreground) var(--t3-appearance-contrast-border-boost)
+  );
+  --t3-contrast-border: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--t3-border) var(--t3-appearance-contrast-base), transparent),
+    var(--t3-foreground) var(--t3-appearance-contrast-border-boost)
+  );
+  --t3-contrast-foreground: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--t3-foreground) var(--t3-appearance-contrast-base), var(--t3-background)),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+  --t3-contrast-muted-foreground: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--t3-muted-foreground) var(--t3-appearance-contrast-base), var(--t3-background)),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+  --t3-contrast-placeholder: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--t3-placeholder) var(--t3-appearance-contrast-base), var(--t3-background)),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+  --t3-contrast-secondary-label: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--t3-secondary-label) var(--t3-appearance-contrast-base), var(--t3-background)),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+  --t3-contrast-icon-muted: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--t3-icon-muted) var(--t3-appearance-contrast-base), var(--t3-background)),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+  --t3-contrast-card-foreground: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--t3-card-foreground) var(--t3-appearance-contrast-base), var(--t3-card)),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+  --t3-contrast-popover-foreground: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--t3-popover-foreground) var(--t3-appearance-contrast-base), var(--t3-popover)),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+  --t3-contrast-accent-foreground: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--t3-accent-foreground) var(--t3-appearance-contrast-base), var(--t3-accent)),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+  --t3-contrast-secondary-foreground: color-mix(
+    in oklab,
+    color-mix(
+      in oklab,
+      var(--t3-secondary-foreground) var(--t3-appearance-contrast-base),
+      var(--t3-secondary)
+    ),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+  --t3-contrast-message-foreground: color-mix(
+    in oklab,
+    color-mix(
+      in oklab,
+      var(--t3-message-foreground) var(--t3-appearance-contrast-base),
+      var(--t3-message-surface)
+    ),
+    var(--t3-appearance-contrast-target) var(--t3-appearance-contrast-boost)
+  );
+
+  color: var(--t3-contrast-foreground);
+  font-family: var(--font-sans);
+}
+
+.t3-chat-scope {
+  background-color: var(--t3-background);
+}
+
+@layer base {
+  :is(.t3-chat-scope, .t3-portal) *,
+  :is(.t3-chat-scope, .t3-portal) ::before,
+  :is(.t3-chat-scope, .t3-portal) ::after {
+    border-width: 0;
+    border-style: solid;
+    border-color: var(--t3-contrast-border);
+    outline-color: color-mix(in srgb, var(--t3-contrast-ring) 50%, transparent);
+    outline-offset: -2px;
+  }
+
+  :is(.t3-chat-scope, .t3-portal) :where(svg.lucide[stroke-width="2"]) {
+    stroke-width: 1.75;
+  }
+}
+
+.t3-portal :where([data-slot="menu-popup"], [data-slot="select-popup"], [data-slot="popover-popup"]):focus,
+.t3-portal :where(
+  [data-slot="menu-popup"],
+  [data-slot="select-popup"],
+  [data-slot="popover-popup"]
+):focus-visible {
+  outline: none;
+  box-shadow: 0 16px 40px -18px rgb(0 0 0 / 55%);
+}
+
+@layer components {
+  .chat-content-lane {
+    margin-inline: auto;
+    width: 100%;
+    min-width: 0;
+    max-width: var(--chat-content-max-width);
+  }
+
+  .chat-composer-lane {
+    padding-inline: 12px;
+  }
+
+  @media (min-width: 640px) {
+    .chat-composer-lane {
+      padding-inline: 48px;
+    }
+  }
+}
+
+/* Guard Agenta's legacy .text-input against Tailwind's --color-input text utility */
+input.text-input,
+textarea.text-input {
+  color: var(--text);
+}

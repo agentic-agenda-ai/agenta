@@ -2,4 +2,4 @@
 import type { InputCommand } from "./InputCommand";
 import type { QuietHours } from "./QuietHours";
 
-export type UpdateSettingsParams = { defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, clearDefaultWorkspace?: boolean | null, inputCommands?: Array<InputCommand> | null, quietHours?: QuietHours | null, clearQuietHours?: boolean | null, weeklyReview: boolean | null, theme: string | null, captureShortcut: string | null, };
+export type UpdateSettingsParams = { defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, clearDefaultWorkspace?: boolean | null, inputCommands?: Array<InputCommand> | null, quietHours?: QuietHours | null, clearQuietHours?: boolean | null, weeklyReview: boolean | null, chiefReview?: boolean | null, theme: string | null, captureShortcut: string | null, };

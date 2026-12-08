@@ -140,12 +140,13 @@ export function TodoList({
             const assignee = bootstrap.agents.find(
               (agent) => agent.id === todo.assigneeAgentId,
             );
+            const running = step?.kind === "running";
             return (
               <button
                 key={todo.id}
                 data-todo-id={todo.id}
                 type="button"
-                className={`todo-row${selectedTodoId === todo.id ? " selected" : ""}`}
+                className={`todo-row${selectedTodoId === todo.id ? " selected" : ""}${running ? " is-running" : ""}`}
                 aria-current={selectedTodoId === todo.id || undefined}
                 onClick={() => onSelect(todo)}
               >
@@ -185,7 +186,10 @@ export function TodoList({
                   </span>
                 </div>
                 {nextLine ? (
-                  <span className={decision ? "need-line" : "todo-next-line"}>{nextLine}</span>
+                  <span className={decision ? "need-line" : running ? "todo-running-line" : "todo-next-line"}>
+                    {running ? <span className="running-spinner" aria-hidden="true" /> : null}
+                    {nextLine}
+                  </span>
                 ) : null}
                 {todo.progressReport ? (
                   <span className="todo-next-line todo-progress-line" title={todo.progressReport.summary}>

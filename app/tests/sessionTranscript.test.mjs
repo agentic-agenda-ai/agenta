@@ -146,6 +146,38 @@ test("parallel tool milestones update in place and keep streamed output across c
   assert.ok(buildTimeline(running, "conversation", "interrupted").every((row) => row.status === "interrupted"));
 });
 
+test("Antigravity history recovers native commands, working directories and failure output", () => {
+  const replay = [
+    event(1, "tool_started", { tool: "bash", title: "Run command", data: {
+      itemId: "native", rawInput: { CommandLine: "npm test", WorkingDirectory: "/tmp/project" },
+    } }),
+    event(2, "tool_completed", { tool: "tool", status: "completed", data: {
+      itemId: "native", rawOutput: { exit_code: 2, output: "A test failed" },
+    } }),
+  ];
+  for (const view of ["conversation", "inline", "execution"]) {
+    const [tool] = buildTimeline(replay, view);
+    assert.equal(tool.title, "npm test");
+    assert.equal(tool.command, "npm test");
+    assert.equal(tool.cwd, "/tmp/project");
+    assert.equal(tool.exitCode, 2);
+    assert.equal(tool.status, "failed");
+    assert.equal(tool.output, "A test failed");
+  }
+});
+
+test("ACP output snapshots replace prior progress while text deltas append", () => {
+  const [tool] = buildTimeline([
+    event(1, "tool_started", { tool: "bash", data: { itemId: "native" } }),
+    event(2, "tool_output_delta", { text: "first", data: { itemId: "native", outputSnapshot: true, command: "npm test" } }),
+    event(3, "tool_output_delta", { text: "first\nsecond", data: { itemId: "native", outputSnapshot: true } }),
+    event(4, "tool_output_delta", { text: "\nthird", data: { itemId: "native" } }),
+    event(5, "tool_completed", { data: { itemId: "native", exitCode: 0 } }),
+  ], "inline");
+  assert.equal(tool.title, "npm test");
+  assert.equal(tool.output, "first\nsecond\nthird");
+});
+
 test("inline tool rows keep command details, raw output and related file changes together", () => {
   const longOutput = "build output\n".repeat(180);
   const changes = [{ path: "src/report.ts", additions: 3, deletions: 1 }];
@@ -563,4 +595,51 @@ test("attachment previews require a bounded raster image and downloads require v
   assert.equal(attachmentPreviewType("image/png", oversized), undefined);
   assert.throws(() => decodeTranscriptAttachment({ name: "invalid.txt", mimeType: "text/plain", dataBase64: "Zg?=" }));
   assert.throws(() => decodeTranscriptAttachment({ name: "invalid.txt", mimeType: "text/plain", dataBase64: "Zh==" }));
+});
+
+test("auto-kickoff prompt notice renders visibly before folded work across inline and conversation views", () => {
+  const saved = [
+    event(1, "notice", { title: "自动开工指令", text: "这是 Todo\n\n完成标准：ok", data: { kickoffPrompt: true } }),
+    event(2, "turn_started"),
+    event(3, "assistant_message", { text: "收到，开始排查。", createdAt: "2026-12-01T08:00:05Z" }),
+    event(4, "turn_completed", { status: "completed", createdAt: "2026-12-01T08:00:05Z" }),
+  ];
+  const inline = compactInlineActivity(buildTimeline(saved, "inline", "waiting_input"), saved, "waiting_input");
+  assert.equal(inline[0].kind, "notice");
+  assert.equal(inline[0].kickoff, true);
+  assert.equal(inline[0].text, "这是 Todo\n\n完成标准：ok");
+  const conv = buildTimeline(saved, "conversation", "waiting_input");
+  assert.equal(conv[0].kind, "notice");
+  assert.equal(conv[0].kickoff, true);
+});
+
+test("questionAnswer metadata and legacy prompt wakeups extract clean Q&A pairs", () => {
+  const saved = [
+    event(1, "user_message", { text: "Normal user message" }),
+    event(2, "user_message", {
+      text: "用户已回答你在这段会话提出的问题（q-1）。\n\n问题\nChoose env?\n\n答复\nCanary first",
+      data: {
+        questionAnswer: {
+          actionId: "q-1",
+          question: "Choose env?",
+          answer: "Canary first",
+        },
+      },
+    }),
+    event(3, "user_message", {
+      text: "用户已回答你在这段会话提出的问题（q-legacy）。\n\n问题\n第一行问题\n第二行问题\n\n答复\n采用方案 B",
+    }),
+  ];
+  const entries = buildTimeline(saved, "inline", "waiting_input");
+  assert.equal(entries[0].questionAnswer, undefined);
+  assert.deepEqual(entries[1].questionAnswer, {
+    actionId: "q-1",
+    question: "Choose env?",
+    answer: "Canary first",
+  });
+  assert.deepEqual(entries[2].questionAnswer, {
+    actionId: "q-legacy",
+    question: "第一行问题\n第二行问题",
+    answer: "采用方案 B",
+  });
 });

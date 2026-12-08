@@ -1,10 +1,12 @@
 import { useId, useState } from "react";
 import type { Routine, SaveRoutineParams, Todo } from "../protocol";
 import { useApp } from "../state";
-import { dateTime } from "../lib/format";
+import { dateTime, groupAllowsWorkspace, groupIsWorkspaceRestricted } from "../lib/format";
 import { t } from "../lib/i18n";
 import { cadenceLabel, deviceTimeZone, inOneHour, localDateTimeInput, routineScopeError, routineTiming, type ScheduleTimeError } from "../lib/schedule";
 import { summarizeTodoTitle } from "../lib/todos";
+import { useAddWorkspace } from "../lib/useAddWorkspace";
+import { AddDirectoryIcon, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 import { ScheduleTimeField } from "./ScheduleTimeField";
 import { routineErrorText } from "./routineText";
@@ -30,6 +32,7 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
   onClose: () => void;
 }) {
   const { bootstrap, rpc, toast } = useApp();
+  const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
   const formId = useId();
   const todoId = routine?.todoId ?? todo?.id ?? null;
   const target = todo ?? bootstrap?.todos.find((entry) => entry.id === todoId);
@@ -54,7 +57,7 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
     : devicePreview ? `${t("设备时间")} · ${devicePreview}`
       : t("按所选时区计算。");
   const groups = bootstrap?.groups ?? [];
-  const workspaces = bootstrap?.workspaces ?? [];
+  const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
   const group = groups.find((entry) => entry.id === groupId);
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
   const scopeError = !todoId && routineScopeError(groupId || null, workspaceId || null, group, workspace);
@@ -154,20 +157,37 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
               <label className="field-label" htmlFor={`${formId}-group`}>{t("小组（可选）")}</label>
               <ChoiceSelect id={`${formId}-group`} value={groupId} onChange={setGroupId} disabled={saving}
                 options={[
-                  { value: "", label: t("未指定") },
+                  { value: "", label: t("未指定"), icon: <UnsetIcon /> },
                   ...(groupId && !group ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
-                  ...groups.map((entry) => ({ value: entry.id, label: entry.name,
-                    disabled: Boolean(workspaceId && entry.allowedWorkspaceIds.length && !entry.allowedWorkspaceIds.includes(workspaceId)) })),
+                  ...groups.map((entry) => ({
+                    value: entry.id,
+                    label: entry.name,
+                    icon: <GroupBadge emoji={entry.emoji} />,
+                    disabled: Boolean(workspaceId && !groupAllowsWorkspace(entry, workspaceId)),
+                  })),
                 ]} />
             </div>
             <div>
               <label className="field-label" htmlFor={`${formId}-workspace`}>{t("工作区（可选）")}</label>
-              <ChoiceSelect id={`${formId}-workspace`} value={workspaceId} onChange={setWorkspaceId} disabled={saving}
+              <ChoiceSelect id={`${formId}-workspace`} value={workspaceId} onChange={setWorkspaceId}
+                disabled={saving || addingDirectory}
+                actions={canAddDirectory && !groupIsWorkspaceRestricted(group) ? [{
+                  id: "add-directory",
+                  label: t("添加执行目录…"),
+                  icon: <AddDirectoryIcon />,
+                  disabled: saving || addingDirectory,
+                  onSelect: () => void addWorkspace((added) => setWorkspaceId(added.id)),
+                }] : undefined}
                 options={[
-                  { value: "", label: t("未指定") },
+                  { value: "", label: t("未指定"), icon: <UnsetIcon /> },
                   ...(workspaceId && !workspace ? [{ value: workspaceId, label: t("当前不可用"), disabled: true }] : []),
-                  ...workspaces.map((entry) => ({ value: entry.id, label: entry.name,
-                    disabled: Boolean(group?.allowedWorkspaceIds.length && !group.allowedWorkspaceIds.includes(entry.id)) })),
+                  ...workspaces.map((entry) => ({
+                    value: entry.id,
+                    label: entry.name,
+                    detail: entry.path,
+                    icon: <WorkspaceBadge name={entry.name} />,
+                    disabled: Boolean(group && !groupAllowsWorkspace(group, entry.id)),
+                  })),
                 ]} />
             </div>
           </div>

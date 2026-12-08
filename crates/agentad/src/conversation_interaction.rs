@@ -44,10 +44,9 @@ pub(crate) async fn configure_permissions(
     let preset = agenta_runtime::codex::parse_permission_preset(&mode);
     if preset.is_some()
         && (session.runtime != RuntimeKind::Codex
-            || session.todo_id.is_some()
             || crate::space_worker::is_shared_session(session_id))
     {
-        return Err(rpc_error(-32009, "权限配置仅适用于独立 Codex 对话"));
+        return Err(rpc_error(-32009, "权限配置仅适用于非共享 Codex 对话"));
     }
     if let (Some(group_id), Some(workspace_id)) = (&session.group_id, &session.workspace_id) {
         let group = state

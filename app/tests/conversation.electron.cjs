@@ -33,6 +33,12 @@ function installFixture() {
         { id: "fixture-alt", name: "Alternative model", efforts: ["low"] },
         { id: "fixture-extra", name: "Extra model", efforts: ["medium"] },
       ],
+    }, {
+      kind: "antigravity", name: "Antigravity", available: true, adapterReady: true, loggedIn: true, capabilities: { images: true },
+      models: [
+        { id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high", isDefault: true },
+        { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" },
+      ],
     }],
     machines: [], sources: [], todos: [{ id: "todo", status: "in_progress", title: "Original Todo", updatedAt: at }],
     sessions: [project, other], pendingActions: [], appVersion: "test", home: "/fixture",
@@ -61,7 +67,7 @@ function installFixture() {
     calls: [], delayed: {}, hold: {}, fail: {}, opens: [], inspections: {}, sources, lastSequence: events.project.length,
     queue: { messages: [], paused: false, sendingId: null, error: null },
     fileFailure: false, clipboard: "", clipboardBlocked: false,
-    permissionPresets: ["ask-for-approval", "approve-for-me", "read-only"],
+    permissionPresets: ["ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access"],
   };
   Object.defineProperty(navigator, "clipboard", { value: {
     async writeText(text) {
@@ -134,6 +140,41 @@ function installFixture() {
         case "conversation.searchFiles": return respond([]);
         case "runtime.codexCommands": return respond([{ name: "compact", description: "Compact the current context" }]);
         case "runtime.codexPermissionPresets": return respond(params.sessionId === other.id ? [] : fixture.permissionPresets);
+        case "runtime.conversationCatalog": return respond({
+          status: "ready",
+          modelChoices: [
+            { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+            { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          ],
+          modelChoiceId: "gemini-4-neon",
+          commands: [],
+          options: [
+            {
+              id: "thought_level",
+              category: "thought_level",
+              name: "Thinking Level",
+              currentValue: "high",
+              choices: [
+                { value: "low", name: "Low" },
+                { value: "medium", name: "Medium" },
+                { value: "high", name: "High" },
+                { value: "xhigh", name: "Extra" },
+              ],
+            },
+            {
+              id: "mode",
+              category: "mode",
+              name: "Mode",
+              currentValue: "default",
+              choices: [
+                { value: "default", name: "Default", description: "Ask before edits and commands, per your permission settings." },
+                { value: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking." },
+                { value: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions." },
+                { value: "plan", name: "Plan", description: "Plan carefully before executing a task." },
+              ],
+            },
+          ],
+        });
         case "runtime.conversationSkills": return respond([{ name: "fixture-skill", description: "An installed skill" }]);
         case "session.getApprovalReviewer": return respond("user");
         case "session.contextExcerpt": return respond({ title: "Other transcript", messages: [] });
@@ -455,6 +496,13 @@ async function run() {
     await click('.composer-model-picker [role="tab"][aria-label="Codex"]');
     await click(".picker-model-row [role=option]", "Extra model");
     await shows(".composer-model-trigger", "Extra model");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-model-picker:popover-open"))), true);
+    await shows("[data-model-picker-effort]", "Extra model");
+    await until(() => document.activeElement?.matches('[data-model-picker-effort] [role="radio"]'));
+    await click('[data-model-picker-effort] [role="radio"]');
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-model-picker:popover-open"))), true);
+    await press("Escape");
+    await until(() => !document.querySelector(".composer-model-picker:popover-open"));
     await value(field, "");
     await until(() => document.activeElement?.matches(".todo-composer textarea"));
     await fill(field, "Use $fix");
@@ -496,31 +544,99 @@ async function run() {
       button.click();
       return true;
     });
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-plan-pill"))), false);
+    await click(".composer-model-trigger");
+    await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-model-picker")?.innerText.includes("计划模式"))), false);
+    assert.equal(await page(() => Boolean(document.querySelector("[data-composer-effort-glyph]"))), false);
+    await click('.composer-model-picker [role="tab"][aria-label="Antigravity"]');
+    await click(".picker-model-row [role=option]", "Gemini 4 Neon");
+    await shows("[data-model-picker-effort]", "Extra High");
+    assert.equal(await page(() => Boolean(document.querySelector("[data-composer-effort-glyph]"))), false);
+    await until(() => Boolean(document.querySelector('.composer-model-picker__footer [data-composer-permissions-trigger]')?.textContent?.includes("需审批")));
+    await click('.composer-model-picker__footer [data-composer-permissions-trigger]');
+    const antigravityMenu = "[data-composer-permissions]";
+    await shows(antigravityMenu, "权限");
+    assert.equal(await page((selector) => {
+      const menu = document.querySelector(selector);
+      const items = [...menu.querySelectorAll('[role="menuitemradio"]')];
+      const labels = items.map((item) => item.getAttribute("aria-label"));
+      return items.length === 4 &&
+        labels.includes("需审批") &&
+        labels.includes("自动接受编辑") &&
+        labels.includes("自动") &&
+        labels.includes("完全访问") &&
+        !labels.includes("计划模式");
+    }, antigravityMenu), true);
+    await page(() => {
+      const target = document.querySelector('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+      target?.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+    });
+    await shows(antigravityMenu, "完全访问");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await shows('.composer-model-picker__footer [data-composer-permissions-trigger]', "完全访问");
+    await press("Escape");
+    await until(() => !document.querySelector(".composer-model-picker:popover-open"));
+    await fill(field, "Start Antigravity conversation");
+    await click(".composer-send-actions .send-button");
+    await shows("#navigation", "started:created");
+    {
+      const createCall = await lastCall("session.create");
+      assert.equal(createCall.runtimeOverride, "antigravity");
+      assert.equal(createCall.modelOverride, "gemini-4-neon");
+      assert.deepEqual(createCall.acpOptions, [{ configId: "mode", value: "full-access" }]);
+    }
+    log("ANTIGRAVITY-01");
+
+    await click("nav button", "other");
+    await click("nav button", "draft");
+    await click(".composer-agent-trigger");
+    await until(() => {
+      const button = [...document.querySelectorAll(".composer-agent-picker [role=option]")]
+        .find((entry) => entry.textContent.includes("Team agent"));
+      if (!button) return false;
+      button.click();
+      return true;
+    });
     await shows(".composer-model-trigger", "Fixture model");
-    await shows(".composer-footer-permission", "请求我审批");
+    await shows(".composer-footer-permission", "自动接受编辑");
     await click(".composer-footer-permission");
-    const footerMenu = ".composer-palette--footer:popover-open";
-    await shows(footerMenu, "只读模式");
+    const footerMenu = "[data-composer-permissions]";
+    await shows(footerMenu, "自动批准编辑，其他操作前询问。");
     assert.equal(await page((selector) => {
       const menu = document.querySelector(selector);
       const anchor = document.querySelector(".composer-footer-permission");
-      return menu.getBoundingClientRect().top >= anchor.getBoundingClientRect().bottom &&
-        menu.querySelectorAll(".composer-palette__icon").length === 0 &&
-        menu.querySelector('[aria-selected="true"]').textContent.includes("请求我审批");
+      const items = [...menu.querySelectorAll('[role="menuitemradio"]')];
+      const checked = menu.querySelector('[role="menuitemradio"][aria-checked="true"], [role="menuitemradio"][data-checked]');
+      const menuRect = menu.getBoundingClientRect();
+      const anchorRect = anchor.getBoundingClientRect();
+      return (
+        items.length === 4 &&
+        (menuRect.bottom <= anchorRect.top + 4 || menuRect.top >= anchorRect.bottom - 4) &&
+        Boolean(checked?.getAttribute("aria-label")?.includes("自动接受编辑"))
+      );
     }, footerMenu), true);
+    await page(() => {
+      const target = document.querySelector('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+      target?.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+    });
+    await shows(footerMenu, "允许执行命令和编辑，无需确认。");
     await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await page((selector) => document.querySelector(selector)?.focus(), field);
     await fill(field, "/permissions");
     await press("Enter");
-    await shows(".composer-palette:popover-open", "只读模式");
-    assert.equal(await page(() => document.querySelectorAll(".composer-palette:popover-open [role=option]").length), 3);
+    await shows(".composer-palette:popover-open", "完全访问");
+    assert.equal(await page(() => document.querySelectorAll(".composer-palette:popover-open [role=option]").length), 4);
     await until(() => {
       const option = [...document.querySelectorAll(".composer-palette:popover-open [role=option]")]
-        .find((entry) => entry.textContent.includes("只读模式"));
+        .find((entry) => entry.textContent.includes("完全访问"));
       if (!option) return false;
       option.click();
       return true;
     });
-    await shows(".composer-footer-permission", "只读模式");
+    await shows(".composer-footer-permission", "完全访问");
     await value(field, "");
     await page(() => { window.fixture.hold["session.create"] = true; });
     await fill(field, "Start scoped conversation");
@@ -531,7 +647,7 @@ async function run() {
     await shows("#navigation", "started:created");
     assert.equal((await lastCall("session.create")).agentId, "member");
     assert.equal((await lastCall("session.create")).workspaceId, "repo");
-    assert.equal((await lastCall("session.create")).codexOptions.permissionPreset, "read-only");
+    assert.equal((await lastCall("session.create")).codexOptions.permissionPreset, "full-access");
     log("CONV-18");
 
     await click("nav button", "multi");

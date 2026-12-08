@@ -41,7 +41,10 @@ pub async fn detect_runtimes(home: &Path) -> Vec<RuntimeInfo> {
                 codex_fast: false,
             },
         ],
-        capabilities: RuntimeCapabilities::default(),
+        capabilities: RuntimeCapabilities {
+            mcp: false,
+            ..RuntimeCapabilities::default()
+        },
     };
     vec![codex, dsh, antigravity, fake]
 }

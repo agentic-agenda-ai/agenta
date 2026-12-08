@@ -1,15 +1,66 @@
 import { t } from "../lib/i18n";
-import { useLayoutEffect, useRef, useState } from "react";
-import type { AddGroupMemberParams, Agent, ApprovalReviewer, CreateAgentParams, Effort, Group, RuntimeKind } from "../protocol";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import type { AddGroupMemberParams, Agent, AgentPermissions, ApprovalReviewer, CreateAgentParams, Group, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
-import { approvalReviewerLabel, effortLabel, runtimeLabel } from "../lib/format";
-import { ChoiceSelect } from "./ChoiceControls";
+import { approvalReviewerLabel, effortBucket, formatEffortLabel, runtimeLabel } from "../lib/format";
+import { AddGroupIcon, GroupBadge, UnsetIcon } from "./choiceIcons";
+import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
 import { EditAgentSkillsModal } from "./EditAgentSkillsModal";
 import { EditBotModal } from "./EditBotModal";
 import { GroupFormModal } from "./GroupsView";
+import { SkillPicker } from "./SkillPicker";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { SettingsDisclosure, SettingsEntityPanel, SettingsPage } from "./SettingsPage";
 import { SpaceWorkerSettings } from "./SpaceWorkerSettings";
+
+const AGENT_COLORS = ["#30d158", "#0a84ff", "#bf5af2", "#ff9f0a", "#ff453a", "#64d2ff", "#ff375f"];
+
+const AGENT_TEMPLATES: ReadonlyArray<{
+  id: string;
+  label: string;
+  title: string;
+  description: string;
+  color: string;
+  systemPrompt: string;
+  permissions: AgentPermissions;
+}> = [
+  {
+    id: "dev",
+    label: "全栈开发",
+    title: "全栈开发工程师",
+    description: "负责需求拆解、前后端实现、测试验证与交付。",
+    color: "#0a84ff",
+    systemPrompt: "你是一名务实的软件工程师。先阅读相关代码，再小步修改并运行测试验证结果。",
+    permissions: { canWrite: true, canNetwork: true, canRunCommands: true, allowedMachines: ["local"] },
+  },
+  {
+    id: "review",
+    label: "代码审查",
+    title: "代码审查专家",
+    description: "专注于审查代码变更、边界条件、安全隐患与测试覆盖率。",
+    color: "#bf5af2",
+    systemPrompt: "你是一名严格的代码审查员。以只读视角核对改动逻辑、异常路径与测试验证，不主动改动业务文件。",
+    permissions: { canWrite: false, canNetwork: false, canRunCommands: true, allowedMachines: ["local"] },
+  },
+  {
+    id: "research",
+    label: "调研分析",
+    title: "技术调研顾问",
+    description: "负责资料检索、方案对比、根因排查与结构化总结。",
+    color: "#ff9f0a",
+    systemPrompt: "你负责调研问题根因与方案权衡，输出简洁结论、依据和可执行建议。",
+    permissions: { canWrite: false, canNetwork: true, canRunCommands: false, allowedMachines: ["local"] },
+  },
+  {
+    id: "pm",
+    label: "需求整理",
+    title: "需求拆解助手",
+    description: "将模糊想法澄清为清晰的 Todo、完成标准与验收清单。",
+    color: "#30d158",
+    systemPrompt: "你负责把用户的零散输入整理为目标明确、标准可验收的工作项，缺失关键约束时先提问澄清。",
+    permissions: { canWrite: true, canNetwork: true, canRunCommands: false, allowedMachines: ["local"] },
+  },
+];
 
 export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
   initialWorkerAgentId?: string;
@@ -71,7 +122,7 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
             selectedId={selected.id}
             onSelect={setSelectedId}
             title={selected.name}
-            subtitle={[selected.title, runtimeLabel[selected.runtime], selected.model, t(effortLabel[selected.effort])].filter(Boolean).join(" · ")}
+            subtitle={[selected.title, runtimeLabel[selected.runtime], selected.model, formatEffortLabel(selected.reasoningEffort ?? selected.effort)].filter(Boolean).join(" · ")}
             action={<button className="ghost-button" type="button" onClick={() => setEditingAgentId(selected.id)}>{t("编辑")}</button>}
             footer={<button className="settings-entity-delete" type="button" onClick={() => void deleteAgent(selected)}>{t("删除 Agent")}</button>}
           >
@@ -165,13 +216,31 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
   editBot: () => void;
   editGroups: (creating: boolean) => void;
 }) {
-  const { bootstrap } = useApp();
+  const { bootstrap, rpc, refresh, toast } = useApp();
+  const [savingPerm, setSavingPerm] = useState(false);
   const { bot, permissions, skillIsolation } = agent;
   const memberships = (bootstrap?.memberships ?? []).filter((entry) => entry.agentId === agent.id);
   const canJoinGroup = bootstrap?.groups.some((group) => !memberships.some((entry) => entry.groupId === group.id));
   const botGroupName = bot?.groupId
     ? bootstrap?.groups.find((group) => group.id === bot.groupId)?.name ?? t("当前小组不可用")
     : t("默认小组");
+
+  async function togglePermission(key: "canWrite" | "canRunCommands" | "canNetwork", next: boolean) {
+    if (savingPerm) return;
+    setSavingPerm(true);
+    try {
+      await rpc("agent.update", {
+        agentId: agent.id,
+        permissions: { ...permissions, [key]: next },
+      });
+      await refresh();
+      toast(t("Agent 权限已更新"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setSavingPerm(false);
+    }
+  }
 
   return (
     <>
@@ -181,9 +250,9 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
       </div>
       {agent.runtime === "codex" ? (
         <div className="settings-entity-block">
-          <h3>{t("默认审批方式")}</h3>
+          <h3>{t("命令审批方式")}</h3>
           <div className="settings-detail-text">{t(approvalReviewerLabel[agent.approvalReviewer])}</div>
-          <p className="settings-row-meta">{t("新建会话时沿用；单个会话可以在对话里改。")}</p>
+          <p className="settings-row-meta">{t("控制 Codex 执行命令时的审批方式；新建会话时沿用，单个会话可在对话里改。")}</p>
         </div>
       ) : null}
       {agent.systemPrompt ? (
@@ -192,13 +261,28 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
         </SettingsDisclosure>
       ) : null}
       <SettingsDisclosure label={t("权限")}>
-        <dl className="settings-data">
-          <dt>{t("写文件")}</dt>
-          <dd>{t(permissions.canWrite ? "允许" : "只读")}</dd>
-          <dt>{t("网络")}</dt>
-          <dd>{t(permissions.canNetwork ? "允许" : "禁止")}</dd>
-          <dt>{t("执行命令")}</dt>
-          <dd>{t(permissions.canRunCommands ? "允许" : "禁止")}</dd>
+        <label className="skill-row">
+          <span className="skill-row-text">
+            <span>{t("允许写文件")}</span>
+            <span className="skill-note">{t("关闭后仅允许只读分析，不修改工作区文件。")}</span>
+          </span>
+          <ToggleSwitch checked={permissions.canWrite} disabled={savingPerm} onChange={(value) => void togglePermission("canWrite", value)} />
+        </label>
+        <label className="skill-row">
+          <span className="skill-row-text">
+            <span>{t("允许执行命令")}</span>
+            <span className="skill-note">{t("控制是否允许运行终端命令或测试脚本。")}</span>
+          </span>
+          <ToggleSwitch checked={permissions.canRunCommands} disabled={savingPerm} onChange={(value) => void togglePermission("canRunCommands", value)} />
+        </label>
+        <label className="skill-row">
+          <span className="skill-row-text">
+            <span>{t("允许访问网络")}</span>
+            <span className="skill-note">{t("控制模型在会话中是否具备网络访问权限。")}</span>
+          </span>
+          <ToggleSwitch checked={permissions.canNetwork} disabled={savingPerm} onChange={(value) => void togglePermission("canNetwork", value)} />
+        </label>
+        <dl className="settings-data" style={{ marginTop: 8 }}>
           <dt>{t("机器")}</dt>
           <dd>{permissions.allowedMachines.map((machine) => machine === "local" ? t("本机") : machine).join("、") || t("本机")}</dd>
         </dl>
@@ -310,14 +394,15 @@ function JoinAgentGroupModal({ agent, onClose, onCreate, onJoined }: {
       footer={
         <>
           <button className="ghost-button" type="button" disabled={saving} onClick={close}>{t("稍后")}</button>
-          <button className={groups.length ? "ghost-button" : "primary-button"} type="button" disabled={saving} onClick={onCreate}>
-            {t("新建小组")}
-          </button>
           {groups.length ? (
             <button className="primary-button" type="button" disabled={!selected || saving} onClick={() => void join()}>
               {t(saving ? "保存中…" : "加入小组")}
             </button>
-          ) : null}
+          ) : (
+            <button className="primary-button" type="button" disabled={saving} onClick={onCreate}>
+              {t("新建小组")}
+            </button>
+          )}
         </>
       }
     >
@@ -327,9 +412,20 @@ function JoinAgentGroupModal({ agent, onClose, onCreate, onJoined }: {
           <ChoiceSelect
             id="join-agent-group"
             value={selected?.id ?? ""}
+            actions={[{
+              id: "create-group",
+              label: t("新建小组…"),
+              icon: <AddGroupIcon />,
+              disabled: saving,
+              onSelect: onCreate,
+            }]}
             options={[
-              { value: "", label: t("选择小组") },
-              ...groups.map((group) => ({ value: group.id, label: `${group.emoji} ${group.name}` })),
+              { value: "", label: t("选择小组"), icon: <UnsetIcon /> },
+              ...groups.map((group) => ({
+                value: group.id,
+                label: group.name,
+                icon: <GroupBadge emoji={group.emoji} />,
+              })),
             ]}
             onChange={setGroupId}
             disabled={saving}
@@ -342,7 +438,7 @@ function JoinAgentGroupModal({ agent, onClose, onCreate, onJoined }: {
   );
 }
 
-function AgentFormModal({
+export function AgentFormModal({
   agent,
   onClose,
   onSaved,
@@ -352,12 +448,15 @@ function AgentFormModal({
   onSaved: (agent: Agent) => Promise<void>;
 }) {
   const { bootstrap, rpc } = useApp();
+  const skillLabelId = useId();
   const runtimes = (bootstrap?.runtimes ?? []).filter(
     (runtime) => runtime.available && runtime.adapterReady,
   );
+  const [templateId, setTemplateId] = useState<string | null>(null);
   const [name, setName] = useState(agent?.name ?? "");
   const [title, setTitle] = useState(agent?.title ?? "");
   const [description, setDescription] = useState(agent?.description ?? "");
+  const [color, setColor] = useState(agent?.color ?? AGENT_COLORS[0]);
   const [runtime, setRuntime] = useState<RuntimeKind>(
     agent?.runtime ?? runtimes[0]?.kind ?? "fake",
   );
@@ -367,11 +466,18 @@ function AgentFormModal({
       runtimes[0]?.models[0]?.id ??
       "",
   );
-  const [effort, setEffort] = useState<Effort>(agent?.effort ?? "medium");
+  const [reasoningEffort, setReasoningEffort] = useState<string>(
+    agent?.reasoningEffort ?? agent?.effort ?? "medium",
+  );
   const [approvalReviewer, setApprovalReviewer] = useState<ApprovalReviewer>(
     agent?.approvalReviewer ?? "user",
   );
   const [systemPrompt, setSystemPrompt] = useState(agent?.systemPrompt ?? "");
+  const [permissions, setPermissions] = useState<AgentPermissions>(
+    agent?.permissions ?? { canWrite: true, canNetwork: true, canRunCommands: true, allowedMachines: ["local"] },
+  );
+  const [skillIsolation, setSkillIsolation] = useState(agent?.skillIsolation ?? false);
+  const [skills, setSkills] = useState<string[]>(agent?.skills ?? []);
   const [saving, setSaving] = useState(false);
 
   const selectedRuntime = runtimes.find((entry) => entry.kind === runtime);
@@ -383,31 +489,77 @@ function AgentFormModal({
   if (model && modelOptions.length > 0 && !modelOptions.some((entry) => entry.value === model)) {
     modelOptions.unshift({ value: model, label: model });
   }
+  const selectedModelInfo = selectedRuntime?.models.find((entry) => entry.id === model);
+  const effortChoices = selectedModelInfo?.efforts.length
+    ? selectedModelInfo.efforts
+    : ["low", "medium", "high"];
+  const activeEffort = effortChoices.includes(reasoningEffort)
+    ? reasoningEffort
+    : selectedModelInfo?.defaultEffort && effortChoices.includes(selectedModelInfo.defaultEffort)
+      ? selectedModelInfo.defaultEffort
+      : effortChoices.includes("medium")
+        ? "medium"
+        : effortChoices[0];
+
+  function applyTemplate(preset: (typeof AGENT_TEMPLATES)[number]) {
+    setTemplateId(preset.id);
+    if (!title.trim() || AGENT_TEMPLATES.some((entry) => entry.title === title.trim())) {
+      setTitle(t(preset.title));
+    }
+    if (!description.trim() || AGENT_TEMPLATES.some((entry) => entry.description === description.trim())) {
+      setDescription(t(preset.description));
+    }
+    if (!systemPrompt.trim() || AGENT_TEMPLATES.some((entry) => entry.systemPrompt === systemPrompt.trim())) {
+      setSystemPrompt(t(preset.systemPrompt));
+    }
+    setColor(preset.color);
+    setPermissions({ ...preset.permissions, allowedMachines: [...permissions.allowedMachines] });
+  }
 
   function changeRuntime(kind: RuntimeKind) {
     setRuntime(kind);
     const info = runtimes.find((entry) => entry.kind === kind);
     const preferred = info?.models.find((entry) => entry.isDefault) ?? info?.models[0];
     setModel(preferred?.id ?? "");
+    const nextEfforts = preferred?.efforts.length ? preferred.efforts : ["low", "medium", "high"];
+    if (!nextEfforts.includes(reasoningEffort)) {
+      setReasoningEffort(preferred?.defaultEffort ?? nextEfforts[0]);
+    }
+  }
+
+  function changeModel(nextModel: string) {
+    setModel(nextModel);
+    const info = selectedRuntime?.models.find((entry) => entry.id === nextModel);
+    const nextEfforts = info?.efforts.length ? info.efforts : ["low", "medium", "high"];
+    if (!nextEfforts.includes(reasoningEffort)) {
+      setReasoningEffort(info?.defaultEffort ?? nextEfforts[0]);
+    }
   }
 
   async function save() {
     if (!name.trim() || !model.trim()) return;
     setSaving(true);
     try {
-      const payload: Omit<CreateAgentParams, "skills" | "skillIsolation"> = {
+      const payload = {
         name: name.trim(),
         title: title.trim() || "Agent",
         description: description.trim(),
+        color,
         runtime,
         model: model.trim(),
-        effort,
-        approvalReviewer: runtime === "codex" ? approvalReviewer : "user",
+        effort: effortBucket(activeEffort),
+        reasoningEffort: activeEffort,
+        approvalReviewer: runtime === "codex" ? approvalReviewer : ("user" as const),
         systemPrompt: systemPrompt.trim(),
+        permissions,
       };
       const saved = agent
         ? await rpc<Agent>("agent.update", { agentId: agent.id, ...payload })
-        : await rpc<Agent>("agent.create", payload);
+        : await rpc<Agent>("agent.create", {
+            ...payload,
+            skillIsolation,
+            skills,
+          } satisfies CreateAgentParams);
       await onSaved(saved);
     } catch {
       // handled by rpc
@@ -419,6 +571,7 @@ function AgentFormModal({
   return (
     <Modal
       title={agent ? t("编辑 Agent") : t("新建 Agent")}
+      width={660}
       onClose={onClose}
       footer={
         <>
@@ -431,7 +584,24 @@ function AgentFormModal({
         </>
       }
     >
-      <div className="row-2">
+      {!agent ? (
+        <div>
+          <div className="field-label">{t("角色模板（可选）")}</div>
+          <div className="template-pills">
+            {AGENT_TEMPLATES.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                className={`template-pill${templateId === preset.id ? " active" : ""}`}
+                onClick={() => applyTemplate(preset)}
+              >
+                {t(preset.label)}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      <div className="form-row-2">
         <div>
           <div className="field-label">{t("名称")}</div>
           <input className="text-input" value={name} onChange={(event) => setName(event.target.value)} placeholder={t("例如：小研")} />
@@ -442,10 +612,27 @@ function AgentFormModal({
         </div>
       </div>
       <div>
+        <div className="field-label">{t("头像配色")}</div>
+        <div className="color-swatches">
+          <Avatar name={name.trim() || "A"} color={color} />
+          {AGENT_COLORS.map((swatch) => (
+            <button
+              key={swatch}
+              type="button"
+              className={`color-swatch${color === swatch ? " active" : ""}`}
+              style={{ background: swatch }}
+              aria-label={swatch}
+              aria-pressed={color === swatch}
+              onClick={() => setColor(swatch)}
+            />
+          ))}
+        </div>
+      </div>
+      <div>
         <div className="field-label">{t("描述")}</div>
         <textarea className="textarea" value={description} onChange={(event) => setDescription(event.target.value)} placeholder={t("它擅长什么、什么时候找它。")} />
       </div>
-      <div className="row-2">
+      <div className="form-row-2">
         <div>
           <div className="field-label" id="agent-runtime-label">{t("运行时")}</div>
           <ChoiceSelect
@@ -462,7 +649,7 @@ function AgentFormModal({
               aria-labelledby="agent-model-label"
               value={model}
               options={modelOptions}
-              onChange={setModel}
+              onChange={changeModel}
             />
           ) : (
             <input
@@ -474,28 +661,80 @@ function AgentFormModal({
           )}
         </div>
       </div>
-      <div>
-        <div className="field-label" id="agent-effort-label">{t("思考强度")}</div>
-        <ChoiceSelect
-          aria-labelledby="agent-effort-label"
-          value={effort}
-          options={(["low", "medium", "high"] as const).map((value) => ({ value, label: t(effortLabel[value]) }))}
-          onChange={setEffort}
-        />
-      </div>
       {runtime === "codex" ? (
         <div>
-          <div className="field-label" id="agent-reviewer-label">{t("默认审批方式")}</div>
+          <div className="form-row-2">
+            <div>
+              <div className="field-label" id="agent-effort-label">{t("思考强度")}</div>
+              <ChoiceSelect
+                aria-labelledby="agent-effort-label"
+                value={activeEffort}
+                options={effortChoices.map((value) => ({ value, label: formatEffortLabel(value) }))}
+                onChange={setReasoningEffort}
+              />
+            </div>
+            <div>
+              <div className="field-label" id="agent-reviewer-label">{t("命令审批方式")}</div>
+              <ChoiceSelect
+                aria-labelledby="agent-reviewer-label"
+                value={approvalReviewer}
+                options={(["user", "auto_review"] as const).map((value) => ({
+                  value,
+                  label: t(approvalReviewerLabel[value]),
+                }))}
+                onChange={setApprovalReviewer}
+              />
+            </div>
+          </div>
+          <p className="settings-row-meta">{t("控制 Codex 执行命令时的审批方式；新建会话时沿用，单个会话可在对话里改。")}</p>
+        </div>
+      ) : (
+        <div>
+          <div className="field-label" id="agent-effort-label">{t("思考强度")}</div>
           <ChoiceSelect
-            aria-labelledby="agent-reviewer-label"
-            value={approvalReviewer}
-            options={(["user", "auto_review"] as const).map((value) => ({
-              value,
-              label: t(approvalReviewerLabel[value]),
-            }))}
-            onChange={setApprovalReviewer}
+            aria-labelledby="agent-effort-label"
+            value={activeEffort}
+            options={effortChoices.map((value) => ({ value, label: formatEffortLabel(value) }))}
+            onChange={setReasoningEffort}
           />
-          <p className="settings-row-meta">{t("新建会话时沿用；单个会话可以在对话里改。")}</p>
+        </div>
+      )}
+      <div>
+        <div className="field-label">{t("权限")}</div>
+        <label className="skill-row">
+          <span className="skill-row-text">
+            <span>{t("允许写文件")}</span>
+            <span className="skill-note">{t("关闭后作为只读 Agent（如代码审查/调研）。")}</span>
+          </span>
+          <ToggleSwitch checked={permissions.canWrite} disabled={saving} onChange={(canWrite) => setPermissions((prev) => ({ ...prev, canWrite }))} />
+        </label>
+        <label className="skill-row">
+          <span className="skill-row-text">
+            <span>{t("允许执行命令")}</span>
+          </span>
+          <ToggleSwitch checked={permissions.canRunCommands} disabled={saving} onChange={(canRunCommands) => setPermissions((prev) => ({ ...prev, canRunCommands }))} />
+        </label>
+        <label className="skill-row">
+          <span className="skill-row-text">
+            <span>{t("允许访问网络")}</span>
+          </span>
+          <ToggleSwitch checked={permissions.canNetwork} disabled={saving} onChange={(canNetwork) => setPermissions((prev) => ({ ...prev, canNetwork }))} />
+        </label>
+      </div>
+      {!agent ? (
+        <div>
+          <label className="skill-row">
+            <span className="skill-row-text">
+              <span id={skillLabelId}>{t("技能隔离")}</span>
+              <span className="skill-note">{t("开启后仅使用所选个人技能 + 小组授予技能。")}</span>
+            </span>
+            <ToggleSwitch aria-labelledby={skillLabelId} checked={skillIsolation} disabled={saving} onChange={setSkillIsolation} />
+          </label>
+          {skillIsolation ? (
+            <div style={{ marginTop: 8 }}>
+              <SkillPicker runtime={runtime} value={skills} onChange={setSkills} labelledBy={skillLabelId} disabled={saving} />
+            </div>
+          ) : null}
         </div>
       ) : null}
       <div>

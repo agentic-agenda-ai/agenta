@@ -1,4 +1,4 @@
-import type { CaptureInboxParams, CreateSessionParams, CreateTodoParams, Session, Todo } from "../protocol";
+import type { CaptureInboxParams, CreateSessionParams, CreateTodoParams, Priority, Quadrant, Session, Todo } from "../protocol";
 
 type Keyed<T> = T & { requestId: string };
 
@@ -61,6 +61,9 @@ type CaptureDraft = {
   doneWhen: string | null;
   dueDate: string | null;
   plannedStart: string;
+  priority: Priority | null;
+  quadrant: Quadrant | null;
+  tagsText: string;
   workspaceChoice: string | null;
   groupChoice: string | null;
   unconfirmed: boolean;
@@ -81,7 +84,9 @@ export function createCaptureDraftStore(
   storage?: DraftStorage,
 ) {
   const initial: CaptureDraft = {
-    text: "", doneWhen: null, dueDate: null, plannedStart: "", workspaceChoice: workspaceId || null,
+    text: "", doneWhen: null, dueDate: null, plannedStart: "",
+    priority: null, quadrant: null, tagsText: "",
+    workspaceChoice: workspaceId || null,
     groupChoice: groupId ?? null, unconfirmed: false, sharedReview: null,
     pending: null, editingPending: false, todoSaved: false,
   };
@@ -96,6 +101,12 @@ export function createCaptureDraftStore(
           doneWhen: typeof saved.doneWhen === "string" ? saved.doneWhen : null,
           dueDate: typeof saved.dueDate === "string" ? saved.dueDate : null,
           plannedStart: typeof saved.plannedStart === "string" ? saved.plannedStart : "",
+          priority: saved.priority === "low" || saved.priority === "medium" || saved.priority === "high" || saved.priority === "urgent"
+            ? saved.priority : null,
+          quadrant: saved.quadrant === "urgent_important" || saved.quadrant === "not_urgent_important" ||
+            saved.quadrant === "urgent_not_important" || saved.quadrant === "not_urgent_not_important"
+            ? saved.quadrant : null,
+          tagsText: typeof saved.tagsText === "string" ? saved.tagsText : "",
           workspaceChoice: saved.workspaceChoice === null || typeof saved.workspaceChoice === "string"
             ? saved.workspaceChoice : initial.workspaceChoice,
           groupChoice: saved.groupChoice === null || typeof saved.groupChoice === "string"

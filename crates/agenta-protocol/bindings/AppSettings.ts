@@ -6,4 +6,8 @@ export type AppSettings = { onboarded: boolean, defaultAgentId: string | null, d
 /**
  * New profiles opt in. Older saved settings without this field retain the previous default.
  */
-weeklyReview: boolean, theme: string, captureShortcut: string, agentaHome: string, createdAt: string, };
+weeklyReview: boolean, 
+/**
+ * Pre-review top-level Todo completion requests with the personal Chief of Staff (`default_agent_id`).
+ */
+chiefReview: boolean, theme: string, captureShortcut: string, agentaHome: string, createdAt: string, };

@@ -9,6 +9,8 @@ import type {
 import { useApp } from "../state";
 import { runtimeLabel, sourceKindLabel } from "../lib/format";
 import { interfaceLanguage } from "../lib/preferences";
+import { useAddWorkspace } from "../lib/useAddWorkspace";
+import { AddDirectoryIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 import { Modal } from "./ui";
 import { InterfaceLanguageSetting } from "./InterfaceSettings";
@@ -23,6 +25,59 @@ const sectionHeaders = {
   routing: { title: "路由规则", description: "优先级数值越小越先匹配，关键词 * 用于兜底。" },
   sources: { title: "来源", description: "查看飞书和 GitHub 的连接状态。" },
 };
+
+function ChiefReviewSetting() {
+  const { bootstrap, rpc, refresh, toast } = useApp();
+  const enabled = bootstrap?.settings.chiefReview ?? false;
+  const [saving, setSaving] = useState(false);
+
+  async function save(next: boolean) {
+    setSaving(true);
+    try {
+      const params: UpdateSettingsParams = {
+        defaultAgentId: null,
+        defaultGroupId: null,
+        routerAgentId: null,
+        defaultWorkspaceId: null,
+        clearDefaultWorkspace: null,
+        theme: null,
+        captureShortcut: null,
+        weeklyReview: null,
+        chiefReview: next,
+      };
+      await rpc("settings.update", params);
+      await refresh();
+      toast(t("设置已保存"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section aria-labelledby="general-chief-review-title">
+      <h2 className="settings-section-title" id="general-chief-review-title">{t("交付初审")}</h2>
+      <div className="settings-panel">
+        <div className="setting-choice-row">
+          <div className="setting-copy">
+            <div className="field-label">{t("交付前总管自动初审")}</div>
+            <p>{t("个人 Todo 填了「完成标准」并提交验收时，先由总管以独立只读视角核对交付物；不达标自动打回（最多 2 轮），通过后再推入「需要我」并附初审简报。")}</p>
+          </div>
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              checked={enabled}
+              disabled={saving}
+              onChange={(event) => void save(event.target.checked)}
+            />
+            <span>{enabled ? t("已开启") : t("已关闭")}</span>
+          </label>
+        </div>
+      </div>
+    </section>
+  );
+}
 
 function WeeklyReviewSetting() {
   const { bootstrap, rpc, refresh, toast } = useApp();
@@ -41,6 +96,7 @@ function WeeklyReviewSetting() {
         theme: null,
         captureShortcut: null,
         weeklyReview: next,
+        chiefReview: null,
       };
       await rpc("settings.update", params);
       await refresh();
@@ -104,6 +160,7 @@ function QuietHoursSetting() {
         quietHours: enabled ? { start, end } : null,
         clearQuietHours: !enabled,
         weeklyReview: null,
+        chiefReview: null,
       };
       await rpc("settings.update", params);
       await refresh();
@@ -225,6 +282,8 @@ function RuntimeSettings({ runtimes, detecting, onDetect }: {
 
 export function SettingsView({ section }: { section: SettingsSection }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
+  const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
+  const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
   const { title, description } = sectionHeaders[section];
   const settings = bootstrap?.settings;
   const {
@@ -266,6 +325,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
         theme: null,
         captureShortcut: null,
         weeklyReview: null,
+        chiefReview: null,
       };
       await rpc("settings.update", params);
       await refresh();
@@ -343,8 +403,8 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               <div className="settings-panel">
                 <div className="setting-choice-row">
                   <div className="setting-copy">
-                    <div className="field-label" id="settings-default-agent-label">{t("默认 Agent")}</div>
-                    <p id="settings-default-agent-help">{t("用于独立会话，启动没有指定 Agent 和小组的 Todo 时也会用到。")}</p>
+                    <div className="field-label" id="settings-default-agent-label">{t("我的总管（默认助手）")}</div>
+                    <p id="settings-default-agent-help">{t("负责对话与默认兜底、收件箱路由、交付前初审和周回顾。")}</p>
                   </div>
                   <ChoiceSelect
                     aria-labelledby="settings-default-agent-label"
@@ -353,6 +413,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     options={(bootstrap?.agents ?? []).map((agent) => ({
                       value: agent.id,
                       label: `${agent.name} · ${agent.title}`,
+                      icon: <AgentBadge name={agent.name} color={agent.color} />,
                     }))}
                     onChange={setDefaultAgentId}
                   />
@@ -368,7 +429,8 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     value={defaultGroupId}
                     options={(bootstrap?.groups ?? []).map((group) => ({
                       value: group.id,
-                      label: `${group.emoji} ${group.name}`,
+                      label: group.name,
+                      icon: <GroupBadge emoji={group.emoji} />,
                     }))}
                     onChange={setDefaultGroupId}
                   />
@@ -382,11 +444,21 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     aria-labelledby="settings-default-workspace-label"
                     aria-describedby="settings-default-workspace-help"
                     value={defaultWorkspaceId}
+                    disabled={saving || addingDirectory}
+                    actions={canAddDirectory ? [{
+                      id: "add-directory",
+                      label: t("添加执行目录…"),
+                      icon: <AddDirectoryIcon />,
+                      disabled: saving || addingDirectory,
+                      onSelect: () => void addWorkspace((workspace) => setDefaultWorkspaceId(workspace.id)),
+                    }] : undefined}
                     options={[
-                      { value: "", label: t("临时工作区") },
-                      ...(bootstrap?.workspaces ?? []).map((workspace) => ({
+                      { value: "", label: t("临时工作区"), icon: <UnsetIcon /> },
+                      ...workspaces.map((workspace) => ({
                         value: workspace.id,
                         label: workspace.name,
+                        detail: workspace.path,
+                        icon: <WorkspaceBadge name={workspace.name} />,
                       })),
                     ]}
                     onChange={setDefaultWorkspaceId}
@@ -400,6 +472,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               </div>
             </section>
 
+            <ChiefReviewSetting />
             <WeeklyReviewSetting />
             <QuietHoursSetting />
             <RuntimeSettings runtimes={bootstrap?.runtimes ?? []} detecting={detecting} onDetect={() => void detectRuntimes()} />
@@ -437,15 +510,22 @@ export function SettingsView({ section }: { section: SettingsSection }) {
             <section aria-labelledby="settings-router-title">
               <h2 className="settings-section-title" id="settings-router-title">{t("路由 Agent")}</h2>
               <div className="settings-panel">
-                <label className="setting-choice-row">
-                  <span className="field-label">{t("执行 Agent")}</span>
+                <div className="setting-choice-row">
+                  <div className="setting-copy">
+                    <div className="field-label">{t("执行 Agent")}</div>
+                    <p>{t("默认由「我的总管（默认助手）」负责自动路由，需要时可在这里单独指定。")}</p>
+                  </div>
                   <ChoiceSelect
                     aria-label={t("路由 Agent")}
                     value={routerAgentId}
-                    options={(bootstrap?.agents ?? []).map((agent) => ({ value: agent.id, label: agent.name }))}
+                    options={(bootstrap?.agents ?? []).map((agent) => ({
+                      value: agent.id,
+                      label: agent.name,
+                      icon: <AgentBadge name={agent.name} color={agent.color} />,
+                    }))}
                     onChange={setRouterAgentId}
                   />
-                </label>
+                </div>
                 <div className="settings-actions settings-form-actions">
                   <button className="primary-button" disabled={saving} onClick={() => void saveSettings()}>
                     {saving ? t("保存中…") : t("保存路由 Agent")}

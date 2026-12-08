@@ -7,7 +7,7 @@
 //! only needs a launch descriptor and a capability probe.
 
 use crate::manager::{
-    attachment_prompt, composer_event, native_session_event, queued_user_message_event,
+    attachment_prompt, composer_event, native_session_event,
     status_event, RuntimeAttachment, RuntimeCommand, RuntimeContext,
 };
 use crate::RuntimeEvents;
@@ -450,6 +450,23 @@ fn mcp_servers(ctx: &RuntimeContext) -> Value {
     }])
 }
 
+fn antigravity_auto_allow(
+    kind: ApprovalKind,
+    full_access: bool,
+    is_user_input: bool,
+    permissions: &agenta_protocol::AgentPermissions,
+) -> bool {
+    if !full_access || is_user_input {
+        return false;
+    }
+    match kind {
+        ApprovalKind::FileChange => permissions.can_write,
+        ApprovalKind::Command => permissions.can_run_commands,
+        ApprovalKind::UserInput => false,
+        ApprovalKind::Other => permissions.can_write && permissions.can_run_commands,
+    }
+}
+
 fn capabilities_from_init(init: &Value) -> AcpCapabilities {    let auth_methods = init
         .get("authMethods")
         .and_then(Value::as_array)
@@ -480,7 +497,11 @@ fn capabilities_from_init(init: &Value) -> AcpCapabilities {    let auth_methods
         mcp: init
             .pointer("/agentCapabilities/mcpCapabilities/http")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(false)
+            || init
+                .pointer("/agentCapabilities/mcpCapabilities/sse")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         auth_logout: init.pointer("/agentCapabilities/auth/logout").is_some(),
         auth_methods,
     }
@@ -1254,6 +1275,7 @@ async fn respond_error_line(stdin: &mut ChildStdin, id: Value) -> Result<()> {
 struct PendingPermission {
     request_id: Value,
     options: Vec<Value>,
+    is_user_input: bool,
 }
 
 #[derive(Debug)]
@@ -1285,6 +1307,7 @@ struct AcpClient {
     pending_queued_message: Option<SessionEvent>,
     history_context: Option<String>,
     pending_permissions: HashMap<String, PendingPermission>,
+    antigravity_full_access: bool,
     started_tools: HashSet<String>,
     tool_meta: HashMap<String, Value>,
     assistant_text: String,
@@ -1302,7 +1325,23 @@ impl AcpClient {
         update: AcpComposerUpdate,
         runtime: RuntimeKind,
     ) {
-        let data = self.composer.apply(update, runtime);
+        let mut data = self.composer.apply(update, runtime);
+        if runtime == RuntimeKind::Antigravity {
+            let mode = self.composer.selectors()
+                .find(|(option, _)| option_category(option) == "mode")
+                .and_then(|(option, _)| option["currentValue"].as_str())
+                .map(str::to_owned);
+            if let Some(mode) = mode {
+                if mode != "default" {
+                    self.antigravity_full_access = false;
+                }
+                let value = json!(if self.antigravity_full_access { "full-access" } else { &mode });
+                if self.composer.data.get("permissionMode") != Some(&value) {
+                    self.composer.data.insert("permissionMode".into(), value.clone());
+                    data.insert("permissionMode".into(), value);
+                }
+            }
+        }
         if !data.is_empty() {
             emit(tx, composer_event(session_id, Value::Object(data)));
         }
@@ -1452,7 +1491,13 @@ impl AcpClient {
     fn option_selected(&self, config_id: &str, value: &str) -> bool {
         self.composer
             .selector(config_id)
-            .is_some_and(|(option, _)| option["currentValue"] == value)
+            .is_some_and(|(option, _)| {
+                if value == "full-access" && self.antigravity_full_access && option_category(option) == "mode" {
+                    option["currentValue"] == "default"
+                } else {
+                    option["currentValue"] == value
+                }
+            })
     }
 
     fn confirmation(&self) -> AcpOptionConfirmation {
@@ -1469,7 +1514,11 @@ impl AcpClient {
                 .filter_map(|(option, _)| {
                     Some(AcpOptionSelection {
                         config_id: option["id"].as_str()?.to_owned(),
-                        value: option["currentValue"].as_str()?.to_owned(),
+                        value: if self.antigravity_full_access && option_category(option) == "mode" {
+                            "full-access".to_owned()
+                        } else {
+                            option["currentValue"].as_str()?.to_owned()
+                        },
                     })
                 })
                 .collect(),
@@ -1528,8 +1577,40 @@ impl AcpClient {
         ctx: &RuntimeContext,
     ) -> Result<AcpOptionConfirmation> {
         self.drain_updates(msg_rx, tx, ctx).await?;
-        self.ensure_configurable()?;
-        self.set_option(msg_rx, config_id, value, tx, ctx).await
+        let antigravity_mode = ctx.agent.runtime == RuntimeKind::Antigravity
+            && self.composer.selector(config_id).is_some_and(|(option, _)| {
+                option_category(option) == "mode"
+            });
+        if !antigravity_mode {
+            self.ensure_configurable()?;
+        }
+        // The ACP CLI offers default/auto/accept-edits. Full access is enforced
+        // by the client answering the permission requests from default mode.
+        let native_value = if antigravity_mode && value == "full-access" {
+            "default"
+        } else {
+            value
+        };
+        self.set_option(msg_rx, config_id, native_value, tx, ctx)
+            .await?;
+        if antigravity_mode {
+            self.antigravity_full_access = value == "full-access";
+            self.publish_composer(
+                tx, &ctx.session_id, AcpComposerUpdate::default(), ctx.agent.runtime,
+            );
+            if self.antigravity_full_access {
+                let approvals = self.pending_permissions.iter()
+                    .filter(|(_, pending)| {
+                        !pending.is_user_input && permission_allow_option(&pending.options).is_some()
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                for approval_id in approvals {
+                    self.approve(&approval_id, "accept", tx, ctx).await?;
+                }
+            }
+        }
+        Ok(self.confirmation())
     }
 
     async fn configure_effort(
@@ -1683,7 +1764,21 @@ impl AcpClient {
                 if self.session_id.is_some() && native_id != self.session_id.as_deref() {
                     return Ok(());
                 }
-                let update = &params["update"];
+                let mut merged = params["update"].clone();
+                if matches!(merged["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+                    if let Some(id) = merged["toolCallId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned) {
+                        let meta = self.tool_meta.entry(id).or_insert_with(|| json!({}));
+                        if let (Some(meta), Some(update)) = (meta.as_object_mut(), merged.as_object()) {
+                            for (key, value) in update {
+                                if !value.is_null() {
+                                    meta.insert(key.clone(), value.clone());
+                                }
+                            }
+                        }
+                        merged = meta.clone();
+                    }
+                }
+                let update = &merged;
                 let kind = update
                     .get("sessionUpdate")
                     .and_then(Value::as_str)
@@ -1702,6 +1797,16 @@ impl AcpClient {
                 }
                 if self.suppress_updates {
                     return Ok(());
+                }
+                if ctx.agent.runtime == RuntimeKind::Antigravity {
+                    if let Some(steps) = antigravity_plan(update) {
+                        self.accept_queued_prompt(tx, session_id);
+                        self.finish_thought(tx, session_id);
+                        let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Plan);
+                        event.data = Some(json!({"steps": steps}));
+                        emit(tx, event);
+                        return Ok(());
+                    }
                 }
                 if matches!(
                     kind,
@@ -1760,15 +1865,20 @@ impl AcpClient {
                         }
                         if matches!(status, "completed" | "failed") {
                             self.finish_tool(&id, update, tx, session_id);
-                        } else if let Some(text) = tool_text(update) {
-                            if !text.trim().is_empty() {
+                        } else {
+                            let text = tool_text(update);
+                            if text.is_some() || tool_command(update).is_some() {
                                 let mut event = SessionEvent::new(
                                     session_id,
                                     0,
                                     SessionEventKind::ToolOutputDelta,
                                 );
-                                event.text = Some(text);
-                                event.data = Some(json!({"itemId": id}));
+                                event.text = text;
+                                event.title = update["title"].as_str().map(str::to_owned);
+                                event.data = Some(json!({
+                                    "itemId": id, "outputSnapshot": ctx.agent.runtime == RuntimeKind::Antigravity,
+                                    "command": tool_command(update), "cwd": tool_cwd(update),
+                                }));
                                 emit(tx, event);
                             }
                         }
@@ -1863,11 +1973,13 @@ impl AcpClient {
         let tool = tool_name(kind, update);
         let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ToolStarted);
         event.tool = Some(tool.to_string());
-        event.title = Some(title.to_string());
+        event.title = Some(tool_command(update).unwrap_or(title).to_string());
         event.status = Some("running".to_string());
         event.data = Some(json!({
             "itemId": id,
             "kind": kind,
+            "command": tool_command(update),
+            "cwd": tool_cwd(update),
             "rawInput": update.get("rawInput"),
             "locations": update.get("locations"),
         }));
@@ -1879,9 +1991,6 @@ impl AcpClient {
             return;
         }
         self.started_tools.remove(id);
-        if let Some(meta) = self.tool_meta.get(id) {
-            let _ = meta;
-        }
         let title = update
             .get("title")
             .and_then(Value::as_str)
@@ -1898,13 +2007,19 @@ impl AcpClient {
         let output = tool_text(update).unwrap_or_default();
         let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ToolCompleted);
         event.tool = Some(tool.to_string());
-        event.title = Some(title.to_string());
+        event.title = Some(tool_command(update).unwrap_or(title).to_string());
         event.text = Some(output);
         event.status = Some(status.to_string());
         event.data = Some(json!({
             "itemId": id,
             "kind": kind,
+            "command": tool_command(update),
+            "cwd": tool_cwd(update),
+            "exitCode": tool_exit_code(update),
+            "rawInput": update.get("rawInput"),
             "rawOutput": update.get("rawOutput"),
+            "content": update.get("content"),
+            "locations": update.get("locations"),
         }));
         emit(tx, event);
 
@@ -1929,6 +2044,10 @@ impl AcpClient {
         let session_id = &ctx.session_id;
         match method {
             "session/request_permission" => {
+                if self.session_id.is_some() && params["sessionId"].as_str().is_some_and(|id| Some(id) != self.session_id.as_deref()) {
+                    self.respond(id, json!({"outcome": {"outcome": "cancelled"}})).await?;
+                    return Ok(());
+                }
                 if params["sessionId"].as_str() == self.session_id.as_deref() {
                     self.accept_queued_prompt(tx, session_id);
                     self.finish_thought(tx, session_id);
@@ -1955,18 +2074,30 @@ impl AcpClient {
                 let kind = match tool.get("kind").and_then(Value::as_str) {
                     Some("execute") => ApprovalKind::Command,
                     Some("edit") | Some("delete") | Some("move") => ApprovalKind::FileChange,
-                    _ if tool.pointer("/rawInput/command").is_some() => ApprovalKind::Command,
+                    _ if tool_command(&tool).is_some() => ApprovalKind::Command,
                     _ => ApprovalKind::Other,
                 };
-                let command = tool
-                    .pointer("/rawInput/command")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
+                let command = tool_command(&tool).map(str::to_owned);
                 let options = params
                     .get("options")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let is_user_input = tool["toolCallId"].as_str().is_some_and(|id| id.starts_with("interaction_"));
+                if ctx.agent.runtime == RuntimeKind::Antigravity
+                    && antigravity_auto_allow(kind, self.antigravity_full_access, is_user_input, &ctx.agent.permissions)
+                {
+                    if let Some(option_id) = permission_allow_option(&options)
+                    {
+                        self.respond(id, json!({"outcome": {"outcome": "selected", "optionId": option_id}})).await?;
+                        let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalResolved);
+                        event.title = Some(title.to_owned());
+                        event.status = Some("accept".into());
+                        event.data = Some(json!({"approvalId": approval_id, "decision": "accept", "automatic": true}));
+                        emit(tx, event);
+                        return Ok(());
+                    }
+                }
                 let approval_options = options
                     .iter()
                     .map(|option| {
@@ -2011,7 +2142,7 @@ impl AcpClient {
                             .unwrap_or_default()
                     ),
                     command,
-                    cwd: Some(ctx.cwd.clone()),
+                    cwd: Some(tool_cwd(&tool).unwrap_or(&ctx.cwd).to_owned()),
                     options: approval_options,
                     created_at: Utc::now(),
                 };
@@ -2020,6 +2151,7 @@ impl AcpClient {
                     PendingPermission {
                         request_id: id,
                         options,
+                        is_user_input,
                     },
                 );
                 let mut event =
@@ -2133,7 +2265,12 @@ impl AcpClient {
         event.status = Some(decision.to_string());
         event.data = Some(json!({"approvalId": approval_id, "decision": decision}));
         emit(tx, event);
-        emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
+        let status = if self.pending_permissions.is_empty() {
+            SessionStatus::Running
+        } else {
+            SessionStatus::WaitingApproval
+        };
+        emit(tx, status_event(&ctx.session_id, status));
         Ok(())
     }
 
@@ -2255,6 +2392,49 @@ impl AcpClient {
     }
 }
 
+fn permission_allow_option(options: &[Value]) -> Option<&str> {
+    ["allow_once", "allow_always"].iter().find_map(|kind| {
+        options.iter()
+            .find(|option| option["kind"] == *kind)?
+            .get("optionId")?
+            .as_str()
+    })
+}
+
+fn tool_command(update: &Value) -> Option<&str> {
+    [
+        "/rawInput/CommandLine", "/rawInput/command_line", "/rawInput/commandLine",
+        "/rawInput/command", "/rawOutput/commandLine", "/rawOutput/command_line",
+    ].iter().find_map(|path| {
+        update.pointer(path).and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+    })
+}
+
+fn tool_cwd(update: &Value) -> Option<&str> {
+    [
+        "/rawInput/Cwd", "/rawInput/WorkingDirectory", "/rawInput/working_dir",
+        "/rawInput/workingDir", "/rawInput/cwd", "/rawOutput/workingDir", "/rawOutput/working_dir",
+    ].iter().find_map(|path| update.pointer(path).and_then(Value::as_str))
+}
+
+fn tool_exit_code(update: &Value) -> Option<i64> {
+    update.pointer("/rawOutput/exitCode")
+        .or_else(|| update.pointer("/rawOutput/exit_code"))
+        .and_then(Value::as_i64)
+}
+
+fn antigravity_plan(update: &Value) -> Option<Vec<Value>> {
+    if update["title"] != "Run update_steps" {
+        return None;
+    }
+    Some(update.pointer("/rawInput/steps")?.as_array()?.iter().filter_map(|step| {
+        let title = step["title"].as_str()?;
+        let status = step["status"].as_str().unwrap_or("pending");
+        Some(json!({"title": title, "status": if status == "done" { "completed" } else { status }}))
+    }).collect())
+}
+
 fn tool_name(kind: &str, update: &Value) -> &'static str {
     match kind {
         "execute" => "bash",
@@ -2265,12 +2445,20 @@ fn tool_name(kind: &str, update: &Value) -> &'static str {
         "search" => "search",
         "fetch" => "fetch",
         "think" => "think",
-        _ if update.pointer("/rawInput/command").is_some() => "bash",
+        _ if tool_command(update).is_some() => "bash",
         _ => "tool",
     }
 }
 
 fn tool_text(update: &Value) -> Option<String> {
+    if let Some(output) = ["combinedOutput", "combined_output", "output", "text", "error"]
+        .iter().find_map(|key| update["rawOutput"].get(key).and_then(Value::as_str))
+    {
+        return Some(output.to_owned());
+    }
+    if let Some(output) = update["rawOutput"].as_str() {
+        return Some(output.to_owned());
+    }
     let content = update.get("content")?.as_array()?;
     let mut out = String::new();
     for item in content {
@@ -2743,6 +2931,7 @@ pub async fn run(
             None
         },
         pending_permissions: HashMap::new(),
+        antigravity_full_access: false,
         started_tools: HashSet::new(),
         tool_meta: HashMap::new(),
         assistant_text: String::new(),
@@ -2908,7 +3097,7 @@ pub async fn run(
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    RuntimeCommand::Send { text, attachments, queue_id, .. } => {
+                    RuntimeCommand::Send { text, attachments, queue_id, event_data, .. } => {
                         client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
                         if client.pending_prompt_id.is_some() || !client.pending_permissions.is_empty() {
                             tx.reject_send();
@@ -2916,7 +3105,7 @@ pub async fn run(
                             continue;
                         }
                         tx.begin_send();
-                        let message = queued_user_message_event(&session_id, &text, &attachments, queue_id.as_deref());
+                        let message = crate::manager::user_message_event_with_data(&session_id, &text, &attachments, queue_id.as_deref(), event_data.as_ref());
                         if let Err(error) = client.prompt(&text, &attachments, Some(message), &tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
                             if client.pending_prompt_id.is_none() {
@@ -3017,6 +3206,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod antigravity;
     mod eof;
     mod idle;
     use agenta_protocol::Effort;
@@ -3035,6 +3225,7 @@ mod tests {
                 runtime: RuntimeKind::Antigravity,
                 model: String::new(),
                 effort: Effort::Medium,
+                reasoning_effort: None,
                 approval_reviewer: Default::default(),
                 system_prompt: "Agent persona".into(),
                 skills: Vec::new(),
@@ -3159,6 +3350,7 @@ done
                             codex_options: None,
                             queue_id: Some("queue-id".into()),
                             approval_reviewer: Default::default(),
+                            event_data: None,
                         })
                         .await?;
                     sent = true;
@@ -3451,7 +3643,7 @@ done
                     {"name": "compact", "description": "Compact context"}
             ]}));
             cmd_tx.send(RuntimeCommand::Send {
-                text: "/review HEAD".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(),
+                text: "/review HEAD".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(), event_data: None,
             }).await?;
             let mut cleared = false;
             let mut config_updated = false;
@@ -3593,7 +3785,7 @@ done
             assert_eq!(selected["composer"]["modelChoiceId"], model_id);
             assert!(selected["composer"]["options"].as_array().unwrap().iter().all(|entry| entry["category"] != "mode"));
             cmd_tx.send(RuntimeCommand::Send {
-                text: "Prompt".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(),
+                text: "Prompt".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(), event_data: None,
             }).await?;
             while let Some(event) = events.recv().await {
                 if let Some(composer) = event.data.as_ref().and_then(|data| data.get("composer")) {
@@ -3654,7 +3846,7 @@ done
             if !initial {
                 cmd_tx.try_send(RuntimeCommand::Send {
                     text: prompt.into(), attachments: Vec::new(), codex_options: None,
-                    queue_id: None, approval_reviewer: Default::default(),
+                    queue_id: None, approval_reviewer: Default::default(), event_data: None,
                 })?;
             }
             let (event_tx, mut events) = crate::lifecycle::test_channel();
@@ -3846,6 +4038,7 @@ done
                     codex_options: None,
                     queue_id: None,
                     approval_reviewer: Default::default(),
+                    event_data: None,
                 })
                 .await?;
             let mut usage = None;
@@ -3887,6 +4080,7 @@ done
                         codex_options: None,
                         queue_id: Some(queue_id.into()),
                         approval_reviewer: Default::default(),
+                        event_data: None,
                     })
                     .await?;
                 let mut accepted = false;
@@ -4033,5 +4227,26 @@ done
         assert_eq!(changes[0]["path"], "src/main.rs");
         assert_eq!(changes[0]["additions"], 3);
         assert_eq!(changes[0]["deletions"], 2);
+    }
+
+    #[test]
+    fn antigravity_full_access_respects_agent_permissions() {
+        let mut perms = agenta_protocol::AgentPermissions {
+            can_write: false,
+            can_network: false,
+            can_run_commands: true,
+            allowed_machines: vec!["local".into()],
+        };
+        assert!(!antigravity_auto_allow(ApprovalKind::FileChange, true, false, &perms));
+        assert!(antigravity_auto_allow(ApprovalKind::Command, true, false, &perms));
+        assert!(!antigravity_auto_allow(ApprovalKind::UserInput, true, false, &perms));
+        assert!(!antigravity_auto_allow(ApprovalKind::Other, true, false, &perms));
+        assert!(!antigravity_auto_allow(ApprovalKind::Command, true, true, &perms));
+
+        perms.can_write = true;
+        perms.can_run_commands = false;
+        assert!(antigravity_auto_allow(ApprovalKind::FileChange, true, false, &perms));
+        assert!(!antigravity_auto_allow(ApprovalKind::Command, true, false, &perms));
+        assert!(!antigravity_auto_allow(ApprovalKind::Other, true, false, &perms));
     }
 }

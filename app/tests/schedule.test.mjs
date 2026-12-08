@@ -84,4 +84,8 @@ test("scope checks surface missing assignments and revoked workspace access", ()
   assert.equal(routineScopeError("group", "workspace", group, {}), "小组没有此工作区的执行权限");
   assert.equal(routineScopeError("group", "allowed", group, {}), null);
   assert.equal(routineScopeError("group", "workspace", { allowedWorkspaceIds: [] }, {}), null);
+  assert.equal(
+    routineScopeError("group", "workspace", { allowedWorkspaceIds: [], restrictWorkspaces: true }, {}),
+    "小组没有此工作区的执行权限",
+  );
 });

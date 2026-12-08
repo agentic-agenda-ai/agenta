@@ -1,3 +1,15 @@
+import {
+  ArchiveIcon,
+  ArrowUpIcon,
+  ChevronDownIcon,
+  EyeIcon,
+  FolderIcon,
+  GitBranchIcon,
+  MoreHorizontalIcon,
+  PlusIcon,
+  SearchIcon,
+  SquareIcon,
+} from "lucide-react";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { t } from "../lib/i18n";
 import { conversationRecovery } from "../lib/conversationRecovery";
@@ -23,6 +35,11 @@ import { ConversationQueuePanel, useConversationQueue } from "./ConversationQueu
 import { ConversationInteraction } from "./ConversationInteraction";
 import { findPendingQuestion, shouldQueueFollowup } from "./conversation-composer-state";
 import { ChoiceSelect } from "./ChoiceControls";
+import { ApprovalBanner } from "./chat/ApprovalBanner";
+import { ComposerBanner } from "./chat/ComposerBanner";
+import { ComposerPermissionsMenu, iconForPermissionMode, type PermissionOptionItem } from "./chat/ComposerPermissions";
+import { ComposerSurface, composerMainSurfaceClassName } from "./chat/ComposerSurface";
+import { FastBolt } from "./chat/EffortGlyph";
 import "./ConversationComposer.css";
 
 export function canStopConversation(session: Session | undefined) {
@@ -225,7 +242,7 @@ function useConversationDetails({ session, draftAgent, events }: ConversationIde
   const configured = session ?? draftAgent;
   const runtime = configured?.runtime;
   const info = bootstrap?.runtimes.find((entry) => entry.kind === runtime);
-  const modelId = metadata.model?.trim() || configured?.model.trim() || "";
+  const modelId = metadata.model?.trim() || configured?.model?.trim() || "";
   const decoded = decodeModel(runtime, modelId);
   const provider = metadata.modelProvider?.trim() || decoded.provider;
   const catalogModel = info?.models.find((model) => model.id === modelId) ?? info?.models.find((model) => {
@@ -261,6 +278,21 @@ export function ConversationIdentity(props: ConversationIdentityProps) {
   return <ConversationIdentityLabel {...identity} />;
 }
 
+function codexPresetDescription(preset: CodexPermissionPreset): string {
+  switch (preset) {
+    case "ask-for-approval":
+      return "执行命令和修改文件前询问。";
+    case "auto-accept-edits":
+      return "自动批准编辑，其他操作前询问。";
+    case "approve-for-me":
+      return "支持此模式的提供方会自动批准常规操作，其他提供方仍会询问。";
+    case "full-access":
+      return "允许执行命令和编辑，无需确认。";
+    case "read-only":
+      return "使用只读沙箱，禁止修改文件或请求额外权限。";
+  }
+}
+
 const maxFiles = 12;
 const maxFileBytes = 8 * 1024 * 1024;
 const maxTotalBytes = 20 * 1024 * 1024;
@@ -284,93 +316,6 @@ function formatCompactTokens(tokens: number) {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
   if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
   return String(tokens);
-}
-
-function PlusIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" />
-    </svg>
-  );
-}
-
-function DotsIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <circle cx="3.2" cy="8" r="1.25" />
-      <circle cx="8" cy="8" r="1.25" />
-      <circle cx="12.8" cy="8" r="1.25" />
-    </svg>
-  );
-}
-
-function BoltIcon() {
-  return (
-    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M9.2 1.8 3.6 9.1h4.1l-1 5.1 5.7-7.3H8.3l.9-5.1Z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function PreviewIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8Z" stroke="currentColor" strokeWidth="1.35" />
-      <circle cx="8" cy="8" r="1.8" stroke="currentColor" strokeWidth="1.35" />
-    </svg>
-  );
-}
-
-function StashIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M4.2 2.5h7.6a.9.9 0 0 1 .9.9v10.1L8 10.6l-4.7 2.9V3.4a.9.9 0 0 1 .9-.9Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function FolderIcon() {
-  return (
-    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M2.2 4.2a1 1 0 0 1 1-1h3.3l1.3 1.4h5a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V4.2Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function BranchIcon() {
-  return (
-    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="4.5" cy="3.5" r="1.5" stroke="currentColor" strokeWidth="1.35" />
-      <circle cx="4.5" cy="12.5" r="1.5" stroke="currentColor" strokeWidth="1.35" />
-      <circle cx="11.5" cy="6" r="1.5" stroke="currentColor" strokeWidth="1.35" />
-      <path d="M4.5 5v6M11.5 7.5c0 2-2.2 2.5-7 2.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
-    </svg>
-  );
-}
-
-function ShieldIcon() {
-  return (
-    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M8 2.1 13 4v3.8c0 3.1-2.1 5.1-5 6.1-2.9-1-5-3-5-6.1V4l5-1.9Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function SearchIcon() {
-  return (
-    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="7.2" cy="7.2" r="4.3" stroke="currentColor" strokeWidth="1.4" />
-      <path d="m10.5 10.5 3.1 3.1" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-    </svg>
-  );
-}
-
-function SendArrowIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M8 13V3.2M3.8 7.2 8 3l4.2 4.2" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
 }
 
 function ContextRingIcon({ percent }: { percent?: number }) {
@@ -469,9 +414,10 @@ type ConversationComposerProps = ConversationIdentityProps & {
   reviewWorkspaceId?: string;
   onUseTemporary?: () => void;
   onOpenChanges?: () => void;
+  bannerSlot?: ReactNode;
 };
 
-type PalettePanel = "commands" | "context" | "modes" | "review" | "branches" | "status"
+type PalettePanel = "commands" | "context" | "review" | "branches" | "status"
   | "mentions" | "prs" | "skills" | "nativeOptions" | "nativeValues" | "permissions" | "reviewer";
 
 export function ConversationComposer(props: ConversationComposerProps) {
@@ -480,7 +426,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
 
 function SessionComposer(props: ConversationComposerProps) {
   const { session: rawSession, draftAgent, onSelectDraftAgent, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
-    onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, reviewWorkspaceId, onUseTemporary, onOpenChanges,
+    onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, reviewWorkspaceId, onUseTemporary, onOpenChanges, bannerSlot,
     focusOnMount = true, preferAgentPreset = false, standalone = false, contextControl } = props;
   const { rpc, refresh, bootstrap, toast } = useApp();
   const { draft, setDraft, clearDraft, ready: draftReady, error: draftError } = useConversationDraft(draftKey);
@@ -534,10 +480,10 @@ function SessionComposer(props: ConversationComposerProps) {
   const acp = effectiveRuntime === "dsh" || effectiveRuntime === "antigravity";
   const codexCatalogModels = bootstrap?.runtimes.find((entry) => entry.kind === "codex")?.models ?? [];
   const codexSetup = useCodexComposer(session, effectiveAgent, codexCatalogModels, reviewWorkspaceId, preferAgentPreset, {
-    standalone, discover: standalone && codex && connected && session?.status !== "starting", groupId,
+    standalone, discover: codex && connected && session?.status !== "starting", groupId,
     reported: session?.status === "interrupted" || session?.status === "failed" ? undefined : metadata.permissionPresets,
   });
-  const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected, preferAgentPreset);
+  const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected, preferAgentPreset, effectiveRuntime);
   const { options: settings } = codexSetup;
   // The per-session override lives outside the session snapshot, so ask the
   // daemon once per session instead of trusting a stale value.
@@ -556,12 +502,12 @@ function SessionComposer(props: ConversationComposerProps) {
       cancelled = true;
     };
   }, [sessionId, codex]);
-  const liveAcpChoices = session
-    ? metadata.modelChoices
-    : (draftAgent?.runtime === effectiveRuntime ? acpSetup.catalog?.modelChoices : undefined);
-  const liveAcpModelId = acp ? (session
-    ? metadata.modelChoiceId
-    : (draftAgent?.runtime === effectiveRuntime ? acpSetup.catalog?.modelChoiceId : undefined)) : undefined;
+  const liveAcpChoices = acp
+    ? (session ? metadata.modelChoices : acpSetup.catalog?.modelChoices)
+    : undefined;
+  const liveAcpModelId = acp
+    ? (session ? metadata.modelChoiceId : acpSetup.catalog?.modelChoiceId)
+    : undefined;
   const liveAcpEffort = liveAcpModelId
     ? acpSetup.nativeOptions.find((option) => option.category === "thought_level")
     : undefined;
@@ -582,7 +528,7 @@ function SessionComposer(props: ConversationComposerProps) {
     ? (codex ? (settings.model ?? session.model) : session.model)
     : (activeDraftTarget?.modelId
         ?? (codex ? settings.model : undefined)
-        ?? (acp && draftAgent?.runtime === effectiveRuntime ? acpSetup.model : undefined)
+        ?? (acp ? acpSetup.model : undefined)
         ?? (draftAgent?.runtime === effectiveRuntime ? draftAgent?.model : fallbackRuntimeModel?.id)
         ?? fallbackRuntimeModel?.id);
   const activeModelEntry = unifiedModels.find(
@@ -773,13 +719,11 @@ function SessionComposer(props: ConversationComposerProps) {
     return () => { current = false; };
   }, [acp, connected, hasAcpCatalog, rpc, session?.id, session?.status]);
 
-  const draftAcpCommands = !standalone || (acp && draftAgent?.runtime === effectiveRuntime)
-    ? acpSetup.catalog?.commands : undefined;
+  const draftAcpCommands = !standalone || acp ? acpSetup.catalog?.commands : undefined;
   const nativeCommands = metadata.commands ?? (codex ? codexCatalog : draftAcpCommands) ?? [];
   const runtimeBusy = canStopConversation(session) || Boolean(session?.pendingApproval);
   const busy = submitting || sending || switchingTarget || codexSetup.saving || acpSetup.pending;
   const canChooseModel = unifiedModels.length > 0;
-  const modeName = t(settings.planMode ? "计划模式" : "默认模式");
   const canReferenceFile = Boolean(session?.worktreePath && window.agenta?.listSessionFiles);
   const providerName = effectiveRuntime ? runtimeLabel[effectiveRuntime] : undefined;
   const providerCommandsPending = acp && metadata.commands === undefined
@@ -795,20 +739,46 @@ function SessionComposer(props: ConversationComposerProps) {
     ?? (activeModelId ? formatModelTitle(effectiveRuntime, activeModelId, identity.model, identity.provider).title : identity.model);
   const activeProviderLabel = activeModelEntry?.provider ? modelProviderLabel(activeModelEntry.provider) : modelProviderLabel(identity.provider);
   const effortName = selectedEffort ? reasoningName(selectedEffort) : undefined;
-  const legacyPermissions = !codex || standalone ? [] : metadata.permissionModes?.length
+  const nativePermissions = codex ? codexSetup.permissionPresets : [];
+  const codexPresetOrder: readonly CodexPermissionPreset[] = [
+    "ask-for-approval",
+    "auto-accept-edits",
+    "approve-for-me",
+    "full-access",
+    "read-only",
+  ];
+  const hasT3CodexPresets = nativePermissions.some(
+    (preset) => preset === "ask-for-approval" || preset === "auto-accept-edits" || preset === "approve-for-me" || preset === "full-access",
+  );
+  const orderedNativePermissions = codexPresetOrder.filter(
+    (preset) =>
+      nativePermissions.includes(preset) &&
+      (preset !== "read-only" || !hasT3CodexPresets || settings.permissionPreset === "read-only"),
+  );
+  const hasCodexNativePermissions = codex && orderedNativePermissions.length > 0;
+  const legacyPermissions = !codex || standalone || hasCodexNativePermissions || codexSetup.probingPermissions ? [] : metadata.permissionModes?.length
     ? metadata.permissionModes
     : ["on-request", "never"];
   const activePermissionMode = metadata.permissionMode ?? settings.permissionMode ?? "on-request";
   const permissionName = (mode: string) => t(mode === "on-request" ? "按需审批" : mode === "never" ? "不弹审批" : mode);
-  const nativePermissions = standalone && codex ? codexSetup.permissionPresets : [];
   const currentReviewer = approvalReviewer ?? session?.defaultApprovalReviewer ?? draftAgent?.approvalReviewer;
-  const activePreset = settings.permissionPreset ?? (activePermissionMode === "on-request"
-    ? currentReviewer === "auto_review" ? "approve-for-me" : "ask-for-approval"
-    : undefined);
-  const showPermissions = standalone ? nativePermissions.length > 0 : legacyPermissions.length > 1;
-  const permissionTitle = t(standalone ? "权限" : "审批方式");
-  const selectedPermissionName = standalone
-    ? activePreset && nativePermissions.includes(activePreset) ? t(codexPermissionLabels[activePreset]) : permissionTitle
+  const activePreset: CodexPermissionPreset | undefined =
+    settings.permissionPreset ??
+    (activePermissionMode === "never" && orderedNativePermissions.includes("full-access")
+      ? "full-access"
+      : activePermissionMode === "untrusted"
+        ? "ask-for-approval"
+        : activePermissionMode === "on-request"
+          ? currentReviewer === "auto_review"
+            ? "approve-for-me"
+            : orderedNativePermissions.includes("auto-accept-edits")
+              ? "auto-accept-edits"
+              : "ask-for-approval"
+          : undefined);
+  const showPermissions = hasCodexNativePermissions || legacyPermissions.length > 1;
+  const permissionTitle = t("权限");
+  const selectedPermissionName = hasCodexNativePermissions
+    ? (activePreset && orderedNativePermissions.includes(activePreset) ? t(codexPermissionLabels[activePreset]) : permissionTitle)
     : permissionName(activePermissionMode);
   const number = new Intl.NumberFormat();
   const context = metadata.contextUsage;
@@ -876,9 +846,80 @@ function SessionComposer(props: ConversationComposerProps) {
     (option) => option.category !== "model" && option.category !== "thought_level" && option.choices.length > 0,
   );
   const chosenOption = nativeOptions.find((option) => option.id === activeNativeOption);
-  const acpMode = standalone ? nativeOptions.find((option) => option.category === "mode") : undefined;
+  const acpMode = nativeOptions.find((option) => option.category === "mode");
+  const acpModeDisabled = effectiveRuntime === "antigravity" ? offline : modelDisabled;
   const selectOptionValue = (configId: string, currentValue: string | undefined) =>
     acpSetup.choices.find((choice) => choice.configId === configId)?.value ?? currentValue;
+  const acpPermissionMode = !codex && acpMode && acpMode.choices.length > 1 ? acpMode : undefined;
+  const permissionOptions: PermissionOptionItem[] = hasCodexNativePermissions
+    ? orderedNativePermissions.map((preset) => ({
+        value: preset,
+        label: t(codexPermissionLabels[preset]),
+        description: t(codexPresetDescription(preset)),
+        icon: iconForPermissionMode(preset),
+      }))
+    : !hasCodexNativePermissions && codex && legacyPermissions.length > 1
+      ? legacyPermissions.map((mode) => ({
+          value: mode,
+          label: permissionName(mode),
+          description: t(
+            mode === "never"
+              ? "在现有 Agent 权限内运行，超出范围的动作仍会被拒绝。"
+              : "需要授权时在对话里确认。",
+          ),
+          icon: iconForPermissionMode(mode),
+        }))
+      : acpPermissionMode
+        ? acpPermissionMode.choices.map((choice) => ({
+            value: choice.value,
+            label: t(choice.name),
+            description: choice.description ? t(choice.description) : t(choice.name),
+            icon: iconForPermissionMode(choice.value),
+          }))
+        : [];
+  const activePermissionValue = hasCodexNativePermissions
+    ? activePreset ?? (orderedNativePermissions.includes("auto-accept-edits") ? "auto-accept-edits" : orderedNativePermissions[0]) ?? "ask-for-approval"
+    : codex
+      ? activePermissionMode
+      : acpPermissionMode
+        ? selectOptionValue(acpPermissionMode.id, acpPermissionMode.currentValue) ?? acpPermissionMode.choices[0]?.value ?? ""
+        : activePermissionMode;
+  const effectivePermissionTitle = !codex && acpPermissionMode
+    ? t(acpPermissionMode.name)
+    : permissionTitle;
+  const effectivePermissionLabel = codex
+    ? selectedPermissionName
+    : acpPermissionMode
+      ? t(
+          acpPermissionMode.choices.find((choice) => choice.value === activePermissionValue)?.name ??
+            acpPermissionMode.name,
+        )
+      : selectedPermissionName;
+  const permissionDisabled = codex
+    ? submitting || sending || codexSetup.saving || acpSetup.pending || (Boolean(session) && runtimeBusy) || !connected
+    : submitting || sending || codexSetup.saving || acpSetup.pending || Boolean(acpModeDisabled);
+  const permissionDisabledTitle = codex
+    ? session && runtimeBusy
+      ? waitForTurn
+      : undefined
+    : acpModeDisabled;
+  async function handleSelectUnifiedPermission(value: string) {
+    if (session && targetFlushPromiseRef.current) {
+      await targetFlushPromiseRef.current.catch(() => undefined);
+      if (!mounted.current) return;
+    }
+    if (hasCodexNativePermissions) {
+      if (isCodexPermissionPreset(value)) void codexSetup.choosePermissionPreset(value);
+      return;
+    }
+    if (codex) {
+      handleSelectPermission(value);
+      return;
+    }
+    if (acpPermissionMode) {
+      void acpSetup.chooseOption(acpPermissionMode.id, value);
+    }
+  }
   const nativeItems: ComposerPaletteItem[] = nativeCommands
     .filter((command) => !command.name.startsWith("$"))
     .map((command) => {
@@ -923,36 +964,37 @@ function SessionComposer(props: ConversationComposerProps) {
       detail: [providerName, activeModelName].filter(Boolean).join(" · "), disabled: busy || !connected,
       disabledReason: offline,
     }] : []),
-    ...(codex ? [{
-      id: "plan", title: t("对话模式"), command: "/plan", icon: "plan" as const,
-      detail: modeName, submenu: true, disabled: busy || !connected, disabledReason: offline,
-    }] : []),
     ...(selectedModel?.efforts.length ? [{
       id: "reasoning", title: t("思考强度"), command: "/reasoning", icon: "reasoning" as const,
       detail: selectedEffort ? reasoningName(selectedEffort) : undefined,
       disabled: busy || !connected, disabledReason: offline,
     }] : []),
-    ...(nativeOptions.length ? [{
+    ...(acpMode ? [{
+      id: "acpMode", title: t(acpMode.name), command: "/mode", icon: "plan" as const, submenu: true,
+      detail: t(acpMode.choices.find((choice) => choice.value === selectOptionValue(acpMode.id, acpMode.currentValue))?.name ?? acpMode.name),
+      disabled: Boolean(acpModeDisabled) || busy, disabledReason: acpModeDisabled,
+    }] : []),
+    ...(nativeOptions.some((option) => option !== acpMode) ? [{
       id: "nativeOptions", title: t("运行时选项"), icon: "plan" as const, submenu: true,
       disabled: Boolean(modelDisabled) || busy, disabledReason: modelDisabled,
     }] : []),
     ...(showPermissions ? [{
-      id: "permissions", title: permissionTitle, command: standalone ? "/permissions" : undefined, icon: "status" as const, submenu: true,
+      id: "permissions", title: permissionTitle, command: hasCodexNativePermissions ? "/permissions" : undefined, icon: "status" as const, submenu: true,
       detail: selectedPermissionName,
       disabled: (Boolean(session) && runtimeBusy) || busy || !connected,
       disabledReason: offline ?? (session ? waitForTurn : undefined),
     }] : []),
-    ...(codex && session ? [{
-      id: "reviewer", title: t("谁来审批"), icon: "status" as const, submenu: true,
+    ...(codex && session && !hasCodexNativePermissions ? [{
+      id: "reviewer", title: t("命令审批"), icon: "status" as const, submenu: true,
       detail: t(approvalReviewerLabel[approvalReviewer ?? session.defaultApprovalReviewer]),
       disabled: runtimeBusy || busy || !connected,
       disabledReason: offline ?? waitForTurn,
     }] : []),
     { id: "status", title: t("会话信息"), command: "/status", icon: "status", submenu: true },
   ];
-  const codexClientCommands = ["model", "plan", "status", "permissions"];
+  const codexClientCommands = ["model", "status", "permissions"];
   const rootItems: ComposerPaletteItem[] = [
-    ...appActions.filter((item) => !standalone || (codex && codexClientCommands.includes(item.id))).map((item) => ({
+    ...appActions.filter((item) => !standalone || item.id === "acpMode" || (codex && codexClientCommands.includes(item.id))).map((item) => ({
       ...item, section: standalone ? providerName : "Agenta",
       command: nativeCommands.some((command) => `/${command.name}` === item.command) ? undefined : item.command,
     })),
@@ -966,10 +1008,6 @@ function SessionComposer(props: ConversationComposerProps) {
   const panels: Record<PalettePanel, { title: string; items: ComposerPaletteItem[] }> = {
     commands: { title: t(standalone ? "命令" : "对话操作"), items: rootItems },
     context: { title: t("添加上下文"), items: contextItems },
-    modes: { title: t("对话模式"), items: [
-      { id: "default", title: t("默认模式"), description: t("按当前 Agent 权限对话和执行"), checked: !settings.planMode, disabled: busy || !connected, icon: "chat" },
-      { id: "planMode", title: t("计划模式"), description: t("先讨论方案和生成计划"), checked: Boolean(settings.planMode), disabled: busy || !connected, icon: "plan" },
-    ] },
     review: { title: t("代码审查"), items: [
       { id: "changes", title: t("审查未提交改动"), icon: "review", disabled: runtimeBusy || busy },
       { id: "compare", title: t("与基准分支比较"), icon: "review", submenu: true, disabled: runtimeBusy || busy },
@@ -985,6 +1023,19 @@ function SessionComposer(props: ConversationComposerProps) {
         id: "nextModel", title: t("下轮模型"), detail: activeModelName, disabled: true,
       }] : []),
       { id: "effort", title: t("思考强度"), detail: effortName, disabled: true },
+      ...(effectiveAgent ? [{
+        id: "skills",
+        title: t("技能隔离"),
+        detail: effectiveAgent.skillIsolation
+          ? (() => {
+              const names = skillSeen.size > 0 ? [...skillSeen.keys()] : effectiveAgent.skills;
+              return names.length > 0
+                ? t("已开启（{0} 项）：{1}", String(names.length), names.slice(0, 3).join("、") + (names.length > 3 ? "…" : ""))
+                : t("已开启（仅系统技能）");
+            })()
+          : t("未开启（跟随运行时）"),
+        disabled: true,
+      }] : []),
       { id: "provider", title: t("模型提供方"), detail: activeProviderLabel ?? t("提供方未报告"), disabled: true },
       { id: "state", title: t("状态"), detail: session ? t(sessionStatusLabel[session.status]) : t("新对话"), disabled: true },
       ...(contextText ? [{ id: "usage", title: t("上下文用量"), detail: contextText, disabled: true }] : []),
@@ -1004,14 +1055,13 @@ function SessionComposer(props: ConversationComposerProps) {
         disabledReason: offline ?? waitForTurn,
       }] : []),
     ] },
-    reviewer: { title: t("谁来审批"), items: (["user", "auto_review"] as const).map((value) => ({
+    reviewer: { title: t("命令审批"), items: (["user", "auto_review"] as const).map((value) => ({
       id: value, title: t(approvalReviewerLabel[value]), icon: "status", checked: (approvalReviewer ?? session?.defaultApprovalReviewer) === value,
       description: t(value === "auto_review" ? "Codex 自己判断，结论会记录在对话里。" : "每次需要授权时都来问你。"),
     })) },
-    permissions: { title: permissionTitle, items: standalone ? nativePermissions.map((preset) => ({
+    permissions: { title: permissionTitle, items: hasCodexNativePermissions ? orderedNativePermissions.map((preset) => ({
       id: preset, title: t(codexPermissionLabels[preset]), icon: "status", checked: activePreset === preset,
-      description: t(preset === "read-only" ? "使用只读沙箱，禁止请求额外权限。"
-        : preset === "approve-for-me" ? "Codex 审核需要授权的操作。" : "需要授权时在对话里确认。"),
+      description: t(codexPresetDescription(preset)),
     })) : legacyPermissions.map((mode) => ({
       id: mode, title: permissionName(mode), icon: "status", checked: activePermissionMode === mode,
       description: t(mode === "never" ? "在现有 Agent 权限内运行，超出范围的动作仍会被拒绝。" : "需要授权时在对话里确认。"),
@@ -1024,11 +1074,11 @@ function SessionComposer(props: ConversationComposerProps) {
       id: name, title: `$${name}`, description, icon: "command",
     })) },
     nativeOptions: { title: t("运行时选项"), items: nativeOptions.filter((option) => option !== acpMode).map((option) => ({
-      id: option.id, title: option.name, description: option.description, icon: "plan", submenu: true,
+      id: option.id, title: t(option.name), description: option.description, icon: "plan", submenu: true,
       detail: option.choices.find((choice) => choice.value === selectOptionValue(option.id, option.currentValue))?.name,
     })) },
-    nativeValues: { title: chosenOption?.name ?? t("运行时选项"), items: (chosenOption?.choices ?? []).map((choice) => ({
-      id: choice.value, title: choice.name, description: choice.description, icon: "plan",
+    nativeValues: { title: t(chosenOption?.name ?? "运行时选项"), items: (chosenOption?.choices ?? []).map((choice) => ({
+      id: choice.value, title: t(choice.name), description: choice.description ? t(choice.description) : undefined, icon: "plan",
       checked: chosenOption && selectOptionValue(chosenOption.id, chosenOption.currentValue) === choice.value,
     })) },
   };
@@ -1197,12 +1247,13 @@ function SessionComposer(props: ConversationComposerProps) {
       const codexOptions = !session && codex && (Object.keys(settings).length || activeDraftTarget)
         ? {
             ...settings,
+            planMode: undefined,
             model: activeModelId,
             reasoningEffort: selectedEffort,
             ...(activeDraftTarget?.fast !== undefined ? { fast: activeDraftTarget.fast } : {}),
           }
         : undefined;
-      const acpOptions = !session && acp && draftAgent?.runtime === effectiveRuntime
+      const acpOptions = !session && acp
         ? acpSetup.choices.filter((choice) => !activeDraftTarget || choice.configId !== liveAcpEffort?.id)
         : undefined;
       let payload = direct ? value : appendConversationContext(value, draft.context);
@@ -1235,7 +1286,7 @@ function SessionComposer(props: ConversationComposerProps) {
         expectedTurnId: steer ? steerTurnId : undefined,
         modelOverride: !session && activeModelId && (activeModelId !== draftAgent?.model || effectiveRuntime !== draftAgent?.runtime)
           ? activeModelId
-          : (!session && acp && draftAgent?.runtime === effectiveRuntime && acpSetup.model && acpSetup.model !== acpSetup.catalog?.configuredModelChoiceId
+          : (!session && acp && acpSetup.model && acpSetup.model !== acpSetup.catalog?.configuredModelChoiceId
               ? acpSetup.model
               : undefined),
         effortOverride: !session ? selectedEffort : undefined,
@@ -1270,7 +1321,7 @@ function SessionComposer(props: ConversationComposerProps) {
     setPanel(next);
     setParentPanel(parent);
     setFilterFromInput(false);
-    const current = next === "modes" || (standalone && next === "permissions")
+    const current = next === "permissions" || next === "nativeValues"
       ? panels[next].items.findIndex((item) => item.checked)
       : 0;
     setActiveCommand(Math.max(0, current));
@@ -1305,6 +1356,62 @@ function SessionComposer(props: ConversationComposerProps) {
     setPanel(null);
   }
 
+  const pendingTargetRef = useRef<{
+    runtime: RuntimeKind;
+    modelId: string;
+    effort?: string;
+    fast?: boolean;
+  } | null>(null);
+  const targetFlushPromiseRef = useRef<Promise<Session | undefined> | null>(null);
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (composerShell.current?.contains(target)) return;
+      if (target instanceof Element && target.closest("[data-composer-floating-layer='true']")) return;
+      setPickerOpen(null);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+  }, [pickerOpen]);
+
+  function flushTargetQueue(): Promise<Session | undefined> {
+    if (targetFlushPromiseRef.current) return targetFlushPromiseRef.current;
+    if (!session) return Promise.resolve(undefined);
+    const sessionId = session.id;
+    setSwitchingTarget(true);
+    const task = (async () => {
+      let latest: Session | undefined;
+      try {
+        while (pendingTargetRef.current && mounted.current) {
+          const nextTarget = pendingTargetRef.current;
+          pendingTargetRef.current = null;
+          const next = await rpc<Session>("session.configureTarget", {
+            sessionId,
+            runtime: nextTarget.runtime,
+            model: nextTarget.modelId,
+            reasoningEffort: nextTarget.effort ?? null,
+            clearReasoningEffort: nextTarget.effort === undefined,
+            fast: nextTarget.runtime === "codex" ? (nextTarget.fast ?? null) : null,
+          });
+          latest = next;
+          if (mounted.current) setSwitchedSession(next);
+        }
+        await refresh().catch(() => {});
+      } catch {
+        // RPC error banner handles feedback.
+      } finally {
+        targetFlushPromiseRef.current = null;
+        if (mounted.current) setSwitchingTarget(false);
+      }
+      return latest;
+    })();
+    targetFlushPromiseRef.current = task;
+    return task;
+  }
+
   async function handleSelectTarget({ runtime, modelId, effort, fast }: {
     runtime: RuntimeKind;
     modelId: string;
@@ -1320,29 +1427,13 @@ function SessionComposer(props: ConversationComposerProps) {
           reasoningEffort: effort,
           fast: fast ?? settings.fast,
         });
-      } else if ((runtime === "dsh" || runtime === "antigravity") && draftAgent?.runtime === runtime && modelId !== acpSetup.model) {
+      } else if ((runtime === "dsh" || runtime === "antigravity") && modelId !== acpSetup.model) {
         void acpSetup.chooseModel(modelId);
       }
       return;
     }
-    if (switchingTarget) return;
-    setSwitchingTarget(true);
-    try {
-      const next = await rpc<Session>("session.configureTarget", {
-        sessionId: session.id,
-        runtime,
-        model: modelId,
-        reasoningEffort: effort ?? null,
-        clearReasoningEffort: effort === undefined,
-        fast: runtime === "codex" ? (fast ?? null) : null,
-      });
-      if (mounted.current) setSwitchedSession(next);
-      await refresh().catch(() => {});
-    } catch {
-      // RPC error banner handles feedback.
-    } finally {
-      if (mounted.current) setSwitchingTarget(false);
-    }
+    pendingTargetRef.current = { runtime, modelId, effort, fast };
+    await flushTargetQueue();
   }
 
   async function handleSelectAgent(targetAgent: Agent) {
@@ -1462,20 +1553,16 @@ function SessionComposer(props: ConversationComposerProps) {
       return;
     }
     if (from === "permissions") {
-      if (standalone && isCodexPermissionPreset(item.id)) {
+      if (hasCodexNativePermissions && isCodexPermissionPreset(item.id)) {
         void codexSetup.choosePermissionPreset(item.id).then((applied) => { if (applied) clearSlash(); });
-      } else if (!standalone) handleSelectPermission(item.id);
+      } else {
+        handleSelectPermission(item.id);
+      }
       closePanel();
       return;
     }
     if (from === "reviewer") {
       handleSelectReviewer(item.id);
-      closePanel();
-      return;
-    }
-    if (from === "modes") {
-      void codexSetup.update({ ...settings, planMode: item.id === "planMode" });
-      clearSlash();
       closePanel();
       return;
     }
@@ -1491,6 +1578,12 @@ function SessionComposer(props: ConversationComposerProps) {
     }
     switch (item.id) {
       case "context": return openPanel("context", "commands");
+      case "acpMode":
+        if (acpMode) {
+          setActiveNativeOption(acpMode.id);
+          openPanel("nativeValues", "commands");
+        }
+        return;
       case "nativeOptions": return openPanel("nativeOptions", "commands");
       case "permissions": return openPanel("permissions", "commands");
       case "reviewer": return openPanel("reviewer", "commands");
@@ -1505,17 +1598,16 @@ function SessionComposer(props: ConversationComposerProps) {
       case "model":
       case "reasoning":
         clearSlash();
-        openPicker("model", standalone ? popoverAnchor.current : modelTrigger.current);
+        openPicker("model", modelTrigger.current ?? popoverAnchor.current);
         return;
       case "review": return openPanel("review", "commands");
       case "status": return openPanel("status", "commands");
-      case "plan": return openPanel("modes", "commands");
       case "compact": void transmit("/compact", "command"); return;
       case "fast":
         if (!session && activeDraftTarget) {
           setDraftOverride({ ...activeDraftTarget, fast: !selectedFast });
         }
-        void codexSetup.update({ ...settings, model: activeModelId, fast: !selectedFast });
+        void codexSetup.update({ ...settings, model: activeModelId, reasoningEffort: selectedEffort, fast: !selectedFast });
         break;
       case "chat": onUseTemporary?.(); break;
       default: {
@@ -1608,9 +1700,15 @@ function SessionComposer(props: ConversationComposerProps) {
       className={`composer-shell${standalone ? " composer-shell--standalone" : ""}`}
       ref={composerShell}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) {
+        const related = event.relatedTarget;
+        const insideShell = related instanceof Node && event.currentTarget.contains(related);
+        const insideFloating =
+          related instanceof Element && Boolean(related.closest("[data-composer-floating-layer='true']"));
+        if (!insideShell && !insideFloating) {
           setPanel(null);
-          setPickerOpen(null);
+          if (related instanceof Node) {
+            setPickerOpen(null);
+          }
         }
       }}
       onKeyDown={(event) => {
@@ -1630,53 +1728,67 @@ function SessionComposer(props: ConversationComposerProps) {
         }
       }}
     >
-    {session && question ? (
-      <ConversationInteraction data={question.data} disabled={!connected || stopping}
-        onAnswer={(requestId, answers) => rpc("session.answerQuestion", { sessionId: session.id, requestId, answers })}
-        onCancel={() => rpc("session.interrupt", { sessionId: session.id })} />
-    ) : null}
-    {session && metadata.runtimeLimit ? (
-      <div className="conversation-limit" role="status">
-        <span>{t(metadata.runtimeLimit.kind === "context" ? "上下文已满" : metadata.runtimeLimit.willRetry
-          ? "达到用量限制，运行时正在重试" : "达到运行时用量限制")}
-          {resetAt > quotaClock ? ` · ${t("{0} 重置", dateTime(new Date(resetAt).toISOString()))}` : ""}
-        </span>
-        {!runtimeBusy && !metadata.runtimeLimit.willRetry && resetAt <= quotaClock ? (
-          <button type="button" className="ghost-button" disabled={!connected || busy}
-            onClick={() => void transmit(metadata.runtimeLimit?.kind === "context" ? "/compact" : "Continue from where you paused.", "command")}>
-            {t(metadata.runtimeLimit.kind === "context" ? "压缩上下文" : "继续执行")}
-          </button>
-        ) : null}
-      </div>
-    ) : null}
-    {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest} online={connected} /> : null}
-    {draftPatch && !draftPatch.reference && hasStash && hasConversationDraft(draft) ? (
-      <p role="status">{t("请先腾出草稿或暂存位置，再恢复旧消息。")}</p>
-    ) : null}
-    {hasStash ? (
-      <div className="composer-stash-banner" role="region" aria-label={t("已暂存草稿")}>
-        <span className="composer-stash-badge">{t("已暂存草稿")}</span>
-        <span className="composer-stash-preview" title={stashSummary}>{stashSummary}</span>
-        <div className="composer-stash-actions">
-          <button type="button" className="ghost-button" disabled={busy} onClick={() => {
-            const saved = stash.draft;
-            stash.setDraft(draft);
-            setDraft(saved);
-            textarea.current?.focus();
-          }}>{t("取回")}</button>
-          <button type="button" className="ghost-button" disabled={busy} onClick={() => {
-            stash.clearDraft();
-            textarea.current?.focus();
-          }}>{t("清空")}</button>
-        </div>
-      </div>
-    ) : null}
     {standalone ? (
       <TodoConversationStatus {...{ session, events, connected, stopping, recovery, standalone }} submitting={submitting || sending} />
     ) : null}
-    <div
-      className="compose todo-composer"
-      ref={composerBox}
+    <div className="chat-composer-lane pb-2 sm:pb-3">
+      <ComposerSurface.Shell contextRow>
+        <ComposerBanner.Column>
+          {bannerSlot}
+          {session && question ? (
+            <ConversationInteraction data={question.data} disabled={!connected || stopping}
+              onAnswer={(requestId, answers) => rpc("session.answerQuestion", { sessionId: session.id, requestId, answers })}
+              onCancel={() => rpc("session.interrupt", { sessionId: session.id })} />
+          ) : null}
+          {session && metadata.runtimeLimit ? (
+            <ComposerBanner.Attachment>
+              <ComposerBanner.Root variant="warning" density="comfortable" className="conversation-limit border-0" role="status">
+                <span>{t(metadata.runtimeLimit.kind === "context" ? "上下文已满" : metadata.runtimeLimit.willRetry
+                  ? "达到用量限制，运行时正在重试" : "达到运行时用量限制")}
+                  {resetAt > quotaClock ? ` · ${t("{0} 重置", dateTime(new Date(resetAt).toISOString()))}` : ""}
+                </span>
+                {!runtimeBusy && !metadata.runtimeLimit.willRetry && resetAt <= quotaClock ? (
+                  <button type="button" className="ghost-button" disabled={!connected || busy}
+                    onClick={() => void transmit(metadata.runtimeLimit?.kind === "context" ? "/compact" : "Continue from where you paused.", "command")}>
+                    {t(metadata.runtimeLimit.kind === "context" ? "压缩上下文" : "继续执行")}
+                  </button>
+                ) : null}
+              </ComposerBanner.Root>
+            </ComposerBanner.Attachment>
+          ) : null}
+          {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest} online={connected} /> : null}
+          {draftPatch && !draftPatch.reference && hasStash && hasConversationDraft(draft) ? (
+            <ComposerBanner.Attachment>
+              <ComposerBanner.Root variant="info" density="comfortable" role="status">
+                <p className="m-0 text-xs">{t("请先腾出草稿或暂存位置，再恢复旧消息。")}</p>
+              </ComposerBanner.Root>
+            </ComposerBanner.Attachment>
+          ) : null}
+          {hasStash ? (
+            <ComposerBanner.Attachment>
+              <ComposerBanner.Root density="comfortable" className="composer-stash-banner border-0" role="region" aria-label={t("已暂存草稿")}>
+                <span className="composer-stash-badge">{t("已暂存草稿")}</span>
+                <span className="composer-stash-preview" title={stashSummary}>{stashSummary}</span>
+                <div className="composer-stash-actions">
+                  <button type="button" className="ghost-button" disabled={busy} onClick={() => {
+                    const saved = stash.draft;
+                    stash.setDraft(draft);
+                    setDraft(saved);
+                    textarea.current?.focus();
+                  }}>{t("取回")}</button>
+                  <button type="button" className="ghost-button" disabled={busy} onClick={() => {
+                    stash.clearDraft();
+                    textarea.current?.focus();
+                  }}>{t("清空")}</button>
+                </div>
+              </ComposerBanner.Root>
+            </ComposerBanner.Attachment>
+          ) : null}
+        </ComposerBanner.Column>
+        <ComposerSurface.Host>
+          <div
+            className={composerMainSurfaceClassName("compose todo-composer")}
+            ref={composerBox}
       data-dragging-files={draggingFiles || undefined}
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
@@ -1716,14 +1828,17 @@ function SessionComposer(props: ConversationComposerProps) {
           runtimeBusy={runtimeBusy}
           busy={busy}
           connected={connected}
-          agentName={effectiveAgent?.name}
           hasWorkspace={Boolean(allowedWorkspaceId)}
           effectivePermissions={legacyPermissions}
-          activePermissionMode={activePermissionMode}
+          activePermissionMode={activePermissionValue}
           permissionName={permissionName}
+          permissionTitle={effectivePermissionTitle}
+          permissionOptions={permissionOptions}
+          permissionSelectedLabel={effectivePermissionLabel}
+          permissionDisabled={permissionDisabled}
           onSelectTarget={(target) => void handleSelectTarget(target)}
           onSaveWorkspaceDefault={allowedWorkspaceId ? handleSaveWorkspaceDefault : undefined}
-          onSelectPermission={legacyPermissions.length > 1 ? handleSelectPermission : undefined}
+          onSelectPermission={permissionOptions.length > 1 ? handleSelectUnifiedPermission : undefined}
           onClose={closePicker}
         />
       ) : null}
@@ -1795,7 +1910,6 @@ function SessionComposer(props: ConversationComposerProps) {
         editingDisabled={Boolean(panel) || busy}
         previewOpen={previewOpen}
         onPreviewOpenChange={setPreviewOpen}
-        onCycleMode={codex && !busy && connected ? () => void codexSetup.update({ ...settings, planMode: !settings.planMode }) : undefined}
         onPasteFile={(file) => addFiles([file])}
         onFocus={() => { if (pickerOpen) setPickerOpen(null); }}
         onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
@@ -1849,7 +1963,7 @@ function SessionComposer(props: ConversationComposerProps) {
             aria-label={t("添加上下文")} aria-describedby={attachmentHelpId} disabled={busy}
             aria-expanded={panel === "context"} aria-controls={panel === "context" ? commandsId : undefined}
             onClick={(event) => panel === "context" ? closePanel() : openPanel("context", undefined, event.currentTarget)}>
-            <PlusIcon />
+            <PlusIcon className="size-4" aria-hidden="true" />
           </button>
           {effectiveAgent && availableAgents.length > 0 ? (
             <button type="button" className="composer-setting composer-agent-trigger"
@@ -1860,60 +1974,16 @@ function SessionComposer(props: ConversationComposerProps) {
               onClick={(event) => pickerOpen === "agent" ? closePicker() : openPicker("agent", event.currentTarget)}>
               <span className="composer-agent-dot" style={{ background: effectiveAgent.color || "#0a84ff" }} aria-hidden="true" />
               <span title={effectiveAgent.name}>{effectiveAgent.name}</span>
-              <span className="composer-setting-chevron" aria-hidden="true" />
+              <ChevronDownIcon className="size-3 opacity-60 shrink-0" aria-hidden="true" />
             </button>
           ) : null}
-          {canChooseModel ? (
-            <button ref={modelTrigger} type="button" className="composer-setting composer-model-trigger"
-              disabled={busy || !connected}
-              title={offline}
-              data-tooltip={offline ? undefined : t("切换运行时、模型与思考强度")}
-              data-tooltip-detail={offline ? undefined : t("仅应用于此会话 · ⌘⇧M")}
-              onClick={() => pickerOpen === "model" ? closePicker() : openPicker("model")}
-              aria-haspopup="dialog" aria-expanded={pickerOpen === "model"}
-              aria-label={t("模型") + " " + (activeModelName || t("选择模型"))}>
-              <RuntimeIcon runtime={effectiveRuntime} size={14} className="composer-model-trigger-icon" />
-              <span title={activeModelName || t("选择模型")}>{activeModelName || t("选择模型")}</span>
-              {effortName ? <span className="composer-model-effort-pill">{effortName}</span> : null}
-              <span className="composer-setting-chevron" aria-hidden="true" />
-            </button>
-          ) : activeModelName ? (
-            <span className="composer-setting composer-setting-static" title={activeModelName}>
-              <RuntimeIcon runtime={effectiveRuntime} size={14} className="composer-model-trigger-icon" />
-              <span title={activeModelName}>{activeModelName}</span>
-            </span>
-          ) : null}
-          {codex && (selectedModel?.codexFast || selectedFast) ? (
-            <button type="button" className={`composer-setting composer-fast-toggle${selectedFast ? " composer-setting-active" : ""}`}
-              disabled={busy || !connected}
-              aria-pressed={selectedFast}
-              data-tooltip={t("快速模式")}
-              data-tooltip-detail={t(selectedFast ? "点击恢复标准速度" : "下一轮使用快速服务档")}
-              aria-label={t("快速模式")}
-              onClick={() => {
-                if (!session && activeDraftTarget) {
-                  setDraftOverride({ ...activeDraftTarget, fast: !selectedFast });
-                }
-                void codexSetup.update({ ...settings, model: activeModelId, reasoningEffort: selectedEffort, fast: !selectedFast });
-              }}>
-              <BoltIcon />
-              {selectedFast ? <span>{t("快速")}</span> : null}
-            </button>
-          ) : null}
-          {codex ? (
-            <button type="button" className={`composer-setting${settings.planMode ? " composer-setting-active" : ""}`}
-              disabled={busy || !connected}
-              data-tooltip={t("对话模式")} data-tooltip-detail={t("⇧Tab 切换")}
-              onClick={(event) => panel === "modes" ? closePanel() : openPanel("modes", undefined, event.currentTarget)}
-              aria-haspopup="listbox" aria-expanded={panel === "modes"} aria-label={t("对话模式") + " " + modeName}>
-              <span>{modeName}</span>
-              <span className="composer-setting-chevron" aria-hidden="true" />
-            </button>
-          ) : null}
-          {acpMode ? (
-            <button type="button" className="composer-setting" disabled={busy || Boolean(modelDisabled)}
+        </div>
+        <div className="composer-controls-right">
+          {acpMode && !acpPermissionMode ? (
+            <button type="button" className="composer-setting" disabled={busy || Boolean(acpModeDisabled)}
+              data-tooltip={t(acpMode.name)} data-tooltip-detail={acpModeDisabled}
               aria-haspopup="listbox" aria-expanded={panel === "nativeValues" && chosenOption === acpMode}
-              aria-label={acpMode.name}
+              aria-label={t(acpMode.name)}
               onClick={(event) => {
                 if (panel === "nativeValues" && chosenOption === acpMode) closePanel();
                 else {
@@ -1921,8 +1991,8 @@ function SessionComposer(props: ConversationComposerProps) {
                   openPanel("nativeValues", undefined, event.currentTarget);
                 }
               }}>
-              <span>{acpMode.choices.find((choice) => choice.value === selectOptionValue(acpMode.id, acpMode.currentValue))?.name ?? acpMode.name}</span>
-              <span className="composer-setting-chevron" aria-hidden="true" />
+              <span>{t(acpMode.choices.find((choice) => choice.value === selectOptionValue(acpMode.id, acpMode.currentValue))?.name ?? acpMode.name)}</span>
+              <ChevronDownIcon className="size-3 opacity-60 shrink-0" aria-hidden="true" />
             </button>
           ) : null}
           {acp && nativeOptions.some((option) => option !== acpMode) ? (
@@ -1930,17 +2000,41 @@ function SessionComposer(props: ConversationComposerProps) {
               onClick={(event) => panel === "nativeOptions" ? closePanel() : openPanel("nativeOptions", undefined, event.currentTarget)}
               aria-expanded={panel === "nativeOptions"}>
               <span>{t("运行时选项")}</span>
-              <span className="composer-setting-chevron" aria-hidden="true" />
+              <ChevronDownIcon className="size-3 opacity-60 shrink-0" aria-hidden="true" />
             </button>
           ) : null}
-        </div>
-        <div className="composer-controls-right">
+          {canChooseModel ? (
+            <button ref={modelTrigger} type="button" className="composer-setting composer-model-trigger"
+              disabled={submitting || sending || !connected}
+              title={offline}
+              data-tooltip={offline ? undefined : t("切换模型、思考强度与速度")}
+              data-tooltip-detail={offline ? undefined : t("仅应用于此会话 · ⌘⇧M")}
+              onClick={() => pickerOpen === "model" ? closePicker() : openPicker("model")}
+              aria-haspopup="dialog" aria-expanded={pickerOpen === "model"}
+              aria-label={t("模型") + " " + (activeModelName || t("选择模型"))}>
+              <RuntimeIcon runtime={effectiveRuntime} size={15} className="composer-model-trigger-icon" />
+              <span className="composer-model-trigger-name" title={activeModelName || t("选择模型")}>
+                {activeModelName || t("选择模型")}
+              </span>
+              {effortName || (codex && selectedFast) ? (
+                <span className="composer-model-trigger-traits">
+                  {effortName ? <span>{effortName}</span> : null}
+                  {codex && selectedFast ? <FastBolt filled /> : null}
+                </span>
+              ) : null}
+            </button>
+          ) : activeModelName ? (
+            <span className="composer-setting composer-setting-static" title={activeModelName}>
+              <RuntimeIcon runtime={effectiveRuntime} size={15} className="composer-model-trigger-icon" />
+              <span className="composer-model-trigger-name" title={activeModelName}>{activeModelName}</span>
+            </span>
+          ) : null}
           {typed ? (
             <button type="button" className={`composer-icon-button composer-action-small${previewOpen ? " is-active" : ""}`}
               aria-pressed={previewOpen} data-tooltip={t("Markdown 预览")} aria-label={t("Markdown 预览")}
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => setPreviewOpen((current) => !current)}>
-              <PreviewIcon />
+              <EyeIcon className="size-3.5" aria-hidden="true" />
             </button>
           ) : null}
           {hasDraft && stash.ready ? (
@@ -1953,10 +2047,10 @@ function SessionComposer(props: ConversationComposerProps) {
                 toast(t("草稿已暂存"), "success");
                 textarea.current?.focus();
               }}>
-              <StashIcon />
+              <ArchiveIcon className="size-3.5" aria-hidden="true" />
             </button>
           ) : null}
-          {(!standalone && providerName) || contextPct !== undefined || usedTokens !== undefined ? (
+          {contextPct !== undefined || usedTokens !== undefined ? (
             <button type="button" className="composer-setting composer-context-meter" data-tone={contextTone}
               aria-expanded={panel === "status"}
               data-tooltip={contextText
@@ -1982,7 +2076,7 @@ function SessionComposer(props: ConversationComposerProps) {
                 if (panel === "commands") setPanel(null);
                 else openPanel("commands", undefined, event.currentTarget);
               }}>
-              <DotsIcon />
+              <MoreHorizontalIcon className="size-3.5" aria-hidden="true" />
             </button>
           ) : null}
           <div className="composer-send-actions">
@@ -1991,10 +2085,10 @@ function SessionComposer(props: ConversationComposerProps) {
                 data-tooltip={t("追加到当前回合")} data-tooltip-detail="⌘↵">{t("追加")}</button>
             ) : null}
             {session && runtimeBusy ? (
-              <button type="button" className={hasDraft ? "ghost-button todo-stop composer-stop" : "send-button todo-stop composer-stop"}
+              <button type="button" className="composer-stop"
                 data-tooltip={t("停止执行")} aria-label={t("停止执行")}
                 disabled={stopping || !connected} onClick={() => onStop(session)}>
-                <span aria-hidden="true" />
+                <SquareIcon className="size-3 fill-current" aria-hidden="true" />
               </button>
             ) : null}
             {showTodoStart ? (
@@ -2006,7 +2100,7 @@ function SessionComposer(props: ConversationComposerProps) {
             ) : !runtimeBusy || hasDraft ? (
               <button type="button" className="send-button" title={sendLabel} aria-label={sendLabel}
                 disabled={!canSend} onClick={() => send()}>
-                <SendArrowIcon />
+                <ArrowUpIcon className="size-4 stroke-[2.2]" aria-hidden="true" />
               </button>
             ) : null}
           </div>
@@ -2020,60 +2114,60 @@ function SessionComposer(props: ConversationComposerProps) {
             addReference({ kind: "path", path, sessionId: session.id });
           }} />
       ) : null}
-    </div>
-    <div className="composer-footer-bar">
-      <div className="composer-footer-left">
-        {standalone ? contextControl : null}
-        {canOpenWorkspaceDir && !(standalone && contextControl) ? (
-          <button type="button" className="composer-footer-pill"
-            data-tooltip={t("在 Finder 中打开目录")} data-tooltip-detail={footerWorkspacePath}
-            onClick={openWorkspaceDir}>
-            <FolderIcon />
-            <span>{footerWorkspaceLabel}</span>
-          </button>
-        ) : standalone && contextControl ? null : (
-          <span className="composer-footer-pill is-static" title={footerWorkspacePath ?? footerWorkspaceLabel}>
-            <FolderIcon />
-            <span>{footerWorkspaceLabel}</span>
-          </span>
-        )}
-        {session?.branch ? (
-          <button type="button" className="composer-footer-pill"
-            disabled={!onOpenChanges}
-            data-tooltip={onOpenChanges ? t("查看代码变更") : session.branch}
-            onClick={() => onOpenChanges?.()}>
-            <BranchIcon />
-            <span>{session.branch}</span>
-          </button>
-        ) : null}
-        {showPermissions ? (
-          <button type="button" className="composer-footer-pill composer-footer-permission"
-            data-mode={standalone ? activePreset : activePermissionMode}
-            disabled={busy || (Boolean(session) && runtimeBusy) || !connected}
-            title={session && runtimeBusy ? waitForTurn : undefined}
-            data-tooltip={!(session && runtimeBusy) ? permissionTitle : undefined}
-            data-tooltip-detail={!(session && runtimeBusy) ? t("点击切换此会话审批策略") : undefined}
-            aria-label={[permissionTitle, selectedPermissionName !== permissionTitle && selectedPermissionName].filter(Boolean).join(" ")}
-            aria-haspopup="listbox" aria-expanded={panel === "permissions"}
-            onClick={(event) => panel === "permissions" ? closePanel() : openPanel("permissions", undefined, event.currentTarget)}>
-            <ShieldIcon />
-            <span>{selectedPermissionName}</span>
-            <span className="composer-setting-chevron" aria-hidden="true" />
-          </button>
-        ) : null}
-      </div>
-      {!standalone ? (
-        <div className="composer-footer-right">
-          <TodoConversationStatus {...{ session, events, connected, stopping, recovery }} submitting={submitting || sending} />
-          <button type="button" className="composer-footer-pill composer-footer-search"
-            data-tooltip={t("搜索对话与消息")} data-tooltip-detail="⌘K"
-            aria-label={t("搜索对话与消息")}
-            onClick={() => window.dispatchEvent(new Event("agenta:open-search"))}>
-            <SearchIcon />
-            <span>⌘K</span>
-          </button>
         </div>
-      ) : null}
+        </ComposerSurface.Host>
+        <ComposerSurface.ContextStrip className="composer-footer-bar">
+          <div className="composer-footer-left">
+            {standalone ? contextControl : null}
+            {canOpenWorkspaceDir && !(standalone && contextControl) ? (
+              <button type="button" className="composer-footer-pill"
+                data-tooltip={t("在 Finder 中打开目录")} data-tooltip-detail={footerWorkspacePath}
+                onClick={openWorkspaceDir}>
+                <FolderIcon className="size-3" aria-hidden="true" />
+                <span>{footerWorkspaceLabel}</span>
+              </button>
+            ) : standalone && contextControl ? null : (
+              <span className="composer-footer-pill is-static" title={footerWorkspacePath ?? footerWorkspaceLabel}>
+                <FolderIcon className="size-3" aria-hidden="true" />
+                <span>{footerWorkspaceLabel}</span>
+              </span>
+            )}
+            {session?.branch ? (
+              <button type="button" className="composer-footer-pill"
+                disabled={!onOpenChanges}
+                data-tooltip={onOpenChanges ? t("查看代码变更") : session.branch}
+                onClick={() => onOpenChanges?.()}>
+                <GitBranchIcon className="size-3" aria-hidden="true" />
+                <span>{session.branch}</span>
+              </button>
+            ) : null}
+            {permissionOptions.length > 1 ? (
+              <ComposerPermissionsMenu
+                variant="context"
+                title={effectivePermissionTitle}
+                value={activePermissionValue}
+                selectedLabel={effectivePermissionLabel}
+                options={permissionOptions}
+                disabled={permissionDisabled}
+                disabledTitle={permissionDisabledTitle}
+                onChange={handleSelectUnifiedPermission}
+              />
+            ) : null}
+          </div>
+          {!standalone ? (
+            <div className="composer-footer-right">
+              <TodoConversationStatus {...{ session, events, connected, stopping, recovery }} submitting={submitting || sending} />
+              <button type="button" className="composer-footer-pill composer-footer-search"
+                data-tooltip={t("搜索对话与消息")} data-tooltip-detail="⌘K"
+                aria-label={t("搜索对话与消息")}
+                onClick={() => window.dispatchEvent(new Event("agenta:open-search"))}>
+                <SearchIcon className="size-3" aria-hidden="true" />
+                <span>⌘K</span>
+              </button>
+            </div>
+          ) : null}
+        </ComposerSurface.ContextStrip>
+      </ComposerSurface.Shell>
     </div>
     {draftPreviewImage ? (
       <DraftImageLightbox file={draftPreviewImage} onClose={() => setDraftPreviewImage(undefined)} />
@@ -2204,26 +2298,15 @@ function PendingConversationApproval({ session, pending, busy, onApprove }: Conv
   }
 
   return (
-    <div className="approval-card">
-      <h3>⚠ {pending.title}</h3>
-      <div className="todo-approval-detail">
-        <p>{pending.detail}</p>
-        {pending.command ? <code>{pending.command}</code> : null}
-      </div>
-      <div className="approval-actions">
-        {pending.options.map((option) => (
-          <button key={option.id} type="button" disabled={disabled}
-            className={option.tone === "primary" ? "primary" : option.tone === "danger" ? "danger" : ""}
-            onClick={() => void decide(option.id)}>
-            {option.label}
-          </button>
-        ))}
-        {submitting || submitted || connection !== "online" ? (
-          <span className="dim" role="status">{t(submitted ? "决定已发送，等待运行时确认" : submitting ? "发送中" : "连接恢复后可用")}</span>
-        ) : null}
-        {failed ? <span role="alert">{t("无法提交审批决定，请重试。")}</span> : null}
-      </div>
-    </div>
+    <ApprovalBanner
+      pending={pending}
+      disabled={Boolean(disabled)}
+      submitting={submitting}
+      submitted={submitted}
+      failed={failed}
+      online={connection === "online"}
+      onDecide={(decision) => void decide(decision)}
+    />
   );
 }
 
@@ -2277,7 +2360,7 @@ export function TodoConversationControls({
             data-tooltip={current ? `${agentName(current)} · ${t("{0} 段会话", sessions.length)}` : t("切换会话 · {0} 段", sessions.length)}>
             <span>{current ? agentName(current) : t("会话")}</span>
             <span className="todo-session-count" aria-hidden="true">{sessions.length}</span>
-            <span className="composer-setting-chevron" aria-hidden="true" />
+            <ChevronDownIcon className="size-3 opacity-60 shrink-0" aria-hidden="true" />
           </button>
           <div ref={sessionsMenu} id={sessionsId} popover="auto" role="group" aria-label={t("Todo 会话列表")}
             className="choice-popover todo-conversation-popover todo-session-list">
@@ -2315,12 +2398,14 @@ export function TodoConversation({
   events,
   pendingApprovalId,
   emptyTitle,
+  emptyContent,
   ...actions
 }: {
   session: Session | undefined;
   events: SessionEvent[] | undefined;
   pendingApprovalId: string | undefined;
   emptyTitle: string;
+  emptyContent?: ReactNode;
 } & Pick<SessionConversationProps, "onEditMessage" | "onForkMessage" | "onQuote" | "targetSeq" | "targetRequest" | "pendingSendAt" | "workProgressEnabled">) {
   const conversationEvents = useMemo(() => {
     if (!pendingApprovalId) return events;
@@ -2331,7 +2416,7 @@ export function TodoConversation({
     );
   }, [events, pendingApprovalId]);
   if (!session) {
-    return (
+    return emptyContent ? <>{emptyContent}</> : (
       <div className="todo-empty-conversation"><h2>{emptyTitle}</h2></div>
     );
   }

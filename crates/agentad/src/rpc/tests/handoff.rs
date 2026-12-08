@@ -249,9 +249,25 @@ async fn question_survives_restart_and_answer_transaction_delivers_once_to_origi
             })
             .count()
     };
+    let origin_events = state.store.list_events(&origin.id, None).await.unwrap();
+    assert_eq!(count(origin_events.clone()), 1);
+    let answer_event = origin_events
+        .iter()
+        .find(|event| {
+            event.kind == SessionEventKind::UserMessage
+                && event
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Use release 7"))
+        })
+        .unwrap();
     assert_eq!(
-        count(state.store.list_events(&origin.id, None).await.unwrap()),
-        1
+        answer_event.data.as_ref().unwrap()["questionAnswer"],
+        json!({
+            "actionId": question.id,
+            "question": "Which release should we use?",
+            "answer": "Use release 7",
+        })
     );
     assert_eq!(
         count(state.store.list_events(&other.id, None).await.unwrap()),

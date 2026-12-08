@@ -22,7 +22,10 @@ function installFixture() {
   const reviewTodo = todo("review", "Review fixture", "needs_me");
   const editable = todo("edit", "Editable fixture", "ready");
   editable.prerequisiteIds = ["missing"];
-  editable.dueAt = "2026-12-07T12:34:00Z";
+  const futureDueAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+  futureDueAt.setUTCHours(12, 34, 0, 0);
+  const editableDueAt = futureDueAt.toISOString();
+  editable.dueAt = editableDueAt;
   editable.groupId = "engineering";
   editable.assigneeAgentId = "default-agent";
   editable.doneWhenRevision = "edit-v1";
@@ -111,6 +114,7 @@ function installFixture() {
     timezone: "UTC", cadence: "once", firstRunAt: scheduledAt, nextRunAt: scheduledAt, enabled: true,
     createdAt: at, updatedAt: at,
   };
+  const extraEvents = new Map();
   const snapshot = {
     settings: { onboarded: true, theme: "dark", inputCommands: [] },
     agents: [
@@ -135,7 +139,7 @@ function installFixture() {
   const fixture = {
     calls: [], error: "", editError: "", historyError: "History read unavailable",
     inspectError: "", backgroundError: "", confirm: false, confirmations: [], clipboard: "",
-    clipboardBlocked: false, scheduledAt,
+    clipboardBlocked: false, scheduledAt, editableDueAt,
   };
   window.confirm = (message) => {
     fixture.confirmations.push(message);
@@ -165,6 +169,10 @@ function installFixture() {
         Object.assign(running, { status: "interrupted", updatedAt: "2026-12-04T09:00:00Z" });
         this.onmessage?.({ data: JSON.stringify({ type: "sessionUpserted", session: running }) });
       };
+      fixture.resumeDsh = () => {
+        Object.assign(running, { status: "running", updatedAt: new Date().toISOString() });
+        this.onmessage?.({ data: JSON.stringify({ type: "sessionUpserted", session: { ...running } }) });
+      };
       queueMicrotask(() => {
         if (this.readyState !== 0) return;
         this.readyState = 1;
@@ -177,6 +185,24 @@ function installFixture() {
     send(message) {
       const { id, method, params } = JSON.parse(message);
       const emit = (value) => this.onmessage?.({ data: JSON.stringify(value) });
+      fixture.pushEvent = (event) => {
+        if (event.type === "pendingActionUpserted" && event.action) {
+          const idx = snapshot.pendingActions.findIndex((a) => a.id === event.action.id);
+          if (idx >= 0) snapshot.pendingActions[idx] = event.action;
+          else snapshot.pendingActions.push(event.action);
+        }
+        if (event.type === "sessionUpserted" && event.session) {
+          const idx = snapshot.sessions.findIndex((s) => s.id === event.session.id);
+          if (idx >= 0) snapshot.sessions[idx] = event.session;
+          else snapshot.sessions.push(event.session);
+        }
+        if (event.type === "todoUpserted" && event.todo) {
+          const idx = snapshot.todos.findIndex((t) => t.id === event.todo.id);
+          if (idx >= 0) snapshot.todos[idx] = event.todo;
+          else snapshot.todos.push(event.todo);
+        }
+        emit(event);
+      };
       const reply = (result) => emit({ jsonrpc: "2.0", id, result });
       const fail = (message) => emit({ jsonrpc: "2.0", id, error: { message } });
       fixture.calls.push({ method, params });
@@ -184,6 +210,9 @@ function installFixture() {
         case "app.bootstrap": return reply(snapshot);
         case "delivery.due": return reply([]);
         case "approval.listForTodo":
+          if (params.todoId === "qa-todo-e2e") {
+            return reply(snapshot.pendingActions.filter((entry) => entry.todoId === params.todoId));
+          }
           if (params.todoId !== reviewTodo.id) return reply([]);
           if (fixture.historyError) {
             const message = fixture.historyError;
@@ -237,12 +266,53 @@ function installFixture() {
         case "session.queue": return reply({ messages: [], sendingId: null, paused: false, error: null });
         case "session.events": {
           const session = snapshot.sessions.find((entry) => entry.id === params.sessionId);
-          return reply({ session, events: [{
-            id: session.id, sessionId: session.id, seq: 1, kind: "assistant_message",
-            text: session.title, createdAt: at, data: null,
-          }] });
+          return reply({ session, events: [
+            {
+              id: session.id, sessionId: session.id, seq: 1, kind: "assistant_message",
+              text: session.title, createdAt: at, data: null,
+            },
+            ...(extraEvents.get(session.id) ?? []),
+          ] });
         }
         case "approval.resolve":
+          if (params.decision === "answer") {
+            const target = snapshot.pendingActions.find((entry) => entry.id === params.id);
+            if (!target) return fail("问题不存在");
+            const now = new Date().toISOString();
+            target.status = "approved";
+            target.result = params.feedback;
+            target.resolvedAt = now;
+            const todoEntry = snapshot.todos.find((entry) => entry.id === target.todoId);
+            if (todoEntry) {
+              todoEntry.status = "in_progress";
+              todoEntry.needsMeReason = null;
+              todoEntry.updatedAt = now;
+              emit({ type: "todoUpserted", todo: { ...todoEntry } });
+            }
+            emit({ type: "pendingActionUpserted", action: { ...target } });
+            if (target.sessionId) {
+              const list = extraEvents.get(target.sessionId) ?? [];
+              const answerEvent = {
+                id: `qa-${target.id}`,
+                sessionId: target.sessionId,
+                seq: list.length + 2,
+                kind: "user_message",
+                text: `用户已回答你在这段会话提出的问题（${target.id}）。\n\n问题\n${target.detail}\n\n答复\n${params.feedback}`,
+                createdAt: now,
+                data: {
+                  questionAnswer: {
+                    actionId: target.id,
+                    question: target.detail,
+                    answer: params.feedback,
+                  },
+                },
+              };
+              list.push(answerEvent);
+              extraEvents.set(target.sessionId, list);
+              emit({ type: "sessionEvent", event: answerEvent });
+            }
+            return reply({ ...target });
+          }
           if (params.id === childSubmission.id && params.decision === "approve") {
             const child = childTodos.find(({ id }) => id === childSubmission.todoId);
             child.status = "done";
@@ -280,6 +350,57 @@ function installFixture() {
           routine.updatedAt = new Date().toISOString();
           emit({ type: "routineUpserted", routine });
           return reply(routine);
+        case "session.create": {
+          const created = {
+            id: "created-todo-session",
+            todoId: params.todoId,
+            title: params.initialPrompt || "新会话",
+            status: "waiting_input",
+            runtime: "fake",
+            model: "fake-smart",
+            effort: "medium",
+            createdAt: "2026-12-04T10:00:00Z",
+            updatedAt: "2026-12-04T10:00:00Z",
+            unread: false,
+            eventCount: 1,
+            defaultApprovalReviewer: "user",
+          };
+          snapshot.sessions.push(created);
+          emit({ type: "sessionUpserted", session: created });
+          return reply(created);
+        }
+        case "session.rename": {
+          const target = snapshot.sessions.find((entry) => entry.id === params.sessionId);
+          if (!target) return fail("会话不存在");
+          target.title = params.title.trim();
+          target.updatedAt = new Date().toISOString();
+          emit({ type: "sessionUpserted", session: { ...target } });
+          return reply({ ...target });
+        }
+        case "session.archive": {
+          const target = snapshot.sessions.find((entry) => entry.id === params.sessionId);
+          if (!target) return fail("会话不存在");
+          target.status = "archived";
+          target.updatedAt = new Date().toISOString();
+          emit({ type: "sessionUpserted", session: { ...target } });
+          return reply({ ...target });
+        }
+        case "session.restore": {
+          const target = snapshot.sessions.find((entry) => entry.id === params.sessionId);
+          if (!target) return fail("会话不存在");
+          target.status = "waiting_input";
+          target.updatedAt = new Date().toISOString();
+          emit({ type: "sessionUpserted", session: { ...target } });
+          return reply({ ...target });
+        }
+        case "session.delete": {
+          const index = snapshot.sessions.findIndex((entry) => entry.id === params.sessionId);
+          if (index < 0) return fail("会话不存在");
+          snapshot.sessions.splice(index, 1);
+          emit({ type: "bootstrap", bootstrap: snapshot });
+          return reply({ ok: true });
+        }
+        case "session.artifacts": return reply([]);
         default: return fail("Unexpected fixture RPC " + method);
       }
     }
@@ -398,7 +519,8 @@ async function run() {
     await click(".todo-row", "Editable fixture");
     // TASK-006, TASK-007: show the local deadline including time and default to the Todo overview.
     await shows(".todo-detail-nav [aria-pressed=true]", "概览");
-    const deadline = new Date("2026-12-07T12:34:00Z").toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+    const editableDueAt = await page(() => window.todoDetailFixture.editableDueAt);
+    const deadline = new Date(editableDueAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
     await shows(".todo-detail-due", deadline);
     await click(".todo-detail-edit", "编辑");
 
@@ -613,7 +735,381 @@ async function run() {
     ]);
     assert.equal(calls.some(({ method }) => method === "session.create" || method === "session.send"), false);
     assert.deepEqual(errors, []);
-    console.log("PASS: TASK-001–017 and existing Todo handoff, review, archive, follow-up, and delegation flows");
+
+    // Multi-session side-by-side tabs + new draft tab + in-place promotion
+    await click(".todo-row", "DSH review");
+    await tab("对话");
+    const sessionTabsSelector = ".conversation-navigator-tabs .conversation-reader-tab";
+    await until((selector) => {
+      const labels = [...document.querySelectorAll(selector)].map((el) => el.textContent);
+      return labels.some((t) => t.includes("Older session")) && labels.some((t) => t.includes("DSH review transcript"));
+    }, sessionTabsSelector);
+    await click(".todo-new-session", "新会话");
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-tab-kind="draft"][data-active]')));
+    await setField(".todo-session-body textarea", "Parallel draft note");
+    await click(`${sessionTabsSelector} button`, "Older session");
+    await shows(".transcript-rows", "Older session");
+    await click('.conversation-reader-tab[data-tab-kind="draft"] button', "新会话");
+    await fieldHas(".todo-session-body textarea", "Parallel draft note");
+    await click(".todo-composer .send-button", "");
+    await until(() => window.todoDetailFixture.calls.some((c) => c.method === "session.create"));
+    await until(() =>
+      !document.querySelector('.conversation-reader-tab[data-tab-kind="draft"]') &&
+      [...document.querySelectorAll('.conversation-reader-tab')].some((el) => el.textContent.includes("Parallel draft note")),
+    );
+
+    // Unified Todo multi-session UX: live running spinner on active/inactive tabs,
+    // no top-right "..." button, double-click inline rename, tab right-click menu,
+    // and unified "会话与产物" active/archived actions.
+    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="会话更多操作"]'))), false);
+    await page(() => window.todoDetailFixture.resumeDsh());
+    await until(() =>
+      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-session-state="running"] .running-spinner')),
+    );
+    await click(`${sessionTabsSelector} button`, "DSH review transcript");
+    await until(() =>
+      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active][data-session-state="running"] .running-spinner')),
+    );
+
+    await page((selector) => {
+      const btn = [...document.querySelectorAll(`${selector} button`)].find((el) =>
+        el.textContent.includes("Older session"),
+      );
+      btn.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    }, sessionTabsSelector);
+    await until(() => Boolean(document.querySelector(".conversation-tab-rename-input")));
+    await setField(".conversation-tab-rename-input", "排查根因");
+    await page(() => {
+      const input = document.querySelector(".conversation-tab-rename-input");
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await until((selector) =>
+      [...document.querySelectorAll(`${selector} button`)].some((el) => el.textContent.includes("排查根因")),
+      sessionTabsSelector,
+    );
+
+    await page((selector) => {
+      const tabNode = [...document.querySelectorAll(selector)].find((el) =>
+        el.textContent.includes("排查根因"),
+      );
+      tabNode.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+    }, sessionTabsSelector);
+    await until(() => Boolean(document.querySelector('.conversation-tab-context-menu:popover-open [role="menuitem"]')));
+    assert.deepEqual(
+      await page(() =>
+        [...document.querySelectorAll('.conversation-tab-context-menu:popover-open [role="menuitem"]')]
+          .map((el) => el.textContent),
+      ),
+      ["重命名", "复制会话 ID", "归档会话", "删除会话…"],
+    );
+    await click('.conversation-tab-context-menu:popover-open [role="menuitem"]', "归档会话");
+    await until((selector) =>
+      ![...document.querySelectorAll(`${selector} button`)].some((el) => el.textContent.includes("排查根因")),
+      sessionTabsSelector,
+    );
+
+    await click(".conversation-navigator-trigger", "会话与产物");
+    await until(() => Boolean(document.querySelector(".conversation-navigator:popover-open")));
+    await until(() =>
+      Boolean(document.querySelector('.conversation-navigator:popover-open [data-session-id="session-running"][data-session-state="running"] .running-spinner')),
+    );
+    await shows(".conversation-navigator:popover-open .conversation-nav-archived", "排查根因");
+    await click('.conversation-navigator:popover-open [data-session-id="older-running"] button[aria-label="恢复会话"]', "");
+    await until((selector) =>
+      [...document.querySelectorAll(`${selector} button`)].some((el) => el.textContent.includes("排查根因")),
+      sessionTabsSelector,
+    );
+
+    await page(() => { window.todoDetailFixture.confirm = true; });
+    await click(".conversation-navigator-trigger", "会话与产物");
+    await until(() => Boolean(document.querySelector('.conversation-navigator:popover-open [data-session-id="older-running"]')));
+    await click('.conversation-navigator:popover-open [data-session-id="older-running"] button[aria-label="删除会话"]', "");
+    await until((selector) =>
+      ![...document.querySelectorAll(`${selector} button`)].some((el) => el.textContent.includes("排查根因")),
+      sessionTabsSelector,
+    );
+    assert.deepEqual(
+      await page(() =>
+        window.todoDetailFixture.calls
+          .filter((entry) => ["session.rename", "session.archive", "session.restore", "session.delete"].includes(entry.method))
+          .map((entry) => ({ method: entry.method, sessionId: entry.params.sessionId })),
+      ),
+      [
+        { method: "session.rename", sessionId: "older-running" },
+        { method: "session.archive", sessionId: "older-running" },
+        { method: "session.restore", sessionId: "older-running" },
+        { method: "session.delete", sessionId: "older-running" },
+      ],
+    );
+
+    // Chief-of-Staff delivery pre-review evidence rendering (running -> passed).
+    await page(() => {
+      const now = "2026-12-04T10:30:00Z";
+      window.todoDetailFixture.pushEvent({
+        type: "todoUpserted",
+        todo: {
+          id: "chief-review-e2e",
+          title: "Chief Review E2E",
+          description: "Verify chief review banner and checklist",
+          doneWhen: "All checks green",
+          doneWhenRevision: "cr-v1",
+          status: "in_progress",
+          priority: "medium",
+          quadrant: "urgent_important",
+          dueAt: null,
+          plannedStartAt: null,
+          prerequisiteIds: [],
+          groupId: null,
+          assigneeAgentId: null,
+          tags: [],
+          workspaceIds: [],
+          temporaryWorkspace: true,
+          source: null,
+          parentId: null,
+          pullRequests: [],
+          needsMeReason: null,
+          progress: 90,
+          plan: [],
+          createdAt: now,
+          updatedAt: now,
+          completedAt: null,
+        },
+      });
+      window.todoDetailFixture.pushEvent({
+        type: "pendingActionUpserted",
+        action: {
+          id: "chief-action-e2e",
+          sessionId: "older-running",
+          todoId: "chief-review-e2e",
+          title: "Deliver final build",
+          detail: "Ran tests and verified artifacts",
+          action: { kind: "todoComplete" },
+          completionSnapshot: {
+            doneWhen: "All checks green",
+            doneWhenRevision: "cr-v1",
+            workspaceId: null,
+            branch: null,
+            turnId: null,
+            pullRequests: [],
+          },
+          chiefReview: {
+            status: "running",
+            agentId: "default-agent",
+            agentName: "助手",
+            round: 1,
+            maxRounds: 2,
+            summary: "",
+            checks: [],
+            updatedAt: now,
+          },
+          status: "pending",
+          autoAuthorized: false,
+          result: null,
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+    });
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Chief Review E2E");
+    await tab("概览");
+    await shows("#todo-action-chief-action-e2e", "总管初审中");
+    await page(() => {
+      const now = "2026-12-04T10:31:00Z";
+      window.todoDetailFixture.pushEvent({
+        type: "todoUpserted",
+        todo: {
+          id: "chief-review-e2e",
+          title: "Chief Review E2E",
+          description: "Verify chief review banner and checklist",
+          doneWhen: "All checks green",
+          doneWhenRevision: "cr-v1",
+          status: "needs_me",
+          needsMeReason: "等待批准：Deliver final build",
+          priority: "medium",
+          quadrant: "urgent_important",
+          dueAt: null,
+          plannedStartAt: null,
+          prerequisiteIds: [],
+          groupId: null,
+          assigneeAgentId: null,
+          tags: [],
+          workspaceIds: [],
+          temporaryWorkspace: true,
+          source: null,
+          parentId: null,
+          pullRequests: [],
+          progress: 90,
+          plan: [],
+          createdAt: "2026-12-04T10:30:00Z",
+          updatedAt: now,
+          completedAt: null,
+        },
+      });
+      window.todoDetailFixture.pushEvent({
+        type: "pendingActionUpserted",
+        action: {
+          id: "chief-action-e2e",
+          sessionId: "older-running",
+          todoId: "chief-review-e2e",
+          title: "Deliver final build",
+          detail: "Ran tests and verified artifacts",
+          action: { kind: "todoComplete" },
+          completionSnapshot: {
+            doneWhen: "All checks green",
+            doneWhenRevision: "cr-v1",
+            workspaceId: null,
+            branch: null,
+            turnId: null,
+            pullRequests: [],
+          },
+          chiefReview: {
+            status: "passed",
+            agentId: "default-agent",
+            agentName: "助手",
+            round: 1,
+            maxRounds: 2,
+            summary: "所有检查项均通过",
+            checks: [{ criterion: "单测全绿", passed: true, note: "45/45 passed" }],
+            updatedAt: now,
+          },
+          status: "pending",
+          autoAuthorized: false,
+          result: null,
+          createdAt: "2026-12-04T10:30:00Z",
+          resolvedAt: null,
+        },
+      });
+    });
+    await shows("#todo-action-chief-action-e2e", "总管初审通过");
+    await shows("#todo-action-chief-action-e2e", "所有检查项均通过");
+    await shows("#todo-action-chief-action-e2e", "单测全绿");
+
+    // Inline askUser flow + clean Q&A card + overview CSS fixes.
+    await page(() => {
+      const now = "2026-12-04T11:00:00Z";
+      window.todoDetailFixture.pushEvent({
+        type: "todoUpserted",
+        todo: {
+          id: "qa-todo-e2e",
+          title: "Inline QA & Overview E2E",
+          description: "Verify inline question card, Q&A answer card, and overview CSS",
+          doneWhen: "All green",
+          doneWhenRevision: "qa-v1",
+          status: "needs_me",
+          needsMeReason: "等待回答：qa-action-e2e",
+          priority: "medium",
+          quadrant: "urgent_important",
+          dueAt: null,
+          plannedStartAt: null,
+          prerequisiteIds: [],
+          groupId: null,
+          assigneeAgentId: null,
+          tags: [],
+          workspaceIds: [],
+          temporaryWorkspace: true,
+          source: null,
+          parentId: null,
+          pullRequests: [],
+          progress: 100,
+          progressReport: {
+            percent: 100,
+            summary: "第一行摘要\n第二行详情",
+            agentId: "default-agent",
+            sessionId: "qa-session-1",
+            reportedAt: now,
+          },
+          plan: [],
+          createdAt: now,
+          updatedAt: now,
+          completedAt: null,
+        },
+      });
+      window.todoDetailFixture.pushEvent({
+        type: "sessionUpserted",
+        session: {
+          id: "qa-session-1",
+          todoId: "qa-todo-e2e",
+          title: "排查首轮日志",
+          status: "waiting_input",
+          runtime: "fake",
+          model: "fake-smart",
+          effort: "medium",
+          createdAt: "2026-12-04T10:55:00Z",
+          updatedAt: now,
+          unread: false,
+          eventCount: 1,
+          defaultApprovalReviewer: "user",
+        },
+      });
+      window.todoDetailFixture.pushEvent({
+        type: "sessionUpserted",
+        session: {
+          id: "qa-session-2",
+          todoId: "qa-todo-e2e",
+          title: "补充实时采样",
+          status: "waiting_input",
+          runtime: "fake",
+          model: "fake-smart",
+          effort: "medium",
+          createdAt: now,
+          updatedAt: now,
+          unread: false,
+          eventCount: 1,
+          defaultApprovalReviewer: "user",
+        },
+      });
+      window.todoDetailFixture.pushEvent({
+        type: "pendingActionUpserted",
+        action: {
+          id: "qa-action-e2e",
+          sessionId: "qa-session-2",
+          todoId: "qa-todo-e2e",
+          title: "Agent 提问",
+          detail: "是否继续按实时 trace 抓取？",
+          action: { kind: "askUser" },
+          status: "pending",
+          autoAuthorized: false,
+          result: null,
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+    });
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Inline QA & Overview E2E");
+    await shows("#todo-action-qa-action-e2e", "来源会话 · 补充实时采样");
+    await shows(".todo-overview-content", "第一行摘要\n第二行详情");
+    assert.deepEqual(
+      await page(() => {
+        const summary = document.querySelector(".todo-reported-progress-summary");
+        const card = document.querySelector("#todo-action-qa-action-e2e");
+        return {
+          whiteSpace: summary ? getComputedStyle(summary).whiteSpace : "",
+          hasBorder: card ? getComputedStyle(card).borderTopWidth !== "0px" : false,
+        };
+      }),
+      { whiteSpace: "nowrap", hasBorder: true },
+    );
+
+    await click("#todo-action-qa-action-e2e button", "去会话中回答");
+    await until(() =>
+      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="qa-session-2"][data-session-state="waiting_question"] .conversation-tab-attention-dot')),
+    );
+    await shows(".pending-question-banner", "是否继续按实时 trace 抓取？");
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-sessions-pending-banner"))), false);
+    await setField(".pending-question-input", "先捞取最近 10 分钟 trace");
+    await click(".pending-question-banner button", "回答并继续");
+    await until(() => !document.querySelector(".pending-question-banner"));
+    await shows(".qa-answer-card .qa-question-label", "回答了提问");
+    await shows(".qa-answer-card .qa-answer-body", "先捞取最近 10 分钟 trace");
+    assert.equal(
+      await page(() => document.body.innerText.includes("用户已回答你在这段会话提出的问题")),
+      false,
+    );
+
+    assert.deepEqual(errors, []);
+    console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");
   } finally {
     window.destroy();
   }

@@ -4,6 +4,8 @@ import type {
   Agent,
   ApprovalReviewer,
   Effort,
+  Group,
+  PendingAction,
   Priority,
   Quadrant,
   RuntimeKind,
@@ -35,7 +37,7 @@ export const sessionStatusLabel: Record<SessionStatus, string> = {
 
 export const approvalReviewerLabel: Record<ApprovalReviewer, string> = {
   user: "我来审批",
-  auto_review: "Codex 自动审查",
+  auto_review: "Codex 自动放行命令",
 };
 
 export const runtimeLabel: Record<RuntimeKind, string> = {
@@ -148,4 +150,62 @@ export function dateTime(value: string, timeZone?: string): string {
 export function truncate(value: string, length: number): string {
   if (value.length <= length) return value;
   return `${value.slice(0, length)}…`;
+}
+
+export function groupIsWorkspaceRestricted(group?: Group | null): boolean {
+  return Boolean(group && (group.restrictWorkspaces || group.allowedWorkspaceIds.length > 0));
+}
+
+export function groupAllowsWorkspace(group: Group | null | undefined, workspaceId: string): boolean {
+  return !group || !groupIsWorkspaceRestricted(group) || group.allowedWorkspaceIds.includes(workspaceId);
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+};
+
+export function formatEffortLabel(effort?: string | null): string {
+  const key = effort?.trim().toLowerCase();
+  if (!key) return "Medium";
+  return EFFORT_LABELS[key] ?? effort!.trim();
+}
+
+export function effortBucket(effort?: string | null): Effort {
+  const key = effort?.trim().toLowerCase();
+  if (key === "low" || key === "minimal") return "low";
+  if (key === "high" || key === "xhigh" || key === "max") return "high";
+  return "medium";
+}
+
+const QUESTION_PREFIX = "等待回答：";
+const QUESTION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function formatNeedsMeReason(
+  reason: string | null | undefined,
+  pendingActions?: PendingAction[],
+  todoId?: string,
+): string {
+  const text = reason?.trim() ?? "";
+  if (!text) return "";
+  if (text.startsWith(QUESTION_PREFIX)) {
+    const rest = text.slice(QUESTION_PREFIX.length).trim();
+    if (QUESTION_UUID_RE.test(rest)) {
+      const matched = pendingActions?.find(
+        (action) =>
+          action.id === rest
+          || (todoId && action.todoId === todoId && action.action.kind === "askUser" && action.status === "pending"),
+      );
+      const firstLine = matched?.detail
+        ?.split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean);
+      return firstLine ? `${QUESTION_PREFIX}${truncate(firstLine, 60)}` : t("等待回答");
+    }
+  }
+  return text;
 }

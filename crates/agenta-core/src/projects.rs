@@ -1,5 +1,5 @@
 use crate::Store;
-use agenta_protocol::{CreateProjectParams, Group, Project, Todo, UpdateProjectParams, Workspace};
+use agenta_protocol::{Agent, CreateProjectParams, Group, Project, Todo, UpdateProjectParams, Workspace};
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use sqlx::SqliteConnection;
@@ -12,6 +12,7 @@ pub(crate) async fn ensure_default_on(conn: &mut SqliteConnection) -> Result<()>
         name: "个人待办".into(),
         workspace_id: None,
         default_group_id: None,
+        default_agent_id: None,
         archived: false,
         is_default: true,
     };
@@ -115,6 +116,7 @@ pub(crate) async fn create_on(
         name: params.name.trim().into(),
         workspace_id: params.workspace_id,
         default_group_id: params.default_group_id,
+        default_agent_id: params.default_agent_id,
         archived: false,
         is_default: false,
     };
@@ -132,12 +134,25 @@ pub async fn update(store: &Store, params: UpdateProjectParams) -> Result<Projec
         project.name = name.trim().into();
         ensure!(!project.name.is_empty(), "项目名称不能为空");
     }
-    let bindings_changed = params.workspace_id.is_some() || params.default_group_id.is_some();
+    let bindings_changed = params.workspace_id.is_some()
+        || params.default_group_id.is_some()
+        || params.default_agent_id.is_some();
     if let Some(workspace_id) = params.workspace_id {
         project.workspace_id = workspace_id;
     }
+    let setting_group = params.default_group_id.as_ref().is_some_and(Option::is_some);
+    let setting_agent = params.default_agent_id.as_ref().is_some_and(Option::is_some);
     if let Some(group_id) = params.default_group_id {
+        if setting_group && !setting_agent {
+            project.default_agent_id = None;
+        }
         project.default_group_id = group_id;
+    }
+    if let Some(agent_id) = params.default_agent_id {
+        if setting_agent && !setting_group {
+            project.default_group_id = None;
+        }
+        project.default_agent_id = agent_id;
     }
     if let Some(archived) = params.archived {
         ensure!(!archived || !project.is_default, "个人待办项目不能归档");
@@ -153,18 +168,27 @@ pub async fn update(store: &Store, params: UpdateProjectParams) -> Result<Projec
 
 async fn validate_on(conn: &mut SqliteConnection, project: &Project) -> Result<()> {
     ensure!(!project.name.is_empty(), "项目名称不能为空");
+    ensure!(
+        !(project.default_group_id.is_some() && project.default_agent_id.is_some()),
+        "项目默认执行者只能选择小组或单个 Agent"
+    );
     if let Some(id) = &project.workspace_id {
         Store::get_on::<Workspace>(&mut *conn, "workspace", id)
             .await?
             .context("工作区不存在")?;
     }
     if let Some(id) = &project.default_group_id {
-        let group: Group = Store::get_on(conn, "group", id)
+        let group: Group = Store::get_on(&mut *conn, "group", id)
             .await?
             .context("小组不存在")?;
         if let Some(workspace_id) = &project.workspace_id {
             ensure!(group.allows_workspace(workspace_id), "小组无权访问此工作区");
         }
+    }
+    if let Some(id) = &project.default_agent_id {
+        Store::get_on::<Agent>(conn, "agent", id)
+            .await?
+            .context("Agent 不存在")?;
     }
     Ok(())
 }

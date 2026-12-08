@@ -135,3 +135,109 @@ async fn a_fake_session_has_no_reviewer_setting() {
     assert!(rejected.message.contains("仅适用于 Codex 会话"));
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn stopped_antigravity_modes_are_validated_and_persisted() {
+    let state = fixture().await;
+    let (_, membership) = team(&state, "Antigravity", Vec::new()).await;
+    let mut session = launch(&state, json!({
+        "agentId": membership.agent_id, "temporaryWorkspace": true,
+    })).await.unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.runtime = RuntimeKind::Antigravity;
+    session.status = SessionStatus::Interrupted;
+    session.acp_options = Some(vec![AcpOptionSelection { config_id: "thought_level".into(), value: "high".into() }]);
+    state.store.save_session(&session).await.unwrap();
+    let mut catalog = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+    catalog.data = Some(json!({"composer": {"options": [{
+        "id": "mode", "category": "mode", "currentValue": "default",
+        "choices": [{"value": "default"}, {"value": "auto"}, {"value": "plan"}],
+    }]}}));
+    state.store.append_event(&mut catalog).await.unwrap();
+    for value in ["auto", "full-access", "plan"] {
+        let updated: Session = serde_json::from_value(dispatch(&state, "session.configureAcpOption", Some(json!({
+            "sessionId": session.id, "configId": "mode", "value": value,
+        }))).await.unwrap()).unwrap();
+        let selections = updated.acp_options.unwrap();
+        assert!(selections.iter().any(|selection| selection.config_id == "mode" && selection.value == value));
+        assert!(selections.iter().any(|selection| selection.config_id == "thought_level" && selection.value == "high"));
+        assert!(updated.codex_options.is_none());
+    }
+    let rejected = dispatch(&state, "session.configureAcpOption", Some(json!({
+        "sessionId": session.id, "configId": "mode", "value": "unavailable",
+    }))).await.unwrap_err();
+    assert!(rejected.message.contains("不支持"));
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert!(saved.acp_options.as_ref().unwrap().iter().any(|selection| selection.config_id == "mode" && selection.value == "plan"));
+    let mut pending = saved;
+    pending.status = SessionStatus::WaitingApproval;
+    pending.pending_approval = Some(ApprovalRequest {
+        id: "question".into(), session_id: pending.id.clone(), kind: ApprovalKind::Other,
+        title: "Choose an option".into(), detail: String::new(), command: None, cwd: None,
+        options: vec![], created_at: Utc::now(),
+    });
+    state.store.save_session(&pending).await.unwrap();
+    let mut receipt = SessionEvent::new(&session.id, 0, SessionEventKind::ApprovalResolved);
+    receipt.data = Some(json!({"approvalId": "another-tool", "decision": "accept", "automatic": true}));
+    crate::events::record_locked(&state, &mut receipt, true).await.unwrap();
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, SessionStatus::WaitingApproval);
+    assert_eq!(saved.pending_approval.unwrap().id, "question");
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn switched_stopped_antigravity_session_accepts_modes_before_first_turn() {
+    let state = fixture().await;
+    let (_, membership) = team(&state, "Antigravity", Vec::new()).await;
+    let mut session = launch(
+        &state,
+        json!({
+            "agentId": membership.agent_id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.runtime = RuntimeKind::Antigravity;
+    session.native_session_id = None;
+    session.status = SessionStatus::WaitingInput;
+    session.acp_options = None;
+    state.store.save_session(&session).await.unwrap();
+
+    for value in ["default", "accept-edits", "auto", "full-access"] {
+        let updated: Session = serde_json::from_value(
+            dispatch(
+                &state,
+                "session.configureAcpOption",
+                Some(json!({
+                    "sessionId": session.id,
+                    "configId": "mode",
+                    "value": value,
+                })),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let selections = updated.acp_options.unwrap();
+        assert!(selections
+            .iter()
+            .any(|selection| selection.config_id == "mode" && selection.value == value));
+    }
+
+    let rejected = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id,
+            "configId": "mode",
+            "value": "unavailable",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected.message.contains("不支持"));
+    cleanup(state).await;
+}

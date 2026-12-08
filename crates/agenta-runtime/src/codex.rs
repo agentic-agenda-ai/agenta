@@ -1,6 +1,6 @@
 use crate::manager::{
     attachment_prompt, composer_event, native_session_event, queued_user_message_event,
-    status_event, RuntimeAttachment, RuntimeCommand, RuntimeContext,
+    status_event, user_message_event_with_data, RuntimeAttachment, RuntimeCommand, RuntimeContext,
 };
 use crate::RuntimeEvents;
 use agenta_protocol::{
@@ -1718,6 +1718,7 @@ fn apply_turn_options(
     if let Some(preset) = options.permission_preset {
         params["permissions"] = json!(permission_profile(preset, ctx.agent.permissions.can_write));
         params["approvalPolicy"] = json!(options.permission_mode.as_deref().unwrap_or(preset.approval_policy()));
+        params["approvalsReviewer"] = json!(preset.reviewer());
     }
     if let Some(model) = &options.model {
         params["model"] = json!(model);
@@ -1782,7 +1783,9 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
             .as_deref()
             .or_else(|| options.and_then(|options| options.permission_preset.map(CodexPermissionPreset::approval_policy)))
             .unwrap_or(DEFAULT_PERMISSION_MODE),
-        "approvalsReviewer": ctx.approval_reviewer,
+        "approvalsReviewer": options
+            .and_then(|options| options.permission_preset.map(CodexPermissionPreset::reviewer))
+            .unwrap_or(ctx.approval_reviewer),
         "sandbox": sandbox,
         "ephemeral": false,
     });
@@ -2123,10 +2126,11 @@ pub async fn run(
 ) -> Result<()> {
     let session_id = ctx.session_id.clone();
     emit(&tx, status_event(&session_id, SessionStatus::Starting));
+    let selected_preset = ctx.codex_options.as_ref().and_then(|options| options.permission_preset);
     ensure!(
         ctx.permission_mode
             .as_deref()
-            .is_none_or(|mode| PERMISSION_MODES.contains(&mode)),
+            .is_none_or(|mode| PERMISSION_MODES.contains(&mode) || (selected_preset.is_some() && mode == "untrusted")),
         "当前 Codex 会话不支持已保存的权限模式"
     );
 
@@ -2150,12 +2154,10 @@ pub async fn run(
     .await?;
     let (mut child, mut client, mut msg_rx) = launch_client(&ctx, &codex_home, &tx).await?;
 
-    let selected_preset = ctx.codex_options.as_ref().and_then(|options| options.permission_preset);
-    let presets = if ctx.todo.is_none() || selected_preset.is_some() {
-        client.discover_permission_presets(&mut msg_rx, &tx, &ctx).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let presets = client
+        .discover_permission_presets(&mut msg_rx, &tx, &ctx)
+        .await
+        .unwrap_or_default();
     ensure!(
         selected_preset.is_none_or(|preset| presets.contains(&preset)),
         "当前 Codex 运行时不允许已保存的权限配置"
@@ -2242,11 +2244,26 @@ pub async fn run(
             thread.pointer("/activePermissionProfile/id").and_then(Value::as_str) == Some(profile)
                 && thread.get("approvalPolicy") == thread_params.get("approvalPolicy")
                 && thread.get("approvalsReviewer") == thread_params.get("approvalsReviewer")
-                && thread.pointer("/sandbox/networkAccess").and_then(Value::as_bool) == Some(false)
                 && match profile {
-                    ":read-only" => thread.pointer("/sandbox/type").and_then(Value::as_str) == Some("readOnly"),
-                    ":workspace" => thread.pointer("/sandbox/type").and_then(Value::as_str) == Some("workspaceWrite")
-                        && thread.pointer("/sandbox/writableRoots").and_then(Value::as_array).is_some_and(Vec::is_empty),
+                    ":read-only" => {
+                        thread.pointer("/sandbox/type").and_then(Value::as_str) == Some("readOnly")
+                            && thread.pointer("/sandbox/networkAccess").and_then(Value::as_bool)
+                                == Some(false)
+                    }
+                    ":workspace" => {
+                        thread.pointer("/sandbox/type").and_then(Value::as_str)
+                            == Some("workspaceWrite")
+                            && thread.pointer("/sandbox/networkAccess").and_then(Value::as_bool)
+                                == Some(false)
+                            && thread
+                                .pointer("/sandbox/writableRoots")
+                                .and_then(Value::as_array)
+                                .is_some_and(Vec::is_empty)
+                    }
+                    ":danger-full-access" => {
+                        thread.pointer("/sandbox/type").and_then(Value::as_str)
+                            == Some("dangerFullAccess")
+                    }
                     _ => false,
                 },
             "Codex 未确认已保存的权限配置"
@@ -2356,6 +2373,7 @@ pub async fn run(
                         codex_options,
                         queue_id,
                         approval_reviewer,
+                        event_data,
                     } => {
                         if !client.idle() {
                             tx.reject_send();
@@ -2369,7 +2387,13 @@ pub async fn run(
                             .await
                         {
                             Ok(request) => {
-                                let message = queued_user_message_event(&session_id, &text, &attachments, queue_id.as_deref());
+                                let message = user_message_event_with_data(
+                                    &session_id,
+                                    &text,
+                                    &attachments,
+                                    queue_id.as_deref(),
+                                    event_data.as_ref(),
+                                );
                                 if queue_id.is_some() {
                                     client.queued_message = Some((request, message));
                                 } else {
@@ -2482,6 +2506,7 @@ mod composer_tests {
                 runtime: RuntimeKind::Codex,
                 model: "configured-model".into(),
                 effort: Effort::Medium,
+                reasoning_effort: None,
                 approval_reviewer: Default::default(),
                 system_prompt: String::new(),
                 skills: Vec::new(),
@@ -2910,7 +2935,7 @@ mod composer_tests {
 
     #[test]
     fn native_permission_presets_require_provider_offers_within_the_agent_sandbox() {
-        use CodexPermissionPreset::{ApproveForMe, AskForApproval, ReadOnly};
+        use CodexPermissionPreset::{ApproveForMe, AskForApproval, AutoAcceptEdits, FullAccess};
         let profiles = json!({"data": [
             {"id": ":workspace", "allowed": true},
             {"id": ":read-only", "allowed": true},
@@ -2919,14 +2944,18 @@ mod composer_tests {
         ]});
         assert_eq!(
             permission_presets(&json!({"requirements": null}), &profiles, true),
-            [AskForApproval, ApproveForMe, ReadOnly]
+            [AskForApproval, AutoAcceptEdits, ApproveForMe, FullAccess]
+        );
+        assert_eq!(
+            permission_presets(&json!({"requirements": null}), &profiles, false),
+            [AskForApproval, ApproveForMe]
         );
         assert_eq!(
             permission_presets(&json!({"requirements": {
                 "allowedApprovalsReviewers": ["user"],
                 "allowedSandboxModes": ["read-only"]
             }}), &profiles, true),
-            [ReadOnly]
+            [AskForApproval]
         );
         assert_eq!(
             permission_presets(&json!({"requirements": {

@@ -390,11 +390,6 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
     let mut source: Session =
         call(&state, "session.archive", json!({"sessionId": source.id})).await;
 
-    source.todo_id = Some(new_id());
-    state.store.save_session(&source).await.unwrap();
-    delete_error(&state, &source, "已关联 Todo").await;
-    source.todo_id = None;
-
     let shared = Session {
         id: format!("{}-space-worker", new_id()),
         ..source.clone()
@@ -535,5 +530,116 @@ async fn promote_project_reuses_the_registered_directory_of_a_personal_session()
     assert_eq!(project.workspace_id.as_ref(), Some(&workspace.id));
     assert_eq!(project.name, "Registered project");
     assert_eq!(state.store.list_workspaces().await.unwrap().len(), 1);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn todo_sessions_support_rename_archive_restore_and_delete() {
+    let (state, events) = fixture_with_events().await;
+    let event_task = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let (group, _) = team(&state, "TodoSessions", Vec::new()).await;
+    let mut todo = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "Multi session todo".into(),
+            group_id: Some(group.id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let session = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": group.lead_agent_id,
+            "temporaryWorkspace": true,
+            "initialPrompt": "Start investigation",
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+
+    let renamed: Session = call(
+        &state,
+        "session.rename",
+        json!({"sessionId": session.id, "title": "  Root cause trace  "}),
+    )
+    .await;
+    assert_eq!(renamed.title, "Root cause trace");
+    for bad_title in ["   ".to_string(), "长".repeat(121)] {
+        let error = dispatch(
+            &state,
+            "session.rename",
+            Some(json!({"sessionId": session.id, "title": bad_title})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, -32602);
+    }
+
+    let archived: Session = call(&state, "session.archive", json!({"sessionId": session.id})).await;
+    assert_eq!(archived.status, SessionStatus::Archived);
+    let rename_archived_err = dispatch(
+        &state,
+        "session.rename",
+        Some(json!({"sessionId": session.id, "title": "Updated"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rename_archived_err.code, -32009);
+
+    todo.status = TodoStatus::Archived;
+    state.store.save_todo(&todo).await.unwrap();
+    let restore_err = dispatch(
+        &state,
+        "session.restore",
+        Some(json!({"sessionId": session.id})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(restore_err.code, -32009);
+    assert!(restore_err.message.contains("所属 Todo 已归档"));
+
+    todo.status = TodoStatus::InProgress;
+    state.store.save_todo(&todo).await.unwrap();
+    let restored: Session = call(&state, "session.restore", json!({"sessionId": session.id})).await;
+    assert_eq!(restored.status, SessionStatus::WaitingInput);
+    assert_eq!(restored.title, "Root cause trace");
+
+    let shared = Session {
+        id: format!("{}-space-worker", new_id()),
+        ..restored.clone()
+    };
+    state.store.save_session(&shared).await.unwrap();
+    let shared_rename_err = dispatch(
+        &state,
+        "session.rename",
+        Some(json!({"sessionId": shared.id, "title": "Nope"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(shared_rename_err.code, -32009);
+
+    let mut blocked_todo = todo.clone();
+    blocked_todo.progress_report = Some(TodoProgressReport {
+        percent: 50,
+        summary: "Evidence reference".into(),
+        agent_id: group.lead_agent_id.clone(),
+        session_id: session.id.clone(),
+        reported_at: Utc::now(),
+    });
+    state.store.save_todo(&blocked_todo).await.unwrap();
+    delete_error(&state, &restored, "执行记录引用").await;
+
+    todo.progress_report = None;
+    state.store.save_todo(&todo).await.unwrap();
+    let deleted: Value = call(&state, "session.delete", json!({"sessionId": session.id})).await;
+    assert_eq!(deleted, json!({"ok": true}));
+    assert!(state.store.get_session(&session.id).await.unwrap().is_none());
+
+    event_task.abort();
     cleanup(state).await;
 }

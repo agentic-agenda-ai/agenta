@@ -33,14 +33,15 @@ pub fn default_agent(
         id: new_id(),
         avatar: name.chars().next().unwrap_or('助').to_string(),
         name,
-        title: "默认助手".to_string(),
-        description: "帮你把想法变成 Todo，并在需要时动手执行。".to_string(),
+        title: "总管 · 默认助手".to_string(),
+        description: "你的事件驱动总管：负责对话与默认兜底、收件箱路由、交付前初审和周回顾。".to_string(),
         color: "#0a84ff".to_string(),
         runtime,
         model: model.into(),
         effort,
+        reasoning_effort: Some(effort.as_str().to_string()),
         approval_reviewer: Default::default(),
-        system_prompt: "你是 Agenta 的默认助手。你负责和用户对话、澄清目标、把模糊的想法变成可执行的 Todo，并在用户把 Todo 交给你之后动手完成。回答简洁、具体，优先给出下一步。".to_string(),
+        system_prompt: "你是 Agenta 的默认助手（也是用户的个人总管）。你负责和用户对话、澄清目标、把模糊的想法变成可执行的 Todo，并在用户把 Todo 交给你之后动手完成；同时也会在后台承担收件箱路由、交付前初审与周回顾。回答简洁、具体，优先给出下一步。".to_string(),
         skills: Vec::new(),
         skill_isolation: false,
         permissions: AgentPermissions::default(),
@@ -61,6 +62,8 @@ pub fn default_group(lead_agent_id: &str) -> Group {
         lead_agent_id: lead_agent_id.to_string(),
         granted_skills: Vec::new(),
         allowed_workspace_ids: Vec::new(),
+        restrict_workspaces: false,
+        permissions: Default::default(),
         rules: vec!["默认由组长自己完成；需要时再拆给成员。".to_string()],
         created_at: timestamp,
         updated_at: timestamp,
@@ -110,6 +113,7 @@ pub async fn complete_onboarding(
                     .get_or_insert_with(|| group.id.clone());
             }
             settings.onboarded = true;
+            settings.chief_review = true;
             store.save_settings(&settings).await?;
         }
         return snapshot(store, &[], &[], home).await;
@@ -146,6 +150,7 @@ pub async fn complete_onboarding(
     store.save_router(&router).await?;
 
     settings.onboarded = true;
+    settings.chief_review = true;
     settings.default_agent_id = Some(agent.id.clone());
     settings.default_group_id = Some(group.id.clone());
     settings.router_agent_id = Some(agent.id.clone());
@@ -321,11 +326,15 @@ pub async fn create_todo_once(
     } else {
         projects::legacy_project_on(&mut tx, workspace_id.map(String::as_str)).await?
     };
-    let mut todo = build_todo(
-        params,
-        project.default_group_id.as_deref().or(settings.default_group_id.as_deref()),
-        settings.default_agent_id.as_deref(),
-    )?;
+    let (default_group_id, default_agent_id) = if project.default_agent_id.is_some() {
+        (None, project.default_agent_id.as_deref())
+    } else {
+        (
+            project.default_group_id.as_deref().or(settings.default_group_id.as_deref()),
+            settings.default_agent_id.as_deref(),
+        )
+    };
+    let mut todo = build_todo(params, default_group_id, default_agent_id)?;
     todo.project_id = Some(project.id);
     if let Some(id) = reserved_id {
         todo.id = id;
@@ -649,10 +658,16 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
         if status == TodoStatus::Done {
             todo.completed_at = Some(Utc::now());
             todo.progress = 100;
-        } else if todo.completed_at.is_some() {
-            todo.completed_at = None;
-            if todo.progress == 100 {
-                todo.progress = 0;
+            todo.needs_me_reason = None;
+        } else {
+            if status == TodoStatus::Archived {
+                todo.needs_me_reason = None;
+            }
+            if todo.completed_at.is_some() {
+                todo.completed_at = None;
+                if todo.progress == 100 {
+                    todo.progress = 0;
+                }
             }
         }
     }
@@ -1324,6 +1339,8 @@ mod tests {
             lead_agent_id: "a1".to_string(),
             granted_skills: Vec::new(),
             allowed_workspace_ids: Vec::new(),
+            restrict_workspaces: false,
+            permissions: Default::default(),
             rules: Vec::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),

@@ -192,6 +192,15 @@ pub async fn delete(store: &Store, id: &str) -> Result<bool> {
     Ok(result.rows_affected() > 0)
 }
 
+pub async fn delete_for_scope(store: &Store, scope: MemoryScope, scope_id: &str) -> Result<u64> {
+    let result = sqlx::query("DELETE FROM memories WHERE scope=? AND scope_id=?")
+        .bind(scope.as_str())
+        .bind(scope_id)
+        .execute(store.pool())
+        .await?;
+    Ok(result.rows_affected())
+}
+
 /// The block prepended to a new session. Only conclusions the model can act
 /// on are included; the header tells it where they came from.
 pub async fn context(

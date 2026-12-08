@@ -3,6 +3,7 @@ import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
 import type { Agent, BotBinding, BotRoute, LarkGroupTrigger, LarkProjectOption, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
 import { useApp } from "../state";
+import { GroupBadge, UnsetIcon } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 import { MultiChoicePicker } from "./MultiChoicePicker";
 import { todoCommandActionLabel } from "./TodoCommandsSettings";
@@ -436,11 +437,15 @@ export function EditBotModal({
             id="bot-group"
             value={groupId}
             options={[
-              { value: "", label: t("默认小组") },
+              { value: "", label: t("默认小组"), icon: <UnsetIcon /> },
               ...(groupId && !groups.some((group) => group.id === groupId)
                 ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }]
                 : []),
-              ...groups.map((group) => ({ value: group.id, label: `${group.emoji} ${group.name}` })),
+              ...groups.map((group) => ({
+                value: group.id,
+                label: group.name,
+                icon: <GroupBadge emoji={group.emoji} />,
+              })),
             ]}
             onChange={setGroupId}
           />

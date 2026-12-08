@@ -18,10 +18,22 @@ pub(super) fn permission_modes(requirements: &Value) -> Value {
 }
 
 pub(super) fn permission_profile(preset: CodexPermissionPreset, can_write: bool) -> &'static str {
-    if can_write && preset != CodexPermissionPreset::ReadOnly {
-        ":workspace"
-    } else {
-        ":read-only"
+    match preset {
+        CodexPermissionPreset::AskForApproval | CodexPermissionPreset::ReadOnly => ":read-only",
+        CodexPermissionPreset::AutoAcceptEdits | CodexPermissionPreset::ApproveForMe => {
+            if can_write {
+                ":workspace"
+            } else {
+                ":read-only"
+            }
+        }
+        CodexPermissionPreset::FullAccess => {
+            if can_write {
+                ":danger-full-access"
+            } else {
+                ":read-only"
+            }
+        }
     }
 }
 
@@ -30,7 +42,7 @@ pub(super) fn permission_presets(
     profiles: &Value,
     can_write: bool,
 ) -> Vec<CodexPermissionPreset> {
-    use CodexPermissionPreset::{ApproveForMe, AskForApproval, ReadOnly};
+    use CodexPermissionPreset::{ApproveForMe, AskForApproval, AutoAcceptEdits, FullAccess};
 
     let Some(requirements) = requirements
         .get("requirements")
@@ -43,13 +55,19 @@ pub(super) fn permission_presets(
         Some(Value::Array(choices)) => choices.contains(&choice),
         _ => false,
     };
-    [AskForApproval, ApproveForMe, ReadOnly]
+    [AskForApproval, AutoAcceptEdits, ApproveForMe, FullAccess]
         .into_iter()
         .filter(|&preset| {
+            if !can_write && matches!(preset, AutoAcceptEdits | FullAccess) {
+                return false;
+            }
             let profile = permission_profile(preset, can_write);
-            let sandbox = if profile == ":workspace" { "workspace-write" } else { "read-only" };
-            // Only the built-ins with bounded writes and no network can satisfy
-            // Agenta's sandbox. A custom profile summary does not describe its grants.
+            let sandbox = match profile {
+                ":workspace" => "workspace-write",
+                ":danger-full-access" => "danger-full-access",
+                _ => "read-only",
+            };
+            // Only the built-in profiles listed by Codex satisfy Agenta's mode mapping.
             profiles.get("data").and_then(Value::as_array).is_some_and(|items| {
                 items.iter().any(|item| item["id"] == profile && item["allowed"] == true)
             })

@@ -1,10 +1,14 @@
+import { X } from "lucide-react";
 import { projectName, todoProject } from "../lib/personalProjects";
+import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { TodoCopyActions } from "./TodoCopyActions";
 import { t } from "../lib/i18n";
-import { useEffect, useEffectEvent, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type {
   Priority,
   PendingAction,
+  Quadrant,
+  RenameSessionParams,
   ResolveActionParams,
   Session,
   SessionDiff,
@@ -19,8 +23,11 @@ import { useApp } from "../state";
 import {
   clockTime,
   dateTime,
+  formatNeedsMeReason,
+  groupAllowsWorkspace,
   priorityLabel,
   quadrantLabel,
+  runtimeLabel,
   sessionStatusLabel,
   sourceLabel,
   todoStatusLabel,
@@ -30,12 +37,19 @@ import { summarizeTodoTitle } from "../lib/todos";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { todoHandoffMarkdown } from "../lib/todoHandoff";
 import { todoDependentIds, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
-import { ConversationArtifactWorkspace } from "./ConversationArtifacts";
+import { conversationTabKey } from "../lib/conversation-tabs";
+import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
+import { PendingQuestionBanner } from "./ConversationInteraction";
 import { ConversationOverview } from "./ConversationOverview";
-import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, TodoConversationControls, type ComposerSendInput } from "./TodoConversation";
+import { sessionTurnActive } from "./StandaloneSessionActions";
+import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput } from "./TodoConversation";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
+import { DraftHero } from "./chat/DraftHero";
 import { Avatar, EmptyState, Modal } from "./ui";
+import { AgentFormModal } from "./AgentsView";
+import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
+import { GroupFormModal } from "./GroupsView";
 import { MultiChoicePicker } from "./MultiChoicePicker";
 import { conversationDraftKey, useConversationDraft } from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
@@ -64,6 +78,12 @@ const statusOptions: TodoStatus[] = [
 ];
 
 const priorityOptions: Priority[] = ["low", "medium", "high", "urgent"];
+const quadrantOptions: Quadrant[] = [
+  "urgent_important",
+  "not_urgent_important",
+  "urgent_not_important",
+  "not_urgent_not_important",
+];
 
 function openingTab(todo: Todo, nextStep: TodoNextStep | undefined, sessionId: string | null): Tab {
   if (sessionId) return "sessions";
@@ -121,8 +141,9 @@ export function TodoDetail({
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>(() => openingTab(todo, nextStep, selectedSessionId));
-  const [newConversation, setNewConversation] = useState<number>();
-  const [draftAgentChoice, setDraftAgentChoice] = useState("");
+  const [recentSessions, setRecentSessions] = useState<Session[]>([]);
+  const [deletedSessionIds, setDeletedSessionIds] = useState<string[]>([]);
+  const [draftAgents, setDraftAgents] = useState<Record<string, string>>({});
   const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [evidence, setEvidence] = useState<EvidenceLocation>();
   const [transcriptError, setTranscriptError] = useState<string>();
@@ -153,17 +174,39 @@ export function TodoDetail({
   const fullTitle = todo.title.trim();
   const showFullTitle = title !== fullTitle && !todo.description.includes(fullTitle);
 
-  const sessions = useMemo(
-    () =>
-      bootstrap?.sessions
-        .filter((session) => session.todoId === todo.id)
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) ?? [],
-    [bootstrap?.sessions, todo.id],
-  );
+  const sessions = useMemo(() => {
+    const byId = new Map<string, Session>();
+    for (const entry of bootstrap?.sessions ?? []) {
+      if (entry.todoId === todo.id && !deletedSessionIds.includes(entry.id)) {
+        byId.set(entry.id, entry);
+      }
+    }
+    for (const entry of recentSessions) {
+      if (entry.todoId !== todo.id || deletedSessionIds.includes(entry.id)) continue;
+      const existing = byId.get(entry.id);
+      if (!existing || entry.updatedAt > existing.updatedAt) byId.set(entry.id, entry);
+    }
+    return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }, [bootstrap?.sessions, deletedSessionIds, recentSessions, todo.id]);
   const progress = todo.progressReport;
   const progressAgent = progress && bootstrap?.agents.find((agent) => agent.id === progress.agentId);
   const progressSession = progress && sessions.find((session) => session.id === progress.sessionId);
-  const currentSessions = sessions.filter((session) => session.status !== "archived");
+  const currentSessions = useMemo(
+    () => sessions.filter((session) => session.status !== "archived"),
+    [sessions],
+  );
+  const sortedActiveSessions = useMemo(
+    () => [...currentSessions].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)),
+    [currentSessions],
+  );
+  const sortedAllSessions = useMemo(
+    () => [...sessions].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)),
+    [sessions],
+  );
+  const archivedSessions = useMemo(
+    () => sortedAllSessions.filter((session) => session.status === "archived"),
+    [sortedAllSessions],
+  );
   const archived = todo.status === "archived";
   const closed = archived || todo.status === "done";
   const online = connection === "online";
@@ -179,6 +222,14 @@ export function TodoDetail({
   const showingReview = !closed && pendingRequests.some((action) => action.action.kind === "todoComplete");
   const running = currentSessions.some(canStopConversation);
   const runtimeApproval = currentSessions.find((session) => session.pendingApproval);
+  const attentionSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const action of pendingRequests) {
+      if (action.action.kind === "askUser" && action.sessionId) ids.add(action.sessionId);
+    }
+    return ids;
+  }, [pendingRequests]);
+  const questionSession = currentSessions.find((session) => attentionSessionIds.has(session.id));
   const runningBlock = running ? t("当前回合结束后可用") : undefined;
   const approvalBlock = runtimeApproval || pendingRequests.some((action) => action.action.kind !== "todoComplete")
     ? t("处理审批后可用") : runningBlock;
@@ -186,18 +237,59 @@ export function TodoDetail({
     ? t("请先处理待审批或待验收的请求。") : runningBlock;
   const activeSession = currentSessions.find((session) => session.id === selectedSessionId) ??
     runtimeApproval ??
-    currentSessions.find(canStopConversation) ?? currentSessions[0];
+    questionSession ??
+    currentSessions.find(canStopConversation) ?? sortedActiveSessions[0] ?? currentSessions[0];
   const activeSessionId = activeSession?.id;
   const historySession = sessions.find((session) =>
     session.status === "archived" && session.id === (historySessionId ?? selectedSessionId));
   const evidenceSession = evidence && bootstrap?.sessions.find((session) => session.id === evidence.sessionId);
-  const currentConversation = newConversation ? undefined : activeSession;
-  const displayedSession = evidenceSession ?? historySession ?? currentConversation ?? (archived ? sessions[0] : undefined);
+  const initialTabSessionId = archived ? sortedAllSessions[0]?.id : (selectedSessionId ?? activeSessionId);
+  const sessionTabs = useConversationTabs(initialTabSessionId);
+  const activeTab = sessionTabs.active;
+  const activeDraftId = !archived && activeTab?.kind === "draft" ? activeTab.draftId : undefined;
+  const activeTabSession = activeTab && activeTab.kind !== "draft"
+    ? sessions.find((entry) => entry.id === activeTab.sessionId)
+    : undefined;
+  const currentConversation = activeDraftId
+    ? undefined
+    : (tab === "sessions" ? activeTabSession ?? activeSession : activeSession);
+  const displayedSession = evidenceSession ?? historySession ?? currentConversation ?? (archived ? sortedAllSessions[0] : undefined);
   const displayedSessionId = displayedSession?.id;
+  const sessionPendingQuestions = useMemo(
+    () =>
+      displayedSession
+        ? pendingRequests.filter(
+            (action) => action.action.kind === "askUser" && action.sessionId === displayedSession.id,
+          )
+        : [],
+    [displayedSession, pendingRequests],
+  );
+  const otherPendingRequests = useMemo(() => {
+    if (!displayedSession) return pendingRequests;
+    return pendingRequests.filter(
+      (action) => !(action.action.kind === "askUser" && action.sessionId === displayedSession.id),
+    );
+  }, [displayedSession, pendingRequests]);
+  const otherQuestionSession = useMemo(() => {
+    const first = otherPendingRequests[0];
+    if (!first || first.action.kind !== "askUser") return undefined;
+    return currentSessions.find((session) => session.id === first.sessionId);
+  }, [currentSessions, otherPendingRequests]);
   const readOnly = Boolean(archived || evidenceSession || historySession);
+  const showTabbedSessions = tab === "sessions" && !evidenceSession && !historySession;
   const diff = loadedDiff?.sessionId === displayedSessionId ? loadedDiff : null;
-  const openChanges = displayedSession?.worktreePath ? () => setTab("diff") : undefined;
-  const composerKey = currentConversation ? conversationDraftKey("session", currentConversation.id) : conversationDraftKey("todo", todo.id);
+  const openChanges = displayedSession?.worktreePath
+    ? () => {
+        if (showTabbedSessions) sessionTabs.open({ kind: "changes", sessionId: displayedSession.id });
+        else setTab("diff");
+      }
+    : undefined;
+  const draftAgentChoice = activeDraftId ? (draftAgents[activeDraftId] ?? "") : "";
+  const composerKey = currentConversation
+    ? conversationDraftKey("session", currentConversation.id)
+    : activeDraftId && !(activeDraftId === "draft-1" && sortedActiveSessions.length === 0)
+      ? conversationDraftKey("todo", `${todo.id}:${activeDraftId}`)
+      : conversationDraftKey("todo", todo.id);
   const { setDraft: updateDraft } = useConversationDraft(composerKey);
   const actions = useConversationActions(displayedSession, displayedSessionId ? eventsBySession[displayedSessionId] : undefined,
     !readOnly, readOnly ? undefined : onForkedConversation);
@@ -205,25 +297,43 @@ export function TodoDetail({
   const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
   const assignee = bootstrap?.agents.find((entry) => entry.id === todo.assigneeAgentId);
   const lead = bootstrap?.agents.find((entry) => entry.id === group?.leadAgentId);
+  const groupMemberIds = useMemo(() => {
+    if (!group) return null;
+    const ids = new Set<string>([group.leadAgentId]);
+    for (const entry of bootstrap?.memberships ?? []) {
+      if (entry.groupId === group.id) ids.add(entry.agentId);
+    }
+    if (todo.assigneeAgentId) ids.add(todo.assigneeAgentId);
+    return ids;
+  }, [bootstrap?.memberships, group, todo.assigneeAgentId]);
+  const composerAgents = useMemo(() => {
+    const all = bootstrap?.agents ?? [];
+    if (!groupMemberIds || !group) return all;
+    return all
+      .filter((agent) => groupMemberIds.has(agent.id))
+      .sort((a, b) => Number(b.id === group.leadAgentId) - Number(a.id === group.leadAgentId));
+  }, [bootstrap?.agents, group, groupMemberIds]);
   const draftAgent = (draftAgentChoice ? bootstrap?.agents.find((entry) => entry.id === draftAgentChoice) : undefined)
     ?? assignee
     ?? lead
+    ?? composerAgents[0]
     ?? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId);
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
   const activeWorkspaceId = displayedSession ? displayedSession.workspaceId ?? undefined : workspaces[0]?.id;
   const activeWorkspace = bootstrap?.workspaces.find((workspace) => workspace.id === activeWorkspaceId);
-  const temporaryWorkspace = todo.workspaceIds.length === 0;
+  const temporaryWorkspace = todo.temporaryWorkspace;
   const memoryCount = (bootstrap?.memories ?? []).filter(
     (memory) => memory.scope === "todo" && memory.scopeId === todo.id,
   ).length;
   const pending = readOnly ? undefined : displayedSession?.pendingApproval;
+  const formattedNeedsMeReason = formatNeedsMeReason(todo.needsMeReason, bootstrap?.pendingActions, todo.id);
   const nextStepText = closed ? undefined
     : nextStep?.kind === "followup" ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
     : nextStep?.kind === "running" ? t(nextStep.label ?? todoStepLabel.running)
     : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
   const nextStepHint = nextStep?.kind === "followup" ? nextStep.prompt
-    : nextStep?.kind === "attention" ? nextStep.reason ?? undefined
+    : nextStep?.kind === "attention" ? formatNeedsMeReason(nextStep.reason, bootstrap?.pendingActions, todo.id) || undefined
     : nextStep?.kind === "approval" || nextStep?.kind === "review" ? nextStep.title
     : undefined;
   const canStart = !closed && !activeSession && !closureBlock;
@@ -236,11 +346,38 @@ export function TodoDetail({
     return () => { mounted.current = false; };
   }, []);
 
+  useLayoutEffect(() => {
+    if (evidenceSession || historySession) return;
+    if (archived) {
+      sessionTabs.syncSessions(
+        sortedAllSessions.map((entry) => entry.id),
+        { ensureOneDraft: false },
+      );
+      return;
+    }
+    sessionTabs.syncSessions(
+      sortedActiveSessions.map((entry) => entry.id),
+      {
+        ensureOneDraft: !startBlock,
+        initialDraftId: "draft-1",
+        initialDraftTitle: t("新会话"),
+      },
+    );
+  }, [
+    archived,
+    evidenceSession,
+    historySession,
+    sessionTabs.syncSessions,
+    sortedActiveSessions,
+    sortedAllSessions,
+    startBlock,
+  ]);
+
   useEffect(() => {
-    if (tab === "sessions" && !readOnly && activeSessionId && !selectedSessionId && !newConversation && !sending && !creating) {
+    if (tab === "sessions" && !readOnly && activeSessionId && !selectedSessionId && !activeDraftId && !sending && !creating) {
       setSelectedSessionId(activeSessionId);
     }
-  }, [activeSessionId, selectedSessionId, newConversation, sending, creating, readOnly, tab, setSelectedSessionId]);
+  }, [activeSessionId, selectedSessionId, activeDraftId, sending, creating, readOnly, tab, setSelectedSessionId]);
 
   useEffect(() => {
     setTranscriptError(undefined);
@@ -253,11 +390,11 @@ export function TodoDetail({
   }, [online, displayedSessionId, loadEvents, tab, transcriptRetry]);
 
   const resetForSelection = useEffectEvent(() => {
-    setNewConversation(undefined);
-    setDraftAgentChoice("");
+    setDraftAgents({});
     setHistorySessionId(null);
     setEvidence(undefined);
     setTab(openingTab(todo, nextStep, selectedSessionId));
+    if (selectedSessionId) sessionTabs.open({ kind: "session", sessionId: selectedSessionId });
   });
   useEffect(() => {
     resetForSelection();
@@ -293,10 +430,19 @@ export function TodoDetail({
   }, [displayedSessionId]);
 
   function showCurrentConversation(sessionId?: string, focus = false) {
-    if (sessionId) setSelectedSessionId(sessionId);
-    else if (selectedSessionId === historySession?.id) setSelectedSessionId(activeSessionId ?? null);
-    setNewConversation(undefined);
-    setDraftAgentChoice("");
+    if (sessionId) {
+      setSelectedSessionId(sessionId);
+      sessionTabs.open({ kind: "session", sessionId });
+    } else {
+      if (selectedSessionId === historySession?.id) setSelectedSessionId(activeSessionId ?? null);
+      if (activeSessionId) {
+        sessionTabs.open({ kind: "session", sessionId: activeSessionId });
+      } else {
+        const draftTab = sessionTabs.tabs.find((entry) => entry.kind === "draft");
+        if (draftTab) sessionTabs.open(draftTab);
+        else if (!archived && !startBlock) sessionTabs.openNewDraft(t("新会话"));
+      }
+    }
     setHistorySessionId(null);
     setEvidence(undefined);
     setTab("sessions");
@@ -315,13 +461,14 @@ export function TodoDetail({
     focusEvidence(evidence.focusId);
   }
 
-  function openNewConversation(agentId: string) {
-    if (archived || startBlock) return;
-    setNewConversation((previous) => (previous ?? 0) + 1);
-    setDraftAgentChoice(agentId);
+  function handleNewDraft() {
+    if (archived || startBlock || readOnly) return;
+    sessionTabs.openNewDraft(t("新会话"));
     setHistorySessionId(null);
     setEvidence(undefined);
+    setTab("sessions");
     if (selectedSessionId === historySession?.id) setSelectedSessionId(activeSessionId ?? null);
+    requestAnimationFrame(() => composeRef.current?.focus());
   }
 
   function selectConversation(session: Session, focus = true) {
@@ -362,10 +509,19 @@ export function TodoDetail({
 
   async function startTodo() {
     if (!canStart || startBlock || !draftAgent || creating || sending || actionInFlight || updatingTodo.current || !online) return;
+    const submittingDraftId = activeDraftId;
     setCreating(true);
     try {
-      const session = await rpc<Session>("session.create", { todoId: todo.id, temporaryWorkspace });
-      if (mounted.current) showCurrentConversation(session.id, true);
+      const session = await rpc<Session>("session.create", {
+        todoId: todo.id,
+        agentId: draftAgentChoice || todo.assigneeAgentId || undefined,
+        temporaryWorkspace,
+      });
+      if (mounted.current) {
+        setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== session.id), session]);
+        if (submittingDraftId) sessionTabs.promoteDraft(submittingDraftId, session.id);
+        showCurrentConversation(session.id, true);
+      }
       toast(t("会话已创建"), "success");
       await refresh();
     } catch {
@@ -381,12 +537,19 @@ export function TodoDetail({
     const session = displayedSession;
     if ((!value && !attachments.length && !input.startFromTodo) || (input.startFromTodo && session)
         || startBlock || sending || creating || readOnly || actionInFlight || updatingTodo.current || !online) return false;
+    const submittingDraftId = !session ? activeDraftId : undefined;
+    const submittingAgentChoice = submittingDraftId ? draftAgents[submittingDraftId] : draftAgentChoice;
     setSending(true);
     try {
       if (!session) {
+        const titleForNewSession =
+          !input.startFromTodo && value && sortedActiveSessions.length > 0
+            ? summarizeTodoTitle(value)
+            : undefined;
         const created = await rpc<Session>("session.create", {
           todoId: todo.id,
-          agentId: input.agentId ?? (draftAgentChoice || undefined),
+          title: titleForNewSession,
+          agentId: input.agentId ?? (submittingAgentChoice || undefined),
           temporaryWorkspace,
           initialPrompt: input.startFromTodo ? undefined : value,
           attachments,
@@ -397,9 +560,16 @@ export function TodoDetail({
           acpOptions: input.acpOptions,
         });
         if (mounted.current) {
-          setSelectedSessionId((current) => current === selectedSessionId ? created.id : current);
-          setNewConversation(undefined);
-          setDraftAgentChoice("");
+          setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== created.id), created]);
+          if (submittingDraftId) {
+            sessionTabs.promoteDraft(submittingDraftId, created.id);
+            setDraftAgents((prev) => {
+              if (!(submittingDraftId in prev)) return prev;
+              const { [submittingDraftId]: _, ...rest } = prev;
+              return rest;
+            });
+          }
+          setSelectedSessionId(created.id);
         }
       } else {
         await rpc(input.queue ? "session.queueAdd" : input.expectedTurnId ? "session.steer" : "session.send", {
@@ -429,12 +599,63 @@ export function TodoDetail({
     }
   }
 
-  async function archiveSession(session: Session) {
-    if (readOnly || !online) return;
-    if (!window.confirm(t("归档这段对话？之后仍可在会话列表中查看。"))) return;
+  async function renameSession(session: Session, nextTitle: string) {
+    if (readOnly || !online || archived || session.status === "archived") return;
     try {
-      await rpc("session.archive", { sessionId: session.id });
-      await refresh();
+      const updated = await rpc<Session>("session.rename", {
+        sessionId: session.id,
+        title: nextTitle,
+      } satisfies RenameSessionParams);
+      setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== updated.id), updated]);
+      toast(t("已重命名会话"), "success");
+      await refresh().catch(() => {});
+    } catch {
+      // handled by rpc
+    }
+  }
+
+  async function archiveSession(session: Session) {
+    if (readOnly || !online || archived || session.status === "archived" || sessionTurnActive(session)) return;
+    try {
+      const updated = await rpc<Session>("session.archive", { sessionId: session.id });
+      setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== updated.id), updated]);
+      setSelectedSessionId((current) => (current === session.id ? null : current));
+      toast(t("会话已归档"), "success");
+      await refresh().catch(() => {});
+    } catch {
+      // handled by rpc
+    }
+  }
+
+  async function restoreSession(session: Session) {
+    if (!online || archived || session.status !== "archived") return;
+    try {
+      const restored = await rpc<Session>("session.restore", { sessionId: session.id });
+      setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== restored.id), restored]);
+      setHistorySessionId((current) => (current === restored.id ? null : current));
+      setEvidence(undefined);
+      showCurrentConversation(restored.id, true);
+      toast(t("会话已恢复"), "success");
+      await refresh().catch(() => {});
+    } catch {
+      // handled by rpc
+    }
+  }
+
+  async function deleteSession(session: Session) {
+    if (!online || sessionTurnActive(session)) return;
+    const label = session.title.trim() || t("未命名会话");
+    if (!window.confirm(t("永久删除会话「{0}」？对话记录将一并移除，且无法恢复。", label))) return;
+    try {
+      await rpc("session.delete", { sessionId: session.id });
+      setDeletedSessionIds((prev) => (prev.includes(session.id) ? prev : [...prev, session.id]));
+      setRecentSessions((prev) => prev.filter((entry) => entry.id !== session.id));
+      sessionTabs.close(conversationTabKey({ kind: "session", sessionId: session.id }));
+      setHistorySessionId((current) => (current === session.id ? null : current));
+      setSelectedSessionId((current) => (current === session.id ? null : current));
+      if (evidence?.sessionId === session.id) setEvidence(undefined);
+      toast(t("会话已删除"), "success");
+      await refresh().catch(() => {});
     } catch {
       // handled by rpc
     }
@@ -471,6 +692,20 @@ export function TodoDetail({
     }
   }
 
+  async function answerSessionQuestion(action: PendingAction, answer: string): Promise<boolean> {
+    const result = await resolveAction(action, {
+      id: action.id,
+      decision: "answer",
+      feedback: answer,
+    });
+    if (result.status === "failed") {
+      toast(result.result ? t(result.result) : t("执行失败"), "error");
+      return false;
+    }
+    toast(t("答复已保存"), "success");
+    return true;
+  }
+
   async function merge() {
     if (!displayedSessionId || !canChangeWorktree || !diff?.hasChanges) return;
     setFinishing(true);
@@ -500,11 +735,31 @@ export function TodoDetail({
     setWorktreeError(undefined);
     try {
       await rpc("session.cleanup", { sessionId: displayedSessionId });
+      setDiffNonce((value) => value + 1);
+      await refresh().catch(() => {});
       toast(t("已清理 worktree"), "success");
     } catch (error) {
       setWorktreeError(error instanceof Error ? t(error.message) : t("更新工作区失败"));
     } finally {
       setCleaning(false);
+    }
+  }
+
+  async function deleteTodo() {
+    if (!online || detailBusy || running || updatingTodo.current) return;
+    if (!window.confirm(t("删除 Todo「{0}」？关联的定时跟进和记忆也会清理，会话将转为独立会话。", title))) return;
+    updatingTodo.current = true;
+    setUpdating(true);
+    setUpdateError(undefined);
+    try {
+      await rpc("todo.delete", { id: todo.id });
+      toast(t("Todo 已删除"), "success");
+      await refresh().catch(() => {});
+    } catch (error) {
+      setUpdateError(error instanceof Error ? t(error.message) : t("删除 Todo 失败"));
+    } finally {
+      updatingTodo.current = false;
+      setUpdating(false);
     }
   }
 
@@ -551,9 +806,77 @@ export function TodoDetail({
     : nextStep?.kind === "running" ? t("查看对话")
     : t("继续这段对话");
 
+  const tabChangesPanel = displayedSession?.worktreePath ? (
+    <SessionChangesPanel
+      session={displayedSession}
+      events={events}
+      preferReportedBase={Boolean(displayedSession.branch)}
+      onFeedback={readOnly ? undefined : (feedback) => {
+        actions.addReference(reviewReference(displayedSession.id, feedback));
+        sessionTabs.open({ kind: "session", sessionId: displayedSession.id });
+      }}
+    />
+  ) : undefined;
+
+  const sessionAgentName = (entry: Session) =>
+    bootstrap?.agents.find((agent) => agent.id === entry.agentId)?.name ?? runtimeLabel[entry.runtime];
+
+  const sessionManagement = showTabbedSessions
+    ? {
+        archivedSessions: archived ? undefined : archivedSessions,
+        attentionSessionIds,
+        agentName: sessionAgentName,
+        defaultTitle: todo.title,
+        canRename: (entry: Session) => online && !archived && !readOnly && entry.status !== "archived",
+        onRename: renameSession,
+        canArchive: (entry: Session) =>
+          online && !archived && !detailBusy && entry.status !== "archived" && !sessionTurnActive(entry),
+        onArchive: archiveSession,
+        canRestore: (entry: Session) =>
+          online && !archived && !detailBusy && entry.status === "archived",
+        onRestore: restoreSession,
+        canDelete: (entry: Session) => online && !detailBusy && !sessionTurnActive(entry),
+        onDelete: deleteSession,
+        canPromote: (entry: Session) =>
+          Boolean(
+            online &&
+            !archived &&
+            !readOnly &&
+            !detailBusy &&
+            onSessionProject &&
+            entry.status !== "archived" &&
+            !sessionTurnActive(entry) &&
+            canPromoteDirectory(entry, bootstrap?.home),
+          ),
+        onPromote: (entry: Session) => setProjectSession(entry),
+        onCopyId: (entry: Session) => void copyTextWithFeedback(entry.id, toast, "已复制"),
+        onOpenArchived: (entry: Session) => selectConversation(entry),
+      }
+    : undefined;
+
   return (
-    <ConversationArtifactWorkspace session={tab === "sessions" ? displayedSession : undefined} heading={<>
-      <div className="detail-header todo-detail-header">
+    <ConversationArtifactWorkspace
+      session={tab === "sessions" ? displayedSession : undefined}
+      navigation={
+        showTabbedSessions
+          ? {
+              showOverviewInHeading: false,
+              sessions: archived ? sortedAllSessions : sortedActiveSessions,
+              tabs: sessionTabs,
+              changes: tabChangesPanel,
+              onNewDraft: !archived && !startBlock && !readOnly ? handleNewDraft : undefined,
+              canCloseTab: (entry) =>
+                entry.kind !== "session" && (entry.kind !== "draft" || sessionTabs.tabs.length > 1),
+              onOpenTab: (entry) => {
+                if (entry.kind === "session") setSelectedSessionId(entry.sessionId);
+              },
+              sessionManagement,
+            }
+          : undefined
+      }
+      heading={
+        <div className="todo-detail-heading-stack">
+          <div className="detail-header todo-detail-header">
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={title}>{title}</h1>
           <div className="todo-heading-actions">
@@ -590,7 +913,10 @@ export function TodoDetail({
           ) : null}
           {nextStepText && nextStep ? (
             <span className={`chip ${["approval", "review", "attention"].includes(nextStep.kind) ? "orange" :
-              nextStep.kind === "running" ? "blue" : "dim"}`} title={nextStepHint}>{nextStepText}</span>
+              nextStep.kind === "running" ? "blue chip-running" : "dim"}`} title={nextStepHint}>
+              {nextStep.kind === "running" ? <span className="running-spinner" aria-hidden="true" /> : null}
+              {nextStepText}
+            </span>
           ) : null}
           <span className="todo-detail-fact">{t("{0}优先级", t(priorityLabel[todo.priority]))}</span>
           {group ? (
@@ -621,17 +947,21 @@ export function TodoDetail({
               ? <p className="todo-action-hint" role="status">{startBlock}</p> : null}
           </div>
         ) : null}
-        {progress ? (
-          <div className="todo-reported-progress">
-            <p className="todo-field-content">{t("最近进展 {0}% · {1}", String(progress.percent), progress.summary)}</p>
-            <span className="settings-row-meta">{progressAgent?.name ?? t("Agent")} · {dateTime(progress.reportedAt)}</span>
-            {progressSession ? (
-              <button className="ghost-button" type="button" onClick={() => selectConversation(progressSession)}>
-                {t("查看汇报会话")}
-              </button>
-            ) : null}
-          </div>
-        ) : null}
+        {progress ? (() => {
+          const progressLine = t("最近进展 {0}% · {1}", String(progress.percent), progress.summary);
+          const compactProgressLine = progressLine.replace(/\s+/g, " ").trim();
+          return (
+            <div className="todo-reported-progress">
+              <p className="todo-reported-progress-summary" title={progressLine}>{compactProgressLine}</p>
+              <span className="settings-row-meta">{progressAgent?.name ?? t("Agent")} · {dateTime(progress.reportedAt)}</span>
+              {progressSession ? (
+                <button className="ghost-button" type="button" onClick={() => selectConversation(progressSession)}>
+                  {t("查看汇报会话")}
+                </button>
+              ) : null}
+            </div>
+          );
+        })() : null}
         {archived ? (
           <p id="todo-restore-hint" className="todo-action-hint">
             {t("归档前的状态没有保存。恢复后进入待开始，进度重置为 0%。")}
@@ -665,7 +995,7 @@ export function TodoDetail({
             {t("记忆") + " "} {memoryCount > 0 ? `· ${memoryCount}` : ""}
           </button>
         </div>
-        {tab === "sessions" && readOnly ? (
+        {tab === "sessions" && (evidenceSession || historySession) ? (
           <div className="todo-session-toolbar todo-evidence-toolbar">
             {!evidenceSession && sessions.length > 1 ? (
               <ChoiceSelect aria-label={t("会话")} value={displayedSessionId ?? ""}
@@ -680,23 +1010,9 @@ export function TodoDetail({
             {displayedSession ? <ConversationOverview key={displayedSession.id} session={displayedSession}
               onOpenChanges={openChanges} actions={[]} /> : null}
           </div>
-        ) : tab === "sessions" ? (
-          <TodoConversationControls
-            agents={bootstrap?.agents ?? []}
-            sessions={sessions}
-            current={displayedSession}
-            busy={creating || sending}
-            onSelectSession={selectConversation}
-            onNewSession={openNewConversation}
-            startBlock={startBlock}
-            onArchive={archiveSession}
-            onOpenChanges={openChanges}
-            onPromoteWorkspace={onSessionProject && displayedSession && !readOnly &&
-                canPromoteDirectory(displayedSession, bootstrap?.home) ? setProjectSession : undefined}
-          />
         ) : null}
       </div>
-    </>}>
+    </div>}>
       <div className={tab === "sessions" ? "detail-body todo-session-body todo-workflow-body" : "detail-body todo-workflow-body"}>
         <TodoApprovals
           todo={todo}
@@ -706,11 +1022,45 @@ export function TodoDetail({
           acceptBlock={approvalBlock}
           mutationsPaused={updating || creating || sending}
           onOpenSession={(session, focusId) => openEvidence(session, "overview", focusId)}
+          onJumpToSession={(session) => showCurrentConversation(session.id, true)}
           onOpenLink={openLink}
           onResolve={resolveAction}
         />
         {tab === "sessions" ? (
           <>
+            {!readOnly && otherPendingRequests.length > 0 ? (
+              <div className="todo-sessions-pending-banner" role="status">
+                <span>
+                  {otherQuestionSession
+                    ? t(
+                        "其他会话「{0}」有待回答问题：{1}",
+                        otherQuestionSession.title.trim() || t("未命名会话"),
+                        formatNeedsMeReason(`等待回答：${otherPendingRequests[0].id}`, otherPendingRequests, todo.id),
+                      )
+                    : t(
+                        "有 {0} 项待你确认：{1}",
+                        String(otherPendingRequests.length),
+                        otherPendingRequests[0].action.kind === "askUser"
+                          ? formatNeedsMeReason(`等待回答：${otherPendingRequests[0].id}`, otherPendingRequests, todo.id)
+                          : otherPendingRequests[0].title,
+                      )}
+                </span>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => {
+                    if (otherQuestionSession) {
+                      showCurrentConversation(otherQuestionSession.id, true);
+                    } else {
+                      setTab("overview");
+                      focusEvidence(todoActionCardId(otherPendingRequests[0].id));
+                    }
+                  }}
+                >
+                  {t(otherQuestionSession ? "切到该会话回答" : "查看审批与验收")}
+                </button>
+              </div>
+            ) : null}
             {readOnly && displayedSession ? (
               <div className="todo-history-banner">
                 <button ref={returnFromHistory} type="button" className="ghost-button" onClick={() => {
@@ -724,6 +1074,26 @@ export function TodoDetail({
                 </button>
                 <span>{displayedSession.title || t("未命名会话")} · {t(sessionStatusLabel[displayedSession.status])}
                   {displayedSession.status === "archived" ? ` · ${dateTime(displayedSession.createdAt)}` : ""}</span>
+                {historySession && !archived ? (
+                  <div className="todo-history-banner-actions">
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      disabled={!online || detailBusy}
+                      onClick={() => void restoreSession(displayedSession)}
+                    >
+                      {t("恢复会话")}
+                    </button>
+                    <button
+                      type="button"
+                      className="settings-entity-delete"
+                      disabled={!online || detailBusy}
+                      onClick={() => void deleteSession(displayedSession)}
+                    >
+                      {t("删除会话")}
+                    </button>
+                  </div>
+                ) : null}
                 <ConversationIdentity session={displayedSession} events={events} />
               </div>
             ) : null}
@@ -741,7 +1111,21 @@ export function TodoDetail({
               session={displayedSession}
               events={events}
               pendingApprovalId={pending?.id}
-              emptyTitle={archived ? t("还没有会话") : newConversation ? t("新对话") : t("开始对话")}
+              emptyTitle={archived ? t("还没有会话") : activeDraftId ? t("新对话") : t("开始对话")}
+              emptyContent={!archived ? (
+                <DraftHero
+                  compact
+                  title={activeDraftId ? t("新会话") : t("开始对话")}
+                  workspaceLabel={activeWorkspace?.name ?? t("临时工作区")}
+                  subtitle={
+                    draftAgent
+                      ? draftAgent.name === runtimeLabel[draftAgent.runtime]
+                        ? draftAgent.name
+                        : `${draftAgent.name} · ${runtimeLabel[draftAgent.runtime]}`
+                      : undefined
+                  }
+                />
+              ) : undefined}
               targetSeq={messageTarget?.sessionId === displayedSessionId ? messageTarget?.seq : undefined}
               targetRequest={messageTarget?.sessionId === displayedSessionId ? messageTarget?.request : undefined}
               {...actions.timeline}
@@ -789,14 +1173,20 @@ export function TodoDetail({
                   <div className="todo-field-content">{todo.title}</div>
                 </details>
               ) : null}
+              {progress && (progress.summary.includes("\n") || progress.summary.length > 90) ? (
+                <section>
+                  <h3>{t("最近进展")} · {progress.percent}%</h3>
+                  <div className="todo-field-content">{progress.summary}</div>
+                </section>
+              ) : null}
             </div>
             <div className="card">
               <h3>{t("属性")}</h3>
               <div className="kv">
                 <span className="k">{t("状态")}</span>
                 <span>{t(todoStatusLabel[todo.status])}
-                  {(todo.status === "needs_me" || todo.status === "blocked") && todo.needsMeReason
-                    ? ` · ${todo.needsMeReason}` : ""}</span>
+                  {(todo.status === "needs_me" || todo.status === "blocked") && formattedNeedsMeReason
+                    ? ` · ${formattedNeedsMeReason}` : ""}</span>
                 {todo.completedAt ? (
                   <>
                     <span className="k">{t("完成时间")}</span>
@@ -815,6 +1205,16 @@ export function TodoDetail({
                 <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("临时工作区")}</span>
                 <span className="k">{t("来源")}</span>
                 <span>{sourceLabel(todo.source)}</span>
+                {todo.tags.length > 0 ? (
+                  <>
+                    <span className="k">{t("标签")}</span>
+                    <span>
+                      {todo.tags.map((tag) => (
+                        <span className="chip dim" key={tag} style={{ marginRight: 4 }}>{tag}</span>
+                      ))}
+                    </span>
+                  </>
+                ) : null}
                 <span className="k">{t("创建时间")}</span>
                 <span>{dateTime(todo.createdAt)}</span>
               </div>
@@ -826,23 +1226,35 @@ export function TodoDetail({
                 <button type="button" className="ghost-button" onClick={() => void copyHandoff()}>{t("复制交接摘要")}</button>
                 {onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
               </div>
-              {!archived ? (
-                <div className="todo-overview-lifecycle">
-                  <div className="todo-workflow-actions">
-                    <button type="button" className="ghost-button" disabled={!online || detailBusy || (!closed && Boolean(closureBlock))}
-                      aria-describedby={!online || (!closed && closureBlock) ? "todo-close-hint" : undefined}
-                      onClick={() => void updateStatus(closed ? "ready" : "done")}>
-                      {t(closed ? "重新打开" : "标记完成")}
-                    </button>
-                    <button type="button" className="ghost-button" disabled={!online || detailBusy || Boolean(closureBlock)}
-                      aria-describedby={!online || closureBlock ? "todo-close-hint" : undefined}
-                      onClick={() => void updateStatus("archived")}>{t("归档")}</button>
-                  </div>
-                  {!online || closureBlock ? (
-                    <p id="todo-close-hint" className="todo-action-hint">{!online ? t("连接恢复后可用") : closureBlock}</p>
+              <div className="todo-overview-lifecycle">
+                <div className="todo-workflow-actions">
+                  {!archived ? (
+                    <>
+                      <button type="button" className="ghost-button" disabled={!online || detailBusy || (!closed && Boolean(closureBlock))}
+                        aria-describedby={!online || (!closed && closureBlock) ? "todo-close-hint" : undefined}
+                        onClick={() => void updateStatus(closed ? "ready" : "done")}>
+                        {t(closed ? "重新打开" : "标记完成")}
+                      </button>
+                      <button type="button" className="ghost-button" disabled={!online || detailBusy || Boolean(closureBlock)}
+                        aria-describedby={!online || closureBlock ? "todo-close-hint" : undefined}
+                        onClick={() => void updateStatus("archived")}>{t("归档")}</button>
+                    </>
                   ) : null}
+                  <button
+                    type="button"
+                    className="settings-entity-delete"
+                    disabled={!online || detailBusy || running}
+                    onClick={() => void deleteTodo()}
+                  >
+                    {t("删除 Todo")}
+                  </button>
                 </div>
-              ) : null}
+                {!online || (!archived && closureBlock) || runningBlock ? (
+                  <p id="todo-close-hint" className="todo-action-hint">
+                    {!online ? t("连接恢复后可用") : (!archived && closureBlock) || runningBlock}
+                  </p>
+                ) : null}
+              </div>
             </footer>
           </>
         ) : null}
@@ -992,10 +1404,13 @@ export function TodoDetail({
         ) : null}
         {tab === "sessions" && !readOnly ? (
           <ConversationComposer
-            key={newConversation}
-            session={displayedSession} draftAgent={draftAgent} availableAgents={bootstrap?.agents ?? []}
+            key={activeDraftId ?? displayedSessionId ?? "todo"}
+            session={displayedSession} draftAgent={draftAgent} availableAgents={composerAgents}
             preferAgentPreset={Boolean(draftAgentChoice)}
-            onSelectDraftAgent={setDraftAgentChoice} events={events} connected={online}
+            onSelectDraftAgent={(agentId) => {
+              if (!activeDraftId) return;
+              setDraftAgents((prev) => ({ ...prev, [activeDraftId]: agentId }));
+            }} events={events} connected={online}
             submitting={detailBusy} stopping={displayedSession !== undefined && stopping === displayedSession.id}
             draftKey={composerKey}
             draftPatch={actions.draftPatch} onDraftPatchApplied={actions.consumePatch}
@@ -1006,6 +1421,15 @@ export function TodoDetail({
             workspaceName={activeWorkspace?.name}
             reviewWorkspaceId={activeWorkspaceId}
             onOpenChanges={openChanges}
+            bannerSlot={
+              !readOnly && sessionPendingQuestions.length > 0 ? (
+                <PendingQuestionBanner
+                  questions={sessionPendingQuestions}
+                  disabled={!online || detailBusy}
+                  onAnswer={answerSessionQuestion}
+                />
+              ) : undefined
+            }
           />
         ) : null}
       </div>
@@ -1151,7 +1575,9 @@ function EditTodoModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const { rpc, bootstrap, connection } = useApp();
+  const { rpc, bootstrap, connection, refresh, toast } = useApp();
+  const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
+  const [creatingEntity, setCreatingEntity] = useState<"group" | "agent" | null>(null);
   const [original] = useState(todo);
   const projects = bootstrap?.projects;
   const [originalProjectId] = useState(() => projects ? todoProject(original, projects)?.id ?? "" : "");
@@ -1162,6 +1588,8 @@ function EditTodoModal({
   const [criteriaBase, setCriteriaBase] = useState(original);
   const [status, setStatus] = useState<TodoStatus>(original.status);
   const [priority, setPriority] = useState<Priority>(original.priority);
+  const [quadrant, setQuadrant] = useState<Quadrant>(original.quadrant);
+  const [tagsText, setTagsText] = useState((original.tags ?? []).join(", "));
   const originalDueAt = original.dueAt ? localDateTimeInput(new Date(original.dueAt)) : "";
   const originalPlannedStart = original.plannedStartAt ? localDateTimeInput(new Date(original.plannedStartAt)) : "";
   const [plannedStart, setPlannedStart] = useState(originalPlannedStart);
@@ -1183,20 +1611,38 @@ function EditTodoModal({
   const group = groups.find((entry) => entry.id === groupId);
   const compatibleGroupIds = new Set(
     groups
-      .filter(
-        (entry) => entry.allowedWorkspaceIds.length === 0 ||
-          workspaceIds.every((id) => entry.allowedWorkspaceIds.includes(id)),
-      )
+      .filter((entry) => workspaceIds.every((id) => groupAllowsWorkspace(entry, id)))
       .map((entry) => entry.id),
   );
-  const agents = bootstrap?.agents ?? [];
-  const workspaceOptions = (bootstrap?.workspaces ?? []).map((workspace) => ({
+  const groupMemberIds = new Set(
+    group
+      ? [
+          group.leadAgentId,
+          ...(bootstrap?.memberships ?? [])
+            .filter((entry) => entry.groupId === group.id)
+            .map((entry) => entry.agentId),
+        ]
+      : [],
+  );
+  const agents = [...(bootstrap?.agents ?? [])].sort(
+    (a, b) => Number(groupMemberIds.has(b.id)) - Number(groupMemberIds.has(a.id)),
+  );
+  const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
+  const workspaceOptions = workspaces.map((workspace) => ({
     value: workspace.id,
     label: workspace.name,
     description: workspace.path,
-    disabled: Boolean(group?.allowedWorkspaceIds.length && !group.allowedWorkspaceIds.includes(workspace.id)),
+    icon: <WorkspaceBadge name={workspace.name} />,
+    disabled: Boolean(group && !groupAllowsWorkspace(group, workspace.id)),
   }));
 
+  const parsedTags = Array.from(
+    new Set(tagsText.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean)),
+  );
+  const tagsChanged = JSON.stringify(parsedTags) !== JSON.stringify(original.tags ?? []);
+  const invalidDates = Boolean(
+    plannedStart && dueAt && Date.parse(plannedStart) > Date.parse(dueAt),
+  );
   const groupChanged = groupId !== (original.groupId ?? "");
   const assigneeChanged = assigneeId !== (original.assigneeAgentId ?? "");
   const workspaceIdsChanged =
@@ -1209,11 +1655,12 @@ function EditTodoModal({
   const criteriaConflict = criteriaChanged && (todo.doneWhen !== criteriaBase.doneWhen ||
     (todo.doneWhenRevision ?? null) !== (criteriaBase.doneWhenRevision ?? null));
   const dirty = title !== original.title || description !== original.description || criteriaChanged ||
-    status !== original.status || priority !== original.priority || projectId !== originalProjectId ||
+    status !== original.status || priority !== original.priority || quadrant !== original.quadrant ||
+    tagsChanged || projectId !== originalProjectId ||
     plannedStart !== originalPlannedStart || dueAt !== originalDueAt || prerequisitesChanged ||
     groupChanged || assigneeChanged || workspaceIdsChanged;
   const saveDisabled = saving || busy || connection !== "online" || invalidStatus || invalidAssignment ||
-    criteriaConflict || !title.trim();
+    invalidDates || criteriaConflict || !title.trim();
 
   function close() {
     if (savingRequest.current || (dirty && !window.confirm(t("放弃当前 Todo 草稿？")))) return;
@@ -1249,7 +1696,7 @@ function EditTodoModal({
         doneWhen: criteriaChanged ? doneWhen : null,
         status: status !== original.status ? status : null,
         priority: priority !== original.priority ? priority : null,
-        quadrant: null,
+        quadrant: quadrant !== original.quadrant ? quadrant : null,
         dueAt: dueAt && dueAt !== originalDueAt ? new Date(dueAt).toISOString() : null,
         clearDueAt: !dueAt && dueAt !== originalDueAt,
         plannedStartAt: plannedStart && plannedStart !== originalPlannedStart ? new Date(plannedStart).toISOString() : null,
@@ -1270,7 +1717,7 @@ function EditTodoModal({
         clearNeedsMe: null,
         progress: null,
         plan: null,
-        tags: null,
+        tags: tagsChanged ? parsedTags : null,
       };
       await rpc("todo.update", params);
       await onSaved();
@@ -1283,31 +1730,40 @@ function EditTodoModal({
   }
 
   return (
-    <Modal
-      title={t("编辑 Todo")}
-      initialFocus="#edit-todo-title"
-      returnFocus={returnFocus}
-      onClose={close}
-      footer={
-        <>
-          <button className="ghost-button" disabled={saving} onClick={close}>
-            {t("取消")}
-          </button>
-          <button className="primary-button" disabled={saveDisabled} onClick={() => void save()}>
-            {saving ? t("保存中…") : t("保存")}
-          </button>
-        </>
-      }
-    >
+    <>
+      <Modal
+        title={t("编辑 Todo")}
+        width={660}
+        initialFocus="#edit-todo-title"
+        returnFocus={returnFocus}
+        onClose={close}
+        footer={
+          <>
+            <button className="ghost-button" disabled={saving} onClick={close}>
+              {t("取消")}
+            </button>
+            <button className="primary-button" disabled={saveDisabled} onClick={() => void save()}>
+              {saving ? t("保存中…") : t("保存")}
+            </button>
+          </>
+        }
+      >
       {saveError ? <p className="todo-inline-error" role="alert">{saveError}</p> : null}
       {connection !== "online" ? <p className="todo-action-hint" role="status">{t("连接恢复后可用")}</p> : null}
-      <fieldset disabled={saving} style={{ border: 0, margin: 0, padding: 0, minWidth: 0, display: "grid", gap: 12 }}>
+      <fieldset disabled={saving} style={{ border: 0, margin: 0, padding: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 12 }}>
         {projects?.length && projectId ? (
           <div>
             <label htmlFor="edit-todo-project" className="field-label">{t("所属项目")}</label>
             <ChoiceSelect id="edit-todo-project" value={projectId}
               options={projects.filter((project) => !project.archived || project.id === originalProjectId)
-                .map((project) => ({ value: project.id, label: projectName(project, t("个人待办")) }))}
+                .map((project) => {
+                  const title = projectName(project, t("个人待办"));
+                  return {
+                    value: project.id,
+                    label: title,
+                    icon: project.workspaceId ? <WorkspaceBadge name={title} /> : <UnsetIcon />,
+                  };
+                })}
               onChange={setProjectId} />
           </div>
         ) : null}
@@ -1339,7 +1795,7 @@ function EditTodoModal({
             </>
           ) : null}
         </div>
-        <div className="row-2">
+        <div className="form-row-2">
           <div>
             <label className="field-label" htmlFor="edit-todo-status">{t("状态")}</label>
             <ChoiceSelect
@@ -1363,35 +1819,91 @@ function EditTodoModal({
             />
           </div>
         </div>
-        <div className="row-2">
+        <div className="form-row-2">
           <div>
-            <label className="field-label" htmlFor="edit-todo-planned">{t("计划开始")}</label>
-            <input className="text-input" id="edit-todo-planned" type="datetime-local"
-              value={plannedStart} onChange={(event) => setPlannedStart(event.target.value)} />
+            <label className="field-label" htmlFor="edit-todo-quadrant">{t("象限")}</label>
+            <ChoiceSelect
+              id="edit-todo-quadrant"
+              value={quadrant}
+              options={quadrantOptions.map((value) => ({ value, label: t(quadrantLabel[value]) }))}
+              onChange={setQuadrant}
+            />
           </div>
           <div>
-            <label className="field-label" htmlFor="edit-todo-due">{t("截止时间")}</label>
+            <label className="field-label" htmlFor="edit-todo-tags">{t("标签（逗号分隔）")}</label>
             <input
+              id="edit-todo-tags"
               className="text-input"
-              id="edit-todo-due"
-              type="datetime-local"
-              value={dueAt}
-              onChange={(event) => setDueAt(event.target.value)}
+              value={tagsText}
+              onChange={(event) => setTagsText(event.target.value)}
+              placeholder={t("例如：前端, 紧急修复")}
             />
           </div>
         </div>
-        <div className="row-2">
+        <div className="form-row-2">
+          <div>
+            <label className="field-label" htmlFor="edit-todo-planned">{t("计划开始")}</label>
+            <div className="todo-date-control">
+              <input className="text-input" id="edit-todo-planned" type="datetime-local"
+                value={plannedStart} onChange={(event) => setPlannedStart(event.target.value)} />
+              {plannedStart ? (
+                <button
+                  type="button"
+                  className="ghost-button todo-date-clear"
+                  aria-label={t("清空")}
+                  title={t("清空")}
+                  onClick={() => setPlannedStart("")}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+          <div>
+            <label className="field-label" htmlFor="edit-todo-due">{t("截止时间")}</label>
+            <div className="todo-date-control">
+              <input
+                className="text-input"
+                id="edit-todo-due"
+                type="datetime-local"
+                value={dueAt}
+                onChange={(event) => setDueAt(event.target.value)}
+              />
+              {dueAt ? (
+                <button
+                  type="button"
+                  className="ghost-button todo-date-clear"
+                  aria-label={t("清空")}
+                  title={t("清空")}
+                  onClick={() => setDueAt("")}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+        {invalidDates ? <p className="todo-inline-error" role="alert">{t("计划开始时间必须早于或等于截止时间。")}</p> : null}
+        <div className="form-row-2">
           <div>
             <div className="field-label" id="edit-todo-group-label">{t("小组")}</div>
             <ChoiceSelect
               aria-labelledby="edit-todo-group-label"
               value={groupId}
+              actions={[{
+                id: "create-group",
+                label: t("新建小组…"),
+                icon: <AddGroupIcon />,
+                disabled: saving || connection !== "online",
+                onSelect: () => setCreatingEntity("group"),
+              }]}
               options={[
-                { value: "", label: t("未分配") },
+                { value: "", label: t("未分配"), icon: <UnsetIcon /> },
                 ...(groupId && !group ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
                 ...groups.map((entry) => ({
                   value: entry.id,
-                  label: `${entry.emoji} ${entry.name}`,
+                  label: entry.name,
+                  icon: <GroupBadge emoji={entry.emoji} />,
                   disabled: !compatibleGroupIds.has(entry.id),
                 })),
               ]}
@@ -1399,21 +1911,39 @@ function EditTodoModal({
             />
           </div>
           <div>
-            <div className="field-label" id="edit-todo-assignee-label">{t("Todo 默认 Agent")}</div>
+            <div className="field-label" id="edit-todo-assignee-label">{group ? t("组内执行 Agent（可选）") : t("单个 Agent")}</div>
             <ChoiceSelect
               aria-labelledby="edit-todo-assignee-label"
               value={assigneeId}
+              actions={[{
+                id: "create-agent",
+                label: t("新建 Agent…"),
+                icon: <AddAgentIcon />,
+                disabled: saving || connection !== "online",
+                onSelect: () => setCreatingEntity("agent"),
+              }]}
               options={[
-                { value: "", label: group ? t("由组长决定") : t("未指定") },
+                { value: "", label: group ? t("由组长决定") : t("未指定"), icon: <UnsetIcon /> },
                 ...(assigneeId && !agents.some((agent) => agent.id === assigneeId)
                   ? [{ value: assigneeId, label: t("当前 Agent 不可用"), disabled: true }]
                   : []),
-                ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${agent.title}` })),
+                ...agents.map((agent) => ({
+                  value: agent.id,
+                  label: `${agent.name} · ${agent.title}`,
+                  icon: <AgentBadge name={agent.name} color={agent.color} />,
+                })),
               ]}
               onChange={setAssigneeId}
             />
           </div>
         </div>
+        <p className="settings-row-meta">
+          {group
+            ? t("已指定小组「{0}」：开工默认由组长接手，也可在右侧指定由组内哪个 Agent 执行，并遵循小组规则与权限。", group.name)
+            : assigneeId
+              ? t("将直接由该单个 Agent 独立执行，不受小组规则或工作区限制。")
+              : t("当前未分配具体小组或 Agent，创建/开工时将按所属项目默认配置处理。")}
+        </p>
         <div>
           <div className="field-label" id="edit-todo-workspaces">{t(projects ? "执行目录（可多选）" : "工作区（可多选）")}</div>
           <MultiChoicePicker
@@ -1424,6 +1954,14 @@ function EditTodoModal({
             emptyLabel={t("临时工作区")}
             values={workspaceIds}
             options={workspaceOptions}
+            actions={canAddDirectory ? [{
+              id: "add-directory",
+              label: t(projects ? "添加执行目录…" : "添加工作区…"),
+              icon: <AddDirectoryIcon />,
+              disabled: saving || connection !== "online" || addingDirectory,
+              onSelect: () => void addWorkspace((workspace) =>
+                setWorkspaceIds((prev) => (prev.includes(workspace.id) ? prev : [...prev, workspace.id]))),
+            }] : undefined}
             onChange={setWorkspaceIds}
             disabled={saving}
           />
@@ -1453,6 +1991,28 @@ function EditTodoModal({
           />
         </div>
       </fieldset>
-    </Modal>
+      </Modal>
+      {creatingEntity === "group" ? (
+        <GroupFormModal
+          onClose={() => setCreatingEntity(null)}
+          onSaved={async (created) => {
+            await refresh();
+            if (workspaceIds.every((id) => groupAllowsWorkspace(created, id))) setGroupId(created.id);
+            setCreatingEntity(null);
+            toast(t("小组已创建"), "success");
+          }}
+        />
+      ) : creatingEntity === "agent" ? (
+        <AgentFormModal
+          onClose={() => setCreatingEntity(null)}
+          onSaved={async (created) => {
+            await refresh();
+            setAssigneeId(created.id);
+            setCreatingEntity(null);
+            toast(t("Agent 已创建"), "success");
+          }}
+        />
+      ) : null}
+    </>
   );
 }

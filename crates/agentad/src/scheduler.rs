@@ -140,12 +140,40 @@ async fn tick(state: &AppState) -> Result<()> {
 }
 
 async fn next_event(state: &AppState, limits: &Limits) -> Result<bool> {
+    next_event_inner(state, limits, true).await
+}
+
+async fn next_event_inner(
+    state: &AppState,
+    limits: &Limits,
+    spawn_chief_review: bool,
+) -> Result<bool> {
     // Todo pause/resume uses this same lock. Check the persisted pause on
     // claim, after acquiring it, even if the entry was queued before pause.
-    let _update = state.session_updates.lock().await;
+    let update = state.session_updates.lock().await;
     let Some(event) = automation::claim(&state.store, Utc::now()).await? else {
         return Ok(false);
     };
+    if event.kind == crate::chief_review::EVENT_KIND {
+        // Release session_updates before gathering git diff or invoking run_oneshot.
+        drop(update);
+        if spawn_chief_review {
+            tokio::spawn({
+                let state = state.clone();
+                async move {
+                    if let Err(error) = crate::chief_review::deliver(&state, &event).await {
+                        tracing::warn!(%error, key = %event.key, "chief review delivery failed");
+                        let _ =
+                            finish(&state, &event, Some(&error.to_string()), false).await;
+                    }
+                }
+            });
+        } else if let Err(error) = crate::chief_review::deliver(state, &event).await {
+            tracing::warn!(%error, key = %event.key, "chief review delivery failed");
+            let _ = finish(state, &event, Some(&error.to_string()), false).await;
+        }
+        return Ok(true);
+    }
     let result = match event.kind.as_str() {
         "source" => {
             async {
@@ -179,13 +207,14 @@ async fn next_event(state: &AppState, limits: &Limits) -> Result<bool> {
 
 #[cfg(test)]
 pub(crate) async fn deliver_next_for_test(state: &AppState) -> Result<bool> {
-    next_event(
+    next_event_inner(
         state,
         &Limits {
             concurrent: i64::MAX,
             daily: i64::MAX,
             per_todo: i64::MAX,
         },
+        false,
     )
     .await
 }
@@ -427,7 +456,14 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
             text: request.prompt.unwrap_or_default(),
             attachments: None,
         };
-        rpc::send_session_locked(state, params).await
+        rpc::send_session_with_metadata_locked(
+            state,
+            params,
+            request
+                .question_answer
+                .map(|qa| serde_json::json!({ "questionAnswer": qa })),
+        )
+        .await
     } else {
         let initial_prompt = if request.followup {
             request.prompt.map(|check| {

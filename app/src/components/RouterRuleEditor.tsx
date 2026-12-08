@@ -111,7 +111,7 @@ export function RouterRuleEditor({ rule, groups, workspaces, saving, onSave, onC
           });
         }}
       >
-        <div className="row-2">
+        <div className="form-row-2">
           <div>
             <label className="field-label" htmlFor="router-rule-name">{t("名称")}</label>
             <input id="router-rule-name" className="text-input" autoFocus required disabled={saving}
@@ -123,7 +123,7 @@ export function RouterRuleEditor({ rule, groups, workspaces, saving, onSave, onC
               disabled={saving} value={draft.priority} onChange={(event) => setDraft({ ...draft, priority: event.currentTarget.value })} />
           </div>
         </div>
-        <div className="row-2">
+        <div className="form-row-2">
           <div>
             <label className="field-label" htmlFor="router-rule-kind">{t("匹配方式")}</label>
             <ChoiceSelect id="router-rule-kind" value={draft.matchKind} disabled={saving}

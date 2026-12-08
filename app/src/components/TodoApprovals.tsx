@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import type { PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
+import type { ChiefReview, PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { isChiefReviewActive } from "../lib/todoLifecycle";
 import { todoPullRequestUrl } from "./TodoPullRequests";
 
 function actionLabel(action: PendingAction): string {
@@ -11,7 +12,7 @@ function actionLabel(action: PendingAction): string {
     case "askUser":
       return t("待回答");
     case "todoComplete":
-      return t("待验收");
+      return isChiefReviewActive(action) ? t("总管初审中") : t("待验收");
     case "larkReply":
       return t("回复飞书");
     case "githubComment":
@@ -26,6 +27,13 @@ function outcomeLabel(action: PendingAction): string {
   if (action.status === "failed") return t("执行失败");
   if (action.action.kind === "askUser") return t(action.status === "approved" ? "已回答" : "已关闭");
   if (action.action.kind === "todoComplete") {
+    if (action.status === "rejected" && action.chiefReview?.status === "rejected") {
+      return t(
+        "总管已自动打回（第 {0}/{1} 轮）",
+        String(action.chiefReview.round),
+        String(action.chiefReview.maxRounds),
+      );
+    }
     return t(action.status === "approved" ? "已验收" : "已退回");
   }
   return t(action.status === "approved" ? "已批准" : "已拒绝");
@@ -40,42 +48,111 @@ function reviewBlock(todo: Todo, action: PendingAction): string | undefined {
   }
 }
 
+function ChiefReviewSummary({ review }: { review?: ChiefReview | null }) {
+  if (!review) return null;
+  const meta = review.status === "pending"
+    ? {
+        label: t("等待总管初审"),
+        tone: "running",
+        fallback: t(
+          "已提交总管（{0}）只读初审（第 {1}/{2} 轮），你也可以直接拍板。",
+          review.agentName,
+          String(review.round),
+          String(review.maxRounds),
+        ),
+      }
+    : review.status === "running"
+      ? {
+          label: t("总管初审中"),
+          tone: "running",
+          fallback: t(
+            "{0} 正在独立只读核对完成标准与交付物（第 {1}/{2} 轮）…",
+            review.agentName,
+            String(review.round),
+            String(review.maxRounds),
+          ),
+        }
+      : review.status === "passed"
+        ? { label: t("总管初审通过"), tone: "passed", fallback: "" }
+        : review.status === "rejected"
+          ? { label: t("总管已自动打回"), tone: "rejected", fallback: "" }
+          : review.status === "escalated"
+            ? {
+                label: t("打回达上限 · 待你拍板"),
+                tone: "warn",
+                fallback: t("已自动打回 {0} 轮仍存在缺口，请直接查看意见并决定。", String(review.maxRounds)),
+              }
+            : { label: t("初审异常 · 已转人工"), tone: "warn", fallback: "" };
+  const summary = review.summary.trim() || meta.fallback;
+  return (
+    <div className={`chief-review-box tone-${meta.tone}`}>
+      <div className="chief-review-head">
+        <span className="chief-review-badge">{meta.label}</span>
+        <span className="settings-row-meta">
+          {review.agentName} · {t("第 {0}/{1} 轮", String(review.round), String(review.maxRounds))}
+        </span>
+      </div>
+      {summary ? <p className="chief-review-summary">{summary}</p> : null}
+      {review.checks.length > 0 ? (
+        <ul className="chief-review-checks">
+          {review.checks.map((check, index) => (
+            <li key={`${index}-${check.criterion}`} className={`chief-review-check ${check.passed ? "ok" : "miss"}`}>
+              <span className="chief-review-mark" aria-hidden="true">{check.passed ? "✓" : "✗"}</span>
+              <div>
+                <div className="chief-review-criterion">{check.criterion}</div>
+                {check.note ? <div className="chief-review-note">{check.note}</div> : null}
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 function ReviewEvidence({ action, currentCriteria, onOpenLink }: {
   action: PendingAction;
   currentCriteria?: string;
   onOpenLink: (url: string) => void;
 }) {
+  const { bootstrap } = useApp();
   const snapshot = action.completionSnapshot;
+  const workspaceName = snapshot?.workspaceId
+    ? bootstrap?.workspaces.find((w) => w.id === snapshot.workspaceId)?.name ?? snapshot.workspaceId
+    : undefined;
   const evidence = snapshot && [
     snapshot.branch && t("分支 {0}", snapshot.branch),
-    snapshot.workspaceId && t("工作区 {0}", snapshot.workspaceId),
+    workspaceName && t("工作区 {0}", workspaceName),
     snapshot.turnId && t("回合 {0}", snapshot.turnId),
   ].filter(Boolean);
   return (
-    <dl className="todo-review-evidence">
-      <dt>{t("提交时的完成标准")}</dt>
-      <dd>{snapshot ? snapshot.doneWhen.trim() || t("未填写完成标准") : t("提交时未保存")}</dd>
-      {currentCriteria !== undefined ? <>
-        <dt>{t("当前完成标准")}</dt>
-        <dd>{currentCriteria.trim() || t("未填写完成标准")}</dd>
-      </> : null}
-      <dt>{t("交付说明")}</dt>
-      <dd>{action.detail}</dd>
-      {evidence?.length || snapshot?.pullRequests.length ? <>
-        <dt>{t("证据引用")}</dt>
-        {evidence?.length ? <dd>{evidence.join(" · ")}</dd> : null}
-        {[...new Set(snapshot?.pullRequests)].map((value) => {
-          const url = todoPullRequestUrl(value);
-          return <dd key={value}>{url ? (
-            <a href={url} target="_blank" rel="noreferrer" onClick={(event) => {
-              if (!window.agenta?.openExternal) return;
-              event.preventDefault();
-              onOpenLink(url);
-            }}>{url}</a>
-          ) : t("链接不可用")}</dd>;
-        })}
-      </> : null}
-    </dl>
+    <>
+      <ChiefReviewSummary review={action.chiefReview} />
+      <dl className="todo-review-evidence">
+        <dt>{t("提交时的完成标准")}</dt>
+        <dd>{snapshot ? snapshot.doneWhen.trim() || t("未填写完成标准") : t("提交时未保存")}</dd>
+        {currentCriteria !== undefined ? <>
+          <dt>{t("当前完成标准")}</dt>
+          <dd>{currentCriteria.trim() || t("未填写完成标准")}</dd>
+        </> : null}
+        <dt>{t("交付说明")}</dt>
+        <dd>{action.detail}</dd>
+        {evidence?.length || snapshot?.pullRequests.length ? <>
+          <dt>{t("证据引用")}</dt>
+          {evidence?.length ? <dd>{evidence.join(" · ")}</dd> : null}
+          {[...new Set(snapshot?.pullRequests)].map((value) => {
+            const url = todoPullRequestUrl(value);
+            return <dd key={value}>{url ? (
+              <a href={url} target="_blank" rel="noreferrer" onClick={(event) => {
+                if (!window.agenta?.openExternal) return;
+                event.preventDefault();
+                onOpenLink(url);
+              }}>{url}</a>
+            ) : t("链接不可用")}</dd>;
+          })}
+        </> : null}
+      </dl>
+    </>
   );
 }
 
@@ -166,7 +243,7 @@ function ReviewDecision({ id, disabled, approveBlock, busy, ownerSubmission, onD
   );
 }
 
-export function TodoApprovals({ todo, visible, sessions, actions: recentActions, acceptBlock, mutationsPaused, onOpenSession, onOpenLink, onResolve }: {
+export function TodoApprovals({ todo, visible, sessions, actions: recentActions, acceptBlock, mutationsPaused, onOpenSession, onJumpToSession, onOpenLink, onResolve }: {
   todo: Todo;
   visible: boolean;
   sessions: Session[];
@@ -174,6 +251,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
   acceptBlock?: string;
   mutationsPaused: boolean;
   onOpenSession: (session: Session, focusId: string) => void;
+  onJumpToSession?: (session: Session) => void;
   onOpenLink: (url: string) => void;
   onResolve: (action: PendingAction, params: ResolveActionParams) => Promise<PendingAction>;
 }) {
@@ -241,10 +319,28 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
       return <span className="settings-row-meta">{t("owner 手动提交")}</span>;
     }
     const session = sessions.find((entry) => entry.id === action.sessionId);
+    const sessionTitle = session?.title.trim() || t("未命名会话");
     return session ? (
-      <button type="button" className="ghost-button" onClick={() => onOpenSession(session, todoActionCardId(action.id))}>
-        {t("查看提交会话")}
-      </button>
+      <>
+        <span className="approval-session-badge" title={sessionTitle}>
+          {t("来源会话 · {0}", sessionTitle)}
+        </span>
+        {action.status === "pending" &&
+        action.action.kind === "askUser" &&
+        session.status !== "archived" &&
+        onJumpToSession ? (
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => onJumpToSession(session)}
+          >
+            {t("去会话中回答")}
+          </button>
+        ) : null}
+        <button type="button" className="ghost-button" onClick={() => onOpenSession(session, todoActionCardId(action.id))}>
+          {t("查看提交会话")}
+        </button>
+      </>
     ) : <span className="settings-row-meta">{t("来源会话不可用")}</span>;
   }
 

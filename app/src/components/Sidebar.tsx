@@ -9,12 +9,13 @@ import "./conversation-navigation.css";
 type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "conversation" | "schedule" | "today" | "upcoming" | "archive";
 
 function SideLink({
-  label, icon, active, count, description, onClick,
+  label, icon, active, count, runningCount, description, onClick,
 }: {
   label: string;
   icon: NavIcon;
   active: boolean;
   count?: number;
+  runningCount?: number;
   description?: string;
   onClick: () => void;
 }) {
@@ -29,18 +30,29 @@ function SideLink({
     >
       <span className="side-icon" data-icon={icon} aria-hidden="true" />
       <span className="side-label">{label}</span>
-      {count ? <span className="side-count">{count}</span> : null}
+      {runningCount || count ? (
+        <span className="side-badges">
+          {runningCount ? (
+            <span className="side-running-badge" title={t("{0} 项正在执行", String(runningCount))}>
+              <span className="running-dot" aria-hidden="true" />
+              {runningCount}
+            </span>
+          ) : null}
+          {count ? <span className="side-count">{count}</span> : null}
+        </span>
+      ) : null}
     </button>
   );
 }
 
 function SidebarEntry({
-  name, icon, active, pinned, workspacePath, onSelect, onPin,
+  name, icon, active, pinned, runningCount, workspacePath, onSelect, onPin,
 }: {
   name: string;
   icon: "folder" | "team";
   active: boolean;
   pinned: boolean;
+  runningCount?: number;
   workspacePath?: string;
   onSelect: () => void;
   onPin: () => void;
@@ -107,7 +119,7 @@ function SidebarEntry({
         openAtButton(target);
       }}
     >
-      <SideLink label={name} icon={icon} active={active} description={workspacePath} onClick={onSelect} />
+      <SideLink label={name} icon={icon} active={active} runningCount={runningCount} description={workspacePath} onClick={onSelect} />
       <button
         className="side-more"
         popoverTarget={menuId}
@@ -154,8 +166,9 @@ function SidebarEntry({
 }
 
 export function Sidebar({
-  bootstrap, view, scope, pins, inboxCount, needsMeCount, todayCount, connected,
-  projects, projectLabels, onNewProject, spaces, spaceProjects, activeSpaceId, activeSpaceProjectId, managingSpaceId,
+  bootstrap, view, scope, pins, inboxCount, needsMeCount, todayCount,
+  runningTodoCount, runningStandaloneCount, runningByProject, runningByGroup,
+  connected, projects, projectLabels, onNewProject, spaces, spaceProjects, activeSpaceId, activeSpaceProjectId, managingSpaceId,
   spaceListStatus, onManageSpace, onSpaceProject, onNewSpace, onJoinSpace, onRefreshSpaces,
   settingsMenu, onView, onShortcut, onPin, onManage, onOpenSettings,
 }: {
@@ -166,6 +179,10 @@ export function Sidebar({
   inboxCount: number;
   needsMeCount: number;
   todayCount: number;
+  runningTodoCount?: number;
+  runningStandaloneCount?: number;
+  runningByProject?: ReadonlyMap<string, number>;
+  runningByGroup?: ReadonlyMap<string, number>;
   connected: boolean;
   projects?: Project[];
   projectLabels: ReadonlyMap<string, string>;
@@ -223,7 +240,7 @@ export function Sidebar({
       {settingsMenu ?? <nav className="side-nav" aria-label={t("主导航")}>
         <div className="side-links">
           <SideLink label={t("对话")} icon="conversation" active={view === "sessions"}
-            onClick={() => onView("sessions")} />
+            runningCount={runningStandaloneCount} onClick={() => onView("sessions")} />
           <SideLink label={t("收件箱")} icon="inbox" active={view === "inbox"} count={inboxCount}
             onClick={() => onView("inbox")} />
           <SideLink label={t("需要我")} icon="attention" active={view === "needs_me"} count={needsMeCount}
@@ -233,44 +250,71 @@ export function Sidebar({
           <SideLink label={t("接下来")} icon="upcoming" active={view === "upcoming"}
             onClick={() => onView("upcoming")} />
           <SideLink label={t("全部 Todo")} icon="tasks" active={view === "all" && !scope}
-            onClick={() => onView("all")} />
+            runningCount={runningTodoCount} onClick={() => onView("all")} />
           <SideLink label={t("已归档 Todo")} icon="archive" active={view === "archive"}
             onClick={() => onView("archive")} />
         </div>
         {projects ? (
-          <section className="side-collection" aria-label={t("个人空间")}>
-            <header className="side-section">
-              <span>{t("个人空间")}</span>
-              <button type="button" className="side-manage side-icon-button" aria-label={t("新建个人项目")}
-                data-tooltip={t("新建个人项目")} disabled={!connected}
-                onClick={(event) => onNewProject(event.currentTarget)}><span className="ui-icon" data-icon="plus" aria-hidden="true" /></button>
-            </header>
-            <div className="side-links">
-              {[...projects].filter((project) => !project.archived).sort((a, b) =>
-                Number(b.isDefault) - Number(a.isDefault) ||
-                Number(pins.some((pin) => pin.kind === "project" && pin.id === b.id)) -
-                Number(pins.some((pin) => pin.kind === "project" && pin.id === a.id)),
-              ).map((project) => (
-                <SidebarEntry key={project.id} name={projectLabels.get(project.id) ?? project.name} icon="folder"
-                  active={view === "all" && scope?.kind === "project" && scope.id === project.id}
-                  pinned={pins.some((pin) => pin.kind === "project" && pin.id === project.id)}
-                  workspacePath={bootstrap.workspaces.find((entry) => entry.id === project.workspaceId)?.path}
-                  onSelect={() => onShortcut({ kind: "project", id: project.id })}
-                  onPin={() => onPin({ kind: "project", id: project.id })} />
-              ))}
-              {archivedProjects.length ? (
-                <details className="side-archived-projects"
-                  open={selectedArchivedId ? true : undefined}>
-                  <summary>{t("已归档项目")}</summary>
-                  {archivedProjects.map((project) => (
-                    <SideLink key={project.id} label={projectLabels.get(project.id) ?? project.name} icon="archive"
-                      active={view === "all" && scope?.kind === "project" && scope.id === project.id}
-                      onClick={() => onShortcut({ kind: "project", id: project.id })} />
-                  ))}
-                </details>
-              ) : null}
-            </div>
-          </section>
+          <>
+            <section className="side-collection" aria-label={t("个人空间")}>
+              <header className="side-section">
+                <span>{t("个人空间")}</span>
+                <button type="button" className="side-manage side-icon-button" aria-label={t("新建个人项目")}
+                  data-tooltip={t("新建个人项目")} disabled={!connected}
+                  onClick={(event) => onNewProject(event.currentTarget)}><span className="ui-icon" data-icon="plus" aria-hidden="true" /></button>
+              </header>
+              <div className="side-links">
+                {[...projects].filter((project) => !project.archived).sort((a, b) =>
+                  Number(b.isDefault) - Number(a.isDefault) ||
+                  Number(pins.some((pin) => pin.kind === "project" && pin.id === b.id)) -
+                  Number(pins.some((pin) => pin.kind === "project" && pin.id === a.id)),
+                ).map((project) => (
+                  <SidebarEntry key={project.id} name={projectLabels.get(project.id) ?? project.name} icon="folder"
+                    active={view === "all" && scope?.kind === "project" && scope.id === project.id}
+                    pinned={pins.some((pin) => pin.kind === "project" && pin.id === project.id)}
+                    runningCount={runningByProject?.get(project.id)}
+                    workspacePath={bootstrap.workspaces.find((entry) => entry.id === project.workspaceId)?.path}
+                    onSelect={() => onShortcut({ kind: "project", id: project.id })}
+                    onPin={() => onPin({ kind: "project", id: project.id })} />
+                ))}
+                {archivedProjects.length ? (
+                  <details className="side-archived-projects"
+                    open={selectedArchivedId ? true : undefined}>
+                    <summary>{t("已归档项目")}</summary>
+                    {archivedProjects.map((project) => (
+                      <SideLink key={project.id} label={projectLabels.get(project.id) ?? project.name} icon="archive"
+                        active={view === "all" && scope?.kind === "project" && scope.id === project.id}
+                        onClick={() => onShortcut({ kind: "project", id: project.id })} />
+                    ))}
+                  </details>
+                ) : null}
+              </div>
+            </section>
+            {sections.filter(({ kind }) => kind === "group").map(({ kind, label, icon, entries }) => {
+              const fixed = new Set(pins.filter((pin) => pin.kind === kind).map((pin) => pin.id));
+              const ordered = [...entries].sort((a, b) => Number(fixed.has(b.id)) - Number(fixed.has(a.id)));
+              return (
+                <section key={kind} className="side-collection" aria-label={label}>
+                  <header className="side-section">
+                    <span>{label}</span>
+                    <button className="side-manage" aria-label={t("管理{0}", label)} onClick={() => onManage(kind)}>
+                      {t("管理")}
+                    </button>
+                  </header>
+                  <div className="side-links">
+                    {ordered.map((entry) => (
+                      <SidebarEntry key={entry.id} name={entry.name} icon={icon}
+                        active={view === "all" && scope?.kind === kind && scope.id === entry.id}
+                        pinned={fixed.has(entry.id)}
+                        runningCount={runningByGroup?.get(entry.id)}
+                        onSelect={() => onShortcut({ kind, id: entry.id })}
+                        onPin={() => onPin({ kind, id: entry.id })} />
+                    ))}
+                  </div>
+                </section>
+              );
+            })}
+          </>
         ) : sections.map(({ kind, label, icon, entries }) => {
           const fixed = new Set(pins.filter((pin) => pin.kind === kind).map((pin) => pin.id));
           const ordered = [...entries].sort((a, b) => Number(fixed.has(b.id)) - Number(fixed.has(a.id)));

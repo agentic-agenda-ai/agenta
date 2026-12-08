@@ -12,6 +12,9 @@ pub struct Project {
     pub workspace_id: Option<Id>,
     #[ts(optional = nullable)]
     pub default_group_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub default_agent_id: Option<Id>,
     pub archived: bool,
     pub is_default: bool,
 }
@@ -25,6 +28,9 @@ pub struct CreateProjectParams {
     pub workspace_id: Option<Id>,
     #[ts(optional = nullable)]
     pub default_group_id: Option<Id>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub default_agent_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -48,6 +54,13 @@ pub struct UpdateProjectParams {
     )]
     #[ts(as = "Option<Id>", optional = nullable)]
     pub default_group_id: Option<Option<Id>>,
+    #[serde(
+        default,
+        deserialize_with = "nullable_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(as = "Option<Id>", optional = nullable)]
+    pub default_agent_id: Option<Option<Id>>,
     #[ts(optional = nullable)]
     pub archived: Option<bool>,
 }

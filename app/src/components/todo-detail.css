@@ -54,6 +54,36 @@
   min-width: 0;
 }
 
+.todo-workflow-body .todo-approvals .approval-card {
+  width: 100%;
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: var(--panel);
+  border-radius: 12px;
+  box-sizing: border-box;
+}
+
+.todo-workflow-body .todo-approvals textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.approval-session-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: min(260px, 100%);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  border: 1px solid var(--border);
+  color: var(--text-soft);
+  font-size: 0.78rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .todo-workflow-body :is(.approval-card-head, .approval-actions, .approval-resolved) {
   flex-wrap: wrap;
 }

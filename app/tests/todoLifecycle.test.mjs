@@ -45,6 +45,33 @@ test("a parked Todo shows its earliest enabled wakeup, an idle conversation show
     new Map(), [], routines)?.kind, "attention");
 });
 
+test("active chief review stays running without entering needs-me attention until passed or escalated", () => {
+  const chiefPending = {
+    ...review,
+    id: "cr1",
+    chiefReview: {
+      status: "running",
+      agentId: "a0",
+      agentName: "助手",
+      round: 1,
+      maxRounds: 2,
+      summary: "",
+      checks: [],
+      updatedAt: date,
+    },
+  };
+  const runningStep = step(todo, [session], new Map(), [chiefPending]);
+  assert.equal(todoAttention(runningStep), undefined);
+  assert.deepEqual(runningStep, { kind: "running", sessionId: session.id, label: "助手初审中" });
+
+  const chiefPassed = {
+    ...chiefPending,
+    chiefReview: { ...chiefPending.chiefReview, status: "passed", summary: "OK" },
+  };
+  const reviewStep = step(todo, [session], new Map(), [chiefPassed]);
+  assert.equal(todoAttention(reviewStep), "review");
+});
+
 test("due filter keeps overdue open Todos and uses the local midnight boundary", () => {
   const now = new Date(2026, 11, 4, 9);
   const dueAt = new Date(2026, 11, 4, 23, 59).toISOString();

@@ -18,6 +18,13 @@ export const todoStepLabel: Record<Exclude<TodoNextStep["kind"], "followup">, st
   continue: "等待下一步",
 };
 
+export function isChiefReviewActive(action: PendingAction): boolean {
+  const status = action.chiefReview?.status;
+  return action.action.kind === "todoComplete"
+    && action.status === "pending"
+    && (status === "pending" || status === "running");
+}
+
 export function todoAttention(step: TodoNextStep | undefined): TodoAttention | undefined {
   if (step?.kind === "approval" || step?.kind === "review" || step?.kind === "attention") return step.kind;
 }
@@ -38,11 +45,19 @@ export function todoNextSteps(
 ): Map<string, TodoNextStep> {
   const approvals = new Map<string, PendingAction>();
   const reviews = new Map<string, PendingAction>();
+  const chiefReviews = new Map<string, PendingAction>();
   const questions = new Map<string, PendingAction>();
   const followups = new Map<string, Routine & { nextRunAt: string }>();
   const running = new Map<string, Session>();
   for (const action of actions) {
     if (!action.todoId || action.status !== "pending") continue;
+    if (isChiefReviewActive(action)) {
+      const previous = chiefReviews.get(action.todoId);
+      if (!previous || Date.parse(action.createdAt) < Date.parse(previous.createdAt)) {
+        chiefReviews.set(action.todoId, action);
+      }
+      continue;
+    }
     const target = action.action.kind === "askUser" ? questions : action.action.kind === "todoComplete" ? reviews : approvals;
     const previous = target.get(action.todoId);
     if (!previous || Date.parse(action.createdAt) < Date.parse(previous.createdAt)) {
@@ -69,6 +84,7 @@ export function todoNextSteps(
     const runtime = runtimeApprovals.get(todo.id);
     const approval = approvals.get(todo.id);
     const review = reviews.get(todo.id);
+    const chiefReview = chiefReviews.get(todo.id);
     const question = questions.get(todo.id);
     const executing = running.get(todo.id);
     const scheduled = followups.get(todo.id);
@@ -84,6 +100,13 @@ export function todoNextSteps(
       steps.set(todo.id, { kind: "review", title: review.title, actionId: review.id });
     } else if (todo.status === "needs_me" || todo.status === "blocked") {
       steps.set(todo.id, { kind: "attention", reason: todo.needsMeReason });
+    } else if (chiefReview) {
+      const reviewerName = chiefReview.chiefReview?.agentName || "总管";
+      steps.set(todo.id, {
+        kind: "running",
+        sessionId: chiefReview.sessionId,
+        label: `${reviewerName}初审中`,
+      });
     } else if (executing) {
       const label = runningLabel?.(executing);
       steps.set(todo.id, { kind: "running", sessionId: executing.id, ...(label ? { label } : {}) });

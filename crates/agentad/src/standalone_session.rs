@@ -6,8 +6,8 @@ use crate::{
 };
 use agenta_core::{service, store::SessionDeletionBlocked};
 use agenta_protocol::{
-    Project, PromoteSessionWorkspaceParams, RpcError, ServerEvent, Session, SessionStatus,
-    UpdateSessionSidebarParams,
+    Project, PromoteSessionWorkspaceParams, RenameSessionParams, RpcError, ServerEvent, Session,
+    SessionStatus, TodoStatus, UpdateSessionSidebarParams,
 };
 use chrono::Utc;
 use std::path::Path;
@@ -22,10 +22,15 @@ async fn load(state: &AppState, id: &str) -> Result<Session, RpcError> {
         .ok_or_else(|| not_found("会话不存在"))
 }
 
-fn ensure_independent(session: &Session) -> Result<(), RpcError> {
+fn ensure_not_shared(session: &Session) -> Result<(), RpcError> {
     if space_worker::is_shared_session(&session.id) {
         return Err(conflict("此会话属于协作空间执行任务"));
     }
+    Ok(())
+}
+
+fn ensure_independent(session: &Session) -> Result<(), RpcError> {
+    ensure_not_shared(session)?;
     if session.todo_id.is_some() {
         return Err(conflict("此会话已关联 Todo"));
     }
@@ -70,6 +75,23 @@ pub(crate) async fn update_sidebar(
     save(state, session).await
 }
 
+pub(crate) async fn rename(
+    state: &AppState,
+    params: RenameSessionParams,
+) -> Result<Session, RpcError> {
+    let mut session = load(state, &params.session_id).await?;
+    ensure_not_shared(&session)?;
+    if session.status == SessionStatus::Archived {
+        return Err(conflict("会话已归档"));
+    }
+    let title = params.title.trim();
+    if title.is_empty() || title.chars().count() > 120 {
+        return Err(invalid_params("会话名称不能为空或超过 120 个字符"));
+    }
+    session.title = title.to_owned();
+    save(state, session).await
+}
+
 pub(crate) async fn copy(state: &AppState, id: &str) -> Result<Session, RpcError> {
     let source = load(state, id).await?;
     ensure_independent(&source)?;
@@ -104,6 +126,11 @@ pub(crate) async fn archive(
         }
         Err(_) if stop_active.is_none() => {
             let _ = state.runtime_manager.stop(id).await;
+            conversation_checkpoints::discard(id);
+            conversation_queue::pause_stopped(state, id)
+                .await
+                .map_err(internal)?;
+            session.pending_approval = None;
         }
         Err(error) => return Err(error),
     }
@@ -116,9 +143,16 @@ pub(crate) async fn archive(
 
 pub(crate) async fn restore(state: &AppState, id: &str) -> Result<Session, RpcError> {
     let mut session = load(state, id).await?;
-    ensure_independent(&session)?;
+    ensure_not_shared(&session)?;
     if session.status != SessionStatus::Archived {
         return Err(conflict("只有已归档的会话可以恢复"));
+    }
+    if let Some(todo_id) = session.todo_id.as_deref() {
+        if let Some(todo) = state.store.get_todo(todo_id).await.map_err(internal)? {
+            if todo.status == TodoStatus::Archived {
+                return Err(conflict("所属 Todo 已归档，请先恢复 Todo"));
+            }
+        }
     }
     if state.runtime_manager.is_running(id).await {
         return Err(conflict("请先停止会话"));
@@ -143,7 +177,7 @@ pub(crate) async fn restore(state: &AppState, id: &str) -> Result<Session, RpcEr
 
 pub(crate) async fn delete(state: &AppState, id: &str) -> Result<(), RpcError> {
     let session = load(state, id).await?;
-    ensure_independent(&session)?;
+    ensure_not_shared(&session)?;
     if state.runtime_manager.has_pending_approval(id).await {
         return Err(conflict("请先处理会话的待审批请求"));
     }
@@ -153,7 +187,7 @@ pub(crate) async fn delete(state: &AppState, id: &str) -> Result<(), RpcError> {
     conversation_queue::ensure_no_delivery(state, id).await?;
     state
         .store
-        .delete_independent_session(id)
+        .delete_session_checked(id)
         .await
         .map_err(|error| {
             if let Some(reason) = error.downcast_ref::<SessionDeletionBlocked>() {

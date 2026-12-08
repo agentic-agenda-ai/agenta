@@ -171,7 +171,7 @@ async fn scoped_review(state: &AppState, session: &Session) -> Result<Option<Sco
     };
     let restricted = group
         .as_ref()
-        .filter(|group| !group.allowed_workspace_ids.is_empty());
+        .filter(|group| group.restrict_workspaces || !group.allowed_workspace_ids.is_empty());
     let workspace = match session.workspace_id.as_deref() {
         Some(id) => {
             ensure!(

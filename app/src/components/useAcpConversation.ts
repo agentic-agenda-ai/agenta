@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { AcpOptionSelection, Agent, ConversationCatalogParams, Session, SessionEvent } from "../protocol";
+import type { AcpOptionSelection, Agent, ConversationCatalogParams, RuntimeKind, Session, SessionEvent } from "../protocol";
 import { useApp } from "../state";
 
 export type NativeCommand = { name: string; description: string; inputHint?: string };
@@ -34,11 +34,11 @@ export function writeChoicePreferences(key: string, value: unknown) {
 export function useAcpConversation(
   session: Session | undefined, agent: Agent | undefined, events: SessionEvent[] | undefined,
   workspaceId: string | undefined, todoId: string | undefined, groupId: string | undefined, connected: boolean,
-  preferAgentPreset: boolean,
+  preferAgentPreset: boolean, runtimeOverride?: RuntimeKind,
 ) {
   const { rpc } = useApp();
   const agentId = session?.agentId ?? agent?.id;
-  const runtime = session?.runtime ?? agent?.runtime;
+  const runtime = session?.runtime ?? runtimeOverride ?? agent?.runtime;
   const supported = runtime === "dsh" || runtime === "antigravity";
   const key = [runtime, agentId, workspaceId, todoId, groupId].map((part) => part ?? "").join(":");
   const projectKey = `agenta.acp.default:${runtime}:${agentId}:${workspaceId}`;
@@ -55,7 +55,40 @@ export function useAcpConversation(
       if (Array.isArray(options)) return options as NativeOption[];
     }
   }, [events, session?.id]);
-  const nativeOptions = session ? reportedOptions ?? [] : catalog?.options ?? [];
+  const nativeOptions = useMemo(() => {
+    const rawOptions = (reportedOptions?.length ? reportedOptions : undefined) ?? catalog?.options ?? [];
+    if (runtime !== "antigravity") return rawOptions;
+    const antigravityCanonicalModes: NativeOption["choices"] = [
+      { value: "default", name: "需审批", description: "执行命令和修改文件前询问。" },
+      { value: "accept-edits", name: "自动接受编辑", description: "自动批准编辑，其他操作前询问。" },
+      { value: "auto", name: "自动", description: "支持此模式的提供方会自动批准常规操作，其他提供方仍会询问。" },
+      { value: "full-access", name: "完全访问", description: "允许执行命令和编辑，无需确认。" },
+    ];
+    let hasModeOption = false;
+    const mapped = rawOptions.map((option) => {
+      if (option.category !== "mode") return option;
+      hasModeOption = true;
+      const rawValues = new Set(option.choices.map((choice) => choice.value));
+      const hasDefault = rawValues.has("default");
+      const choices = antigravityCanonicalModes.filter((choice) =>
+        choice.value === "full-access" ? hasDefault : rawValues.has(choice.value),
+      );
+      return { ...option, name: "权限", choices };
+    });
+    if (!hasModeOption) {
+      return [
+        ...mapped,
+        {
+          id: "mode",
+          category: "mode",
+          name: "权限",
+          currentValue: "default",
+          choices: antigravityCanonicalModes,
+        },
+      ];
+    }
+    return mapped;
+  }, [reportedOptions, catalog?.options, runtime]);
   const remembered = useMemo(() => {
     return supported && workspaceId && !preferAgentPreset
       ? readChoicePreferences<Preferences>(projectKey) ?? {} : {};
@@ -65,21 +98,38 @@ export function useAcpConversation(
   const model = !session ? validChoices.some((choice) => choice.id === explicit.model)
     ? explicit.model : catalog?.configuredModelChoiceId || catalog?.modelChoiceId : undefined;
   const selected = session?.acpOptions ?? explicit.options ?? [];
+  const reportedPermissionMode = useMemo(() => {
+    if (!session || runtime !== "antigravity") return undefined;
+    for (const event of [...(events ?? [])].reverse()) {
+      if (event.sessionId !== session.id) continue;
+      const data = event.data as { composer?: { permissionMode?: string } } | undefined;
+      if (data?.composer?.permissionMode) return data.composer.permissionMode;
+    }
+  }, [events, session?.id, runtime]);
   const choices = selected.filter(({ configId, value }) => nativeOptions.some((option) =>
     option.id === configId && option.category !== "model" && option.choices.some((entry) => entry.value === value)));
+  const mode = nativeOptions.find((option) => option.category === "mode");
+  if (mode && reportedPermissionMode && mode.choices.some((choice) => choice.value === reportedPermissionMode)) {
+    const index = choices.findIndex((choice) => choice.configId === mode.id);
+    const selection = { configId: mode.id, value: reportedPermissionMode };
+    if (index < 0) choices.push(selection);
+    else choices[index] = selection;
+  }
 
+  const shouldFetchCatalog = supported && (!session || !reportedOptions?.length);
   useEffect(() => {
-    if (!supported || session || !agentId || !connected) return;
+    if (!shouldFetchCatalog || !agentId || !connected) return;
     let active = true;
     const params: ConversationCatalogParams = {
       agentId, todoId: todoId ?? null, groupId: groupId ?? null, workspaceId: workspaceId ?? null,
       temporaryWorkspace: !workspaceId,
+      runtimeOverride: runtime && runtime !== agent?.runtime ? runtime : null,
     };
     void rpc<NativeCatalog>("runtime.conversationCatalog", params).then((value) => {
       if (active) setResponse({ key, catalog: value });
     }).catch(() => { if (active) setResponse({ key, catalog: { status: "unavailable" } }); });
     return () => { active = false; };
-  }, [supported, session, agentId, connected, key, workspaceId, groupId, todoId, rpc]);
+  }, [shouldFetchCatalog, agent?.runtime, runtime, agentId, connected, key, workspaceId, groupId, todoId, rpc]);
 
   async function chooseModel(modelId: string) {
     if (pending) return;

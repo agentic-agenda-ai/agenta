@@ -1,21 +1,27 @@
 import { useEffect, useRef, useState } from "react";
-import { effortLabel } from "../lib/format";
-import { t } from "../lib/i18n";
-import type { Agent, CodexPermissionPreset, CodexTurnOptions, Effort, ModelInfo, Session } from "../protocol";
+import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, Session } from "../protocol";
 import { useApp } from "../state";
 import { readChoicePreferences, writeChoicePreferences } from "./useAcpConversation";
 
 export function reasoningName(value: string) {
-  if (Object.hasOwn(effortLabel, value)) return t(effortLabel[value as Effort]);
   const labels: Record<string, string> = {
-    none: "关闭", minimal: "最低", xhigh: "很高", max: "最高", ultra: "超高",
+    none: "None",
+    minimal: "Minimal",
+    low: "Low",
+    medium: "Medium",
+    high: "High",
+    xhigh: "Extra High",
+    max: "Max",
+    ultra: "Ultra",
   };
-  return t(labels[value] ?? value);
+  return labels[value] ?? value;
 }
 
 export const codexPermissionLabels: Record<CodexPermissionPreset, string> = {
-  "ask-for-approval": "请求我审批",
-  "approve-for-me": "替我审批",
+  "ask-for-approval": "需审批",
+  "auto-accept-edits": "自动接受编辑",
+  "approve-for-me": "自动",
+  "full-access": "完全访问",
   "read-only": "只读模式",
 };
 
@@ -61,6 +67,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const probeKey = JSON.stringify([sessionId, agentId, scope, groupId, session?.status, agent?.updatedAt]);
   const [catalog, setCatalog] = useState<{ key: string; presets: CodexPermissionPreset[] }>();
   const permissionPresets = permissions.reported ?? (catalog?.key === probeKey ? catalog.presets : []);
+  const probingPermissions = Boolean(needsProbe && agentId && catalog?.key !== probeKey);
 
   useEffect(() => {
     if (!needsProbe || !agentId) return;
@@ -70,7 +77,9 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
       temporaryWorkspace: !sessionId && !scope,
     }, { quiet: true }).then((value) => {
       if (live) setCatalog({ key: probeKey, presets: Array.isArray(value) ? value.filter(isCodexPermissionPreset) : [] });
-    }).catch(() => {});
+    }).catch(() => {
+      if (live) setCatalog({ key: probeKey, presets: [] });
+    });
     return () => { live = false; };
   }, [agentId, groupId, needsProbe, probeKey, rpc, scope, sessionId]);
 
@@ -114,7 +123,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   }
 
   return {
-    options, saving, update, chooseModel, permissionPresets,
+    options, saving, update, chooseModel, permissionPresets, probingPermissions,
     choosePermissionPreset: (preset: CodexPermissionPreset) => permissionPresets.includes(preset)
       ? update({ ...options, permissionPreset: preset }, preset) : Promise.resolve(false),
     resetDraft: () => setDraft(undefined),

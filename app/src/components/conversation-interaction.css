@@ -1,11 +1,7 @@
 .conversation-interaction {
   display: grid;
   gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--panel);
-  font-size: 0.86rem;
+  font-size: 13px;
   overflow-wrap: anywhere;
 }
 
@@ -25,34 +21,9 @@
   margin: 2px 0 4px;
 }
 
-.conversation-interaction-option {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  padding-block: 3px;
-}
-
 .conversation-interaction-option input {
   flex: none;
   margin: 2px 0 0;
-}
-
-.conversation-interaction-option small {
-  display: block;
-  color: var(--muted);
-  font-size: 0.82rem;
-}
-
-.conversation-interaction-custom {
-  box-sizing: border-box;
-  width: 100%;
-  margin-block-start: 4px;
-  padding: 5px 7px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--bg);
-  color: var(--text);
-  font: inherit;
 }
 
 .conversation-interaction-actions {
@@ -63,18 +34,17 @@
   gap: 6px;
 }
 
-.conversation-interaction-actions p {
-  flex: 1 1 auto;
-  color: var(--text-danger);
+.pending-question-item + .pending-question-item {
+  padding-top: 8px;
+  border-top: 1px solid var(--t3-contrast-border);
 }
 
-.conversation-interaction-actions button {
-  padding: 4px 8px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
+.pending-question-text {
+  margin: 0;
 }
 
-.conversation-interaction-actions button:last-child:not(:disabled) {
-  background: var(--accent-soft);
-  color: var(--text-accent);
+.pending-question-input {
+  resize: vertical;
+  min-height: 54px;
+  max-height: 180px;
 }

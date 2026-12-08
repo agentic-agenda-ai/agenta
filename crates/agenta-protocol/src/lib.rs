@@ -186,6 +186,51 @@ impl Default for AgentPermissions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct GroupPermissions {
+    pub can_write: bool,
+    pub can_network: bool,
+    pub can_run_commands: bool,
+}
+
+impl Default for GroupPermissions {
+    fn default() -> Self {
+        Self {
+            can_write: true,
+            can_network: true,
+            can_run_commands: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct GroupMemberInput {
+    pub agent_id: Id,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub duty: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub extra_skills: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UpdateMembershipParams {
+    pub membership_id: Id,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub duty: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub extra_skills: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export, rename_all = "lowercase")]
@@ -339,6 +384,9 @@ pub struct Agent {
     pub runtime: RuntimeKind,
     pub model: String,
     pub effort: Effort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub approval_reviewer: ApprovalReviewer,
     pub system_prompt: String,
@@ -388,6 +436,10 @@ pub struct Group {
     pub lead_agent_id: Id,
     pub granted_skills: Vec<String>,
     pub allowed_workspace_ids: Vec<Id>,
+    #[serde(default)]
+    pub restrict_workspaces: bool,
+    #[serde(default)]
+    pub permissions: GroupPermissions,
     pub rules: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -395,7 +447,7 @@ pub struct Group {
 
 impl Group {
     pub fn allows_workspace(&self, id: &str) -> bool {
-        self.allowed_workspace_ids.is_empty()
+        (!self.restrict_workspaces && self.allowed_workspace_ids.is_empty())
             || self
                 .allowed_workspace_ids
                 .iter()
@@ -1327,6 +1379,45 @@ pub struct TodoCompletionSnapshot {
     pub pull_requests: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum ChiefReviewStatus {
+    Pending,
+    Running,
+    Passed,
+    Rejected,
+    Escalated,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ChiefReviewCheck {
+    pub criterion: String,
+    pub passed: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ChiefReview {
+    pub status: ChiefReviewStatus,
+    pub agent_id: Id,
+    pub agent_name: String,
+    pub round: u32,
+    pub max_rounds: u32,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub checks: Vec<ChiefReviewCheck>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -1340,6 +1431,9 @@ pub struct PendingAction {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub completion_snapshot: Option<TodoCompletionSnapshot>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub chief_review: Option<ChiefReview>,
     pub status: PendingActionStatus,
     #[serde(default)]
     pub auto_authorized: bool,
@@ -1403,6 +1497,18 @@ pub struct TodoContext {
     pub updated_at: DateTime<Utc>,
     pub agent_id: Id,
     pub group_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub group_rules: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub member_duty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub group_members: Option<Vec<String>>,
     pub workspace_id: Option<Id>,
     pub cwd: Option<String>,
 }
@@ -1642,6 +1748,9 @@ pub struct AppSettings {
     /// New profiles opt in. Older saved settings without this field retain the previous default.
     #[serde(default = "default_true")]
     pub weekly_review: bool,
+    /// Pre-review top-level Todo completion requests with the personal Chief of Staff (`default_agent_id`).
+    #[serde(default = "default_true")]
+    pub chief_review: bool,
     pub theme: String,
     pub capture_shortcut: String,
     pub agenta_home: String,
@@ -1659,6 +1768,7 @@ impl Default for AppSettings {
             input_commands: default_input_commands(),
             quiet_hours: None,
             weekly_review: false,
+            chief_review: false,
             theme: "dark".to_string(),
             capture_shortcut: "Alt+Space".to_string(),
             agenta_home: String::new(),
@@ -2031,6 +2141,9 @@ pub struct ConversationCatalogParams {
     pub workspace_id: Option<Id>,
     pub group_id: Option<Id>,
     pub temporary_workspace: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub runtime_override: Option<RuntimeKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -2047,22 +2160,27 @@ pub struct ConfigureAcpOptionParams {
 #[ts(export)]
 pub enum CodexPermissionPreset {
     AskForApproval,
+    AutoAcceptEdits,
     ApproveForMe,
+    FullAccess,
     ReadOnly,
 }
 
 impl CodexPermissionPreset {
     pub fn approval_policy(self) -> &'static str {
         match self {
-            Self::AskForApproval | Self::ApproveForMe => "on-request",
-            Self::ReadOnly => "never",
+            Self::AskForApproval => "untrusted",
+            Self::AutoAcceptEdits | Self::ApproveForMe => "on-request",
+            Self::FullAccess | Self::ReadOnly => "never",
         }
     }
 
     pub fn reviewer(self) -> ApprovalReviewer {
         match self {
             Self::ApproveForMe => ApprovalReviewer::AutoReview,
-            Self::AskForApproval | Self::ReadOnly => ApprovalReviewer::User,
+            Self::AskForApproval | Self::AutoAcceptEdits | Self::FullAccess | Self::ReadOnly => {
+                ApprovalReviewer::User
+            }
         }
     }
 }
@@ -2205,10 +2323,19 @@ pub struct CreateAgentParams {
     pub runtime: RuntimeKind,
     pub model: String,
     pub effort: Option<Effort>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
     pub approval_reviewer: Option<ApprovalReviewer>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
     pub skill_isolation: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permissions: Option<AgentPermissions>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -2222,10 +2349,19 @@ pub struct UpdateAgentParams {
     pub runtime: Option<RuntimeKind>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
     pub approval_reviewer: Option<ApprovalReviewer>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
     pub skill_isolation: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permissions: Option<AgentPermissions>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -2245,8 +2381,20 @@ pub struct UpdateGroupParams {
     pub description: Option<String>,
     pub lead_agent_id: Option<Id>,
     pub member_ids: Option<Vec<Id>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub members: Option<Vec<GroupMemberInput>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub lead_duty: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub lead_extra_skills: Option<Vec<String>>,
     pub granted_skills: Option<Vec<String>>,
     pub allowed_workspace_ids: Option<Vec<Id>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permissions: Option<GroupPermissions>,
     pub rules: Option<Vec<String>>,
 }
 
@@ -2283,8 +2431,23 @@ pub struct CreateGroupParams {
     pub description: Option<String>,
     pub lead_agent_id: Id,
     pub member_ids: Option<Vec<Id>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub members: Option<Vec<GroupMemberInput>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub lead_duty: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub lead_extra_skills: Option<Vec<String>>,
     pub granted_skills: Option<Vec<String>>,
     pub allowed_workspace_ids: Option<Vec<Id>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub rules: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permissions: Option<GroupPermissions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -2457,6 +2620,14 @@ pub struct UpdateSessionSidebarParams {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct RenameSessionParams {
+    pub session_id: Id,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct SetSessionApprovalReviewerParams {
     pub session_id: Id,
     pub reviewer: ApprovalReviewer,
@@ -2488,6 +2659,9 @@ pub struct UpdateSettingsParams {
     #[ts(optional = nullable)]
     pub clear_quiet_hours: Option<bool>,
     pub weekly_review: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub chief_review: Option<bool>,
     pub theme: Option<String>,
     pub capture_shortcut: Option<String>,
 }

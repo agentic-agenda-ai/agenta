@@ -1,13 +1,51 @@
-import { createContext, useContext, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
+import {
+  ArchiveIcon,
+  CopyIcon,
+  FolderPlusIcon,
+  PencilIcon,
+  RotateCcwIcon,
+  SearchIcon,
+  Trash2Icon,
+} from "lucide-react";
 import { workspaceArtifactReferences } from "../lib/conversation-artifacts";
-import { closeConversationTab, conversationTabKey, openConversationTab, type ConversationTab, type ConversationTabsState } from "../lib/conversation-tabs";
-import { sessionStatusLabel } from "../lib/format";
+import {
+  closeConversationTab,
+  conversationTabKey,
+  openConversationTab,
+  promoteDraftTab,
+  syncSessionTabs,
+  type ConversationTab,
+  type ConversationTabsState,
+} from "../lib/conversation-tabs";
+import { relativeTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import type {
-  ConversationArtifact, ConversationArtifactPreview, ListSessionArtifactsParams, ReadSessionArtifactParams,
-  ResolveSessionFileParams, Session,
+  ConversationArtifact,
+  ConversationArtifactPreview,
+  ListSessionArtifactsParams,
+  ReadSessionArtifactParams,
+  ResolveSessionFileParams,
+  Session,
 } from "../protocol";
 import { useApp } from "../state";
+import { Button } from "./t3-ui/button";
+import { ChatTabStrip } from "./chat/ChatTabStrip";
+import { ThreadFindBar } from "./chat/ThreadFindBar";
 import { Markdown } from "./Markdown";
 import { ConversationFilesDialog } from "./ConversationFiles";
 import { visibleConversationEvents } from "./useConversationActions";
@@ -33,15 +71,20 @@ function useConversationArtifacts(session: Session | undefined, open: boolean) {
   const nativeId = session?.nativeSessionId;
   const available = Boolean(worktree || (runtime === "antigravity" && nativeId));
   const events = sessionId ? eventsBySession[sessionId] : undefined;
-  const readWorkspaceFiles = useEffectEvent(() => workspaceArtifactReferences(visibleConversationEvents(events) ?? []));
+  const readWorkspaceFiles = useEffectEvent(() =>
+    workspaceArtifactReferences(visibleConversationEvents(events) ?? []),
+  );
 
-  // Ignore streamed chunks. A completed message or tool provides a stable file reference.
   let revision = 0;
   for (let i = (events?.length ?? 0) - 1; events && i >= 0; i -= 1) {
     const event = events[i];
-    if (event.kind === "assistant_message" || event.kind === "file_change" || event.kind === "turn_completed" ||
-        (event.kind === "tool_completed" && runtime === "antigravity") ||
-        (event.kind === "notice" && (event.data as { historyRewind?: unknown } | null)?.historyRewind)) {
+    if (
+      event.kind === "assistant_message" ||
+      event.kind === "file_change" ||
+      event.kind === "turn_completed" ||
+      (event.kind === "tool_completed" && runtime === "antigravity") ||
+      (event.kind === "notice" && (event.data as { historyRewind?: unknown } | null)?.historyRewind)
+    ) {
       revision = event.seq;
       break;
     }
@@ -55,13 +98,19 @@ function useConversationArtifacts(session: Session | undefined, open: boolean) {
         sessionId,
         workspaceFiles: worktree ? readWorkspaceFiles() : [],
       };
-      void rpc<ConversationArtifact[]>("session.artifacts", params, { quiet: true }).then((result) => {
-        if (active) setIndex({ sessionId, artifacts: result });
-      }).catch(() => {
-        if (active) setIndex((current) => ({
-          sessionId, artifacts: current?.sessionId === sessionId ? current.artifacts : undefined, failed: true,
-        }));
-      });
+      void rpc<ConversationArtifact[]>("session.artifacts", params, { quiet: true })
+        .then((result) => {
+          if (active) setIndex({ sessionId, artifacts: result });
+        })
+        .catch(() => {
+          if (active) {
+            setIndex((current) => ({
+              sessionId,
+              artifacts: current?.sessionId === sessionId ? current.artifacts : undefined,
+              failed: true,
+            }));
+          }
+        });
     }, 150);
     return () => {
       active = false;
@@ -70,10 +119,16 @@ function useConversationArtifacts(session: Session | undefined, open: boolean) {
   }, [available, connection, nativeId, open, revision, rpc, sessionId, retry, worktree]);
 
   const current = index?.sessionId === sessionId ? index : undefined;
-  const status = current?.failed ? "无法读取产物列表" : current?.artifacts || !available ? "这段对话还没有产物。"
-    : connection === "online" ? "正在读取文件…" : "当前不可用";
+  const status = current?.failed
+    ? "无法读取产物列表"
+    : current?.artifacts || !available
+      ? "这段对话还没有产物。"
+      : connection === "online"
+        ? "正在读取文件…"
+        : "当前不可用";
   return {
-    artifacts: available ? current?.artifacts ?? [] : [], status: t(status),
+    artifacts: available ? (current?.artifacts ?? []) : [],
+    status: t(status),
     retry: current?.failed && connection === "online" ? () => setRetry((value) => value + 1) : undefined,
   };
 }
@@ -85,6 +140,7 @@ type ConversationWorkspace = {
   onOverviewToggle: (open: boolean) => void;
   openArtifact: (artifact: ConversationArtifact) => void;
   openFile?: (path: string) => void;
+  openFind?: () => void;
   inlineActivity: boolean;
   showExecution: boolean;
   showMessages: () => void;
@@ -107,19 +163,28 @@ function useOpenConversationFile(
   const { rpc, toast } = useApp();
   const request = useRef(0);
   const sessionId = session?.id;
-  useLayoutEffect(() => () => { request.current += 1; }, [activeTab, sessionId]);
-  const openFile = useCallback(async (path: string) => {
-    if (!sessionId) return;
-    const current = ++request.current;
-    const params: ResolveSessionFileParams = { sessionId, path };
-    try {
-      const artifact = await rpc<ConversationArtifact>("session.resolveFile", params, { quiet: true });
-      if (request.current === current) openArtifact(artifact);
-    } catch {
-      if (request.current === current) toast(t("文件不可用"), "error");
-    }
-  }, [openArtifact, rpc, sessionId, toast]);
-  return session?.worktreePath || (session?.runtime === "antigravity" && session.nativeSessionId) ? openFile : undefined;
+  useLayoutEffect(() => () => {
+    request.current += 1;
+  }, [activeTab, sessionId]);
+  const openFile = useCallback(
+    async (path: string) => {
+      if (!sessionId) return;
+      const current = ++request.current;
+      const params: ResolveSessionFileParams = { sessionId, path };
+      try {
+        const artifact = await rpc<ConversationArtifact>("session.resolveFile", params, {
+          quiet: true,
+        });
+        if (request.current === current) openArtifact(artifact);
+      } catch {
+        if (request.current === current) toast(t("文件不可用"), "error");
+      }
+    },
+    [openArtifact, rpc, sessionId, toast],
+  );
+  return session?.worktreePath || (session?.runtime === "antigravity" && session.nativeSessionId)
+    ? openFile
+    : undefined;
 }
 
 type ArtifactReaderState = {
@@ -135,42 +200,414 @@ type WorkspaceProps = {
 };
 
 export function useConversationTabs(initialSessionId?: string) {
-  const initial = useMemo<ConversationTabsState>(() => initialSessionId
-    ? openConversationTab({ tabs: [] }, { kind: "session", sessionId: initialSessionId })
-    : { tabs: [] }, [initialSessionId]);
+  const initial = useMemo<ConversationTabsState>(
+    () =>
+      initialSessionId
+        ? openConversationTab({ tabs: [] }, { kind: "session", sessionId: initialSessionId })
+        : { tabs: [] },
+    [initialSessionId],
+  );
   const [saved, setSaved] = useState<ConversationTabsState>();
+  const draftCounter = useRef(1);
   const state = saved ?? initial;
-  const open = useCallback((tab: ConversationTab) => setSaved((previous) => openConversationTab(previous ?? initial, tab)), [initial]);
-  const close = useCallback((key: string) => setSaved((previous) => closeConversationTab(previous ?? initial, key)), [initial]);
-  return { ...state, initialSessionId, open, close, active: state.tabs.find((tab) => conversationTabKey(tab) === state.activeKey) };
+  const open = useCallback(
+    (tab: ConversationTab) => setSaved((previous) => openConversationTab(previous ?? initial, tab)),
+    [initial],
+  );
+  const close = useCallback(
+    (key: string) => setSaved((previous) => closeConversationTab(previous ?? initial, key)),
+    [initial],
+  );
+  const syncSessions = useCallback(
+    (
+      sessionIds: string[],
+      options?: { ensureOneDraft?: boolean; initialDraftId?: string; initialDraftTitle?: string },
+    ) => {
+      setSaved((previous) => syncSessionTabs(previous ?? initial, sessionIds, options));
+    },
+    [initial],
+  );
+  const promoteDraft = useCallback(
+    (draftId: string, sessionId: string) => {
+      setSaved((previous) => promoteDraftTab(previous ?? initial, draftId, sessionId));
+    },
+    [initial],
+  );
+  const openNewDraft = useCallback(
+    (title?: string) => {
+      draftCounter.current += 1;
+      const draftId = `draft-${draftCounter.current}`;
+      const tab: ConversationTab = {
+        kind: "draft",
+        draftId,
+        title: title ?? t("新会话"),
+      };
+      setSaved((previous) => openConversationTab(previous ?? initial, tab));
+      return draftId;
+    },
+    [initial],
+  );
+  const reset = useCallback(() => setSaved(undefined), []);
+
+  const active =
+    state.tabs.find((tab) => conversationTabKey(tab) === state.activeKey) ?? state.tabs[0];
+
+  return {
+    ...state,
+    initialSessionId,
+    open,
+    close,
+    syncSessions,
+    promoteDraft,
+    openNewDraft,
+    reset,
+    active,
+  };
 }
 
-type WorkspaceNavigation = {
+export interface ConversationSessionManagement {
+  archivedSessions?: readonly Session[];
+  attentionSessionIds?: ReadonlySet<string>;
+  agentName?: (session: Session) => string | undefined;
+  defaultTitle?: string;
+  canRename?: (session: Session) => boolean;
+  onRename?: (session: Session, title: string) => Promise<void> | void;
+  canArchive?: (session: Session) => boolean;
+  onArchive?: (session: Session) => Promise<void> | void;
+  canRestore?: (session: Session) => boolean;
+  onRestore?: (session: Session) => Promise<void> | void;
+  canDelete?: (session: Session) => boolean;
+  onDelete?: (session: Session) => Promise<void> | void;
+  canPromote?: (session: Session) => boolean;
+  onPromote?: (session: Session) => void;
+  onCopyId?: (session: Session) => void;
+  onOpenArchived?: (session: Session) => void;
+}
+
+export type WorkspaceNavigation = {
   sessions: readonly Session[];
   tabs: ReturnType<typeof useConversationTabs>;
   changes?: ReactNode;
+  onNewDraft?: () => void;
+  newDraftLabel?: string;
+  canCloseTab?: (tab: ConversationTab) => boolean;
+  showOverviewInHeading?: boolean;
+  tabStripRight?: ReactNode;
+  onOpenTab?: (tab: ConversationTab) => void;
+  sessionManagement?: ConversationSessionManagement;
 };
 
-export function ConversationArtifactWorkspace({ navigation, ...props }: WorkspaceProps & { navigation?: WorkspaceNavigation }) {
-  return navigation ? <TabbedConversationWorkspace {...props} navigation={navigation} /> : <LegacyConversationWorkspace {...props} />;
+type SessionTabMenuAnchor = {
+  sessionId: string;
+  left: number;
+  top: number;
+  origin: HTMLElement;
+};
+
+function sessionVisualState(entry: Session, attentionSessionIds?: ReadonlySet<string>) {
+  if (entry.pendingApproval || entry.status === "waiting_approval") return "waiting_approval" as const;
+  if (attentionSessionIds?.has(entry.id)) return "waiting_question" as const;
+  if (entry.status === "starting" || entry.status === "running") return "running" as const;
+  if (entry.status === "archived") return "archived" as const;
+  return undefined;
 }
 
-function TabbedConversationWorkspace({ session, navigation, heading, children }: WorkspaceProps & { navigation: WorkspaceNavigation }) {
-  const { sessions, tabs, changes } = navigation;
+function sessionStatusText(entry: Session, attentionSessionIds?: ReadonlySet<string>) {
+  if (entry.pendingApproval || entry.status === "waiting_approval") return t(sessionStatusLabel.waiting_approval);
+  if (attentionSessionIds?.has(entry.id)) return t("待回答");
+  const status = entry.status;
+  return status === "starting" || status === "running" || status === "archived"
+    ? t(sessionStatusLabel[status])
+    : undefined;
+}
+
+function placeFloatingMenu(menu: HTMLElement, left: number, top: number) {
+  const { width, height } = menu.getBoundingClientRect();
+  const gap = 6;
+  menu.style.left = `${Math.max(gap, Math.min(left, innerWidth - width - gap))}px`;
+  menu.style.top = `${Math.max(gap, Math.min(top, innerHeight - height - gap))}px`;
+}
+
+function SessionTabContextMenu({
+  session,
+  anchor,
+  management,
+  onClose,
+  onStartInlineRename,
+}: {
+  session: Session;
+  anchor: SessionTabMenuAnchor;
+  management: ConversationSessionManagement;
+  onClose: (restoreFocus?: boolean) => void;
+  onStartInlineRename: (session: Session) => void;
+}) {
+  const popover = useRef<HTMLDivElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const panel = menu.current;
+    if (!popover.current || !panel) return;
+    if (!popover.current.matches(":popover-open")) popover.current.showPopover();
+    placeFloatingMenu(panel, anchor.left, anchor.top);
+    const first = panel.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    (first ?? panel).focus({ preventScroll: true });
+  }, [anchor]);
+
+  const close = (restoreFocus = false) => {
+    if (popover.current?.matches(":popover-open")) popover.current.hidePopover();
+    if (restoreFocus) anchor.origin.focus({ preventScroll: true });
+    onClose(restoreFocus);
+  };
+
+  const handleKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Tab") {
+      close(false);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      close(true);
+      return;
+    }
+    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(":scope > button:not(:disabled)")];
+    if (!items.length) return;
+    const current = items.findIndex((item) => item === document.activeElement);
+    const next =
+      event.key === "Home" || (current < 0 && event.key === "ArrowDown")
+        ? 0
+        : event.key === "End" || current < 0
+          ? items.length - 1
+          : (current + (event.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+    items[next].focus();
+  };
+
+  const archived = session.status === "archived";
+  const items: Array<{
+    id: string;
+    label: string;
+    disabled?: boolean;
+    destructive?: boolean;
+    separatorBefore?: boolean;
+    onSelect: () => void;
+  }> = [];
+
+  if (archived) {
+    if (management.onRestore) {
+      items.push({
+        id: "restore",
+        label: t("恢复会话"),
+        disabled: !management.canRestore?.(session),
+        onSelect: () => {
+          close(false);
+          void management.onRestore?.(session);
+        },
+      });
+    }
+    if (management.onCopyId) {
+      items.push({
+        id: "copy-id",
+        label: t("复制会话 ID"),
+        onSelect: () => {
+          close(true);
+          management.onCopyId?.(session);
+        },
+      });
+    }
+    if (management.onDelete) {
+      items.push({
+        id: "delete",
+        label: t("删除会话…"),
+        destructive: true,
+        separatorBefore: items.length > 0,
+        disabled: !management.canDelete?.(session),
+        onSelect: () => {
+          close(false);
+          void management.onDelete?.(session);
+        },
+      });
+    }
+  } else {
+    if (management.onRename) {
+      items.push({
+        id: "rename",
+        label: t("重命名"),
+        disabled: !management.canRename?.(session),
+        onSelect: () => {
+          close(false);
+          onStartInlineRename(session);
+        },
+      });
+    }
+    if (management.onPromote && management.canPromote?.(session)) {
+      items.push({
+        id: "project",
+        label: t("转为项目…"),
+        onSelect: () => {
+          close(false);
+          management.onPromote?.(session);
+        },
+      });
+    }
+    if (management.onCopyId) {
+      items.push({
+        id: "copy-id",
+        label: t("复制会话 ID"),
+        onSelect: () => {
+          close(true);
+          management.onCopyId?.(session);
+        },
+      });
+    }
+    if (management.onArchive) {
+      items.push({
+        id: "archive",
+        label: t("归档会话"),
+        separatorBefore: items.length > 0,
+        disabled: !management.canArchive?.(session),
+        onSelect: () => {
+          close(false);
+          void management.onArchive?.(session);
+        },
+      });
+    }
+    if (management.onDelete) {
+      items.push({
+        id: "delete",
+        label: t("删除会话…"),
+        destructive: true,
+        separatorBefore: !management.onArchive && items.length > 0,
+        disabled: !management.canDelete?.(session),
+        onSelect: () => {
+          close(false);
+          void management.onDelete?.(session);
+        },
+      });
+    }
+  }
+
+  return (
+    <div
+      ref={popover}
+      className="conversation-tab-context-menu"
+      popover="auto"
+      onToggle={(event) => {
+        if (event.newState === "closed") onClose(false);
+      }}
+    >
+      <div
+        ref={menu}
+        className="side-context-menu"
+        tabIndex={-1}
+        role="menu"
+        aria-label={t("会话操作")}
+        onKeyDown={handleKeys}
+      >
+        {items.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="menuitem"
+            tabIndex={-1}
+            data-item={item.id}
+            data-separator={item.separatorBefore ? "" : undefined}
+            data-destructive={item.destructive ? "" : undefined}
+            disabled={item.disabled}
+            onClick={item.onSelect}
+          >
+            <span>{item.label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function ConversationArtifactWorkspace({
+  navigation,
+  ...props
+}: WorkspaceProps & { navigation?: WorkspaceNavigation }) {
+  return navigation ? (
+    <TabbedConversationWorkspace {...props} navigation={navigation} />
+  ) : (
+    <LegacyConversationWorkspace {...props} />
+  );
+}
+
+function TabbedConversationWorkspace({
+  session,
+  navigation,
+  heading,
+  children,
+}: WorkspaceProps & { navigation: WorkspaceNavigation }) {
+  const {
+    sessions,
+    tabs,
+    changes,
+    onNewDraft,
+    newDraftLabel,
+    canCloseTab,
+    showOverviewInHeading = true,
+    tabStripRight,
+    onOpenTab,
+    sessionManagement,
+  } = navigation;
+  const { eventsBySession } = useApp();
+  const rootRef = useRef<HTMLDivElement>(null);
   const overview = useRef<HTMLDivElement>(null);
   const strip = useRef<HTMLDivElement>(null);
   const overviewId = useId();
   const [overviewOpen, setOverviewOpen] = useState(false);
+  const [executionSession, setExecutionSession] = useState<string>();
+  const [findOpen, setFindOpen] = useState(false);
+  const [findFocusId, setFindFocusId] = useState(0);
+  const [tabMenu, setTabMenu] = useState<SessionTabMenuAnchor | null>(null);
+  const [renamingTabSessionId, setRenamingTabSessionId] = useState<string | null>(null);
+  const [popoverRenamingId, setPopoverRenamingId] = useState<string | null>(null);
+  const popoverRenameCommittedRef = useRef(false);
+  const popoverRenameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!popoverRenamingId) return;
+    const frame = requestAnimationFrame(() => {
+      popoverRenameInputRef.current?.focus();
+      popoverRenameInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [popoverRenamingId]);
+
   const active = tabs.active;
-  const reading = Boolean(active && active.kind !== "session");
-  const owner = sessions.find((entry) => entry.id === active?.sessionId) ?? session;
-  const { artifacts, status, retry } = useConversationArtifacts(owner,
-    overviewOpen || active?.kind === "artifact" || active?.kind === "artifacts");
-  const sessionId = session?.id;
+  const reading = Boolean(active && active.kind !== "session" && active.kind !== "draft");
+  const activeSessionId = active && active.kind !== "draft" ? active.sessionId : undefined;
+  const owner =
+    sessions.find((entry) => entry.id === activeSessionId) ??
+    (active?.kind === "draft" ? undefined : session);
+
+  const { artifacts, status, retry } = useConversationArtifacts(
+    owner,
+    overviewOpen || active?.kind === "artifact" || active?.kind === "artifacts",
+  );
+  const ownerId = owner?.id;
   const openTab = tabs.open;
+  const selectTab = useCallback(
+    (tab: ConversationTab) => {
+      openTab(tab);
+      onOpenTab?.(tab);
+    },
+    [onOpenTab, openTab],
+  );
+
   const showMessages = useCallback(() => {
-    if (sessionId) openTab({ kind: "session", sessionId });
-  }, [openTab, sessionId]);
+    const targetId = ownerId ?? session?.id;
+    if (targetId) openTab({ kind: "session", sessionId: targetId });
+  }, [openTab, ownerId, session?.id]);
+
+  const openFind = useCallback(() => {
+    setFindOpen(true);
+    setFindFocusId((value) => value + 1);
+  }, []);
 
   useLayoutEffect(() => {
     const bar = strip.current;
@@ -183,163 +620,602 @@ function TabbedConversationWorkspace({ session, navigation, heading, children }:
   }, [tabs.activeKey]);
 
   function selectFromOverview(tab: ConversationTab) {
-    openTab(tab);
+    selectTab(tab);
     overview.current?.hidePopover();
   }
 
-  const ownerId = owner?.id;
-  const openArtifact = useCallback((artifact: ConversationArtifact) => {
-    if (ownerId) openTab({ kind: "artifact", sessionId: ownerId, artifact });
-  }, [openTab, ownerId]);
+  const openArtifact = useCallback(
+    (artifact: ConversationArtifact) => {
+      if (ownerId) openTab({ kind: "artifact", sessionId: ownerId, artifact });
+    },
+    [openTab, ownerId],
+  );
   const openFile = useOpenConversationFile(owner, tabs.activeKey, openArtifact);
 
-  function tabLabel(tab: ConversationTab) {
-    if (tab.kind === "artifact") return tab.artifact.title;
-    if (tab.kind === "session") {
-      return sessions.length > 1 ? sessions.find((entry) => entry.id === tab.sessionId)?.title || t("未命名会话") : t("会话");
-    }
-    return t(tab.kind === "changes" ? "变更" : "产物");
-  }
+  const ownerEvents = ownerId ? eventsBySession[ownerId] : undefined;
+  const findRevision = `${ownerId ?? "draft"}:${ownerEvents?.length ?? 0}:${tabs.activeKey ?? ""}`;
 
-  return (
-    <div className="detail-pane conversation-workspace" data-reading={reading ? "" : undefined}>
-      <ConversationWorkspaceContext.Provider value={{
-        artifacts, status, openArtifact, openFile, showMessages, inlineActivity: true,
-        activeArtifact: active?.kind === "artifact" ? artifactKey(active.artifact) : undefined,
-        onOverviewToggle: setOverviewOpen, showExecution: false, toggleExecution: () => {},
-      }}>
-        <div className="conversation-workspace-heading conversation-workspace-heading--tabbed">
-          {heading}
-          {owner ? (
-            <>
-              <button type="button" className="ghost-button conversation-navigator-trigger" popoverTarget={overviewId}
-                aria-haspopup="dialog" aria-expanded={overviewOpen} aria-label={t("会话概览")}>
-                <span className="side-icon" data-icon="tasks" aria-hidden="true" />{t("概览")}
-              </button>
-              <div ref={overview} id={overviewId} role="dialog" aria-label={t("会话概览")} className="conversation-navigator" popover="auto"
-                onToggle={(event) => setOverviewOpen(event.newState === "open")}>
-                <section>
-                  <h3>{t("会话")}</h3>
-                  {sessions.map((entry) => (
-                    <button type="button" key={entry.id} title={entry.title} aria-current={entry.id === owner.id ? "true" : undefined}
-                      onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}>
-                      <span className="side-icon" data-icon="conversation" aria-hidden="true" />
-                      <span>{entry.title || t("未命名会话")}</span>
-                    </button>
-                  ))}
-                </section>
-                <section>
-                  <h3>{t("产物")}{artifacts.length ? <span>{artifacts.length}</span> : null}</h3>
-                  {artifacts.slice(0, 4).map((artifact) => (
-                    <button type="button" key={artifactKey(artifact)} title={artifact.path}
-                      onClick={() => selectFromOverview({ kind: "artifact", sessionId: owner.id, artifact })}>
-                      <span className="side-icon" data-icon="tasks" aria-hidden="true" />
-                      <span>{artifact.title}</span>
-                    </button>
-                  ))}
-                  <button type="button" onClick={() => selectFromOverview({ kind: "artifacts", sessionId: owner.id })}>
-                    <span className="side-icon" data-icon="folder" aria-hidden="true" />
-                    <span>{t("查看全部产物")}</span>
-                  </button>
-                </section>
-                {changes ? (
-                  <section>
-                    <button type="button" onClick={() => selectFromOverview({ kind: "changes", sessionId: owner.id })}>
-                      <span className="side-icon" data-icon="routing" aria-hidden="true" /><span>{t("变更")}</span>
-                    </button>
-                  </section>
-                ) : null}
-              </div>
-            </>
+  const handleWorkspaceKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      event.stopPropagation();
+      openFind();
+    }
+  };
+
+  const archivedSessions = sessionManagement?.archivedSessions ?? [];
+  const hasNavigator = Boolean(owner || sessions.length > 0 || archivedSessions.length > 0);
+  const menuSession = tabMenu
+    ? [...sessions, ...archivedSessions].find((entry) => entry.id === tabMenu.sessionId)
+    : undefined;
+
+  const startPopoverRename = (entry: Session) => {
+    popoverRenameCommittedRef.current = false;
+    setPopoverRenamingId(entry.id);
+  };
+
+  const commitPopoverRename = (entry: Session, raw: string) => {
+    setPopoverRenamingId(null);
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === entry.title.trim()) return;
+    void sessionManagement?.onRename?.(entry, trimmed);
+  };
+
+  const handleSessionTabContextMenu = (
+    entry: Session,
+    event: ReactMouseEvent<HTMLElement> | ReactKeyboardEvent<HTMLElement>,
+  ) => {
+    if (!sessionManagement) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const hasPoint = "clientX" in event && (event.clientX !== 0 || event.clientY !== 0);
+    const left = hasPoint ? event.clientX : rect.left;
+    const top = hasPoint ? event.clientY : rect.bottom + 4;
+    const origin = event.currentTarget.querySelector<HTMLElement>("button") ?? event.currentTarget;
+    setTabMenu({ sessionId: entry.id, left, top, origin });
+  };
+
+  const renderStatusIcon = (entry: Session) => {
+    const state = sessionVisualState(entry, sessionManagement?.attentionSessionIds);
+    if (state === "running") {
+      return <span className="running-spinner conversation-nav-spinner" aria-hidden="true" />;
+    }
+    if (state === "waiting_approval" || state === "waiting_question") {
+      return <span className="conversation-tab-attention-dot conversation-nav-dot" aria-hidden="true" />;
+    }
+    return <span className="side-icon" data-icon="conversation" aria-hidden="true" />;
+  };
+
+  const controls = hasNavigator ? (
+    <div className="flex shrink-0 items-center gap-1">
+      {owner && !session?.todoId ? (
+        <Button
+          size="icon-xs"
+          variant="ghost-muted"
+          className="hidden sm:inline-flex"
+          aria-label={t("在会话中查找")}
+          title={t("在会话中查找 (⌘F)")}
+          onClick={openFind}
+        >
+          <SearchIcon />
+        </Button>
+      ) : null}
+      <button
+        type="button"
+        className="ghost-button conversation-navigator-trigger"
+        popoverTarget={overviewId}
+        aria-haspopup="dialog"
+        aria-expanded={overviewOpen}
+        aria-label={t("会话概览")}
+      >
+        <span className="side-icon" data-icon="tasks" aria-hidden="true" />
+        {t("会话与产物")}
+      </button>
+      <div
+        ref={overview}
+        id={overviewId}
+        role="dialog"
+        aria-label={t("会话概览")}
+        className="conversation-navigator"
+        popover="auto"
+        onToggle={(event) => {
+          const next = event.newState === "open";
+          setOverviewOpen(next);
+          if (!next) setPopoverRenamingId(null);
+        }}
+      >
+        <section>
+          <h3>
+            {t("会话")}
+            {sessions.length > 1 || (sessionManagement && sessions.length > 0) ? (
+              <span>{sessions.length}</span>
+            ) : null}
+          </h3>
+          {sessions.length === 0 ? (
+            <p className="conversation-nav-empty">{t("暂无进行中的会话")}</p>
           ) : null}
-        </div>
-        {tabs.tabs.length ? (
-          <div ref={strip} className="conversation-workspace-tabs conversation-navigator-tabs" role="group" aria-label={t("会话视图")}>
-            {tabs.tabs.map((tab) => {
-              const key = conversationTabKey(tab);
-              const selected = key === tabs.activeKey;
-              const label = tabLabel(tab);
-              const primary = tab.kind === "session" && tab.sessionId === tabs.initialSessionId;
-              const backgroundSession = !selected && tab.kind === "session" ? sessions.find((entry) => entry.id === tab.sessionId) : undefined;
-              const status = backgroundSession?.pendingApproval ? "waiting_approval" : backgroundSession?.status;
-              const indicator = status === "waiting_approval" || status === "starting" || status === "running" ? status : undefined;
-              const tabTitle = indicator ? `${label} · ${t(sessionStatusLabel[indicator])}` : label;
+          {sessions.map((entry) => {
+            const visualState = sessionVisualState(entry, sessionManagement?.attentionSessionIds);
+            const statusText = sessionStatusText(entry, sessionManagement?.attentionSessionIds);
+            if (!sessionManagement) {
               return (
-                <div className="conversation-reader-tab" key={key} data-active={selected ? "" : undefined}>
-                  <button type="button" title={tabTitle} aria-pressed={selected} data-session-state={indicator}
-                    aria-label={tabTitle}
-                    onClick={() => openTab(tab)}>{label}</button>
-                  {!primary ? <button type="button" className="conversation-tab-close" aria-label={t("关闭标签 {0}", label)} onClick={() => {
-                    tabs.close(key);
-                    requestAnimationFrame(() => strip.current?.querySelector<HTMLButtonElement>("[aria-pressed=true]")?.focus());
-                  }}>×</button> : null}
-                </div>
+                <button
+                  type="button"
+                  key={entry.id}
+                  title={entry.title}
+                  aria-current={entry.id === owner?.id ? "true" : undefined}
+                  onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
+                >
+                  {renderStatusIcon(entry)}
+                  <span>{entry.title || t("未命名会话")}</span>
+                </button>
               );
-            })}
-          </div>
-        ) : null}
-        {children}
-        {active?.kind === "artifacts" && owner ? (
-          <ConversationArtifactIndex session={owner} artifacts={artifacts} status={status} retry={retry}
-            onOpen={openArtifact} onOpenFile={openFile} />
-        ) : null}
-        {changes && tabs.tabs.some((tab) => tab.kind === "changes" && tab.sessionId === owner?.id) ? (
-          <section className="conversation-workspace-page conversation-workspace-changes" aria-label={t("变更")}
-            hidden={active?.kind !== "changes"} key={owner?.id}>{changes}</section>
-        ) : null}
-      </ConversationWorkspaceContext.Provider>
-      {tabs.tabs.some((tab) => tab.kind === "artifact") ? (
-        <section className="conversation-artifact-reader" hidden={active?.kind !== "artifact"} aria-label={t("产物预览")}>
-          {tabs.tabs.map((tab) => {
-            if (tab.kind !== "artifact") return null;
-            const key = conversationTabKey(tab);
-            const latest = tab.sessionId === owner?.id && artifacts.find((artifact) => artifactKey(artifact) === artifactKey(tab.artifact));
-            const artifact = latest ? { ...latest, line: tab.artifact.line, column: tab.artifact.column } : tab.artifact;
+            }
+            const editingRow = popoverRenamingId === entry.id;
+            const agentLabel = sessionManagement.agentName?.(entry) ?? runtimeLabel[entry.runtime];
+            const metaText = [agentLabel, statusText ?? relativeTime(entry.updatedAt)]
+              .filter(Boolean)
+              .join(" · ");
             return (
-              <div key={key} className="conversation-reader-page" hidden={key !== tabs.activeKey}>
-                <ArtifactPreview key={artifact.updatedAt} artifact={artifact} sessionId={tab.sessionId} active={key === tabs.activeKey} />
+              <div
+                key={entry.id}
+                className="conversation-nav-session-row"
+                data-session-id={entry.id}
+                data-active={entry.id === owner?.id ? "" : undefined}
+                data-session-state={visualState}
+              >
+                {editingRow ? (
+                  <div className="conversation-nav-rename-wrap">
+                    <input
+                      ref={popoverRenameInputRef}
+                      autoFocus
+                      dir="auto"
+                      aria-label={t("重命名会话")}
+                      className="conversation-nav-rename-input"
+                      defaultValue={entry.title}
+                      maxLength={120}
+                      onBlur={(event) => {
+                        if (popoverRenameCommittedRef.current) return;
+                        commitPopoverRename(entry, event.currentTarget.value);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          popoverRenameCommittedRef.current = true;
+                          commitPopoverRename(entry, event.currentTarget.value);
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          popoverRenameCommittedRef.current = true;
+                          setPopoverRenamingId(null);
+                        }
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="conversation-nav-session-main"
+                      title={entry.title}
+                      aria-current={entry.id === owner?.id ? "true" : undefined}
+                      onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
+                    >
+                      {renderStatusIcon(entry)}
+                      <span className="conversation-nav-session-info">
+                        <span className="conversation-nav-session-title">
+                          {entry.title || t("未命名会话")}
+                        </span>
+                        <span className="conversation-nav-session-meta">{metaText}</span>
+                      </span>
+                    </button>
+                    <div
+                      className="conversation-nav-session-actions"
+                      role="group"
+                      aria-label={t("会话操作")}
+                    >
+                      {sessionManagement.onRename && sessionManagement.canRename?.(entry) ? (
+                        <button
+                          type="button"
+                          className="conversation-nav-action-btn"
+                          data-action="rename"
+                          aria-label={t("重命名会话")}
+                          title={t("重命名会话")}
+                          onClick={() => startPopoverRename(entry)}
+                        >
+                          <PencilIcon className="size-3.5" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                      {sessionManagement.onCopyId ? (
+                        <button
+                          type="button"
+                          className="conversation-nav-action-btn"
+                          data-action="copy-id"
+                          aria-label={t("复制会话 ID")}
+                          title={t("复制会话 ID")}
+                          onClick={() => sessionManagement.onCopyId?.(entry)}
+                        >
+                          <CopyIcon className="size-3.5" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                      {sessionManagement.onPromote && sessionManagement.canPromote?.(entry) ? (
+                        <button
+                          type="button"
+                          className="conversation-nav-action-btn"
+                          data-action="project"
+                          aria-label={t("转为项目…")}
+                          title={t("转为项目…")}
+                          onClick={() => {
+                            overview.current?.hidePopover();
+                            sessionManagement.onPromote?.(entry);
+                          }}
+                        >
+                          <FolderPlusIcon className="size-3.5" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                      {sessionManagement.onArchive ? (
+                        <button
+                          type="button"
+                          className="conversation-nav-action-btn"
+                          data-action="archive"
+                          aria-label={t("归档会话")}
+                          title={t("归档会话")}
+                          disabled={!sessionManagement.canArchive?.(entry)}
+                          onClick={() => {
+                            overview.current?.hidePopover();
+                            void sessionManagement.onArchive?.(entry);
+                          }}
+                        >
+                          <ArchiveIcon className="size-3.5" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                      {sessionManagement.onDelete ? (
+                        <button
+                          type="button"
+                          className="conversation-nav-action-btn is-destructive"
+                          data-action="delete"
+                          aria-label={t("删除会话")}
+                          title={t("删除会话")}
+                          disabled={!sessionManagement.canDelete?.(entry)}
+                          onClick={() => {
+                            overview.current?.hidePopover();
+                            void sessionManagement.onDelete?.(entry);
+                          }}
+                        >
+                          <Trash2Icon className="size-3.5" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                    </div>
+                  </>
+                )}
               </div>
             );
           })}
         </section>
+        {archivedSessions.length > 0 && sessionManagement ? (
+          <section className="conversation-nav-archived">
+            <h3>
+              {t("已归档会话")}
+              <span>{archivedSessions.length}</span>
+            </h3>
+            {archivedSessions.map((entry) => {
+              const agentLabel = sessionManagement.agentName?.(entry) ?? runtimeLabel[entry.runtime];
+              const metaText = [agentLabel, relativeTime(entry.createdAt)]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <div
+                  key={entry.id}
+                  className="conversation-nav-session-row is-archived"
+                  data-session-id={entry.id}
+                >
+                  <button
+                    type="button"
+                    className="conversation-nav-session-main"
+                    title={entry.title}
+                    onClick={() => {
+                      overview.current?.hidePopover();
+                      sessionManagement.onOpenArchived?.(entry);
+                    }}
+                  >
+                    <span className="side-icon" data-icon="conversation" aria-hidden="true" />
+                    <span className="conversation-nav-session-info">
+                      <span className="conversation-nav-session-title">
+                        {entry.title || t("未命名会话")}
+                      </span>
+                      <span className="conversation-nav-session-meta">{metaText}</span>
+                    </span>
+                  </button>
+                  <div
+                    className="conversation-nav-session-actions"
+                    role="group"
+                    aria-label={t("已归档会话操作")}
+                  >
+                    {sessionManagement.onRestore ? (
+                      <button
+                        type="button"
+                        className="conversation-nav-action-btn"
+                        data-action="restore"
+                        aria-label={t("恢复会话")}
+                        title={t("恢复会话")}
+                        disabled={!sessionManagement.canRestore?.(entry)}
+                        onClick={() => {
+                          overview.current?.hidePopover();
+                          void sessionManagement.onRestore?.(entry);
+                        }}
+                      >
+                        <RotateCcwIcon className="size-3.5" aria-hidden="true" />
+                      </button>
+                    ) : null}
+                    {sessionManagement.onCopyId ? (
+                      <button
+                        type="button"
+                        className="conversation-nav-action-btn"
+                        data-action="copy-id"
+                        aria-label={t("复制会话 ID")}
+                        title={t("复制会话 ID")}
+                        onClick={() => sessionManagement.onCopyId?.(entry)}
+                      >
+                        <CopyIcon className="size-3.5" aria-hidden="true" />
+                      </button>
+                    ) : null}
+                    {sessionManagement.onDelete ? (
+                      <button
+                        type="button"
+                        className="conversation-nav-action-btn is-destructive"
+                        data-action="delete"
+                        aria-label={t("删除会话")}
+                        title={t("删除会话")}
+                        disabled={!sessionManagement.canDelete?.(entry)}
+                        onClick={() => {
+                          overview.current?.hidePopover();
+                          void sessionManagement.onDelete?.(entry);
+                        }}
+                      >
+                        <Trash2Icon className="size-3.5" aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        ) : null}
+        {owner ? (
+          <section>
+            <h3>
+              {t("产物")}
+              {artifacts.length ? <span>{artifacts.length}</span> : null}
+            </h3>
+            {artifacts.slice(0, 4).map((artifact) => (
+              <button
+                type="button"
+                key={artifactKey(artifact)}
+                title={artifact.path}
+                onClick={() =>
+                  selectFromOverview({ kind: "artifact", sessionId: owner.id, artifact })
+                }
+              >
+                <span className="side-icon" data-icon="tasks" aria-hidden="true" />
+                <span>{artifact.title}</span>
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => selectFromOverview({ kind: "artifacts", sessionId: owner.id })}
+            >
+              <span className="side-icon" data-icon="folder" aria-hidden="true" />
+              <span>{t("查看全部产物")}</span>
+            </button>
+          </section>
+        ) : null}
+        {owner && changes ? (
+          <section>
+            <button
+              type="button"
+              onClick={() => selectFromOverview({ kind: "changes", sessionId: owner.id })}
+            >
+              <span className="side-icon" data-icon="routing" aria-hidden="true" />
+              <span>{t("变更")}</span>
+            </button>
+          </section>
+        ) : null}
+      </div>
+    </div>
+  ) : null;
+
+  return (
+    <div
+      ref={rootRef}
+      className="detail-pane conversation-workspace t3-chat-scope relative"
+      data-reading={reading ? "" : undefined}
+      onKeyDown={handleWorkspaceKeyDown}
+    >
+      <ConversationWorkspaceContext.Provider
+        value={{
+          artifacts,
+          status,
+          openArtifact,
+          openFile,
+          openFind,
+          showMessages,
+          inlineActivity: true,
+          activeArtifact: active?.kind === "artifact" ? artifactKey(active.artifact) : undefined,
+          onOverviewToggle: setOverviewOpen,
+          showExecution: Boolean(ownerId && executionSession === ownerId),
+          toggleExecution: () => {
+            if (!ownerId) return;
+            setExecutionSession((previous) => (previous === ownerId ? undefined : ownerId));
+            openTab({ kind: "session", sessionId: ownerId });
+          },
+        }}
+      >
+        <div
+          className="conversation-workspace-heading conversation-workspace-heading--tabbed"
+          data-heading-full={showOverviewInHeading ? undefined : ""}
+        >
+          {heading}
+          {showOverviewInHeading ? controls : null}
+        </div>
+        <ChatTabStrip
+          stripRef={strip}
+          tabs={tabs.tabs}
+          activeKey={tabs.activeKey}
+          initialSessionId={tabs.initialSessionId}
+          sessions={sessions}
+          defaultSessionTitle={sessionManagement?.defaultTitle}
+          attentionSessionIds={sessionManagement?.attentionSessionIds}
+          renamingSessionId={sessionManagement?.onRename ? renamingTabSessionId : undefined}
+          canRenameSession={sessionManagement?.canRename}
+          onStartRenameSession={(entry) => setRenamingTabSessionId(entry.id)}
+          onCancelRenameSession={() => setRenamingTabSessionId(null)}
+          onRenameSession={sessionManagement?.onRename}
+          onSessionContextMenu={sessionManagement ? handleSessionTabContextMenu : undefined}
+          onSelect={selectTab}
+          onClose={tabs.close}
+          canCloseTab={canCloseTab}
+          onNewDraft={onNewDraft}
+          newDraftLabel={newDraftLabel}
+          rightSlot={
+            showOverviewInHeading
+              ? tabStripRight
+              : controls || tabStripRight
+                ? (
+                    <>
+                      {controls}
+                      {tabStripRight}
+                    </>
+                  )
+                : undefined
+          }
+        />
+        {children}
+        {active?.kind === "artifacts" && owner ? (
+          <ConversationArtifactIndex
+            session={owner}
+            artifacts={artifacts}
+            status={status}
+            retry={retry}
+            onOpen={openArtifact}
+            onOpenFile={openFile}
+          />
+        ) : null}
+        {changes && tabs.tabs.some((tab) => tab.kind === "changes" && tab.sessionId === owner?.id) ? (
+          <section
+            className="conversation-workspace-page conversation-workspace-changes"
+            aria-label={t("变更")}
+            hidden={active?.kind !== "changes"}
+            key={owner?.id}
+          >
+            {changes}
+          </section>
+        ) : null}
+      </ConversationWorkspaceContext.Provider>
+      {tabs.tabs.some((tab) => tab.kind === "artifact") ? (
+        <section
+          className="conversation-artifact-reader"
+          hidden={active?.kind !== "artifact"}
+          aria-label={t("产物预览")}
+        >
+          {tabs.tabs.map((tab) => {
+            if (tab.kind !== "artifact") return null;
+            const key = conversationTabKey(tab);
+            const latest =
+              tab.sessionId === owner?.id &&
+              artifacts.find((artifact) => artifactKey(artifact) === artifactKey(tab.artifact));
+            const artifact = latest
+              ? { ...latest, line: tab.artifact.line, column: tab.artifact.column }
+              : tab.artifact;
+            return (
+              <div key={key} className="conversation-reader-page" hidden={key !== tabs.activeKey}>
+                <ArtifactPreview
+                  key={artifact.updatedAt}
+                  artifact={artifact}
+                  sessionId={tab.sessionId}
+                  active={key === tabs.activeKey}
+                />
+              </div>
+            );
+          })}
+        </section>
+      ) : null}
+      <ThreadFindBar
+        open={findOpen}
+        containerRef={rootRef}
+        focusRequestId={findFocusId}
+        revision={findRevision}
+        onClose={() => setFindOpen(false)}
+      />
+      {tabMenu && menuSession && sessionManagement ? (
+        <SessionTabContextMenu
+          session={menuSession}
+          anchor={tabMenu}
+          management={sessionManagement}
+          onClose={() => setTabMenu(null)}
+          onStartInlineRename={(entry) => {
+            openTab({ kind: "session", sessionId: entry.id });
+            onOpenTab?.({ kind: "session", sessionId: entry.id });
+            setRenamingTabSessionId(entry.id);
+          }}
+        />
       ) : null}
     </div>
   );
 }
 
 function LegacyConversationWorkspace({ session, heading, children }: WorkspaceProps) {
+  const { eventsBySession } = useApp();
+  const rootRef = useRef<HTMLDivElement>(null);
   const sessionId = session?.id;
   const [overviewSession, setOverviewSession] = useState<string>();
   const [reader, setReader] = useState<ArtifactReaderState>();
   const [executionSession, setExecutionSession] = useState<string>();
+  const [findOpen, setFindOpen] = useState(false);
+  const [findFocusId, setFindFocusId] = useState(0);
   const current = reader?.sessionId === sessionId ? reader : undefined;
   const activeArtifact = current?.active;
   const reading = Boolean(activeArtifact);
-  const { artifacts, status, retry } = useConversationArtifacts(session,
-    Boolean(activeArtifact || (sessionId && overviewSession === sessionId)));
+  const { artifacts, status, retry } = useConversationArtifacts(
+    session,
+    Boolean(activeArtifact || (sessionId && overviewSession === sessionId)),
+  );
 
-  const openArtifact = useCallback((artifact: ConversationArtifact) => {
-    if (!sessionId) return;
-    const active = artifactKey(artifact);
-    setReader((previous) => {
-      const tabs = previous?.sessionId === sessionId ? previous.tabs : [];
-      const index = tabs.findIndex((item) => artifactKey(item) === active);
-      return {
-        sessionId, active,
-        tabs: index < 0 ? [...tabs, artifact] : artifact.line == null ? tabs
-          : tabs.map((item, offset) => offset === index ? artifact : item),
-      };
-    });
-  }, [sessionId]);
+  const openArtifact = useCallback(
+    (artifact: ConversationArtifact) => {
+      if (!sessionId) return;
+      const active = artifactKey(artifact);
+      setReader((previous) => {
+        const tabs = previous?.sessionId === sessionId ? previous.tabs : [];
+        const index = tabs.findIndex((item) => artifactKey(item) === active);
+        return {
+          sessionId,
+          active,
+          tabs:
+            index < 0
+              ? [...tabs, artifact]
+              : artifact.line == null
+                ? tabs
+                : tabs.map((item, offset) => (offset === index ? artifact : item)),
+        };
+      });
+    },
+    [sessionId],
+  );
   const openFile = useOpenConversationFile(session, activeArtifact, openArtifact);
 
   function updateReader(update: (state: ArtifactReaderState) => ArtifactReaderState | undefined) {
-    setReader((previous) => previous && previous.sessionId === sessionId ? update(previous) : previous);
+    setReader((previous) =>
+      previous && previous.sessionId === sessionId ? update(previous) : previous,
+    );
   }
 
   const showMessages = useCallback(() => {
-    setReader((previous) => previous && previous.sessionId === sessionId && previous.active
-      ? { ...previous, active: undefined } : previous);
+    setReader((previous) =>
+      previous && previous.sessionId === sessionId && previous.active
+        ? { ...previous, active: undefined }
+        : previous,
+    );
   }, [sessionId]);
 
   function closeTab(key: string) {
@@ -348,38 +1224,89 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
       if (index < 0) return state;
       const tabs = state.tabs.filter((item) => artifactKey(item) !== key);
       if (!tabs.length) return undefined;
-      const active = state.active === key ? artifactKey(tabs[Math.min(index, tabs.length - 1)]) : state.active;
+      const active =
+        state.active === key ? artifactKey(tabs[Math.min(index, tabs.length - 1)]) : state.active;
       return { ...state, tabs, active };
     });
   }
 
+  const openFind = useCallback(() => {
+    setFindOpen(true);
+    setFindFocusId((value) => value + 1);
+  }, []);
+
+  const ownerEvents = sessionId ? eventsBySession[sessionId] : undefined;
+
   return (
-    <div className="detail-pane conversation-workspace" data-reading={reading ? "" : undefined}>
-      <ConversationWorkspaceContext.Provider value={{
-        artifacts, status, openArtifact, openFile, activeArtifact, showMessages, inlineActivity: false,
-        onOverviewToggle: (open) => setOverviewSession((previous) =>
-          open ? sessionId : previous === sessionId ? undefined : previous),
-        showExecution: Boolean(sessionId && executionSession === sessionId),
-        toggleExecution: () => {
-          setExecutionSession((previous) => previous === sessionId ? undefined : sessionId);
-          updateReader((state) => state.active ? { ...state, active: undefined } : state);
-        },
-      }}>
+    <div
+      ref={rootRef}
+      className="detail-pane conversation-workspace t3-chat-scope relative"
+      data-reading={reading ? "" : undefined}
+      onKeyDown={(event) => {
+        if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+          event.preventDefault();
+          event.stopPropagation();
+          openFind();
+        }
+      }}
+    >
+      <ConversationWorkspaceContext.Provider
+        value={{
+          artifacts,
+          status,
+          openArtifact,
+          openFile,
+          openFind,
+          activeArtifact,
+          showMessages,
+          inlineActivity: false,
+          onOverviewToggle: (open) =>
+            setOverviewSession((previous) =>
+              open ? sessionId : previous === sessionId ? undefined : previous,
+            ),
+          showExecution: Boolean(sessionId && executionSession === sessionId),
+          toggleExecution: () => {
+            setExecutionSession((previous) => (previous === sessionId ? undefined : sessionId));
+            updateReader((state) => (state.active ? { ...state, active: undefined } : state));
+          },
+        }}
+      >
         <div className="conversation-workspace-heading">{heading}</div>
         {current ? (
           <div className="conversation-workspace-tabs" role="group" aria-label={t("会话视图")}>
-            <button type="button" className="ghost-button conversation-message-tab" aria-pressed={!reading}
-              title={t("返回对话")} onClick={showMessages}>
+            <button
+              type="button"
+              className="ghost-button conversation-message-tab"
+              aria-pressed={!reading}
+              title={t("返回对话")}
+              onClick={showMessages}
+            >
               {t("对话消息")}
             </button>
             <div className="conversation-reader-tabs" role="group" aria-label={t("已打开的产物")}>
               {current?.tabs.map((artifact) => {
                 const key = artifactKey(artifact);
                 return (
-                  <div className="conversation-reader-tab" key={key} data-active={key === activeArtifact ? "" : undefined}>
-                    <button type="button" title={artifact.title} aria-pressed={key === activeArtifact}
-                      onClick={() => updateReader((state) => ({ ...state, active: key }))}>{artifact.title}</button>
-                    <button type="button" aria-label={t("关闭产物 {0}", artifact.title)} onClick={() => closeTab(key)}>×</button>
+                  <div
+                    className="conversation-reader-tab"
+                    key={key}
+                    data-active={key === activeArtifact ? "" : undefined}
+                  >
+                    <button
+                      type="button"
+                      title={artifact.title}
+                      aria-pressed={key === activeArtifact}
+                      onClick={() => updateReader((state) => ({ ...state, active: key }))}
+                    >
+                      {artifact.title}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t("关闭产物 {0}", artifact.title)}
+                      onClick={() => closeTab(key)}
+                    >
+                      ×
+                    </button>
                   </div>
                 );
               })}
@@ -389,24 +1316,49 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
         {children}
       </ConversationWorkspaceContext.Provider>
       {current && sessionId ? (
-        <section className="conversation-artifact-reader" hidden={!activeArtifact} aria-label={t("产物预览")}>
+        <section
+          className="conversation-artifact-reader"
+          hidden={!activeArtifact}
+          aria-label={t("产物预览")}
+        >
           {current.tabs.map((stored) => {
             const key = artifactKey(stored);
             const latest = artifacts.find((item) => artifactKey(item) === key);
-            const artifact = latest ? { ...latest, line: stored.line, column: stored.column } : stored;
+            const artifact = latest
+              ? { ...latest, line: stored.line, column: stored.column }
+              : stored;
             return (
               <div key={key} className="conversation-reader-page" hidden={key !== activeArtifact}>
-                <ArtifactPreview key={artifact.updatedAt} artifact={artifact} sessionId={sessionId} active={key === activeArtifact} />
+                <ArtifactPreview
+                  key={artifact.updatedAt}
+                  artifact={artifact}
+                  sessionId={sessionId}
+                  active={key === activeArtifact}
+                />
               </div>
             );
           })}
         </section>
       ) : null}
+      <ThreadFindBar
+        open={findOpen}
+        containerRef={rootRef}
+        focusRequestId={findFocusId}
+        revision={`${sessionId ?? "none"}:${ownerEvents?.length ?? 0}`}
+        onClose={() => setFindOpen(false)}
+      />
     </div>
   );
 }
 
-function ConversationArtifactIndex({ session, artifacts, status, retry, onOpen, onOpenFile }: {
+function ConversationArtifactIndex({
+  session,
+  artifacts,
+  status,
+  retry,
+  onOpen,
+  onOpenFile,
+}: {
   session: Session;
   artifacts: ConversationArtifact[];
   status: string;
@@ -417,27 +1369,57 @@ function ConversationArtifactIndex({ session, artifacts, status, retry, onOpen, 
   const [filesOpen, setFilesOpen] = useState(false);
   const canBrowse = session.worktreePath && !window.agenta?.remoteId && window.agenta?.listSessionFiles;
   return (
-    <section className="conversation-workspace-page conversation-artifact-index" aria-label={t("产物")}>
-      {canBrowse ? <button type="button" className="ghost-button" onClick={() => setFilesOpen(true)}>{t("浏览工作区文件")}</button> : null}
+    <section
+      className="conversation-workspace-page conversation-artifact-index"
+      aria-label={t("产物")}
+    >
+      {canBrowse ? (
+        <button type="button" className="ghost-button" onClick={() => setFilesOpen(true)}>
+          {t("浏览工作区文件")}
+        </button>
+      ) : null}
       {artifacts.length ? (
         <ul>
           {artifacts.map((artifact) => (
             <li key={artifactKey(artifact)}>
               <button type="button" onClick={() => onOpen(artifact)}>
                 <span className="side-icon" data-icon="tasks" aria-hidden="true" />
-                <span><strong>{artifact.title}</strong><small>{artifact.path}</small></span>
+                <span>
+                  <strong>{artifact.title}</strong>
+                  <small>{artifact.path}</small>
+                </span>
               </button>
             </li>
           ))}
         </ul>
-      ) : <p role="status">{status}</p>}
-      {retry ? <button type="button" className="ghost-button" onClick={retry}>{t("重试")}</button> : null}
-      {filesOpen ? <ConversationFilesDialog session={session} close={() => setFilesOpen(false)} onOpenFile={onOpenFile} /> : null}
+      ) : (
+        <p role="status">{status}</p>
+      )}
+      {retry ? (
+        <button type="button" className="ghost-button" onClick={retry}>
+          {t("重试")}
+        </button>
+      ) : null}
+      {filesOpen ? (
+        <ConversationFilesDialog
+          session={session}
+          close={() => setFilesOpen(false)}
+          onOpenFile={onOpenFile}
+        />
+      ) : null}
     </section>
   );
 }
 
-function ArtifactPreview({ artifact, sessionId, active }: { artifact: ConversationArtifact; sessionId: string; active: boolean }) {
+function ArtifactPreview({
+  artifact,
+  sessionId,
+  active,
+}: {
+  artifact: ConversationArtifact;
+  sessionId: string;
+  active: boolean;
+}) {
   const { rpc, connection } = useApp();
   const [preview, setPreview] = useState<ConversationArtifactPreview>();
   const [error, setError] = useState(false);
@@ -450,10 +1432,16 @@ function ArtifactPreview({ artifact, sessionId, active }: { artifact: Conversati
     let active = true;
     setError(false);
     const params: ReadSessionArtifactParams = { sessionId, path, source };
-    void rpc<ConversationArtifactPreview>("session.artifactPreview", params, { quiet: true }).then((result) => {
-      if (active) setPreview(result);
-    }).catch(() => { if (active) setError(true); });
-    return () => { active = false; };
+    void rpc<ConversationArtifactPreview>("session.artifactPreview", params, { quiet: true })
+      .then((result) => {
+        if (active) setPreview(result);
+      })
+      .catch(() => {
+        if (active) setError(true);
+      });
+    return () => {
+      active = false;
+    };
   }, [connection, format, path, preview, retry, rpc, sessionId, source]);
 
   return (
@@ -462,31 +1450,63 @@ function ArtifactPreview({ artifact, sessionId, active }: { artifact: Conversati
         <small title={location}>{location}</small>
         <ArtifactOpenOptions artifact={artifact} sessionId={sessionId} />
       </header>
-      {format === "file" ? <p className="conversation-artifact-unavailable">{t("此文件格式暂无应用内预览。")}</p> : (
-        <div className="conversation-artifact-content" aria-busy={!preview && !error && connection === "online"}>
+      {format === "file" ? (
+        <p className="conversation-artifact-unavailable">{t("此文件格式暂无应用内预览。")}</p>
+      ) : (
+        <div
+          className="conversation-artifact-content"
+          aria-busy={!preview && !error && connection === "online"}
+        >
           {preview ? (
             <>
               {format === "image" ? (
-                /^data:image\/(png|jpeg|gif|webp);base64,/.test(preview.content)
-                  ? <img className="conversation-artifact-image" alt={artifact.title} src={preview.content} />
-                  : <p role="status">{t("无法预览产物")}</p>
-              ) : format === "markdown" && !line ? <Markdown text={preview.content} />
-                : <ArtifactSource content={preview.content} line={line ?? undefined} active={active} />}
+                /^data:image\/(png|jpeg|gif|webp);base64,/.test(preview.content) ? (
+                  <img
+                    className="conversation-artifact-image"
+                    alt={artifact.title}
+                    src={preview.content}
+                  />
+                ) : (
+                  <p role="status">{t("无法预览产物")}</p>
+                )
+              ) : format === "markdown" && !line ? (
+                <Markdown text={preview.content} />
+              ) : (
+                <ArtifactSource content={preview.content} line={line ?? undefined} active={active} />
+              )}
               {preview.truncated ? <p role="status">{t("预览仅显示文件开头。")}</p> : null}
             </>
-          ) : <>
-            <p role="status">{t(connection !== "online" ? "连接恢复后可用" : error ? "无法预览产物" : "正在读取文件…")}</p>
-            {error && connection === "online" ? (
-              <button type="button" className="ghost-button" onClick={() => setRetry((value) => value + 1)}>{t("重试")}</button>
-            ) : null}
-          </>}
+          ) : (
+            <>
+              <p role="status">
+                {t(connection !== "online" ? "连接恢复后可用" : error ? "无法预览产物" : "正在读取文件…")}
+              </p>
+              {error && connection === "online" ? (
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => setRetry((value) => value + 1)}
+                >
+                  {t("重试")}
+                </button>
+              ) : null}
+            </>
+          )}
         </div>
       )}
     </article>
   );
 }
 
-function ArtifactSource({ content, line, active }: { content: string; line?: number; active: boolean }) {
+function ArtifactSource({
+  content,
+  line,
+  active,
+}: {
+  content: string;
+  line?: number;
+  active: boolean;
+}) {
   const highlighted = useRef<HTMLElement>(null);
   const lastLine = useRef<number | undefined>(undefined);
   const selection = useMemo(() => {
@@ -506,12 +1526,25 @@ function ArtifactSource({ content, line, active }: { content: string; line?: num
     const scroll = target?.closest(".conversation-artifact-content");
     if (!active || !target || !scroll || lastLine.current === line) return;
     lastLine.current = line;
-    scroll.scrollTop += target.getBoundingClientRect().top - scroll.getBoundingClientRect().top - scroll.clientHeight / 3;
+    scroll.scrollTop +=
+      target.getBoundingClientRect().top -
+      scroll.getBoundingClientRect().top -
+      scroll.clientHeight / 3;
   }, [active, line, selection]);
 
-  return <pre>{selection ? (
-    <>{content.slice(0, selection.start)}<mark ref={highlighted}>{content.slice(selection.start, selection.end) || " "}</mark>{content.slice(selection.end)}</>
-  ) : content}</pre>;
+  return (
+    <pre>
+      {selection ? (
+        <>
+          {content.slice(0, selection.start)}
+          <mark ref={highlighted}>{content.slice(selection.start, selection.end) || " "}</mark>
+          {content.slice(selection.end)}
+        </>
+      ) : (
+        content
+      )}
+    </pre>
+  );
 }
 
 const openArtifactOptions = [
@@ -520,7 +1553,13 @@ const openArtifactOptions = [
   { action: "reveal", label: "在 Finder 中显示" },
 ] as const;
 
-function ArtifactOpenOptions({ artifact, sessionId }: { artifact: ConversationArtifact; sessionId: string }) {
+function ArtifactOpenOptions({
+  artifact,
+  sessionId,
+}: {
+  artifact: ConversationArtifact;
+  sessionId: string;
+}) {
   const { toast } = useApp();
   const id = useId();
   const popover = useRef<HTMLDivElement>(null);
@@ -531,20 +1570,45 @@ function ArtifactOpenOptions({ artifact, sessionId }: { artifact: ConversationAr
 
   return (
     <>
-      <button type="button" className="ghost-button conversation-artifact-open" popoverTarget={id}
-        aria-haspopup="dialog" aria-expanded={open} aria-controls={id} disabled={launching}>
-        {t("打开方式")}<span aria-hidden="true">⌄</span>
+      <button
+        type="button"
+        className="ghost-button conversation-artifact-open"
+        popoverTarget={id}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={id}
+        disabled={launching}
+      >
+        {t("打开方式")}
+        <span aria-hidden="true">⌄</span>
       </button>
-      <div id={id} ref={popover} className="conversation-artifact-open-options" popover="auto" role="dialog"
-        aria-label={t("打开方式")} onToggle={(event) => setOpen(event.newState === "open")}>
+      <div
+        id={id}
+        ref={popover}
+        className="conversation-artifact-open-options"
+        popover="auto"
+        role="dialog"
+        aria-label={t("打开方式")}
+        onToggle={(event) => setOpen(event.newState === "open")}
+      >
         {openArtifactOptions.map(({ action, label }) => (
-          <button type="button" key={action} onClick={async () => {
-            popover.current?.hidePopover();
-            setLaunching(true);
-            try { await bridge.openSessionArtifact?.(sessionId, artifact.source, artifact.path, action); }
-            catch { toast(t("文件不可用"), "error"); }
-            finally { setLaunching(false); }
-          }}>{t(label)}</button>
+          <button
+            type="button"
+            key={action}
+            onClick={async () => {
+              popover.current?.hidePopover();
+              setLaunching(true);
+              try {
+                await bridge.openSessionArtifact?.(sessionId, artifact.source, artifact.path, action);
+              } catch {
+                toast(t("文件不可用"), "error");
+              } finally {
+                setLaunching(false);
+              }
+            }}
+          >
+            {t(label)}
+          </button>
         ))}
       </div>
     </>

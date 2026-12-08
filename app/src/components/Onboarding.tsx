@@ -1,7 +1,7 @@
 import { t } from "../lib/i18n";
 import { useEffect, useMemo, useState } from "react";
 import type { Effort, RuntimeInfo, RuntimeKind } from "../protocol";
-import { effortLabel, runtimeLabel } from "../lib/format";
+import { formatEffortLabel, runtimeLabel } from "../lib/format";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { AgentaWordmark } from "./Brand";
@@ -105,7 +105,7 @@ export function Onboarding() {
             ) : null}
           </div>
 
-          <div className="row-2">
+          <div className="form-row-2">
             <div>
               <div className="field-label" id="onboarding-model-label">{t("模型")}</div>
               {selected && selected.models.length > 0 ? (
@@ -130,7 +130,7 @@ export function Onboarding() {
               <ChoiceSelect
                 aria-labelledby="onboarding-effort-label"
                 value={effort}
-                options={effortOptions.map((value) => ({ value, label: t(effortLabel[value]) }))}
+                options={effortOptions.map((value) => ({ value, label: formatEffortLabel(value) }))}
                 onChange={setEffort}
               />
             </div>

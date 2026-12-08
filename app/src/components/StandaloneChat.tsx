@@ -1,13 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n";
-import { runtimeLabel } from "../lib/format";
+import { groupAllowsWorkspace, groupIsWorkspaceRestricted, runtimeLabel } from "../lib/format";
 import { summarizeTodoTitle } from "../lib/todos";
+import { useAddWorkspace } from "../lib/useAddWorkspace";
 import type { CreateSessionParams, Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
+import { AddDirectoryIcon, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
+import { ChatHeader, type ChatHeaderMenuAction } from "./chat/ChatHeader";
+import { DraftHero } from "./chat/DraftHero";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { ConversationOverview, type ConversationToolAction } from "./ConversationOverview";
+import type { SessionRowAction } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, type ComposerSendInput } from "./TodoConversation";
 import { conversationDraftKey } from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
@@ -15,8 +20,6 @@ import type { MessageTarget } from "./ConversationSearch";
 import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
 import { ResizableDialog } from "./ui";
 import "./standalone-chat.css";
-
-const browseDirectory = "browse-directory";
 
 export default function StandaloneChat({
   session,
@@ -29,6 +32,8 @@ export default function StandaloneChat({
   onProject,
   messageTarget,
   onForkedConversation,
+  onRenameSession,
+  onSessionAction,
 }: {
   session?: Session;
   independent: boolean;
@@ -40,14 +45,15 @@ export default function StandaloneChat({
   onProject: (workspace: Workspace, sessionId: string) => void;
   messageTarget?: MessageTarget & { request: number };
   onForkedConversation?: (session: Session) => void;
+  onRenameSession?: (session: Session, title: string) => Promise<boolean>;
+  onSessionAction?: (session: Session, action: Extract<SessionRowAction, "pin" | "unpin" | "copy" | "restore">) => void;
 }) {
   const { bootstrap, connection, eventsBySession, loadEvents, rpc, refresh, toast } = useApp();
+  const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
   const currentId = session?.id;
   const archived = independent && session?.status === "archived";
   const targetSeq = messageTarget?.sessionId === currentId ? messageTarget?.seq : undefined;
   const [workspaceChoice, setWorkspaceChoice] = useState(workspaceId ?? "");
-  const [pickedWorkspace, setPickedWorkspace] = useState<Workspace>();
-  const [pickingDirectory, setPickingDirectory] = useState(false);
   const [agentChoice, setAgentChoice] = useState("");
   const [sending, setSending] = useState(false);
   const [pendingSendAt, setPendingSendAt] = useState<number>();
@@ -69,8 +75,7 @@ export default function StandaloneChat({
   const online = connection === "online";
   const group = bootstrap?.groups.find((entry) => entry.id === (groupId ?? bootstrap.settings.defaultGroupId));
   const workspaces = bootstrap?.workspaces ?? [];
-  const directoryOptions = pickedWorkspace && !workspaces.some((entry) => entry.id === pickedWorkspace.id)
-    ? [...workspaces, pickedWorkspace] : workspaces;
+  const directoryOptions = mergeWorkspaces(workspaces);
   const currentWorkspace = directoryOptions.find((entry) => entry.id === (session ? session.workspaceId : workspaceChoice));
   const agents = bootstrap?.agents ?? [];
   const explicitGroup = groupId ? group : undefined;
@@ -82,18 +87,14 @@ export default function StandaloneChat({
   const agentId = session?.agentId ?? (options.find((entry) => entry.id === agentChoice)?.id ||
     options.find((entry) => entry.id === defaultAgentId)?.id || options[0]?.id);
   const agent = agents.find((entry) => entry.id === agentId);
-  const workspaceAllowed = !workspaceChoice || !group?.allowedWorkspaceIds.length || group.allowedWorkspaceIds.includes(workspaceChoice);
+  const workspaceAllowed = !workspaceChoice || groupAllowsWorkspace(group, workspaceChoice);
   const eligibleDirectory = workspaceAllowed && (!workspaceChoice || Boolean(currentWorkspace) || !independent);
-  const canBrowse = Boolean(window.agenta?.pickDirectory && !window.agenta.remoteId && !group?.allowedWorkspaceIds.length);
+  const canBrowse = Boolean(canAddDirectory && !groupIsWorkspaceRestricted(group));
 
   useEffect(() => {
     active.current = true;
     return () => { active.current = false; };
   }, []);
-
-  useEffect(() => {
-    if (pickedWorkspace && workspaces.some((entry) => entry.id === pickedWorkspace.id)) setPickedWorkspace(undefined);
-  }, [pickedWorkspace, workspaces]);
 
   useEffect(() => {
     if (!currentId || !online) return;
@@ -105,38 +106,11 @@ export default function StandaloneChat({
     return () => { current = false; };
   }, [currentId, online, loadEvents, historyRetry]);
 
-  async function selectDirectory(id: string) {
-    if (id !== browseDirectory) {
-      setWorkspaceChoice(id);
-      return;
-    }
-    if (pickingDirectory || !canBrowse) return;
-    setPickingDirectory(true);
-    let path: string | null | undefined;
-    try {
-      path = await window.agenta?.pickDirectory?.();
-    } catch {
-      toast(t("无法打开目录选择器"), "error");
-    }
-    try {
-      if (!path || !active.current) return;
-      const workspace = await rpc<Workspace>("workspace.add", { path, name: null });
-      if (active.current) {
-        setPickedWorkspace(workspace);
-        setWorkspaceChoice(workspace.id);
-      }
-    } catch {
-      // The RPC shows the error.
-    } finally {
-      setPickingDirectory(false);
-    }
-  }
-
   async function send(input: ComposerSendInput) {
     const { attachments } = input;
     const value = input.text.trim();
     if ((!value && !attachments.length) || !online || submitLock.current ||
-        (!session && (!agentId || !eligibleDirectory || pickingDirectory))) return false;
+        (!session && (!agentId || !eligibleDirectory || addingDirectory))) return false;
     submitLock.current = true;
     setSending(true);
     if (independent && session && !input.queue && !input.expectedTurnId) setPendingSendAt(Date.now());
@@ -238,18 +212,26 @@ export default function StandaloneChat({
   const linkedTodo = bootstrap?.todos.find((todo) => todo.id === session?.todoId && todo.status !== "archived");
   const directoryControl = !session && independent ? (
     <ChoiceSelect<string> className="standalone-directory composer-footer-pill" aria-label={t("执行目录")}
-      value={workspaceChoice} emptyLabel={t("临时工作区")} disabled={sending || !online || pickingDirectory}
+      value={workspaceChoice} emptyLabel={t("临时工作区")} disabled={sending || !online || addingDirectory}
+      actions={canBrowse ? [{
+        id: "add-directory",
+        label: t("选择文件夹…"),
+        icon: <AddDirectoryIcon />,
+        disabled: sending || !online || addingDirectory,
+        onSelect: () => void addWorkspace((workspace) => setWorkspaceChoice(workspace.id)),
+      }] : undefined}
       options={[
-        { value: "", label: t("临时工作区") },
+        { value: "", label: t("临时工作区"), icon: <UnsetIcon /> },
         ...directoryOptions.map((entry) => ({
-          value: entry.id, label: entry.name,
+          value: entry.id,
+          label: entry.name,
           detail: entry.name === entry.path ? undefined : entry.path,
-          disabled: Boolean(group?.allowedWorkspaceIds.length && !group.allowedWorkspaceIds.includes(entry.id)),
+          icon: <WorkspaceBadge name={entry.name} />,
+          disabled: Boolean(group && !groupAllowsWorkspace(group, entry.id)),
         })),
         ...(workspaceChoice && !currentWorkspace ? [{ value: workspaceChoice, label: t("当前工作区不可用"), disabled: true }] : []),
-        ...(canBrowse ? [{ value: browseDirectory, label: t("选择文件夹…") }] : []),
       ]}
-      onChange={(id) => void selectDirectory(id)} />
+      onChange={setWorkspaceChoice} />
   ) : null;
   const changes = session?.worktreePath ? (
     <SessionChangesPanel session={session} events={events} preferReportedBase={Boolean(session.branch)} onFeedback={archived ? undefined : (feedback) => {
@@ -266,10 +248,74 @@ export default function StandaloneChat({
     </div>
   ) : session && !events && !online ? <p role="status">{t("连接恢复后可用")}</p> : null;
   const title = session?.title.trim() || t("未命名会话");
+  const headerActions: ChatHeaderMenuAction[] = [];
+  if (session && independent && !archived) {
+    if (onSessionAction) {
+      headerActions.push({
+        id: session.sidebar?.pinned ? "unpin" : "pin",
+        label: t(session.sidebar?.pinned ? "取消置顶" : "置顶"),
+        disabled: !online,
+        onSelect: () => onSessionAction(session, session.sidebar?.pinned ? "unpin" : "pin"),
+      });
+      headerActions.push({
+        id: "copy",
+        label: t("复制会话"),
+        disabled: !online,
+        onSelect: () => onSessionAction(session, "copy"),
+      });
+    }
+    if (!session.todoId) {
+      headerActions.push({
+        id: "todo",
+        label: t("从对话创建 Todo"),
+        disabled: !online || savingTodo || sending,
+        onSelect: () => void createTodo(session),
+      });
+    }
+    if (canPromoteDirectory(session, bootstrap?.home)) {
+      headerActions.push({
+        id: "project",
+        label: t("转为项目…"),
+        disabled: !online || savingTodo || sending || canStopConversation(session) || Boolean(session.pendingApproval),
+        onSelect: () => setProjectDialog(true),
+      });
+    }
+  } else if (session && independent && archived && onSessionAction) {
+    headerActions.push({
+      id: "restore",
+      label: t("恢复会话"),
+      disabled: !online,
+      onSelect: () => onSessionAction(session, "restore"),
+    });
+  }
+  if (session && independent) {
+    headerActions.push({
+      id: "copy-id",
+      label: t("复制会话 ID"),
+      onSelect: () => {
+        void navigator.clipboard.writeText(session.id).then(
+          () => toast(t("已复制"), "success"),
+          () => toast(t("复制失败"), "error"),
+        );
+      },
+    });
+  }
   const heading = !session ? null : independent ? (
-    <header className="standalone-session-heading">
-      <h1 className="todo-heading" title={title}>{title}</h1>
-    </header>
+    <ChatHeader
+      standaloneHeading
+      title={title}
+      workspaceLabel={currentWorkspace?.name ?? t("临时工作区")}
+      canRename={Boolean(!archived && onRenameSession)}
+      onRename={
+        onRenameSession
+          ? (nextTitle) => {
+              void onRenameSession(session, nextTitle);
+            }
+          : undefined
+      }
+      showFindButton={false}
+      menuActions={headerActions}
+    />
   ) : (
     <header className="detail-header">
       <div className="todo-heading-row">
@@ -301,6 +347,20 @@ export default function StandaloneChat({
           <>
             <TodoConversation session={session} events={events} pendingApprovalId={archived ? undefined : session?.pendingApproval?.id}
               emptyTitle={t(independent ? "新对话" : "开始对话")}
+              emptyContent={independent && !session ? (
+                <DraftHero
+                  compact
+                  title={t("开始新对话")}
+                  workspaceLabel={currentWorkspace?.name ?? t("临时工作区")}
+                  subtitle={
+                    agent
+                      ? agent.name === runtimeLabel[agent.runtime]
+                        ? agent.name
+                        : `${agent.name} · ${runtimeLabel[agent.runtime]}`
+                      : undefined
+                  }
+                />
+              ) : undefined}
               pendingSendAt={pendingSendAt}
               workProgressEnabled={!stopping && tabs.active?.kind === "session"}
               targetSeq={targetSeq}
@@ -321,7 +381,7 @@ export default function StandaloneChat({
           onDraftPatchApplied={actions.consumePatch}
           focusOnMount={targetSeq === undefined}
           onSend={send} onStop={(target) => void stop(target)}
-          canSubmit={Boolean(session || (agentId && eligibleDirectory && !pickingDirectory))}
+          canSubmit={Boolean(session || (agentId && eligibleDirectory && !addingDirectory))}
           submitBlock={!session && workspaceChoice && !currentWorkspace && independent ? t("当前工作区不可用，请选择其他工作区。") : undefined}
           workspaceIsGit={currentWorkspace?.kind === "repo"}
           workspaceName={currentWorkspace?.name}

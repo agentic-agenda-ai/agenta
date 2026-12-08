@@ -142,6 +142,7 @@ pub async fn run(
         codex_options: None,
         queue_id: None,
         approval_reviewer: ctx.approval_reviewer,
+        event_data: None,
     });
 
     if let Some(todo) = ctx
@@ -242,15 +243,26 @@ pub async fn run(
         };
         let Some(command) = command else { break };
         match command {
-            RuntimeCommand::Send { text, attachments, queue_id, .. } => {
+            RuntimeCommand::Send { text, attachments, queue_id, event_data, .. } => {
                 if record_user {
                     tx.begin_send();
-                    emit(&tx, crate::manager::queued_user_message_event(&session_id, &text, &attachments, queue_id.as_deref()));
+                    emit(&tx, crate::manager::user_message_event_with_data(&session_id, &text, &attachments, queue_id.as_deref(), event_data.as_ref()));
                 }
                 emit(&tx, status_event(&session_id, SessionStatus::Running));
                 let mut turn = SessionEvent::new(&session_id, 0, SessionEventKind::TurnStarted);
                 turn.status = Some("inProgress".to_string());
                 emit(&tx, turn);
+
+                if text.contains("[AGENTA_CHIEF_REVIEW]") {
+                    let reply = fake_chief_review_reply(&text);
+                    assistant(&tx, &session_id, reply);
+                    let mut done =
+                        SessionEvent::new(&session_id, 0, SessionEventKind::TurnCompleted);
+                    done.status = Some("completed".to_string());
+                    emit(&tx, done);
+                    emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+                    continue;
+                }
 
                 let mut reply = if text.trim().is_empty() {
                     String::new()
@@ -370,4 +382,16 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+fn fake_chief_review_reply(prompt: &str) -> &'static str {
+    if prompt.contains("[FAKE_CHIEF_INVALID_JSON]") {
+        return "无法解析的纯文本输出";
+    }
+    if prompt.contains("[FAKE_CHIEF_ALWAYS_REJECT]")
+        || (prompt.contains("[FAKE_CHIEF_REJECT_ONCE]") && prompt.contains("第 1/"))
+    {
+        return r#"{"verdict":"reject","summary":"初审未通过：尚缺验证证据。","checks":[{"criterion":"完成标准核对","passed":false,"note":"仍需补充验证结果"}],"feedback":"请补充验证结果并重新提交验收。"}"#;
+    }
+    r#"{"verdict":"pass","summary":"初审通过：交付说明与完成标准一致。","checks":[{"criterion":"完成标准核对","passed":true,"note":"已对照交付说明确认满足"}],"feedback":""}"#
 }
