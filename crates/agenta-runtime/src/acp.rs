@@ -2641,6 +2641,7 @@ async fn configure_session(
                 &effort,
                 ctx.effort_override
                     .as_deref()
+                    .or(ctx.agent.reasoning_effort.as_deref())
                     .unwrap_or(ctx.agent.effort.as_str()),
                 tx,
                 ctx,
@@ -3078,15 +3079,11 @@ pub async fn run(
             emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
         }
     } else {
-        simple_event(
-            &tx,
-            &session_id,
-            SessionEventKind::Notice,
-            if resumed {
-                format!("已恢复 {} 会话，发消息继续。", launch.label)
-            } else {
-                format!("{} 已就绪，发消息开始。", launch.label)
-            },
+        tracing::info!(
+            session_id = %session_id,
+            runtime = launch.label,
+            resumed,
+            "ACP session ready"
         );
         emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
     }

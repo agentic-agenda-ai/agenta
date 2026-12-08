@@ -37,6 +37,7 @@ import { summarizeTodoTitle } from "../lib/todos";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { todoHandoffMarkdown } from "../lib/todoHandoff";
 import { todoDependentIds, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
+import { useAutoMarkSessionRead } from "../lib/notifications";
 import { conversationTabKey } from "../lib/conversation-tabs";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
 import { PendingQuestionBanner } from "./ConversationInteraction";
@@ -346,6 +347,8 @@ export function TodoDetail({
     return () => { mounted.current = false; };
   }, []);
 
+  useAutoMarkSessionRead(displayedSession, online && tab === "sessions" && !evidenceSession && !historySession, rpc);
+
   useLayoutEffect(() => {
     if (evidenceSession || historySession) return;
     if (archived) {
@@ -539,7 +542,7 @@ export function TodoDetail({
         || startBlock || sending || creating || readOnly || actionInFlight || updatingTodo.current || !online) return false;
     const submittingDraftId = !session ? activeDraftId : undefined;
     const submittingAgentChoice = submittingDraftId ? draftAgents[submittingDraftId] : draftAgentChoice;
-    setSending(true);
+    if (!session) setSending(true);
     try {
       if (!session) {
         const titleForNewSession =
@@ -571,18 +574,26 @@ export function TodoDetail({
           }
           setSelectedSessionId(created.id);
         }
-      } else {
-        await rpc(input.queue ? "session.queueAdd" : input.expectedTurnId ? "session.steer" : "session.send", {
+        void refresh().catch(() => {});
+        return true;
+      }
+      if (input.queue) {
+        const queue = await rpc<import("../protocol").ConversationQueue>("session.queueAdd", {
           sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
         });
+        void refresh().catch(() => {});
+        return { ok: true as const, queue };
       }
-      await refresh().catch(() => {});
+      await rpc(input.expectedTurnId ? "session.steer" : "session.send", {
+        sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
+      });
+      void refresh().catch(() => {});
       return true;
     } catch {
       // handled by rpc
       return false;
     } finally {
-      setSending(false);
+      if (!session) setSending(false);
     }
   }
 
@@ -913,7 +924,7 @@ export function TodoDetail({
           ) : null}
           {nextStepText && nextStep ? (
             <span className={`chip ${["approval", "review", "attention"].includes(nextStep.kind) ? "orange" :
-              nextStep.kind === "running" ? "blue chip-running" : "dim"}`} title={nextStepHint}>
+              nextStep.kind === "running" ? "blue chip-running" : nextStep.kind === "unread" ? "blue" : "dim"}`} title={nextStepHint}>
               {nextStep.kind === "running" ? <span className="running-spinner" aria-hidden="true" /> : null}
               {nextStepText}
             </span>

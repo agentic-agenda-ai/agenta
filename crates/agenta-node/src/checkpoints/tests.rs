@@ -330,3 +330,52 @@ async fn file_rewind_prepares_a_new_worktree_from_the_exact_start() -> Result<()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn snapshot_reuses_shadow_index_and_handles_edits_and_deletions() -> Result<()> {
+    let temp = TempDirectory::create(&std::env::temp_dir())?;
+    let repo = init_repo(&temp.0).await?;
+    fs::write(repo.join("keep.txt"), b"keep\n").await?;
+    fs::write(repo.join("edit.txt"), b"aaa\n").await?;
+    fs::write(repo.join("drop.txt"), b"drop me\n").await?;
+    git_text(&repo, &["add", "."]).await?;
+    git_text(&repo, &["commit", "-m", "init"]).await?;
+
+    let review = ReviewWorkspace::open(&temp.0, "idx-reuse", repo.clone(), None, false)
+        .await?
+        .unwrap();
+    let index_path = temp.0.join("checkpoints/idx-reuse/index");
+    let first = review.capture().await?;
+    assert!(
+        index_path.is_file(),
+        "first capture should persist shadow index for subsequent stat cache reuse"
+    );
+
+    // Repeating without changes produces identical tree using reused index.
+    let second = review.capture().await?;
+    assert_eq!(first.tree, second.tree);
+
+    // Edit same-length file, add untracked file, and delete drop.txt.
+    fs::write(repo.join("edit.txt"), b"bbb\n").await?;
+    fs::write(repo.join("added.txt"), b"new\n").await?;
+    fs::remove_file(repo.join("drop.txt")).await?;
+    let third = review.capture().await?;
+    assert_ne!(second.tree, third.tree);
+
+    assert!(review
+        .record("turn-reuse", CheckpointPhase::Before, &second)
+        .await?);
+    assert!(review
+        .record("turn-reuse", CheckpointPhase::After, &third)
+        .await?);
+    let diff = review
+        .diff(&ChangeSource::Turn {
+            turn_id: "turn-reuse".into(),
+        })
+        .await?
+        .unwrap();
+    assert!(diff.diff.contains("-aaa\n+bbb"));
+    assert!(diff.diff.contains("+++ b/added.txt"));
+    assert!(diff.diff.contains("--- a/drop.txt\n+++ /dev/null"));
+    Ok(())
+}

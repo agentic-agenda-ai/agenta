@@ -83,3 +83,16 @@ test("due filter keeps overdue open Todos and uses the local midnight boundary",
   assert.equal(todoDueByEndOfDay({ ...todo, dueAt, status: "done" }, now), false);
   assert.equal(todoDueByEndOfDay({ ...todo, dueAt: null }, now), false);
 });
+
+test("unread idle session surfaces before continue while yielding to running and attention states", () => {
+  const unreadSession = { ...session, unread: true };
+  assert.deepEqual(step(todo, [unreadSession]), {
+    kind: "unread",
+    sessionId: session.id,
+  });
+  // Scheduled wakeup and needs-me attention still take precedence over unread.
+  assert.equal(step(todo, [unreadSession], new Map(), [], [reminder])?.kind, "followup");
+  assert.equal(step({ ...todo, status: "needs_me", needsMeReason: "Check" }, [unreadSession])?.kind, "attention");
+  // Done Todos ignore unread.
+  assert.equal(step({ ...todo, status: "done" }, [unreadSession]), undefined);
+});

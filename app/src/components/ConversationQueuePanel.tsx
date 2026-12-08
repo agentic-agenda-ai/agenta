@@ -1,20 +1,41 @@
-import { ArrowUpIcon, Clock3Icon, PencilIcon, PlayIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ArrowUpIcon, Clock3Icon, ImageIcon, PaperclipIcon, PencilIcon, PlayIcon, XIcon } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n";
-import type { ConversationQueue, Session } from "../protocol";
+import type { ConversationQueue, QueuedConversationMessage, Session } from "../protocol";
 import { useApp } from "../state";
 import { ComposerBanner } from "./chat/ComposerBanner";
 import { Button } from "./t3-ui/button";
 import "./ConversationFeatures.css";
 
+const EMPTY_QUEUE: ConversationQueue = { messages: [], paused: false, sendingId: null, error: null };
+
 export function useConversationQueue(sessionId: string | undefined, online: boolean) {
   const { rpc, onEvent } = useApp();
   const [record, setRecord] = useState<{ id: string; queue: ConversationQueue }>();
+  const [optimistic, setOptimistic] = useState<Array<{ sessionId: string; entry: QueuedConversationMessage }>>([]);
   const revision = useRef(0);
   const currentId = useRef(sessionId);
   currentId.current = sessionId;
 
-  async function request(method: string, values: Record<string, unknown> = {}) {
+  const applyQueue = useCallback((targetSessionId: string, queue: ConversationQueue) => {
+    if (currentId.current === targetSessionId) {
+      revision.current += 1;
+      setRecord({ id: targetSessionId, queue });
+    }
+  }, []);
+
+  const addOptimisticEntry = useCallback(
+    (targetSessionId: string, entry: QueuedConversationMessage) => {
+      setOptimistic((current) => [...current, { sessionId: targetSessionId, entry }]);
+    },
+    [],
+  );
+
+  const removeOptimisticEntry = useCallback((entryId: string) => {
+    setOptimistic((current) => current.filter((item) => item.entry.id !== entryId));
+  }, []);
+
+  const request = useCallback(async (method: string, values: Record<string, unknown> = {}) => {
     if (!sessionId || !online) return;
     const currentRevision = ++revision.current;
     const queue = await rpc<ConversationQueue>(method, { sessionId, ...values });
@@ -22,7 +43,7 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
       setRecord({ id: sessionId, queue });
     }
     return queue;
-  }
+  }, [online, rpc, sessionId]);
 
   useEffect(() => {
     if (!sessionId || !online) return;
@@ -37,11 +58,22 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
       revision.current += 1;
       dispose();
     };
-  }, [sessionId, online, onEvent, rpc]);
+  }, [sessionId, online, onEvent, request]);
+
+  const baseQueue = record && record.id === sessionId ? record.queue : undefined;
+  const sessionOptimistic = sessionId
+    ? optimistic.filter((item) => item.sessionId === sessionId).map((item) => item.entry)
+    : [];
+  const queue = sessionOptimistic.length
+    ? { ...(baseQueue ?? EMPTY_QUEUE), messages: [...(baseQueue?.messages ?? []), ...sessionOptimistic] }
+    : baseQueue;
 
   return {
-    queue: record && record.id === sessionId ? record.queue : undefined,
+    queue,
     request,
+    applyQueue,
+    addOptimisticEntry,
+    removeOptimisticEntry,
   };
 }
 
@@ -118,7 +150,7 @@ export function ConversationQueuePanel({
         ) : null}
         <ul className="mt-1.5 space-y-1 ps-7">
           {queue.messages.map((entry) => {
-            const sending = entry.id === queue.sendingId;
+            const sending = entry.id === queue.sendingId || entry.id.startsWith("opt-queue-");
             return (
               <li key={entry.id}>
                 {editing?.id === entry.id ? (
@@ -164,18 +196,34 @@ export function ConversationQueuePanel({
                   </div>
                 ) : (
                   <div className="conversation-queue-row flex items-center justify-between gap-2 rounded-md px-1.5 py-1 hover:bg-accent/50">
-                    <span
-                      className="conversation-queue-preview min-w-0 flex-1 truncate text-xs text-foreground"
-                      title={entry.text}
-                    >
-                      {entry.text || entry.attachmentNames.join(" · ")}
-                      {entry.text && entry.attachmentNames.length ? (
-                        <small className="text-muted-foreground">
-                          {" "}
-                          · {entry.attachmentNames.join(" · ")}
-                        </small>
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      {entry.text ? (
+                        <span
+                          className="conversation-queue-preview min-w-0 truncate text-xs text-foreground"
+                          title={entry.attachmentNames.length ? `${entry.text}\n(${entry.attachmentNames.join(", ")})` : entry.text}
+                        >
+                          {entry.text}
+                        </span>
                       ) : null}
-                    </span>
+                      {entry.attachmentNames.length ? (
+                        <span className="conversation-queue-attachments" aria-label={t("附件")}>
+                          {entry.attachmentNames.map((fileName, fileIndex) => (
+                            <span
+                              className="conversation-queue-attachment"
+                              key={`${fileIndex}-${fileName}`}
+                              title={fileName}
+                            >
+                              {/\.(png|jpe?g|gif|webp)$/i.test(fileName) ? (
+                                <ImageIcon className="size-3 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <PaperclipIcon className="size-3 shrink-0" aria-hidden="true" />
+                              )}
+                              <span className="conversation-queue-attachment-name">{fileName}</span>
+                            </span>
+                          ))}
+                        </span>
+                      ) : null}
+                    </div>
                     {sending ? (
                       <small className="text-xs text-muted-foreground">{t("发送中")}</small>
                     ) : (

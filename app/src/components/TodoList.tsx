@@ -133,6 +133,7 @@ export function TodoList({
               : step?.kind === "attention" ? step.reason ?? t(todoStepLabel.attention)
               : step?.kind === "followup" && entry?.bucket !== "followup" ? t("下次跟进 · {0}", dateTime(step.at, step.timezone))
               : step?.kind === "running" ? t(step.label ?? todoStepLabel.running)
+              : step?.kind === "unread" ? t(todoStepLabel.unread)
               : step?.kind === "continue" ? t(todoStepLabel.continue)
               : undefined;
             const groupInfo = bootstrap.groups.find((entry) => entry.id === todo.groupId);
@@ -141,12 +142,13 @@ export function TodoList({
               (agent) => agent.id === todo.assigneeAgentId,
             );
             const running = step?.kind === "running";
+            const unread = step?.kind === "unread";
             return (
               <button
                 key={todo.id}
                 data-todo-id={todo.id}
                 type="button"
-                className={`todo-row${selectedTodoId === todo.id ? " selected" : ""}${running ? " is-running" : ""}`}
+                className={`todo-row${selectedTodoId === todo.id ? " selected" : ""}${running ? " is-running" : ""}${unread ? " is-unread" : ""}`}
                 aria-current={selectedTodoId === todo.id || undefined}
                 onClick={() => onSelect(todo)}
               >
@@ -186,7 +188,7 @@ export function TodoList({
                   </span>
                 </div>
                 {nextLine ? (
-                  <span className={decision ? "need-line" : running ? "todo-running-line" : "todo-next-line"}>
+                  <span className={decision ? "need-line" : running ? "todo-running-line" : unread ? "todo-unread-line" : "todo-next-line"}>
                     {running ? <span className="running-spinner" aria-hidden="true" /> : null}
                     {nextLine}
                   </span>

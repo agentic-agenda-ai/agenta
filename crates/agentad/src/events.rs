@@ -1,4 +1,5 @@
 use crate::state::AppState;
+use agenta_core::service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON};
 use agenta_protocol::{
     ApprovalRequest, PlanStep, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
     StepStatus, TodoStatus,
@@ -8,7 +9,6 @@ use tokio::sync::mpsc;
 
 const WAITING_APPROVAL_REASON: &str = "等待审批";
 pub(crate) const FAILED_REASON: &str = "会话失败，需要处理";
-const RESTART_REASON: &str = "agentad 重启，会话已中断，需要继续";
 
 pub async fn consume(
     state: AppState,
@@ -127,13 +127,22 @@ pub(crate) async fn record_locked(
                     }
                 }
             }
+            SessionEventKind::UserMessage if current => {
+                session.unread = false;
+            }
             SessionEventKind::TurnCompleted if current_turn => {
                 match event.status.as_deref() {
-                    Some("failed") => session.status = SessionStatus::Failed,
+                    Some("failed") => {
+                        session.status = SessionStatus::Failed;
+                        session.unread = true;
+                    }
                     Some("interrupted" | "cancelled") => {
                         session.status = SessionStatus::Interrupted
                     }
-                    Some("completed" | "end_turn") => session.status = SessionStatus::WaitingInput,
+                    Some("completed" | "end_turn") => {
+                        session.status = SessionStatus::WaitingInput;
+                        session.unread = true;
+                    }
                     _ => {}
                 }
                 session.pending_approval = None;
@@ -257,7 +266,14 @@ async fn sync_todo(
                             }
                         } else if todo.status == TodoStatus::NeedsMe
                             && (resolving_approval
-                                || matches!(reason, Some(FAILED_REASON | RESTART_REASON)))
+                                || matches!(
+                                    reason,
+                                    Some(
+                                        FAILED_REASON
+                                            | RESTART_NEEDS_ME_REASON
+                                            | LEGACY_RESTART_NEEDS_ME_REASON
+                                    )
+                                ))
                         {
                             // Only clear reasons created by runtime reconciliation.
                             todo.status = TodoStatus::InProgress;

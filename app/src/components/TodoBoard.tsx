@@ -58,7 +58,7 @@ function Card({
 
   return (
     <div className="board-card">
-      <button className={`todo-row${selected ? " selected" : ""}`} type="button" data-todo-id={todo.id}
+      <button className={`todo-row${selected ? " selected" : ""}${nextStep?.kind === "unread" ? " is-unread" : ""}`} type="button" data-todo-id={todo.id}
         aria-current={selected || undefined} onClick={() => onSelect(todo)}>
         <span className="todo-title" title={title}>{title}</span>
         <div className="todo-meta">
@@ -71,7 +71,11 @@ function Card({
           <TodoTagChips tags={todo.tags} limit={1} />
           {todo.dueAt ? <span title={dateTime(todo.dueAt)}>{dueLabel(todo.dueAt)}</span> : null}
         </div>
-        {nextLabel ? <span className={decision ? "need-line" : "todo-next-line"}>{nextLabel}</span> : null}
+        {nextLabel ? (
+          <span className={decision ? "need-line" : nextStep?.kind === "unread" ? "todo-unread-line" : "todo-next-line"}>
+            {nextLabel}
+          </span>
+        ) : null}
       </button>
       <div className="board-edit" title={closeHint}>
         {layout === "board" ? (

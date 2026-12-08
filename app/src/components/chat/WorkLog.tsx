@@ -4,7 +4,9 @@ import {
   CheckIcon,
   ChevronRightIcon,
   FilePenLineIcon,
+  FileTextIcon,
   GlobeIcon,
+  HammerIcon,
   SearchIcon,
   TerminalIcon,
   WrenchIcon,
@@ -50,6 +52,12 @@ export function WorkLogList({ children }: { children: ReactNode }) {
 export function workToolIcon(name: string, status?: string, tone?: "error" | "notice"): ReactNode {
   if (status === "failed" || tone === "error") {
     return <AlertCircleIcon className="size-3.5 text-error-foreground" aria-hidden="true" />;
+  }
+  if (name === "rollup") {
+    return <HammerIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />;
+  }
+  if (name === "read" || name === "files/read" || /^(?:read|view)_?file$/i.test(name)) {
+    return <FileTextIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />;
   }
   if (name === "bash" || name === "command" || name === "exec") {
     return <TerminalIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />;

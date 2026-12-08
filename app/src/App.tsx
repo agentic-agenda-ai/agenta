@@ -17,7 +17,7 @@ function AppContent() {
   useEffect(() => applyLegacyTheme(theme), [theme]);
 
   if (loading || !bootstrap) {
-    const message = loading ? null : error ?? (connection === "offline" ? t("agentad 未连接") : null);
+    const message = loading ? null : error ?? (connection === "offline" ? t("Agenta 后台服务未连接") : null);
     return <EnvironmentFrame capture={standalone}><Splash error={message} /></EnvironmentFrame>;
   }
 

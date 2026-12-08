@@ -1,11 +1,15 @@
-const maxAttachmentBytes = 4 * 1024 * 1024;
-const maxPreviewBytes = 1024 * 1024;
+const maxAttachmentBytes = 8 * 1024 * 1024;
+const maxPreviewBytes = 8 * 1024 * 1024;
 
 const imageSignatures = {
-  "image/png": [137, 80, 78, 71, 13, 10, 26, 10],
-  "image/jpeg": [255, 216, 255],
-  "image/webp": [82, 73, 70, 70],
-};
+  "image/png": [[137, 80, 78, 71, 13, 10, 26, 10]],
+  "image/jpeg": [[255, 216, 255]],
+  "image/gif": [
+    [71, 73, 70, 56, 55, 97], // GIF87a
+    [71, 73, 70, 56, 57, 97], // GIF89a
+  ],
+  "image/webp": [[82, 73, 70, 70]],
+} as const;
 
 type PreviewMimeType = keyof typeof imageSignatures;
 
@@ -17,7 +21,7 @@ export function canPreviewAttachment(name: string, mimeType?: string) {
   const type = mimeType?.trim().toLowerCase();
   return type && type !== "application/octet-stream"
     ? isPreviewMimeType(type)
-    : /\.(png|jpe?g|webp)$/i.test(name);
+    : /\.(png|jpe?g|gif|webp)$/i.test(name);
 }
 
 export function decodeTranscriptAttachment(value: unknown) {
@@ -47,7 +51,8 @@ export function decodeTranscriptAttachment(value: unknown) {
 
 export function attachmentPreviewType(mimeType: string, bytes: Uint8Array): PreviewMimeType | undefined {
   if (!isPreviewMimeType(mimeType) || bytes.byteLength > maxPreviewBytes) return;
-  if (!imageSignatures[mimeType].every((byte, index) => bytes[index] === byte)) return;
+  const signatures = imageSignatures[mimeType];
+  if (!signatures.some((signature) => signature.every((byte, index) => bytes[index] === byte))) return;
   // RIFF also wraps non-image formats.
   if (mimeType === "image/webp" && ![87, 69, 66, 80].every((byte, index) => bytes[index + 8] === byte)) return;
   return mimeType;

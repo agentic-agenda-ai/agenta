@@ -1745,6 +1745,7 @@ fn apply_turn_options(
                 json!(ctx
                     .effort_override
                     .as_deref()
+                    .or(ctx.agent.reasoning_effort.as_deref())
                     .unwrap_or_else(|| ctx.agent.effort.as_str()))
             });
         params["collaborationMode"] = json!({
@@ -1768,6 +1769,7 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
     let effort = options
         .and_then(|options| options.reasoning_effort.as_deref())
         .or(ctx.effort_override.as_deref())
+        .or(ctx.agent.reasoning_effort.as_deref())
         .unwrap_or_else(|| ctx.agent.effort.as_str());
     let sandbox = if ctx.agent.permissions.can_write {
         "workspace-write"
@@ -2318,12 +2320,7 @@ pub async fn run(
         .await
         .ok();
     if resumed {
-        simple_event(
-            &tx,
-            &session_id,
-            SessionEventKind::Notice,
-            "已恢复 Codex 会话，发消息继续。",
-        );
+        tracing::info!(session_id = %session_id, "resumed Codex thread");
     }
     if let Some(prompt) = initial_message(&ctx) {
         client.discover_mentioned_skills(&prompt, &mut msg_rx, &tx, &ctx).await;
@@ -3017,6 +3014,16 @@ mod composer_tests {
         assert_eq!(next_turn["params"]["approvalPolicy"], "on-request");
         assert_eq!(next_turn["params"]["approvalsReviewer"], "auto_review");
         assert!(next_turn["params"].get("sandboxPolicy").is_none());
+    }
+
+    #[test]
+    fn thread_start_params_preserves_agent_reasoning_effort() {
+        let mut ctx = context(&std::env::temp_dir());
+        ctx.agent.effort = Effort::High;
+        ctx.agent.reasoning_effort = Some("xhigh".into());
+        ctx.effort_override = None;
+        let start = thread_start_params(&ctx);
+        assert_eq!(start["config"]["model_reasoning_effort"], "xhigh");
     }
 
     #[tokio::test]

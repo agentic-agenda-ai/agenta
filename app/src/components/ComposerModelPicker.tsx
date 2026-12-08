@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEve
 import { t } from "../lib/i18n";
 import { runtimeLabel } from "../lib/format";
 import {
+  configuredEffort,
   formatModelTitle,
   loadFavoriteModels,
   normalizeEffort,
@@ -721,7 +722,8 @@ export function ComposerAgentPicker({
           );
           const modelTitle =
             catalogEntry?.name ?? formatModelTitle(agent.runtime, agent.model, agent.model).title;
-          const effort = catalogEntry ? pickEffortForModel(catalogEntry, agent.effort) : agent.effort;
+          const preferred = configuredEffort(agent);
+          const effort = catalogEntry ? pickEffortForModel(catalogEntry, preferred) : preferred;
           return (
             <button
               key={agent.id}

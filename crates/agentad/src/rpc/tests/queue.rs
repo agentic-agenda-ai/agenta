@@ -1,4 +1,5 @@
 use super::*;
+use base64::Engine;
 
 #[tokio::test]
 async fn terminal_failure_pauses_the_queue_and_resumes_the_same_message() {
@@ -105,6 +106,99 @@ async fn terminal_failure_pauses_the_queue_and_resumes_the_same_message() {
         })
         .count();
     assert_eq!(accepted, 1);
+
+    drop(consumer);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn queued_message_preserves_attachments_through_delivery() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = launch(
+        &state,
+        json!({
+            "agentId": group.lead_agent_id,
+            "groupId": group.id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = wait_for_input(&mut updates, &session.id).await;
+
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let queued = dispatch(
+        &state,
+        "session.queueAdd",
+        Some(json!({
+            "sessionId": session.id,
+            "text": "check screenshot",
+            "attachments": [{
+                "name": "screenshot.png",
+                "mimeType": "image/png",
+                "data": png_b64,
+            }],
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        queued["messages"][0]["attachmentNames"],
+        json!(["screenshot.png"])
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let queue = crate::conversation_queue::list(&state, &session.id)
+                .await
+                .unwrap();
+            if queue.messages.is_empty() && queue.sending_id.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("queued attachment message should deliver");
+
+    let events = state.store.list_events(&session.id, None).await.unwrap();
+    let user_event = events
+        .iter()
+        .find(|event| {
+            event.kind == SessionEventKind::UserMessage
+                && event.text.as_deref() == Some("check screenshot")
+        })
+        .expect("persisted queued user_message");
+    let attachments = user_event
+        .data
+        .as_ref()
+        .and_then(|data| data.get("attachments"))
+        .and_then(|value| value.as_array())
+        .expect("persisted attachments metadata");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["name"], "screenshot.png");
+    assert_eq!(attachments[0]["mimeType"], "image/png");
+    assert!(attachments[0]["storageKey"].as_str().is_some());
+
+    let loaded = dispatch(
+        &state,
+        "session.attachment",
+        Some(json!({
+            "sessionId": session.id,
+            "seq": user_event.seq,
+            "index": 0,
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded["name"], "screenshot.png");
+    assert_eq!(loaded["mimeType"], "image/png");
+    assert_eq!(loaded["dataBase64"], png_b64);
 
     drop(consumer);
     cleanup(state).await;

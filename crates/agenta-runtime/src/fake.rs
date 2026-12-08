@@ -125,7 +125,11 @@ pub async fn run(
             &session_id,
             json!({
                 "model": ctx.agent.model,
-                "effort": ctx.effort_override.as_deref().unwrap_or_else(|| ctx.agent.effort.as_str()),
+                "effort": ctx
+                    .effort_override
+                    .as_deref()
+                    .or(ctx.agent.reasoning_effort.as_deref())
+                    .unwrap_or_else(|| ctx.agent.effort.as_str()),
                 "commands": [],
                 "images": false,
             }),

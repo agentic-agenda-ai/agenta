@@ -193,24 +193,50 @@
 
 .md-code .hljs-keyword,
 .md-code .hljs-literal,
-.md-code .hljs-selector-tag { color: var(--text-purple); }
+.md-code .hljs-selector-tag,
+.artifact-code .hljs-keyword,
+.artifact-code .hljs-literal,
+.artifact-code .hljs-selector-tag { color: var(--text-purple); }
 
 .md-code .hljs-string,
 .md-code .hljs-regexp,
-.md-code .hljs-addition { color: var(--text-success); }
+.md-code .hljs-addition,
+.md-code .hljs-meta-string,
+.artifact-code .hljs-string,
+.artifact-code .hljs-regexp,
+.artifact-code .hljs-addition,
+.artifact-code .hljs-meta-string { color: var(--text-success); }
 
 .md-code .hljs-attr,
 .md-code .hljs-number,
 .md-code .hljs-variable,
-.md-code .hljs-symbol { color: var(--text-warning); }
+.md-code .hljs-symbol,
+.md-code .hljs-property,
+.artifact-code .hljs-attr,
+.artifact-code .hljs-number,
+.artifact-code .hljs-variable,
+.artifact-code .hljs-symbol,
+.artifact-code .hljs-property { color: var(--text-warning); }
 
 .md-code .hljs-built_in,
 .md-code .hljs-title,
 .md-code .hljs-attribute,
 .md-code .hljs-meta,
-.md-code .hljs-type { color: var(--text-accent); }
+.md-code .hljs-type,
+.md-code .hljs-name,
+.md-code .hljs-section,
+.artifact-code .hljs-built_in,
+.artifact-code .hljs-title,
+.artifact-code .hljs-attribute,
+.artifact-code .hljs-meta,
+.artifact-code .hljs-type,
+.artifact-code .hljs-name,
+.artifact-code .hljs-section { color: var(--text-accent); }
 
 .md-code .hljs-comment,
-.md-code .hljs-quote { color: var(--muted); }
+.md-code .hljs-quote,
+.artifact-code .hljs-comment,
+.artifact-code .hljs-quote { color: var(--muted); font-style: italic; }
 
-.md-code .hljs-deletion { color: var(--text-danger); }
+.md-code .hljs-deletion,
+.artifact-code .hljs-deletion { color: var(--text-danger); }

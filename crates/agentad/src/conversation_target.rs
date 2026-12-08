@@ -254,15 +254,22 @@ pub(crate) async fn configure_target(
         || target_agent.id != initial.agent_id
     {
         if let Some(model) = catalog_model.as_ref() {
+            let agent_preferred = normalize_effort(target_agent.reasoning_effort.as_deref());
             let preferred = if target_agent.id != initial.agent_id {
-                Some(target_agent.effort.as_str())
+                agent_preferred
+                    .as_deref()
+                    .or(Some(target_agent.effort.as_str()))
             } else {
                 initial
                     .reasoning_effort
                     .as_deref()
+                    .or(agent_preferred.as_deref())
                     .or(Some(target_agent.effort.as_str()))
             };
             default_effort_for_model(model, preferred)
+        } else if target_agent.id != initial.agent_id {
+            normalize_effort(target_agent.reasoning_effort.as_deref())
+                .or_else(|| initial.reasoning_effort.clone())
         } else {
             initial.reasoning_effort.clone()
         }

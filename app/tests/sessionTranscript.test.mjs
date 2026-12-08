@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -17,12 +18,13 @@ const vite = await createServer({
     enforce: "pre",
     resolveId: (id) => id === "./preferences" ? "\0transcript-test-language" : undefined,
     load: (id) => id === "\0transcript-test-language"
-      ? 'export const interfaceLanguage = () => "zh-CN"'
+      ? 'export const interfaceLanguage = () => globalThis.__agentaTestLanguage ?? "zh-CN"'
       : undefined,
   }],
 });
 const {
-  buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, messageTimeMarkers, sessionWorkProgress, summarizeActions,
+  buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, formatWorkSummary, groupTurnWork,
+  messageTimeMarkers, sessionWorkProgress, summarizeActions, summarizeWorkEntries,
 } = await vite.ssrLoadModule("/src/lib/timeline.ts").finally(() => vite.close());
 
 const event = (seq, kind, fields = {}) => ({
@@ -581,16 +583,25 @@ test("attachment metadata preserves its RPC index when replay skips malformed sl
   ]);
 });
 
-test("attachment previews require a bounded raster image and downloads require valid base64", () => {
+test("attachment previews support 8 MiB raster images including GIF and reject oversized files", () => {
   const png = decodeTranscriptAttachment({ name: "../art.png", mimeType: "IMAGE/PNG", dataBase64: "iVBORw0KGgo=" });
   assert.equal(png.name, ".._art.png");
   assert.equal(attachmentPreviewType(png.mimeType, png.bytes), "image/png");
   assert.equal(canPreviewAttachment("legacy.JPG"), true);
+  assert.equal(canPreviewAttachment("anim.gif"), true);
+  assert.equal(canPreviewAttachment("anim.webp", "IMAGE/WEBP"), true);
   assert.equal(canPreviewAttachment("spoof.png", "text/html"), false);
+  const gif87 = new Uint8Array([71, 73, 70, 56, 55, 97, 1, 0]);
+  const gif89 = new Uint8Array([71, 73, 70, 56, 57, 97, 1, 0]);
+  assert.equal(attachmentPreviewType("image/gif", gif87), "image/gif");
+  assert.equal(attachmentPreviewType("image/gif", gif89), "image/gif");
   const spoof = decodeTranscriptAttachment({ name: "spoof.png", mimeType: "image/png", dataBase64: btoa("<html>") });
   assert.equal(attachmentPreviewType(spoof.mimeType, spoof.bytes), undefined);
   assert.equal(attachmentPreviewType("image/svg+xml", png.bytes), undefined);
-  const oversized = new Uint8Array(1024 * 1024 + 1);
+  const largeRetina = new Uint8Array(2 * 1024 * 1024);
+  largeRetina.set(png.bytes);
+  assert.equal(attachmentPreviewType("image/png", largeRetina), "image/png");
+  const oversized = new Uint8Array(8 * 1024 * 1024 + 1);
   oversized.set(png.bytes);
   assert.equal(attachmentPreviewType("image/png", oversized), undefined);
   assert.throws(() => decodeTranscriptAttachment({ name: "invalid.txt", mimeType: "text/plain", dataBase64: "Zg?=" }));
@@ -642,4 +653,143 @@ test("questionAnswer metadata and legacy prompt wakeups extract clean Q&A pairs"
     question: "第一行问题\n第二行问题",
     answer: "采用方案 B",
   });
+});
+
+test("groupTurnWork collapses interleaved multi-step reasoning and tools into one T3-style turn rollup", () => {
+  const events = [
+    event(1, "user_message", { text: "Diagnose the deployment" }),
+    event(2, "turn_started", { data: { turn: { id: "diag" } } }),
+    event(3, "plan", { data: { plan: [
+      { step: "Inspect pods", status: "completed" },
+      { step: "Inspect container logs", status: "inProgress" },
+    ] } }),
+  ];
+  let seq = 4;
+  for (let round = 0; round < 15; round++) {
+    events.push(event(seq++, "reasoning_delta", {
+      text: `Step ${round + 1} analysis`,
+      data: { source: "agent_thought_chunk", itemId: `thought-${round}`, turnId: "diag" },
+    }));
+    events.push(event(seq++, "reasoning", {
+      data: { source: "agent_thought_chunk", itemId: `thought-${round}`, turnId: "diag" },
+    }));
+    const toolName = round % 3 === 0 ? "read" : round % 3 === 1 ? "bash" : "tool";
+    events.push(event(seq++, "tool_started", {
+      tool: toolName,
+      title: `step-${round}`,
+      data: { itemId: `tool-${round}` },
+    }));
+    events.push(event(seq++, "tool_completed", {
+      tool: toolName,
+      title: `step-${round}`,
+      status: round === 14 ? "running" : "completed",
+      data: { itemId: `tool-${round}`, ...(toolName === "bash" ? { exitCode: 0 } : {}) },
+    }));
+  }
+  // Last tool is still running in a live turn.
+  events[events.length - 1] = event(seq - 1, "tool_output_delta", {
+    text: "tailing logs...",
+    data: { itemId: "tool-14" },
+  });
+
+  const compact = compactInlineActivity(buildTimeline(events, "inline"), events);
+  // Baseline before groupTurnWork: user + plan + 15 * (reasoning + actions) = 32 rows (31 process rows).
+  assert.equal(compact.length, 32);
+
+  const grouped = groupTurnWork(compact, 2);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].kind, "user");
+  assert.equal(grouped[1].kind, "turnWork");
+  assert.equal(grouped[1].live, true);
+  assert.equal(grouped[1].entries.length, 31);
+  assert.equal(grouped[1].summary.reads, 5);
+  assert.equal(grouped[1].summary.commands, 5);
+  assert.equal(grouped[1].summary.other, 5);
+  assert.equal(grouped[1].summary.thoughts, 15);
+  assert.equal(grouped[1].latest.plan?.steps[1].title, "Inspect container logs");
+  assert.equal(grouped[1].latest.reasoning?.text, "Step 15 analysis");
+  assert.equal(grouped[1].latest.action?.title, "step-14");
+  assert.equal(
+    formatWorkSummary(grouped[1].summary),
+    "已读取 5 个文件，已运行 5 条命令 和 已执行 5 项其他操作",
+  );
+
+  // Streaming trailing reply stays outside turnWork; earlier intermediate commentary stays inside.
+  const withReply = [
+    ...events.slice(0, -1),
+    event(seq - 1, "tool_completed", { tool: "tool", title: "step-14", status: "completed", data: { itemId: "tool-14" } }),
+    event(seq++, "assistant_delta", { text: "Final findings ready.", data: { itemId: "reply" } }),
+  ];
+  const withReplyCompact = compactInlineActivity(buildTimeline(withReply, "inline"), withReply);
+  const withReplyGrouped = groupTurnWork(withReplyCompact, 2);
+  assert.deepEqual(withReplyGrouped.map((row) => row.kind), ["user", "turnWork", "assistant"]);
+  assert.equal(withReplyGrouped[1].hasTrailingAssistant, true);
+
+  // When interrupted (no active turn progress), multi-row work collapses into one closed rollup.
+  const interruptedCompact = compactInlineActivity(buildTimeline(withReply.slice(0, -1), "inline", "interrupted"), withReply.slice(0, -1), "interrupted");
+  const interruptedGrouped = groupTurnWork(interruptedCompact);
+  assert.deepEqual(interruptedGrouped.map((row) => row.kind), ["user", "turnWork"]);
+  assert.equal(interruptedGrouped[1].live, false);
+
+  // Prior turn's final assistant reply (< activeBeforeSeq) must stay outside the new live turn.
+  const crossTurnRows = [
+    { kind: "assistant", seq: 10, at: "2026-12-01T08:00:00Z", text: "Prior turn reply", sourceSeqs: [10], finalSeq: 10 },
+    { kind: "reasoning", seq: 20, at: "2026-12-01T08:00:05Z", text: "New turn thought", status: "running" },
+  ];
+  const crossTurnGrouped = groupTurnWork(crossTurnRows, 20);
+  assert.deepEqual(crossTurnGrouped.map((row) => [row.kind, row.seq]), [
+    ["assistant", 10],
+    ["turnWork", 20],
+  ]);
+});
+
+test("summarizeWorkEntries and formatWorkSummary match T3 Code rollup formatting", () => {
+  const entries = [];
+  for (let i = 0; i < 47; i++) {
+    entries.push({ kind: "tool", name: i % 2 === 0 ? "read" : "files/read", title: `f-${i}`, output: "", status: "completed", seq: i + 1, at: "2026-12-01T08:00:00Z" });
+  }
+  for (let i = 0; i < 16; i++) {
+    entries.push({ kind: "tool", name: "bash", title: `cmd-${i}`, output: "", status: "completed", seq: 100 + i, at: "2026-12-01T08:00:00Z" });
+  }
+  entries.push({ kind: "tool", name: "tool", title: "mcp", output: "", status: "completed", seq: 200, at: "2026-12-01T08:00:00Z" });
+  const summary = summarizeWorkEntries(entries);
+  assert.equal(summary.reads, 47);
+  assert.equal(summary.commands, 16);
+  assert.equal(summary.other, 1);
+  assert.equal(formatWorkSummary(summary), "已读取 47 个文件，已运行 16 条命令 和 已执行 1 项其他操作");
+  globalThis.__agentaTestLanguage = "en";
+  try {
+    assert.equal(formatWorkSummary(summary, true), "Files read · 47, Commands run · 16, and Other actions · 1");
+  } finally {
+    globalThis.__agentaTestLanguage = "zh-CN";
+  }
+});
+
+test("legacy resume notices are hidden in inline view and legacy restart copy is normalized", () => {
+  const history = [
+    event(1, "notice", {
+      text: "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。",
+      data: { interruption: "daemonRestart", turnId: "t1" },
+    }),
+    event(2, "notice", { text: "已恢复 Antigravity ACP 会话，发消息继续。" }),
+    event(3, "notice", { text: "已恢复 Codex 会话，发消息继续。" }),
+    event(4, "notice", { text: "Daemon restarted", data: { interruption: "daemonRestart" } }),
+  ];
+  const inline = compactInlineActivity(buildTimeline(history, "inline", "interrupted"), history, "interrupted");
+  assert.equal(inline.length, 2);
+  assert.equal(
+    inline[0].text,
+    "Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。",
+  );
+  assert.equal(inline[0].text.includes("agentad"), false);
+  assert.equal(inline[1].text, "Daemon restarted");
+
+  // Full audit execution view preserves all original events.
+  const execution = buildTimeline(history, "execution", "interrupted");
+  assert.equal(execution.length, 4);
+
+  // Confirm en locale dictionary carries the matching translations.
+  const en = JSON.parse(readFileSync(new URL("../src/lib/messages.en.json", import.meta.url), "utf8"));
+  assert.ok(en["已读取 {0} 个文件"]);
+  assert.ok(en["Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。"]);
 });

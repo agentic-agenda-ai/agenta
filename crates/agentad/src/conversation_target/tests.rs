@@ -568,3 +568,75 @@ async fn create_session_honors_runtime_and_effort_overrides() {
 
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn configure_target_preserves_agent_reasoning_effort_when_switching_agents() {
+    let state = test_state().await;
+    let lead = save_base_agent(&state, RuntimeKind::Codex, "gpt-6.2-sol", "Codex").await;
+    let mut xhigh_agent = service::default_agent(
+        RuntimeKind::Antigravity,
+        "gemini-4-neon",
+        Effort::High,
+        "Extra High Bot",
+    );
+    xhigh_agent.reasoning_effort = Some("xhigh".into());
+    state.store.save_agent(&xhigh_agent).await.unwrap();
+
+    let group = service::default_group(&lead.id);
+    let lead_member = service::default_membership(&lead.id, &group.id);
+    let xhigh_member = service::default_membership(&xhigh_agent.id, &group.id);
+    state.store.save_group(&group).await.unwrap();
+    state.store.save_membership(&lead_member).await.unwrap();
+    state.store.save_membership(&xhigh_member).await.unwrap();
+
+    let now = Utc::now();
+    let session = Session {
+        id: new_id(),
+        todo_id: None,
+        agent_id: lead.id.clone(),
+        group_id: Some(group.id.clone()),
+        membership_id: Some(lead_member.id.clone()),
+        workspace_id: None,
+        worktree_path: None,
+        branch: None,
+        runtime: lead.runtime,
+        model: lead.model.clone(),
+        effort: lead.effort,
+        reasoning_effort: lead.reasoning_effort.clone(),
+        codex_options: None,
+        acp_options: None,
+        status: SessionStatus::WaitingInput,
+        title: "Agent xhigh".into(),
+        native_session_id: None,
+        turn_id: None,
+        pending_approval: None,
+        unread: false,
+        event_count: 0,
+        created_at: now,
+        updated_at: now,
+        last_event_at: None,
+        sidebar: None,
+        default_approval_reviewer: Default::default(),
+    };
+    state.store.save_session(&session).await.unwrap();
+
+    let switched = configure_target(
+        &state,
+        ConfigureSessionTargetParams {
+            session_id: session.id.clone(),
+            agent_id: Some(xhigh_agent.id.clone()),
+            runtime: Some(xhigh_agent.runtime),
+            model: Some(xhigh_agent.model.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(switched.agent_id, xhigh_agent.id);
+    assert_eq!(switched.runtime, RuntimeKind::Antigravity);
+    assert_eq!(switched.model, "gemini-4-neon");
+    assert_eq!(switched.effort, Effort::High);
+    assert_eq!(switched.reasoning_effort.as_deref(), Some("xhigh"));
+
+    cleanup(state).await;
+}

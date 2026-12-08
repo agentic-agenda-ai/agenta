@@ -13,6 +13,7 @@ const {
   session,
 } = require("electron");
 const { randomUUID } = require("node:crypto");
+const os = require("os");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -705,10 +706,73 @@ ipcMain.handle("agenta:open-session-file", async (event, sessionId, requestedPat
   if (await shell.openPath(target)) throw new Error(text("文件不可用"));
 });
 
-ipcMain.handle("agenta:open-session-artifact", async (event, sessionId, source, requestedPath, action) => {
+const OPEN_APP_CANDIDATES = [
+  { id: "cursor", name: "Cursor", bundle: "Cursor.app" },
+  { id: "vscode", name: "VS Code", bundle: "Visual Studio Code.app" },
+  { id: "trae", name: "Trae", bundle: "Trae.app" },
+  { id: "trae-cn", name: "Trae CN", bundle: "Trae CN.app" },
+  { id: "windsurf", name: "Windsurf", bundle: "Windsurf.app" },
+  { id: "zed", name: "Zed", bundle: "Zed.app" },
+  { id: "antigravity", name: "Antigravity", bundle: "Antigravity.app" },
+  { id: "xcode", name: "Xcode", bundle: "Xcode.app" },
+  { id: "sublime", name: "Sublime Text", bundle: "Sublime Text.app" },
+  { id: "notepadnext", name: "Notepadnext", bundle: "Notepadnext.app" },
+  { id: "pycharm", name: "PyCharm", bundle: "PyCharm.app" },
+  { id: "webstorm", name: "WebStorm", bundle: "WebStorm.app" },
+  { id: "idea", name: "IntelliJ IDEA", bundle: "IntelliJ IDEA.app" },
+  { id: "goland", name: "GoLand", bundle: "GoLand.app" },
+  { id: "rustrover", name: "RustRover", bundle: "RustRover.app" },
+  { id: "textedit", name: "TextEdit", bundle: "TextEdit.app" },
+];
+let cachedOpenApps = null;
+let cachedOpenAppsAt = 0;
+
+function openAppSearchRoots() {
+  return [
+    path.join(os.homedir(), "Applications"),
+    "/Applications",
+    "/System/Applications",
+  ];
+}
+
+async function detectOpenApps() {
+  if (process.platform !== "darwin") return [];
+  const now = Date.now();
+  if (cachedOpenApps && now - cachedOpenAppsAt < 30_000) return cachedOpenApps;
+  const roots = openAppSearchRoots();
+  const seen = new Set();
+  const apps = [];
+  for (const candidate of OPEN_APP_CANDIDATES) {
+    for (const root of roots) {
+      const candidatePath = path.join(root, candidate.bundle);
+      try {
+        const real = await fs.promises.realpath(candidatePath);
+        if (seen.has(real)) break;
+        const stat = await fs.promises.lstat(real);
+        if (stat.isDirectory()) {
+          seen.add(real);
+          apps.push({ id: candidate.id, name: candidate.name, path: real });
+          break;
+        }
+      } catch {
+        // Candidate is not installed at this location.
+      }
+    }
+  }
+  cachedOpenApps = apps;
+  cachedOpenAppsAt = now;
+  return apps;
+}
+
+ipcMain.handle("agenta:list-open-apps", async (event) => {
+  if (!fromAppWindow(event) || environment.remote) return [];
+  return detectOpenApps();
+});
+
+ipcMain.handle("agenta:open-session-artifact", async (event, sessionId, source, requestedPath, action, appPath) => {
   const isLocalWindow = () => currentEnvironmentWindow(event) && !environment.remote;
   if (!isLocalWindow() || typeof sessionId !== "string" || typeof requestedPath !== "string" ||
-      !["workspace", "antigravity"].includes(source) || !["default", "choose", "reveal"].includes(action)) {
+      !["workspace", "antigravity"].includes(source) || !["default", "choose", "reveal", "app"].includes(action)) {
     throw new Error(text("文件不可用"));
   }
   async function resolveArtifact() {
@@ -732,16 +796,36 @@ ipcMain.handle("agenta:open-session-artifact", async (event, sessionId, source, 
   }
 
   if (process.platform !== "darwin") throw new Error(text("文件不可用"));
-  const window = BrowserWindow.fromWebContents(event.sender);
-  const { canceled, filePaths: [application] } = await dialog.showOpenDialog(window, {
-    title: text("选择打开文件的应用"),
-    defaultPath: "/Applications",
-    filters: [{ name: "macOS", extensions: ["app"] }],
-    properties: ["openFile"],
-  });
-  if (canceled || !application) return;
-  if (!isLocalWindow() || !path.isAbsolute(application) || !/\.app$/i.test(application)) {
-    throw new Error(text("文件不可用"));
+  let application = null;
+  if (action === "app") {
+    if (typeof appPath !== "string" || !path.isAbsolute(appPath) || !/\.app$/i.test(appPath)) {
+      throw new Error(text("文件不可用"));
+    }
+    const realApp = await fs.promises.realpath(appPath).catch(() => null);
+    const appStat = realApp ? await fs.promises.lstat(realApp).catch(() => null) : null;
+    if (!realApp || !appStat?.isDirectory() || !/\.app$/i.test(realApp)) {
+      throw new Error(text("文件不可用"));
+    }
+    const allowedRoots = (await Promise.all(
+      openAppSearchRoots().map((root) => fs.promises.realpath(root).catch(() => null)),
+    )).filter(Boolean);
+    if (!allowedRoots.some((root) => realApp.startsWith(root + path.sep))) {
+      throw new Error(text("文件不可用"));
+    }
+    application = realApp;
+  } else {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    const { canceled, filePaths: [picked] } = await dialog.showOpenDialog(window, {
+      title: text("选择打开文件的应用"),
+      defaultPath: "/Applications",
+      filters: [{ name: "macOS", extensions: ["app"] }],
+      properties: ["openFile"],
+    });
+    if (canceled || !picked) return;
+    if (!isLocalWindow() || !path.isAbsolute(picked) || !/\.app$/i.test(picked)) {
+      throw new Error(text("文件不可用"));
+    }
+    application = picked;
   }
   // The session or file may have changed while the native chooser was open.
   const verified = await resolveArtifact();
@@ -808,7 +892,7 @@ app.on("before-quit", (event) => {
     defaultId: 0,
     cancelId: 0,
     message: text("还有 {0} 个会话在运行", lastBadges.running),
-    detail: text("退出 Agenta 会中断这些会话。关闭窗口则只会隐藏到托盘，agentad 会继续运行。"),
+    detail: text("退出 Agenta 会中断这些会话。关闭窗口则只会隐藏到托盘，后台服务会继续运行。"),
   });
   if (choice === 0) event.preventDefault();
 });

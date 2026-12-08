@@ -102,6 +102,7 @@ async fn dispatch_inner(
         | "session.updateSidebar"
         | "session.promoteProject"
         | "session.send"
+        | "session.markRead"
         | "session.interrupt"
         | "session.queueAdd"
         | "session.queueEdit"
@@ -721,6 +722,25 @@ async fn dispatch_inner(
                 .await
                 .map_err(internal)?;
             to_value(SessionEventsResult { events, session })
+        }
+        "session.markRead" => {
+            let params: SessionIdParams = parse(params)?;
+            let mut session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            if session.unread {
+                session.unread = false;
+                state
+                    .store
+                    .save_session(&session)
+                    .await
+                    .map_err(internal)?;
+                state.broadcast(ServerEvent::SessionUpserted { session });
+            }
+            Ok(json!({"ok": true}))
         }
         "session.attachment" => {
             #[derive(Deserialize)]
@@ -2449,6 +2469,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
     agent.runtime = session.runtime;
     agent.model.clone_from(&session.model);
     agent.effort = session.effort;
+    agent.reasoning_effort = session.reasoning_effort.clone();
     let todo = match session.todo_id.as_deref() {
         Some(todo_id) => state.store.get_todo(todo_id).await.map_err(internal)?,
         None => None,

@@ -42,43 +42,18 @@ pub(crate) async fn review_changes(
     scope.review.diff(&source).await
 }
 
-/// Capture before runtime dispatch when possible. Associate the snapshot with
-/// the stable turn key once the runtime emits TurnStarted.
-pub(crate) async fn capture_workspace_checkpoint(
+/// Capture the workspace checkpoint alongside its verified `ReviewWorkspace`
+/// so later turn lifecycle events can record before/after without re-running
+/// repository discovery.
+pub(crate) async fn capture_session_checkpoint(
     state: &AppState,
     session: &Session,
-) -> Result<Option<WorkspaceCheckpoint>> {
+) -> Result<Option<(ReviewWorkspace, WorkspaceCheckpoint)>> {
     let Some(scope) = scoped_review(state, session).await? else {
         return Ok(None);
     };
-    Ok(Some(scope.review.capture().await?))
-}
-
-pub(crate) async fn record_turn_checkpoint(
-    state: &AppState,
-    session: &Session,
-    turn_id: &str,
-    phase: CheckpointPhase,
-    checkpoint: &WorkspaceCheckpoint,
-) -> Result<bool> {
-    let Some(scope) = scoped_review(state, session).await? else {
-        return Ok(false);
-    };
-    scope.review.record(turn_id, phase, checkpoint).await
-}
-
-/// Convenient for the terminal event, or for runtimes that guarantee the
-/// start hook runs before writes. An end capture requires a saved start.
-pub(crate) async fn capture_turn_checkpoint(
-    state: &AppState,
-    session: &Session,
-    turn_id: &str,
-    phase: CheckpointPhase,
-) -> Result<bool> {
-    let Some(scope) = scoped_review(state, session).await? else {
-        return Ok(false);
-    };
-    scope.review.capture_turn(turn_id, phase).await
+    let checkpoint = scope.review.capture().await?;
+    Ok(Some((scope.review, checkpoint)))
 }
 
 /// Called by history while holding session_updates. The original checkout
@@ -186,17 +161,22 @@ async fn scoped_review(state: &AppState, session: &Session) -> Result<Option<Sco
     };
 
     let owned_scratch = state.worktrees.owns_scratch(&session.id, &cwd).await;
-    let (workspace_path, owned_checkout) = if let Some(workspace) = workspace.as_ref() {
-        let path = fs::canonicalize(&workspace.path).await.ok();
-        let owned = path.is_some()
-            && state
-                .worktrees
-                .owns_checkout(session, workspace, &cwd)
-                .await?;
-        (path, owned)
-    } else {
-        (None, false)
-    };
+    let (workspace_path, owned_checkout, discovered_repo) =
+        if let Some(workspace) = workspace.as_ref() {
+            let path = fs::canonicalize(&workspace.path).await.ok();
+            let discovered = if path.is_some() {
+                state
+                    .worktrees
+                    .verify_checkout(session, workspace, &cwd)
+                    .await?
+            } else {
+                None
+            };
+            let owned = discovered.is_some();
+            (path, owned, discovered)
+        } else {
+            (None, false, None)
+        };
 
     if let Some(group) = restricted {
         ensure!(
@@ -225,12 +205,13 @@ async fn scoped_review(state: &AppState, session: &Session) -> Result<Option<Sco
     } else {
         None
     };
-    let Some(mut review) = ReviewWorkspace::open(
+    let Some(mut review) = ReviewWorkspace::open_with_repo(
         &state.home,
         &session.id,
         cwd.clone(),
         git_boundary,
         owned_scratch,
+        discovered_repo,
     )
     .await?
     else {
