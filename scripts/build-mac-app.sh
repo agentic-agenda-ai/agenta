@@ -54,7 +54,7 @@ fi
 
 ELECTRON_APP="$ROOT/app/node_modules/electron/dist/Electron.app"
 if [[ ! -d "$ELECTRON_APP" ]]; then
-  echo "ERROR: Electron.app not found at $ELECTRON_APP. Run: npm --prefix app ci" >&2
+  echo "ERROR: Electron.app not found at $ELECTRON_APP. Run: ./scripts/ensure-worktree-deps.sh (or npm --prefix app ci)" >&2
   exit 1
 fi
 

@@ -51,6 +51,14 @@ If the environment blocks the default Cargo cache, set `CARGO_HOME` to a
 writable directory. If Electron is launched with `ELECTRON_RUN_AS_NODE=1`
 inherited, unset it first (`env -u ELECTRON_RUN_AS_NODE ...`).
 
+### Git worktrees and Electron E2E
+
+- Fresh git worktrees do not contain gitignored `app/node_modules/`.
+  Do **not** run `ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm --prefix app ci` when verifying UI or desktop changes, or desktop E2E tests (`app/tests/*.electron.cjs`) will be skipped.
+- Run `./scripts/ensure-worktree-deps.sh` in a worktree: when the main checkout already has matching dependencies and `Electron.app`, it clones them quickly via APFS copy-on-write and falls back to full `npm ci` otherwise.
+- Run real Electron E2E tests with `env -u ELECTRON_RUN_AS_NODE node app/tests/<suite>.electron.cjs`.
+- Rebuild and reinstall the local Mac desktop app with `./scripts/install-local-app.sh --release`.
+
 ## Protocol changes
 
 1. Edit `crates/agenta-protocol/src/lib.rs` (or the relevant submodule under `crates/agenta-protocol/src/`).
