@@ -3,8 +3,10 @@ import test from "node:test";
 import {
   addOptimisticMessage,
   clearOptimisticMessages,
+  findAsyncFailedOptimisticMessages,
   getOptimisticMessages,
   hasUnmatchedOptimisticMessages,
+  markOptimisticMessageFailed,
   matchedOptimisticIds,
   reconcileOptimisticMessages,
   removeOptimisticMessage,
@@ -93,4 +95,54 @@ test("hasUnmatchedOptimisticMessages flips immediately on add and clears on matc
 
   removeOptimisticMessage("sess-2", id);
   assert.equal(hasUnmatchedOptimisticMessages(getOptimisticMessages("sess-2"), []), false);
+});
+
+test("failed optimistic entries do not keep busy state and async runtime failures are detected cleanly", () => {
+  clearOptimisticMessages("sess-fail");
+  const draftSnapshot = {
+    text: "retryable prompt",
+    context: [],
+    files: [],
+  };
+  const id = addOptimisticMessage("sess-fail", {
+    text: "retryable prompt",
+    attachments: [],
+    afterSeq: 10,
+    draftKey: '["session","sess-fail"]',
+    draftSnapshot,
+  });
+
+  // Retrying transient error (willRetry: true) must NOT trigger async failure recovery.
+  assert.deepEqual(
+    findAsyncFailedOptimisticMessages(
+      getOptimisticMessages("sess-fail"),
+      [{ id: "e11", sessionId: "sess-fail", seq: 11, kind: "error", data: { willRetry: true }, text: "503 retry" }],
+      "running",
+    ),
+    [],
+  );
+
+  // Terminal non-retrying error + failed status IS detected with extracted error text.
+  const failedMatches = findAsyncFailedOptimisticMessages(
+    getOptimisticMessages("sess-fail"),
+    [
+      {
+        id: "e12",
+        sessionId: "sess-fail",
+        seq: 12,
+        kind: "error",
+        data: null,
+        text: "运行时出错：session/load 失败：Authentication required",
+      },
+      { id: "e13", sessionId: "sess-fail", seq: 13, kind: "status", status: "failed" },
+    ],
+    "failed",
+  );
+  assert.equal(failedMatches.length, 1);
+  assert.equal(failedMatches[0].entry.id, id);
+  assert.equal(failedMatches[0].error, "运行时出错：session/load 失败：Authentication required");
+
+  // Once marked failed, it no longer keeps displayBusy / composer-stop active.
+  markOptimisticMessageFailed("sess-fail", id, failedMatches[0].error);
+  assert.equal(hasUnmatchedOptimisticMessages(getOptimisticMessages("sess-fail"), []), false);
 });

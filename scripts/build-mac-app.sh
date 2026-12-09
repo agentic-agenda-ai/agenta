@@ -6,10 +6,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="release"
 OUT_PATH="$ROOT/dist-mac/Agenta.app"
 SKIP_BUILD=0
+SIGN_IDENTITY="${AGENTA_CODESIGN_IDENTITY:-}"
 
 usage() {
   cat <<'EOF'
-Usage: build-mac-app.sh [--profile debug|release] [--out <path>] [--skip-build]
+Usage: build-mac-app.sh [--profile debug|release] [--out <path>] [--skip-build] [--sign <identity>]
 EOF
 }
 
@@ -34,6 +35,14 @@ while [[ "$#" -gt 0 ]]; do
     --skip-build)
       SKIP_BUILD=1
       shift
+      ;;
+    --sign)
+      if [[ "$#" -lt 2 ]]; then
+        echo "ERROR: --sign requires a signing identity" >&2
+        exit 2
+      fi
+      SIGN_IDENTITY="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -183,8 +192,40 @@ chmod 755 "$STAGE_APP/Contents/Resources/agentad" "$STAGE_APP/Contents/Resources
 
 xattr -cr "$STAGE_APP" 2>/dev/null || true
 
-echo "Ad-hoc signing Agenta.app..."
-codesign --force --deep --sign - "$STAGE_APP"
+resolve_codesign_identity() {
+  if [[ -n "$SIGN_IDENTITY" ]]; then
+    printf '%s' "$SIGN_IDENTITY"
+    return 0
+  fi
+  local identities
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if printf '%s\n' "$identities" | grep -q '"Agenta Local Dev"'; then
+    printf '%s' "Agenta Local Dev"
+    return 0
+  fi
+  local apple_dev
+  apple_dev="$(printf '%s\n' "$identities" | sed -n 's/^[[:space:]]*[0-9]*) [A-F0-9]* "\(.*Apple Development[^"]*\)"/\1/p' | head -n 1)"
+  if [[ -n "$apple_dev" ]]; then
+    printf '%s' "$apple_dev"
+    return 0
+  fi
+  printf '%s' "-"
+}
+
+RESOLVED_SIGN_IDENTITY="$(resolve_codesign_identity)"
+if [[ "$RESOLVED_SIGN_IDENTITY" == "-" ]]; then
+  echo "Ad-hoc signing Agenta.app..."
+  echo "Tip: run ./scripts/setup-local-signing.sh once so macOS TCC preserves Documents/Desktop folder permissions across rebuilds."
+else
+  echo "Signing Agenta.app with identity: $RESOLVED_SIGN_IDENTITY"
+fi
+if [[ -x "$STAGE_APP/Contents/Resources/agentad" ]]; then
+  codesign --force --sign "$RESOLVED_SIGN_IDENTITY" --identifier "ai.agenticagenda.agenta.agentad" "$STAGE_APP/Contents/Resources/agentad"
+fi
+if [[ -x "$STAGE_APP/Contents/Resources/agenta-mcp" ]]; then
+  codesign --force --sign "$RESOLVED_SIGN_IDENTITY" --identifier "ai.agenticagenda.agenta.mcp" "$STAGE_APP/Contents/Resources/agenta-mcp"
+fi
+codesign --force --deep --sign "$RESOLVED_SIGN_IDENTITY" "$STAGE_APP"
 codesign --verify --deep --strict "$STAGE_APP"
 
 mkdir -p "$(dirname "$OUT_PATH")"

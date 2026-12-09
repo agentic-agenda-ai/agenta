@@ -8,7 +8,7 @@ pub(crate) const STALLED_REASON: &str = "会话长时间没有新进展，请检
 const STALLED_MARKER: &str = "stalled_turn";
 
 pub(crate) async fn tick(state: &AppState) -> Result<()> {
-    tick_at(state, Utc::now(), &Watchdog::default()).await
+    tick_at(state, Utc::now(), &Watchdog::daemon()).await
 }
 
 pub(crate) async fn tick_at(state: &AppState, now: DateTime<Utc>, policy: &Watchdog) -> Result<()> {

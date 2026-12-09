@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { ConversationDraft } from "./conversation-drafts";
 import type { SessionEvent } from "../protocol";
 
 export type OptimisticAttachment = {
@@ -14,6 +15,10 @@ export type OptimisticMessage = {
   attachments: OptimisticAttachment[];
   createdAt: string;
   afterSeq: number;
+  status: "sending" | "failed";
+  error?: string;
+  draftKey?: string;
+  draftSnapshot?: ConversationDraft;
 };
 
 type CreateOptimisticInput = {
@@ -21,11 +26,14 @@ type CreateOptimisticInput = {
   attachments: OptimisticAttachment[];
   afterSeq: number;
   createdAt?: string;
+  draftKey?: string;
+  draftSnapshot?: ConversationDraft;
 };
 
 const EMPTY_LIST: readonly OptimisticMessage[] = [];
 const messagesBySession = new Map<string, readonly OptimisticMessage[]>();
 const listenersBySession = new Map<string, Set<() => void>>();
+const retryHandlersBySession = new Map<string, (entry: OptimisticMessage) => void>();
 let nextLocalId = 0;
 
 function emit(sessionId: string) {
@@ -60,6 +68,9 @@ export function addOptimisticMessage(sessionId: string, input: CreateOptimisticI
     attachments: input.attachments,
     createdAt: input.createdAt ?? new Date().toISOString(),
     afterSeq: input.afterSeq,
+    status: "sending",
+    draftKey: input.draftKey,
+    draftSnapshot: input.draftSnapshot,
   };
   const current = messagesBySession.get(sessionId) ?? EMPTY_LIST;
   messagesBySession.set(sessionId, [...current, entry]);
@@ -135,9 +146,82 @@ export function hasUnmatchedOptimisticMessages(
   optimistic: readonly OptimisticMessage[],
   events: readonly SessionEvent[] | undefined,
 ): boolean {
-  if (!optimistic.length) return false;
+  const sending = optimistic.filter((entry) => entry.status === "sending");
+  if (!sending.length) return false;
   if (!events?.length) return true;
-  return matchedOptimisticIds(optimistic, events).size < optimistic.length;
+  return matchedOptimisticIds(sending, events).size < sending.length;
+}
+
+export function markOptimisticMessageFailed(sessionId: string, id: string, error?: string) {
+  const current = messagesBySession.get(sessionId);
+  if (!current) return;
+  let changed = false;
+  const next = current.map((entry) => {
+    if (entry.id !== id) return entry;
+    if (entry.status === "failed" && entry.error === error) return entry;
+    changed = true;
+    return { ...entry, status: "failed" as const, error };
+  });
+  if (!changed) return;
+  messagesBySession.set(sessionId, next);
+  emit(sessionId);
+}
+
+export function registerOptimisticRetryHandler(
+  sessionId: string,
+  handler: (entry: OptimisticMessage) => void,
+): () => void {
+  retryHandlersBySession.set(sessionId, handler);
+  return () => {
+    if (retryHandlersBySession.get(sessionId) === handler) {
+      retryHandlersBySession.delete(sessionId);
+    }
+  };
+}
+
+export function retryOptimisticMessage(sessionId: string, id: string): boolean {
+  const entry = messagesBySession.get(sessionId)?.find((item) => item.id === id);
+  const handler = retryHandlersBySession.get(sessionId);
+  if (!entry || !handler) return false;
+  handler(entry);
+  return true;
+}
+
+export function findAsyncFailedOptimisticMessages(
+  optimistic: readonly OptimisticMessage[],
+  events: readonly SessionEvent[],
+  sessionStatus: string | undefined,
+): Array<{ entry: OptimisticMessage; error?: string }> {
+  const sending = optimistic.filter((entry) => entry.status === "sending");
+  if (!sending.length) return [];
+  const matched = matchedOptimisticIds(sending, events);
+  const idleAfterSend =
+    sessionStatus === "failed" ||
+    sessionStatus === "interrupted" ||
+    sessionStatus === "waiting_input" ||
+    sessionStatus === "completed";
+  const failed: Array<{ entry: OptimisticMessage; error?: string }> = [];
+  for (const entry of sending) {
+    if (matched.has(entry.id)) continue;
+    const later = events.filter((event) => event.seq > entry.afterSeq);
+    if (later.some((event) => event.kind === "turn_started")) continue;
+    let laterError: string | undefined;
+    let hasFailedStatus = sessionStatus === "failed";
+    for (const event of later) {
+      if (event.kind === "error") {
+        const data = event.data as { willRetry?: boolean } | null | undefined;
+        if (data?.willRetry !== true) {
+          laterError = event.text?.trim() || laterError || "发送失败";
+        }
+      } else if (event.kind === "status" && event.status === "failed") {
+        hasFailedStatus = true;
+      }
+    }
+    if (hasFailedStatus || (laterError !== undefined && idleAfterSend)) {
+      failed.push({ entry, error: laterError });
+    }
+  }
+  return failed;
 }
 
 export function reconcileOptimisticMessages(sessionId: string, events: readonly SessionEvent[]) {

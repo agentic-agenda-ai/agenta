@@ -57,6 +57,7 @@ inherited, unset it first (`env -u ELECTRON_RUN_AS_NODE ...`).
   Do **not** run `ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm --prefix app ci` when verifying UI or desktop changes, or desktop E2E tests (`app/tests/*.electron.cjs`) will be skipped.
 - Run `./scripts/ensure-worktree-deps.sh` in a worktree: when the main checkout already has matching dependencies and `Electron.app`, it clones them quickly via APFS copy-on-write and falls back to full `npm ci` otherwise.
 - Run real Electron E2E tests with `env -u ELECTRON_RUN_AS_NODE ./app/node_modules/.bin/electron app/tests/<suite>.electron.cjs`.
+- Run `./scripts/setup-local-signing.sh` once to install a local `"Agenta Local Dev"` code-signing certificate; `build-mac-app.sh` and `install-local-app.sh` automatically pick it up so macOS TCC preserves `Documents` / `Desktop` folder grants across rebuilds instead of re-prompting on every ad-hoc `cdhash`.
 - Rebuild and reinstall the local Mac desktop app with `./scripts/install-local-app.sh --release`.
 
 ## Protocol changes

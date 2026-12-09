@@ -33,7 +33,101 @@ const PROTOCOL_VERSION: u64 = 1;
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_UPDATE_WAIT: Duration = Duration::from_millis(1_500);
 const ACP_QUEUED_PROMPT_ACCEPT_DELAY: Duration = Duration::from_millis(300);
+const ACP_MAX_PROMPT_RETRIES: u8 = 3;
 const AGENT_THOUGHT_CHUNK: &str = "agent_thought_chunk";
+
+fn acp_retry_backoff(attempt: u8) -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(20);
+    }
+    match attempt {
+        0 => Duration::from_secs(2),
+        1 => Duration::from_secs(5),
+        _ => Duration::from_secs(10),
+    }
+}
+
+fn is_unrecoverable_resume_error(error: &anyhow::Error) -> bool {
+    let lower = format!("{error:#}").to_ascii_lowercase();
+    [
+        "authentication required",
+        "unauthenticated",
+        "unauthorized",
+        "not logged in",
+        "login required",
+        "eof",
+        "broken pipe",
+        "closed",
+        "connection",
+        "timed out",
+        "timeout",
+        "econnreset",
+        "enotfound",
+        "unavailable",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+fn is_transient_prompt_error(message: &str) -> (bool, bool) {
+    let lower = message.to_ascii_lowercase();
+    if [
+        "authentication",
+        "unauthorized",
+        "unauthenticated",
+        "not logged in",
+        "login required",
+        "invalid params",
+        "not found",
+        "cancelled",
+        "permission denied",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+    {
+        return (false, false);
+    }
+    let connection_lost = [
+        "econnreset",
+        "econnrefused",
+        "etimedout",
+        "enotfound",
+        "eai_again",
+        "network",
+        "fetch failed",
+        "socket hang up",
+        "connection reset",
+        "connection closed",
+        "connection lost",
+        "stream disconnected",
+        "dns",
+        "offline",
+        "broken pipe",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern));
+    if connection_lost {
+        return (true, true);
+    }
+    let transient = [
+        "502",
+        "503",
+        "504",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "overloaded",
+        "temporarily unavailable",
+        "unavailable",
+        "deadline_exceeded",
+        "deadline exceeded",
+        "timed out",
+        "timeout",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern));
+    (transient, false)
+}
 
 fn initialize_params() -> Value {
     json!({
@@ -1331,6 +1425,14 @@ struct PendingAcpSteer {
     queue_id: Option<String>,
 }
 
+struct ActiveAcpPrompt {
+    turn_id: String,
+    text: String,
+    attachments: Vec<RuntimeAttachment>,
+    retry_count: u8,
+    had_output: bool,
+}
+
 struct AcpClient {
     stdin: ChildStdin,
     next_id: u64,
@@ -1339,6 +1441,8 @@ struct AcpClient {
     composer: AcpComposerState,
     setup_composer_updates: Vec<(String, AcpComposerUpdate)>,
     pending_prompt_id: Option<u64>,
+    active_prompt: Option<ActiveAcpPrompt>,
+    pending_retry_deadline: Option<tokio::time::Instant>,
     pending_queued_message: Option<SessionEvent>,
     pending_queued_deadline: Option<tokio::time::Instant>,
     pending_steer: Option<PendingAcpSteer>,
@@ -1691,25 +1795,64 @@ impl AcpClient {
             if id_num.is_some() && id_num == self.pending_prompt_id {
                 self.pending_prompt_id = None;
                 self.pending_queued_deadline = None;
+                self.pending_retry_deadline = None;
                 let next_steer = self.pending_steer.take();
                 self.finish_thought(tx, &ctx.session_id);
                 if let Some(error) = message.get("error") {
-                    self.pending_queued_message = None;
                     let text = error
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("ACP prompt 失败");
-                    simple_event(tx, &ctx.session_id, SessionEventKind::Error, text);
-                    if let Some(steer) = next_steer {
-                        self.dispatch_steer(steer, tx, ctx).await;
+                    let (transient, connection_lost) = is_transient_prompt_error(text);
+                    if next_steer.is_none()
+                        && transient
+                        && self
+                            .active_prompt
+                            .as_ref()
+                            .is_some_and(|active| active.retry_count < ACP_MAX_PROMPT_RETRIES)
+                    {
+                        self.accept_queued_prompt(tx, &ctx.session_id);
+                        let active = self.active_prompt.as_mut().unwrap();
+                        let attempt = active.retry_count;
+                        active.retry_count += 1;
+                        let turn_id = active.turn_id.clone();
+                        self.pending_retry_deadline =
+                            Some(tokio::time::Instant::now() + acp_retry_backoff(attempt));
+                        let mut err_event =
+                            SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
+                        err_event.text = Some(text.to_string());
+                        err_event.data = Some(json!({
+                            "turnId": turn_id,
+                            "willRetry": true,
+                            "modelConnectionLost": connection_lost,
+                        }));
+                        emit(tx, err_event);
                     } else {
-                        emit(
-                            tx,
-                            status_event(&ctx.session_id, SessionStatus::WaitingInput),
-                        );
+                        self.pending_queued_message = None;
+                        let turn_id = self.active_prompt.take().map(|active| active.turn_id);
+                        let mut err_event =
+                            SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
+                        err_event.text = Some(text.to_string());
+                        if let Some(turn_id) = turn_id {
+                            err_event.data = Some(json!({
+                                "turnId": turn_id,
+                                "willRetry": false,
+                                "modelConnectionLost": connection_lost,
+                            }));
+                        }
+                        emit(tx, err_event);
+                        if let Some(steer) = next_steer {
+                            self.dispatch_steer(steer, tx, ctx).await;
+                        } else {
+                            emit(
+                                tx,
+                                status_event(&ctx.session_id, SessionStatus::WaitingInput),
+                            );
+                        }
                     }
                 } else {
                     self.accept_queued_prompt(tx, &ctx.session_id);
+                    let turn_id = self.active_prompt.take().map(|active| active.turn_id);
                     let stop = message
                         .pointer("/result/stopReason")
                         .and_then(Value::as_str)
@@ -1720,10 +1863,16 @@ impl AcpClient {
                         SessionEvent::new(&ctx.session_id, 0, SessionEventKind::TurnCompleted);
                     done.status = Some(stop.clone());
                     if let Some(steer) = next_steer {
-                        done.data = Some(json!({"superseded": true}));
+                        done.data = Some(match turn_id {
+                            Some(id) => json!({"superseded": true, "turn": {"id": id}}),
+                            None => json!({"superseded": true}),
+                        });
                         emit(tx, done);
                         self.dispatch_steer(steer, tx, ctx).await;
                     } else {
+                        if let Some(id) = turn_id {
+                            done.data = Some(json!({"turn": {"id": id}}));
+                        }
                         emit(tx, done);
                         let status = if stop == "cancelled" {
                             SessionStatus::Interrupted
@@ -1870,6 +2019,9 @@ impl AcpClient {
                 }
                 match kind {
                     "agent_message_chunk" => {
+                        if let Some(active) = self.active_prompt.as_mut() {
+                            active.had_output = true;
+                        }
                         self.finish_thought(tx, session_id);
                         if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                         {
@@ -1883,8 +2035,16 @@ impl AcpClient {
                             emit(tx, event);
                         }
                     }
-                    AGENT_THOUGHT_CHUNK => self.append_thought(update, tx, session_id),
+                    AGENT_THOUGHT_CHUNK => {
+                        if let Some(active) = self.active_prompt.as_mut() {
+                            active.had_output = true;
+                        }
+                        self.append_thought(update, tx, session_id);
+                    }
                     "tool_call" => {
+                        if let Some(active) = self.active_prompt.as_mut() {
+                            active.had_output = true;
+                        }
                         let id = update
                             .get("toolCallId")
                             .and_then(Value::as_str)
@@ -2356,7 +2516,16 @@ impl AcpClient {
         if with_history.is_some() {
             self.history_context.take();
         }
+        let turn_id = format!("acp-{id}");
         self.pending_prompt_id = Some(id);
+        self.pending_retry_deadline = None;
+        self.active_prompt = Some(ActiveAcpPrompt {
+            turn_id: turn_id.clone(),
+            text: text.to_string(),
+            attachments: attachments.to_vec(),
+            retry_count: 0,
+            had_output: false,
+        });
         self.assistant_text.clear();
         match message {
             Some(message)
@@ -2370,13 +2539,15 @@ impl AcpClient {
                 self.pending_queued_message = Some(message);
                 self.pending_queued_deadline =
                     Some(tokio::time::Instant::now() + ACP_QUEUED_PROMPT_ACCEPT_DELAY);
-                emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
+                let mut running = status_event(&ctx.session_id, SessionStatus::Running);
+                running.data = Some(json!({"turnId": turn_id}));
+                emit(tx, running);
             }
             message => {
                 if let Some(message) = message {
                     emit(tx, message);
                 }
-                Self::emit_prompt_started(tx, &ctx.session_id);
+                Self::emit_prompt_started(tx, &ctx.session_id, Some(&turn_id));
             }
         }
         Ok(())
@@ -2386,7 +2557,59 @@ impl AcpClient {
         self.pending_queued_deadline = None;
         if let Some(message) = self.pending_queued_message.take() {
             emit(tx, message);
-            Self::emit_prompt_started(tx, session_id);
+            let turn_id = self.active_prompt.as_ref().map(|active| active.turn_id.clone());
+            Self::emit_prompt_started(tx, session_id, turn_id.as_deref());
+        }
+    }
+
+    async fn retry_active_prompt(&mut self, tx: &RuntimeEvents, ctx: &RuntimeContext) -> Result<()> {
+        self.pending_retry_deadline = None;
+        let Some((turn_id, prompt_text, attachments)) = self.active_prompt.as_ref().map(|active| {
+            if active.had_output {
+                (
+                    active.turn_id.clone(),
+                    "上一轮回复因临时网络中断未能完成，请接着中断处继续完成，不要重复已经输出或执行过的内容。".to_string(),
+                    Vec::new(),
+                )
+            } else {
+                (
+                    active.turn_id.clone(),
+                    active.text.clone(),
+                    active.attachments.clone(),
+                )
+            }
+        }) else {
+            return Ok(());
+        };
+        let Some(session_id) = self.session_id.clone() else {
+            self.active_prompt = None;
+            simple_event(tx, &ctx.session_id, SessionEventKind::Error, "ACP session 尚未就绪");
+            emit(tx, status_event(&ctx.session_id, SessionStatus::WaitingInput));
+            return Ok(());
+        };
+        let params = prompt_params(&session_id, &prompt_text, &attachments, &self.capabilities).await;
+        match self.send_request("session/prompt", params).await {
+            Ok(id) => {
+                self.pending_prompt_id = Some(id);
+                self.assistant_text.clear();
+                let mut running = status_event(&ctx.session_id, SessionStatus::Running);
+                running.data = Some(json!({"turnId": turn_id}));
+                emit(tx, running);
+                Ok(())
+            }
+            Err(error) => {
+                self.active_prompt = None;
+                let mut err_event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
+                err_event.text = Some(format!("重连发送失败：{error:#}"));
+                err_event.data = Some(json!({
+                    "turnId": turn_id,
+                    "willRetry": false,
+                    "modelConnectionLost": true,
+                }));
+                emit(tx, err_event);
+                emit(tx, status_event(&ctx.session_id, SessionStatus::WaitingInput));
+                Err(error)
+            }
         }
     }
 
@@ -2420,20 +2643,45 @@ impl AcpClient {
         }
     }
 
-    fn emit_prompt_started(tx: &RuntimeEvents, session_id: &str) {
+    fn emit_prompt_started(tx: &RuntimeEvents, session_id: &str, turn_id: Option<&str>) {
         let mut turn = SessionEvent::new(session_id, 0, SessionEventKind::TurnStarted);
         turn.status = Some("inProgress".to_string());
+        if let Some(id) = turn_id {
+            turn.data = Some(json!({"turn": {"id": id}}));
+        }
         emit(tx, turn);
-        emit(tx, status_event(session_id, SessionStatus::Running));
+        let mut running = status_event(session_id, SessionStatus::Running);
+        if let Some(id) = turn_id {
+            running.data = Some(json!({"turnId": id}));
+        }
+        emit(tx, running);
     }
 
     async fn interrupt(&mut self, tx: &RuntimeEvents, ctx: &RuntimeContext) -> Result<()> {
-        if self.pending_prompt_id.is_none() {
+        if self.pending_prompt_id.is_none() && self.pending_retry_deadline.is_none() {
             simple_event(
                 tx,
                 &ctx.session_id,
                 SessionEventKind::Notice,
                 "当前没有正在运行的回合。",
+            );
+            return Ok(());
+        }
+        if self.pending_prompt_id.is_none() && self.pending_retry_deadline.take().is_some() {
+            self.finish_thought(tx, &ctx.session_id);
+            let turn_id = self.active_prompt.take().map(|active| active.turn_id);
+            let mut done = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::TurnCompleted);
+            done.status = Some("cancelled".to_string());
+            if let Some(id) = turn_id {
+                done.data = Some(json!({"turn": {"id": id}}));
+            }
+            emit(tx, done);
+            emit(tx, status_event(&ctx.session_id, SessionStatus::Interrupted));
+            simple_event(
+                tx,
+                &ctx.session_id,
+                SessionEventKind::Notice,
+                "已打断当前重试回合。",
             );
             return Ok(());
         }
@@ -3004,6 +3252,8 @@ pub async fn run(
         composer: AcpComposerState::default(),
         setup_composer_updates: Vec::new(),
         pending_prompt_id: None,
+        active_prompt: None,
+        pending_retry_deadline: None,
         pending_queued_message: None,
         pending_queued_deadline: None,
         pending_steer: None,
@@ -3057,7 +3307,7 @@ pub async fn run(
             }
             match restored {
                 Ok(result) => (result, true),
-                Err(error) if tx.requires_resume() => {
+                Err(error) if tx.requires_resume() || is_unrecoverable_resume_error(&error) => {
                     return Err(error.context("无法恢复原 ACP 会话，消息尚未发送"))
                 }
                 Err(error) => {
@@ -3140,9 +3390,9 @@ pub async fn run(
     configure_session(&mut client, &mut msg_rx, &tx, &ctx).await?;
 
     emit(&tx, native_session_event(&session_id, &acp_session_id));
-    emit(&tx, status_event(&session_id, SessionStatus::Running));
 
     if ctx.send_initial_prompt {
+        emit(&tx, status_event(&session_id, SessionStatus::Running));
         if let Some(prompt) = initial_prompt(&ctx) {
             if let Err(error) = client
                 .prompt(&prompt, &ctx.initial_attachments, None, &tx, &ctx)
@@ -3178,13 +3428,17 @@ pub async fn run(
     tx.confirm_resume(Ok(()));
     loop {
         let queued_deadline = client.pending_queued_deadline;
+        let retry_deadline = client.pending_retry_deadline;
         tokio::select! {
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
                     RuntimeCommand::Send { text, attachments, queue_id, event_data, .. } => {
                         client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
-                        if client.pending_prompt_id.is_some() || !client.pending_permissions.is_empty() {
+                        if client.pending_prompt_id.is_some()
+                            || client.pending_retry_deadline.is_some()
+                            || !client.pending_permissions.is_empty()
+                        {
                             tx.reject_send();
                             simple_event(&tx, &session_id, SessionEventKind::Error, "当前 ACP 回合仍在运行或等待审批，消息尚未发送");
                             continue;
@@ -3209,6 +3463,17 @@ pub async fn run(
                             continue;
                         }
                         if client.pending_prompt_id.is_none() {
+                            if client.pending_retry_deadline.take().is_some() {
+                                let turn_id = client.active_prompt.take().map(|active| active.turn_id);
+                                client.finish_thought(&tx, &session_id);
+                                let mut done = SessionEvent::new(&session_id, 0, SessionEventKind::TurnCompleted);
+                                done.status = Some("cancelled".to_string());
+                                done.data = Some(match turn_id {
+                                    Some(id) => json!({"superseded": true, "turn": {"id": id}}),
+                                    None => json!({"superseded": true}),
+                                });
+                                emit(&tx, done);
+                            }
                             tx.begin_send();
                             let message = crate::manager::user_message_event_with_data(
                                 &session_id,
@@ -3299,12 +3564,23 @@ pub async fn run(
                     }
                     RuntimeCommand::Stop => {
                         client.pending_steer = None;
+                        client.pending_retry_deadline = None;
+                        client.active_prompt = None;
                         client.finish_thought(&tx, &session_id);
                         client.close().await;
                         let _ = child.kill().await;
                         emit(&tx, status_event(&session_id, SessionStatus::Interrupted));
                         break;
                     }
+                }
+            }
+            _ = async {
+                if let Some(deadline) = retry_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if retry_deadline.is_some() => {
+                if let Err(error) = client.retry_active_prompt(&tx, &ctx).await {
+                    tracing::warn!(%error, session_id = %session_id, "ACP retry dispatch failed");
                 }
             }
             _ = async {
@@ -4617,6 +4893,140 @@ done
             assert!(!saw_interrupted_status);
             assert!(saw_steered_user);
             assert!(saw_steered_reply);
+
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_auth_error_never_falls_back_to_new_session_and_fails_send_cleanly() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "ACP auth failure fixture",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/load"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            echo "session/new must not be called on auth error" >&2
+            exit 9
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.send_initial_prompt = false;
+        ctx.resume_session_id = Some("original-native-id".into());
+        let (_cmd_tx, cmd_rx) = mpsc::channel(2);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let err = tokio::time::timeout(Duration::from_secs(5), run(ctx, cmd_rx, event_tx, launch))
+            .await?
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Authentication required"), "{err:#}");
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(event.kind, SessionEventKind::UserMessage);
+            assert_ne!(event.kind, SessionEventKind::TurnStarted);
+            assert!(event.data.and_then(|d| d.get("nativeSessionId").cloned()).is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_transient_network_error_retries_automatically_and_completes() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "ACP transient retry fixture",
+            r#"
+attempts=0
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            attempts=$((attempts + 1))
+            if [ "$attempts" -eq 1 ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"503 Service Unavailable: ECONNRESET"}}\n' "$id"
+            else
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered answer"}}}}\n'
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            fi
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let ctx = composer_context(std::env::temp_dir());
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            cmd_tx
+                .send(RuntimeCommand::Send {
+                    text: "Check retry".into(),
+                    attachments: vec![],
+                    codex_options: None,
+                    queue_id: None,
+                    approval_reviewer: Default::default(),
+                    event_data: None,
+                })
+                .await?;
+
+            let mut user_messages = 0;
+            let mut saw_retry = false;
+            let mut saw_answer = false;
+            let mut saw_completed = false;
+            while let Some(event) = events.recv().await {
+                match event.kind {
+                    SessionEventKind::UserMessage => user_messages += 1,
+                    SessionEventKind::Error => {
+                        let data = event.data.as_ref().unwrap();
+                        assert_eq!(data["willRetry"], json!(true));
+                        assert_eq!(data["modelConnectionLost"], json!(true));
+                        assert!(data["turnId"].as_str().is_some());
+                        saw_retry = true;
+                    }
+                    SessionEventKind::AssistantMessage if event.text.as_deref() == Some("Recovered answer") => {
+                        saw_answer = true;
+                    }
+                    SessionEventKind::TurnCompleted => {
+                        saw_completed = true;
+                    }
+                    SessionEventKind::Status if event.status.as_deref() == Some("waiting_input") && saw_completed => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(user_messages, 1);
+            assert!(saw_retry);
+            assert!(saw_answer);
+            assert!(saw_completed);
 
             cmd_tx.send(RuntimeCommand::Stop).await?;
             task.await??;

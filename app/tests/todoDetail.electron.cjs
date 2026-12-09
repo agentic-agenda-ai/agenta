@@ -300,6 +300,22 @@ function installFixture() {
             branches: ["main", "feature/release"],
           });
         case "session.finish": return reply({ mode: "merge", merged: true, pushed: false, message: "已合并到 main" });
+        case "session.resume": {
+          const targetSession = snapshot.sessions.find((entry) => entry.id === params.sessionId);
+          if (targetSession) {
+            targetSession.status = "running";
+            emit({ type: "sessionUpserted", session: { ...targetSession } });
+            if (targetSession.todoId) {
+              const targetTodo = snapshot.todos.find((entry) => entry.id === targetSession.todoId);
+              if (targetTodo) {
+                targetTodo.status = "in_progress";
+                targetTodo.needsMeReason = null;
+                emit({ type: "todoUpserted", todo: { ...targetTodo } });
+              }
+            }
+          }
+          return reply({ ok: true });
+        }
         case "session.queue": return reply({ messages: [], sendingId: null, paused: false, error: null });
         case "session.events": {
           const session = snapshot.sessions.find((entry) => entry.id === params.sessionId);
@@ -1329,6 +1345,62 @@ async function run() {
       window.todoDetailFixture.calls.some(
         (c) => c.method === "todo.update" && c.params?.id === "stalled-todo-e2e" &&
           c.params?.status === "in_progress" && c.params?.clearNeedsMe === true,
+      ),
+    );
+    await until(() => !document.querySelector(".todo-attention-banner"));
+
+    // TASK-RESTART-RESUME: Restart-interrupted Todo offers one-click "恢复原会话" button
+    await page(() => {
+      const now = new Date().toISOString();
+      window.todoDetailFixture.pushEvent({
+        type: "sessionUpserted",
+        session: {
+          id: "restart-session-e2e",
+          todoId: "restart-todo-e2e",
+          title: "Interrupted Antigravity turn",
+          status: "interrupted",
+          runtime: "antigravity",
+          model: "gemini-4-neon",
+          effort: "high",
+          nativeSessionId: "native-restart-e2e",
+          createdAt: "2026-12-04T12:00:00Z",
+          updatedAt: now,
+          unread: false,
+          eventCount: 1,
+          defaultApprovalReviewer: "user",
+        },
+      });
+      window.todoDetailFixture.pushEvent({
+        type: "todoUpserted",
+        todo: {
+          id: "restart-todo-e2e",
+          title: "Restart resume E2E",
+          status: "needs_me",
+          needsMeReason: "后台服务已重启，会话已中断，发消息可继续",
+          description: "Should show resume original session action",
+          doneWhen: "Done",
+          priority: "high",
+          quadrant: "urgent_important",
+          progress: 0,
+          temporaryWorkspace: true,
+          tags: [],
+          workspaceIds: [],
+          plan: [],
+          pullRequests: [],
+          prerequisiteIds: [],
+          projectId: "personal",
+          createdAt: "2026-12-04T12:00:00Z",
+          updatedAt: now,
+        },
+      });
+    });
+    await click(".todo-row", "Restart resume E2E");
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await shows(".todo-attention-banner button", "恢复原会话");
+    await click(".todo-attention-banner button", "恢复原会话");
+    await until(() =>
+      window.todoDetailFixture.calls.some(
+        (c) => c.method === "session.resume" && c.params?.sessionId === "restart-session-e2e",
       ),
     );
     await until(() => !document.querySelector(".todo-attention-banner"));

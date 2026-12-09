@@ -98,15 +98,20 @@ pub(crate) async fn record_locked(
                         session.turn_id = turn_id.as_str().map(str::to_owned);
                     }
                     if let Some(status) = event.status.as_deref().and_then(parse_status) {
-                        session.status = status;
-                        if !matches!(status, SessionStatus::WaitingApproval) {
-                            session.pending_approval = None;
-                        }
-                        if !matches!(
-                            status,
-                            SessionStatus::Running | SessionStatus::WaitingApproval
-                        ) {
-                            session.turn_id = None;
+                        if !(previous_status == SessionStatus::Interrupted
+                            && status == SessionStatus::WaitingInput
+                            && session.turn_id.is_none())
+                        {
+                            session.status = status;
+                            if !matches!(status, SessionStatus::WaitingApproval) {
+                                session.pending_approval = None;
+                            }
+                            if !matches!(
+                                status,
+                                SessionStatus::Running | SessionStatus::WaitingApproval
+                            ) {
+                                session.turn_id = None;
+                            }
                         }
                     }
                 }

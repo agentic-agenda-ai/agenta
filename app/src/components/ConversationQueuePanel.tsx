@@ -15,6 +15,7 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
   const [optimistic, setOptimistic] = useState<Array<{ sessionId: string; entry: QueuedConversationMessage }>>([]);
   const revision = useRef(0);
   const currentId = useRef(sessionId);
+  const inflightLoad = useRef<{ id: string; promise: Promise<ConversationQueue> } | undefined>(undefined);
   currentId.current = sessionId;
 
   const applyQueue = useCallback((targetSessionId: string, queue: ConversationQueue) => {
@@ -37,12 +38,31 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
 
   const request = useCallback(async (method: string, values: Record<string, unknown> = {}) => {
     if (!sessionId || !online) return;
-    const currentRevision = ++revision.current;
-    const queue = await rpc<ConversationQueue>(method, { sessionId, ...values });
-    if (currentRevision === revision.current && currentId.current === sessionId) {
-      setRecord({ id: sessionId, queue });
+    const isQueueLoad = method === "session.queue" && Object.keys(values).length === 0;
+    if (isQueueLoad && inflightLoad.current?.id === sessionId) {
+      return inflightLoad.current.promise;
     }
-    return queue;
+    const currentRevision = ++revision.current;
+    const promise = (async () => {
+      const queue = await rpc<ConversationQueue>(method, { sessionId, ...values });
+      if (currentRevision === revision.current && currentId.current === sessionId) {
+        setRecord({ id: sessionId, queue });
+      }
+      return queue;
+    })();
+    if (isQueueLoad) {
+      const entry = { id: sessionId, promise };
+      inflightLoad.current = entry;
+      void promise.then(
+        () => {
+          if (inflightLoad.current === entry) inflightLoad.current = undefined;
+        },
+        () => {
+          if (inflightLoad.current === entry) inflightLoad.current = undefined;
+        },
+      );
+    }
+    return promise;
   }, [online, rpc, sessionId]);
 
   useEffect(() => {

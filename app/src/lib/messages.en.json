@@ -1984,5 +1984,15 @@
   "恢复进行中": "Resume as in progress",
   "进入对话": "Open conversation",
   "需要你处理": "Needs your attention",
-  "已恢复为进行中": "Resumed as in progress"
+  "已恢复为进行中": "Resumed as in progress",
+  "恢复原会话": "Resume original session",
+  "已恢复原会话继续执行": "Resumed original session",
+  "恢复原会话失败": "Failed to resume original session",
+  "已从中断处继续原会话": "Continued original session from interruption",
+  "后台服务重启后已自动恢复原会话继续执行": "Automatically resumed original session after background service restart",
+  "消息未发送，已恢复到输入框：": "Message was not sent and was restored to composer: ",
+  "消息未发送，已恢复到输入框。": "Message was not sent and was restored to composer.",
+  "发送失败": "Send failed",
+  "放回输入框": "Restore to input",
+  "移除": "Remove"
 }

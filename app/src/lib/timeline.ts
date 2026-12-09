@@ -830,6 +830,16 @@ function parseQuestionAnswer(
     switch (event.kind) {
       case "user_message": {
         const text = event.text ?? "";
+        if (data.autoResume === true) {
+          entries.push({
+            kind: "notice",
+            text: data.reason === "manualResume"
+              ? "已从中断处继续原会话"
+              : "后台服务重启后已自动恢复原会话继续执行",
+            ...source,
+          });
+          break;
+        }
         const questionAnswer = parseQuestionAnswer(text, data);
         entries.push({
           kind: "user",

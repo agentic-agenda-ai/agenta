@@ -193,10 +193,14 @@ impl RuntimeManager {
             .retain(|_, h| !h.join.is_finished() || !(h.events.retired() || h.events.settled()));
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let events = RuntimeEvents::new(
+        let wait_ready = require_resume
+            || (!ctx.send_initial_prompt
+                && ctx.agent.runtime != agenta_protocol::RuntimeKind::Fake);
+        let events = RuntimeEvents::new_with_ready(
             self.event_tx.clone(),
             !ctx.send_initial_prompt,
             require_resume,
+            wait_ready,
         );
         let event_tx = events.clone();
         let session_id = ctx.session_id.clone();
@@ -247,15 +251,19 @@ impl RuntimeManager {
                 }
             };
             tokio::pin!(run);
-            let result = if require_resume {
+            let result = if wait_ready {
+                let setup_timeout = std::time::Duration::from_secs(if require_resume { 20 } else { 45 });
                 // Bound native setup even if the initiating RPC disconnects.
                 tokio::select! {
                     result = &mut run => result,
-                    ready = tokio::time::timeout(std::time::Duration::from_secs(15), event_tx.wait_for_resume()) => {
+                    ready = tokio::time::timeout(setup_timeout, event_tx.wait_for_resume()) => {
                         match ready {
                             Ok(Ok(())) => run.await,
                             Ok(Err(error)) => Err(error),
-                            Err(_) => Err(anyhow!("恢复原会话超时，消息尚未发送")),
+                            Err(_) => Err(anyhow!(
+                                "{}，消息尚未发送",
+                                if require_resume { "恢复原会话超时" } else { "启动会话超时" }
+                            )),
                         }
                     }
                 }
@@ -264,20 +272,19 @@ impl RuntimeManager {
             };
             if let Err(error) = result {
                 event_tx.reject_send();
-                let failed_resume = event_tx.confirm_resume(Err(format!("{error:#}")));
+                let failed_before_ready = event_tx.confirm_resume(Err(format!("{error:#}")));
                 let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
                 event.text = Some(format!("运行时出错：{error:#}"));
                 event_tx.send(event);
-                let mut status = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
-                status.status = Some(
-                    if failed_resume {
-                        "waiting_input"
-                    } else {
-                        "failed"
-                    }
-                    .to_string(),
-                );
-                event_tx.send(status);
+                if !failed_before_ready {
+                    let mut status = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
+                    status.status = Some("failed".to_string());
+                    event_tx.send(status);
+                } else {
+                    let mut status = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
+                    status.status = Some("waiting_input".to_string());
+                    event_tx.send(status);
+                }
             }
         });
 
@@ -335,6 +342,72 @@ impl RuntimeManager {
             },
         )
         .await
+    }
+
+    pub async fn send_reserved_with_metadata(
+        &self,
+        session_id: &str,
+        text: String,
+        attachments: Vec<RuntimeAttachment>,
+        codex_options: Option<CodexTurnOptions>,
+        queue_id: Option<String>,
+        approval_reviewer: ApprovalReviewer,
+        event_data: Option<serde_json::Value>,
+    ) -> Result<()> {
+        self.command_inner(
+            session_id,
+            RuntimeCommand::Send {
+                text,
+                attachments,
+                codex_options,
+                queue_id,
+                approval_reviewer,
+                event_data,
+            },
+            true,
+        )
+        .await
+    }
+
+    pub async fn reserve_send(&self, session_id: &str) -> Result<()> {
+        let events = {
+            let sessions = self.sessions.read().await;
+            let handle = sessions
+                .get(session_id)
+                .filter(|h| !h.events.retired())
+                .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?;
+            handle.events.clone()
+        };
+        if !events.reserve_send() {
+            return Err(anyhow!("当前回合还未结束，无法开始新回合"));
+        }
+        Ok(())
+    }
+
+    pub async fn reject_send(&self, session_id: &str) {
+        let events = {
+            let sessions = self.sessions.read().await;
+            sessions.get(session_id).map(|h| h.events.clone())
+        };
+        if let Some(events) = events {
+            events.reject_send();
+        }
+    }
+
+    pub async fn wait_ready(&self, session_id: &str) -> Result<()> {
+        let events = {
+            let sessions = self.sessions.read().await;
+            let handle = sessions
+                .get(session_id)
+                .filter(|h| !h.events.retired())
+                .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?;
+            handle.events.clone()
+        };
+        let result = events.wait_for_resume().await;
+        if result.is_err() {
+            events.reject_send();
+        }
+        result
     }
 
     pub async fn interrupt(&self, session_id: &str, expected_anchor: Option<String>) -> Result<()> {
@@ -464,6 +537,13 @@ impl RuntimeManager {
             .unwrap_or(false)
     }
 
+    pub async fn is_ready(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.read().await;
+        sessions
+            .get(session_id)
+            .is_some_and(|handle| !handle.join.is_finished() && handle.events.is_ready())
+    }
+
     pub async fn live_session_ids(&self) -> Vec<String> {
         let sessions = self.sessions.read().await;
         let mut ids: Vec<_> = sessions
@@ -491,6 +571,15 @@ impl RuntimeManager {
     }
 
     async fn command(&self, session_id: &str, command: RuntimeCommand) -> Result<()> {
+        self.command_inner(session_id, command, false).await
+    }
+
+    async fn command_inner(
+        &self,
+        session_id: &str,
+        command: RuntimeCommand,
+        pre_reserved: bool,
+    ) -> Result<()> {
         let (sender, events) = {
             let sessions = self.sessions.read().await;
             let handle = sessions
@@ -499,22 +588,34 @@ impl RuntimeManager {
                 .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?;
             (handle.tx.clone(), handle.events.clone())
         };
-        if matches!(command, RuntimeCommand::Send { .. }) {
-            events.wait_for_resume().await?;
+        let is_send = matches!(command, RuntimeCommand::Send { .. });
+        if is_send && !pre_reserved && !events.reserve_send() {
+            return Err(anyhow!("当前回合还未结束，无法开始新回合"));
         }
-        let permit = sender
-            .reserve()
-            .await
-            .map_err(|_| anyhow!("会话已结束：{session_id}"))?;
+        if is_send {
+            if let Err(error) = events.wait_for_resume().await {
+                events.reject_send();
+                return Err(error);
+            }
+        }
+        let permit = match sender.reserve().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                if is_send {
+                    events.reject_send();
+                }
+                return Err(anyhow!("会话已结束：{session_id}"));
+            }
+        };
         let sessions = self.sessions.read().await;
         if !sessions
             .get(session_id)
             .is_some_and(|handle| handle.tx.same_channel(&sender) && !events.retired())
         {
+            if is_send {
+                events.reject_send();
+            }
             return Err(anyhow!("会话进程已变更：{session_id}"));
-        }
-        if matches!(command, RuntimeCommand::Send { .. }) && !events.reserve_send() {
-            return Err(anyhow!("当前回合还未结束，无法开始新回合"));
         }
         permit.send(command);
         Ok(())
@@ -1283,5 +1384,255 @@ done
         assert_eq!(data["questionAnswer"]["actionId"], "q1");
         assert_eq!(data["questionAnswer"]["question"], "Use prod or canary?");
         assert_eq!(data["questionAnswer"]["answer"], "Canary first");
+    }
+
+    #[tokio::test]
+    async fn strict_resume_auth_error_fails_send_without_dropping_command_or_emitting_failed_status() {
+        let launch = acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/load"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            exit 9
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: Vec::new(),
+            label: "ACP strict resume auth failure fixture".into(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch);
+        let mut ctx = acp_context("session-auth-fail", None);
+        ctx.resume_session_id = Some("native-1".into());
+        manager.start_with_resume(ctx, true).await.unwrap();
+
+        let err = manager
+            .send(
+                "session-auth-fail",
+                "User message must not be lost".into(),
+                Vec::new(),
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Authentication required"), "{err:#}");
+
+        let mut saw_error = false;
+        while let Ok(delivery) = rx.try_recv() {
+            delivery.applied();
+            let event = delivery.event;
+            assert_ne!(event.kind, SessionEventKind::UserMessage);
+            assert_ne!(event.kind, SessionEventKind::TurnStarted);
+            if event.kind == SessionEventKind::Status {
+                assert_ne!(event.status.as_deref(), Some("failed"));
+            }
+            if event.kind == SessionEventKind::Error {
+                saw_error = true;
+            }
+        }
+        assert!(saw_error);
+        let _ = manager.stop("session-auth-fail").await;
+    }
+
+    #[tokio::test]
+    async fn slow_acp_cold_wake_tracks_is_ready_and_skips_pre_turn_running_status() {
+        let launch = acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            sleep 0.25
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/load"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"modes":{"currentModeId":"default"}}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: Vec::new(),
+            label: "ACP slow cold wake fixture".into(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch);
+        let mut ctx = acp_context("session-cold-wake", None);
+        ctx.resume_session_id = Some("native-1".into());
+        manager.start_with_resume(ctx, false).await.unwrap();
+        manager.reserve_send("session-cold-wake").await.unwrap();
+        assert!(
+            !manager.is_ready("session-cold-wake").await,
+            "cold wake should not report ready before ACP initialize/load completes"
+        );
+
+        manager.wait_ready("session-cold-wake").await.unwrap();
+        assert!(manager.is_ready("session-cold-wake").await);
+
+        manager
+            .send_reserved_with_metadata(
+                "session-cold-wake",
+                "hello".into(),
+                Vec::new(),
+                None,
+                None,
+                Default::default(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut saw_user_message = false;
+        let mut saw_completed = false;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(delivery) = rx.recv().await {
+                delivery.applied();
+                let event = delivery.event;
+                if event.kind == SessionEventKind::UserMessage {
+                    saw_user_message = true;
+                }
+                if !saw_user_message && event.kind == SessionEventKind::Status {
+                    assert_ne!(
+                        event.status.as_deref(),
+                        Some("running"),
+                        "cold wake must not flicker into running before prompt starts"
+                    );
+                }
+                if event.kind == SessionEventKind::TurnCompleted {
+                    saw_completed = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(saw_user_message && saw_completed);
+        let _ = manager.stop("session-cold-wake").await;
+    }
+
+    #[tokio::test]
+    async fn stop_unblocks_wait_ready_on_cold_acp_wake() {
+        let launch = acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    case "$request" in
+        *'"method":"initialize"'*)
+            sleep 10
+            exit 0
+            ;;
+        *) exit 0 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: Vec::new(),
+            label: "ACP stalled init fixture".into(),
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let manager = std::sync::Arc::new(
+            RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch),
+        );
+        let mut ctx = acp_context("session-stop-wake", None);
+        ctx.resume_session_id = Some("native-1".into());
+        manager.start_with_resume(ctx, false).await.unwrap();
+        manager.reserve_send("session-stop-wake").await.unwrap();
+        assert!(!manager.is_ready("session-stop-wake").await);
+
+        let mgr = manager.clone();
+        let waiter = tokio::spawn(async move { mgr.wait_ready("session-stop-wake").await });
+        tokio::task::yield_now().await;
+        manager.stop("session-stop-wake").await.unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("运行时已关闭"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn cold_wake_auth_error_fails_wait_ready_without_failed_status() {
+        let launch = acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/load"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+            ;;
+        *) exit 1 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: Vec::new(),
+            label: "ACP cold wake auth failure fixture".into(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch);
+        let mut ctx = acp_context("session-wake-auth-fail", None);
+        ctx.resume_session_id = Some("native-1".into());
+        manager.start_with_resume(ctx, false).await.unwrap();
+        manager.reserve_send("session-wake-auth-fail").await.unwrap();
+
+        let err = manager
+            .wait_ready("session-wake-auth-fail")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Authentication required"), "{err:#}");
+
+        let mut saw_error = false;
+        while let Ok(delivery) = rx.try_recv() {
+            delivery.applied();
+            let event = delivery.event;
+            if event.kind == SessionEventKind::Status {
+                assert_ne!(event.status.as_deref(), Some("failed"));
+            }
+            if event.kind == SessionEventKind::Error {
+                saw_error = true;
+            }
+        }
+        assert!(saw_error);
+        let _ = manager.stop("session-wake-auth-fail").await;
     }
 }

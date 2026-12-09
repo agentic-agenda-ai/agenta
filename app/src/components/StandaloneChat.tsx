@@ -170,9 +170,9 @@ export default function StandaloneChat({
       }
       void refresh().catch(() => {});
       return true;
-    } catch {
+    } catch (error) {
       // The RPC shows the error.
-      return false;
+      return { ok: false as const, error: error instanceof Error ? error.message : undefined };
     } finally {
       submitLock.current = false;
       if (!session) setSending(false);

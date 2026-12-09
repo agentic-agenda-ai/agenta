@@ -330,6 +330,15 @@ impl Default for Watchdog {
 }
 
 impl Watchdog {
+    /// Background daemon policy: keep interactive runtime processes warm longer
+    /// (45 minutes) to avoid frequent cold-start reloads on active chats.
+    pub fn daemon() -> Self {
+        Self {
+            idle_after_secs: 45 * 60,
+            ..Self::default()
+        }
+    }
+
     pub fn action(
         &self,
         session: &agenta_protocol::Session,
@@ -364,5 +373,16 @@ impl Watchdog {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_policy_tests {
+    use super::Watchdog;
+
+    #[test]
+    fn daemon_policy_extends_idle_hibernate_window_while_keeping_default() {
+        assert_eq!(Watchdog::default().idle_after_secs, 10 * 60);
+        assert_eq!(Watchdog::daemon().idle_after_secs, 45 * 60);
     }
 }

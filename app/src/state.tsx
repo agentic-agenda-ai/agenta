@@ -239,14 +239,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const loadEvents = useCallback(
     async (sessionId: string) => {
+      const existing = eventsRef.current[sessionId];
+      const afterSeq = existing?.at(-1)?.seq ?? 0;
       const result = await rpc<SessionEventsResult>("session.events", {
         sessionId,
-        afterSeq: 0,
+        afterSeq,
       });
-      setEventsBySession((current) => ({
-        ...current,
-        [sessionId]: mergeEvents(current[sessionId] ?? [], result.events),
-      }));
+      setEventsBySession((current) => {
+        if (current[sessionId] !== undefined && result.events.length === 0) {
+          return current;
+        }
+        return {
+          ...current,
+          [sessionId]: mergeEvents(current[sessionId] ?? [], result.events),
+        };
+      });
       setBootstrap((current) =>
         current
           ? { ...current, sessions: upsert(current.sessions, result.session, latestWorkRecord) }

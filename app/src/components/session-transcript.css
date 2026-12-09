@@ -49,6 +49,33 @@
   white-space: nowrap;
 }
 
+.transcript-sending-label.is-failed {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.transcript-optimistic-error {
+  margin-top: 6px;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.transcript-optimistic-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.transcript-optimistic-btn {
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .session-conversation[data-inline] .transcript-message.is-optimistic .transcript-message-footer {
   opacity: 1;
 }

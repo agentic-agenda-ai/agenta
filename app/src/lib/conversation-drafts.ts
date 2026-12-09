@@ -220,12 +220,25 @@ class DraftEntry {
 // A layout change can mount a second composer for the same conversation before the first unmounts.
 const entries = new Map<string, DraftEntry>();
 
-export function useConversationDraft(key: string) {
+function getEntry(key: string): DraftEntry {
   let entry = entries.get(key);
   if (!entry) {
     entry = new DraftEntry(key);
     entries.set(key, entry);
   }
+  return entry;
+}
+
+export function getConversationDraft(key: string): ConversationDraft {
+  return getEntry(key).getSnapshot().draft;
+}
+
+export function setConversationDraft(key: string, update: DraftUpdate): void {
+  getEntry(key).setDraft(update);
+}
+
+export function useConversationDraft(key: string) {
+  const entry = getEntry(key);
   const snapshot = useSyncExternalStore(entry.subscribe, entry.getSnapshot, () => initialSnapshot);
   return { ...snapshot, setDraft: entry.setDraft, clearDraft: entry.clearDraft };
 }

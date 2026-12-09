@@ -1,6 +1,6 @@
 import { astToJSX, parser, RuleType } from "markdown-to-jsx/react";
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { conversationFileTarget, externalConversationUrl } from "../lib/conversation-links";
 import { t } from "../lib/i18n";
 import "./markdown.css";
@@ -54,7 +54,7 @@ function looksLikeInlinePath(text: string): boolean {
   );
 }
 
-export function Markdown({
+export const Markdown = memo(function Markdown({
   text,
   onOpenFile,
   streaming,
@@ -74,9 +74,9 @@ export function Markdown({
     [text, streaming],
   );
 
-  return (
-    <div className="md chat-markdown" data-streaming={streaming ? "" : undefined}>
-      {astToJSX(ast, {
+  const rendered = useMemo(
+    () =>
+      astToJSX(ast, {
         wrapper: null,
         renderRule(next, node, renderChildren, state) {
           switch (node.type) {
@@ -149,7 +149,13 @@ export function Markdown({
               return next();
           }
         },
-      })}
+      }),
+    [ast, onOpenFile],
+  );
+
+  return (
+    <div className="md chat-markdown" data-streaming={streaming ? "" : undefined}>
+      {rendered}
     </div>
   );
-}
+});

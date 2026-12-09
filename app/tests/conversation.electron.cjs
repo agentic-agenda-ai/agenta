@@ -246,31 +246,35 @@ async function run() {
       if (!el) return false;
       return (el.hasAttribute("data-composer-input") ? el.getAttribute("data-markdown-value") : el.value) === text;
     }, selector, text);
-    const fill = (selector, text) => page(async (selector, text) => {
-      const input = document.querySelector(selector);
-      if (input.hasAttribute("data-composer-input")) {
-        input.focus();
-        const range = document.createRange();
-        range.selectNodeContents(input);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(range);
-        document.dispatchEvent(new Event("selectionchange"));
-        await new Promise((r) => setTimeout(r, 10));
-        if (input.getAttribute("data-markdown-value")) {
-          input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
-          if (!text && input.getAttribute("data-markdown-value")) {
-            document.execCommand("delete", false);
+    const fill = async (selector, text) => {
+      const isComposer = await page(async (selector, text) => {
+        const input = document.querySelector(selector);
+        if (input.hasAttribute("data-composer-input")) {
+          input.focus();
+          const range = document.createRange();
+          range.selectNodeContents(input);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.dispatchEvent(new Event("selectionchange"));
+          await new Promise((r) => setTimeout(r, 10));
+          if (input.getAttribute("data-markdown-value")) {
+            input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+            if (!text && input.getAttribute("data-markdown-value")) {
+              document.execCommand("delete", false);
+            }
           }
+          if (text) {
+            document.execCommand("insertText", false, text);
+          }
+          return true;
         }
-        if (text) {
-          document.execCommand("insertText", false, text);
-        }
-        return;
-      }
-      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, text);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }, selector, text);
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, text);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        return false;
+      }, selector, text);
+      if (isComposer) await value(selector, text);
+    };
     const openTools = () => click(".conversation-overview-trigger");
     const log = (id) => process.stdout.write(`${id} passed\n`);
     const lastCall = (method) => page((name) => window.fixture.calls.findLast((call) => call.method === name)?.params, method);
@@ -680,6 +684,60 @@ async function run() {
     });
     await value(field, "");
     log("CONV-ACP-STEER-PREF");
+
+    // CONV-ASYNC-SEND-FAIL: Async post-RPC failure never loses messages (auto-restores or offers retry/restore actions)
+    await fill(field, "Lost on async auth fail");
+    const sendAsyncBefore1 = await count("session.send");
+    await click(".composer-send-actions .send-button");
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.send").length > n, sendAsyncBefore1);
+    await shows(".transcript-rows", "Lost on async auth fail");
+    await page(() => {
+      window.fixture.event("error", null, { text: "运行时出错：session/load 失败：Authentication required" });
+      window.fixture.update({ status: "failed", turnId: null });
+    });
+    await value(field, "Lost on async auth fail");
+    await shows(".composer-attachment-error", "Authentication required");
+    await until(() => !document.querySelector(".transcript-message.is-optimistic"));
+    await fill(field, "");
+    await value(field, "");
+    await page(() => { window.fixture.update({ status: "waiting_input", turnId: null }); });
+
+    await fill(field, "First message failing later");
+    const sendAsyncBefore2 = await count("session.send");
+    await click(".composer-send-actions .send-button");
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.send").length > n, sendAsyncBefore2);
+    await value(field, "");
+    await fill(field, "Keep my new draft");
+    await page(() => {
+      window.fixture.event("error", null, { text: "运行时出错：Authentication required" });
+      window.fixture.update({ status: "failed", turnId: null });
+    });
+    await shows(".transcript-message.is-optimistic.is-failed", "发送失败");
+    await shows(".transcript-message.is-optimistic.is-failed .transcript-optimistic-error", "Authentication required");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-stop"))), false);
+    await value(field, "Keep my new draft");
+
+    const retrySendBefore = await count("session.send");
+    await click(".transcript-message.is-optimistic.is-failed .transcript-optimistic-btn", "重试");
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.send").length > n, retrySendBefore);
+    assert.match((await lastCall("session.send")).text, /First message failing later/);
+    await value(field, "Keep my new draft");
+    await page(() => {
+      window.fixture.event("error", null, { text: "运行时出错：Authentication required" });
+      window.fixture.update({ status: "failed", turnId: null });
+    });
+    await shows(".transcript-message.is-optimistic.is-failed", "发送失败");
+    await click(".transcript-message.is-optimistic.is-failed .transcript-optimistic-btn", "放回输入框");
+    await value(field, "First message failing later");
+    await until(() => !document.querySelector(".transcript-message.is-optimistic"));
+    await click(".composer-stash-actions button", "清空");
+    await until(() => !document.querySelector(".composer-stash-banner"));
+    await fill(field, "");
+    await value(field, "");
+    await page(() => {
+      window.fixture.update({ status: "waiting_input", turnId: null, pendingApproval: null });
+    });
+    log("CONV-ASYNC-SEND-FAIL");
 
     await page(() => {
       for (const name of ["first.txt", "second.txt"]) {

@@ -2138,3 +2138,247 @@ async fn session_send_broadcasts_starting_immediately_and_rolls_back_on_error() 
     let _ = consumer.await;
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn auto_resumable_restart_sessions_skips_waiting_approval_and_prevents_crash_loop() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+
+    let mut dsh_agent = service::default_agent(RuntimeKind::Dsh, "dsh", Effort::Medium, "DSH");
+    state.store.save_agent(&dsh_agent).await.unwrap();
+    let _ = &mut dsh_agent;
+
+    let mut running_session = launch(
+        &state,
+        json!({"agentId": group.lead_agent_id, "groupId": group.id}),
+    )
+    .await
+    .unwrap();
+    state.runtime_manager.stop(&running_session.id).await.unwrap();
+    running_session.agent_id = dsh_agent.id.clone();
+    running_session.runtime = RuntimeKind::Dsh;
+    running_session.model = "deepseek-reasoner".into();
+    running_session.status = SessionStatus::Running;
+    running_session.native_session_id = Some("native-run-1".into());
+    running_session.turn_id = Some("turn-1".into());
+    state.store.save_session(&running_session).await.unwrap();
+
+    let mut approval_session = launch(
+        &state,
+        json!({"agentId": group.lead_agent_id, "groupId": group.id}),
+    )
+    .await
+    .unwrap();
+    state.runtime_manager.stop(&approval_session.id).await.unwrap();
+    approval_session.agent_id = dsh_agent.id.clone();
+    approval_session.runtime = RuntimeKind::Dsh;
+    approval_session.model = "deepseek-reasoner".into();
+    approval_session.status = SessionStatus::WaitingApproval;
+    approval_session.native_session_id = Some("native-app-1".into());
+    state.store.save_session(&approval_session).await.unwrap();
+
+    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 2);
+    let candidates = service::auto_resumable_restart_sessions(&state.store)
+        .await
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].id, running_session.id);
+
+    // Simulate an auto-resume attempt immediately followed by another daemonRestart without progress.
+    let mut updated = state
+        .store
+        .get_session(&running_session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    updated.status = SessionStatus::Running;
+    state.store.save_session(&updated).await.unwrap();
+    let mut resume_msg = SessionEvent::new(&updated.id, 0, SessionEventKind::UserMessage);
+    resume_msg.text = Some("auto resume".into());
+    resume_msg.data = Some(json!({ "autoResume": true, "reason": "daemonRestart" }));
+    state.store.append_event(&mut resume_msg).await.unwrap();
+
+    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 1);
+    let after_loop = service::auto_resumable_restart_sessions(&state.store)
+        .await
+        .unwrap();
+    assert!(after_loop.is_empty(), "crash loop guard should prevent immediate second auto-resume");
+
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn session_resume_rpc_continues_interrupted_session_with_auto_resume_metadata() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut todo = Todo::new("Resume after restart");
+    todo.group_id = Some(group.id.clone());
+    todo.status = TodoStatus::InProgress;
+    state.store.save_todo(&todo).await.unwrap();
+
+    let mut updates = state.broadcast_tx.subscribe();
+    let mut session = launch(
+        &state,
+        json!({"todoId": todo.id, "initialPrompt": "initial task"}),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.status = SessionStatus::Running;
+    session.native_session_id = Some("native-fake-id".into());
+    state.store.save_session(&session).await.unwrap();
+
+    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 1);
+    let interrupted_todo = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(interrupted_todo.status, TodoStatus::NeedsMe);
+    assert_eq!(
+        interrupted_todo.needs_me_reason.as_deref(),
+        Some(service::RESTART_NEEDS_ME_REASON)
+    );
+
+    let res = dispatch(
+        &state,
+        "session.resume",
+        Some(json!({"sessionId": session.id})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["ok"], json!(true));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut saw_completed = false;
+        while let Ok(event) = updates.recv().await {
+            match event {
+                ServerEvent::SessionEvent { event }
+                    if event.session_id == session.id
+                        && event.kind == SessionEventKind::TurnCompleted =>
+                {
+                    saw_completed = true;
+                }
+                ServerEvent::SessionUpserted { session: updated }
+                    if saw_completed
+                        && updated.id == session.id
+                        && updated.status == SessionStatus::WaitingInput =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    let auto_msg = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == SessionEventKind::UserMessage)
+        .expect("resumed user message");
+    let data = auto_msg.data.as_ref().unwrap();
+    assert_eq!(data["autoResume"], json!(true));
+    assert_eq!(data["reason"], json!("manualResume"));
+
+    let resumed_todo = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(resumed_todo.status, TodoStatus::InProgress);
+    assert_eq!(resumed_todo.needs_me_reason, None);
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn interrupt_aborts_starting_session_immediately() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut todo = Todo::new("Cancel startup quickly");
+    todo.group_id = Some(group.id.clone());
+    state.store.save_todo(&todo).await.unwrap();
+
+    let mut updates = state.broadcast_tx.subscribe();
+    let mut session = launch(
+        &state,
+        json!({"todoId": todo.id, "initialPrompt": "initial task"}),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+
+    session.status = SessionStatus::Starting;
+    state.store.save_session(&session).await.unwrap();
+
+    let res = dispatch(
+        &state,
+        "session.interrupt",
+        Some(json!({"sessionId": session.id})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["ok"], json!(true));
+
+    let updated = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(updated.status, SessionStatus::Interrupted);
+    assert_eq!(updated.turn_id, None);
+    assert!(updated.pending_approval.is_none());
+    assert!(!state.runtime_manager.is_running(&session.id).await);
+
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    let cancel_notice = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == SessionEventKind::Notice)
+        .expect("cancel notice");
+    assert_eq!(cancel_notice.text.as_deref(), Some("已取消启动当前回合。"));
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn concurrent_unlocked_session_send_admits_once_and_rejects_second() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut todo = Todo::new("Concurrent unlocked send");
+    todo.group_id = Some(group.id.clone());
+    state.store.save_todo(&todo).await.unwrap();
+
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = launch(
+        &state,
+        json!({"todoId": todo.id, "initialPrompt": "initial task"}),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+
+    let (first, second) = tokio::join!(
+        dispatch(
+            &state,
+            "session.send",
+            Some(json!({"sessionId": session.id, "text": "first follow-up"}))
+        ),
+        dispatch(
+            &state,
+            "session.send",
+            Some(json!({"sessionId": session.id, "text": "second follow-up"}))
+        ),
+    );
+    assert_ne!(first.is_ok(), second.is_ok(), "first={first:?} second={second:?}");
+    let rejected = first.err().or_else(|| second.err()).unwrap();
+    assert!(
+        rejected.message.contains("当前回合还未结束"),
+        "{}",
+        rejected.message
+    );
+
+    wait_for_input(&mut updates, &session.id).await;
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}

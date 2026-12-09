@@ -53,6 +53,7 @@ pub struct RuntimeEvents {
     tx: mpsc::UnboundedSender<RuntimeEvent>,
     activity: Arc<Mutex<Activity>>,
     resume: Option<watch::Sender<Option<Result<(), String>>>>,
+    ready: Option<watch::Sender<Option<Result<(), String>>>>,
 }
 
 impl RuntimeEvents {
@@ -61,6 +62,15 @@ impl RuntimeEvents {
         recovering: bool,
         require_resume: bool,
     ) -> Self {
+        Self::new_with_ready(tx, recovering, require_resume, require_resume)
+    }
+
+    pub fn new_with_ready(
+        tx: mpsc::UnboundedSender<RuntimeEvent>,
+        recovering: bool,
+        require_resume: bool,
+        wait_ready: bool,
+    ) -> Self {
         Self {
             tx,
             activity: Arc::new(Mutex::new(Activity {
@@ -68,6 +78,7 @@ impl RuntimeEvents {
                 ..Activity::default()
             })),
             resume: require_resume.then(|| watch::channel(None).0),
+            ready: wait_ready.then(|| watch::channel(None).0),
         }
     }
 
@@ -75,20 +86,41 @@ impl RuntimeEvents {
         self.resume.is_some()
     }
 
+    pub(crate) fn is_ready(&self) -> bool {
+        if self.retired() {
+            return false;
+        }
+        match self.resume.as_ref().or(self.ready.as_ref()) {
+            Some(tx) => matches!(tx.borrow().as_ref(), Some(Ok(()))),
+            None => true,
+        }
+    }
+
     pub(crate) fn confirm_resume(&self, result: Result<(), String>) -> bool {
-        self.resume.as_ref().is_some_and(|tx| {
-            tx.send_if_modified(|state| {
+        let mut updated = false;
+        if let Some(tx) = &self.resume {
+            updated |= tx.send_if_modified(|state| {
                 if state.is_some() {
                     return false;
                 }
-                *state = Some(result);
+                *state = Some(result.clone());
                 true
-            })
-        })
+            });
+        }
+        if let Some(tx) = &self.ready {
+            updated |= tx.send_if_modified(|state| {
+                if state.is_some() {
+                    return false;
+                }
+                *state = Some(result.clone());
+                true
+            });
+        }
+        updated
     }
 
     pub(crate) async fn wait_for_resume(&self) -> anyhow::Result<()> {
-        if let Some(tx) = &self.resume {
+        if let Some(tx) = self.resume.as_ref().or(self.ready.as_ref()) {
             let mut rx = tx.subscribe();
             let result = rx.wait_for(Option::is_some).await?.clone().unwrap();
             result.map_err(anyhow::Error::msg)?;

@@ -55,7 +55,7 @@ import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, GroupBadge, U
 import { ChoiceSelect } from "./ChoiceControls";
 import { GroupFormModal } from "./GroupsView";
 import { MultiChoicePicker } from "./MultiChoicePicker";
-import { conversationDraftKey, useConversationDraft } from "../lib/conversation-drafts";
+import { conversationDraftKey, setConversationDraft } from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
 import type { MessageTarget } from "./ConversationSearch";
 import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
@@ -311,7 +311,6 @@ export function TodoDetail({
     : activeDraftId && !(activeDraftId === "draft-1" && sortedActiveSessions.length === 0)
       ? conversationDraftKey("todo", `${todo.id}:${activeDraftId}`)
       : conversationDraftKey("todo", todo.id);
-  const { setDraft: updateDraft } = useConversationDraft(composerKey);
   const actions = useConversationActions(displayedSession, displayedSessionId ? eventsBySession[displayedSessionId] : undefined,
     !readOnly, readOnly ? undefined : onForkedConversation);
   const events = actions.visible;
@@ -647,9 +646,9 @@ export function TodoDetail({
       });
       void refresh().catch(() => {});
       return true;
-    } catch {
+    } catch (error) {
       // handled by rpc
-      return false;
+      return { ok: false as const, error: error instanceof Error ? error.message : undefined };
     } finally {
       if (!session) setSending(false);
     }
@@ -765,6 +764,21 @@ export function TodoDetail({
     } finally {
       updatingTodo.current = false;
       setUpdating(false);
+    }
+  }
+
+  async function resumeInterruptedSession(session: Session) {
+    if (!online || actionInFlight || creating || sending || updatingTodo.current) return;
+    setActionInFlight(true);
+    setUpdateError(undefined);
+    try {
+      await rpc("session.resume", { sessionId: session.id });
+      toast(t("已恢复原会话继续执行"), "success");
+      await refresh().catch(() => {});
+    } catch (error) {
+      setUpdateError(error instanceof Error ? t(error.message) : t("恢复原会话失败"));
+    } finally {
+      setActionInFlight(false);
     }
   }
 
@@ -1131,6 +1145,16 @@ export function TodoDetail({
                   <span>{formattedNeedsMeReason || t("需要你处理")}</span>
                 </div>
                 <div className="todo-attention-banner-actions">
+                  {displayedSession && displayedSession.status === "interrupted" && displayedSession.nativeSessionId ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      disabled={!online || detailBusy}
+                      onClick={() => void resumeInterruptedSession(displayedSession)}
+                    >
+                      {t("恢复原会话")}
+                    </button>
+                  ) : null}
                   {displayedSession && canStopConversation(displayedSession) ? (
                     <button
                       type="button"
@@ -1315,6 +1339,16 @@ export function TodoDetail({
                   <span>{formattedNeedsMeReason || t("需要你处理")}</span>
                 </div>
                 <div className="todo-attention-banner-actions">
+                  {activeSession && activeSession.status === "interrupted" && activeSession.nativeSessionId ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      disabled={!online || detailBusy}
+                      onClick={() => void resumeInterruptedSession(activeSession)}
+                    >
+                      {t("恢复原会话")}
+                    </button>
+                  ) : null}
                   {activeSession ? (
                     <button
                       type="button"
@@ -1451,7 +1485,7 @@ export function TodoDetail({
                     className="primary-button"
                     onClick={() => {
                       const prompt = t("先帮我拆一下计划，按步骤列出，不要直接改代码。");
-                      updateDraft((current) => ({ text: [current.text.trimEnd(), prompt].filter(Boolean).join("\n\n") }));
+                      setConversationDraft(composerKey, (current) => ({ text: [current.text.trimEnd(), prompt].filter(Boolean).join("\n\n") }));
                       showCurrentConversation(undefined, true);
                     }}
                   >

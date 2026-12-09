@@ -7,10 +7,11 @@ PROFILE="debug"
 SKIP_BUILD=0
 NO_OPEN=0
 TARGET_DIR=""
+SIGN_IDENTITY="${AGENTA_CODESIGN_IDENTITY:-}"
 
 usage() {
   cat <<'EOF'
-Usage: install-local-app.sh [--release] [--skip-build] [--no-open] [--target <dir>]
+Usage: install-local-app.sh [--release] [--skip-build] [--no-open] [--target <dir>] [--sign <identity>]
 EOF
 }
 
@@ -34,6 +35,14 @@ while [[ "$#" -gt 0 ]]; do
         exit 2
       fi
       TARGET_DIR="$2"
+      shift 2
+      ;;
+    --sign)
+      if [[ "$#" -lt 2 ]]; then
+        echo "ERROR: --sign requires a signing identity" >&2
+        exit 2
+      fi
+      SIGN_IDENTITY="$2"
       shift 2
       ;;
     -h|--help)
@@ -63,6 +72,9 @@ BUILD_OUT="$ROOT/dist-mac/Agenta.app"
 BUILD_ARGS=(--profile "$PROFILE" --out "$BUILD_OUT")
 if [[ "$SKIP_BUILD" -eq 1 ]]; then
   BUILD_ARGS+=(--skip-build)
+fi
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  BUILD_ARGS+=(--sign "$SIGN_IDENTITY")
 fi
 "$ROOT/scripts/build-mac-app.sh" "${BUILD_ARGS[@]}"
 

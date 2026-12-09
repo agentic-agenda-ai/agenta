@@ -793,3 +793,18 @@ test("legacy resume notices are hidden in inline view and legacy restart copy is
   assert.ok(en["已读取 {0} 个文件"]);
   assert.ok(en["Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。"]);
 });
+
+test("autoResume user_message events render as compact notices rather than user chat bubbles", () => {
+  const history = [
+    event(1, "user_message", { text: "Real user prompt" }),
+    event(2, "notice", { text: "Daemon restarted", data: { interruption: "daemonRestart" } }),
+    event(3, "user_message", { text: "internal resume prompt", data: { autoResume: true, reason: "daemonRestart" } }),
+    event(4, "user_message", { text: "manual resume prompt", data: { autoResume: true, reason: "manualResume" } }),
+  ];
+  const timeline = buildTimeline(history, "inline", "waiting_input");
+  assert.equal(timeline.filter((row) => row.kind === "user").length, 1);
+  assert.equal(timeline.filter((row) => row.kind === "user")[0].text, "Real user prompt");
+  const notices = timeline.filter((row) => row.kind === "notice").map((row) => row.text);
+  assert.ok(notices.includes("后台服务重启后已自动恢复原会话继续执行"));
+  assert.ok(notices.includes("已从中断处继续原会话"));
+});

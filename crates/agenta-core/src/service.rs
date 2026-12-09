@@ -429,6 +429,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         event.data = Some(serde_json::json!({
             "turnId": session.turn_id.take(),
             "interruption": "daemonRestart",
+            "wasWaitingApproval": was_waiting_for_approval,
         }));
         event.text = Some(
             "Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。"
@@ -461,6 +462,86 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         recovered += 1;
     }
     Ok(recovered)
+}
+
+/// Return interrupted sessions that were running mid-flight when `agentad`
+/// restarted, have a preserved native thread ID, were not waiting for manual
+/// approval, and are not caught in a repeated crash-restart loop.
+pub async fn auto_resumable_restart_sessions(store: &Store) -> Result<Vec<Session>> {
+    let sessions = store.list_sessions().await?;
+    let mut resumable = Vec::new();
+    for session in sessions {
+        if session.status != SessionStatus::Interrupted
+            || session.runtime == RuntimeKind::Fake
+            || session.pending_approval.is_some()
+            || !session
+                .native_session_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+        {
+            continue;
+        }
+        if let Some(todo_id) = session.todo_id.as_deref() {
+            let Some(todo) = store.get_todo(todo_id).await? else {
+                continue;
+            };
+            if !todo.status.is_open()
+                || todo.status == TodoStatus::Blocked
+                || todo_dependency_block(store, &todo).await?.is_some()
+            {
+                continue;
+            }
+        }
+        let events = store.list_events(&session.id, None).await?;
+        let Some(last) = events.last() else {
+            continue;
+        };
+        let is_restart_notice = last.kind == SessionEventKind::Notice
+            && last
+                .data
+                .as_ref()
+                .and_then(|data| data.get("interruption"))
+                .and_then(|value| value.as_str())
+                == Some("daemonRestart")
+            && last
+                .data
+                .as_ref()
+                .and_then(|data| data.get("wasWaitingApproval"))
+                .and_then(|value| value.as_bool())
+                != Some(true);
+        if !is_restart_notice {
+            continue;
+        }
+        // Prevent infinite auto-resume loops if resuming immediately crashed the daemon again.
+        let mut saw_progress_after_user = false;
+        let mut crashed_on_auto_resume = false;
+        for event in events[..events.len() - 1].iter().rev() {
+            match event.kind {
+                SessionEventKind::AssistantMessage
+                | SessionEventKind::ToolCompleted
+                | SessionEventKind::TurnCompleted => {
+                    saw_progress_after_user = true;
+                }
+                SessionEventKind::UserMessage => {
+                    let is_auto_resume = event
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("autoResume"))
+                        .and_then(|value| value.as_bool())
+                        == Some(true);
+                    if is_auto_resume && !saw_progress_after_user {
+                        crashed_on_auto_resume = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !crashed_on_auto_resume {
+            resumable.push(session);
+        }
+    }
+    Ok(resumable)
 }
 
 pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {

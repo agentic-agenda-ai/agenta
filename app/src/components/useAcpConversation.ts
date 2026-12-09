@@ -51,8 +51,9 @@ export function useAcpConversation(
   const [pending, setPending] = useState(false);
   const catalog = response?.key === key ? response.catalog : undefined;
   const reportedOptions = useMemo(() => {
-    if (!session) return undefined;
-    for (const event of [...(events ?? [])].reverse()) {
+    if (!session || !events?.length) return undefined;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
       if (event.sessionId !== session.id) continue;
       const data = event.data as { composer?: { options?: unknown } } | undefined;
       const options = data?.composer?.options;
@@ -103,8 +104,9 @@ export function useAcpConversation(
     ? explicit.model : catalog?.configuredModelChoiceId || catalog?.modelChoiceId : undefined;
   const selected = session?.acpOptions ?? explicit.options ?? [];
   const reportedPermissionMode = useMemo(() => {
-    if (!session || runtime !== "antigravity") return undefined;
-    for (const event of [...(events ?? [])].reverse()) {
+    if (!session || runtime !== "antigravity" || !events?.length) return undefined;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
       if (event.sessionId !== session.id) continue;
       const data = event.data as { composer?: { permissionMode?: string } } | undefined;
       if (data?.composer?.permissionMode) return data.composer.permissionMode;

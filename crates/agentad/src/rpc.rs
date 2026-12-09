@@ -101,7 +101,6 @@ async fn dispatch_inner(
         | "session.rename"
         | "session.updateSidebar"
         | "session.promoteProject"
-        | "session.send"
         | "session.markRead"
         | "session.interrupt"
         | "session.queueAdd"
@@ -616,7 +615,7 @@ async fn dispatch_inner(
             to_value(Box::pin(conversation_queue::resume(state, &params.session_id)).await?)
         }
         "session.send" => {
-            Box::pin(send_session_locked(state, parse(params)?)).await?;
+            Box::pin(send_session_unlocked(state, parse(params)?)).await?;
             Ok(json!({"ok": true}))
         }
         "session.steer" => {
@@ -701,6 +700,11 @@ async fn dispatch_inner(
         "session.interrupt" => {
             let params: SessionIdParams = parse(params)?;
             interrupt_session_locked(state, &params.session_id, None).await?;
+            Ok(json!({"ok": true}))
+        }
+        "session.resume" => {
+            let params: SessionIdParams = parse(params)?;
+            Box::pin(resume_interrupted_session(state, &params.session_id, false)).await?;
             Ok(json!({"ok": true}))
         }
         "session.approve" => {
@@ -1759,6 +1763,33 @@ pub(crate) async fn interrupt_session_locked(
     expected_anchor: Option<String>,
 ) -> Result<(), RpcError> {
     conversation_queue::pause(state, session_id).await?;
+    if expected_anchor.is_none() {
+        if let Some(mut session) = state.store.get_session(session_id).await.map_err(internal)? {
+            if session.status == SessionStatus::Starting
+                && state
+                    .runtime_manager
+                    .interruptible_turn(session_id)
+                    .await
+                    .is_none()
+            {
+                let _ = state.runtime_manager.stop(session_id).await;
+                crate::conversation_checkpoints::discard(session_id);
+                let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+                event.text = Some("已取消启动当前回合。".to_string());
+                state.store.append_event(&mut event).await.map_err(internal)?;
+                session.status = SessionStatus::Interrupted;
+                session.turn_id = None;
+                session.pending_approval = None;
+                session.event_count += 1;
+                session.last_event_at = Some(event.created_at);
+                session.updated_at = Utc::now().max(event.created_at);
+                state.store.save_session(&session).await.map_err(internal)?;
+                state.broadcast(ServerEvent::SessionUpserted { session });
+                state.broadcast(ServerEvent::SessionEvent { event });
+                return Ok(());
+            }
+        }
+    }
     state
         .runtime_manager
         .interrupt(session_id, expected_anchor)
@@ -1780,30 +1811,57 @@ pub(crate) async fn session_dependency_block(
     Ok(None)
 }
 
-/// Caller holds `session_updates` from admission through the handoff to the runtime.
-pub(crate) async fn send_session_locked(
-    state: &AppState,
-    params: SendMessageParams,
-) -> Result<(), RpcError> {
-    send_session_with_metadata_locked(state, params, None).await
+struct AdmittedSend {
+    session: Session,
+    starting_updated_at: chrono::DateTime<Utc>,
+    text: String,
+    staged: Vec<agenta_runtime::manager::RuntimeAttachment>,
+    reviewer: ApprovalReviewer,
+    event_data: Option<serde_json::Value>,
 }
 
-pub(crate) async fn send_session_with_metadata_locked(
+async fn restore_admitted_session_locked(
+    state: &AppState,
+    admitted_session: &Session,
+    starting_updated_at: chrono::DateTime<Utc>,
+) -> Result<(), RpcError> {
+    let latest = state
+        .store
+        .get_session(&admitted_session.id)
+        .await
+        .map_err(internal)?;
+    if let Some(latest) = latest {
+        let rollback_pending = latest.status == SessionStatus::Starting
+            || (latest.status == SessionStatus::WaitingInput
+                && admitted_session.status != SessionStatus::WaitingInput
+                && latest.turn_id.is_none()
+                && latest.pending_approval.is_none());
+        if !rollback_pending {
+            return Ok(());
+        }
+        let mut restored = admitted_session.clone();
+        restored.event_count = latest.event_count;
+        restored.last_event_at = latest.last_event_at.or(restored.last_event_at);
+        if restored.native_session_id.is_none() {
+            restored.native_session_id = latest.native_session_id;
+        }
+        restored.updated_at = Utc::now().max(starting_updated_at).max(latest.updated_at);
+        state
+            .store
+            .save_session(&restored)
+            .await
+            .map_err(internal)?;
+        state.broadcast(ServerEvent::SessionUpserted { session: restored });
+    }
+    Ok(())
+}
+
+/// Caller must hold `state.session_updates`.
+async fn admit_send_locked(
     state: &AppState,
     params: SendMessageParams,
     event_data: Option<serde_json::Value>,
-) -> Result<(), RpcError> {
-    Box::pin(send_session_with_metadata_locked_inner(
-        state, params, event_data,
-    ))
-    .await
-}
-
-async fn send_session_with_metadata_locked_inner(
-    state: &AppState,
-    params: SendMessageParams,
-    event_data: Option<serde_json::Value>,
-) -> Result<(), RpcError> {
+) -> Result<AdmittedSend, RpcError> {
     let session = state
         .store
         .get_session(&params.session_id)
@@ -1838,46 +1896,292 @@ async fn send_session_with_metadata_locked_inner(
     state.broadcast(ServerEvent::SessionUpserted {
         session: starting.clone(),
     });
-    let sent = async {
+    let setup = async {
         Box::pin(ensure_runtime_started(state, &session)).await?;
-        let (_, reviewer) = tokio::join!(
-            Box::pin(crate::conversation_checkpoints::begin(state, &session)),
-            async {
-                state
-                    .store
-                    .session_approval_reviewer(&session)
-                    .await
-                    .map_err(internal)
-            }
-        );
-        let reviewer = reviewer?;
-        if let Err(error) = state
+        state
             .runtime_manager
-            .send_with_metadata(
-                &session.id,
-                params.text,
-                staged.clone(),
-                session.codex_options.clone(),
-                None,
-                reviewer,
-                event_data,
-            )
+            .reserve_send(&session.id)
             .await
-        {
-            crate::conversation_checkpoints::discard(&session.id);
-            return Err(internal(error));
+            .map_err(internal)?;
+        match state.store.session_approval_reviewer(&session).await {
+            Ok(reviewer) => Ok(reviewer),
+            Err(error) => {
+                state.runtime_manager.reject_send(&session.id).await;
+                Err(internal(error))
+            }
         }
-        Ok(())
     }
     .await;
-    if sent.is_err() {
-        let mut restored = session.clone();
-        restored.updated_at = Utc::now().max(starting.updated_at);
-        state.store.save_session(&restored).await.map_err(internal)?;
-        state.broadcast(ServerEvent::SessionUpserted { session: restored });
-        attachments::remove_turn(&staged).await;
+    match setup {
+        Ok(reviewer) => Ok(AdmittedSend {
+            session,
+            starting_updated_at: starting.updated_at,
+            text: params.text,
+            staged,
+            reviewer,
+            event_data,
+        }),
+        Err(error) => {
+            restore_admitted_session_locked(state, &session, starting.updated_at).await?;
+            attachments::remove_turn(&staged).await;
+            Err(error)
+        }
     }
-    sent
+}
+
+async fn deliver_admitted_send_unlocked(
+    state: &AppState,
+    admitted: AdmittedSend,
+) -> Result<(), RpcError> {
+    let (ready, _) = tokio::join!(
+        state.runtime_manager.wait_ready(&admitted.session.id),
+        Box::pin(crate::conversation_checkpoints::begin(
+            state,
+            &admitted.session
+        )),
+    );
+    let result = match ready {
+        Ok(()) => state
+            .runtime_manager
+            .send_reserved_with_metadata(
+                &admitted.session.id,
+                admitted.text,
+                admitted.staged.clone(),
+                admitted.session.codex_options.clone(),
+                None,
+                admitted.reviewer,
+                admitted.event_data,
+            )
+            .await
+            .map_err(internal),
+        Err(error) => Err(internal(error)),
+    };
+    if result.is_err() {
+        crate::conversation_checkpoints::discard(&admitted.session.id);
+        {
+            let _update = state.session_updates.lock().await;
+            restore_admitted_session_locked(
+                state,
+                &admitted.session,
+                admitted.starting_updated_at,
+            )
+            .await?;
+        }
+        attachments::remove_turn(&admitted.staged).await;
+    }
+    result
+}
+
+pub(crate) async fn send_session_unlocked(
+    state: &AppState,
+    params: SendMessageParams,
+) -> Result<(), RpcError> {
+    send_session_with_metadata_unlocked(state, params, None).await
+}
+
+pub(crate) async fn send_session_with_metadata_unlocked(
+    state: &AppState,
+    params: SendMessageParams,
+    event_data: Option<serde_json::Value>,
+) -> Result<(), RpcError> {
+    let admitted = {
+        let _update = state.session_updates.lock().await;
+        Box::pin(admit_send_locked(state, params, event_data)).await?
+    };
+    Box::pin(deliver_admitted_send_unlocked(state, admitted)).await
+}
+
+/// Caller holds `session_updates` from admission through the handoff to the runtime.
+pub(crate) async fn send_session_locked(
+    state: &AppState,
+    params: SendMessageParams,
+) -> Result<(), RpcError> {
+    send_session_with_metadata_locked(state, params, None).await
+}
+
+pub(crate) async fn send_session_with_metadata_locked(
+    state: &AppState,
+    params: SendMessageParams,
+    event_data: Option<serde_json::Value>,
+) -> Result<(), RpcError> {
+    Box::pin(send_session_with_metadata_locked_inner(
+        state, params, event_data,
+    ))
+    .await
+}
+
+async fn send_session_with_metadata_locked_inner(
+    state: &AppState,
+    params: SendMessageParams,
+    event_data: Option<serde_json::Value>,
+) -> Result<(), RpcError> {
+    let admitted = Box::pin(admit_send_locked(state, params, event_data)).await?;
+    Box::pin(crate::conversation_checkpoints::begin(
+        state,
+        &admitted.session,
+    ))
+    .await;
+    let result = state
+        .runtime_manager
+        .send_reserved_with_metadata(
+            &admitted.session.id,
+            admitted.text,
+            admitted.staged.clone(),
+            admitted.session.codex_options.clone(),
+            None,
+            admitted.reviewer,
+            admitted.event_data,
+        )
+        .await
+        .map_err(internal);
+    if result.is_err() {
+        crate::conversation_checkpoints::discard(&admitted.session.id);
+        restore_admitted_session_locked(state, &admitted.session, admitted.starting_updated_at)
+            .await?;
+        attachments::remove_turn(&admitted.staged).await;
+    }
+    result
+}
+
+async fn admit_resume_locked(
+    state: &AppState,
+    session_id: &str,
+    automatic: bool,
+) -> Result<AdmittedSend, RpcError> {
+    let session = state
+        .store
+        .get_session(session_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("会话不存在"))?;
+    if session.status == SessionStatus::Archived {
+        return Err(conflict("会话已归档"));
+    }
+    if session.pending_approval.is_some() || session.status == SessionStatus::WaitingApproval {
+        return Err(conflict("会话正在等待审批"));
+    }
+    let allowed_status = if automatic {
+        session.status == SessionStatus::Interrupted
+    } else {
+        matches!(
+            session.status,
+            SessionStatus::Interrupted | SessionStatus::Failed
+        )
+    };
+    if !allowed_status {
+        return Err(conflict("当前会话不在可恢复的中断状态"));
+    }
+    if state.runtime_manager.is_running(&session.id).await {
+        return Err(conflict("会话已在运行"));
+    }
+    if session.runtime != RuntimeKind::Fake
+        && !session
+            .native_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        return Err(conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"));
+    }
+    if let Some(reason) = session_dependency_block(state, &session).await? {
+        return Err(conflict(reason));
+    }
+    conversation_queue::ensure_no_delivery(state, &session.id).await?;
+
+    let reason = if automatic {
+        "daemonRestart"
+    } else {
+        "manualResume"
+    };
+    Box::pin(admit_send_locked(
+        state,
+        SendMessageParams {
+            session_id: session.id.clone(),
+            text: "Agenta 后台服务重启或连接中断导致上一轮执行未完成。请直接基于当前上下文继续未完成的任务，不要重复已完成的工作。".to_string(),
+            attachments: None,
+        },
+        Some(json!({ "autoResume": true, "reason": reason })),
+    ))
+    .await
+}
+
+pub(crate) async fn resume_interrupted_session(
+    state: &AppState,
+    session_id: &str,
+    automatic: bool,
+) -> Result<(), RpcError> {
+    let admitted = {
+        let _update = state.session_updates.lock().await;
+        match Box::pin(admit_resume_locked(state, session_id, automatic)).await {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                if automatic {
+                    append_auto_resume_notice_locked(state, session_id, &error.message).await;
+                }
+                return Err(error);
+            }
+        }
+    };
+    let result = Box::pin(deliver_admitted_send_unlocked(state, admitted)).await;
+    if let Err(error) = &result {
+        if automatic {
+            let _update = state.session_updates.lock().await;
+            append_auto_resume_notice_locked(state, session_id, &error.message).await;
+        }
+    }
+    result
+}
+
+async fn append_auto_resume_notice_locked(state: &AppState, session_id: &str, message: &str) {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Notice);
+    event.text = Some(format!(
+        "后台服务重启后自动恢复原会话未成功（{}），原上下文已保留，可点击「恢复原会话」或直接发消息重试。",
+        message
+    ));
+    if state.store.append_event(&mut event).await.is_ok() {
+        if let Ok(Some(mut latest)) = state.store.get_session(session_id).await {
+            latest.event_count += 1;
+            latest.last_event_at = Some(event.created_at);
+            latest.updated_at = Utc::now().max(event.created_at);
+            let _ = state.store.save_session(&latest).await;
+            state.broadcast(ServerEvent::SessionUpserted { session: latest });
+        }
+        state.broadcast(ServerEvent::SessionEvent { event });
+    }
+}
+
+pub(crate) async fn auto_resume_restarted_sessions(state: AppState) {
+    if std::env::var("AGENTA_DISABLE_AUTO_RESUME").ok().as_deref() == Some("1") {
+        return;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    let Ok(sessions) = service::auto_resumable_restart_sessions(&state.store).await else {
+        return;
+    };
+    for session in sessions {
+        if crate::space_worker::is_shared_session(&session.id) {
+            continue;
+        }
+        let should_resume = {
+            let _update = state.session_updates.lock().await;
+            matches!(
+                state.store.get_session(&session.id).await,
+                Ok(Some(latest))
+                    if latest.status == SessionStatus::Interrupted
+                        && !state.runtime_manager.is_running(&latest.id).await
+            )
+        };
+        if should_resume {
+            if let Err(error) =
+                Box::pin(resume_interrupted_session(&state, &session.id, true)).await
+            {
+                tracing::warn!(
+                    session_id = %session.id,
+                    error = %error.message,
+                    "failed to auto-resume interrupted session after restart"
+                );
+            }
+        }
+    }
 }
 
 pub(crate) async fn validate_codex_options(
@@ -2661,8 +2965,12 @@ pub(crate) async fn ensure_runtime_started_with_resume(
                 runtime_env,
             },
             require_original
-                || (session.status == SessionStatus::WaitingInput
-                    && session.runtime != RuntimeKind::Fake
+                || (matches!(
+                    session.status,
+                    SessionStatus::WaitingInput
+                        | SessionStatus::Interrupted
+                        | SessionStatus::Failed
+                ) && session.runtime != RuntimeKind::Fake
                     && has_native_session),
         )
         .await

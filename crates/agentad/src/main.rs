@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
     fs2::FileExt::try_lock_exclusive(&home_lock).context("此 Agenta 数据目录已有守护进程在运行")?;
     let state = AppState::new(listener.local_addr()?.port()).await?;
     scheduler::recover(&state).await?;
+    tokio::spawn(crate::rpc::auto_resume_restarted_sessions(state.clone()));
     if let Err(error) = space_worker::recover(&state) {
         tracing::warn!(%error, "could not recover space worker connections");
     }
