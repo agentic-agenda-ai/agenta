@@ -474,21 +474,24 @@ fn describe(delegation: &Value) -> String {
     if let Some(summary) = delegation
         .pointer("/todo/progressReport/summary")
         .and_then(Value::as_str)
-        .filter(|summary| !summary.trim().is_empty())
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
     {
         text.push_str(&format!("\n  进展说明：{summary}"));
     }
     if let Some(branch) = delegation
         .get("branch")
         .and_then(Value::as_str)
-        .filter(|branch| !branch.trim().is_empty())
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
     {
         text.push_str(&format!("\n  分支：{branch}"));
     }
     if let Some(worktree) = delegation
         .get("worktreePath")
         .and_then(Value::as_str)
-        .filter(|path| !path.trim().is_empty())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
     {
         text.push_str(&format!("\n  工作树：{worktree}"));
     }
@@ -834,16 +837,22 @@ mod tests {
                 "title": "Review",
                 "status": "in_progress",
                 "progress": 40,
-                "progressReport": {"percent": 40, "summary": "已复现，定位到前缀缓存"},
+                "progressReport": {"percent": 40, "summary": "  已复现，定位到前缀缓存  "},
             },
             "agentName": "小查",
-            "branch": "agenta/check-rate",
-            "worktreePath": "/tmp/agenta/worktrees/check-rate",
+            "branch": "  agenta/check-rate  ",
+            "worktreePath": "  /tmp/agenta/worktrees/check-rate  ",
         });
         let summary = describe(&delegation);
-        assert!(summary.contains("进展说明：已复现，定位到前缀缓存"));
-        assert!(summary.contains("分支：agenta/check-rate"));
-        assert!(summary.contains("工作树：/tmp/agenta/worktrees/check-rate"));
+        assert!(summary
+            .lines()
+            .any(|line| line == "  进展说明：已复现，定位到前缀缓存"));
+        assert!(summary
+            .lines()
+            .any(|line| line == "  分支：agenta/check-rate"));
+        assert!(summary
+            .lines()
+            .any(|line| line == "  工作树：/tmp/agenta/worktrees/check-rate"));
 
         delegation["todo"]["progressReport"]["summary"] = json!("   ");
         delegation["branch"] = json!("");
