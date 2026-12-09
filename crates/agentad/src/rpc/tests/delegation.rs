@@ -72,6 +72,10 @@ async fn lead_delegates_checks_and_accepts_a_member_task() {
     assert_eq!(delegated["todo"]["assigneeAgentId"], helper.id);
     assert_eq!(delegated["todo"]["status"], "in_progress");
     assert!(delegated["sessionId"].as_str().is_some());
+    assert!(delegated["worktreePath"]
+        .as_str()
+        .is_some_and(|path| !path.is_empty()));
+    assert!(delegated["branch"].is_null());
 
     let list = dispatch(
         &state,
@@ -83,6 +87,8 @@ async fn lead_delegates_checks_and_accepts_a_member_task() {
     let list = list.as_array().unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["todo"]["id"], child_id);
+    assert_eq!(list[0]["worktreePath"], delegated["worktreePath"]);
+    assert_eq!(list[0]["branch"], delegated["branch"]);
 
     let one = dispatch(
         &state,
@@ -135,6 +141,88 @@ async fn lead_delegates_checks_and_accepts_a_member_task() {
         .iter()
         .any(|memory| memory.content == "验收「查命中率为什么掉到 92%」：命中率回到 96.8%，确认是前缀里带了时间戳"));
 
+    drop(consumer);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn delegated_session_exposes_its_branch_and_worktree() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (mut group, lead) = team(&state, "Lead", Vec::new()).await;
+    let (workspace, _) = init_test_git_workspace(&state, "repo-delegation").await;
+    group.allowed_workspace_ids = vec![workspace.id.clone()];
+    state.store.save_group(&group).await.unwrap();
+    let helper = member(&state, &group, "小查").await;
+    let parent = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "排查缓存命中率".into(),
+            group_id: Some(group.id.clone()),
+            assignee_agent_id: Some(lead.agent_id.clone()),
+            workspace_ids: Some(vec![workspace.id.clone()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let session = launch(
+        &state,
+        json!({
+            "todoId": parent.id,
+            "agentId": lead.agent_id,
+            "groupId": group.id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let delegated = dispatch(
+        &state,
+        "delegation.create",
+        Some(json!({
+            "sessionId": session.id,
+            "agent": "小查",
+            "title": "查命中率为什么掉到 92%",
+            "prompt": "对比基线，找出前缀失效的原因。",
+        })),
+    )
+    .await
+    .unwrap();
+    let child_session_id = delegated["sessionId"].as_str().unwrap();
+    let child_session = state
+        .store
+        .get_session(child_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delegated["branch"], json!(child_session.branch));
+    assert_eq!(
+        delegated["worktreePath"],
+        json!(child_session.worktree_path)
+    );
+    assert!(delegated["branch"]
+        .as_str()
+        .is_some_and(|branch| branch.starts_with("agenta/")));
+    assert!(delegated["worktreePath"]
+        .as_str()
+        .is_some_and(|path| path.contains("repo-delegation")));
+
+    let list = dispatch(
+        &state,
+        "delegation.list",
+        Some(json!({"sessionId": session.id})),
+    )
+    .await
+    .unwrap();
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["todo"]["id"], delegated["todo"]["id"]);
+    assert_eq!(list[0]["branch"], delegated["branch"]);
+    assert_eq!(list[0]["worktreePath"], delegated["worktreePath"]);
+
+    assert_eq!(helper.id, delegated["todo"]["assigneeAgentId"]);
     drop(consumer);
     cleanup(state).await;
 }

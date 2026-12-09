@@ -471,6 +471,27 @@ fn describe(delegation: &Value) -> String {
     if let Some(pending) = delegation.get("pendingApproval").and_then(Value::as_str) {
         text.push_str(&format!("\n  等待批准：{pending}"));
     }
+    if let Some(summary) = delegation
+        .pointer("/todo/progressReport/summary")
+        .and_then(Value::as_str)
+        .filter(|summary| !summary.trim().is_empty())
+    {
+        text.push_str(&format!("\n  进展说明：{summary}"));
+    }
+    if let Some(branch) = delegation
+        .get("branch")
+        .and_then(Value::as_str)
+        .filter(|branch| !branch.trim().is_empty())
+    {
+        text.push_str(&format!("\n  分支：{branch}"));
+    }
+    if let Some(worktree) = delegation
+        .get("worktreePath")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+    {
+        text.push_str(&format!("\n  工作树：{worktree}"));
+    }
     text
 }
 
@@ -803,6 +824,34 @@ mod tests {
         let summary = describe(&delegation);
         assert!(summary.contains("[已完成 100%]"));
         assert!(summary.contains("会话：waiting_input · ID: dsh-session"));
+    }
+
+    #[test]
+    fn delegation_summary_shows_progress_branch_and_worktree_only_when_present() {
+        let mut delegation = json!({
+            "todo": {
+                "id": "child-id",
+                "title": "Review",
+                "status": "in_progress",
+                "progress": 40,
+                "progressReport": {"percent": 40, "summary": "已复现，定位到前缀缓存"},
+            },
+            "agentName": "小查",
+            "branch": "agenta/check-rate",
+            "worktreePath": "/tmp/agenta/worktrees/check-rate",
+        });
+        let summary = describe(&delegation);
+        assert!(summary.contains("进展说明：已复现，定位到前缀缓存"));
+        assert!(summary.contains("分支：agenta/check-rate"));
+        assert!(summary.contains("工作树：/tmp/agenta/worktrees/check-rate"));
+
+        delegation["todo"]["progressReport"]["summary"] = json!("   ");
+        delegation["branch"] = json!("");
+        delegation["worktreePath"] = Value::Null;
+        let summary = describe(&delegation);
+        assert!(!summary.contains("进展说明："));
+        assert!(!summary.contains("分支："));
+        assert!(!summary.contains("工作树："));
     }
 
     #[test]

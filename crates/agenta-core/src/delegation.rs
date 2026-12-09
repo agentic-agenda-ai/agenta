@@ -54,6 +54,8 @@ pub async fn summaries(store: &Store, parent_id: &str) -> Result<Vec<Delegation>
             session_status: session.map(|session| session.status),
             last_message,
             pending_approval,
+            branch: session.and_then(|session| session.branch.clone()),
+            worktree_path: session.and_then(|session| session.worktree_path.clone()),
             todo,
         });
     }
@@ -179,8 +181,8 @@ mod tests {
             group_id: None,
             membership_id: None,
             workspace_id: None,
-            worktree_path: None,
-            branch: None,
+            worktree_path: Some("/tmp/agenta/worktrees/check-rate".into()),
+            branch: Some("agenta/check-rate".into()),
             base_branch: None,
             runtime: RuntimeKind::Fake,
             model: "fake-smart".into(),
@@ -212,15 +214,28 @@ mod tests {
             store.append_event(&mut event).await.unwrap();
         }
 
-        let summaries = summaries(&store, &parent.id).await.unwrap();
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].agent_name, "小查");
-        assert_eq!(summaries[0].session_id.as_deref(), Some(session.id.as_str()));
+        let summary = summaries(&store, &parent.id).await.unwrap();
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].agent_name, "小查");
+        assert_eq!(summary[0].session_id.as_deref(), Some(session.id.as_str()));
         assert_eq!(
-            summaries[0].last_message.as_deref(),
+            summary[0].last_message.as_deref(),
             Some("命中率 92%，前缀带了时间戳")
         );
-        assert!(summaries[0].pending_approval.is_none());
+        assert_eq!(summary[0].branch.as_deref(), Some("agenta/check-rate"));
+        assert_eq!(
+            summary[0].worktree_path.as_deref(),
+            Some("/tmp/agenta/worktrees/check-rate")
+        );
+        assert!(summary[0].pending_approval.is_none());
+
+        let mut cleared = session.clone();
+        cleared.branch = None;
+        cleared.worktree_path = None;
+        store.save_session(&cleared).await.unwrap();
+        let cleared_summaries = summaries(&store, &parent.id).await.unwrap();
+        assert!(cleared_summaries[0].branch.is_none());
+        assert!(cleared_summaries[0].worktree_path.is_none());
     }
 
     #[tokio::test]

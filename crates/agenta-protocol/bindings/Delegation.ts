@@ -14,4 +14,12 @@ lastMessage?: string | null,
 /**
  * A write the member is waiting on the person to approve.
  */
-pendingApproval?: string | null, };
+pendingApproval?: string | null, 
+/**
+ * The git branch the member's session works on, when it has one.
+ */
+branch?: string | null, 
+/**
+ * The worktree or working directory the member's session runs in.
+ */
+worktreePath?: string | null, };

@@ -1575,6 +1575,14 @@ pub struct Delegation {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub pending_approval: Option<String>,
+    /// The git branch the member's session works on, when it has one.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub branch: Option<String>,
+    /// The worktree or working directory the member's session runs in.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub worktree_path: Option<String>,
 }
 
 /// Where an outbound message is going. The destination decides which

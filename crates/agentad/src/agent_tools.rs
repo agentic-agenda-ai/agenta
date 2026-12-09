@@ -961,6 +961,8 @@ pub(crate) async fn delegate(
         session_status: Some(session.status),
         last_message: None,
         pending_approval: None,
+        branch: session.branch,
+        worktree_path: session.worktree_path,
         todo: child,
     })
 }
