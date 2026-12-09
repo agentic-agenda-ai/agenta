@@ -484,6 +484,70 @@ async fn persisted_turn_end_on(
     Ok(end)
 }
 
+async fn starting_codex_turn_on(
+    conn: &mut SqliteConnection,
+    session: &Session,
+) -> Result<Option<String>> {
+    if let Some(native_id) = session.native_session_id.as_deref() {
+        // Codex emits the native turn start before the Running snapshot is persisted.
+        let turn = sqlx::query_scalar(
+            "SELECT json_extract(data, '$.data.turn.id') FROM session_events
+             WHERE session_id = ?1 AND seq = (SELECT MAX(seq) FROM session_events
+               WHERE session_id = ?1 AND (
+                 json_extract(data, '$.kind') IN ('turn_started', 'turn_completed', 'user_message')
+                 OR json_extract(data, '$.data.interruption') = 'daemonRestart'
+                 OR json_extract(data, '$.data.restartRecovery.phase') IS NOT NULL
+               ))
+               AND json_extract(data, '$.kind') = 'turn_started'
+               AND json_extract(data, '$.data.threadId') = ?2
+               AND json_type(data, '$.data.turn.id') = 'text'",
+        )
+        .bind(&session.id)
+        .bind(native_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if turn.is_some() {
+            return Ok(turn);
+        }
+    }
+    continuing_restart_turn_on(conn, &session.id).await
+}
+
+async fn continuing_restart_turn_on(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+) -> Result<Option<String>> {
+    // Admission records the attempt and Starting together, before it has a new turn ID.
+    Ok(sqlx::query_scalar(
+        "SELECT json_extract(restart.data, '$.data.turnId')
+         FROM session_events AS attempt JOIN session_events AS restart
+           ON restart.session_id = attempt.session_id
+           AND restart.seq = json_extract(attempt.data, '$.data.restartRecovery.restartSeq')
+         WHERE attempt.session_id = ? AND restart.seq < attempt.seq
+           AND json_extract(attempt.data, '$.kind') = 'notice'
+           AND json_extract(attempt.data, '$.data.restartRecovery.phase') = 'continuing'
+           AND json_extract(restart.data, '$.kind') = 'notice'
+           AND json_extract(restart.data, '$.data.interruption') = 'daemonRestart'
+           AND COALESCE(json_extract(restart.data, '$.data.wasWaitingApproval'), 0) = 0
+           AND COALESCE(json_extract(restart.data, '$.data.previousTurnOutcome'), 'unknown') = 'unknown'
+           AND json_type(restart.data, '$.data.turnId') = 'text'
+           AND trim(json_extract(restart.data, '$.data.turnId')) <> ''
+           AND NOT EXISTS (SELECT 1 FROM session_events AS later
+               WHERE later.session_id = attempt.session_id AND later.seq > attempt.seq AND (
+                   json_extract(later.data, '$.kind') IN ('user_message', 'turn_started', 'turn_completed')
+                   OR (json_extract(later.data, '$.kind') = 'status'
+                       AND json_extract(later.data, '$.data.turnId') IS NOT NULL)
+                   OR json_extract(later.data, '$.data.interruption') = 'daemonRestart'
+                   OR json_extract(later.data, '$.data.restartRecovery.phase') IS NOT NULL
+                   OR json_extract(later.data, '$.data.reason') = 'manualResume'
+               ))
+         ORDER BY attempt.seq DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// Reconcile snapshots left mid-flight and keep the original provider context.
 pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
     let sessions = store.list_sessions().await?;
@@ -493,7 +557,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             session.status,
             SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
         );
-        let turn_id = if active {
+        let mut turn_id = if active {
             session.turn_id.take()
         } else {
             if session.status != SessionStatus::WaitingInput
@@ -508,8 +572,15 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             turn_id
         };
         let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let was_waiting_for_approval = session.status == SessionStatus::WaitingApproval;
         let lost_approval = session.pending_approval.take();
+        let was_waiting_for_approval =
+            session.status == SessionStatus::WaitingApproval || lost_approval.is_some();
+        if session.runtime == RuntimeKind::Codex
+            && session.status == SessionStatus::Starting
+            && turn_id.is_none()
+        {
+            turn_id = starting_codex_turn_on(&mut tx, &session).await?;
+        }
         let end = persisted_turn_end_on(&mut tx, &session.id, turn_id.as_deref()).await?;
         let (outcome, status) = match end
             .as_ref()
@@ -606,6 +677,78 @@ pub async fn restart_candidate_seq(store: &Store, session: &Session) -> Result<O
     .fetch_optional(store.pool())
     .await?;
     Ok(seq)
+}
+
+/// Check whether the validated restart candidate can start a new native Codex turn.
+pub async fn restart_can_auto_continue(
+    store: &Store,
+    session: &Session,
+    restart_seq: i64,
+) -> Result<bool> {
+    if session.runtime != RuntimeKind::Codex || session.pending_approval.is_some() {
+        return Ok(false);
+    }
+    let restart = store.get_session_event(&session.id, restart_seq).await?;
+    let Some(turn_id) = restart
+        .as_ref()
+        .and_then(|event| event.data.as_ref())
+        .and_then(|data| data["turnId"].as_str())
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Ok(false);
+    };
+
+    // Approval events may lack a turn ID. Scope them to the current turn before pairing resolutions.
+    let eligible = sqlx::query_scalar(
+        "WITH events AS (
+            SELECT seq, json_extract(data, '$.kind') AS kind,
+                   COALESCE(json_extract(data, '$.data.turn.id'), json_extract(data, '$.data.turnId')) AS turn_id,
+                   CAST(COALESCE(json_extract(data, '$.data.requestId'), json_extract(data, '$.data.approvalId'),
+                                 json_extract(data, '$.data.id')) AS TEXT) AS request_id,
+                   json_extract(data, '$.data.interruptRequested') AS stopping,
+                   json_extract(data, '$.data.stopRequested') AS stop_requested,
+                   COALESCE(json_extract(data, '$.data.autoResume'), 0) AS auto_resume,
+                   COALESCE(json_extract(data, '$.data.superseded'), 0) AS superseded,
+                   json_extract(data, '$.data.restartRecovery.phase') AS phase
+            FROM session_events WHERE session_id = ?1 AND seq < ?2 AND (
+                kind IN ('turn_started', 'turn_completed', 'user_message', 'approval_requested',
+                         'approval_resolved', 'question_requested', 'question_resolved')
+                OR stopping IS NOT NULL OR (kind = 'notice' AND (phase = 'continuing' OR stop_requested = 1))
+            )
+        ), turn_events AS (
+            SELECT * FROM events WHERE turn_id = ?3 OR seq > COALESCE(
+                (SELECT MAX(seq) FROM events WHERE kind = 'turn_started' AND turn_id = ?3),
+                (SELECT MAX(seq) FROM events WHERE kind = 'turn_completed' AND turn_id <> ?3), 0
+            )
+        )
+        SELECT NOT EXISTS (SELECT 1 FROM pending_actions WHERE session_id = ?1 AND status = 'pending')
+            AND NOT EXISTS (SELECT 1 FROM turn_events WHERE
+                  (kind = 'turn_completed' AND (turn_id = ?3 OR turn_id IS NULL))
+                  OR (kind = 'turn_started' AND turn_id <> ?3)
+                  OR (kind = 'notice' AND turn_id = ?3 AND stop_requested = 1))
+            AND COALESCE((SELECT stopping FROM turn_events WHERE stopping IS NOT NULL
+                  AND (turn_id = ?3 OR turn_id IS NULL) ORDER BY seq DESC LIMIT 1), 0) = 0
+            AND NOT EXISTS (SELECT 1 FROM turn_events AS request
+                  WHERE request.kind IN ('approval_requested', 'question_requested')
+                    AND (request.turn_id = ?3 OR request.turn_id IS NULL)
+                    AND NOT EXISTS (SELECT 1 FROM turn_events AS resolution
+                        WHERE resolution.seq > request.seq
+                          AND (resolution.turn_id = ?3 OR resolution.turn_id IS NULL)
+                          AND ((request.kind = 'approval_requested' AND resolution.kind = 'approval_resolved'
+                                   AND (resolution.request_id = request.request_id OR resolution.request_id IS NULL))
+                               OR (request.kind = 'question_requested' AND resolution.kind = 'question_resolved'
+                                   AND resolution.request_id = request.request_id))))
+            AND (SELECT COUNT(*) FROM events WHERE kind = 'notice' AND phase = 'continuing'
+                  AND seq > COALESCE((SELECT MAX(seq) FROM events
+                      WHERE (kind = 'user_message' AND auto_resume = 0)
+                         OR (kind = 'turn_completed' AND superseded = 0)), 0)) < 3",
+    )
+    .bind(&session.id)
+    .bind(restart_seq)
+    .bind(turn_id)
+    .fetch_one(store.pool())
+    .await?;
+    Ok(eligible)
 }
 
 pub async fn auto_resumable_restart_sessions(store: &Store) -> Result<Vec<(Session, i64)>> {
@@ -1251,6 +1394,7 @@ mod tests {
     use super::*;
     use crate::Store;
     use agenta_protocol::{Effort, RuntimeKind};
+    use serde_json::{json, Value};
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("agenta-{label}-{}", new_id()))
@@ -1551,6 +1695,358 @@ mod tests {
         let candidates = auto_resumable_restart_sessions(&store).await.unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].0.id, "different");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    async fn save_running_codex(store: &Store, id: &str) -> Session {
+        let mut session = recovery_session(id, "", SessionStatus::Running);
+        session.todo_id = None;
+        session.turn_id = Some("active-turn".into());
+        store.save_session(&session).await.unwrap();
+        append_recovery_event(
+            store,
+            id,
+            SessionEventKind::TurnStarted,
+            json!({"turn": {"id": "active-turn"}}),
+        )
+        .await;
+        session
+    }
+
+    async fn append_recovery_event(store: &Store, id: &str, kind: SessionEventKind, data: Value) {
+        let mut event = SessionEvent::new(id, 0, kind).data(data);
+        store.append_event(&mut event).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_continuation_respects_the_exact_turn_and_user_stop() {
+        use SessionEventKind::{Error, Notice, TurnCompleted, TurnStarted};
+
+        let dir = temp_dir("restart-continue-turn");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let cases = [
+            ("unfinished", vec![], true),
+            (
+                "settled",
+                vec![(TurnCompleted, json!({"turnId": "active-turn"}))],
+                false,
+            ),
+            (
+                "previous-turn-settled",
+                vec![(TurnCompleted, json!({"turnId": "older"}))],
+                true,
+            ),
+            (
+                "new-turn-started",
+                vec![(TurnStarted, json!({"turnId": "newer"}))],
+                false,
+            ),
+            (
+                "stop-requested",
+                vec![(
+                    Notice,
+                    json!({"turnId": "active-turn", "interruptRequested": true}),
+                )],
+                false,
+            ),
+            (
+                "previous-turn-stop",
+                vec![(Notice, json!({"turnId": "older", "stopRequested": true}))],
+                true,
+            ),
+            (
+                "provider-rejected-stop",
+                vec![
+                    (
+                        Notice,
+                        json!({"turnId": "active-turn", "interruptRequested": true}),
+                    ),
+                    (
+                        Error,
+                        json!({"turnId": "active-turn", "interruptRequested": false}),
+                    ),
+                ],
+                true,
+            ),
+            (
+                "explicit-stop-outlives-provider-rejection",
+                vec![
+                    (
+                        Notice,
+                        json!({"turnId": "active-turn", "stopRequested": true}),
+                    ),
+                    (
+                        Error,
+                        json!({"turnId": "active-turn", "interruptRequested": false}),
+                    ),
+                ],
+                false,
+            ),
+        ];
+        for (id, events, expected) in cases {
+            save_running_codex(&store, id).await;
+            for (kind, data) in events {
+                append_recovery_event(&store, id, kind, data).await;
+            }
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let session = store.get_session(id).await.unwrap().unwrap();
+            if id == "settled" {
+                assert!(restart_candidate_seq(&store, &session)
+                    .await
+                    .unwrap()
+                    .is_none());
+                continue;
+            }
+            let seq = restart_candidate_seq(&store, &session)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                restart_can_auto_continue(&store, &session, seq)
+                    .await
+                    .unwrap(),
+                expected,
+                "{id}"
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn restart_continuation_waits_for_unresolved_interactions() {
+        use SessionEventKind::{
+            ApprovalRequested, ApprovalResolved, QuestionRequested, QuestionResolved,
+        };
+
+        let dir = temp_dir("restart-continue-interactions");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let question =
+            json!({"turnId": "active-turn", "requestId": "q", "questions": [{"secret": true}]});
+        let approval = json!({"id": "a"});
+        let cases = [
+            ("secret", vec![(QuestionRequested, question.clone())], false),
+            (
+                "unrelated-answer",
+                vec![
+                    (QuestionRequested, question.clone()),
+                    (QuestionResolved, json!({"requestId": "other"})),
+                ],
+                false,
+            ),
+            (
+                "answered",
+                vec![
+                    (QuestionRequested, question),
+                    (
+                        QuestionResolved,
+                        json!({"requestId": "q", "outcome": "answered"}),
+                    ),
+                ],
+                true,
+            ),
+            (
+                "approval",
+                vec![(ApprovalRequested, approval.clone())],
+                false,
+            ),
+            (
+                "approved",
+                vec![
+                    (ApprovalRequested, approval),
+                    (ApprovalResolved, json!({"approvalId": "a"})),
+                ],
+                true,
+            ),
+            ("app-ask-user", vec![], false),
+        ];
+        for (id, events, expected) in cases {
+            let mut session = save_running_codex(&store, id).await;
+            for (kind, data) in events {
+                append_recovery_event(&store, id, kind, data).await;
+            }
+            if id == "app-ask-user" {
+                let todo = Todo::new("Choose an option");
+                store.save_todo(&todo).await.unwrap();
+                session.todo_id = Some(todo.id.clone());
+                store.save_session(&session).await.unwrap();
+                crate::actions::request(
+                    &store,
+                    id,
+                    Some(&todo.id),
+                    "Ask user",
+                    "Which option should I use?",
+                    &agenta_protocol::ApprovalAction::AskUser,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let session = store.get_session(id).await.unwrap().unwrap();
+            let seq = restart_candidate_seq(&store, &session)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                restart_can_auto_continue(&store, &session, seq)
+                    .await
+                    .unwrap(),
+                expected,
+                "{id}"
+            );
+        }
+
+        let mut session = save_running_codex(&store, "snapshot-approval").await;
+        session.pending_approval = Some(agenta_protocol::ApprovalRequest {
+            id: "approval".into(),
+            session_id: session.id.clone(),
+            kind: agenta_protocol::ApprovalKind::Command,
+            title: "Approve command".into(),
+            detail: String::new(),
+            command: None,
+            cwd: None,
+            options: Vec::new(),
+            created_at: Utc::now(),
+        });
+        store.save_session(&session).await.unwrap();
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+        let session = store.get_session(&session.id).await.unwrap().unwrap();
+        assert!(session.pending_approval.is_none());
+        assert!(restart_candidate_seq(&store, &session)
+            .await
+            .unwrap()
+            .is_none());
+        let events = store.list_events(&session.id, None).await.unwrap();
+        assert_eq!(
+            events.last().unwrap().data.as_ref().unwrap()["wasWaitingApproval"],
+            true
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    async fn start_test_continuation(store: &Store, session: &mut Session, restart_seq: i64) {
+        session.status = SessionStatus::Starting;
+        session.turn_id = None;
+        let mut attempt = SessionEvent::new(&session.id, 0, SessionEventKind::Notice).data(json!({
+            "restartRecovery": {"phase": "continuing", "restartSeq": restart_seq}
+        }));
+        store
+            .save_session_with_event(session, &mut attempt)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_continuation_retries_a_crash_before_turn_start_up_to_three_times() {
+        use SessionEventKind::{Notice, TurnCompleted, TurnStarted, UserMessage};
+
+        let dir = temp_dir("restart-continue-limit");
+        let db = dir.join("agenta.db");
+        let mut store = Store::open(&db).await.unwrap();
+        for (id, reset) in [("new-input", UserMessage), ("settled-turn", TurnCompleted)] {
+            save_running_codex(&store, id).await;
+            for attempts in 0..=3 {
+                assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+                let mut session = store.get_session(id).await.unwrap().unwrap();
+                let seq = restart_candidate_seq(&store, &session)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let anchor = store.get_session_event(id, seq).await.unwrap().unwrap();
+                assert_eq!(anchor.data.unwrap()["turnId"], "active-turn");
+                assert_eq!(
+                    restart_can_auto_continue(&store, &session, seq)
+                        .await
+                        .unwrap(),
+                    attempts < 3
+                );
+                if attempts < 3 {
+                    start_test_continuation(&store, &mut session, seq).await;
+                    if attempts == 1 {
+                        append_recovery_event(&store, id, Notice, json!({"autoResume": true, "reason": "daemonRestart", "restartSeq": seq})).await;
+                    }
+                    store = Store::open(&db).await.unwrap();
+                }
+            }
+
+            append_recovery_event(&store, id, reset, json!({"turnId": "active-turn"})).await;
+            let mut session = store.get_session(id).await.unwrap().unwrap();
+            session.status = SessionStatus::Running;
+            session.turn_id = Some("fresh-turn".into());
+            store.save_session(&session).await.unwrap();
+            append_recovery_event(&store, id, TurnStarted, json!({"turnId": "fresh-turn"})).await;
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let session = store.get_session(id).await.unwrap().unwrap();
+            let seq = restart_candidate_seq(&store, &session)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(restart_can_auto_continue(&store, &session, seq)
+                .await
+                .unwrap());
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn restart_prefers_a_durable_native_start_over_an_older_continuation() {
+        use SessionEventKind::{Notice, TurnCompleted, TurnStarted, UserMessage};
+
+        let dir = temp_dir("restart-continue-stale-attempt");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let cases = [
+            ("new-input", UserMessage, json!({}), None),
+            (
+                "turn-ended",
+                TurnCompleted,
+                json!({"turnId": "active-turn"}),
+                None,
+            ),
+            (
+                "unverified-turn",
+                TurnStarted,
+                json!({"turnId": "fresh-turn"}),
+                None,
+            ),
+            (
+                "observed-turn",
+                TurnStarted,
+                json!({"threadId": "native-observed-turn", "turn": {"id": "fresh-turn"}}),
+                Some("fresh-turn"),
+            ),
+            (
+                "attach-only",
+                Notice,
+                json!({"restartRecovery": {"phase": "restoring"}}),
+                None,
+            ),
+        ];
+        for (id, kind, data, expected_turn) in cases {
+            save_running_codex(&store, id).await;
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let mut session = store.get_session(id).await.unwrap().unwrap();
+            let seq = restart_candidate_seq(&store, &session)
+                .await
+                .unwrap()
+                .unwrap();
+            start_test_continuation(&store, &mut session, seq).await;
+            append_recovery_event(&store, id, kind, data).await;
+
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let session = store.get_session(id).await.unwrap().unwrap();
+            let seq = restart_candidate_seq(&store, &session)
+                .await
+                .unwrap()
+                .unwrap();
+            let anchor = store.get_session_event(id, seq).await.unwrap().unwrap();
+            assert_eq!(anchor.data.unwrap()["turnId"].as_str(), expected_turn);
+            assert_eq!(
+                restart_can_auto_continue(&store, &session, seq)
+                    .await
+                    .unwrap(),
+                expected_turn.is_some()
+            );
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

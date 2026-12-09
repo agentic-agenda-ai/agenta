@@ -1024,14 +1024,20 @@ function parseQuestionAnswer(
             finishInlinePlan();
           }
           const recovery = asRecord(data.restartRecovery);
+          if (recovery.phase === "continuing") break;
+          if (recovery.phase === "continuationFailed" && typeof recovery.error === "string" && recovery.error.trim()) {
+            showInlineFailure(source, t("自动续跑失败（{0}）。可以手动继续。", t(recovery.error)));
+            break;
+          }
           if (recovery.phase === "failed" && typeof recovery.error === "string" && recovery.error.trim()) {
             showInlineFailure(source, t("恢复原会话失败：{0}", t(recovery.error)));
             break;
           }
-          const rawText = event.text?.trim();
+          const rawText = recovery.phase === "restored" ? "已自动接回原会话，等待你继续。" : event.text?.trim();
           if (
             rawText &&
             !data.interruptRequested &&
+            !data.stopRequested &&
             rawText !== "已请求打断当前回合。" &&
             !legacyResumeNoticePattern.test(rawText)
           ) {
@@ -1039,7 +1045,7 @@ function parseQuestionAnswer(
               ? daemonRestartOutcomes.get(data.previousTurnOutcome)
               : undefined;
             const text = outcome ? t(outcome)
-              : typeof recovery.phase === "string" ? t(rawText)
+              : typeof recovery.phase === "string" || data.reason === "daemonRestart" ? t(rawText)
               : legacyDaemonRestartNotices.has(rawText) || rawText === daemonRestartNotice
                 ? t(daemonRestartNotice)
                 : event.text!;

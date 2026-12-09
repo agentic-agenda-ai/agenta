@@ -183,6 +183,11 @@ function installFixture() {
         });
         case "runtime.conversationSkills": return respond([{ name: "fixture-skill", description: "An installed skill" }]);
         case "session.getApprovalReviewer": return respond("user");
+        case "session.configurePermissions": {
+          const policy = params.mode === "full-access" ? "never" : params.mode === "ask-for-approval" ? "untrusted" : "on-request";
+          fixture.update({ codexOptions: { ...project.codexOptions, permissionMode: policy, permissionPreset: params.mode } });
+          return respond({ ok: true, session: project });
+        }
         case "session.configureTarget": {
           fixture.event("status", { composer: {
             permissionMode: "on-request", permissionModes: ["on-request", "never"], permissionPresets: null,
@@ -206,6 +211,7 @@ function installFixture() {
         }
         case "session.queueAdd":
         case "session.send":
+        case "session.resume":
         case "session.approve":
         case "session.interrupt": return respond({ ok: true });
         case "session.fork": return respond({ ...project, id: "child" });
@@ -264,8 +270,20 @@ async function run() {
       button.click();
       return true;
     }, selector, label);
+    const sendWithModifier = () => until(() => {
+      const button = document.querySelector(".composer-send-actions .send-button:enabled");
+      if (!button) return false;
+      button.dispatchEvent(new MouseEvent("click", { metaKey: true, bubbles: true, cancelable: true }));
+      return true;
+    });
     const shows = (selector, text) => until((selector, text) =>
       document.querySelector(selector)?.innerText.includes(text), selector, text);
+    const exists = (selector) => until((selector) => Boolean(document.querySelector(selector)), selector);
+    const onlyComposerAction = (selector) => until((selector) => {
+      const [button, extraButton] = document.querySelectorAll(".composer-send-actions button");
+      return Boolean(button && !extraButton && button.matches(selector) && button.getClientRects().length &&
+        getComputedStyle(button).visibility === "visible");
+    }, selector);
     const value = (selector, text) => until((selector, text) => {
       const el = document.querySelector(selector);
       if (!el) return false;
@@ -330,7 +348,7 @@ async function run() {
     await shows(".transcript-rows", "Recovered across the socket gap");
     await shows(".transcript-rows", "Arrived before the history snapshot");
     log("CONV-HISTORY-RESYNC");
-    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="对话操作"]'))), true);
+    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="对话操作"]'))), false);
     await click(".detail-header button", "返回原 Todo");
     await shows("#navigation", "todo:todo:project");
     await openTools();
@@ -459,8 +477,34 @@ async function run() {
     log("CONV-09");
 
     await click(".modal button[aria-label=关闭]");
+    const setComposerWidth = (width) => page((width) => {
+      document.querySelector('[data-slot="composer-shell"]').style.maxWidth = width;
+    }, width);
+    const visibleComposerMore = () => page(() => [...document.querySelectorAll(
+      '.todo-composer-toolbar button:is(.composer-compact-tools, [aria-label="更多输入操作"], [aria-label="对话操作"])',
+    )].some((button) => button.checkVisibility({ visibilityProperty: true })));
+    const compactTools = 'button.composer-compact-tools[aria-label="更多输入操作"]';
+    const composerPalette = ".composer-palette:popover-open";
+    const composerOptions = `${composerPalette} [role="option"]`;
+    await value(field, "");
+    await setComposerWidth("480px");
+    assert.equal(await visibleComposerMore(), false, "The empty Todo composer should hide more actions at 480px");
+    await fill(field, "/");
+    await shows(composerPalette, "/model");
     await fill(field, "keep me");
-    await click('[aria-label="暂存草稿"]');
+    await click(compactTools);
+    await shows(`${composerPalette} .composer-palette__heading`, "更多输入操作");
+    assert.equal(await page((selector) => document.querySelectorAll(selector).length, composerOptions), 2);
+    await click(composerOptions, "Markdown 预览");
+    await shows(".conversation-prompt-preview", "keep me");
+    await setComposerWidth("481px");
+    assert.equal(await visibleComposerMore(), false, "The Todo composer should hide more actions at 481px with a draft");
+    await click('button[aria-label="Markdown 预览"][aria-pressed="true"]');
+    await setComposerWidth("480px");
+    await click(compactTools);
+    await click(composerOptions, "暂存草稿");
+    await value(field, "");
+    await setComposerWidth("");
     await fill(field, "current draft");
     await click('[aria-label="编辑消息"]');
     await shows(".conversation-rewind-dialog", "请先腾出草稿或暂存位置");
@@ -495,7 +539,7 @@ async function run() {
     await click("nav button", "Seed reference");
     await shows(".conversation-context-strip", "Other transcript");
     await page(() => { window.fixture.hold["session.contextExcerpt"] = true; });
-    await click(".composer-steer");
+    await sendWithModifier();
     await waitCall("session.contextExcerpt");
     await page(() => {
       window.fixture.update({ status: "running", turnId: "next" });
@@ -522,7 +566,7 @@ async function run() {
     await fill(field, "Restored earlier prompt");
     await click("nav button", "Seed reference");
     await shows(".conversation-context-strip", "Other transcript");
-    await until(() => !document.querySelector(".composer-steer") && !document.querySelector(".composer-send-actions .send-button").disabled);
+    await exists('.composer-send-actions .send-button[data-action="message"]:enabled');
     await page(() => { window.fixture.hold["session.contextExcerpt"] = true; });
     await click(".composer-send-actions .send-button");
     await waitCall("session.contextExcerpt");
@@ -606,6 +650,9 @@ async function run() {
     await waitCall("session.interrupt");
     assert.equal(await count("session.interrupt"), interruptCountBefore + 1);
     assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("data-placeholder"), field), "正在停止…");
+    await fill(field, "Draft while stopping");
+    await onlyComposerAction(".composer-stop:disabled");
+    await fill(field, "");
     await release("session.interrupt");
     await release("session.send");
     await page(() => {
@@ -613,7 +660,7 @@ async function run() {
       window.fixture.event("turn_completed", { turnId: "opt-stop-turn" }, { status: "interrupted" });
       window.fixture.update({ status: "waiting_input", pendingApproval: null, turnId: null });
     });
-    await until(() => !document.querySelector(".composer-stop") && Boolean(document.querySelector(".composer-send-actions .send-button")));
+    await onlyComposerAction('.send-button[data-action="message"]');
 
     // Verify failed session.send cleanly rolls back .composer-stop and restores draft.
     await fill(field, "Will fail rollback");
@@ -629,6 +676,35 @@ async function run() {
     await fill(field, "");
     process.stdout.write(`OPTIMISTIC_STOP_MS=${stopElapsedMs}\n`);
     log("CONV-OPTIMISTIC-STOP");
+
+    await page(() => window.fixture.update({ status: "interrupted", nativeSessionId: "native-project" }));
+    await onlyComposerAction(".composer-resume:enabled");
+    await fill(field, "New draft after interruption");
+    await onlyComposerAction('.send-button[data-action="message"]:enabled');
+    await fill(field, "");
+    await onlyComposerAction(".composer-resume:enabled");
+
+    const sendsBeforeResume = await count("session.send");
+    const resumesBeforeClick = await count("session.resume");
+    await page(() => { window.fixture.fail["session.resume"] = 1; });
+    await click(".composer-send-actions .composer-resume");
+    await until((before) => window.fixture.calls.filter((call) => call.method === "session.resume").length > before,
+      resumesBeforeClick);
+    assert.equal(await count("session.resume"), resumesBeforeClick + 1);
+    assert.deepEqual(await lastCall("session.resume"), { sessionId: "project" });
+    assert.equal(await count("session.send"), sendsBeforeResume);
+
+    await onlyComposerAction(".composer-resume:enabled");
+    await page(() => { window.fixture.hold["session.resume"] = true; });
+    await click(".composer-send-actions .composer-resume");
+    await waitCall("session.resume");
+    assert.equal(await count("session.resume"), resumesBeforeClick + 2);
+    assert.deepEqual(await lastCall("session.resume"), { sessionId: "project" });
+    await release("session.resume");
+    await page(() => window.fixture.update({ status: "waiting_input", nativeSessionId: null }));
+    await onlyComposerAction('.send-button[data-action="message"]');
+    assert.equal(await count("session.send"), sendsBeforeResume);
+    log("CONV-INTERRUPTED-RESUME");
 
     // CONV-RICH-LIST: Codex-style WYSIWYG ordered list indentation and 1./2. sublist renumbering
     await page((selector) => document.querySelector(selector)?.focus(), field);
@@ -756,9 +832,42 @@ async function run() {
       window.fixture.update({ status: "running", turnId: "resumed-turn" });
       window.fixture.steerError = message;
     }, codexSteerError);
+    await onlyComposerAction(".composer-stop:enabled");
+    const stopRight = await page(() => document.querySelector(".composer-send-actions .composer-stop").getBoundingClientRect().right);
+    await click("nav button", "Seed reference");
+    await shows(".conversation-context-strip", "Other transcript");
+    await onlyComposerAction('.send-button[data-action="queue"]:enabled');
+    await click(".conversation-context-remove");
+    await onlyComposerAction(".composer-stop:enabled");
+    await fill(field, "Keep this Codex follow-up");
+    await onlyComposerAction('.send-button[data-action="queue"]:enabled');
+    const controlLayout = await page(() => {
+      const surface = document.querySelector('[data-slot="composer-shell"]');
+      const send = document.querySelector(".composer-send-actions .send-button");
+      const originalWidth = surface.style.maxWidth;
+      const right = send.getBoundingClientRect().right;
+      surface.style.maxWidth = "376px";
+      const sendBox = send.getBoundingClientRect();
+      const shellBox = surface.getBoundingClientRect();
+      const toolbar = send.closest(".todo-composer-toolbar");
+      const toolbarHeight = toolbar.getBoundingClientRect().height;
+      const narrow = sendBox.right <= shellBox.right
+        && toolbarHeight <= 36
+        && [...toolbar.querySelectorAll(".composer-action-small")].every((button) => !button.getClientRects().length);
+      surface.style.maxWidth = originalWidth;
+      return { right, narrow, toolbarHeight };
+    });
+    assert.ok(Math.abs(controlLayout.right - stopRight) < 1, "Send and Stop must share the same right edge");
+    assert.equal(controlLayout.narrow, true, `The narrow toolbar should fit in one row, measured ${controlLayout.toolbarHeight}px`);
+    await page(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", metaKey: true })));
+    await onlyComposerAction('.send-button[data-action="steer"][aria-label="追加到当前回合"]:enabled');
+    await page(() => window.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta" })));
+    await onlyComposerAction('.send-button[data-action="queue"]:enabled');
+    await fill(field, "");
+    await onlyComposerAction(".composer-stop:enabled");
     await fill(field, "Keep this Codex follow-up");
     const sendsBeforeSteer = await count("session.send");
-    await click("button.composer-steer", "追加");
+    await sendWithModifier();
     await shows(".composer-attachment-error", codexSteerError);
     await value(field, "Keep this Codex follow-up");
     assert.equal((await lastCall("session.steer")).expectedTurnId, "resumed-turn");
@@ -776,12 +885,14 @@ async function run() {
         paused: false, sendingId: null, error: null,
       };
     });
-    await click("button.composer-steer", "追加");
+    await sendWithModifier();
     await shows(".conversation-queue", "Preserve the expired Codex follow-up in the queue");
     await value(field, "");
     await fill(field, "Draft after the resumed turn");
     await page(() => window.fixture.event("turn_completed", { turn: { id: "resumed-turn" } }, { status: "completed" }));
-    await until(() => !document.querySelector("button.composer-steer"));
+    await page(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", metaKey: true })));
+    await exists('.composer-send-actions .send-button[data-action="queue"]');
+    await page(() => window.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta" })));
     assert.equal(await count("session.steer"), codexSteers + 2);
     assert.equal(await count("session.send"), sendsBeforeSteer);
     assert.equal(await count("session.queueAdd"), recoveryQueues + 1);
@@ -803,7 +914,7 @@ async function run() {
         paused: false, sendingId: "late-queue", error: null,
       };
     });
-    await click("button.composer-steer", "追加");
+    await sendWithModifier();
     await waitCall("session.steer");
     await waitCall("session.queue");
     await page(() => { window.fixture.queue = { messages: [], paused: false, sendingId: null, error: null }; });
@@ -922,6 +1033,33 @@ async function run() {
     await expectApprovalWhileProbing(undefined);
     log("COMPOSER-CODEX-APPROVAL-PROBE");
 
+    await click("nav button", "project");
+    await shows(".composer-footer-permission", "自动接受编辑");
+    const probesBeforeTurn = await count(approvalProbe);
+    await page(() => {
+      window.fixture.hold["session.configurePermissions"] = true;
+      window.fixture.update({ status: "running", turnId: "permission-turn" });
+    });
+    await click(".composer-footer-permission");
+    await shows("[data-composer-permissions]", "权限更改从下一轮生效。");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="需审批"]');
+    await waitCall("session.configurePermissions");
+    assert.equal((await lastCall("session.configurePermissions")).mode, "ask-for-approval");
+    assert.equal(await count(approvalProbe), probesBeforeTurn, "Running should keep the discovered permission choices");
+    await release("session.configurePermissions");
+    await shows('.composer-footer-permission[data-mode="ask-for-approval"]:enabled', "需审批");
+    await value(field, "");
+    await shows(".composer-attachments", "first.txt");
+    await onlyComposerAction('.send-button[data-action="queue"]:enabled');
+    await click(".composer-model-trigger");
+    await click('.composer-model-picker [data-composer-permissions-trigger]:enabled');
+    await shows("[data-composer-permissions]", "权限更改从下一轮生效。");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
+    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
+    await page(() => window.fixture.update({ status: "waiting_input", turnId: null }));
+    await click("nav button", "draft");
+    log("COMPOSER-CODEX-PERMISSION-NEXT-TURN");
+
     const press = (key) => page((key) => document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
       key, bubbles: true, cancelable: true,
     })), key);
@@ -934,6 +1072,15 @@ async function run() {
     assert.equal(await page(() => document.querySelectorAll(".composer-agent-trigger").length), 1);
     assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="对话操作"]'))), false);
     assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-left .standalone-directory"))), true);
+    await fill(field, "Keep the narrow draft");
+    await page(() => { document.querySelector('[data-slot="composer-shell"]').style.maxWidth = "376px"; });
+    await click('button[aria-label="更多输入操作"]');
+    await shows(".composer-palette:popover-open", "Markdown 预览");
+    await shows(".composer-palette:popover-open", "暂存草稿");
+    await press("Escape");
+    await value(field, "Keep the narrow draft");
+    await page(() => { document.querySelector('[data-slot="composer-shell"]').style.maxWidth = ""; });
+    await fill(field, "");
     const chooseDirectory = (directory) => page((directory) => {
       const select = document.querySelector(".standalone-directory");
       select.value = directory;

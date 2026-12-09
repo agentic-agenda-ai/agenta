@@ -133,6 +133,111 @@ async fn a_fake_session_has_no_reviewer_setting() {
     .await
     .unwrap_err();
     assert!(rejected.message.contains("仅适用于 Codex 会话"));
+    for mode in ["never", "auto-accept-edits"] {
+        let rejected = dispatch(&state, "session.configurePermissions", Some(json!({
+            "sessionId": session.id, "mode": mode,
+        }))).await.unwrap_err();
+        assert_eq!(rejected.code, -32009);
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn busy_codex_permission_changes_preserve_the_active_turn_and_approval() {
+    let state = fixture().await;
+    let (mut group, membership) = team(&state, "personal", Vec::new()).await;
+    let mut session = codex_session(&state, &membership.agent_id).await;
+    assert!(state.runtime_manager.is_running(&session.id).await);
+    session.group_id = Some(group.id.clone());
+    session.native_session_id = Some("original-thread".into());
+    let mut catalog = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+    catalog.data = Some(json!({"composer": {
+        "permissionMode": "on-request",
+        "permissionModes": ["on-request", "never"],
+        "permissionPresets": ["auto-accept-edits", "approve-for-me", "full-access"],
+    }}));
+    state.store.append_event(&mut catalog).await.unwrap();
+
+    for (status, mode, preset, policy) in [
+        (SessionStatus::Starting, "never", Value::Null, "never"),
+        (SessionStatus::Running, "auto-accept-edits", json!("auto-accept-edits"), "on-request"),
+        (SessionStatus::WaitingApproval, "approve-for-me", json!("approve-for-me"), "on-request"),
+    ] {
+        session.status = status;
+        session.turn_id = (status != SessionStatus::Starting).then(|| "current-turn".into());
+        session.pending_approval = (status == SessionStatus::WaitingApproval).then(|| ApprovalRequest {
+            id: "existing-approval".into(), session_id: session.id.clone(), kind: ApprovalKind::Other,
+            title: "Pending tool".into(), detail: String::new(), command: None, cwd: None,
+            options: vec![], created_at: Utc::now(),
+        });
+        state.store.save_session(&session).await.unwrap();
+        let change = dispatch(&state, "session.configurePermissions", Some(json!({
+            "sessionId": session.id, "mode": mode,
+        }))).await.unwrap();
+        assert_eq!(change["ok"], true);
+        assert_eq!(change["session"]["codexOptions"]["permissionMode"], policy);
+        assert_eq!(change["session"]["codexOptions"]["permissionPreset"], preset);
+        let saved: Session = serde_json::from_value(change["session"].clone()).unwrap();
+        assert_eq!(saved.native_session_id, session.native_session_id);
+        assert_eq!(saved.status, status);
+        assert_eq!(saved.turn_id, session.turn_id);
+        assert_eq!(change["session"]["pendingApproval"], json!(session.pending_approval));
+        session = saved;
+    }
+
+    group.permissions.can_write = false;
+    state.store.save_group(&group).await.unwrap();
+    for mode in ["auto-accept-edits", "full-access", "ask-for-approval"] {
+        let rejected = dispatch(&state, "session.configurePermissions", Some(json!({
+            "sessionId": session.id, "mode": mode,
+        }))).await.unwrap_err();
+        assert_eq!(rejected.code, -32009);
+    }
+    assert_eq!(state.store.list_events(&session.id, None).await.unwrap().len(), 1);
+    assert_eq!(state.store.session_approval_reviewer(&session).await.unwrap(), ApprovalReviewer::AutoReview);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn saved_legacy_permission_survives_composer_updates_and_a_failed_cold_send() {
+    let state = fixture().await;
+    let (_, membership) = team(&state, "personal", Vec::new()).await;
+    let mut previous = codex_session(&state, &membership.agent_id).await;
+    state.runtime_manager.stop(&previous.id).await.unwrap();
+    previous.status = SessionStatus::Interrupted;
+    previous.native_session_id = Some("original-thread".into());
+    let mut starting = previous.clone();
+    starting.status = SessionStatus::Starting;
+    state.store.save_session(&starting).await.unwrap();
+    let mut catalog = SessionEvent::new(&previous.id, 0, SessionEventKind::Status);
+    catalog.data = Some(json!({"composer": {"permissionModes": ["on-request"]}}));
+    state.store.append_event(&mut catalog).await.unwrap();
+    let set_permission = || dispatch(&state, "session.configurePermissions", Some(json!({
+        "sessionId": previous.id, "mode": "never",
+    })));
+    assert_eq!(set_permission().await.unwrap_err().code, -32009);
+    let mut available = SessionEvent::new(&previous.id, 0, SessionEventKind::Status);
+    available.data = Some(json!({"composer": {"permissionModes": ["on-request", "never"]}}));
+    state.store.append_event(&mut available).await.unwrap();
+    set_permission().await.unwrap();
+    let updated = dispatch(&state, "session.configureCodex", Some(json!({
+        "sessionId": previous.id, "options": {"permissionMode": "on-request", "planMode": true},
+    }))).await.unwrap();
+    assert_eq!(updated["codexOptions"]["permissionMode"], "never");
+    assert_eq!(updated["codexOptions"]["planMode"], true);
+
+    let mut stale = SessionEvent::new(&previous.id, 0, SessionEventKind::Status);
+    stale.data = Some(json!({"composer": {"permissionMode": "on-request"}}));
+    crate::events::record_locked(&state, &mut stale, true).await.unwrap();
+    restore_admitted_session_locked(&state, &previous, starting.updated_at, None)
+        .await
+        .unwrap();
+    let saved = state.store.get_session(&previous.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, SessionStatus::Interrupted);
+    let recovery = runtime_recovery_context(&state, &saved).await.unwrap();
+    assert_eq!(recovery.resume_session_id, previous.native_session_id);
+    assert_eq!(recovery.permission_mode.as_deref(), Some("never"));
+    assert_eq!(recovery.codex_options.unwrap().plan_mode, Some(true));
     cleanup(state).await;
 }
 

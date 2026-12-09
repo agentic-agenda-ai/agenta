@@ -1,4 +1,4 @@
-use agenta_protocol::CodexPermissionPreset;
+use agenta_protocol::{AgentPermissions, CodexPermissionPreset};
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -6,6 +6,16 @@ use std::collections::{BTreeMap, HashSet};
 
 pub(super) const DEFAULT_PERMISSION_MODE: &str = "on-request";
 pub(super) const PERMISSION_MODES: [&str; 2] = [DEFAULT_PERMISSION_MODE, "never"];
+
+pub fn permission_preset_allowed(preset: CodexPermissionPreset, limits: &AgentPermissions) -> bool {
+    match preset {
+        CodexPermissionPreset::AutoAcceptEdits => limits.can_write,
+        CodexPermissionPreset::FullAccess => {
+            limits.can_write && limits.can_network && limits.can_run_commands
+        }
+        _ => true,
+    }
+}
 
 pub(super) fn permission_modes(requirements: &Value) -> Value {
     let allowed = requirements
@@ -40,7 +50,7 @@ pub(super) fn permission_profile(preset: CodexPermissionPreset, can_write: bool)
 pub(super) fn permission_presets(
     requirements: &Value,
     profiles: &Value,
-    can_write: bool,
+    limits: &AgentPermissions,
 ) -> Vec<CodexPermissionPreset> {
     use CodexPermissionPreset::{ApproveForMe, AskForApproval, AutoAcceptEdits, FullAccess};
 
@@ -58,10 +68,10 @@ pub(super) fn permission_presets(
     [AskForApproval, AutoAcceptEdits, ApproveForMe, FullAccess]
         .into_iter()
         .filter(|&preset| {
-            if !can_write && matches!(preset, AutoAcceptEdits | FullAccess) {
+            if !permission_preset_allowed(preset, limits) {
                 return false;
             }
-            let profile = permission_profile(preset, can_write);
+            let profile = permission_profile(preset, limits.can_write);
             let sandbox = match profile {
                 ":workspace" => "workspace-write",
                 ":danger-full-access" => "danger-full-access",

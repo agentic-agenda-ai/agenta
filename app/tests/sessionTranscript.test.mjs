@@ -809,7 +809,7 @@ test("autoResume user_message events render as compact notices rather than user 
   assert.ok(notices.includes("已从中断处继续原会话"));
 });
 
-test("restart notices distinguish a recorded completion from an unknown turn outcome", () => {
+test("restart notices distinguish a recorded completion, an unknown outcome, and a reattached conversation", () => {
   const notices = buildTimeline([
     event(1, "notice", {
       text: "Recorded completion before restart",
@@ -819,9 +819,40 @@ test("restart notices distinguish a recorded completion from an unknown turn out
       text: "Restarted before the turn ended",
       data: { interruption: "daemonRestart", previousTurnOutcome: "unknown" },
     }),
+    event(3, "notice", {
+      text: "原会话已恢复，可以继续对话。",
+      data: { restartRecovery: { phase: "restored", restartSeq: 2 } },
+    }),
   ], "inline", "interrupted");
   assert.deepEqual(notices.map(row => row.text), [
     "Agenta 后台服务已重启，上轮执行已完成。",
     "Agenta 后台服务已重启，上轮执行没有结束记录。",
+    "已自动接回原会话，等待你继续。",
   ]);
+});
+
+test("automatic continuation is reported after acknowledgement", () => {
+  const restart = event(1, "notice", {
+    text: "Restarted before the turn ended",
+    data: { interruption: "daemonRestart", previousTurnOutcome: "unknown" },
+  });
+  const continuing = event(2, "notice", {
+    text: "正在自动续跑原会话…",
+    data: { restartRecovery: { phase: "continuing", restartSeq: 1 } },
+  });
+  const started = buildTimeline([restart, continuing], "inline", "starting");
+  assert.deepEqual(started.filter(row => row.kind === "notice").map(row => row.text), [
+    "Agenta 后台服务已重启，上轮执行没有结束记录。",
+  ]);
+
+  const acknowledged = event(3, "notice", {
+    text: "已自动继续原会话。",
+    data: { autoResume: true, reason: "daemonRestart", restartSeq: 1 },
+  });
+  const running = buildTimeline([restart, continuing, acknowledged], "inline", "running");
+  assert.deepEqual(running.filter(row => row.kind === "notice").map(row => row.text), [
+    "Agenta 后台服务已重启，上轮执行没有结束记录。",
+    "已自动继续原会话。",
+  ]);
+  assert.ok(!running.some(row => row.kind === "user"));
 });

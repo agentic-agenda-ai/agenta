@@ -156,9 +156,7 @@
 .composer-shell .todo-composer .todo-composer-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
-  flex-wrap: wrap;
   padding-top: 2px;
 }
 
@@ -168,19 +166,26 @@
   align-items: center;
   gap: 3px;
   min-width: 0;
-  flex-wrap: wrap;
+}
+
+.composer-controls-left {
+  flex: 0 1 auto;
+  max-width: 35%;
 }
 
 .composer-controls-right {
-  margin-inline-start: auto;
-  gap: 4px;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 3px 4px;
 }
 
 .composer-send-actions {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 6px;
-  margin-inline-start: 4px;
+  align-self: flex-end;
+  padding-inline-start: 2px;
 }
 
 .composer-todo-start.primary-button {
@@ -205,6 +210,10 @@
 .composer-icon-button.composer-action-small {
   width: 26px;
   height: 26px;
+}
+
+.composer-icon-button.composer-compact-tools {
+  display: none;
 }
 
 .composer-icon-button.is-active {
@@ -299,8 +308,9 @@ button.composer-setting-active:is(:hover, [aria-expanded="true"]):not(:disabled)
   flex: none;
 }
 
-.t3-chat-scope .composer-shell .todo-composer .send-button {
+.t3-chat-scope .composer-shell .todo-composer :is(.send-button, .composer-stop, .composer-resume) {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   width: 32px;
@@ -308,17 +318,25 @@ button.composer-setting-active:is(:hover, [aria-expanded="true"]):not(:disabled)
   padding: 0;
   border: 0;
   border-radius: 9999px;
-  background: var(--t3-message-action);
-  color: var(--t3-message-action-foreground);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 24%);
   transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
 
-.t3-chat-scope .composer-shell .todo-composer .send-button:hover:not(:disabled) {
+.t3-chat-scope .composer-shell .todo-composer :is(.send-button, .composer-stop, .composer-resume):focus-visible {
+  outline: 2px solid var(--t3-contrast-ring);
+  outline-offset: 2px;
+}
+
+.t3-chat-scope .composer-shell .todo-composer :is(.send-button, .composer-resume) {
+  background: var(--t3-message-action);
+  color: var(--t3-message-action-foreground);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 14%);
+}
+
+.t3-chat-scope .composer-shell .todo-composer :is(.send-button, .composer-resume):hover:not(:disabled) {
   background: var(--t3-message-action-hover);
 }
 
-.t3-chat-scope .composer-shell .todo-composer .send-button:disabled {
+.t3-chat-scope .composer-shell .todo-composer :is(.send-button, .composer-resume):disabled {
   background: color-mix(in srgb, var(--t3-contrast-foreground) 12%, transparent);
   color: color-mix(in srgb, var(--t3-contrast-foreground) 34%, transparent);
   opacity: 1;
@@ -327,25 +345,17 @@ button.composer-setting-active:is(:hover, [aria-expanded="true"]):not(:disabled)
 }
 
 .t3-chat-scope .composer-shell .todo-composer .composer-stop {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: 9999px;
-  border: 0;
-  background: color-mix(in srgb, var(--t3-destructive) 90%, transparent);
-  color: #ffffff;
-  box-shadow: inset 0 1px rgb(255 255 255 / 16%), 0 1px 2px rgb(0 0 0 / 24%);
+  background: color-mix(in srgb, var(--t3-destructive) 14%, transparent);
+  color: var(--t3-error-foreground);
 }
 
 .t3-chat-scope .composer-shell .todo-composer .composer-stop:hover:not(:disabled) {
-  background: var(--t3-destructive);
+  background: color-mix(in srgb, var(--t3-destructive) 24%, transparent);
 }
 
-.t3-chat-scope .composer-shell .todo-composer .composer-stop::before {
-  display: none;
+.t3-chat-scope .composer-shell .todo-composer .composer-stop:disabled {
+  opacity: 0.56;
+  cursor: default;
 }
 
 .composer-input-hint,
@@ -626,4 +636,69 @@ button.composer-footer-pill:disabled {
 
 .composer-shell .composer-model-trigger:is(:hover, [aria-expanded="true"]):not(:disabled) .composer-model-trigger-traits {
   color: var(--t3-contrast-foreground);
+}
+
+@container composer-surface (max-width: 560px) {
+  .composer-shell .composer-agent-trigger {
+    max-width: 112px;
+  }
+
+  .composer-shell .composer-model-trigger-name {
+    max-width: 24cqi;
+  }
+
+  .composer-footer-branch {
+    max-width: 25cqi;
+  }
+}
+
+@container composer-surface (max-width: 480px) {
+  .composer-controls-right {
+    flex-wrap: nowrap;
+  }
+
+  .composer-controls-right .composer-setting > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  [data-compact-draft-tools] .composer-icon-button.composer-action-small {
+    display: none;
+  }
+
+  .composer-icon-button.composer-compact-tools {
+    display: inline-flex;
+  }
+
+  .composer-footer-bar {
+    gap: 4px 6px;
+  }
+
+  .composer-footer-left {
+    flex-basis: 100%;
+    flex-wrap: nowrap;
+  }
+
+  .composer-footer-permission {
+    flex: none;
+  }
+}
+
+@container composer-surface (max-width: 320px) {
+  .composer-controls-right {
+    flex-wrap: wrap;
+  }
+}
+
+@container composer-surface (max-width: 420px) {
+  .composer-shell .composer-agent-trigger {
+    max-width: 84px;
+  }
+
+  .composer-shell .composer-model-trigger-traits,
+  .composer-context-meter > span,
+  .composer-shell .composer-agent-trigger > svg {
+    display: none;
+  }
 }

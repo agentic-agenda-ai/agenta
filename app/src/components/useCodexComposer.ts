@@ -65,16 +65,13 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const sessionId = session?.id;
   const groupId = session?.groupId ?? permissions.groupId;
   const needsProbe = permissions.discover && !permissions.reported;
-  const probeKey = JSON.stringify([sessionId, agentId, scope, groupId, session?.status, agent?.updatedAt]);
+  const probeKey = JSON.stringify([sessionId, agentId, scope, groupId, session?.worktreePath, agent?.updatedAt]);
   const [catalog, setCatalog] = useState<{ key: string; presets: CodexPermissionPreset[] }>();
   // An empty response is a resolved catalog. Until then the composer can show the current mode.
   const permissionPresets = permissions.reported ?? (catalog?.key === probeKey ? catalog.presets : undefined);
 
   useEffect(() => {
-    if (!needsProbe || !agentId) {
-      setCatalog(undefined);
-      return;
-    }
+    if (!needsProbe || !agentId || catalog?.key === probeKey) return;
     let live = true;
     void rpc<unknown>("runtime.codexPermissionPresets", {
       sessionId, agentId, groupId, workspaceId: scope,
@@ -85,9 +82,9 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
       if (live) setCatalog({ key: probeKey, presets: [] });
     });
     return () => { live = false; };
-  }, [agentId, groupId, needsProbe, probeKey, rpc, scope, sessionId]);
+  }, [agentId, catalog?.key, groupId, needsProbe, probeKey, rpc, scope, sessionId]);
 
-  async function update(next: CodexTurnOptions, preset?: CodexPermissionPreset) {
+  async function update(next: CodexTurnOptions, permission?: string) {
     if (lock.current) return false;
     if (!session) {
       setDraft({ key: draftKey, options: next });
@@ -97,8 +94,8 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     lock.current = true;
     setSaving(true);
     try {
-      const nextSession = preset
-        ? (await rpc<{ session: Session }>("session.configurePermissions", { sessionId: session.id, mode: preset })).session
+      const nextSession = permission
+        ? (await rpc<{ session: Session }>("session.configurePermissions", { sessionId: session.id, mode: permission })).session
         : await rpc<Session>("session.configureCodex", { sessionId: session.id, options: next });
       setSaved(nextSession);
       if (!permissions.standalone && next.permissionMode) writeChoicePreferences(recentKey, { permissionMode: next.permissionMode });
@@ -126,10 +123,17 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     });
   }
 
+  function choosePermission(mode: string) {
+    if (isCodexPermissionPreset(mode)) {
+      return permissionPresets?.includes(mode)
+        ? update({ ...options, permissionMode: undefined, permissionPreset: mode }, mode)
+        : Promise.resolve(false);
+    }
+    return update({ ...options, permissionMode: mode, permissionPreset: undefined }, mode);
+  }
+
   return {
-    options, saving, update, chooseModel, permissionPresets,
-    choosePermissionPreset: (preset: CodexPermissionPreset) => permissionPresets?.includes(preset)
-      ? update({ ...options, permissionPreset: preset }, preset) : Promise.resolve(false),
+    options, saving, update, chooseModel, choosePermission, permissionPresets,
     resetDraft: () => setDraft(undefined),
     saveProjectDefault: (model: string) => writeChoicePreferences(projectKey, {
       ...options, model, planMode: undefined, permissionPreset: undefined,

@@ -444,7 +444,11 @@ async fn dispatch_inner(
             }
             if saved_preset.is_some() {
                 params.options.permission_preset = saved_preset;
-                params.options.permission_mode = session.codex_options.as_ref().and_then(|options| options.permission_mode.clone());
+            }
+            if let Some(saved) = &session.codex_options {
+                if saved_preset.is_some() || saved.permission_mode.is_some() {
+                    params.options.permission_mode.clone_from(&saved.permission_mode);
+                }
             }
             validate_codex_options(state, session.runtime, &session.model, &params.options).await?;
             if let Some(model) = params
@@ -1807,17 +1811,25 @@ pub(crate) async fn interrupt_session_locked(
                 crate::conversation_checkpoints::discard(session_id);
                 let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
                 event.text = Some("已取消启动当前回合。".to_string());
-                state.store.append_event(&mut event).await.map_err(internal)?;
                 session.status = SessionStatus::Interrupted;
                 session.turn_id = None;
                 session.pending_approval = None;
-                session.event_count += 1;
-                session.last_event_at = Some(event.created_at);
-                session.updated_at = Utc::now().max(event.created_at);
-                state.store.save_session(&session).await.map_err(internal)?;
+                state.store.save_session_with_event(&mut session, &mut event).await.map_err(internal)?;
                 state.broadcast(ServerEvent::SessionUpserted { session });
                 state.broadcast(ServerEvent::SessionEvent { event });
                 return Ok(());
+            }
+            if let Some(turn_id) = session.turn_id.as_deref().filter(|_| {
+                session.runtime == RuntimeKind::Codex
+                    && matches!(session.status, SessionStatus::Running | SessionStatus::WaitingApproval)
+            }) {
+                // The stop intent must survive even if the daemon dies before Codex sees it.
+                let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+                event.text = Some("已提交停止请求。".to_owned());
+                event.data = Some(json!({ "turnId": turn_id, "stopRequested": true }));
+                state.store.save_session_with_event(&mut session, &mut event).await.map_err(internal)?;
+                state.broadcast(ServerEvent::SessionEvent { event });
+                state.broadcast(ServerEvent::SessionUpserted { session });
             }
         }
     }
@@ -1846,16 +1858,36 @@ struct AdmittedSend {
     session: Session,
     starting_updated_at: chrono::DateTime<Utc>,
     reservation: agenta_runtime::manager::SendReservation,
-    text: String,
+    input: TurnInput,
     staged: Vec<agenta_runtime::manager::RuntimeAttachment>,
     reviewer: ApprovalReviewer,
-    event_data: Option<serde_json::Value>,
+}
+
+enum TurnInput {
+    Message {
+        text: String,
+        event_data: Option<Value>,
+    },
+    Resume {
+        native_session_id: String,
+        restart_seq: Option<i64>,
+    },
+}
+
+impl TurnInput {
+    fn restart_seq(&self) -> Option<i64> {
+        match self {
+            Self::Resume { restart_seq, .. } => *restart_seq,
+            Self::Message { .. } => None,
+        }
+    }
 }
 
 async fn restore_admitted_session_locked(
     state: &AppState,
     admitted_session: &Session,
     starting_updated_at: chrono::DateTime<Utc>,
+    continuation_failure: Option<(i64, &str)>,
 ) -> Result<(), RpcError> {
     let latest = state
         .store
@@ -1868,16 +1900,27 @@ async fn restore_admitted_session_locked(
                 && admitted_session.status != SessionStatus::WaitingInput
                 && latest.turn_id.is_none()
                 && latest.pending_approval.is_none());
-        if !rollback_pending {
+        if !rollback_pending || latest.pending_approval.is_some() {
             return Ok(());
         }
         let mut restored = admitted_session.clone();
+        restored.codex_options = latest.codex_options;
         restored.event_count = latest.event_count;
         restored.last_event_at = latest.last_event_at.or(restored.last_event_at);
         if restored.native_session_id.is_none() {
             restored.native_session_id = latest.native_session_id;
         }
         restored.updated_at = Utc::now().max(starting_updated_at).max(latest.updated_at);
+        if let Some((restart_seq, message)) = continuation_failure {
+            return record_restart_phase_locked(
+                state,
+                &mut restored,
+                restart_seq,
+                "continuationFailed",
+                Some(message),
+            )
+            .await;
+        }
         state
             .store
             .save_session(&restored)
@@ -1918,18 +1961,61 @@ async fn admit_send_locked(
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
         .map_err(internal)?;
+    Box::pin(admit_turn_locked(
+        state,
+        session,
+        TurnInput::Message {
+            text: params.text,
+            event_data,
+        },
+        staged,
+    ))
+    .await
+}
+
+async fn admit_turn_locked(
+    state: &AppState,
+    session: Session,
+    input: TurnInput,
+    staged: Vec<agenta_runtime::manager::RuntimeAttachment>,
+) -> Result<AdmittedSend, RpcError> {
+    let resuming = matches!(input, TurnInput::Resume { .. });
+    let restart_seq = input.restart_seq();
     let mut starting = session.clone();
     starting.status = SessionStatus::Starting;
-    starting.updated_at = Utc::now();
-    if let Err(error) = state.store.save_session(&starting).await {
-        attachments::remove_turn(&staged).await;
-        return Err(internal(error));
+    if resuming {
+        starting.turn_id = None;
     }
-    state.broadcast(ServerEvent::SessionUpserted {
-        session: starting.clone(),
-    });
+    starting.updated_at = Utc::now();
+    let save = if let Some(restart_seq) = restart_seq {
+        // Persist admission and the attempt together, before contacting the runtime.
+        record_restart_phase_locked(state, &mut starting, restart_seq, "continuing", None).await
+    } else {
+        state.store.save_session(&starting).await.map(|()| {
+            state.broadcast(ServerEvent::SessionUpserted {
+                session: starting.clone(),
+            });
+        }).map_err(internal)
+    };
+    if let Err(error) = save {
+        attachments::remove_turn(&staged).await;
+        return Err(error);
+    }
     let setup = async {
-        Box::pin(ensure_runtime_started(state, &session)).await?;
+        if resuming {
+            if !state.runtime_manager.is_running(&session.id).await {
+                // Use the strict attach path. Its idle setup status must not
+                // reopen the composer or drain the queue before continuation.
+                let ctx = Box::pin(runtime_recovery_context(state, &session)).await?;
+                state
+                    .runtime_manager
+                    .start_for_restart(ctx)
+                    .await
+                    .map_err(internal)?;
+            }
+        } else {
+            Box::pin(ensure_runtime_started(state, &session)).await?;
+        }
         let reservation = state
             .runtime_manager
             .reserve_send(&session.id)
@@ -1949,17 +2035,57 @@ async fn admit_send_locked(
             session,
             starting_updated_at: starting.updated_at,
             reservation,
-            text: params.text,
+            input,
             staged,
             reviewer,
-            event_data,
         }),
         Err(error) => {
-            restore_admitted_session_locked(state, &session, starting.updated_at).await?;
+            restore_admitted_session_locked(
+                state,
+                &session,
+                starting.updated_at,
+                restart_seq.map(|seq| (seq, error.message.as_str())),
+            )
+            .await?;
             attachments::remove_turn(&staged).await;
             Err(error)
         }
     }
+}
+
+async fn send_admitted_turn(
+    state: &AppState,
+    session: &Session,
+    reservation: &agenta_runtime::manager::SendReservation,
+    input: TurnInput,
+    staged: Vec<agenta_runtime::manager::RuntimeAttachment>,
+    reviewer: ApprovalReviewer,
+) -> Result<(), RpcError> {
+    match input {
+        TurnInput::Message { text, event_data } => {
+            state.runtime_manager.send_reserved_with_metadata(
+                &session.id,
+                reservation,
+                text,
+                staged,
+                session.codex_options.clone(),
+                None,
+                reviewer,
+                event_data,
+            ).await
+        }
+        TurnInput::Resume { native_session_id, restart_seq } => {
+            state.runtime_manager.resume_reserved(
+                &session.id,
+                reservation,
+                native_session_id,
+                session.codex_options.clone(),
+                reviewer,
+                restart_seq,
+            ).await
+        }
+    }
+    .map_err(internal)
 }
 
 async fn deliver_admitted_send_unlocked(
@@ -1967,9 +2093,12 @@ async fn deliver_admitted_send_unlocked(
     admitted: AdmittedSend,
     deadline: tokio::time::Instant,
 ) -> Result<(), RpcError> {
+    let resuming = matches!(admitted.input, TurnInput::Resume { .. });
+    let restart_seq = admitted.input.restart_seq();
+    let deadline_error = if resuming { resume_deadline_error } else { send_deadline_error };
     let deliver = async {
         if tokio::time::Instant::now() >= deadline {
-            return Err(send_deadline_error());
+            return Err(deadline_error());
         }
         tokio::try_join!(
             async { admitted.reservation.wait_ready().await.map_err(internal) },
@@ -1983,36 +2112,45 @@ async fn deliver_admitted_send_unlocked(
             },
         )?;
         if tokio::time::Instant::now() >= deadline {
-            return Err(send_deadline_error());
+            return Err(deadline_error());
         }
-        state
-            .runtime_manager
-            .send_reserved_with_metadata(
-                &admitted.session.id,
-                &admitted.reservation,
-                admitted.text,
-                admitted.staged.clone(),
-                admitted.session.codex_options.clone(),
-                None,
-                admitted.reviewer,
-                admitted.event_data,
-            )
-            .await
-            .map_err(internal)
-    };
-    let result = tokio::time::timeout_at(deadline, deliver)
+        send_admitted_turn(
+            state,
+            &admitted.session,
+            &admitted.reservation,
+            admitted.input,
+            admitted.staged.clone(),
+            admitted.reviewer,
+        )
         .await
-        .unwrap_or_else(|_| Err(send_deadline_error()));
-    if result.is_err() {
+    };
+    let delivery = tokio::time::timeout_at(deadline, deliver).await;
+    let resume_timed_out = resuming && delivery.is_err();
+    let result = delivery.unwrap_or_else(|_| Err(deadline_error()));
+    if let Err(error) = &result {
         {
             let _update = state.session_updates.lock().await;
             admitted.reservation.reject();
             if !admitted.reservation.was_cancelled() {
+                let id = &admitted.session.id;
+                if resume_timed_out
+                    && state.store.get_session(id).await.map_err(internal)?
+                        .is_some_and(|session| {
+                            session.status == SessionStatus::Starting && session.pending_approval.is_none()
+                        })
+                    && state.runtime_manager.interruptible_turn(id).await.is_none()
+                    && !state.runtime_manager.awaits_user_input(id).await
+                {
+                    // An unanswered request may have reached the provider. Retire
+                    // this process before restoring admission for another attempt.
+                    state.runtime_manager.stop_for_history(id).await.map_err(internal)?;
+                }
                 crate::conversation_checkpoints::discard(&admitted.session.id);
                 restore_admitted_session_locked(
                     state,
                     &admitted.session,
                     admitted.starting_updated_at,
+                    restart_seq.map(|seq| (seq, error.message.as_str())),
                 )
                 .await?;
             }
@@ -2027,6 +2165,10 @@ const SEND_DELIVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs
 
 fn send_deadline_error() -> RpcError {
     conflict("准备发送超时，消息尚未发送")
+}
+
+fn resume_deadline_error() -> RpcError {
+    conflict("续跑未收到确认，请检查原会话后重试")
 }
 
 pub(crate) async fn send_session_unlocked(
@@ -2081,37 +2223,30 @@ async fn send_session_with_metadata_locked_inner(
         &admitted.session,
     ))
     .await;
-    let result = state
-        .runtime_manager
-        .send_reserved_with_metadata(
-            &admitted.session.id,
-            &admitted.reservation,
-            admitted.text,
-            admitted.staged.clone(),
-            admitted.session.codex_options.clone(),
-            None,
-            admitted.reviewer,
-            admitted.event_data,
-        )
-        .await
-        .map_err(internal);
+    let result = send_admitted_turn(
+        state,
+        &admitted.session,
+        &admitted.reservation,
+        admitted.input,
+        admitted.staged.clone(),
+        admitted.reviewer,
+    )
+    .await;
     if result.is_err() {
         admitted.reservation.reject();
         crate::conversation_checkpoints::discard(&admitted.session.id);
-        restore_admitted_session_locked(state, &admitted.session, admitted.starting_updated_at)
+        restore_admitted_session_locked(state, &admitted.session, admitted.starting_updated_at, None)
             .await?;
         attachments::remove_turn(&admitted.staged).await;
     }
     result
 }
 
-async fn admit_resume_locked(state: &AppState, session_id: &str) -> Result<AdmittedSend, RpcError> {
-    let session = state
-        .store
-        .get_session(session_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| not_found("会话不存在"))?;
+async fn admit_resume_locked(
+    state: &AppState,
+    session: Session,
+    restart_seq: Option<i64>,
+) -> Result<AdmittedSend, RpcError> {
     if session.status == SessionStatus::Archived {
         return Err(conflict("会话已归档"));
     }
@@ -2124,22 +2259,30 @@ async fn admit_resume_locked(state: &AppState, session_id: &str) -> Result<Admit
     ) {
         return Err(conflict("当前会话不在可恢复的中断状态"));
     }
-    if session.runtime != RuntimeKind::Fake
-        && !session
-            .native_session_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-    {
-        return Err(conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"));
+    if session.runtime == RuntimeKind::Fake {
+        return Box::pin(admit_send_locked(
+            state,
+            SendMessageParams {
+                session_id: session.id,
+                text: agenta_runtime::manager::CONTINUE_IN_CONTEXT_PROMPT.to_owned(),
+                attachments: None,
+            },
+            Some(json!({"autoResume": true, "reason": "manualResume"})),
+        ))
+        .await;
     }
-    Box::pin(admit_send_locked(
+    let native_session_id = session.native_session_id.clone()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"))?;
+    if let Some(reason) = session_dependency_block(state, &session).await? {
+        return Err(conflict(reason));
+    }
+    conversation_queue::ensure_no_delivery(state, &session.id).await?;
+    Box::pin(admit_turn_locked(
         state,
-        SendMessageParams {
-            session_id: session.id.clone(),
-            text: "请根据原会话和已有结果确认上一轮状态。工作已完成时直接汇报结果；还有未完成事项时，从断点继续并保留已完成的工作。".to_string(),
-            attachments: None,
-        },
-        Some(json!({ "autoResume": true, "reason": "manualResume" })),
+        session,
+        TurnInput::Resume { native_session_id, restart_seq },
+        Vec::new(),
     ))
     .await
 }
@@ -2149,8 +2292,14 @@ async fn resume_interrupted_session(state: &AppState, session_id: &str) -> Resul
     let admitted = {
         let _update = tokio::time::timeout_at(deadline, state.session_updates.lock())
             .await
-            .map_err(|_| send_deadline_error())?;
-        Box::pin(admit_resume_locked(state, session_id)).await?
+            .map_err(|_| resume_deadline_error())?;
+        let session = state
+            .store
+            .get_session(session_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| not_found("会话不存在"))?;
+        Box::pin(admit_resume_locked(state, session, None)).await?
     };
     Box::pin(deliver_admitted_send_unlocked(state, admitted, deadline)).await
 }
@@ -2167,6 +2316,8 @@ async fn record_restart_phase_locked(
         match phase {
             "restoring" => "正在恢复原会话。",
             "restored" => "原会话已恢复，可以继续对话。",
+            "continuing" => "正在自动续跑原会话…",
+            "continuationFailed" => "自动续跑失败，可以手动继续。",
             "failed" => "恢复原会话失败。",
             _ => "已取消恢复原会话。",
         }
@@ -2195,7 +2346,7 @@ async fn restore_restarted_session(
     restart_seq: i64,
 ) -> Result<(), RpcError> {
     let start = {
-        let _update = state.session_updates.lock().await;
+        let update = state.session_updates.lock().await;
         let Some(mut session) = state
             .store
             .get_session(&candidate.id)
@@ -2213,6 +2364,15 @@ async fn restore_restarted_session(
                 != Some(restart_seq)
         {
             return Ok(());
+        }
+        if service::restart_can_auto_continue(&state.store, &session, restart_seq)
+            .await
+            .map_err(internal)?
+        {
+            let deadline = tokio::time::Instant::now() + SEND_DELIVERY_BUDGET;
+            let admitted = Box::pin(admit_resume_locked(state, session, Some(restart_seq))).await?;
+            drop(update);
+            return Box::pin(deliver_admitted_send_unlocked(state, admitted, deadline)).await;
         }
         conversation_queue::ensure_no_delivery(state, &session.id).await?;
         session.status = SessionStatus::Starting;
@@ -2915,7 +3075,7 @@ async fn build_session_context_notes(
     Ok((!notes.is_empty()).then(|| notes.join("\n\n")))
 }
 
-async fn recovery_agent(
+pub(crate) async fn recovery_agent(
     store: &agenta_core::Store,
     agent_id: &str,
     group_id: Option<&str>,
@@ -3029,7 +3189,9 @@ async fn runtime_recovery_context(
         if let Some(mode) = session
             .codex_options
             .as_ref()
-            .and_then(|options| options.permission_mode.clone())
+            .and_then(|options| options.permission_mode.clone().or_else(|| {
+                options.permission_preset.map(|preset| preset.approval_policy().into())
+            }))
         {
             Some(mode)
         } else {

@@ -1032,6 +1032,25 @@ impl Store {
         .await?)
     }
 
+    pub async fn latest_composer_choices(
+        &self,
+        session_id: &str,
+        field: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let data = sqlx::query_scalar::<_, String>(
+            "SELECT CASE WHEN json_type(data, ?2) = 'array' THEN json_extract(data, ?2) ELSE 'null' END
+             FROM session_events
+             WHERE session_id = ?1 AND json_extract(data, '$.kind') = 'status'
+               AND json_type(data, ?2) IS NOT NULL
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(format!("$.data.composer.{field}"))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(data.as_deref().map(serde_json::from_str).transpose()?.flatten())
+    }
+
     pub async fn get_session_event(&self, session_id: &str, seq: i64) -> Result<Option<SessionEvent>> {
         let data = sqlx::query_scalar::<_, String>(
             "SELECT data FROM session_events WHERE session_id = ? AND seq = ?",

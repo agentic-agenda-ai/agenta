@@ -1,7 +1,9 @@
 use crate::state::AppState;
 use agenta_protocol::{
-    RpcError, RuntimeKind, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
+    CodexPermissionPreset, RpcError, RuntimeKind, ServerEvent, Session, SessionEvent,
+    SessionEventKind, SessionStatus,
 };
+use agenta_runtime::{codex, manager::PermissionUpdate};
 use chrono::Utc;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -39,77 +41,57 @@ pub(crate) async fn configure_permissions(
     if mode.is_empty() {
         return Err(rpc_error(-32602, "请选择权限模式"));
     }
-    let _update = state.session_updates.lock().await;
+    let mut update = state.session_updates.lock().await;
     let mut session = open_session(state, session_id).await?;
-    let preset = agenta_runtime::codex::parse_permission_preset(&mode);
-    if preset.is_some()
-        && (session.runtime != RuntimeKind::Codex
-            || crate::space_worker::is_shared_session(session_id))
-    {
+    let preset = codex::parse_permission_preset(&mode);
+    if preset.is_some() && (session.runtime != RuntimeKind::Codex || crate::space_worker::is_shared_session(session_id)) {
         return Err(rpc_error(-32009, "权限配置仅适用于非共享 Codex 对话"));
     }
-    if let (Some(group_id), Some(workspace_id)) = (&session.group_id, &session.workspace_id) {
-        let group = state
-            .store
-            .get_group(group_id)
-            .await
-            .map_err(|error| rpc_error(-32000, error))?
-            .ok_or_else(|| rpc_error(-32009, "会话的小组已不存在"))?;
-        if !group.allows_workspace(workspace_id) {
-            return Err(rpc_error(-32009, "小组无权访问此工作区"));
-        }
+    if session.runtime != RuntimeKind::Codex {
+        return Err(rpc_error(-32009, "当前运行时不支持切换审批方式"));
     }
-
-    if state.runtime_manager.is_running(session_id).await {
-        // The runtime checks the offered modes and emits the confirmed selection
-        // into the session event stream in provider order.
-        state
-            .runtime_manager
-            .configure_permissions(session_id, mode.clone())
-            .await
-            .map_err(|error| rpc_error(-32009, error))?;
-    } else if let Some(preset) = preset {
-        let available = crate::conversation_provider::codex_permission_presets(
-            state, Some(&session), Default::default(),
-        ).await?;
-        if !available.contains(&preset) {
-            return Err(rpc_error(-32009, "当前 Codex 会话不支持此权限配置"));
-        }
-    } else {
-        if session.runtime != RuntimeKind::Codex {
-            return Err(rpc_error(-32009, "当前运行时不支持切换审批方式"));
-        }
-        if !matches!(mode.as_str(), "on-request" | "never") {
-            return Err(rpc_error(-32602, "当前 Codex 会话不支持此权限模式"));
-        }
-        let events = state
-            .store
-            .list_events(session_id, None)
-            .await
-            .map_err(|error| rpc_error(-32000, error))?;
-        let recorded_modes = events.iter().rev().find_map(|event| {
-            event
-                .data
-                .as_ref()?
-                .pointer("/composer/permissionModes")?
-                .as_array()
-                .cloned()
-        });
-        if let Some(allowed) = recorded_modes {
-            if !allowed.iter().any(|value| value.as_str() == Some(mode.as_str())) {
-                return Err(rpc_error(-32009, "当前 Codex 会话不支持此权限模式"));
+    if preset.is_none() && !matches!(mode.as_str(), "on-request" | "never") {
+        return Err(rpc_error(-32602, "当前 Codex 会话不支持此权限模式"));
+    }
+    let limits = validate_permission_scope(state, &session, preset).await?;
+    let mut running = state.runtime_manager.is_running(session_id).await;
+    if !confirm_idle_permissions(state, &session, &mode, running).await? {
+        // During a turn, the saved choice belongs to the next admission. Use
+        // the running provider's catalog when it has already reported one.
+        let field = if preset.is_some() { "permissionPresets" } else { "permissionModes" };
+        let recorded = reported_choices(state, session_id, field).await?;
+        let supported = match (preset, recorded) {
+            (Some(_), Some(choices)) if running => choices.contains(&mode),
+            (Some(preset), _) => {
+                // A cold probe starts a separate process. Events, stop and
+                // approval RPCs must keep flowing while that process is starting.
+                drop(update);
+                let choices = crate::conversation_provider::codex_permission_presets(
+                    state, Some(&session), Default::default(),
+                ).await?;
+                update = state.session_updates.lock().await;
+                let latest = open_session(state, session_id).await?;
+                if !same_permission_scope(&session, &latest)
+                    || validate_permission_scope(state, &latest, Some(preset)).await? != limits
+                {
+                    return Err(rpc_error(-32009, "会话权限配置已变化，请重试"));
+                }
+                session = latest;
+                running = state.runtime_manager.is_running(session_id).await;
+                if confirm_idle_permissions(state, &session, &mode, running).await? {
+                    true
+                } else if running {
+                    reported_choices(state, session_id, field).await?
+                        .map_or_else(|| choices.contains(&preset), |reported| reported.contains(&mode))
+                } else {
+                    choices.contains(&preset)
+                }
             }
+            (None, choices) => choices.is_none_or(|choices| choices.contains(&mode)),
+        };
+        if !supported {
+            return Err(rpc_error(-32009, "当前 Codex 会话不支持此权限模式"));
         }
-        let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Status);
-        event.data = Some(json!({ "composer": { "permissionMode": mode } }));
-        state
-            .store
-            .append_event(&mut event)
-            .await
-            .map_err(|error| rpc_error(-32000, error))?;
-        session.event_count += 1;
-        session.last_event_at = Some(event.created_at);
-        state.broadcast(ServerEvent::SessionEvent { event });
     }
 
     let options = session.codex_options.get_or_insert_with(Default::default);
@@ -117,16 +99,83 @@ pub(crate) async fn configure_permissions(
         options.permission_preset = Some(preset);
         options.permission_mode = Some(preset.approval_policy().into());
     } else {
-        options.permission_mode = Some(mode);
+        options.permission_mode = Some(mode.clone());
     }
     session.updated_at = Utc::now();
-    state
-        .store
-        .save_session(&session)
-        .await
-        .map_err(|error| rpc_error(-32000, error))?;
+    if !running && !crate::conversation_queue::busy(&session) && preset.is_none() {
+        // Existing idle legacy clients read the saved policy from the transcript.
+        let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Status);
+        event.data = Some(json!({ "composer": { "permissionMode": mode } }));
+        state.store.save_session_with_event(&mut session, &mut event).await
+            .map_err(|error| rpc_error(-32000, error))?;
+        state.broadcast(ServerEvent::SessionEvent { event });
+    } else {
+        state.store.save_session(&session).await
+            .map_err(|error| rpc_error(-32000, error))?;
+    }
     state.broadcast(ServerEvent::SessionUpserted { session: session.clone() });
+    drop(update);
     Ok(session)
+}
+
+async fn confirm_idle_permissions(
+    state: &AppState,
+    session: &Session,
+    mode: &str,
+    running: bool,
+) -> Result<bool, RpcError> {
+    if !running || crate::conversation_queue::busy(session) || !state.runtime_manager.is_ready(&session.id).await {
+        return Ok(false);
+    }
+    // The provider can observe a new turn before the event pump does.
+    let result = state.runtime_manager.configure_permissions(&session.id, mode.into()).await
+        .map_err(|error| rpc_error(-32009, error))?;
+    Ok(result == PermissionUpdate::Confirmed)
+}
+
+async fn reported_choices(state: &AppState, session_id: &str, field: &str) -> Result<Option<Vec<String>>, RpcError> {
+    state.store.latest_composer_choices(session_id, field).await
+        .map_err(|error| rpc_error(-32000, error))
+}
+
+async fn validate_permission_scope(
+    state: &AppState,
+    session: &Session,
+    preset: Option<CodexPermissionPreset>,
+) -> Result<Option<(bool, bool, bool)>, RpcError> {
+    if let Some(group_id) = &session.group_id {
+        let group = state.store.get_group(group_id).await
+            .map_err(|error| rpc_error(-32000, error))?
+            .ok_or_else(|| rpc_error(-32009, "会话的小组已不存在"))?;
+        if session.workspace_id.as_ref().is_some_and(|id| !group.allows_workspace(id)) {
+            return Err(rpc_error(-32009, "小组无权访问此工作区"));
+        }
+    }
+    let Some(preset) = preset else { return Ok(None); };
+    let agent = crate::rpc::recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
+    let limits = &agent.permissions;
+    if !codex::permission_preset_allowed(preset, limits) {
+        return Err(rpc_error(-32009, "当前 Agent 或小组不允许此权限配置"));
+    }
+    Ok(Some((limits.can_write, limits.can_network, limits.can_run_commands)))
+}
+
+fn same_permission_scope(previous: &Session, latest: &Session) -> bool {
+    fn selection(session: &Session) -> Option<(Option<CodexPermissionPreset>, Option<&str>)> {
+        let options = session.codex_options.as_ref()?;
+        Some((options.permission_preset, options.permission_mode.as_deref()))
+            .filter(|(preset, mode)| preset.is_some() || mode.is_some())
+    }
+
+    previous.runtime == latest.runtime
+        && previous.agent_id == latest.agent_id
+        && previous.group_id == latest.group_id
+        && previous.membership_id == latest.membership_id
+        && previous.workspace_id == latest.workspace_id
+        && previous.worktree_path == latest.worktree_path
+        && previous.todo_id == latest.todo_id
+        && previous.native_session_id.as_ref().is_none_or(|id| latest.native_session_id.as_ref() == Some(id))
+        && selection(previous) == selection(latest)
 }
 
 async fn open_session(state: &AppState, session_id: &str) -> Result<Session, RpcError> {

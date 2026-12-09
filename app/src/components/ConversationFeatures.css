@@ -20,7 +20,6 @@
 .draft-image-preview > summary { list-style: none; cursor: zoom-in; }
 .draft-image-preview > summary img { width: 26px; height: 24px; object-fit: cover; border-radius: 4px; display: block; }
 .draft-image-expanded { position: absolute; z-index: 6; bottom: calc(100% + 7px); left: 0; display: block; width: max-content; max-width: min(420px, 45vw); max-height: 36vh; object-fit: contain; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); box-shadow: 0 6px 24px #16203a40; }
-.composer-steer { white-space: nowrap; font-size: 11px; padding-inline: 6px; }
 .conversation-changes-dialog { display: flex; flex-direction: column; gap: 10px; width: min(980px, 92vw); height: min(84vh, 780px); max-height: 86vh; padding: 14px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
 .conversation-changes-dialog > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .conversation-changes-dialog > header h3 { margin: 0; }

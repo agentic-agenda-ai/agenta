@@ -301,6 +301,10 @@ pub async fn run(
             RuntimeCommand::Steer { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("只有 Codex 会话支持追加消息")));
             }
+            RuntimeCommand::Resume { reply, .. } => {
+                tx.reject_send();
+                let _ = reply.send(Err(anyhow::anyhow!("模拟运行时没有原生会话")));
+            }
             RuntimeCommand::ConfigureAcpModel { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("只有 ACP 会话支持此模型配置")));
             }
@@ -308,8 +312,10 @@ pub async fn run(
             | RuntimeCommand::ConfigureAcpEffort { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("只有 ACP 会话支持此选项配置")));
             }
-            RuntimeCommand::AnswerQuestion { reply, .. }
-            | RuntimeCommand::ConfigurePermissions { reply, .. } => {
+            RuntimeCommand::AnswerQuestion { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!("此运行时不提供这个对话操作")));
+            }
+            RuntimeCommand::ConfigurePermissions { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("此运行时不提供这个对话操作")));
             }
             RuntimeCommand::Approve {

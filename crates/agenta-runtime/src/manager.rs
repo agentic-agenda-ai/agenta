@@ -90,6 +90,13 @@ pub enum RuntimeCommand {
         approval_reviewer: ApprovalReviewer,
         event_data: Option<serde_json::Value>,
     },
+    Resume {
+        native_session_id: String,
+        codex_options: Option<CodexTurnOptions>,
+        approval_reviewer: ApprovalReviewer,
+        restart_seq: Option<i64>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     Steer {
         expected_turn_id: String,
         text: String,
@@ -117,7 +124,7 @@ pub enum RuntimeCommand {
     },
     ConfigurePermissions {
         mode: String,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<PermissionUpdate>>,
     },
     Interrupt { expected_anchor: Option<String> },
     Approve {
@@ -129,6 +136,34 @@ pub enum RuntimeCommand {
         reply: oneshot::Sender<()>,
     },
     Stop,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PermissionUpdate {
+    Confirmed,
+    NextTurn,
+}
+
+pub const CONTINUE_IN_CONTEXT_PROMPT: &str = "请根据原会话和已有结果确认上一轮状态。工作已完成时直接汇报结果；还有未完成事项时，从断点继续并保留已完成的工作。";
+
+pub(crate) fn resume_notice(
+    session_id: &str,
+    manual_text: &str,
+    restart_seq: Option<i64>,
+) -> SessionEvent {
+    let (text, data) = match restart_seq {
+        Some(seq) => (
+            "已自动继续原会话。",
+            serde_json::json!({"autoResume": true, "reason": "daemonRestart", "restartSeq": seq}),
+        ),
+        None => (
+            manual_text,
+            serde_json::json!({"autoResume": true, "reason": "manualResume"}),
+        ),
+    };
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Notice).text(text);
+    event.data = Some(data);
+    event
 }
 
 #[derive(Debug)]
@@ -455,6 +490,31 @@ impl RuntimeManager {
         .await
     }
 
+    pub async fn resume_reserved(
+        &self,
+        session_id: &str,
+        reservation: &SendReservation,
+        native_session_id: String,
+        codex_options: Option<CodexTurnOptions>,
+        approval_reviewer: ApprovalReviewer,
+        restart_seq: Option<i64>,
+    ) -> Result<()> {
+        let (reply, acknowledgement) = oneshot::channel();
+        self.command_inner(
+            session_id,
+            RuntimeCommand::Resume {
+                native_session_id,
+                codex_options,
+                approval_reviewer,
+                restart_seq,
+                reply,
+            },
+            Some(reservation),
+        )
+        .await?;
+        acknowledgement.await.context("会话已结束，未收到续跑确认")?
+    }
+
     pub async fn reserve_send(&self, session_id: &str) -> Result<SendReservation> {
         let reservation = {
             let sessions = self.sessions.read().await;
@@ -587,7 +647,7 @@ impl RuntimeManager {
         acknowledgement.await.map_err(|_| anyhow!("会话已结束，未收到回答确认"))?
     }
 
-    pub async fn configure_permissions(&self, session_id: &str, mode: String) -> Result<()> {
+    pub async fn configure_permissions(&self, session_id: &str, mode: String) -> Result<PermissionUpdate> {
         let (reply, acknowledgement) = oneshot::channel();
         self.command(session_id, RuntimeCommand::ConfigurePermissions { mode, reply }).await?;
         acknowledgement.await.map_err(|_| anyhow!("会话已结束，未收到权限设置确认"))?
@@ -662,7 +722,7 @@ impl RuntimeManager {
                 .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?;
             (handle.tx.clone(), handle.events.clone())
         };
-        let is_send = matches!(command, RuntimeCommand::Send { .. });
+        let is_send = matches!(command, RuntimeCommand::Send { .. } | RuntimeCommand::Resume { .. });
         if is_send && reservation.is_none() && !events.reserve_send() {
             return Err(anyhow!("当前回合还未结束，无法开始新回合"));
         }

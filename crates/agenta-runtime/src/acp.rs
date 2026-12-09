@@ -7,8 +7,8 @@
 //! only needs a launch descriptor and a capability probe.
 
 use crate::manager::{
-    attachment_prompt, composer_event, native_session_event,
-    status_event, RuntimeAttachment, RuntimeCommand, RuntimeContext,
+    attachment_prompt, composer_event, native_session_event, resume_notice, status_event,
+    RuntimeAttachment, RuntimeCommand, RuntimeContext, CONTINUE_IN_CONTEXT_PROMPT,
 };
 use crate::RuntimeEvents;
 use crate::{acp_skills, skill_catalog};
@@ -1431,6 +1431,7 @@ struct ActiveAcpPrompt {
     attachments: Vec<RuntimeAttachment>,
     retry_count: u8,
     had_output: bool,
+    continuation: bool,
 }
 
 struct AcpClient {
@@ -1809,7 +1810,7 @@ impl AcpClient {
                         && self
                             .active_prompt
                             .as_ref()
-                            .is_some_and(|active| active.retry_count < ACP_MAX_PROMPT_RETRIES)
+                            .is_some_and(|active| !active.continuation && active.retry_count < ACP_MAX_PROMPT_RETRIES)
                     {
                         self.accept_queued_prompt(tx, &ctx.session_id);
                         let active = self.active_prompt.as_mut().unwrap();
@@ -1829,7 +1830,9 @@ impl AcpClient {
                         emit(tx, err_event);
                     } else {
                         self.pending_queued_message = None;
-                        let turn_id = self.active_prompt.take().map(|active| active.turn_id);
+                        let active = self.active_prompt.take();
+                        let continuation = active.as_ref().is_some_and(|prompt| prompt.continuation);
+                        let turn_id = active.map(|prompt| prompt.turn_id);
                         let mut err_event =
                             SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
                         err_event.text = Some(text.to_string());
@@ -1844,10 +1847,12 @@ impl AcpClient {
                         if let Some(steer) = next_steer {
                             self.dispatch_steer(steer, tx, ctx).await;
                         } else {
-                            emit(
-                                tx,
-                                status_event(&ctx.session_id, SessionStatus::WaitingInput),
-                            );
+                            let status = if continuation {
+                                SessionStatus::Failed
+                            } else {
+                                SessionStatus::WaitingInput
+                            };
+                            emit(tx, status_event(&ctx.session_id, status));
                         }
                     }
                 } else {
@@ -2499,11 +2504,15 @@ impl AcpClient {
             .session_id
             .clone()
             .ok_or_else(|| anyhow!("ACP session 尚未创建"))?;
+        let continuation = message
+            .as_ref()
+            .and_then(|event| event.data.as_ref())
+            .and_then(|data| data["autoResume"].as_bool()) == Some(true);
         let with_history = self
             .history_context
             .as_ref()
             // The provider needs the native command at the start of the prompt.
-            .filter(|_| !native_slash_prompt(text))
+            .filter(|_| !continuation && !native_slash_prompt(text))
             .map(|context| format!("{context}\n\n{text}"));
         let params = prompt_params(
             &session_id,
@@ -2525,6 +2534,7 @@ impl AcpClient {
             attachments: attachments.to_vec(),
             retry_count: 0,
             had_output: false,
+            continuation,
         });
         self.assistant_text.clear();
         match message {
@@ -3422,7 +3432,9 @@ pub async fn run(
             resumed,
             "ACP session ready"
         );
-        emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+        if client.pending_permissions.is_empty() {
+            emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+        }
     }
 
     tx.confirm_resume(Ok(()));
@@ -3451,6 +3463,29 @@ pub async fn run(
                                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                             }
                         }
+                    }
+                    RuntimeCommand::Resume { native_session_id, reply, .. } => {
+                        client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
+                        let result = if reply.is_closed()
+                            || client.session_id.as_deref() != Some(native_session_id.as_str())
+                            || client.pending_prompt_id.is_some()
+                            || client.pending_retry_deadline.is_some()
+                            || !client.pending_permissions.is_empty()
+                        {
+                            tx.reject_send();
+                            Err(anyhow!("原 ACP 会话已变更，或仍在运行或等待审批"))
+                        } else {
+                            tx.begin_send();
+                            // ACP session/resume only attaches the context. The legacy
+                            // continuation prompt starts work on that same session.
+                            let notice = resume_notice(&session_id, "已在原 ACP 会话中请求继续运行。", None);
+                            let sent = client.prompt(CONTINUE_IN_CONTEXT_PROMPT, &[], Some(notice), &tx, &ctx).await;
+                            if sent.is_err() {
+                                tx.reject_turn_start();
+                            }
+                            sent
+                        };
+                        let _ = reply.send(result);
                     }
                     RuntimeCommand::Steer { text, attachments, queue_id, reply, .. } => {
                         client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
@@ -4941,6 +4976,75 @@ done
             assert_ne!(event.kind, SessionEventKind::TurnStarted);
             assert!(event.data.and_then(|d| d.get("nativeSessionId").cloned()).is_none());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_manual_resume_uses_the_original_session_and_reports_a_failed_prompt() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "ACP resume fixture",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/load"'*'"sessionId":"original"'*)
+            printf '%s\n' '{"method":"session/update","params":{"sessionId":"original","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old transcript"}}}}'
+            printf '{"id":%s,"result":{}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*'"sessionId":"original"'*)
+            case "$request" in *'从断点继续'*) ;; *) exit 8 ;; esac
+            printf '{"id":%s,"error":{"code":-32000,"message":"connection reset"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 9 ;;
+    esac
+done
+"#,
+        );
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.send_initial_prompt = false;
+        ctx.resume_session_id = Some("original".into());
+        let (cmd_tx, cmd_rx) = mpsc::channel(2);
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let runtime_events = RuntimeEvents::new(event_tx, true, true);
+        let task = tokio::spawn(run(ctx, cmd_rx, runtime_events.clone(), launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            runtime_events.wait_for_resume().await?;
+            assert!(runtime_events.reserve_send());
+            let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+            cmd_tx.send(RuntimeCommand::Resume {
+                native_session_id: "original".into(),
+                codex_options: None,
+                approval_reviewer: Default::default(),
+                restart_seq: None,
+                reply,
+            }).await?;
+            acknowledgement.await??;
+            let mut saw_notice = false;
+            while let Some(delivery) = events.recv().await {
+                let event = delivery.event;
+                assert_ne!(event.kind, SessionEventKind::UserMessage);
+                assert_ne!(event.text.as_deref(), Some("old transcript"));
+                saw_notice |= event.kind == SessionEventKind::Notice
+                    && event.data == Some(json!({"autoResume": true, "reason": "manualResume"}));
+                if event.kind == SessionEventKind::Error {
+                    assert_eq!(event.text.as_deref(), Some("connection reset"));
+                    assert_eq!(event.data.unwrap()["willRetry"], false);
+                }
+                if event.status.as_deref() == Some("failed") {
+                    break;
+                }
+            }
+            assert!(saw_notice);
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
         Ok(())
     }
 

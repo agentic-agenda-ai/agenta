@@ -125,8 +125,8 @@ impl AppState {
     }
 
     /// A daemon restart cannot keep provider processes alive. The service
-    /// marks mid-flight sessions interrupted while preserving their native
-    /// conversation ids for the next send.
+    /// marks mid-flight sessions interrupted while preserving the native
+    /// conversation ids and turn evidence needed by startup recovery.
     async fn recover_sessions(&self) -> Result<()> {
         let recovered = service::recover_active_sessions(&self.store).await?;
         if recovered > 0 {

@@ -13,6 +13,8 @@ mod delivery;
 mod pr;
 mod projects;
 mod queue;
+#[cfg(unix)]
+mod resume;
 mod reviewer;
 mod router;
 mod spaces;

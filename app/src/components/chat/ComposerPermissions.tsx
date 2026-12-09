@@ -44,24 +44,29 @@ export function ComposerPermissionsSection({
   title,
   value,
   options,
+  hint,
   onChange,
 }: {
   title?: string;
   value: string;
   options: readonly PermissionOptionItem[];
+  hint?: string;
   onChange: (value: string) => void;
 }) {
   const [previewMode, setPreviewMode] = useState<string | null>(null);
   const shownMode = previewMode ?? value;
   const shown = options.find((option) => option.value === shownMode) ?? options[0];
   const descriptionId = useId();
+  const hintId = hint ? `${descriptionId}-hint` : undefined;
   if (!shown) return null;
 
   return (
     <div data-composer-permissions="" className="grid w-72 gap-1.5 px-2 py-1.5">
       <div className="font-medium text-muted-foreground text-xs">{title ?? t("权限")}</div>
+      {hint ? <p id={hintId} className="text-muted-foreground text-xs leading-4">{hint}</p> : null}
       <MenuPrimitive.RadioGroup
         aria-label={title ?? t("权限")}
+        aria-describedby={hintId}
         value={value}
         onValueChange={(nextValue: string) => {
           if (nextValue !== value) onChange(nextValue);
@@ -131,6 +136,7 @@ export function ComposerPermissionsMenu({
   disabled,
   disabledTitle,
   tooltip,
+  hint,
   variant = "context",
   className,
   onChange,
@@ -142,6 +148,7 @@ export function ComposerPermissionsMenu({
   disabled?: boolean;
   disabledTitle?: string;
   tooltip?: string;
+  hint?: string;
   variant?: "context" | "picker-footer";
   className?: string;
   onChange: (value: string) => void;
@@ -151,7 +158,7 @@ export function ComposerPermissionsMenu({
   const currentOption = options.find((option) => option.value === value);
   const effectiveTooltip = disabled
     ? disabledTitle
-    : tooltip ?? (currentOption ? `${title}：${currentOption.label} — ${currentOption.description}` : title);
+    : tooltip ?? (hint ? `${selectedLabel} · ${hint}` : currentOption ? `${title}：${currentOption.label} — ${currentOption.description}` : title);
 
   const trigger = (
     <MenuTrigger
@@ -204,6 +211,7 @@ export function ComposerPermissionsMenu({
           title={title}
           value={value}
           options={options}
+          hint={hint}
           onChange={(nextValue) => {
             onChange(nextValue);
             setOpen(false);

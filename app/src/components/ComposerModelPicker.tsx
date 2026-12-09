@@ -55,6 +55,8 @@ export function ComposerModelPicker({
   permissionOptions,
   permissionSelectedLabel,
   permissionDisabled,
+  permissionDisabledTitle,
+  permissionHint,
   onSelectTarget,
   onSaveWorkspaceDefault,
   onResetWorkspaceDefault,
@@ -84,6 +86,8 @@ export function ComposerModelPicker({
   permissionOptions?: readonly PermissionOptionItem[];
   permissionSelectedLabel?: string;
   permissionDisabled?: boolean;
+  permissionDisabledTitle?: string;
+  permissionHint?: string;
   onSelectTarget: (target: {
     runtime: RuntimeKind;
     modelId: string;
@@ -678,8 +682,9 @@ export function ComposerModelPicker({
               permissionSelectedLabel ?? permissionName?.(activePermissionMode) ?? activePermissionMode
             }
             options={fallbackPermissionOptions}
+            hint={permissionHint}
             disabled={permissionDisabled ?? (!connected || (isSession && runtimeBusy))}
-            disabledTitle={isSession && runtimeBusy ? t("当前回合结束后可用") : undefined}
+            disabledTitle={permissionDisabledTitle}
             onChange={onSelectPermission}
           />
         ) : null}

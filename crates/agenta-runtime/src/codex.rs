@@ -1,7 +1,7 @@
 use crate::manager::{
-    attachment_prompt, composer_event, native_session_event, queued_user_message_event,
-    status_event, user_message_event_with_data, RuntimeAttachment, RuntimeCommand, RuntimeContext,
-    SteerError,
+    attachment_prompt, composer_event, native_session_event, queued_user_message_event, resume_notice,
+    status_event, user_message_event_with_data, PermissionUpdate, RuntimeAttachment, RuntimeCommand,
+    RuntimeContext, SteerError,
 };
 use crate::RuntimeEvents;
 use agenta_protocol::{
@@ -22,6 +22,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 mod interaction;
+pub use interaction::permission_preset_allowed;
 use interaction::{
     context_usage, permission_modes, permission_presets, permission_profile, rate_limit_bucket,
     runtime_limit, UserInputRequest, DEFAULT_PERMISSION_MODE, PERMISSION_MODES,
@@ -148,13 +149,33 @@ struct PendingSteer {
 
 struct PendingTurnStart {
     settings: Map<String, Value>,
+    permission_settings: Map<String, Value>,
     turn_generation: u64,
+    continuation: Option<PendingContinuation>,
+}
+
+struct PendingContinuation {
+    restart_seq: Option<i64>,
+    reply: Option<oneshot::Sender<Result<()>>>,
+}
+
+impl PendingContinuation {
+    fn confirm(&mut self, tx: &RuntimeEvents, session_id: &str) {
+        if let Some(reply) = self.reply.take() {
+            emit(
+                tx,
+                resume_notice(session_id, "已在原 Codex 会话中继续运行。", self.restart_seq),
+            );
+            let _ = reply.send(Ok(()));
+        }
+    }
 }
 
 struct CodexClient {
     stdin: tokio::process::ChildStdin,
     next_id: u64,
     thread_id: Option<String>,
+    native_thread_active: bool,
     turn_id: Option<String>,
     turn_generation: u64,
     initial_turn_request: Option<u64>,
@@ -163,6 +184,7 @@ struct CodexClient {
     pending_steers: HashMap<u64, PendingSteer>,
     native_turn: Option<NativeTurn>,
     composer: Map<String, Value>,
+    thread_permissions: Map<String, Value>,
     model_rerouted: bool,
     pending: HashMap<String, PendingApproval>,
     pending_questions: HashMap<String, PendingQuestion>,
@@ -202,6 +224,7 @@ impl CodexClient {
             stdin,
             next_id: 1,
             thread_id: None,
+            native_thread_active: false,
             turn_id: None,
             turn_generation: 0,
             initial_turn_request: None,
@@ -210,6 +233,7 @@ impl CodexClient {
             pending_steers: HashMap::new(),
             native_turn: None,
             composer: Map::new(),
+            thread_permissions: Map::new(),
             model_rerouted: false,
             pending: HashMap::new(),
             pending_questions: HashMap::new(),
@@ -339,15 +363,19 @@ impl CodexClient {
         mode: &str,
         tx: &RuntimeEvents,
         ctx: &RuntimeContext,
-    ) -> Result<()> {
-        ensure!(self.idle(), "请等当前回合结束后再切换权限模式");
+    ) -> Result<PermissionUpdate> {
+        if !self.idle() {
+            return Ok(PermissionUpdate::NextTurn);
+        }
         let preset = parse_permission_preset(mode);
-        let mut params = if let Some(preset) = preset {
+        let params = if let Some(preset) = preset {
             ensure!(
                 self.discover_permission_presets(msg_rx, tx, ctx).await?.contains(&preset),
                 "当前 Codex 会话不支持此权限配置"
             );
-            ensure!(self.idle(), "请等当前回合结束后再切换权限模式");
+            if !self.idle() {
+                return Ok(PermissionUpdate::NextTurn);
+            }
             json!({
                 "permissions": permission_profile(preset, ctx.agent.permissions.can_write),
                 "approvalPolicy": preset.approval_policy(),
@@ -363,7 +391,18 @@ impl CodexClient {
             );
             json!({"approvalPolicy": mode})
         };
-        let approval_policy = params["approvalPolicy"].clone();
+        self.update_thread_permissions(msg_rx, params, tx, ctx).await?;
+        Ok(PermissionUpdate::Confirmed)
+    }
+
+    async fn update_thread_permissions(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        mut params: Value,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+    ) -> Result<()> {
+        let settings = permission_settings(&params);
         let thread_id = self
             .thread_id
             .as_deref()
@@ -373,10 +412,13 @@ impl CodexClient {
             .request(msg_rx, "thread/settings/update", params, tx, ctx)
             .await?;
         ensure!(
-            preset.is_none() || confirmation.is_object(),
+            !settings.contains_key("permissions") || confirmation.is_object(),
             "Codex 未确认权限配置"
         );
-        self.publish_interaction_field(tx, &ctx.session_id, "permissionMode", approval_policy);
+        if let Some(policy) = settings.get("approvalPolicy") {
+            self.publish_interaction_field(tx, &ctx.session_id, "permissionMode", policy.clone());
+        }
+        self.thread_permissions.extend(settings);
         Ok(())
     }
 
@@ -393,7 +435,7 @@ impl CodexClient {
             let requirements = self
                 .request(msg_rx, "configRequirements/read", Value::Null, tx, ctx)
                 .await?;
-            Ok(permission_presets(&requirements, &profiles, ctx.agent.permissions.can_write))
+            Ok(permission_presets(&requirements, &profiles, &ctx.agent.permissions))
         })
         .await
         .context("读取 Codex 权限配置超时")?
@@ -563,12 +605,31 @@ impl CodexClient {
             if is_initial_turn {
                 self.initial_turn_request = None;
             }
-            let pending_prompt = self.pending_turn_starts.remove(&id);
+            let mut pending_prompt = self.pending_turn_starts.remove(&id);
+            let turn_id = message.pointer("/result/turn/id").and_then(Value::as_str);
+            let error = message.get("error");
+            if let Some(continuation) = pending_prompt
+                .as_mut()
+                .and_then(|pending| pending.continuation.as_mut())
+            {
+                if error.is_some() || turn_id.is_none_or(str::is_empty) {
+                    if let Some(reply) = continuation.reply.take() {
+                        tx.reject_turn_start();
+                        let text = error.and_then(|error| error.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Codex 没有返回续跑回合 ID");
+                        let _ = reply.send(Err(anyhow!("Codex 续跑失败：{text}")));
+                    }
+                    // A turn/started notification can confirm delivery before this reply.
+                    return Ok(());
+                }
+                continuation.confirm(tx, &ctx.session_id);
+            }
             let native_turn = self
                 .native_turn
                 .as_mut()
                 .filter(|turn| turn.request_id == id);
-            if let Some(error) = message.get("error") {
+            if let Some(error) = error {
                 let text = error
                     .get("message")
                     .and_then(Value::as_str)
@@ -593,8 +654,7 @@ impl CodexClient {
                         emit(tx, status_event(&ctx.session_id, SessionStatus::WaitingInput));
                     }
                 }
-            } else if let Some(turn_id) = message.pointer("/result/turn/id").and_then(Value::as_str)
-            {
+            } else if let Some(turn_id) = turn_id {
                 if let Some(turn) = native_turn.filter(|turn| turn.command == SlashCommand::Review)
                 {
                     turn.review_turn_id = Some(turn_id.to_owned());
@@ -609,8 +669,10 @@ impl CodexClient {
                     for (pending_id, pending) in &mut self.pending_turn_starts {
                         if *pending_id < id {
                             pending.settings.retain(|key, _| !pending_start.settings.contains_key(key));
+                            pending.permission_settings.retain(|key, _| !pending_start.permission_settings.contains_key(key));
                         }
                     }
+                    self.thread_permissions.extend(pending_start.permission_settings);
                     self.publish_composer(tx, &ctx.session_id, pending_start.settings);
                 }
             }
@@ -688,6 +750,11 @@ impl CodexClient {
                 if let Some(turn_id) = turn_id {
                     self.turn_id = Some(turn_id.to_owned());
                     self.turn_generation += 1;
+                    for continuation in self.pending_turn_starts.values_mut()
+                        .filter_map(|pending| pending.continuation.as_mut())
+                    {
+                        continuation.confirm(tx, session_id);
+                    }
                 }
                 if let Some(review_id) = self
                     .native_turn
@@ -748,6 +815,7 @@ impl CodexClient {
                     return Ok(());
                 }
                 self.turn_id = None;
+                self.native_thread_active = false;
                 self.turn_generation += 1;
                 self.interrupting_turn = None;
                 self.pending.clear();
@@ -903,7 +971,11 @@ impl CodexClient {
             }
             // Thread activity includes wait states and can precede turn/started.
             // Turn and approval events own the session status.
-            "thread/status/changed" => {}
+            "thread/status/changed" => {
+                if let Some(status) = params.pointer("/status/type").and_then(Value::as_str) {
+                    self.native_thread_active = status == "active";
+                }
+            }
             "serverRequest/resolved" => {
                 if let Some(request_id) = params.get("requestId") {
                     self.pending
@@ -1496,15 +1568,90 @@ impl CodexClient {
         params["approvalsReviewer"] = json!(approval_reviewer);
         self.add_skill_inputs(text, &mut params);
         if let Some(options) = options {
+            apply_turn_permissions(&mut params, options, ctx)?;
             apply_turn_options(&mut params, options, &self.composer, ctx);
         }
+        self.start_turn(params).await
+    }
+
+    async fn start_turn(&mut self, params: Value) -> Result<u64> {
         let fields = thread_composer_fields(&params, &Value::Null);
+        let permission_settings = permission_settings(&params);
         let id = self.send("turn/start", params).await?;
         self.pending_turn_starts.insert(id, PendingTurnStart {
             settings: fields,
+            permission_settings,
             turn_generation: self.turn_generation,
+            continuation: None,
         });
         Ok(id)
+    }
+
+    async fn resume_turn(
+        &mut self,
+        thread_id: &str,
+        options: Option<&CodexTurnOptions>,
+        approval_reviewer: ApprovalReviewer,
+        restart_seq: Option<i64>,
+        reply: oneshot::Sender<Result<()>>,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+    ) {
+        let result = async {
+            ensure!(!reply.is_closed(), "已取消续跑请求");
+            ensure!(self.thread_id.as_deref() == Some(thread_id), "原 Codex 线程已变更");
+            ensure!(self.idle() && !self.native_thread_active, "原 Codex 回合仍在运行或等待输入");
+            // Codex continues the saved context with zero input blocks, as T3 Code does.
+            let mut params = json!({
+                "threadId": thread_id,
+                "input": [],
+                "approvalsReviewer": approval_reviewer,
+            });
+            if let Some(options) = options {
+                apply_turn_permissions(&mut params, options, ctx)?;
+                apply_turn_options(&mut params, options, &self.composer, ctx);
+            }
+            self.start_turn(params).await
+        }.await;
+        match result {
+            Ok(id) => {
+                tx.begin_send();
+                self.pending_turn_starts.get_mut(&id).unwrap().continuation =
+                    Some(PendingContinuation {
+                        restart_seq,
+                        reply: Some(reply),
+                    });
+            }
+            Err(error) => {
+                tx.reject_send();
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    async fn send_prompt(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        tx: &RuntimeEvents,
+        text: &str,
+        attachments: &[RuntimeAttachment],
+        options: Option<&CodexTurnOptions>,
+        approval_reviewer: ApprovalReviewer,
+        ctx: &RuntimeContext,
+    ) -> Result<u64> {
+        // Native slash commands inherit thread defaults and take no turn options.
+        if let Some(options) = options.filter(|options| saved_permission_policy(options).is_some()) {
+            if SlashCommand::parse(text, attachments)?.is_some() {
+                let mut params = json!({});
+                apply_turn_permissions(&mut params, options, ctx)?;
+                if params.as_object().unwrap().iter()
+                    .any(|(key, value)| self.thread_permissions.get(key) != Some(value))
+                {
+                    self.update_thread_permissions(msg_rx, params, tx, ctx).await?;
+                }
+            }
+        }
+        self.send_composer(text, attachments, options, approval_reviewer, ctx).await
     }
 
     fn check_steer_target(&self, expected_turn_id: &str) -> Result<()> {
@@ -1707,6 +1854,7 @@ fn thread_composer_fields(settings: &Value, thread: &Value) -> Map<String, Value
         ("modelProvider", "modelProvider"),
         ("reasoningEffort", "effort"),
         ("serviceTier", "serviceTier"),
+        ("approvalPolicy", "permissionMode"),
     ]
     .into_iter()
     .filter_map(|(key, field)| {
@@ -1743,17 +1891,34 @@ fn service_tier(fast: bool) -> &'static str {
     }
 }
 
+fn permission_settings(params: &Value) -> Map<String, Value> {
+    ["approvalPolicy", "approvalsReviewer", "permissions"]
+        .into_iter()
+        .filter_map(|key| Some((key.into(), params.get(key)?.clone())))
+        .collect()
+}
+
+fn apply_turn_permissions(params: &mut Value, options: &CodexTurnOptions, ctx: &RuntimeContext) -> Result<()> {
+    if let Some(preset) = options.permission_preset {
+        ensure!(
+            permission_preset_allowed(preset, &ctx.agent.permissions),
+            "当前 Agent 或小组不允许此权限配置"
+        );
+        params["permissions"] = json!(permission_profile(preset, ctx.agent.permissions.can_write));
+        params["approvalsReviewer"] = json!(preset.reviewer());
+    }
+    if let Some(policy) = saved_permission_policy(options) {
+        params["approvalPolicy"] = json!(policy);
+    }
+    Ok(())
+}
+
 fn apply_turn_options(
     params: &mut Value,
     options: &CodexTurnOptions,
     composer: &Map<String, Value>,
     ctx: &RuntimeContext,
 ) {
-    if let Some(preset) = options.permission_preset {
-        params["permissions"] = json!(permission_profile(preset, ctx.agent.permissions.can_write));
-        params["approvalPolicy"] = json!(options.permission_mode.as_deref().unwrap_or(preset.approval_policy()));
-        params["approvalsReviewer"] = json!(preset.reviewer());
-    }
     if let Some(model) = &options.model {
         params["model"] = json!(model);
     }
@@ -1795,6 +1960,12 @@ fn apply_turn_options(
     }
 }
 
+fn saved_permission_policy(options: &CodexTurnOptions) -> Option<&str> {
+    options.permission_mode.as_deref().or_else(|| {
+        options.permission_preset.map(CodexPermissionPreset::approval_policy)
+    })
+}
+
 fn thread_start_params(ctx: &RuntimeContext) -> Value {
     let options = ctx.codex_options.as_ref();
     let model = options
@@ -1814,10 +1985,9 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
         "cwd": ctx.cwd,
         "model": model,
         "config": {"model_reasoning_effort": effort},
-        "approvalPolicy": ctx
-            .permission_mode
-            .as_deref()
-            .or_else(|| options.and_then(|options| options.permission_preset.map(CodexPermissionPreset::approval_policy)))
+        "approvalPolicy": options
+            .and_then(saved_permission_policy)
+            .or(ctx.permission_mode.as_deref())
             .unwrap_or(DEFAULT_PERMISSION_MODE),
         "approvalsReviewer": options
             .and_then(|options| options.permission_preset.map(CodexPermissionPreset::reviewer))
@@ -2170,8 +2340,10 @@ pub async fn run(
     emit(&tx, status_event(&session_id, SessionStatus::Starting));
     let selected_preset = ctx.codex_options.as_ref().and_then(|options| options.permission_preset);
     ensure!(
-        ctx.permission_mode
-            .as_deref()
+        ctx.codex_options
+            .as_ref()
+            .and_then(saved_permission_policy)
+            .or(ctx.permission_mode.as_deref())
             .is_none_or(|mode| PERMISSION_MODES.contains(&mode) || (selected_preset.is_some() && mode == "untrusted")),
         "当前 Codex 会话不支持已保存的权限模式"
     );
@@ -2323,6 +2495,9 @@ pub async fn run(
         "Codex 返回了不同的线程，消息尚未发送"
     );
     client.thread_id = Some(thread_id.clone());
+    client.native_thread_active = resumed
+        && thread.pointer("/thread/status/type").and_then(Value::as_str) == Some("active");
+    client.thread_permissions = permission_settings(&thread_params);
     emit(&tx, native_session_event(&session_id, &thread_id));
     let mut composer = thread_composer_fields(&thread, &thread["thread"]);
     composer.insert("permissionPresets".to_owned(), json!(presets));
@@ -2365,7 +2540,9 @@ pub async fn run(
     if let Some(prompt) = initial_message(&ctx) {
         client.discover_mentioned_skills(&prompt, &mut msg_rx, &tx, &ctx).await;
         match client
-            .send_composer(
+            .send_prompt(
+                &mut msg_rx,
+                &tx,
                 &prompt,
                 &ctx.initial_attachments,
                 ctx.codex_options.as_ref(),
@@ -2385,7 +2562,7 @@ pub async fn run(
                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
             }
         }
-    } else {
+    } else if client.idle() && !client.native_thread_active {
         emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
     }
 
@@ -2420,7 +2597,7 @@ pub async fn run(
                         tx.begin_send();
                         client.discover_mentioned_skills(&text, &mut msg_rx, &tx, &ctx).await;
                         match client
-                            .send_composer(&text, &attachments, codex_options.as_ref(), approval_reviewer, &ctx)
+                            .send_prompt(&mut msg_rx, &tx, &text, &attachments, codex_options.as_ref(), approval_reviewer, &ctx)
                             .await
                         {
                             Ok(request) => {
@@ -2442,6 +2619,23 @@ pub async fn run(
                                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                             }
                         }
+                    }
+                    RuntimeCommand::Resume {
+                        native_session_id,
+                        codex_options,
+                        approval_reviewer,
+                        restart_seq,
+                        reply,
+                    } => {
+                        client.resume_turn(
+                            &native_session_id,
+                            codex_options.as_ref(),
+                            approval_reviewer,
+                            restart_seq,
+                            reply,
+                            &tx,
+                            &ctx,
+                        ).await;
                     }
                     RuntimeCommand::Steer { expected_turn_id, text, attachments, queue_id, reply } => {
                         if let Err(error) = client.check_steer_target(&expected_turn_id) {
@@ -2939,10 +3133,11 @@ mod composer_tests {
             permission_modes(&json!({"requirements": null})),
         );
         client.turn_id = Some("active".into());
-        assert!(client
-            .configure_permissions(&mut msg_rx, "never", &tx, &ctx)
-            .await
-            .is_err());
+        assert_eq!(
+            client.configure_permissions(&mut msg_rx, "never", &tx, &ctx).await.unwrap(),
+            PermissionUpdate::NextTurn
+        );
+        assert_eq!(client.turn_id.as_deref(), Some("active"));
         client.turn_id = None;
         assert_eq!(client.next_id, 1);
 
@@ -2955,10 +3150,10 @@ mod composer_tests {
         assert_eq!(client.composer["permissionMode"], "on-request");
         assert!(events.try_recv().is_err());
         msgs.send(json!({"id": 2, "result": {}})).unwrap();
-        client
-            .configure_permissions(&mut msg_rx, "never", &tx, &ctx)
-            .await
-            .unwrap();
+        assert_eq!(
+            client.configure_permissions(&mut msg_rx, "never", &tx, &ctx).await.unwrap(),
+            PermissionUpdate::Confirmed
+        );
         for id in [1, 2] {
             assert_eq!(
                 read_wire(&mut wire).await,
@@ -2977,6 +3172,8 @@ mod composer_tests {
     #[test]
     fn native_permission_presets_require_provider_offers_within_the_agent_sandbox() {
         use CodexPermissionPreset::{ApproveForMe, AskForApproval, AutoAcceptEdits, FullAccess};
+        let all = agenta_protocol::AgentPermissions { can_network: true, ..Default::default() };
+        let no_write = agenta_protocol::AgentPermissions { can_write: false, ..all.clone() };
         let profiles = json!({"data": [
             {"id": ":workspace", "allowed": true},
             {"id": ":read-only", "allowed": true},
@@ -2984,30 +3181,91 @@ mod composer_tests {
             {"id": "custom", "allowed": true}
         ]});
         assert_eq!(
-            permission_presets(&json!({"requirements": null}), &profiles, true),
+            permission_presets(&json!({"requirements": null}), &profiles, &all),
             [AskForApproval, AutoAcceptEdits, ApproveForMe, FullAccess]
         );
         assert_eq!(
-            permission_presets(&json!({"requirements": null}), &profiles, false),
+            permission_presets(&json!({"requirements": null}), &profiles, &no_write),
             [AskForApproval, ApproveForMe]
         );
         assert_eq!(
             permission_presets(&json!({"requirements": {
                 "allowedApprovalsReviewers": ["user"],
                 "allowedSandboxModes": ["read-only"]
-            }}), &profiles, true),
+            }}), &profiles, &all),
             [AskForApproval]
         );
         assert_eq!(
             permission_presets(&json!({"requirements": {
                 "allowedApprovalPolicies": ["on-request"],
                 "allowedApprovalsReviewers": ["auto_review"]
-            }}), &profiles, false),
+            }}), &profiles, &no_write),
             [ApproveForMe]
         );
         let denied = json!({"data": [{"id": ":read-only", "allowed": false}]});
-        assert!(permission_presets(&json!({"requirements": null}), &denied, false).is_empty());
-        assert!(permission_presets(&json!({}), &profiles, true).is_empty());
+        assert!(permission_presets(&json!({"requirements": null}), &denied, &no_write).is_empty());
+        assert!(permission_presets(&json!({}), &profiles, &all).is_empty());
+        for restricted in [
+            agenta_protocol::AgentPermissions { can_network: false, ..all.clone() },
+            agenta_protocol::AgentPermissions { can_run_commands: false, ..all.clone() },
+        ] {
+            assert!(!permission_presets(&json!({"requirements": null}), &profiles, &restricted).contains(&FullAccess));
+        }
+    }
+
+    #[tokio::test]
+    async fn next_turn_sends_saved_legacy_policy_without_changing_its_sandbox() {
+        let (mut client, mut wire, _child) = wire_client();
+        let mut ctx = context(&std::env::temp_dir());
+        // The process could still carry the old policy after a change during startup.
+        ctx.permission_mode = Some("on-request".into());
+        let options = CodexTurnOptions {
+            model: Some("queued-model".into()),
+            reasoning_effort: Some("low".into()),
+            permission_mode: Some("never".into()),
+            ..Default::default()
+        };
+        ctx.codex_options = Some(options.clone());
+        assert_eq!(thread_start_params(&ctx)["approvalPolicy"], "never");
+        let request_id = client.send_composer("Continue", &[], Some(&options), ApprovalReviewer::User, &ctx).await.unwrap();
+        let next = read_wire(&mut wire).await;
+        assert_eq!(next["method"], "turn/start");
+        assert_eq!(next["params"]["threadId"], "thread");
+        assert_eq!(next["params"]["model"], "queued-model");
+        assert_eq!(next["params"]["effort"], "low");
+        assert_eq!(next["params"]["approvalPolicy"], "never");
+        assert_eq!(next["params"]["approvalsReviewer"], "user");
+        assert!(next["params"].get("permissions").is_none());
+        assert!(next["params"].get("sandboxPolicy").is_none());
+
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.handle_message(json!({"id": request_id, "result": {"turn": {"id": "next"}}}), &tx, &ctx).await.unwrap();
+        assert_eq!(events.try_recv().unwrap().data.unwrap()["composer"]["permissionMode"], "never");
+    }
+
+    #[tokio::test]
+    async fn native_command_confirms_pending_permissions_before_starting() {
+        let (mut client, mut wire, _child) = wire_client();
+        let (messages, mut msg_rx) = mpsc::unbounded_channel();
+        let (tx, _events) = crate::lifecycle::test_channel();
+        let ctx = context(&std::env::temp_dir());
+        let options = CodexTurnOptions {
+            permission_preset: Some(CodexPermissionPreset::ApproveForMe),
+            ..Default::default()
+        };
+        messages.send(json!({"id": 1, "error": {"message": "Policy denied"}})).unwrap();
+        assert!(client.send_prompt(&mut msg_rx, &tx, "/compact", &[], Some(&options), ApprovalReviewer::User, &ctx).await.is_err());
+        assert!(client.native_turn.is_none());
+        assert_eq!(read_wire(&mut wire).await["method"], "thread/settings/update");
+
+        messages.send(json!({"id": 2, "result": {}})).unwrap();
+        client.send_prompt(&mut msg_rx, &tx, "/compact", &[], Some(&options), ApprovalReviewer::User, &ctx).await.unwrap();
+        let settings = read_wire(&mut wire).await;
+        assert_eq!(settings["params"], json!({
+            "threadId": "thread", "permissions": ":workspace",
+            "approvalPolicy": "on-request", "approvalsReviewer": "auto_review",
+        }));
+        assert_eq!(read_wire(&mut wire).await["method"], "thread/compact/start");
     }
 
     #[tokio::test]
@@ -3400,6 +3658,44 @@ mod composer_tests {
         let steer = read_wire(&mut wire).await;
         assert_eq!(steer["method"], "turn/steer");
         assert_eq!(steer["params"]["expectedTurnId"], "next");
+    }
+
+    #[tokio::test]
+    async fn restart_resume_records_one_notice_after_codex_confirms_the_turn() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        let (reply, acknowledgement) = oneshot::channel();
+        client
+            .resume_turn("thread", None, Default::default(), Some(42), reply, &tx, &ctx)
+            .await;
+
+        let request = read_wire(&mut wire).await;
+        assert_eq!(request["method"], "turn/start");
+        assert_eq!(request["params"]["threadId"], "thread");
+        assert_eq!(request["params"]["input"], json!([]));
+        assert!(events.try_recv().is_err());
+
+        let turn = json!({"id": "resumed", "status": "inProgress"});
+        client
+            .handle_notification("turn/started", json!({"turn": turn}), &tx, &ctx)
+            .await
+            .unwrap();
+        client
+            .handle_message(json!({"id": request["id"], "result": {"turn": turn}}), &tx, &ctx)
+            .await
+            .unwrap();
+        acknowledgement.await.unwrap().unwrap();
+
+        let notice = events.try_recv().unwrap();
+        assert_eq!(notice.kind, SessionEventKind::Notice);
+        assert_eq!(
+            notice.data,
+            Some(json!({"autoResume": true, "reason": "daemonRestart", "restartSeq": 42}))
+        );
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event.kind, SessionEventKind::Notice | SessionEventKind::UserMessage));
+        }
     }
 
     #[tokio::test]

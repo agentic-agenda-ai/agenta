@@ -1,11 +1,12 @@
 import {
   ArchiveIcon,
-  ArrowUpIcon,
   ChevronDownIcon,
   EyeIcon,
   FolderIcon,
   GitBranchIcon,
+  LoaderCircleIcon,
   MoreHorizontalIcon,
+  PlayIcon,
   PlusIcon,
   SearchIcon,
   SquareIcon,
@@ -56,6 +57,7 @@ import { ApprovalBanner } from "./chat/ApprovalBanner";
 import { ComposerBanner } from "./chat/ComposerBanner";
 import { ComposerCheckoutMenu, type DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { ComposerPermissionsMenu, iconForPermissionMode, type PermissionOptionItem } from "./chat/ComposerPermissions";
+import { ComposerSendButton, type ComposerSendAction } from "./chat/ComposerSendButton";
 import { ComposerSurface, composerMainSurfaceClassName } from "./chat/ComposerSurface";
 import { FastBolt } from "./chat/EffortGlyph";
 import "./ConversationComposer.css";
@@ -64,12 +66,13 @@ export function canStopConversation(session: Session | undefined) {
   return session?.status === "starting" || session?.status === "running" || session?.status === "waiting_approval";
 }
 
-function TodoConversationStatus({ session, events, connected, submitting, stopping, recovery, standalone }: {
+function TodoConversationStatus({ session, events, connected, submitting, stopping, resuming, recovery, standalone }: {
   session: Session | undefined;
   events: SessionEvent[] | undefined;
   connected: boolean;
   submitting: boolean;
   stopping: boolean;
+  resuming: boolean;
   recovery: ReturnType<typeof conversationRecovery>;
   standalone?: boolean;
 }) {
@@ -105,15 +108,17 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
       label = "Agent 正在运行…";
       tone = "active";
     }
-  } else if (status === "starting" || submitting) {
-    label = restartPhase === "restoring" ? "正在恢复原会话…"
+  } else if (status === "starting" || submitting || resuming) {
+    label = resuming || restartPhase === "restoring" ? "正在恢复原会话…"
+      : restartPhase === "continuing" ? "正在自动续跑原会话…"
       : status === "starting" || (!standalone && !session) ? "正在启动 Agent…" : "发送中";
     tone = "active";
   } else if (status === "failed" || lastTurn?.kind === "error" || lastTurn?.status === "failed") {
     label = "执行失败";
     tone = "error";
   } else if (status === "interrupted" || lastTurn?.status === "interrupted") {
-    label = restartPhase === "restored" ? "原会话已恢复，可以继续对话。"
+    label = restartPhase === "restored" ? "原会话已接回，等待继续"
+      : restartPhase === "continuationFailed" ? "自动续跑失败，可以手动继续。"
       : restartPhase === "failed" ? "恢复原会话失败。"
       : recovery?.kind === "restart" ? "后台服务已重启，会话已中断"
       : recovery?.kind === "stopped" ? "已停止" : "会话已中断";
@@ -454,7 +459,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
   bannerSlot?: ReactNode;
 };
 
-type PalettePanel = "commands" | "context" | "review" | "branches" | "status"
+type PalettePanel = "commands" | "composerTools" | "context" | "review" | "branches" | "status"
   | "mentions" | "prs" | "skills" | "nativeOptions" | "nativeValues" | "permissions" | "reviewer";
 
 export function ConversationComposer(props: ConversationComposerProps) {
@@ -641,6 +646,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const [activeNativeOption, setActiveNativeOption] = useState<string>();
   const lastDraftPatch = useRef<ComposerDraftPatch | undefined>(undefined);
   const [sending, setSending] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [draftPreviewImage, setDraftPreviewImage] = useState<File>();
@@ -662,10 +668,17 @@ function SessionComposer(props: ConversationComposerProps) {
   const fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(false);
   const sendingNow = useRef(false);
+  const wasStopping = useRef(stopping);
+  const stopClickGuardUntil = useRef(0);
   const composing = useRef(false);
   const commandsId = useId();
   const inputHintId = useId();
   const attachmentHelpId = useId();
+  useLayoutEffect(() => {
+    // A second click after Stop lands must not activate Resume in the same slot.
+    if (wasStopping.current && !stopping) stopClickGuardUntil.current = performance.now() + 500;
+    wasStopping.current = stopping;
+  }, [stopping]);
   const trigger = inlineTrigger.exec(text.slice(0, cursor));
   const triggerPanel = trigger && (trigger[1] === "@" ? "mentions" : trigger[1] === "#" ? "prs" : "skills");
   const query = !filterFromInput ? filter
@@ -828,7 +841,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const legacyPermissions = !codex || standalone || hasCodexNativePermissions || checkingCodexPermissions ? [] : metadata.permissionModes?.length
     ? metadata.permissionModes
     : ["on-request", "never"];
-  const activePermissionMode = metadata.permissionMode ?? settings.permissionMode ?? "on-request";
+  const activePermissionMode = settings.permissionMode ?? metadata.permissionMode ?? "on-request";
   const permissionName = (mode: string) => t(mode === "on-request" ? "按需审批" : mode === "never" ? "不弹审批" : mode);
   const currentReviewer = approvalReviewer ?? session?.defaultApprovalReviewer ?? draftAgent?.approvalReviewer;
   const activePreset: CodexPermissionPreset | undefined =
@@ -965,30 +978,24 @@ function SessionComposer(props: ConversationComposerProps) {
             acpPermissionMode.name,
         )
       : selectedPermissionName;
-  const permissionDisabled = codex
-    ? submitting || sending || codexSetup.saving || acpSetup.pending || (Boolean(session) && runtimeBusy) || !connected
-    : submitting || sending || codexSetup.saving || acpSetup.pending || Boolean(acpModeDisabled);
+  const permissionDisabled = busy || !connected || (!codex && Boolean(acpModeDisabled));
   const permissionDisabledTitle = codex
-    ? session && runtimeBusy
-      ? waitForTurn
-      : undefined
+    ? offline ?? (codexSetup.saving ? t("正在保存权限…") : undefined)
     : acpModeDisabled;
+  const permissionHint = codex && session && runtimeBusy ? t("权限更改从下一轮生效。") : undefined;
+
   async function handleSelectUnifiedPermission(value: string) {
+    if (permissionDisabled || !permissionOptions.some((option) => option.value === value)) return false;
     if (session && targetFlushPromiseRef.current) {
       await targetFlushPromiseRef.current.catch(() => undefined);
-      if (!mounted.current) return;
-    }
-    if (hasCodexNativePermissions) {
-      if (isCodexPermissionPreset(value)) void codexSetup.choosePermissionPreset(value);
-      return;
+      if (!mounted.current) return false;
     }
     if (codex) {
-      handleSelectPermission(value);
-      return;
+      const saved = await codexSetup.choosePermission(value);
+      if (saved && permissionHint) toast(t("权限已保存，将从下一轮生效。"), "success");
+      return saved;
     }
-    if (acpPermissionMode) {
-      void acpSetup.chooseOption(acpPermissionMode.id, value);
-    }
+    return acpPermissionMode ? acpSetup.chooseOption(acpPermissionMode.id, value) : false;
   }
   const nativeItems: ComposerPaletteItem[] = nativeCommands
     .filter((command) => !command.name.startsWith("$"))
@@ -1019,12 +1026,16 @@ function SessionComposer(props: ConversationComposerProps) {
     { id: "prs", title: t("引用 Pull Request"), icon: "review", submenu: true, disabled: !allowedWorkspaceId },
     { id: "skills", title: t("查找技能"), icon: "command", submenu: true },
   ];
+  const draftTools: ComposerPaletteItem[] = [
+    ...(text.trim() ? [{ id: "previewDraft", title: t("Markdown 预览"), checked: previewOpen }] : []),
+    ...(hasConversationDraft(draft) && stash.ready ? [{ id: "stashDraft", title: t("暂存草稿"), disabled: busy }] : []),
+    ...(hasConversationDraft(stash.draft) ? [{
+      id: "restoreDraft", title: t("取回暂存草稿"), disabled: busy || !stash.ready,
+    }] : []),
+  ];
   const appActions: ComposerPaletteItem[] = [
     { id: "context", title: t("添加上下文"), icon: "attachment", submenu: true, disabled: busy },
-    { id: "stashDraft", title: t("暂存草稿"), icon: "status", disabled: busy || !stash.ready || !hasConversationDraft(draft) },
-    ...(hasConversationDraft(stash.draft) ? [{
-      id: "restoreDraft", title: t("取回暂存草稿"), icon: "status" as const, disabled: busy || !stash.ready,
-    }] : []),
+    ...draftTools,
     ...(onUseTemporary ? [{
       id: "chat", title: t("临时对话"), command: "/chat", description: t("使用独立临时目录"),
       icon: "chat" as const, checked: !reviewWorkspaceId, disabled: busy,
@@ -1051,8 +1062,9 @@ function SessionComposer(props: ConversationComposerProps) {
     ...(showPermissions ? [{
       id: "permissions", title: permissionTitle, command: hasCodexNativePermissions ? "/permissions" : undefined, icon: "status" as const, submenu: true,
       detail: selectedPermissionName,
-      disabled: (Boolean(session) && runtimeBusy) || busy || !connected,
-      disabledReason: offline ?? (session ? waitForTurn : undefined),
+      description: permissionHint,
+      disabled: permissionDisabled,
+      disabledReason: permissionDisabledTitle,
     }] : []),
     ...(codex && session && !hasCodexNativePermissions ? [{
       id: "reviewer", title: t("命令审批"), icon: "status" as const, submenu: true,
@@ -1077,6 +1089,7 @@ function SessionComposer(props: ConversationComposerProps) {
   ];
   const panels: Record<PalettePanel, { title: string; items: ComposerPaletteItem[] }> = {
     commands: { title: t(standalone ? "命令" : "对话操作"), items: rootItems },
+    composerTools: { title: t("更多输入操作"), items: draftTools },
     context: { title: t("添加上下文"), items: contextItems },
     review: { title: t("代码审查"), items: [
       { id: "changes", title: t("审查未提交改动"), icon: "review", disabled: runtimeBusy || busy },
@@ -1129,12 +1142,9 @@ function SessionComposer(props: ConversationComposerProps) {
       id: value, title: t(approvalReviewerLabel[value]), icon: "status", checked: (approvalReviewer ?? session?.defaultApprovalReviewer) === value,
       description: t(value === "auto_review" ? "Codex 自己判断，结论会记录在对话里。" : "每次需要授权时都来问你。"),
     })) },
-    permissions: { title: permissionTitle, items: hasCodexNativePermissions ? orderedNativePermissions.map((preset) => ({
-      id: preset, title: t(codexPermissionLabels[preset]), icon: "status", checked: activePreset === preset,
-      description: t(codexPresetDescription(preset)),
-    })) : legacyPermissions.map((mode) => ({
-      id: mode, title: permissionName(mode), icon: "status", checked: activePermissionMode === mode,
-      description: t(mode === "never" ? "在现有 Agent 权限内运行，超出范围的动作仍会被拒绝。" : "需要授权时在对话里确认。"),
+    permissions: { title: permissionHint ? t("权限 · 下一轮") : permissionTitle, items: permissionOptions.map((option) => ({
+      id: option.value, title: option.label, icon: "status", checked: activePermissionValue === option.value,
+      description: option.description, disabled: permissionDisabled, disabledReason: permissionDisabledTitle,
     })) },
     mentions: { title: t("引用文件、对话或工作区"), items: mentionOptions },
     prs: { title: t("引用 Pull Request"), items: pullRequests.map((pr) => ({
@@ -1180,18 +1190,32 @@ function SessionComposer(props: ConversationComposerProps) {
         stash.draft.context.length ? t("{0} 项引用", stash.draft.context.length) : "",
       ].filter(Boolean).join(" · ")
     : "";
-  const codexAction = /^(?:\/compact|\/review)(?:\s|$)/.test(typed);
   const draftCompact = !session && codex && /^\/compact(?:\s|$)/.test(typed);
   const queueNext = Boolean(session) && shouldQueueFollowup(runtimeBusy, queue, session?.status);
-  const canCompose = canSubmit && !submitBlock && draftReady && connected && !busy && !stopping;
+  const canCompose = canSubmit && !submitBlock && draftReady && connected && !busy && !stopping && !resuming;
   const canSend = canCompose && hasDraft && typed !== "/" && !draftCompact;
   const showTodoStart = Boolean(todoId && !session && !hasDraft);
   const canStartTodo = showTodoStart && canCompose;
-  const sendLabel = t(
-    displayBusy && steerTurnId && !codexAction && runningSendBehavior === "immediate"
-      ? (canSteerCodex ? "追加到当前回合" : "打断当前回合，立即发送")
-      : queueNext ? (queue?.paused ? "加入消息队列" : "发送到下一轮") : "发送消息",
-  );
+  const showStop = session && displayBusy && (!hasDraft || stopping);
+  const showResume = !displayBusy && !hasDraft && Boolean(session?.nativeSessionId?.trim()) &&
+    !session?.pendingApproval && (session?.status === "interrupted" || session?.status === "failed");
+  const resumeLabel = t(resuming ? "正在恢复原会话…" : "继续原会话");
+  const commandItem = rootItems.find((item) => item.command === typed ||
+    (item.id.startsWith("provider:") && item.title === typed));
+  const runCommand = commandItem && !(commandItem.disabled && (runtimeBusy || queue?.sendingId) &&
+    (commandItem.id.startsWith("provider:") || commandItem.id === "compact" || commandItem.id === "review"));
+  const providerCommand = /^\/([^/\s]+)(?:\s|$)/.exec(typed)?.[1];
+  const turnCommand = providerCommand === "compact" || providerCommand === "review"
+    || nativeCommands.some((command) => command.name === providerCommand);
+  const canChooseSendAction = Boolean(steerTurnId) && !turnCommand && !runCommand;
+  const primarySendAction: ComposerSendAction = canChooseSendAction && runningSendBehavior === "immediate"
+    ? "steer" : queueNext && !runCommand ? "queue" : "message";
+  const alternateSendAction = canChooseSendAction ? (primarySendAction === "steer" ? "queue" : "steer") : undefined;
+  const sendLabels = {
+    message: t("发送消息"),
+    queue: t(queue?.paused ? "加入消息队列" : "发送到下一轮"),
+    steer: t(codex ? "追加到当前回合" : "打断当前回合，立即发送"),
+  };
   const runningPlaceholder = canSteerCodex
     ? (runningSendBehavior === "immediate" ? "运行中：Enter 追加当前轮，⌘↵ 排队下一轮…" : "运行中：Enter 排队下一轮，⌘↵ 追加当前轮…")
     : canSteerAcp
@@ -1199,6 +1223,7 @@ function SessionComposer(props: ConversationComposerProps) {
       : "运行中：发消息将排到下一轮…";
   const messagePlaceholder = !connected ? "连接恢复后可发消息"
     : stopping ? "正在停止…"
+    : resuming ? "正在恢复原会话…"
     : recovery?.kind === "reconnecting" ? "模型正在重连，发消息将排到下一轮…"
     : recovery?.kind === "retrying" ? "模型正在重试，发消息将排到下一轮…"
     : displayBusy ? runningPlaceholder
@@ -1211,6 +1236,9 @@ function SessionComposer(props: ConversationComposerProps) {
     (session?.worktreePath && window.agenta?.openSessionFile) ||
     (footerWorkspace?.path && window.agenta?.openPath),
   );
+  const hasCompactDraftTools = Boolean(typed) && stash.ready;
+  const contextMeterLabel = contextPct !== undefined && contextText ? t("上下文用量 {0}", contextText)
+    : usedTokens !== undefined ? t("已用 {0} tokens", contextText ?? formatCompactTokens(usedTokens)) : t("会话信息");
 
   function openWorkspaceDir() {
     if (session?.worktreePath && window.agenta?.openSessionFile) {
@@ -1654,6 +1682,12 @@ function SessionComposer(props: ConversationComposerProps) {
     setPanel(null);
   }
 
+  function swapStashedDraft() {
+    const saved = stash.draft;
+    stash.setDraft(draft);
+    setDraft(saved);
+  }
+
   const pendingTargetRef = useRef<{
     runtime: RuntimeKind;
     modelId: string;
@@ -1795,16 +1829,6 @@ function SessionComposer(props: ConversationComposerProps) {
       .catch(() => {});
   }
 
-  function handleSelectPermission(mode: string) {
-    if (session) {
-      void rpc("session.configurePermissions", { sessionId: session.id, mode })
-        .then(() => refresh().catch(() => {}))
-        .catch(() => {});
-    } else {
-      void codexSetup.update({ ...settings, permissionMode: mode });
-    }
-  }
-
   function chooseItem(item: ComposerPaletteItem, from: PalettePanel = panel ?? "commands") {
     if (item.disabled) return;
     if (from === "context") {
@@ -1866,11 +1890,7 @@ function SessionComposer(props: ConversationComposerProps) {
       return;
     }
     if (from === "permissions") {
-      if (hasCodexNativePermissions && isCodexPermissionPreset(item.id)) {
-        void codexSetup.choosePermissionPreset(item.id).then((applied) => { if (applied) clearSlash(); });
-      } else {
-        handleSelectPermission(item.id);
-      }
+      void handleSelectUnifiedPermission(item.id).then((saved) => { if (saved && mounted.current) clearSlash(); });
       closePanel();
       return;
     }
@@ -1900,14 +1920,14 @@ function SessionComposer(props: ConversationComposerProps) {
       case "nativeOptions": return openPanel("nativeOptions", "commands");
       case "permissions": return openPanel("permissions", "commands");
       case "reviewer": return openPanel("reviewer", "commands");
+      case "previewDraft":
+        setPreviewOpen((current) => !current);
+        return closePanel();
       case "stashDraft":
-      case "restoreDraft": {
-        const saved = stash.draft;
-        stash.setDraft(draft);
-        setDraft(saved);
+      case "restoreDraft":
+        swapStashedDraft();
         if (item.id === "stashDraft") toast(t("草稿已暂存"), "success");
         return closePanel();
-      }
       case "model":
       case "reasoning":
         clearSlash();
@@ -1939,23 +1959,30 @@ function SessionComposer(props: ConversationComposerProps) {
     closePanel();
   }
 
-  function send(mode: "default" | "steer" | "queue" = "default") {
+  function send(action: ComposerSendAction = primarySendAction) {
     if (!canSend) return;
-    if (mode === "steer") {
-      if (steerTurnId && !codexAction) void transmit(typed, "steer");
-      else setAttachmentError(t("此消息无法追加到当前回合。请按 Enter 发送或排队。"));
-      return;
-    }
-    const local = rootItems.find((item) => item.command === typed ||
-      (item.id.startsWith("provider:") && item.title === typed));
-    if (local && !(local.disabled && (runtimeBusy || queue?.sendingId) &&
-        (local.id.startsWith("provider:") || local.id === "compact" || local.id === "review"))) {
+    if (runCommand) {
       if (standalone) popoverAnchor.current = promptElement();
-      chooseItem(local, "commands");
-    } else if (mode === "default" && steerTurnId && !codexAction && runningSendBehavior === "immediate") {
-      void transmit(typed, "steer");
+      chooseItem(commandItem, "commands");
     } else {
-      void transmit(typed, mode === "queue" || queueNext ? "queue" : "message");
+      void transmit(typed, action);
+    }
+  }
+
+  async function resumeConversation() {
+    if (!session || !showResume || !canCompose || sendingNow.current) return;
+    sendingNow.current = true;
+    setResuming(true);
+    setAttachmentError("");
+    try {
+      await rpc("session.resume", { sessionId: session.id }, { quiet: true });
+      void refresh().catch(() => {});
+    } catch (error) {
+      if (mounted.current) setAttachmentError(error instanceof Error
+        ? t("恢复原会话失败：{0}", t(error.message)) : t("恢复原会话失败"));
+    } finally {
+      sendingNow.current = false;
+      if (mounted.current) setResuming(false);
     }
   }
 
@@ -2015,13 +2042,8 @@ function SessionComposer(props: ConversationComposerProps) {
     if (event.key === "Enter" && !event.shiftKey && !event.altKey && isPromptEvent) {
       event.preventDefault();
       if (!event.repeat) {
-        const modified = event.metaKey || event.ctrlKey;
-        if (steerTurnId && !codexAction) {
-          const wantImmediate = runningSendBehavior === "immediate" ? !modified : modified;
-          send(wantImmediate ? "steer" : "queue");
-        } else {
-          send(modified && !codex ? "steer" : "default");
-        }
+        if (showResume) void resumeConversation();
+        else send(event.metaKey || event.ctrlKey ? alternateSendAction : undefined);
       }
     }
   }
@@ -2060,7 +2082,7 @@ function SessionComposer(props: ConversationComposerProps) {
       }}
     >
     {standalone ? (
-      <TodoConversationStatus {...{ session, events, connected, stopping, recovery, standalone }} submitting={submitting || sending} />
+      <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery, standalone }} submitting={submitting || sending} />
     ) : null}
     <div className="chat-composer-lane pb-2 sm:pb-3">
       <ComposerSurface.Shell contextRow>
@@ -2170,6 +2192,8 @@ function SessionComposer(props: ConversationComposerProps) {
           permissionOptions={permissionOptions}
           permissionSelectedLabel={effectivePermissionLabel}
           permissionDisabled={permissionDisabled}
+          permissionDisabledTitle={permissionDisabledTitle}
+          permissionHint={permissionHint}
           onSelectTarget={(target) => void handleSelectTarget(target)}
           onSaveWorkspaceDefault={allowedWorkspaceId ? handleSaveWorkspaceDefault : undefined}
           onResetWorkspaceDefault={allowedWorkspaceId && rememberedTargetDefault ? handleResetWorkspaceDefault : undefined}
@@ -2312,7 +2336,7 @@ function SessionComposer(props: ConversationComposerProps) {
             </button>
           ) : null}
         </div>
-        <div className="composer-controls-right">
+        <div className="composer-controls-right" data-compact-draft-tools={hasCompactDraftTools || undefined}>
           {acpMode && !acpPermissionMode ? (
             <button type="button" className="composer-setting" disabled={busy || Boolean(acpModeDisabled)}
               data-tooltip={t(acpMode.name)} data-tooltip-detail={acpModeDisabled}
@@ -2375,9 +2399,7 @@ function SessionComposer(props: ConversationComposerProps) {
             <button type="button" className="composer-icon-button composer-action-small"
               data-tooltip={t("暂存草稿")} aria-label={t("暂存草稿")} disabled={busy}
               onClick={() => {
-                const saved = stash.draft;
-                stash.setDraft(draft);
-                setDraft(saved);
+                swapStashedDraft();
                 toast(t("草稿已暂存"), "success");
                 textarea.current?.focus();
               }}>
@@ -2386,10 +2408,8 @@ function SessionComposer(props: ConversationComposerProps) {
           ) : null}
           {contextPct !== undefined || usedTokens !== undefined ? (
             <button type="button" className="composer-setting composer-context-meter" data-tone={contextTone}
-              aria-expanded={panel === "status"}
-              data-tooltip={contextText
-                ? (contextPct !== undefined ? t("上下文用量 {0}", contextText) : t("已用 {0} tokens", contextText))
-                : t("会话信息")}
+              aria-expanded={panel === "status"} aria-label={contextMeterLabel}
+              data-tooltip={contextMeterLabel}
               data-tooltip-detail={contextText
                 ? t("点击查看会话信息与压缩上下文")
                 : [providerName, activeProviderLabel].filter(Boolean).join(" · ")}
@@ -2402,49 +2422,43 @@ function SessionComposer(props: ConversationComposerProps) {
               </span>
             </button>
           ) : null}
-          {!standalone ? (
-            <button type="button" className="composer-icon-button"
-              data-tooltip={t("对话操作")} data-tooltip-detail="/" aria-label={t("对话操作")}
-              aria-expanded={panel === "commands"} aria-controls={panel === "commands" ? commandsId : undefined}
-              onClick={(event) => {
-                if (panel === "commands") setPanel(null);
-                else openPanel("commands", undefined, event.currentTarget);
-              }}>
+          {hasCompactDraftTools ? (
+            <button type="button" className="composer-icon-button composer-compact-tools"
+              data-tooltip={t("更多输入操作")} aria-label={t("更多输入操作")}
+              aria-expanded={panel === "composerTools"} aria-controls={panel === "composerTools" ? commandsId : undefined}
+              onClick={(event) => panel === "composerTools" ? closePanel() : openPanel("composerTools", undefined, event.currentTarget)}>
               <MoreHorizontalIcon className="size-3.5" aria-hidden="true" />
             </button>
           ) : null}
-          <div className="composer-send-actions">
-            {steerTurnId && canSend && !codexAction ? (
-              runningSendBehavior === "immediate" ? (
-                <button type="button" className="ghost-button composer-steer" onClick={() => send("queue")}
-                  data-tooltip={t("排到下一轮发送")} data-tooltip-detail="⌘↵">{t("排队")}</button>
-              ) : (
-                <button type="button" className="ghost-button composer-steer" onClick={() => send("steer")}
-                  data-tooltip={canSteerCodex ? t("追加到当前回合") : t("打断当前回合，立即发送")}
-                  data-tooltip-detail="⌘↵">{t(canSteerCodex ? "追加" : "立即发送")}</button>
-              )
-            ) : null}
-            {session && displayBusy ? (
-              <button type="button" className="composer-stop"
-                data-tooltip={t("停止执行")} aria-label={t("停止执行")}
-                disabled={stopping || !connected} onClick={() => onStop(session)}>
-                <SquareIcon className="size-3 fill-current" aria-hidden="true" />
-              </button>
-            ) : null}
-            {showTodoStart ? (
-              <button type="button" className="primary-button composer-todo-start" disabled={!canStartTodo}
-                data-tooltip={submitBlock ?? t("用 Todo 标题、描述和完成标准开始新会话")}
-                onClick={() => void transmit("", "startTodo")}>
-                {t("按 Todo 开工")}
-              </button>
-            ) : !displayBusy || hasDraft ? (
-              <button type="button" className="send-button" title={sendLabel} aria-label={sendLabel}
-                disabled={!canSend}
-                onClick={() => send(steerTurnId && !codexAction ? (runningSendBehavior === "immediate" ? "steer" : "queue") : "default")}>
-                <ArrowUpIcon className="size-4 stroke-[2.2]" aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
+        </div>
+        <div className="composer-send-actions" onClickCapture={(event) => {
+          if (!showStop && event.detail > 0 && performance.now() < stopClickGuardUntil.current) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}>
+          {showTodoStart ? (
+            <button type="button" className="primary-button composer-todo-start" disabled={!canStartTodo}
+              data-tooltip={submitBlock ?? t("用 Todo 标题、描述和完成标准开始新会话")}
+              onClick={() => void transmit("", "startTodo")}>
+              {t("按 Todo 开工")}
+            </button>
+          ) : showStop ? (
+            <button type="button" className="composer-stop"
+              data-tooltip={t(stopping ? "正在停止…" : "停止执行")} aria-label={t(stopping ? "正在停止…" : "停止执行")}
+              aria-busy={stopping || undefined} disabled={stopping || !connected} onClick={() => onStop(session)}>
+              <SquareIcon className="size-3 fill-current" aria-hidden="true" />
+            </button>
+          ) : showResume ? (
+            <button type="button" className="composer-resume" aria-label={resumeLabel} data-tooltip={offline ?? resumeLabel}
+              aria-busy={resuming || undefined} disabled={!canCompose} onClick={() => void resumeConversation()}>
+              {resuming ? <LoaderCircleIcon className="size-4 animate-spin" aria-hidden="true" />
+                : <PlayIcon className="size-4 fill-current" aria-hidden="true" />}
+            </button>
+          ) : (
+            <ComposerSendButton action={primarySendAction} alternate={alternateSendAction} labels={sendLabels}
+              disabled={!canSend} onSend={send} />
+          )}
         </div>
       </div>
       {fileReferenceOpen && session ? (
@@ -2483,7 +2497,7 @@ function SessionComposer(props: ConversationComposerProps) {
                 onChange={updateCheckout}
               />
             ) : session?.branch ? (
-              <button type="button" className="composer-footer-pill"
+              <button type="button" className="composer-footer-pill composer-footer-branch"
                 disabled={!onOpenChanges}
                 data-tooltip={onOpenChanges
                   ? (session.baseBranch ? t("查看代码变更（基于 {0}）", session.baseBranch) : t("查看代码变更"))
@@ -2508,6 +2522,7 @@ function SessionComposer(props: ConversationComposerProps) {
                 value={activePermissionValue}
                 selectedLabel={effectivePermissionLabel}
                 options={permissionOptions}
+                hint={permissionHint}
                 disabled={checkingCodexPermissions || permissionDisabled}
                 disabledTitle={checkingCodexPermissions ? t("正在加载…") : permissionDisabledTitle}
                 onChange={handleSelectUnifiedPermission}
@@ -2516,7 +2531,7 @@ function SessionComposer(props: ConversationComposerProps) {
           </div>
           {!standalone ? (
             <div className="composer-footer-right">
-              <TodoConversationStatus {...{ session, events, connected, stopping, recovery }} submitting={submitting || sending || optimisticBusy} />
+              <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery }} submitting={submitting || sending || optimisticBusy} />
               <button type="button" className="composer-footer-pill composer-footer-search"
                 data-tooltip={t("搜索对话与消息")} data-tooltip-detail="⌘K"
                 aria-label={t("搜索对话与消息")}

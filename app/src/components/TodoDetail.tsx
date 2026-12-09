@@ -912,8 +912,10 @@ export function TodoDetail({
     const resuming = session && (resumingSessionId === session.id ||
       (restartAttention && session.status === "starting"));
     const phase = session && restartAttention ? latestRestartRecoveryPhase(eventsBySession[session.id]) : undefined;
-    const reason = resuming ? t("正在恢复原会话…")
+    const reason = resuming
+      ? t(phase === "continuing" && resumingSessionId !== session.id ? "正在自动续跑原会话…" : "正在恢复原会话…")
       : phase === "restored" ? t("原会话已恢复，上轮执行仍待确认")
+      : phase === "continuationFailed" ? t("自动续跑失败，可以手动继续。")
       : phase === "failed" ? t("原会话恢复失败，上轮执行仍待确认")
       : formattedNeedsMeReason || t("需要你处理");
     return (

@@ -414,15 +414,16 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
             }
         );
         let reviewer = reviewer?;
+        let options = if session.runtime == RuntimeKind::Codex {
+            codex_prompt_options(entry.codex_options, session.codex_options.as_ref())
+        } else {
+            None
+        };
         let result = state.runtime_manager.send(
             &session.id,
             entry.text,
             entry.attachments,
-            entry.codex_options.or_else(|| {
-                (session.runtime == RuntimeKind::Codex)
-                    .then(|| session.codex_options.clone())
-                    .flatten()
-            }),
+            options,
             Some(entry.id),
             reviewer,
         ).await.map_err(internal);
@@ -433,6 +434,18 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
         pause_with_error(state, &session.id, queue, error.message).await?;
     }
     Ok(())
+}
+
+fn codex_prompt_options(
+    queued: Option<CodexTurnOptions>,
+    current: Option<&CodexTurnOptions>,
+) -> Option<CodexTurnOptions> {
+    let mut options = queued.or_else(|| current.cloned())?;
+    // Queue snapshots own the prompt's model settings. Permissions are the
+    // session's policy at delivery, including entries saved by older versions.
+    options.permission_mode = current.and_then(|options| options.permission_mode.clone());
+    options.permission_preset = current.and_then(|options| options.permission_preset);
+    Some(options)
 }
 
 async fn pause_with_error(state: &AppState, id: &str, queue: &mut Queue, error: String) -> Result<(), RpcError> {
@@ -526,4 +539,49 @@ pub(crate) async fn recover(state: &AppState) -> anyhow::Result<()> {
         pause_stopped(state, &session.id).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenta_protocol::CodexPermissionPreset;
+
+    #[test]
+    fn existing_codex_queue_uses_saved_permissions_and_keeps_its_model_settings() {
+        let queued: QueueEntry = serde_json::from_value(serde_json::json!({
+            "id": "existing",
+            "text": "follow-up",
+            "attachments": [],
+            "codex_options": {
+                "model": "queued-model",
+                "reasoningEffort": "low",
+                "fast": true,
+                "planMode": true,
+                "permissionMode": "never",
+                "permissionPreset": "full-access"
+            }
+        })).unwrap();
+        for (preset, mode) in [
+            (Some(CodexPermissionPreset::ApproveForMe), "on-request"),
+            (None, "on-request"),
+        ] {
+            let current = CodexTurnOptions {
+                model: Some("new-model".into()),
+                reasoning_effort: Some("high".into()),
+                permission_preset: preset,
+                permission_mode: Some(mode.into()),
+                ..Default::default()
+            };
+            let next = codex_prompt_options(queued.codex_options.clone(), Some(&current)).unwrap();
+            assert_eq!(next.model.as_deref(), Some("queued-model"));
+            assert_eq!(next.reasoning_effort.as_deref(), Some("low"));
+            assert_eq!(next.fast, Some(true));
+            assert_eq!(next.plan_mode, Some(true));
+            assert_eq!(next.permission_preset, preset);
+            assert_eq!(next.permission_mode.as_deref(), Some(mode));
+        }
+        let next = codex_prompt_options(queued.codex_options, None).unwrap();
+        assert_eq!(next.permission_preset, None);
+        assert_eq!(next.permission_mode, None);
+    }
 }

@@ -223,6 +223,13 @@ impl RuntimeEvents {
         self.activity.lock().unwrap().queued_send = false;
     }
 
+    /// The provider refused a turn before any work began. Keep the runtime
+    /// available for a retry without publishing a new session status.
+    pub(crate) fn reject_turn_start(&self) {
+        let mut activity = self.activity.lock().unwrap();
+        activity.accepts_input = !activity.approval;
+    }
+
     pub(crate) fn settled(&self) -> bool {
         let a = self.activity.lock().unwrap();
         !a.retired && !a.queued_send && a.applied == a.emitted
