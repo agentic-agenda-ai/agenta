@@ -779,7 +779,7 @@ test("legacy resume notices are hidden in inline view and legacy restart copy is
   assert.equal(inline.length, 2);
   assert.equal(
     inline[0].text,
-    "Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。",
+    "Agenta 后台服务已重启，上轮执行已中断。",
   );
   assert.equal(inline[0].text.includes("agentad"), false);
   assert.equal(inline[1].text, "Daemon restarted");
@@ -791,7 +791,7 @@ test("legacy resume notices are hidden in inline view and legacy restart copy is
   // Confirm en locale dictionary carries the matching translations.
   const en = JSON.parse(readFileSync(new URL("../src/lib/messages.en.json", import.meta.url), "utf8"));
   assert.ok(en["已读取 {0} 个文件"]);
-  assert.ok(en["Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。"]);
+  assert.ok(en["Agenta 后台服务已重启，上轮执行已中断。"]);
 });
 
 test("autoResume user_message events render as compact notices rather than user chat bubbles", () => {
@@ -807,4 +807,21 @@ test("autoResume user_message events render as compact notices rather than user 
   const notices = timeline.filter((row) => row.kind === "notice").map((row) => row.text);
   assert.ok(notices.includes("后台服务重启后已自动恢复原会话继续执行"));
   assert.ok(notices.includes("已从中断处继续原会话"));
+});
+
+test("restart notices distinguish a recorded completion from an unknown turn outcome", () => {
+  const notices = buildTimeline([
+    event(1, "notice", {
+      text: "Recorded completion before restart",
+      data: { interruption: "daemonRestart", previousTurnOutcome: "completed" },
+    }),
+    event(2, "notice", {
+      text: "Restarted before the turn ended",
+      data: { interruption: "daemonRestart", previousTurnOutcome: "unknown" },
+    }),
+  ], "inline", "interrupted");
+  assert.deepEqual(notices.map(row => row.text), [
+    "Agenta 后台服务已重启，上轮执行已完成。",
+    "Agenta 后台服务已重启，上轮执行没有结束记录。",
+  ]);
 });

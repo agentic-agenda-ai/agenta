@@ -337,6 +337,10 @@ async fn steer_requires_current_running_codex_turn_and_cleans_rejected_upload() 
     assert_eq!(steer(params.clone()).await.unwrap_err().code, -32009);
 
     params["expectedTurnId"] = json!("live");
+    session.status = SessionStatus::Starting;
+    state.store.save_session(&session).await.unwrap();
+    assert_eq!(steer(params.clone()).await.unwrap_err().code, -32009);
+
     session.status = SessionStatus::WaitingApproval;
     state.store.save_session(&session).await.unwrap();
     assert_eq!(steer(params.clone()).await.unwrap_err().code, -32009);
@@ -2182,7 +2186,7 @@ async fn auto_resumable_restart_sessions_skips_waiting_approval_and_prevents_cra
         .await
         .unwrap();
     assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].id, running_session.id);
+    assert_eq!(candidates[0].0.id, running_session.id);
 
     // Simulate an auto-resume attempt immediately followed by another daemonRestart without progress.
     let mut updated = state
@@ -2204,6 +2208,125 @@ async fn auto_resumable_restart_sessions_skips_waiting_approval_and_prevents_cra
         .unwrap();
     assert!(after_loop.is_empty(), "crash loop guard should prevent immediate second auto-resume");
 
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn failed_restart_attach_records_both_phases_without_sending_a_prompt() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut session = launch(&state, json!({"agentId": group.lead_agent_id}))
+        .await
+        .unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    // A missing agent fails before starting the real ACP process.
+    session.agent_id = "removed-agent".into();
+    session.runtime = RuntimeKind::Antigravity;
+    session.status = SessionStatus::Running;
+    session.native_session_id = Some("native-1".into());
+    session.turn_id = Some("turn-1".into());
+    state.store.save_session(&session).await.unwrap();
+    assert_eq!(
+        service::recover_active_sessions(&state.store)
+            .await
+            .unwrap(),
+        1
+    );
+    let (candidate, restart_seq) = service::auto_resumable_restart_sessions(&state.store)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    let error = restore_restarted_session(&state, &candidate, restart_seq)
+        .await
+        .unwrap_err();
+    let latest = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(latest.status, SessionStatus::Interrupted);
+    assert_eq!(latest.native_session_id, session.native_session_id);
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    assert_eq!(history.len(), 3);
+    assert!(history
+        .iter()
+        .all(|event| event.kind == SessionEventKind::Notice));
+    for (event, phase) in history[1..].iter().zip(["restoring", "failed"]) {
+        let data = event.data.as_ref().unwrap();
+        assert_eq!(data["restartRecovery"]["phase"], phase);
+        assert_eq!(data["restartRecovery"]["restartSeq"], restart_seq);
+        assert!(event.text.is_some());
+    }
+    assert_eq!(
+        history[2].data.as_ref().unwrap()["restartRecovery"]["error"],
+        error.message
+    );
+    assert_eq!(latest.event_count, history.len() as i64);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn expired_send_preparation_cannot_deliver_a_prompt_and_allows_retry() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = launch(&state, json!({"agentId": group.lead_agent_id}))
+        .await
+        .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+
+    let admitted = {
+        let _updates = state.session_updates.lock().await;
+        Box::pin(admit_send_locked(
+            &state,
+            SendMessageParams {
+                session_id: session.id.clone(),
+                text: "expired prompt".into(),
+                attachments: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+    };
+    let error = Box::pin(deliver_admitted_send_unlocked(
+        &state,
+        admitted,
+        tokio::time::Instant::now(),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(error.message, "准备发送超时，消息尚未发送");
+    assert_eq!(
+        state
+            .store
+            .get_session(&session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SessionStatus::WaitingInput
+    );
+
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "retry prompt"})),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+    let prompts = state
+        .store
+        .list_events(&session.id, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == SessionEventKind::UserMessage)
+        .filter_map(|event| event.text)
+        .collect::<Vec<_>>();
+    assert_eq!(prompts, ["retry prompt"]);
+    consumer.abort();
+    let _ = consumer.await;
     cleanup(state).await;
 }
 

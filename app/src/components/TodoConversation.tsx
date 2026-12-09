@@ -13,7 +13,7 @@ import {
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { t } from "../lib/i18n";
 import { usePreferences } from "../lib/preferences";
-import { conversationRecovery } from "../lib/conversationRecovery";
+import { conversationRecovery, latestRestartRecoveryPhase } from "../lib/conversationRecovery";
 import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, ConversationQueue, RuntimeKind, Session, SessionCheckoutMode, SessionEvent, UploadAttachment, WorkspaceBranchesResult } from "../protocol";
 import {
   addOptimisticMessage,
@@ -50,7 +50,7 @@ import { externalConversationUrl } from "../lib/conversation-links";
 import { openMessage } from "./ConversationSearch";
 import { ConversationQueuePanel, useConversationQueue } from "./ConversationQueuePanel";
 import { ConversationInteraction } from "./ConversationInteraction";
-import { findPendingQuestion, shouldQueueFollowup } from "./conversation-composer-state";
+import { findPendingQuestion, shouldQueueFollowup, steerableTurnId } from "./conversation-composer-state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { ApprovalBanner } from "./chat/ApprovalBanner";
 import { ComposerBanner } from "./chat/ComposerBanner";
@@ -75,6 +75,7 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
 }) {
   const status = session?.pendingApproval ? "waiting_approval" : session?.status;
   const question = activeQuestion(events, session);
+  const restartPhase = status === "starting" || status === "interrupted" ? latestRestartRecoveryPhase(events) : undefined;
   const lastTurn = status === "waiting_input"
     ? events?.reduce<SessionEvent | undefined>((last, event) => {
       if (event.kind === "turn_started" || event.kind === "user_message") return undefined;
@@ -105,13 +106,16 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
       tone = "active";
     }
   } else if (status === "starting" || submitting) {
-    label = status === "starting" || (!standalone && !session) ? "正在启动 Agent…" : "发送中";
+    label = restartPhase === "restoring" ? "正在恢复原会话…"
+      : status === "starting" || (!standalone && !session) ? "正在启动 Agent…" : "发送中";
     tone = "active";
   } else if (status === "failed" || lastTurn?.kind === "error" || lastTurn?.status === "failed") {
     label = "执行失败";
     tone = "error";
   } else if (status === "interrupted" || lastTurn?.status === "interrupted") {
-    label = recovery?.kind === "restart" ? "后台服务已重启，会话已中断"
+    label = restartPhase === "restored" ? "原会话已恢复，可以继续对话。"
+      : restartPhase === "failed" ? "恢复原会话失败。"
+      : recovery?.kind === "restart" ? "后台服务已重启，会话已中断"
       : recovery?.kind === "stopped" ? "已停止" : "会话已中断";
   } else if (status === "completed" || lastTurn?.status === "completed" || lastTurn?.status === "end_turn") {
     if (!standalone) label = "本轮已完成";
@@ -801,7 +805,10 @@ function SessionComposer(props: ConversationComposerProps) {
     ?? (activeModelId ? formatModelTitle(effectiveRuntime, activeModelId, identity.model, identity.provider).title : identity.model);
   const activeProviderLabel = activeModelEntry?.provider ? modelProviderLabel(activeModelEntry.provider) : modelProviderLabel(identity.provider);
   const effortName = selectedEffort ? reasoningName(selectedEffort) : undefined;
-  const nativePermissions = codex ? codexSetup.permissionPresets : [];
+  const nativePermissions = codex ? codexSetup.permissionPresets ?? [] : [];
+  const checkingCodexPermissions = codex && connected && Boolean(session?.agentId ?? effectiveAgent?.id)
+    && codexSetup.permissionPresets === undefined;
+  const pendingPermissionPreset = checkingCodexPermissions ? settings.permissionPreset : undefined;
   const codexPresetOrder: readonly CodexPermissionPreset[] = [
     "ask-for-approval",
     "auto-accept-edits",
@@ -818,7 +825,7 @@ function SessionComposer(props: ConversationComposerProps) {
       (preset !== "read-only" || !hasT3CodexPresets || settings.permissionPreset === "read-only"),
   );
   const hasCodexNativePermissions = codex && orderedNativePermissions.length > 0;
-  const legacyPermissions = !codex || standalone || hasCodexNativePermissions || codexSetup.probingPermissions ? [] : metadata.permissionModes?.length
+  const legacyPermissions = !codex || standalone || hasCodexNativePermissions || checkingCodexPermissions ? [] : metadata.permissionModes?.length
     ? metadata.permissionModes
     : ["on-request", "never"];
   const activePermissionMode = metadata.permissionMode ?? settings.permissionMode ?? "on-request";
@@ -841,7 +848,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const permissionTitle = t("权限");
   const selectedPermissionName = hasCodexNativePermissions
     ? (activePreset && orderedNativePermissions.includes(activePreset) ? t(codexPermissionLabels[activePreset]) : permissionTitle)
-    : permissionName(activePermissionMode);
+    : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset]) : permissionName(activePermissionMode);
   const number = new Intl.NumberFormat();
   const context = metadata.contextUsage;
   const usedTokens = typeof context?.usedTokens === "number" ? context.usedTokens : undefined;
@@ -868,9 +875,9 @@ function SessionComposer(props: ConversationComposerProps) {
     return () => window.clearTimeout(timer);
   }, [metadata.runtimeLimit?.kind, resetAt, quotaClock]);
   const { runningSendBehavior } = usePreferences();
-  const canSteerCodex = Boolean(codex && session?.status === "running" && !session.pendingApproval && !stopping && session.turnId);
-  const canSteerAcp = Boolean(acp && session?.status === "running" && !session.pendingApproval && !stopping);
-  const steerTurnId = canSteerCodex ? session!.turnId! : canSteerAcp ? "acp-interrupt" : undefined;
+  const steerTurnId = useMemo(() => steerableTurnId(session, events, stopping), [session, events, stopping]);
+  const canSteerCodex = Boolean(steerTurnId && codex);
+  const canSteerAcp = Boolean(steerTurnId && acp);
   const liveSendState = useRef({ steerTurnId, runtimeBusy, queue, status: session?.status, stopping });
   useLayoutEffect(() => {
     liveSendState.current = { steerTurnId, runtimeBusy, queue, status: session?.status, stopping };
@@ -943,7 +950,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const activePermissionValue = hasCodexNativePermissions
     ? activePreset ?? (orderedNativePermissions.includes("auto-accept-edits") ? "auto-accept-edits" : orderedNativePermissions[0]) ?? "ask-for-approval"
     : codex
-      ? activePermissionMode
+      ? pendingPermissionPreset ?? activePermissionMode
       : acpPermissionMode
         ? selectOptionValue(acpPermissionMode.id, acpPermissionMode.currentValue) ?? acpPermissionMode.choices[0]?.value ?? ""
         : activePermissionMode;
@@ -1299,11 +1306,12 @@ function SessionComposer(props: ConversationComposerProps) {
 
   async function transmit(
     value: string,
-    mode: "message" | "command" | "steer" | "startTodo" = "message",
+    mode: "message" | "command" | "steer" | "queue" | "startTodo" = "message",
     overrideDraft?: ConversationDraft,
   ) {
     const direct = mode === "command";
     const steer = mode === "steer";
+    const enqueue = mode === "queue";
     const startFromTodo = mode === "startTodo";
     const sourceDraft = overrideDraft ?? draft;
     const canSendEffective = overrideDraft
@@ -1371,7 +1379,7 @@ function SessionComposer(props: ConversationComposerProps) {
     const initialPreview = appendConversationContext(value, snapshotDraft.context).trim();
     const initialQueueState = liveSendState.current;
     const optimisticWillQueue = optimisticSessionId && !steer
-      ? shouldQueueFollowup(initialQueueState.runtimeBusy, initialQueueState.queue, initialQueueState.status)
+      ? enqueue || shouldQueueFollowup(initialQueueState.runtimeBusy, initialQueueState.queue, initialQueueState.status)
       : false;
     if (optimisticSessionId) {
       if (!overrideDraft) {
@@ -1434,15 +1442,15 @@ function SessionComposer(props: ConversationComposerProps) {
       }
       // A cold composer has not loaded the persisted queue yet.
       const beforeQueue = liveSendState.current;
-      const currentQueue = !beforeQueue.queue && session && !direct && !steer && !beforeQueue.runtimeBusy
+      const currentQueue = !beforeQueue.queue && session && !direct && !steer && !enqueue && !beforeQueue.runtimeBusy
         ? await queueRequest("session.queue") : undefined;
       if (!mounted.current) {
         handleSyncFailure();
         return;
       }
       const latest = liveSendState.current;
-      if (steer && (!steerTurnId || latest.steerTurnId !== steerTurnId)) {
-        const err = t("当前回合已变更。请按 Enter 发送或排队。");
+      if (steer && (!steerTurnId || (!codex && latest.steerTurnId !== steerTurnId))) {
+        const err = t("当前回合已变更，消息仍在输入框。");
         handleSyncFailure(err);
         setAttachmentError(err);
         return;
@@ -1453,7 +1461,8 @@ function SessionComposer(props: ConversationComposerProps) {
         setAttachmentError(err);
         return;
       }
-      const willQueue = !direct && !steer && Boolean(session && shouldQueueFollowup(latest.runtimeBusy, latest.queue ?? currentQueue, latest.status));
+      const willQueue = !direct && !steer && Boolean(session &&
+        (enqueue || shouldQueueFollowup(latest.runtimeBusy, latest.queue ?? currentQueue, latest.status)));
       if (optimisticSessionId && willQueue && optimisticMessageId) {
         removeOptimisticMessage(optimisticSessionId, optimisticMessageId);
         optimisticMessageId = undefined;
@@ -1511,11 +1520,11 @@ function SessionComposer(props: ConversationComposerProps) {
         const sendError = typeof result === "object" && result?.error ? result.error : undefined;
         handleSyncFailure(sendError);
         if (mounted.current) {
-          setAttachmentError(
-            sendError
-              ? `${t("消息发送失败，请重试。")} ${sendError}`
-              : t("消息发送失败，请重试。"),
-          );
+          const retry = t("消息发送失败，请重试。");
+          const error = sendError && steer && codex
+            ? `${t("消息仍在输入框。")} ${t(sendError)}`
+            : sendError ? `${retry} ${sendError}` : retry;
+          setAttachmentError(error);
         }
         return;
       }
@@ -1524,12 +1533,16 @@ function SessionComposer(props: ConversationComposerProps) {
         optimisticQueueId = undefined;
       }
       if (
-        optimisticSessionId &&
+        session &&
         typeof result === "object" &&
         result.queue &&
         Array.isArray(result.queue.messages)
       ) {
-        applyQueue(optimisticSessionId, result.queue);
+        applyQueue(session.id, result.queue);
+        if (steer && codex && mounted.current) {
+          toast(t("Codex 目标回合已变更，消息已加入队列。"));
+          void queueRequest("session.queue").catch(() => {});
+        }
       }
       if (!direct && !clearedOptimistically && !overrideDraft) clearDraft(snapshotDraft);
       else if (direct && (commandPrefix.test(text) || typed === value)) {
@@ -1942,7 +1955,7 @@ function SessionComposer(props: ConversationComposerProps) {
     } else if (mode === "default" && steerTurnId && !codexAction && runningSendBehavior === "immediate") {
       void transmit(typed, "steer");
     } else {
-      void transmit(typed);
+      void transmit(typed, mode === "queue" || queueNext ? "queue" : "message");
     }
   }
 
@@ -2007,7 +2020,7 @@ function SessionComposer(props: ConversationComposerProps) {
           const wantImmediate = runningSendBehavior === "immediate" ? !modified : modified;
           send(wantImmediate ? "steer" : "queue");
         } else {
-          send(modified ? "steer" : "default");
+          send(modified && !codex ? "steer" : "default");
         }
       }
     }
@@ -2074,7 +2087,8 @@ function SessionComposer(props: ConversationComposerProps) {
               </ComposerBanner.Root>
             </ComposerBanner.Attachment>
           ) : null}
-          {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest} online={connected} /> : null}
+          {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest}
+            online={connected} steerTurnId={steerTurnId} stopping={stopping} /> : null}
           {draftPatch && !draftPatch.reference && hasStash && hasConversationDraft(draft) ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root variant="info" density="comfortable" role="status">
@@ -2487,15 +2501,15 @@ function SessionComposer(props: ConversationComposerProps) {
                 <span>{t("本地目录")}</span>
               </button>
             ) : null}
-            {permissionOptions.length > 1 ? (
+            {permissionOptions.length > 1 || checkingCodexPermissions ? (
               <ComposerPermissionsMenu
                 variant="context"
                 title={effectivePermissionTitle}
                 value={activePermissionValue}
                 selectedLabel={effectivePermissionLabel}
                 options={permissionOptions}
-                disabled={permissionDisabled}
-                disabledTitle={permissionDisabledTitle}
+                disabled={checkingCodexPermissions || permissionDisabled}
+                disabledTitle={checkingCodexPermissions ? t("正在加载…") : permissionDisabledTitle}
                 onChange={handleSelectUnifiedPermission}
               />
             ) : null}

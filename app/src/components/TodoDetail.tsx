@@ -40,6 +40,7 @@ import { todoHandoffMarkdown } from "../lib/todoHandoff";
 import { todoDependentIds, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
 import { useAutoMarkSessionRead } from "../lib/notifications";
 import { conversationTabKey } from "../lib/conversation-tabs";
+import { latestRestartRecoveryPhase } from "../lib/conversationRecovery";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
 import { PendingQuestionBanner } from "./ConversationInteraction";
 import { ConversationOverview } from "./ConversationOverview";
@@ -185,6 +186,7 @@ export function TodoDetail({
   const [updating, setUpdating] = useState(false);
   const [updateError, setUpdateError] = useState<string>();
   const [actionInFlight, setActionInFlight] = useState(false);
+  const [resumingSessionId, setResumingSessionId] = useState<string>();
   const editButton = useRef<HTMLButtonElement>(null);
   const composeRef = useRef<ConversationPromptHandle>(null);
   const returnFromHistory = useRef<HTMLButtonElement>(null);
@@ -360,13 +362,18 @@ export function TodoDetail({
     (memory) => memory.scope === "todo" && memory.scopeId === todo.id,
   ).length;
   const pending = readOnly ? undefined : displayedSession?.pendingApproval;
-  const formattedNeedsMeReason = formatNeedsMeReason(todo.needsMeReason, bootstrap?.pendingActions, todo.id);
+  const restartAttention = todo.needsMeReason === "后台服务已重启，会话已中断，发消息可继续" ||
+    todo.needsMeReason === "agentad 重启，会话已中断，需要继续";
+  const formattedNeedsMeReason = restartAttention
+    ? t("Agenta 重启时，上轮执行中断")
+    : formatNeedsMeReason(todo.needsMeReason, bootstrap?.pendingActions, todo.id);
   const nextStepText = closed ? undefined
     : nextStep?.kind === "followup" ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
     : nextStep?.kind === "running" ? t(nextStep.label ?? todoStepLabel.running)
     : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
   const nextStepHint = nextStep?.kind === "followup" ? nextStep.prompt
-    : nextStep?.kind === "attention" ? formatNeedsMeReason(nextStep.reason, bootstrap?.pendingActions, todo.id) || undefined
+    : nextStep?.kind === "attention" ? (restartAttention ? formattedNeedsMeReason :
+      formatNeedsMeReason(nextStep.reason, bootstrap?.pendingActions, todo.id)) || undefined
     : nextStep?.kind === "approval" || nextStep?.kind === "review" ? nextStep.title
     : undefined;
   const canStart = !closed && !activeSession && !closureBlock;
@@ -641,9 +648,17 @@ export function TodoDetail({
         void refresh().catch(() => {});
         return { ok: true as const, queue };
       }
-      await rpc(input.expectedTurnId ? "session.steer" : "session.send", {
-        sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
-      });
+      const codexSteer = session.runtime === "codex" && Boolean(input.expectedTurnId);
+      const delivery = await rpc<{ queue?: import("../protocol").ConversationQueue }>(
+        input.expectedTurnId ? "session.steer" : "session.send",
+        { sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
+          ...(codexSteer ? { queueIfUnavailable: true } : {}) },
+        { quiet: codexSteer },
+      );
+      if (delivery?.queue) {
+        void refresh().catch(() => {});
+        return { ok: true as const, queue: delivery.queue };
+      }
       void refresh().catch(() => {});
       return true;
     } catch (error) {
@@ -758,7 +773,7 @@ export function TodoDetail({
     setUpdateError(undefined);
     try {
       await rpc<Todo>("todo.update", { id: todo.id, status: "in_progress", clearNeedsMe: true });
-      toast(t("已恢复为进行中"), "success");
+      toast(t(restartAttention ? "已清除提醒" : "已恢复为进行中"), "success");
     } catch (error) {
       setUpdateError(error instanceof Error ? t(error.message) : t("更新 Todo 状态失败"));
     } finally {
@@ -770,14 +785,15 @@ export function TodoDetail({
   async function resumeInterruptedSession(session: Session) {
     if (!online || actionInFlight || creating || sending || updatingTodo.current) return;
     setActionInFlight(true);
+    setResumingSessionId(session.id);
     setUpdateError(undefined);
     try {
-      await rpc("session.resume", { sessionId: session.id });
-      toast(t("已恢复原会话继续执行"), "success");
+      await rpc("session.resume", { sessionId: session.id }, { quiet: true });
       await refresh().catch(() => {});
     } catch (error) {
       setUpdateError(error instanceof Error ? t(error.message) : t("恢复原会话失败"));
     } finally {
+      setResumingSessionId(undefined);
       setActionInFlight(false);
     }
   }
@@ -892,6 +908,45 @@ export function TodoDetail({
   const detailBusy = updating || actionInFlight || creating || sending;
   const stageTab = openingTab(todo, nextStep, null, sortedActiveSessions.length > 0);
   const showAttentionBanner = !closed && todo.status === "needs_me" && !pending && !pendingRequests.length;
+  function attentionBanner(session: Session | undefined, overview: boolean) {
+    const resuming = session && (resumingSessionId === session.id ||
+      (restartAttention && session.status === "starting"));
+    const phase = session && restartAttention ? latestRestartRecoveryPhase(eventsBySession[session.id]) : undefined;
+    const reason = resuming ? t("正在恢复原会话…")
+      : phase === "restored" ? t("原会话已恢复，上轮执行仍待确认")
+      : phase === "failed" ? t("原会话恢复失败，上轮执行仍待确认")
+      : formattedNeedsMeReason || t("需要你处理");
+    return (
+      <div className="todo-attention-banner" role="status">
+        <div className="todo-attention-banner-main">
+          <span className="todo-attention-dot" aria-hidden="true" />
+          <span>{reason}</span>
+        </div>
+        <div className="todo-attention-banner-actions">
+          {session?.nativeSessionId && (session.status === "interrupted" || session.status === "failed") ? (
+            <button type="button" className="ghost-button" disabled={!online || detailBusy}
+              onClick={() => void resumeInterruptedSession(session)}>
+              {t(phase === "restored" ? "继续执行上轮" : "恢复原会话")}
+            </button>
+          ) : null}
+          {session && overview ? (
+            <button type="button" className="ghost-button" onClick={() => showCurrentConversation(session.id, true)}>
+              {t("进入对话")}
+            </button>
+          ) : session && canStopConversation(session) ? (
+            <button type="button" className="ghost-button" disabled={!online || stopping === session.id}
+              onClick={() => void interrupt(session)}>
+              {t(stopping === session.id ? "正在停止…" : "停止当前回合")}
+            </button>
+          ) : null}
+          <button type="button" className="ghost-button" disabled={!online || detailBusy || Boolean(resuming)}
+            onClick={() => void dismissAttention()}>
+            {t(restartAttention ? "清除提醒" : "恢复进行中")}
+          </button>
+        </div>
+      </div>
+    );
+  }
   const stageSessionId = nextStep && "sessionId" in nextStep ? nextStep.sessionId : undefined;
   const showStageLink = nextStep && (tab !== stageTab ||
     (stageSessionId && (readOnly || stageSessionId !== displayedSessionId)));
@@ -1138,44 +1193,7 @@ export function TodoDetail({
         />
         {tab === "sessions" ? (
           <>
-            {!readOnly && showAttentionBanner ? (
-              <div className="todo-attention-banner" role="status">
-                <div className="todo-attention-banner-main">
-                  <span className="todo-attention-dot" aria-hidden="true" />
-                  <span>{formattedNeedsMeReason || t("需要你处理")}</span>
-                </div>
-                <div className="todo-attention-banner-actions">
-                  {displayedSession && displayedSession.status === "interrupted" && displayedSession.nativeSessionId ? (
-                    <button
-                      type="button"
-                      className="ghost-button"
-                      disabled={!online || detailBusy}
-                      onClick={() => void resumeInterruptedSession(displayedSession)}
-                    >
-                      {t("恢复原会话")}
-                    </button>
-                  ) : null}
-                  {displayedSession && canStopConversation(displayedSession) ? (
-                    <button
-                      type="button"
-                      className="ghost-button"
-                      disabled={!online || stopping === displayedSession.id}
-                      onClick={() => void interrupt(displayedSession)}
-                    >
-                      {t(stopping === displayedSession.id ? "正在停止…" : "停止当前回合")}
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="ghost-button"
-                    disabled={!online || detailBusy}
-                    onClick={() => void dismissAttention()}
-                  >
-                    {t("恢复进行中")}
-                  </button>
-                </div>
-              </div>
-            ) : null}
+            {!readOnly && showAttentionBanner ? attentionBanner(displayedSession, false) : null}
             {!readOnly && otherPendingRequests.length > 0 ? (
               <div className="todo-sessions-pending-banner" role="status">
                 <span>
@@ -1332,43 +1350,7 @@ export function TodoDetail({
 
         {tab === "overview" ? (
           <>
-            {showAttentionBanner ? (
-              <div className="todo-attention-banner" role="status">
-                <div className="todo-attention-banner-main">
-                  <span className="todo-attention-dot" aria-hidden="true" />
-                  <span>{formattedNeedsMeReason || t("需要你处理")}</span>
-                </div>
-                <div className="todo-attention-banner-actions">
-                  {activeSession && activeSession.status === "interrupted" && activeSession.nativeSessionId ? (
-                    <button
-                      type="button"
-                      className="ghost-button"
-                      disabled={!online || detailBusy}
-                      onClick={() => void resumeInterruptedSession(activeSession)}
-                    >
-                      {t("恢复原会话")}
-                    </button>
-                  ) : null}
-                  {activeSession ? (
-                    <button
-                      type="button"
-                      className="ghost-button"
-                      onClick={() => showCurrentConversation(activeSession.id, true)}
-                    >
-                      {t("进入对话")}
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="ghost-button"
-                    disabled={!online || detailBusy}
-                    onClick={() => void dismissAttention()}
-                  >
-                    {t("恢复进行中")}
-                  </button>
-                </div>
-              </div>
-            ) : null}
+            {showAttentionBanner ? attentionBanner(activeSession, true) : null}
             <div className="card todo-overview-content">
               <section>
                 <h3>{t("描述")}</h3>

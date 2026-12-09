@@ -67,11 +67,14 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const needsProbe = permissions.discover && !permissions.reported;
   const probeKey = JSON.stringify([sessionId, agentId, scope, groupId, session?.status, agent?.updatedAt]);
   const [catalog, setCatalog] = useState<{ key: string; presets: CodexPermissionPreset[] }>();
-  const permissionPresets = permissions.reported ?? (catalog?.key === probeKey ? catalog.presets : []);
-  const probingPermissions = Boolean(needsProbe && agentId && catalog?.key !== probeKey);
+  // An empty response is a resolved catalog. Until then the composer can show the current mode.
+  const permissionPresets = permissions.reported ?? (catalog?.key === probeKey ? catalog.presets : undefined);
 
   useEffect(() => {
-    if (!needsProbe || !agentId) return;
+    if (!needsProbe || !agentId) {
+      setCatalog(undefined);
+      return;
+    }
     let live = true;
     void rpc<unknown>("runtime.codexPermissionPresets", {
       sessionId, agentId, groupId, workspaceId: scope,
@@ -124,8 +127,8 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   }
 
   return {
-    options, saving, update, chooseModel, permissionPresets, probingPermissions,
-    choosePermissionPreset: (preset: CodexPermissionPreset) => permissionPresets.includes(preset)
+    options, saving, update, chooseModel, permissionPresets,
+    choosePermissionPreset: (preset: CodexPermissionPreset) => permissionPresets?.includes(preset)
       ? update({ ...options, permissionPreset: preset }, preset) : Promise.resolve(false),
     resetDraft: () => setDraft(undefined),
     saveProjectDefault: (model: string) => writeChoicePreferences(projectKey, {

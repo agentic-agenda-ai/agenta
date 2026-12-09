@@ -1,6 +1,7 @@
 use crate::manager::{
     attachment_prompt, composer_event, native_session_event, queued_user_message_event,
     status_event, user_message_event_with_data, RuntimeAttachment, RuntimeCommand, RuntimeContext,
+    SteerError,
 };
 use crate::RuntimeEvents;
 use agenta_protocol::{
@@ -145,13 +146,19 @@ struct PendingSteer {
     reply: oneshot::Sender<Result<Value>>,
 }
 
+struct PendingTurnStart {
+    settings: Map<String, Value>,
+    turn_generation: u64,
+}
+
 struct CodexClient {
     stdin: tokio::process::ChildStdin,
     next_id: u64,
     thread_id: Option<String>,
     turn_id: Option<String>,
+    turn_generation: u64,
     initial_turn_request: Option<u64>,
-    pending_turn_starts: HashMap<u64, Map<String, Value>>,
+    pending_turn_starts: HashMap<u64, PendingTurnStart>,
     queued_message: Option<(u64, SessionEvent)>,
     pending_steers: HashMap<u64, PendingSteer>,
     native_turn: Option<NativeTurn>,
@@ -196,6 +203,7 @@ impl CodexClient {
             next_id: 1,
             thread_id: None,
             turn_id: None,
+            turn_generation: 0,
             initial_turn_request: None,
             pending_turn_starts: HashMap::new(),
             queued_message: None,
@@ -269,7 +277,7 @@ impl CodexClient {
     ) {
         // The server may report actual settings before the turn/start reply.
         for pending in self.pending_turn_starts.values_mut() {
-            pending.retain(|key, _| !data.contains_key(key));
+            pending.settings.retain(|key, _| !data.contains_key(key));
         }
         self.publish_composer(tx, session_id, data);
     }
@@ -530,14 +538,22 @@ impl CodexClient {
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("未知错误");
-                    Err(anyhow!("Codex 追加消息失败：{text}"))
+                    // Codex uses invalid-request with these messages for a rejected target.
+                    if error.get("code").and_then(Value::as_i64) == Some(-32600)
+                        && (matches!(text, "no active turn" | "no active turn to steer")
+                            || (text.starts_with("expected active turn id ") && text.contains(" but found ")))
+                    {
+                        Err(SteerError::TurnUnavailable.into())
+                    } else {
+                        Err(anyhow!("Codex 追加消息失败：{text}"))
+                    }
                 } else if message.pointer("/result/turnId").and_then(Value::as_str)
                     == Some(steer.expected_turn_id.as_str())
                 {
                     emit(tx, steer.event);
                     Ok(message["result"].clone())
                 } else {
-                    Err(anyhow!("Codex 未确认追加消息的目标回合"))
+                    Err(SteerError::Unconfirmed.into())
                 };
                 let _ = steer.reply.send(result);
                 return Ok(());
@@ -582,14 +598,20 @@ impl CodexClient {
                 if let Some(turn) = native_turn.filter(|turn| turn.command == SlashCommand::Review)
                 {
                     turn.review_turn_id = Some(turn_id.to_owned());
-                } else if let Some(fields) = pending_prompt {
-                    self.turn_id = Some(turn_id.to_owned());
+                } else if let Some(pending_start) = pending_prompt {
+                    // A delayed start reply cannot restore a completed turn or replace a newer one.
+                    let status = message.pointer("/result/turn/status").and_then(Value::as_str);
+                    if pending_start.turn_generation == self.turn_generation
+                        && matches!(status, None | Some("inProgress"))
+                    {
+                        self.turn_id = Some(turn_id.to_owned());
+                    }
                     for (pending_id, pending) in &mut self.pending_turn_starts {
                         if *pending_id < id {
-                            pending.retain(|key, _| !fields.contains_key(key));
+                            pending.settings.retain(|key, _| !pending_start.settings.contains_key(key));
                         }
                     }
-                    self.publish_composer(tx, &ctx.session_id, fields);
+                    self.publish_composer(tx, &ctx.session_id, pending_start.settings);
                 }
             }
         }
@@ -665,6 +687,7 @@ impl CodexClient {
                     Some(json!({"turnId": turn_id.filter(|_| self.native_turn.is_none())}));
                 if let Some(turn_id) = turn_id {
                     self.turn_id = Some(turn_id.to_owned());
+                    self.turn_generation += 1;
                 }
                 if let Some(review_id) = self
                     .native_turn
@@ -725,6 +748,7 @@ impl CodexClient {
                     return Ok(());
                 }
                 self.turn_id = None;
+                self.turn_generation += 1;
                 self.interrupting_turn = None;
                 self.pending.clear();
                 let native_turn = self.native_turn.take();
@@ -1476,8 +1500,23 @@ impl CodexClient {
         }
         let fields = thread_composer_fields(&params, &Value::Null);
         let id = self.send("turn/start", params).await?;
-        self.pending_turn_starts.insert(id, fields);
+        self.pending_turn_starts.insert(id, PendingTurnStart {
+            settings: fields,
+            turn_generation: self.turn_generation,
+        });
         Ok(id)
+    }
+
+    fn check_steer_target(&self, expected_turn_id: &str) -> Result<()> {
+        ensure!(
+            !expected_turn_id.is_empty() && self.turn_id.as_deref() == Some(expected_turn_id),
+            SteerError::TurnUnavailable
+        );
+        ensure!(self.native_turn.is_none(), "请等当前 Codex 指令结束后再发送，或将消息加入队列。");
+        ensure!(self.interrupting_turn.is_none(), "正在停止当前回合，请等回合结束后再发送。");
+        ensure!(self.pending.is_empty(), "请先处理当前回合的审批");
+        ensure!(!self.has_blocking_question(), "请先回答当前回合的问题");
+        Ok(())
     }
 
     async fn send_steer(
@@ -1486,12 +1525,7 @@ impl CodexClient {
         text: &str,
         attachments: &[RuntimeAttachment],
     ) -> Result<u64> {
-        ensure!(
-            self.turn_id.as_deref() == Some(expected_turn_id) && self.native_turn.is_none(),
-            "当前没有可追加消息的 Codex 对话回合"
-        );
-        ensure!(self.pending.is_empty(), "请先处理当前回合的审批");
-        ensure!(!self.has_blocking_question(), "请先回答当前回合的问题");
+        self.check_steer_target(expected_turn_id)?;
         ensure!(
             SlashCommand::parse(text, attachments)?.is_none(),
             "请等当前回合结束后再执行 Codex 指令"
@@ -1503,7 +1537,7 @@ impl CodexClient {
         let mut params = turn_input_params(thread_id, text, attachments).await;
         self.add_skill_inputs(text, &mut params);
         params["expectedTurnId"] = json!(expected_turn_id);
-        self.send("turn/steer", params).await
+        self.send("turn/steer", params).await.context(SteerError::Unconfirmed)
     }
 
     async fn steer(
@@ -2410,6 +2444,10 @@ pub async fn run(
                         }
                     }
                     RuntimeCommand::Steer { expected_turn_id, text, attachments, queue_id, reply } => {
+                        if let Err(error) = client.check_steer_target(&expected_turn_id) {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
                         client.discover_mentioned_skills(&text, &mut msg_rx, &tx, &ctx).await;
                         client.steer(&session_id, expected_turn_id, &text, &attachments, queue_id.as_deref(), reply).await;
                     }
@@ -3309,6 +3347,17 @@ mod composer_tests {
             .unwrap();
         assert!(events.try_recv().is_err());
 
+        client
+            .handle_notification(
+                "turn/completed",
+                json!({"threadId": "thread", "turn": {"id": "active", "status": "completed"}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::TurnCompleted);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_input"));
         let result = json!({"turnId": "active"});
         let response = json!({"id": 1, "result": result});
         for _ in 0..2 {
@@ -3326,6 +3375,48 @@ mod composer_tests {
             json!({"attachments": [{"name": "Example.png", "mimeType": "image/png", "storageKey": "queued-attachment"}], "queueId": "queued-message"})
         );
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_start_reply_cannot_make_a_finished_turn_steerable() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, _events) = crate::lifecycle::test_channel();
+        let start = client
+            .send_composer("Continue", &[], None, Default::default(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(read_wire(&mut wire).await["method"], "turn/start");
+        assert!(client.send_steer("older", "During startup", &[]).await.is_err());
+        client.handle_notification("turn/started", json!({"turn": {"id": "started"}}), &tx, &ctx).await.unwrap();
+        client.handle_notification("turn/completed", json!({"turn": {"id": "started", "status": "completed"}}), &tx, &ctx).await.unwrap();
+        client.handle_message(json!({"id": start, "result": {"turn": {"id": "started", "status": "inProgress"}}}), &tx, &ctx).await.unwrap();
+        assert!(client.idle());
+        assert!(client.send_steer("started", "After completion", &[]).await.is_err());
+
+        client.handle_notification("turn/started", json!({"turn": {"id": "next"}}), &tx, &ctx).await.unwrap();
+        assert!(client.send_steer("started", "The stale target", &[]).await.is_err());
+        client.send_steer("next", "The active target", &[]).await.unwrap();
+        let steer = read_wire(&mut wire).await;
+        assert_eq!(steer["method"], "turn/steer");
+        assert_eq!(steer["params"]["expectedTurnId"], "next");
+    }
+
+    #[tokio::test]
+    async fn unexpected_steer_acknowledgement_does_not_record_a_message() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        let (reply, acknowledgement) = oneshot::channel();
+        client.turn_id = Some("active".into());
+        client.steer(&ctx.session_id, "active".into(), "Follow up", &[], None, reply).await;
+        let request = read_wire(&mut wire).await;
+        client.handle_message(json!({"id": request["id"], "result": {"turnId": "different"}}), &tx, &ctx).await.unwrap();
+        let error = acknowledgement.await.unwrap().unwrap_err();
+        assert!(matches!(error.downcast_ref::<SteerError>(), Some(SteerError::Unconfirmed)));
+        assert!(events.try_recv().is_err());
+        assert_eq!(client.turn_id.as_deref(), Some("active"));
+        assert_eq!(client.next_id, 2);
     }
 
     #[tokio::test]
@@ -3359,14 +3450,14 @@ mod composer_tests {
             .unwrap();
         client
             .handle_message(
-                json!({"id": 1, "error": {"code": -32600, "message": "no active turn"}}),
+                json!({"id": 1, "error": {"code": -32600, "message": "no active turn to steer"}}),
                 &tx,
                 &ctx,
             )
             .await
             .unwrap();
         let error = acknowledgement.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("no active turn"));
+        assert!(matches!(error.downcast_ref::<SteerError>(), Some(SteerError::TurnUnavailable)));
         assert_eq!(
             events.try_recv().unwrap().kind,
             SessionEventKind::TurnCompleted

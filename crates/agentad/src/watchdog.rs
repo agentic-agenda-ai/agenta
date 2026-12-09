@@ -14,9 +14,16 @@ pub(crate) async fn tick(state: &AppState) -> Result<()> {
 pub(crate) async fn tick_at(state: &AppState, now: DateTime<Utc>, policy: &Watchdog) -> Result<()> {
     for id in state.runtime_manager.live_session_ids().await {
         let _update = state.session_updates.lock().await;
-        let Some(session) = state.store.get_session(&id).await? else {
+        let Some(mut session) = state.store.get_session(&id).await? else {
             continue;
         };
+        // A restored provider can be idle while the old turn still needs review.
+        // Use its idle state for hibernation without changing the saved status.
+        if session.status == SessionStatus::Interrupted
+            && state.runtime_manager.idle_restart_attachment(&session.id).await
+        {
+            session.status = SessionStatus::WaitingInput;
+        }
         match policy.action(&session, now) {
             Some(WatchdogAction::Hibernate) => {
                 // A native setting may be acknowledged before its session write gets this lock.

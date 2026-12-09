@@ -1,12 +1,13 @@
 use agenta_protocol::{
-    AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions, SessionEvent, SessionEventKind,
-    SessionStatus, Todo, Workspace,
+    AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions, RuntimeKind, SessionEvent,
+    SessionEventKind, SessionStatus, Todo, Workspace,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
@@ -130,10 +131,69 @@ pub enum RuntimeCommand {
     Stop,
 }
 
+#[derive(Debug)]
+pub enum SteerError {
+    TurnUnavailable,
+    Unconfirmed,
+}
+
+impl std::fmt::Display for SteerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TurnUnavailable => "目标回合已变更或尚未启动。",
+            Self::Unconfirmed => "未收到立即发送的确认，请检查对话后再发送。",
+        })
+    }
+}
+
+impl std::error::Error for SteerError {}
+
 struct SessionHandle {
     tx: mpsc::Sender<RuntimeCommand>,
     join: JoinHandle<()>,
     events: RuntimeEvents,
+}
+
+/// Keeps the readiness result tied to the runtime that was actually started.
+pub struct RestartReadiness(RuntimeEvents);
+
+impl RestartReadiness {
+    pub async fn wait(&self) -> Result<()> {
+        self.0.wait_for_resume().await
+    }
+
+    pub fn was_cancelled(&self) -> bool {
+        self.0.retired()
+    }
+}
+
+fn setup_timeout(runtime: RuntimeKind, require_resume: bool, restart_only: bool) -> Duration {
+    match (runtime, require_resume, restart_only) {
+        // Loading an ACP conversation can replay a long transcript. Give the
+        // background attach extra time without extending interactive RPCs.
+        (RuntimeKind::Antigravity | RuntimeKind::Dsh, _, true) => Duration::from_secs(90),
+        (RuntimeKind::Codex, true, _) => Duration::from_secs(20),
+        _ => Duration::from_secs(45),
+    }
+}
+
+pub struct SendReservation {
+    sender: mpsc::Sender<RuntimeCommand>,
+    events: RuntimeEvents,
+}
+
+impl SendReservation {
+    pub async fn wait_ready(&self) -> Result<()> {
+        self.events.wait_for_resume().await
+    }
+
+    pub fn reject(&self) {
+        self.events.reject_send();
+    }
+
+    pub fn was_cancelled(&self) -> bool {
+        self.events.retired()
+    }
 }
 
 /// Owns live runtime processes. Sessions are keyed by Agenta session id.
@@ -174,8 +234,27 @@ impl RuntimeManager {
     }
 
     pub async fn start_with_resume(&self, ctx: RuntimeContext, require_resume: bool) -> Result<()> {
+        self.start_runtime(ctx, require_resume, false).await?;
+        Ok(())
+    }
+
+    pub async fn start_for_restart(&self, ctx: RuntimeContext) -> Result<RestartReadiness> {
+        Ok(RestartReadiness(self.start_runtime(ctx, true, true).await?))
+    }
+
+    async fn start_runtime(
+        &self,
+        ctx: RuntimeContext,
+        require_resume: bool,
+        restart_only: bool,
+    ) -> Result<RuntimeEvents> {
         anyhow::ensure!(
-            !require_resume || (!ctx.send_initial_prompt && ctx.resume_session_id.as_deref().is_some_and(|id| !id.trim().is_empty())),
+            !require_resume
+                || (!ctx.send_initial_prompt
+                    && ctx
+                        .resume_session_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty())),
             "严格恢复需要原生会话 ID，且只能发送后续消息"
         );
         let mut sessions = self.sessions.write().await;
@@ -196,12 +275,16 @@ impl RuntimeManager {
         let wait_ready = require_resume
             || (!ctx.send_initial_prompt
                 && ctx.agent.runtime != agenta_protocol::RuntimeKind::Fake);
-        let events = RuntimeEvents::new_with_ready(
-            self.event_tx.clone(),
-            !ctx.send_initial_prompt,
-            require_resume,
-            wait_ready,
-        );
+        let events = if restart_only {
+            RuntimeEvents::for_restart(self.event_tx.clone())
+        } else {
+            RuntimeEvents::new_with_ready(
+                self.event_tx.clone(),
+                !ctx.send_initial_prompt,
+                require_resume,
+                wait_ready,
+            )
+        };
         let event_tx = events.clone();
         let session_id = ctx.session_id.clone();
         #[cfg(test)]
@@ -219,11 +302,8 @@ impl RuntimeManager {
                 ));
             } else if ctx.send_initial_prompt {
                 if let Some(todo) = ctx.todo.as_ref() {
-                    let mut kickoff = SessionEvent::new(
-                        &ctx.session_id,
-                        0,
-                        SessionEventKind::Notice,
-                    );
+                    let mut kickoff =
+                        SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
                     kickoff.title = Some("自动开工指令".to_string());
                     kickoff.text = Some(kickoff_prompt_preview(&ctx, todo));
                     kickoff.data = Some(serde_json::json!({ "kickoffPrompt": true }));
@@ -252,11 +332,10 @@ impl RuntimeManager {
             };
             tokio::pin!(run);
             let result = if wait_ready {
-                let setup_timeout = std::time::Duration::from_secs(if require_resume { 20 } else { 45 });
                 // Bound native setup even if the initiating RPC disconnects.
                 tokio::select! {
                     result = &mut run => result,
-                    ready = tokio::time::timeout(setup_timeout, event_tx.wait_for_resume()) => {
+                    ready = tokio::time::timeout(setup_timeout(ctx.agent.runtime, require_resume, restart_only), event_tx.wait_for_resume()) => {
                         match ready {
                             Ok(Ok(())) => run.await,
                             Ok(Err(error)) => Err(error),
@@ -273,15 +352,21 @@ impl RuntimeManager {
             if let Err(error) = result {
                 event_tx.reject_send();
                 let failed_before_ready = event_tx.confirm_resume(Err(format!("{error:#}")));
+                if restart_only && failed_before_ready {
+                    // The daemon records the failed restart phase without opening input.
+                    return;
+                }
                 let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
                 event.text = Some(format!("运行时出错：{error:#}"));
                 event_tx.send(event);
                 if !failed_before_ready {
-                    let mut status = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
+                    let mut status =
+                        SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
                     status.status = Some("failed".to_string());
                     event_tx.send(status);
                 } else {
-                    let mut status = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
+                    let mut status =
+                        SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
                     status.status = Some("waiting_input".to_string());
                     event_tx.send(status);
                 }
@@ -293,10 +378,10 @@ impl RuntimeManager {
             SessionHandle {
                 tx: cmd_tx,
                 join,
-                events,
+                events: events.clone(),
             },
         );
-        Ok(())
+        Ok(events)
     }
 
     pub async fn send(
@@ -347,6 +432,7 @@ impl RuntimeManager {
     pub async fn send_reserved_with_metadata(
         &self,
         session_id: &str,
+        reservation: &SendReservation,
         text: String,
         attachments: Vec<RuntimeAttachment>,
         codex_options: Option<CodexTurnOptions>,
@@ -364,50 +450,27 @@ impl RuntimeManager {
                 approval_reviewer,
                 event_data,
             },
-            true,
+            Some(reservation),
         )
         .await
     }
 
-    pub async fn reserve_send(&self, session_id: &str) -> Result<()> {
-        let events = {
+    pub async fn reserve_send(&self, session_id: &str) -> Result<SendReservation> {
+        let reservation = {
             let sessions = self.sessions.read().await;
             let handle = sessions
                 .get(session_id)
                 .filter(|h| !h.events.retired())
                 .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?;
-            handle.events.clone()
+            SendReservation {
+                sender: handle.tx.clone(),
+                events: handle.events.clone(),
+            }
         };
-        if !events.reserve_send() {
+        if !reservation.events.reserve_send() {
             return Err(anyhow!("当前回合还未结束，无法开始新回合"));
         }
-        Ok(())
-    }
-
-    pub async fn reject_send(&self, session_id: &str) {
-        let events = {
-            let sessions = self.sessions.read().await;
-            sessions.get(session_id).map(|h| h.events.clone())
-        };
-        if let Some(events) = events {
-            events.reject_send();
-        }
-    }
-
-    pub async fn wait_ready(&self, session_id: &str) -> Result<()> {
-        let events = {
-            let sessions = self.sessions.read().await;
-            let handle = sessions
-                .get(session_id)
-                .filter(|h| !h.events.retired())
-                .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?;
-            handle.events.clone()
-        };
-        let result = events.wait_for_resume().await;
-        if result.is_err() {
-            events.reject_send();
-        }
-        result
+        Ok(reservation)
     }
 
     pub async fn interrupt(&self, session_id: &str, expected_anchor: Option<String>) -> Result<()> {
@@ -439,10 +502,11 @@ impl RuntimeManager {
                 reply,
             },
         )
-        .await?;
+        .await
+        .context(SteerError::TurnUnavailable)?;
         acknowledgement
             .await
-            .map_err(|_| anyhow!("会话已结束，未收到 Codex 追加消息的确认"))?
+            .map_err(|_| SteerError::Unconfirmed)?
     }
 
     pub async fn approve(
@@ -544,6 +608,14 @@ impl RuntimeManager {
             .is_some_and(|handle| !handle.join.is_finished() && handle.events.is_ready())
     }
 
+    pub async fn idle_restart_attachment(&self, session_id: &str) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|handle| !handle.join.is_finished() && handle.events.idle_restart_attachment())
+    }
+
     pub async fn live_session_ids(&self) -> Vec<String> {
         let sessions = self.sessions.read().await;
         let mut ids: Vec<_> = sessions
@@ -571,16 +643,18 @@ impl RuntimeManager {
     }
 
     async fn command(&self, session_id: &str, command: RuntimeCommand) -> Result<()> {
-        self.command_inner(session_id, command, false).await
+        self.command_inner(session_id, command, None).await
     }
 
     async fn command_inner(
         &self,
         session_id: &str,
         command: RuntimeCommand,
-        pre_reserved: bool,
+        reservation: Option<&SendReservation>,
     ) -> Result<()> {
-        let (sender, events) = {
+        let (sender, events) = if let Some(reservation) = reservation {
+            (reservation.sender.clone(), reservation.events.clone())
+        } else {
             let sessions = self.sessions.read().await;
             let handle = sessions
                 .get(session_id)
@@ -589,7 +663,7 @@ impl RuntimeManager {
             (handle.tx.clone(), handle.events.clone())
         };
         let is_send = matches!(command, RuntimeCommand::Send { .. });
-        if is_send && !pre_reserved && !events.reserve_send() {
+        if is_send && reservation.is_none() && !events.reserve_send() {
             return Err(anyhow!("当前回合还未结束，无法开始新回合"));
         }
         if is_send {
@@ -1086,6 +1160,22 @@ mod tests {
     use super::*;
     use agenta_protocol::{SourceKind, SourceRef};
 
+    #[tokio::test]
+    async fn steer_rejects_an_unavailable_runtime_before_dispatch() {
+        let (tx, _events) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir());
+
+        let error = manager
+            .steer("missing", "prior-turn".into(), "Keep my message".into(), vec![], None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref::<SteerError>(),
+            Some(SteerError::TurnUnavailable)
+        ));
+    }
+
     #[test]
     fn todo_prompt_keeps_description_and_source() {
         let mut todo = Todo::new("#42 Fix reconnect");
@@ -1488,18 +1578,19 @@ done
         let mut ctx = acp_context("session-cold-wake", None);
         ctx.resume_session_id = Some("native-1".into());
         manager.start_with_resume(ctx, false).await.unwrap();
-        manager.reserve_send("session-cold-wake").await.unwrap();
+        let reservation = manager.reserve_send("session-cold-wake").await.unwrap();
         assert!(
             !manager.is_ready("session-cold-wake").await,
             "cold wake should not report ready before ACP initialize/load completes"
         );
 
-        manager.wait_ready("session-cold-wake").await.unwrap();
+        reservation.wait_ready().await.unwrap();
         assert!(manager.is_ready("session-cold-wake").await);
 
         manager
             .send_reserved_with_metadata(
                 "session-cold-wake",
+                &reservation,
                 "hello".into(),
                 Vec::new(),
                 None,
@@ -1567,11 +1658,10 @@ done
         let mut ctx = acp_context("session-stop-wake", None);
         ctx.resume_session_id = Some("native-1".into());
         manager.start_with_resume(ctx, false).await.unwrap();
-        manager.reserve_send("session-stop-wake").await.unwrap();
+        let reservation = manager.reserve_send("session-stop-wake").await.unwrap();
         assert!(!manager.is_ready("session-stop-wake").await);
 
-        let mgr = manager.clone();
-        let waiter = tokio::spawn(async move { mgr.wait_ready("session-stop-wake").await });
+        let waiter = tokio::spawn(async move { reservation.wait_ready().await });
         tokio::task::yield_now().await;
         manager.stop("session-stop-wake").await.unwrap();
         let err = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
@@ -1580,6 +1670,107 @@ done
             .unwrap()
             .unwrap_err();
         assert!(format!("{err:#}").contains("运行时已关闭"), "{err:#}");
+    }
+
+    #[test]
+    fn only_background_acp_attach_can_exceed_interactive_rpc_budget() {
+        for runtime in [RuntimeKind::Antigravity, RuntimeKind::Dsh] {
+            assert_eq!(setup_timeout(runtime, true, true), Duration::from_secs(90));
+            assert_eq!(setup_timeout(runtime, true, false), Duration::from_secs(45));
+            assert_eq!(
+                setup_timeout(runtime, false, false),
+                Duration::from_secs(45)
+            );
+        }
+        assert_eq!(
+            setup_timeout(RuntimeKind::Codex, true, true),
+            Duration::from_secs(20)
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_attach_loads_original_context_without_starting_a_turn() {
+        let launch = acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/load"'*'"sessionId":"native-1"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old output"}}}}'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*'"explicit follow-up"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#.into()],
+            env: Vec::new(),
+            label: "ACP restart attach fixture".into(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch);
+        let id = "restart-attach";
+        let mut ctx = acp_context(id, None);
+        ctx.resume_session_id = Some("native-1".into());
+        let readiness = manager.start_for_restart(ctx).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), readiness.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manager.idle_restart_attachment(id).await);
+
+        let mut native = None;
+        while let Ok(delivery) = rx.try_recv() {
+            delivery.applied();
+            let event = delivery.event;
+            assert_eq!(event.kind, SessionEventKind::Status);
+            assert!(event.status.is_none(), "the daemon owns restart progress");
+            if let Some(id) = event
+                .data
+                .and_then(|data| data["nativeSessionId"].as_str().map(str::to_owned))
+            {
+                native = Some(id);
+            }
+        }
+        assert_eq!(native.as_deref(), Some("native-1"));
+
+        manager
+            .send(
+                id,
+                "explicit follow-up".into(),
+                Vec::new(),
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert!(!manager.idle_restart_attachment(id).await);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut saw_prompt = false;
+            while let Some(delivery) = rx.recv().await {
+                let event = delivery.event;
+                if event.kind == SessionEventKind::UserMessage {
+                    assert_eq!(event.text.as_deref(), Some("explicit follow-up"));
+                    saw_prompt = true;
+                } else if event.kind == SessionEventKind::TurnCompleted {
+                    assert!(saw_prompt);
+                    return;
+                }
+            }
+            panic!("restart attach lost the runtime before the explicit follow-up completed");
+        })
+        .await
+        .unwrap();
+        manager.stop(id).await.unwrap();
     }
 
     #[tokio::test]
@@ -1613,12 +1804,9 @@ done
         let mut ctx = acp_context("session-wake-auth-fail", None);
         ctx.resume_session_id = Some("native-1".into());
         manager.start_with_resume(ctx, false).await.unwrap();
-        manager.reserve_send("session-wake-auth-fail").await.unwrap();
+        let reservation = manager.reserve_send("session-wake-auth-fail").await.unwrap();
 
-        let err = manager
-            .wait_ready("session-wake-auth-fail")
-            .await
-            .unwrap_err();
+        let err = reservation.wait_ready().await.unwrap_err();
         assert!(format!("{err:#}").contains("Authentication required"), "{err:#}");
 
         let mut saw_error = false;

@@ -7,7 +7,19 @@ type RecoveryData = {
   modelConnectionLost?: boolean;
   interruptRequested?: boolean;
   interruption?: string;
+  restartRecovery?: { phase?: string };
 };
+
+export function latestRestartRecoveryPhase(events: readonly SessionEvent[] = []) {
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.kind === "turn_started" || event.kind === "turn_completed") return;
+    if (event.kind !== "notice") continue;
+    const data = event.data as RecoveryData | null;
+    if (data?.restartRecovery?.phase) return data.restartRecovery.phase;
+    if (data?.interruption === "daemonRestart") return;
+  }
+}
 
 export function conversationRecovery(
   session: Pick<Session, "id" | "status" | "turnId">,

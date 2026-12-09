@@ -110,6 +110,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [eventsBySession, setEventsBySession] = useState<Record<string, SessionEvent[]>>({});
   const clientRef = useRef<RpcClient | null>(null);
   const eventsRef = useRef<Record<string, SessionEvent[]>>({});
+  // A socket event can arrive before history has been loaded or across a reconnect gap.
+  const historyThrough = useRef(new Map<string, number>());
+  const historyLoads = useRef(new Map<string, Promise<void>>());
   const wasOffline = useRef(false);
   const toastId = useRef(1);
   eventsRef.current = eventsBySession;
@@ -207,61 +210,59 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return clientRef.current?.onEvent(listener) ?? (() => {});
   }, []);
 
-  const resync = useCallback(async () => {
-    const snapshot = await receiveSnapshot(() => rpc<Bootstrap>("app.bootstrap", {}));
-    const sessionIds = new Set(snapshot.sessions.map((session) => session.id));
-    const cachedIds = Object.keys(eventsRef.current);
-    const removed = cachedIds.filter((id) => !sessionIds.has(id));
-    if (removed.length) setEventsBySession((current) => {
-      const active = { ...current };
-      for (const id of removed) delete active[id];
-      return active;
-    });
-    await Promise.all(
-      cachedIds.filter((id) => sessionIds.has(id)).map(async (sessionId) => {
-        const last = eventsRef.current[sessionId]?.at(-1)?.seq ?? 0;
-        const result = await rpc<SessionEventsResult>("session.events", {
-          sessionId,
-          afterSeq: last,
+  const loadEvents = useCallback(
+    (sessionId: string) => {
+      const pending = historyLoads.current.get(sessionId);
+      if (pending) return pending;
+      const afterSeq = historyThrough.current.get(sessionId) ?? 0;
+      const request = rpc<SessionEventsResult>("session.events", { sessionId, afterSeq }).then((result) => {
+        if (historyLoads.current.get(sessionId) !== request) return;
+        const last = result.events.at(-1)?.seq ?? afterSeq;
+        historyThrough.current.set(sessionId, Math.max(last, historyThrough.current.get(sessionId) ?? 0));
+        setEventsBySession((current) => {
+          if (current[sessionId] !== undefined && result.events.length === 0) return current;
+          return {
+            ...current,
+            [sessionId]: mergeEvents(current[sessionId] ?? [], result.events),
+          };
         });
-        setEventsBySession((current) => ({
-          ...current,
-          [sessionId]: mergeEvents(current[sessionId] ?? [], result.events),
-        }));
         setBootstrap((current) =>
           current
             ? { ...current, sessions: upsert(current.sessions, result.session, latestWorkRecord) }
             : current,
         );
-      }),
-    );
-  }, [receiveSnapshot, rpc]);
-
-  const loadEvents = useCallback(
-    async (sessionId: string) => {
-      const existing = eventsRef.current[sessionId];
-      const afterSeq = existing?.at(-1)?.seq ?? 0;
-      const result = await rpc<SessionEventsResult>("session.events", {
-        sessionId,
-        afterSeq,
+      }).finally(() => {
+        if (historyLoads.current.get(sessionId) === request) historyLoads.current.delete(sessionId);
       });
-      setEventsBySession((current) => {
-        if (current[sessionId] !== undefined && result.events.length === 0) {
-          return current;
-        }
-        return {
-          ...current,
-          [sessionId]: mergeEvents(current[sessionId] ?? [], result.events),
-        };
-      });
-      setBootstrap((current) =>
-        current
-          ? { ...current, sessions: upsert(current.sessions, result.session, latestWorkRecord) }
-          : current,
-      );
+      historyLoads.current.set(sessionId, request);
+      return request;
     },
     [rpc],
   );
+
+  const resync = useCallback(async () => {
+    const snapshot = await receiveSnapshot(() => rpc<Bootstrap>("app.bootstrap", {}));
+    const sessionIds = new Set(snapshot.sessions.map((session) => session.id));
+    const histories = new Set([...historyThrough.current.keys(), ...historyLoads.current.keys()]);
+    const removed = [...new Set([...Object.keys(eventsRef.current), ...histories])]
+      .filter((id) => !sessionIds.has(id));
+    if (removed.length) {
+      for (const id of removed) {
+        historyThrough.current.delete(id);
+        historyLoads.current.delete(id);
+      }
+      setEventsBySession((current) => {
+        const active = { ...current };
+        for (const id of removed) delete active[id];
+        return active;
+      });
+    }
+    await Promise.all([...histories].filter((id) => sessionIds.has(id)).map(async (id) => {
+      // The in-flight snapshot may predate the events that triggered this resync.
+      await historyLoads.current.get(id)?.catch(() => {});
+      await loadEvents(id);
+    }));
+  }, [receiveSnapshot, rpc, loadEvents]);
 
   useEffect(() => {
     if (connection === "offline") {
@@ -315,6 +316,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           break;
         case "sessionEvent": {
           const incoming = event.event;
+          const through = historyThrough.current.get(incoming.sessionId);
+          if (through !== undefined && incoming.seq === through + 1) {
+            historyThrough.current.set(incoming.sessionId, incoming.seq);
+          }
           setEventsBySession((current) => {
             const list = current[incoming.sessionId] ?? [];
             const last = list[list.length - 1];

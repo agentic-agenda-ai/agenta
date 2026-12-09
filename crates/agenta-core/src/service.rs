@@ -409,45 +409,151 @@ pub fn build_todo(
 pub const RESTART_NEEDS_ME_REASON: &str = "后台服务已重启，会话已中断，发消息可继续";
 pub const LEGACY_RESTART_NEEDS_ME_REASON: &str = "agentad 重启，会话已中断，需要继续";
 
-/// Mark sessions that were mid-flight when agentad stopped as interrupted.
-/// Their native conversation id is kept, so sending a new message resumes the
-/// provider thread instead of replaying the original Todo prompt.
+// Older daemons emitted waiting_input on a strict startup failure, leaving the
+// Todo with a restart reason. Require the exact timeout and the same context.
+async fn legacy_restart_timeout(
+    store: &Store,
+    session: &Session,
+) -> Result<Option<Option<String>>> {
+    let Some(native_id) = session
+        .native_session_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(todo_id) = session.todo_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some(todo) = store.get_todo(todo_id).await? else {
+        return Ok(None);
+    };
+    if todo.status != TodoStatus::NeedsMe
+        || !matches!(
+            todo.needs_me_reason.as_deref(),
+            Some(RESTART_NEEDS_ME_REASON | LEGACY_RESTART_NEEDS_ME_REASON)
+        )
+    {
+        return Ok(None);
+    }
+    let restart = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT json_extract(restart.data, '$.data.turnId') FROM session_events AS restart
+         WHERE restart.session_id = ? AND restart.seq = (
+            SELECT MAX(seq) FROM session_events WHERE session_id = restart.session_id
+              AND json_extract(data, '$.kind') = 'notice'
+              AND json_extract(data, '$.data.interruption') = 'daemonRestart'
+         ) AND json_extract(restart.data, '$.data.previousTurnOutcome') IS NULL
+           AND COALESCE(json_extract(restart.data, '$.data.wasWaitingApproval'), 0) = 0
+           AND EXISTS (SELECT 1 FROM session_events AS later
+             WHERE later.session_id = restart.session_id AND later.seq > restart.seq
+               AND json_extract(later.data, '$.kind') = 'error'
+               AND json_extract(later.data, '$.text') = '运行时出错：恢复原会话超时，消息尚未发送')
+           AND NOT EXISTS (SELECT 1 FROM session_events AS later
+             WHERE later.session_id = restart.session_id AND later.seq > restart.seq AND (
+                json_extract(later.data, '$.kind') IN ('user_message', 'turn_started', 'turn_completed')
+                OR json_extract(later.data, '$.data.historyRewind') IS NOT NULL
+                OR json_extract(later.data, '$.data.nativeSessionId') <> ?
+            ))",
+    )
+    .bind(&session.id)
+    .bind(native_id)
+    .fetch_optional(store.pool())
+    .await?;
+    Ok(restart)
+}
+
+async fn persisted_turn_end_on(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+    turn_id: Option<&str>,
+) -> Result<Option<(i64, Option<String>, bool)>> {
+    let Some(turn_id) = turn_id else {
+        return Ok(None);
+    };
+    let end = sqlx::query_as(
+        "SELECT seq, json_extract(data, '$.status'),
+                COALESCE(json_extract(data, '$.data.superseded'), 0)
+         FROM session_events WHERE session_id = ? AND json_extract(data, '$.kind') = 'turn_completed'
+           AND COALESCE(json_extract(data, '$.data.turn.id'), json_extract(data, '$.data.turnId')) = ?
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(turn_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(end)
+}
+
+/// Reconcile snapshots left mid-flight and keep the original provider context.
 pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
     let sessions = store.list_sessions().await?;
     let mut recovered = 0usize;
     for mut session in sessions {
-        if !matches!(
+        let active = matches!(
             session.status,
             SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
-        ) {
-            continue;
-        }
+        );
+        let turn_id = if active {
+            session.turn_id.take()
+        } else {
+            if session.status != SessionStatus::WaitingInput
+                || session.pending_approval.is_some()
+                || session.turn_id.is_some()
+            {
+                continue;
+            }
+            let Some(turn_id) = legacy_restart_timeout(store, &session).await? else {
+                continue;
+            };
+            turn_id
+        };
+        let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
         let was_waiting_for_approval = session.status == SessionStatus::WaitingApproval;
         let lost_approval = session.pending_approval.take();
-        session.status = SessionStatus::Interrupted;
+        let end = persisted_turn_end_on(&mut tx, &session.id, turn_id.as_deref()).await?;
+        let (outcome, status) = match end
+            .as_ref()
+            .map(|(_, status, superseded)| (status.as_deref(), *superseded))
+        {
+            Some((_, true) | (Some("interrupted" | "cancelled"), false)) => {
+                ("interrupted", SessionStatus::Interrupted)
+            }
+            Some((Some("completed" | "end_turn"), false)) => {
+                ("completed", SessionStatus::WaitingInput)
+            }
+            Some((Some("failed"), false)) => ("failed", SessionStatus::Failed),
+            Some(_) => ("ended", SessionStatus::WaitingInput),
+            None => ("unknown", SessionStatus::Interrupted),
+        };
+        session.status = status;
+        if matches!(outcome, "completed" | "ended" | "failed") {
+            session.unread = true;
+        }
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+        event.text = Some(
+            if outcome == "unknown" {
+                "Agenta 后台服务已重启，上一轮没有记录到结束结果。可在原会话中检查进展后继续。"
+            } else {
+                "Agenta 后台服务已重启，上一轮的结束结果已保留。"
+            }
+            .to_string(),
+        );
         event.data = Some(serde_json::json!({
-            "turnId": session.turn_id.take(),
+            "turnId": turn_id,
             "interruption": "daemonRestart",
             "wasWaitingApproval": was_waiting_for_approval,
+            "previousTurnOutcome": outcome,
+            "previousTurnEndSeq": end.as_ref().map(|(seq, _, _)| *seq),
         }));
-        event.text = Some(
-            "Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。"
-                .to_string(),
-        );
-        store.append_event(&mut event).await?;
-        session.event_count += 1;
-        session.last_event_at = Some(event.created_at);
-        session.updated_at = Utc::now();
-        store.save_session(&session).await?;
-        if let Some(todo_id) = session.todo_id.as_deref() {
-            if let Some(mut todo) = store.get_todo(todo_id).await? {
+        Store::save_session_with_event_on(&mut tx, &mut session, &mut event).await?;
+        if let Some(todo_id) = session.todo_id.as_deref().filter(|_| outcome == "unknown") {
+            if let Some(mut todo) = Store::get_on::<Todo>(&mut *tx, "todo", todo_id).await? {
                 let reason = todo.needs_me_reason.as_deref();
                 let lost_session_approval = was_waiting_for_approval
                     && (reason == Some("等待审批")
-                        || lost_approval.as_ref().is_some_and(|request| {
-                            reason == Some(request.title.as_str())
-                        }));
+                        || lost_approval
+                            .as_ref()
+                            .is_some_and(|request| reason == Some(request.title.as_str())));
                 if todo.status.is_open()
                     && todo.status != TodoStatus::Blocked
                     && (todo.status != TodoStatus::NeedsMe || lost_session_approval)
@@ -455,90 +561,72 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
                     todo.status = TodoStatus::NeedsMe;
                     todo.needs_me_reason = Some(RESTART_NEEDS_ME_REASON.to_string());
                     todo.updated_at = Utc::now();
-                    store.save_todo(&todo).await?;
+                    Store::save_todo_on(&mut tx, &todo).await?;
                 }
             }
         }
+        tx.commit().await?;
         recovered += 1;
     }
     Ok(recovered)
 }
 
-/// Return interrupted sessions that were running mid-flight when `agentad`
-/// restarted, have a preserved native thread ID, were not waiting for manual
-/// approval, and are not caught in a repeated crash-restart loop.
-pub async fn auto_resumable_restart_sessions(store: &Store) -> Result<Vec<Session>> {
+/// Only the latest restart marker can authorize an automatic native attach.
+pub async fn restart_candidate_seq(store: &Store, session: &Session) -> Result<Option<i64>> {
+    if session.status != SessionStatus::Interrupted
+        || session.runtime == RuntimeKind::Fake
+        || session.pending_approval.is_some()
+        || !session
+            .native_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    if let Some(todo_id) = session.todo_id.as_deref() {
+        let Some(todo) = store.get_todo(todo_id).await? else {
+            return Ok(None);
+        };
+        if !todo.status.is_open()
+            || todo.status == TodoStatus::Blocked
+            || todo_dependency_block(store, &todo).await?.is_some()
+        {
+            return Ok(None);
+        }
+    }
+    let seq = sqlx::query_scalar(
+        "SELECT seq FROM session_events AS restart WHERE session_id = ?
+           AND seq = (SELECT MAX(seq) FROM session_events WHERE session_id = restart.session_id)
+           AND json_extract(data, '$.kind') = 'notice'
+           AND json_extract(data, '$.data.interruption') = 'daemonRestart'
+           AND COALESCE(json_extract(data, '$.data.wasWaitingApproval'), 0) = 0
+           AND COALESCE(json_extract(data, '$.data.previousTurnOutcome'), 'unknown') = 'unknown'",
+    )
+    .bind(&session.id)
+    .fetch_optional(store.pool())
+    .await?;
+    Ok(seq)
+}
+
+pub async fn auto_resumable_restart_sessions(store: &Store) -> Result<Vec<(Session, i64)>> {
     let sessions = store.list_sessions().await?;
     let mut resumable = Vec::new();
     for session in sessions {
-        if session.status != SessionStatus::Interrupted
-            || session.runtime == RuntimeKind::Fake
-            || session.pending_approval.is_some()
-            || !session
-                .native_session_id
-                .as_deref()
-                .is_some_and(|id| !id.trim().is_empty())
-        {
-            continue;
-        }
-        if let Some(todo_id) = session.todo_id.as_deref() {
-            let Some(todo) = store.get_todo(todo_id).await? else {
-                continue;
-            };
-            if !todo.status.is_open()
-                || todo.status == TodoStatus::Blocked
-                || todo_dependency_block(store, &todo).await?.is_some()
-            {
-                continue;
-            }
-        }
-        let events = store.list_events(&session.id, None).await?;
-        let Some(last) = events.last() else {
+        let Some(seq) = restart_candidate_seq(store, &session).await? else {
             continue;
         };
-        let is_restart_notice = last.kind == SessionEventKind::Notice
-            && last
-                .data
-                .as_ref()
-                .and_then(|data| data.get("interruption"))
-                .and_then(|value| value.as_str())
-                == Some("daemonRestart")
-            && last
-                .data
-                .as_ref()
-                .and_then(|data| data.get("wasWaitingApproval"))
-                .and_then(|value| value.as_bool())
-                != Some(true);
-        if !is_restart_notice {
-            continue;
-        }
-        // Prevent infinite auto-resume loops if resuming immediately crashed the daemon again.
-        let mut saw_progress_after_user = false;
-        let mut crashed_on_auto_resume = false;
-        for event in events[..events.len() - 1].iter().rev() {
-            match event.kind {
-                SessionEventKind::AssistantMessage
-                | SessionEventKind::ToolCompleted
-                | SessionEventKind::TurnCompleted => {
-                    saw_progress_after_user = true;
-                }
-                SessionEventKind::UserMessage => {
-                    let is_auto_resume = event
-                        .data
-                        .as_ref()
-                        .and_then(|data| data.get("autoResume"))
-                        .and_then(|value| value.as_bool())
-                        == Some(true);
-                    if is_auto_resume && !saw_progress_after_user {
-                        crashed_on_auto_resume = true;
-                    }
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let crashed_on_auto_resume = sqlx::query_scalar::<_, bool>(
+            "SELECT COALESCE((SELECT json_extract(data, '$.data.autoResume')
+             FROM session_events WHERE session_id = ? AND seq < ? AND json_extract(data, '$.kind')
+               IN ('user_message', 'assistant_message', 'tool_completed', 'turn_completed')
+             ORDER BY seq DESC LIMIT 1), 0)",
+        )
+        .bind(&session.id)
+        .bind(seq)
+        .fetch_one(store.pool())
+        .await?;
         if !crashed_on_auto_resume {
-            resumable.push(session);
+            resumable.push((session, seq));
         }
     }
     Ok(resumable)
@@ -1319,15 +1407,11 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    #[tokio::test]
-    async fn recovers_only_mid_flight_sessions_and_keeps_native_ids() {
-        use agenta_protocol::{Session, SessionStatus};
-        let dir = temp_dir("recover-sessions");
-        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+    fn recovery_session(id: &str, todo_id: &str, status: SessionStatus) -> Session {
         let now = Utc::now();
-        let base = |id: &str, status: SessionStatus, native: &str| Session {
+        Session {
             id: id.to_string(),
-            todo_id: Some("todo-1".to_string()),
+            todo_id: Some(todo_id.to_string()),
             agent_id: "agent-1".to_string(),
             group_id: None,
             membership_id: None,
@@ -1343,7 +1427,7 @@ mod tests {
             acp_options: None,
             status,
             title: id.to_string(),
-            native_session_id: Some(native.to_string()),
+            native_session_id: Some(format!("native-{id}")),
             turn_id: None,
             pending_approval: None,
             unread: false,
@@ -1353,16 +1437,26 @@ mod tests {
             last_event_at: None,
             sidebar: None,
             default_approval_reviewer: Default::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn recovers_only_mid_flight_sessions_and_keeps_native_ids() {
+        let dir = temp_dir("recover-sessions");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
         let mut todo = Todo::new("恢复中的 Todo");
         todo.id = "todo-1".to_string();
         todo.status = TodoStatus::InProgress;
         store.save_todo(&todo).await.unwrap();
-        let mut active = base("active", SessionStatus::Running, "native-1");
+        let mut active = recovery_session("active", &todo.id, SessionStatus::Running);
         active.turn_id = Some("active-turn".to_string());
         store.save_session(&active).await.unwrap();
         store
-            .save_session(&base("idle", SessionStatus::WaitingInput, "native-2"))
+            .save_session(&recovery_session(
+                "idle",
+                &todo.id,
+                SessionStatus::WaitingInput,
+            ))
             .await
             .unwrap();
 
@@ -1370,16 +1464,26 @@ mod tests {
 
         let active = store.get_session("active").await.unwrap().unwrap();
         assert_eq!(active.status, SessionStatus::Interrupted);
-        assert_eq!(active.native_session_id.as_deref(), Some("native-1"));
+        assert_eq!(active.native_session_id.as_deref(), Some("native-active"));
         assert!(active.turn_id.is_none());
         assert_eq!(active.event_count, 3);
         let events = store.list_events("active", None).await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, SessionEventKind::Notice);
         assert_eq!(events[0].data.as_ref().unwrap()["turnId"], "active-turn");
-        assert_eq!(events[0].data.as_ref().unwrap()["interruption"], "daemonRestart");
-        assert!(events[0].text.as_deref().unwrap().contains("后台服务已重启"));
-        assert!(events[0].text.as_deref().unwrap().contains("不会重复执行"));
+        assert_eq!(
+            events[0].data.as_ref().unwrap()["interruption"],
+            "daemonRestart"
+        );
+        assert!(events[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("后台服务已重启"));
+        assert_eq!(
+            events[0].data.as_ref().unwrap()["previousTurnOutcome"],
+            "unknown"
+        );
         assert!(!events[0].text.as_deref().unwrap().contains("agentad"));
         let todo = store.get_todo("todo-1").await.unwrap().unwrap();
         assert_eq!(todo.status, TodoStatus::NeedsMe);
@@ -1392,6 +1496,125 @@ mod tests {
         assert_eq!(idle.status, SessionStatus::WaitingInput);
         assert_eq!(idle.event_count, 2);
         assert!(store.list_events("idle", None).await.unwrap().is_empty());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn restart_reconciles_only_a_terminal_event_for_the_saved_turn() {
+        let dir = temp_dir("restart-terminal-turn");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        for (id, matching_turn) in [("confirmed", true), ("different", false)] {
+            let mut todo = Todo::new("Unfinished Todo");
+            todo.status = TodoStatus::InProgress;
+            store.save_todo(&todo).await.unwrap();
+            let mut session = recovery_session(id, &todo.id, SessionStatus::Running);
+            session.turn_id = Some("active-turn".into());
+            store.save_session(&session).await.unwrap();
+
+            // Simulate the provider event committing before the session snapshot.
+            let mut end = SessionEvent::new(id, 0, SessionEventKind::TurnCompleted);
+            end.status = Some("end_turn".into());
+            let end_id = if matching_turn {
+                "active-turn"
+            } else {
+                "previous-turn"
+            };
+            end.data = Some(serde_json::json!({"turn": {"id": end_id}}));
+            store.append_event(&mut end).await.unwrap();
+            let mut output = SessionEvent::new(id, 0, SessionEventKind::AssistantMessage)
+                .text("All work complete");
+            store.append_event(&mut output).await.unwrap();
+        }
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 2);
+        let complete = store.get_session("confirmed").await.unwrap().unwrap();
+        assert_eq!(complete.status, SessionStatus::WaitingInput);
+        let todo = store
+            .get_todo(complete.todo_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(todo.status, TodoStatus::InProgress);
+        let notice = store
+            .get_session_event("confirmed", 3)
+            .await
+            .unwrap()
+            .unwrap();
+        let data = notice.data.unwrap();
+        assert_eq!(data["previousTurnOutcome"], "completed");
+        assert_eq!(data["previousTurnEndSeq"], 1);
+        let notice = store
+            .get_session_event("different", 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(notice.data.unwrap()["previousTurnOutcome"], "unknown");
+        let candidates = auto_resumable_restart_sessions(&store).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0.id, "different");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_waiting_input_with_restart_timeout_recovers_only_unchanged_contexts() {
+        let dir = temp_dir("legacy-restart-timeout");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        for id in [
+            "timeout",
+            "continued",
+            "switched",
+            "manual-attention",
+            "no-timeout",
+        ] {
+            let mut todo = Todo::new("Old restart");
+            todo.status = TodoStatus::NeedsMe;
+            todo.needs_me_reason = Some(
+                if id == "manual-attention" {
+                    "review manually"
+                } else {
+                    RESTART_NEEDS_ME_REASON
+                }
+                .into(),
+            );
+            store.save_todo(&todo).await.unwrap();
+            let session = recovery_session(id, &todo.id, SessionStatus::WaitingInput);
+            store.save_session(&session).await.unwrap();
+            let mut restart = SessionEvent::new(id, 0, SessionEventKind::Notice);
+            restart.data =
+                Some(serde_json::json!({"interruption": "daemonRestart", "turnId": "old-turn"}));
+            store.append_event(&mut restart).await.unwrap();
+            if id != "no-timeout" {
+                let mut error = SessionEvent::new(id, 0, SessionEventKind::Error)
+                    .text("运行时出错：恢复原会话超时，消息尚未发送");
+                store.append_event(&mut error).await.unwrap();
+            }
+            let mut idle = SessionEvent::new(id, 0, SessionEventKind::Status);
+            idle.status = Some("waiting_input".into());
+            store.append_event(&mut idle).await.unwrap();
+            if id == "continued" {
+                let mut prompt = SessionEvent::new(id, 0, SessionEventKind::UserMessage);
+                store.append_event(&mut prompt).await.unwrap();
+            } else if id == "switched" {
+                let mut notice = SessionEvent::new(id, 0, SessionEventKind::Status);
+                notice.data = Some(serde_json::json!({"nativeSessionId": "older-native-id"}));
+                store.append_event(&mut notice).await.unwrap();
+            }
+        }
+
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 0);
+        let candidates = auto_resumable_restart_sessions(&store).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        let (session, seq) = &candidates[0];
+        assert_eq!(session.id, "timeout");
+        assert_eq!(session.native_session_id.as_deref(), Some("native-timeout"));
+        let marker = store
+            .get_session_event(&session.id, *seq)
+            .await
+            .unwrap()
+            .unwrap();
+        let data = marker.data.unwrap();
+        assert_eq!(data["turnId"], "old-turn");
+        assert_eq!(data["previousTurnOutcome"], "unknown");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

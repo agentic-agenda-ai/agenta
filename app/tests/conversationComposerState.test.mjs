@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findPendingQuestion, shouldQueueFollowup } from "../src/components/conversation-composer-state.ts";
+import { findPendingQuestion, shouldQueueFollowup, steerableTurnId } from "../src/components/conversation-composer-state.ts";
 
 const emptyQueue = { messages: [], paused: false, sendingId: null, error: null };
 const queued = { ...emptyQueue, messages: [{ id: "queued", text: "Older prompt", attachmentNames: [] }] };
@@ -48,4 +48,26 @@ test("after a stop, a fresh message can continue ahead of the explicitly paused 
   assert.equal(shouldQueueFollowup(true, paused, "interrupted"), true);
   assert.equal(shouldQueueFollowup(false, { ...paused, sendingId: "queued" }, "interrupted"), true);
   assert.equal(shouldQueueFollowup(false, paused, "waiting_input"), true);
+});
+
+test("Codex can steer a running turn after recovery, but cannot steer while starting", () => {
+  const codex = { ...session, runtime: "codex", status: "running" };
+  assert.equal(steerableTurnId({ ...codex, status: "starting" }, [], false), undefined);
+  assert.equal(steerableTurnId({ ...codex, status: "interrupted" }, [], false), undefined);
+  assert.equal(steerableTurnId({ ...codex, turnId: null }, [], false), undefined);
+  assert.equal(steerableTurnId({ ...codex, pendingApproval: { id: "approval" } }, [], false), undefined);
+  assert.equal(steerableTurnId(codex, [], true), undefined);
+  assert.equal(steerableTurnId(codex, [], false), session.turnId);
+  assert.equal(steerableTurnId({ ...codex, runtime: "antigravity", turnId: null }, [], false), "acp-interrupt");
+});
+
+test("Codex steer follows the session turn and ignores completion from another turn", () => {
+  const codex = { ...session, runtime: "codex", status: "running", eventCount: 3 };
+  const started = (id, seq) => ({ ...completed(id), kind: "turn_started", seq });
+  const current = started(codex.turnId, 2);
+  const finished = { ...completed(codex.turnId), seq: 4 };
+  assert.equal(steerableTurnId(codex, [current, completed("older")], false), codex.turnId);
+  assert.equal(steerableTurnId(codex, [current, finished], false), undefined);
+  assert.equal(steerableTurnId(codex, [current, started("next", 5)], false), undefined);
+  assert.equal(steerableTurnId({ ...codex, turnId: "next", eventCount: 6 }, [finished, started("next", 5)], false), "next");
 });

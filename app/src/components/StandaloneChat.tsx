@@ -135,9 +135,17 @@ export default function StandaloneChat({
           void refresh().catch(() => {});
           return { ok: true as const, queue };
         }
-        await rpc(input.expectedTurnId ? "session.steer" : "session.send", {
-          sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
-        });
+        const codexSteer = session.runtime === "codex" && Boolean(input.expectedTurnId);
+        const delivery = await rpc<{ queue?: import("../protocol").ConversationQueue }>(
+          input.expectedTurnId ? "session.steer" : "session.send",
+          { sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
+            ...(codexSteer ? { queueIfUnavailable: true } : {}) },
+          { quiet: codexSteer },
+        );
+        if (delivery?.queue) {
+          void refresh().catch(() => {});
+          return { ok: true as const, queue: delivery.queue };
+        }
       } else {
         const params: CreateSessionParams = {
           title: summarizeTodoTitle(value || attachments[0]?.name || t("新对话")),

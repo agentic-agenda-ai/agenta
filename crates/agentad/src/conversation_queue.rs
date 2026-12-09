@@ -8,7 +8,7 @@ use agenta_protocol::{
     CodexTurnOptions, ConversationQueue, QueuedConversationMessage, RpcError, RuntimeKind,
     SendMessageParams, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
 };
-use agenta_runtime::manager::RuntimeAttachment;
+use agenta_runtime::manager::{RuntimeAttachment, SteerError};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -26,6 +26,8 @@ struct Queue {
     entries: Vec<QueueEntry>,
     paused: bool,
     sending_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    steering: bool,
     error: Option<String>,
 }
 
@@ -47,6 +49,7 @@ impl Queue {
         self.entries.retain(|entry| entry.id != id);
         if self.sending_id.as_deref() == Some(id) {
             self.sending_id = None;
+            self.steering = false;
         }
     }
 }
@@ -57,6 +60,15 @@ pub(crate) struct QueueItemParams {
     pub session_id: String,
     id: String,
     text: Option<String>,
+    // Omitted by older clients. An explicit null targets an idle Codex session.
+    #[serde(default, deserialize_with = "deserialize_turn_target")]
+    expected_turn_id: Option<Option<String>>,
+}
+
+fn deserialize_turn_target<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(value).map(Some)
 }
 
 pub(crate) fn busy(session: &Session) -> bool {
@@ -96,21 +108,61 @@ pub(crate) async fn enqueue(state: &AppState, params: SendMessageParams) -> Resu
     }
     let uploads = message_uploads(&params.text, params.attachments)?;
     let staged = attachments::stage(&state.home, &session.id, uploads).await.map_err(internal)?;
-    queue.entries.push(QueueEntry {
-        id: uuid::Uuid::new_v4().to_string(),
-        text: params.text,
-        attachments: staged.clone(),
-        codex_options: session.codex_options.clone(),
-        require_original: false,
-    });
-    if let Err(error) = save(state, &session.id, &queue).await {
+    if let Err(error) = append_message(state, &session, &mut queue, params.text, &staged, false).await {
         attachments::remove_turn(&staged).await;
         return Err(error);
     }
     if !queue.paused && !busy(&session) && queue.sending_id.is_none() {
-        deliver(state, &session, &mut queue, 0, false).await?;
+        deliver_prompt(state, &session, &mut queue, 0).await?;
     }
     Ok(queue.summary())
+}
+
+pub(crate) async fn enqueue_rejected_steer(
+    state: &AppState,
+    target: &Session,
+    text: String,
+    staged: &[RuntimeAttachment],
+) -> Result<ConversationQueue, RpcError> {
+    let _update = state.session_updates.lock().await;
+    let session = get_session(state, &target.id).await?;
+    if session.runtime != RuntimeKind::Codex || target.native_session_id.as_ref().is_some_and(|id| {
+        session.native_session_id.as_ref() != Some(id)
+    }) {
+        return Err(conflict("Codex 原会话已变更，请检查对话后再发送。"));
+    }
+    let mut queue = load(state, &session.id).await?;
+    if queue.entries.len() >= 64 {
+        return Err(conflict("消息队列已满"));
+    }
+    if matches!(session.status, SessionStatus::Interrupted | SessionStatus::Failed) {
+        queue.paused = true;
+    }
+    let require_original = session.native_session_id.is_some();
+    append_message(state, &session, &mut queue, text, staged, require_original).await?;
+    // The queue owns the staged files after the write, even if starting delivery fails.
+    if let Err(error) = advance_after_steer(state, &session, &mut queue).await {
+        tracing::warn!(error = %error.message, session_id = %session.id, "could not start queued follow-up");
+    }
+    Ok(queue.summary())
+}
+
+async fn append_message(
+    state: &AppState,
+    session: &Session,
+    queue: &mut Queue,
+    text: String,
+    attachments: &[RuntimeAttachment],
+    require_original: bool,
+) -> Result<(), RpcError> {
+    queue.entries.push(QueueEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        text,
+        attachments: attachments.to_vec(),
+        codex_options: session.codex_options.clone(),
+        require_original,
+    });
+    save(state, &session.id, queue).await
 }
 
 /// Lark has no attachments, so the queue entry and the source receipt can
@@ -219,6 +271,12 @@ pub(crate) async fn update_item(
             if busy(&session) && !steer {
                 return Err(conflict("等当前回合结束后可以发送"));
             }
+            let target = if steer { session.turn_id.as_deref() } else { None };
+            if session.runtime == RuntimeKind::Codex
+                && params.expected_turn_id.is_some_and(|id| id.as_deref() != target)
+            {
+                return Err(conflict("当前回合已变更，消息仍在队列中。"));
+            }
             deliver(state, &session, &mut queue, index, steer).await?;
         }
     }
@@ -263,63 +321,114 @@ async fn deliver(
     steer: bool,
 ) -> Result<(), RpcError> {
     if !steer {
-        if let Some(reason) = crate::rpc::session_dependency_block(state, session).await? {
-            return pause_with_error(state, &session.id, queue, reason).await;
-        }
+        return deliver_prompt(state, session, queue, index).await;
     }
+    let entry = begin_delivery(state, session, queue, index, session.runtime == RuntimeKind::Codex).await?;
+    let state = state.clone();
+    let session = session.clone();
+    // The event pump must stay available while Codex acknowledges the steer.
+    tokio::spawn(async move {
+        if let Err(error) = state.runtime_manager.steer(
+            &session.id, session.turn_id.unwrap_or_default(), entry.text, entry.attachments, Some(entry.id.clone()),
+        ).await {
+            if let Err(failure) = settle_rejected_steer(&state, &session.id, &entry.id, error).await {
+                tracing::warn!(error = %failure.message, session_id = %session.id, "could not settle queued steer");
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn settle_rejected_steer(state: &AppState, session_id: &str, id: &str, error: anyhow::Error) -> Result<(), RpcError> {
+    let _update = state.session_updates.lock().await;
+    let mut queue = load(state, session_id).await?;
+    if queue.sending_id.as_deref() != Some(id) {
+        return Ok(());
+    }
+    if !queue.steering || queue.paused
+        || !matches!(error.downcast_ref::<SteerError>(), Some(SteerError::TurnUnavailable))
+    {
+        return pause_with_error(state, session_id, &mut queue, error.to_string()).await;
+    }
+
+    // The steer was rejected before acceptance. Leave the item at its original FIFO position.
+    queue.sending_id = None;
+    queue.steering = false;
+    save(state, session_id, &queue).await?;
+    let session = get_session(state, session_id).await?;
+    advance_after_steer(state, &session, &mut queue).await
+}
+
+async fn advance_after_steer(state: &AppState, session: &Session, queue: &mut Queue) -> Result<(), RpcError> {
+    if session.status == SessionStatus::WaitingInput
+        && !busy(session) && !queue.paused && queue.sending_id.is_none() && !queue.entries.is_empty()
+        && state.runtime_manager.interruptible_turn(&session.id).await.is_none()
+    {
+        deliver_prompt(state, session, queue, 0).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn finish_restart_attachment(
+    state: &AppState,
+    session: &Session,
+    error: Option<&str>,
+) -> Result<(), RpcError> {
+    let mut queue = load(state, &session.id).await?;
+    if queue.entries.is_empty() || queue.paused || queue.sending_id.is_some() {
+        return Ok(());
+    }
+    if let Some(reason) = error {
+        return pause_with_error(state, &session.id, &mut queue, reason.to_owned()).await;
+    }
+    // An explicit send during reattachment can now use the original runtime.
+    deliver_prompt(state, session, &mut queue, 0).await
+}
+
+async fn begin_delivery(
+    state: &AppState, session: &Session, queue: &mut Queue, index: usize, steering: bool,
+) -> Result<QueueEntry, RpcError> {
     let entry = queue.entries[index].clone();
     queue.sending_id = Some(entry.id.clone());
+    queue.steering = steering;
     queue.error = None;
     save(state, &session.id, queue).await?;
+    Ok(entry)
+}
 
-    let sent = if steer {
-        let state = state.clone();
-        let session = session.clone();
-        // The provider may need time to acknowledge this without blocking
-        // the event pump, other conversations, or the permissions dialog.
-        tokio::spawn(async move {
-            if let Err(error) = state.runtime_manager.steer(
-                &session.id, session.turn_id.unwrap_or_default(), entry.text, entry.attachments, Some(entry.id.clone()),
-            ).await {
-                let _update = state.session_updates.lock().await;
-                if let Ok(mut queue) = load(&state, &session.id).await {
-                    if queue.sending_id.as_deref() == Some(entry.id.as_str()) {
-                        let _ = pause_with_error(&state, &session.id, &mut queue, error.to_string()).await;
-                    }
-                }
+async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, index: usize) -> Result<(), RpcError> {
+    if let Some(reason) = crate::rpc::session_dependency_block(state, session).await? {
+        return pause_with_error(state, &session.id, queue, reason).await;
+    }
+    let entry = begin_delivery(state, session, queue, index, false).await?;
+    let sent = async {
+        ensure_runtime_started_with_resume(state, session, entry.require_original).await?;
+        let (_, reviewer) = tokio::join!(
+            Box::pin(crate::conversation_checkpoints::begin(state, session)),
+            async {
+                state
+                    .store
+                    .session_approval_reviewer(session)
+                    .await
+                    .map_err(internal)
             }
-        });
-        Ok(())
-    } else {
-        async {
-            ensure_runtime_started_with_resume(state, session, entry.require_original).await?;
-            let (_, reviewer) = tokio::join!(
-                Box::pin(crate::conversation_checkpoints::begin(state, session)),
-                async {
-                    state
-                        .store
-                        .session_approval_reviewer(session)
-                        .await
-                        .map_err(internal)
-                }
-            );
-            let reviewer = reviewer?;
-            let result = state.runtime_manager.send(
-                &session.id,
-                entry.text,
-                entry.attachments,
-                entry.codex_options.or_else(|| {
-                    (session.runtime == RuntimeKind::Codex)
-                        .then(|| session.codex_options.clone())
-                        .flatten()
-                }),
-                Some(entry.id),
-                reviewer,
-            ).await.map_err(internal);
-            if result.is_err() { crate::conversation_checkpoints::discard(&session.id); }
-            result
-        }.await
-    };
+        );
+        let reviewer = reviewer?;
+        let result = state.runtime_manager.send(
+            &session.id,
+            entry.text,
+            entry.attachments,
+            entry.codex_options.or_else(|| {
+                (session.runtime == RuntimeKind::Codex)
+                    .then(|| session.codex_options.clone())
+                    .flatten()
+            }),
+            Some(entry.id),
+            reviewer,
+        ).await.map_err(internal);
+        if result.is_err() { crate::conversation_checkpoints::discard(&session.id); }
+        result
+    }.await;
     if let Err(error) = sent {
         pause_with_error(state, &session.id, queue, error.message).await?;
     }
@@ -329,6 +438,7 @@ async fn deliver(
 async fn pause_with_error(state: &AppState, id: &str, queue: &mut Queue, error: String) -> Result<(), RpcError> {
     queue.paused = true;
     queue.sending_id = None;
+    queue.steering = false;
     queue.error = Some(error);
     save(state, id, queue).await
 }
@@ -368,10 +478,25 @@ pub(crate) async fn after_event(
         return Ok(());
     }
     if let Some(id) = accepted {
+        let accepted_steer = queue.steering && queue.sending_id.as_deref() == Some(id);
         queue.complete(id);
         save(state, &session.id, &queue).await?;
+        // WaitingInput may have arrived while this steer was still in flight.
+        if accepted_steer {
+            advance_after_steer(state, session, &mut queue).await?;
+        }
     } else if failed {
-        pause_with_error(state, &session.id, &mut queue, event.text.clone().unwrap_or_default()).await?;
+        let error = event.text.clone().unwrap_or_default();
+        if queue.steering {
+            // A terminal event does not settle the separate turn/steer request.
+            queue.paused = true;
+            if !error.is_empty() {
+                queue.error = Some(error);
+            }
+            save(state, &session.id, &queue).await?;
+        } else {
+            pause_with_error(state, &session.id, &mut queue, error).await?;
+        }
     } else if !queue.paused && queue.sending_id.is_none() && !busy(session) {
         deliver(state, session, &mut queue, 0, false).await?;
     }
@@ -384,6 +509,7 @@ pub(crate) async fn pause_stopped(state: &AppState, session_id: &str) -> anyhow:
         return Ok(());
     };
     if let Some(id) = queue.sending_id.take() {
+        queue.steering = false;
         let events = state.store.list_events(session_id, None).await?;
         if events.iter().any(|event| accepted_id(event) == Some(id.as_str())) {
             queue.complete(&id);

@@ -186,6 +186,10 @@ function installFixture() {
       const { id, method, params } = JSON.parse(message);
       const emit = (value) => this.onmessage?.({ data: JSON.stringify(value) });
       fixture.pushEvent = (event) => {
+        if (event.type === "sessionEvent") {
+          const list = extraEvents.get(event.event.sessionId) ?? [];
+          extraEvents.set(event.event.sessionId, [...list, event.event]);
+        }
         if (event.type === "pendingActionUpserted" && event.action) {
           const idx = snapshot.pendingActions.findIndex((a) => a.id === event.action.id);
           if (idx >= 0) snapshot.pendingActions[idx] = event.action;
@@ -302,8 +306,9 @@ function installFixture() {
         case "session.finish": return reply({ mode: "merge", merged: true, pushed: false, message: "已合并到 main" });
         case "session.resume": {
           const targetSession = snapshot.sessions.find((entry) => entry.id === params.sessionId);
-          if (targetSession) {
-            targetSession.status = "running";
+          fixture.finishResume = () => {
+            if (!targetSession) return fail("会话不存在");
+            Object.assign(targetSession, { status: "running", updatedAt: new Date().toISOString() });
             emit({ type: "sessionUpserted", session: { ...targetSession } });
             if (targetSession.todoId) {
               const targetTodo = snapshot.todos.find((entry) => entry.id === targetSession.todoId);
@@ -313,8 +318,9 @@ function installFixture() {
                 emit({ type: "todoUpserted", todo: { ...targetTodo } });
               }
             }
-          }
-          return reply({ ok: true });
+            reply({ ok: true });
+          };
+          return;
         }
         case "session.queue": return reply({ messages: [], sendingId: null, paused: false, error: null });
         case "session.events": {
@@ -325,7 +331,7 @@ function installFixture() {
               text: session.title, createdAt: at, data: null,
             },
             ...(extraEvents.get(session.id) ?? []),
-          ] });
+          ].filter((event) => event.seq > (params.afterSeq ?? 0)) });
         }
         case "approval.resolve":
           if (params.decision === "answer") {
@@ -1366,8 +1372,20 @@ async function run() {
           createdAt: "2026-12-04T12:00:00Z",
           updatedAt: now,
           unread: false,
-          eventCount: 1,
+          eventCount: 2,
           defaultApprovalReviewer: "user",
+        },
+      });
+      window.todoDetailFixture.pushEvent({
+        type: "sessionEvent",
+        event: {
+          id: "restart-error-e2e",
+          sessionId: "restart-session-e2e",
+          seq: 2,
+          kind: "error",
+          text: "恢复原会话超时，消息尚未发送",
+          createdAt: now,
+          data: null,
         },
       });
       window.todoDetailFixture.pushEvent({
@@ -1396,6 +1414,10 @@ async function run() {
     });
     await click(".todo-row", "Restart resume E2E");
     await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await shows(".session-conversation", "Interrupted Antigravity turn");
+    await shows(".session-conversation", "恢复原会话超时，消息尚未发送");
+    await shows(".todo-attention-banner", "Agenta 重启时，上轮执行中断");
+    await shows(".todo-attention-banner", "清除提醒");
     await shows(".todo-attention-banner button", "恢复原会话");
     await click(".todo-attention-banner button", "恢复原会话");
     await until(() =>
@@ -1403,6 +1425,8 @@ async function run() {
         (c) => c.method === "session.resume" && c.params?.sessionId === "restart-session-e2e",
       ),
     );
+    await shows(".todo-attention-banner", "正在恢复原会话");
+    await page(() => window.todoDetailFixture.finishResume());
     await until(() => !document.querySelector(".todo-attention-banner"));
 
     assert.deepEqual(errors, []);

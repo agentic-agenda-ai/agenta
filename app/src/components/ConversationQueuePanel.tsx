@@ -15,7 +15,7 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
   const [optimistic, setOptimistic] = useState<Array<{ sessionId: string; entry: QueuedConversationMessage }>>([]);
   const revision = useRef(0);
   const currentId = useRef(sessionId);
-  const inflightLoad = useRef<{ id: string; promise: Promise<ConversationQueue> } | undefined>(undefined);
+  const inflightLoad = useRef<{ id: string; revision: number; promise: Promise<ConversationQueue> } | undefined>(undefined);
   currentId.current = sessionId;
 
   const applyQueue = useCallback((targetSessionId: string, queue: ConversationQueue) => {
@@ -39,19 +39,21 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
   const request = useCallback(async (method: string, values: Record<string, unknown> = {}) => {
     if (!sessionId || !online) return;
     const isQueueLoad = method === "session.queue" && Object.keys(values).length === 0;
-    if (isQueueLoad && inflightLoad.current?.id === sessionId) {
-      return inflightLoad.current.promise;
+    const pending = inflightLoad.current;
+    if (isQueueLoad && pending?.id === sessionId && pending.revision === revision.current) {
+      return pending.promise;
     }
     const currentRevision = ++revision.current;
     const promise = (async () => {
-      const queue = await rpc<ConversationQueue>(method, { sessionId, ...values });
+      const quiet = method === "session.queueSendNow" && "expectedTurnId" in values;
+      const queue = await rpc<ConversationQueue>(method, { sessionId, ...values }, { quiet });
       if (currentRevision === revision.current && currentId.current === sessionId) {
         setRecord({ id: sessionId, queue });
       }
       return queue;
     })();
     if (isQueueLoad) {
-      const entry = { id: sessionId, promise };
+      const entry = { id: sessionId, revision: currentRevision, promise };
       inflightLoad.current = entry;
       void promise.then(
         () => {
@@ -71,7 +73,10 @@ export function useConversationQueue(sessionId: string | undefined, online: bool
       void request("session.queue").catch(() => {});
     };
     const dispose = onEvent((event) => {
-      if (event.type === "conversationQueueChanged" && event.sessionId === sessionId) load();
+      if (event.type === "conversationQueueChanged" && event.sessionId === sessionId) {
+        revision.current += 1;
+        load();
+      }
     });
     load();
     return () => {
@@ -102,30 +107,33 @@ export function ConversationQueuePanel({
   queue,
   request,
   online,
+  steerTurnId,
+  stopping,
 }: {
   session: Session;
   queue: ConversationQueue;
   request: (method: string, values?: Record<string, unknown>) => Promise<ConversationQueue | undefined>;
   online: boolean;
+  steerTurnId?: string;
+  stopping: boolean;
 }) {
   const [editing, setEditing] = useState<{ id: string; text: string }>();
   const [saving, setSaving] = useState(false);
+  const [sendError, setSendError] = useState<string>();
   const busy = ["starting", "running", "waiting_approval"].includes(session.status);
-  const canSendNow =
-    !session.pendingApproval &&
-    (!busy ||
-      (session.status === "running" &&
-        ((session.runtime === "codex" && Boolean(session.turnId)) ||
-          session.runtime === "antigravity" ||
-          session.runtime === "dsh")));
+  const canSendNow = !stopping && !session.pendingApproval && (!busy || Boolean(steerTurnId));
+  const error = sendError || queue.error;
 
   async function apply(method: string, params?: Record<string, unknown>) {
     setSaving(true);
+    setSendError(undefined);
     try {
       await request(method, params);
       if (method === "session.queueEdit") setEditing(undefined);
-    } catch {
-      // The shared RPC client surfaces the error.
+    } catch (error) {
+      if (method === "session.queueSendNow" && session.runtime === "codex" && error instanceof Error) {
+        setSendError(error.message);
+      }
     } finally {
       setSaving(false);
     }
@@ -167,9 +175,9 @@ export function ConversationQueuePanel({
             </ComposerBanner.Actions>
           ) : null}
         </ComposerBanner.Row>
-        {queue.error ? (
+        {error ? (
           <p className="conversation-queue-error mt-1 ps-7 text-xs text-error-foreground" role="status">
-            {t(queue.error)}
+            {t(error)}
           </p>
         ) : null}
         <ul className="mt-1.5 space-y-1 ps-7">
@@ -257,7 +265,10 @@ export function ConversationQueuePanel({
                             size="xs"
                             variant="ghost"
                             disabled={!online || saving || Boolean(queue.sendingId)}
-                            onClick={() => void apply("session.queueSendNow", { id: entry.id })}
+                            onClick={() => void apply("session.queueSendNow", {
+                              id: entry.id,
+                              ...(session.runtime === "codex" ? { expectedTurnId: steerTurnId ?? null } : {}),
+                            })}
                           >
                             <ArrowUpIcon className="size-3" />
                             <span>{t("立即发送")}</span>

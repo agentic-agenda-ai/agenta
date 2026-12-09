@@ -64,7 +64,8 @@ function installFixture() {
     stat: "report.md | 1 +",
   };
   const fixture = window.fixture = {
-    calls: [], delayed: {}, hold: {}, fail: {}, opens: [], inspections: {}, sources, lastSequence: events.project.length,
+    calls: [], delayed: {}, hold: { "session.events": true }, fail: {}, opens: [], inspections: {}, sources,
+    lastSequence: events.project.length,
     queue: { messages: [], paused: false, sendingId: null, error: null },
     fileFailure: false, clipboard: "", clipboardBlocked: false,
     permissionPresets: ["ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access"],
@@ -102,11 +103,16 @@ function installFixture() {
         Object.assign(project, change, { updatedAt: new Date(Date.parse(at) + ++fixture.lastSequence * 1000).toISOString() });
         emit({ type: "sessionUpserted", session: project });
       };
-      fixture.event = (kind, data, extra) => {
+      fixture.resyncHistory = () => emit({ type: "toast", message: "事件积压，刷新会话", level: "warning" });
+      fixture.event = (kind, data, extra, publish = true) => {
         const seq = ++fixture.lastSequence;
         const event = { kind, data, sessionId: project.id, id: `event-${seq}`, seq, createdAt: at, ...extra };
         events.project.push(event);
-        emit({ type: "sessionEvent", event });
+        if (publish) emit({ type: "sessionEvent", event });
+      };
+      fixture.updateQueue = (queue) => {
+        fixture.queue = queue;
+        emit({ type: "conversationQueueChanged", sessionId: project.id });
       };
       queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
     }
@@ -177,10 +183,29 @@ function installFixture() {
         });
         case "runtime.conversationSkills": return respond([{ name: "fixture-skill", description: "An installed skill" }]);
         case "session.getApprovalReviewer": return respond("user");
+        case "session.configureTarget": {
+          fixture.event("status", { composer: {
+            permissionMode: "on-request", permissionModes: ["on-request", "never"], permissionPresets: null,
+          } });
+          fixture.update({
+            runtime: params.runtime, model: params.model, reasoningEffort: params.reasoningEffort, codexOptions: null,
+          });
+          return respond(project);
+        }
         case "session.contextExcerpt": return respond({ title: "Other transcript", messages: [] });
+        case "session.steer": {
+          const message = fixture.steerError;
+          fixture.steerError = undefined;
+          if (message) return emit({ error: { code: -32009, message } });
+          if (fixture.steerQueue) {
+            fixture.updateQueue(fixture.steerQueue);
+            fixture.steerQueue = undefined;
+            return respond({ queue: fixture.queue });
+          }
+          return respond({ ok: true });
+        }
         case "session.queueAdd":
         case "session.send":
-        case "session.steer":
         case "session.approve":
         case "session.interrupt": return respond({ ok: true });
         case "session.fork": return respond({ ...project, id: "child" });
@@ -291,7 +316,20 @@ async function run() {
       }));
     });
 
+    await waitCall("session.events");
+    const beforeHistoryResync = await count("app.bootstrap");
+    await page(() => {
+      window.fixture.event("assistant_message", {}, { text: "Recovered across the socket gap" }, false);
+      window.fixture.event("assistant_message", {}, { text: "Arrived before the history snapshot" });
+      window.fixture.resyncHistory();
+    });
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "app.bootstrap").length > previous,
+      beforeHistoryResync);
+    await release("session.events");
     await shows(".transcript-rows", "First project prompt");
+    await shows(".transcript-rows", "Recovered across the socket gap");
+    await shows(".transcript-rows", "Arrived before the history snapshot");
+    log("CONV-HISTORY-RESYNC");
     assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="对话操作"]'))), true);
     await click(".detail-header button", "返回原 Todo");
     await shows("#navigation", "todo:todo:project");
@@ -459,15 +497,31 @@ async function run() {
     await page(() => { window.fixture.hold["session.contextExcerpt"] = true; });
     await click(".composer-steer");
     await waitCall("session.contextExcerpt");
-    await page(() => window.fixture.update({ status: "running", turnId: "next" }));
+    await page(() => {
+      window.fixture.update({ status: "running", turnId: "next" });
+      window.fixture.steerQueue = {
+        messages: [{ id: "late-reference", text: "Restored earlier prompt", attachmentNames: [] }],
+        paused: false, sendingId: null, error: null,
+      };
+    });
     await release("session.contextExcerpt");
-    await shows(".composer-attachment-error", "当前回合已变更");
-    await value(field, "Restored earlier prompt");
-    assert.equal(await count("session.steer"), 0);
+    await value(field, "");
+    const lateReference = await lastCall("session.steer");
+    assert.equal(lateReference.expectedTurnId, "active");
+    assert.equal(lateReference.queueIfUnavailable, true);
+    assert.match(lateReference.text, /Restored earlier prompt/);
+    await shows(".conversation-queue", "Restored earlier prompt");
+    assert.equal(await count("session.steer"), 1);
     assert.equal(await count("session.send"), 0);
     log("CONV-12");
 
-    await page(() => window.fixture.update({ status: "waiting_input", turnId: null }));
+    await page(() => {
+      window.fixture.updateQueue({ messages: [], paused: false, sendingId: null, error: null });
+      window.fixture.update({ status: "waiting_input", turnId: null });
+    });
+    await fill(field, "Restored earlier prompt");
+    await click("nav button", "Seed reference");
+    await shows(".conversation-context-strip", "Other transcript");
     await until(() => !document.querySelector(".composer-steer") && !document.querySelector(".composer-send-actions .send-button").disabled);
     await page(() => { window.fixture.hold["session.contextExcerpt"] = true; });
     await click(".composer-send-actions .send-button");
@@ -685,6 +739,83 @@ async function run() {
     await value(field, "");
     log("CONV-ACP-STEER-PREF");
 
+    const codexSteers = await count("session.steer");
+    const recoveryQueues = await count("session.queueAdd");
+    await page(() => window.fixture.update({ status: "starting", turnId: "previous-turn" }));
+    await until((selector) => document.querySelector(selector)?.getAttribute("data-placeholder")?.includes("排到下一轮"), field);
+    await fill(field, "Queue while Codex is restoring");
+    await page((selector) => document.querySelector(selector).dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }),
+    ), field);
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.queueAdd").length === n + 1, recoveryQueues);
+    assert.equal(await count("session.steer"), codexSteers);
+    await value(field, "");
+
+    const codexSteerError = "未收到立即发送的确认，请检查对话后再发送。";
+    await page((message) => {
+      window.fixture.update({ status: "running", turnId: "resumed-turn" });
+      window.fixture.steerError = message;
+    }, codexSteerError);
+    await fill(field, "Keep this Codex follow-up");
+    const sendsBeforeSteer = await count("session.send");
+    await click("button.composer-steer", "追加");
+    await shows(".composer-attachment-error", codexSteerError);
+    await value(field, "Keep this Codex follow-up");
+    assert.equal((await lastCall("session.steer")).expectedTurnId, "resumed-turn");
+    assert.equal((await lastCall("session.steer")).queueIfUnavailable, true);
+    assert.equal(await page((message) => [...document.querySelectorAll('[data-toast="error"]')].some((toast) =>
+      toast.textContent.includes(message)), codexSteerError), false);
+    assert.equal(await count("session.steer"), codexSteers + 1);
+    assert.equal(await count("session.send"), sendsBeforeSteer);
+    assert.equal(await count("session.queueAdd"), recoveryQueues + 1);
+
+    await fill(field, "Preserve the expired Codex follow-up in the queue");
+    await page(() => {
+      window.fixture.steerQueue = {
+        messages: [{ id: "expired-steer", text: "Preserve the expired Codex follow-up in the queue", attachmentNames: [] }],
+        paused: false, sendingId: null, error: null,
+      };
+    });
+    await click("button.composer-steer", "追加");
+    await shows(".conversation-queue", "Preserve the expired Codex follow-up in the queue");
+    await value(field, "");
+    await fill(field, "Draft after the resumed turn");
+    await page(() => window.fixture.event("turn_completed", { turn: { id: "resumed-turn" } }, { status: "completed" }));
+    await until(() => !document.querySelector("button.composer-steer"));
+    assert.equal(await count("session.steer"), codexSteers + 2);
+    assert.equal(await count("session.send"), sendsBeforeSteer);
+    assert.equal(await count("session.queueAdd"), recoveryQueues + 1);
+    await fill(field, "");
+    await page(() => {
+      window.fixture.update({ status: "waiting_input", turnId: null });
+      window.fixture.updateQueue({ messages: [], paused: false, sendingId: null, error: null });
+    });
+    await until(() => !document.querySelector(".conversation-queue"));
+
+    await page(() => window.fixture.update({ status: "running", turnId: "late-steer" }));
+    await fill(field, "Delivered before queue refresh");
+    const queueReadsBefore = await count("session.queue");
+    await page(() => {
+      window.fixture.hold["session.steer"] = true;
+      window.fixture.hold["session.queue"] = true;
+      window.fixture.steerQueue = {
+        messages: [{ id: "late-queue", text: "Delivered before queue refresh", attachmentNames: [] }],
+        paused: false, sendingId: "late-queue", error: null,
+      };
+    });
+    await click("button.composer-steer", "追加");
+    await waitCall("session.steer");
+    await waitCall("session.queue");
+    await page(() => { window.fixture.queue = { messages: [], paused: false, sendingId: null, error: null }; });
+    await release("session.steer");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.queue").length >= previous + 2,
+      queueReadsBefore);
+    await release("session.queue");
+    await until(() => !document.querySelector(".conversation-queue"));
+    await value(field, "");
+    await page(() => window.fixture.update({ status: "waiting_input", turnId: null }));
+    log("CONV-CODEX-STEER-RACE");
+
     // CONV-ASYNC-SEND-FAIL: Async post-RPC failure never loses messages (auto-restores or offers retry/restore actions)
     await fill(field, "Lost on async auth fail");
     const sendAsyncBefore1 = await count("session.send");
@@ -760,11 +891,37 @@ async function run() {
     await shows(".composer-shell--standalone > .todo-conversation-status", "会话已中断");
     await until(() => window.fixture.calls.some((call) =>
       call.method === "runtime.codexPermissionPresets" && call.params.sessionId === "other"));
-    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-permission"))), false);
+    await until(() => !document.querySelector(".composer-footer-permission"));
     assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-right .todo-conversation-status"))), false);
     log("COMPOSER-01");
 
+    const approvalProbe = "runtime.codexPermissionPresets";
+    const permissionChangesBeforeProbe = await count("session.configurePermissions");
+    const expectApprovalWhileProbing = async (sessionId) => {
+      await waitCall(approvalProbe);
+      assert.equal((await lastCall(approvalProbe)).sessionId, sessionId);
+      await shows('.composer-footer-permission[data-mode="on-request"]:disabled', "按需审批");
+      assert.equal(await count("session.configurePermissions"), permissionChangesBeforeProbe);
+      await release(approvalProbe);
+      await shows(".composer-footer-permission:not(:disabled)", "自动接受编辑");
+    };
+    await page((probe) => {
+      window.fixture.update({ runtime: "antigravity", model: "gemini-4-neon", status: "waiting_input", codexOptions: null });
+      window.fixture.hold[probe] = true;
+    }, approvalProbe);
+    await click("nav button", "project");
+    await shows(".composer-model-trigger", "Gemini 4 Neon");
+    await click(".composer-model-trigger");
+    await click('.composer-model-picker [role="tab"][aria-label="Codex"]');
+    await click(".picker-model-row [role=option] .picker-model-name", "Fixture model");
+    await shows(".composer-model-trigger", "Fixture model");
+    await expectApprovalWhileProbing("project");
+
+    await page((probe) => { window.fixture.hold[probe] = true; }, approvalProbe);
     await click("nav button", "draft");
+    await expectApprovalWhileProbing(undefined);
+    log("COMPOSER-CODEX-APPROVAL-PROBE");
+
     const press = (key) => page((key) => document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
       key, bubbles: true, cancelable: true,
     })), key);
@@ -800,7 +957,7 @@ async function run() {
     await press("Enter");
     await until(() => document.activeElement?.matches(".composer-model-picker input"));
     await click('.composer-model-picker [role="tab"][aria-label="Codex"]');
-    await click(".picker-model-row [role=option]", "Extra model");
+    await click(".picker-model-row [role=option] .picker-model-name", "Extra model");
     await shows(".composer-model-trigger", "Extra model");
     assert.equal(await page(() => Boolean(document.querySelector(".composer-model-picker:popover-open"))), true);
     await shows("[data-model-picker-effort]", "Extra model");
@@ -856,7 +1013,7 @@ async function run() {
     assert.equal(await page(() => Boolean(document.querySelector(".composer-model-picker")?.innerText.includes("计划模式"))), false);
     assert.equal(await page(() => Boolean(document.querySelector("[data-composer-effort-glyph]"))), false);
     await click('.composer-model-picker [role="tab"][aria-label="Antigravity"]');
-    await click(".picker-model-row [role=option]", "Gemini 4 Neon");
+    await click(".picker-model-row [role=option] .picker-model-name", "Gemini 4 Neon");
     await shows("[data-model-picker-effort]", "Extra High");
     assert.equal(await page(() => Boolean(document.querySelector("[data-composer-effort-glyph]"))), false);
     await until(() => Boolean(document.querySelector('.composer-model-picker__footer [data-composer-permissions-trigger]')?.textContent?.includes("需审批")));

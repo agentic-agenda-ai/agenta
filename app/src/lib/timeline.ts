@@ -89,10 +89,18 @@ export type DisplayEntry = CompactEntry | TurnWork;
 const acpThoughtSource = "agent_thought_chunk";
 const acceptedApprovalDecisions = new Set(["accept", "approved", "acceptForSession", "approved_for_session"]);
 const legacyResumeNoticePattern = /^已恢复 .+ 会话，发消息继续。?$/;
-const legacyDaemonRestartNotice =
-  "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。";
-const friendlyDaemonRestartNotice =
-  "Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。";
+const legacyDaemonRestartNotices = new Set([
+  "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。",
+  "Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。",
+]);
+const daemonRestartNotice = "Agenta 后台服务已重启，上轮执行已中断。";
+const daemonRestartOutcomes = new Map([
+  ["completed", "Agenta 后台服务已重启，上轮执行已完成。"],
+  ["failed", "Agenta 后台服务已重启，上轮执行失败。"],
+  ["interrupted", daemonRestartNotice],
+  ["ended", "Agenta 后台服务已重启，上轮执行已结束。"],
+  ["unknown", "Agenta 后台服务已重启，上轮执行没有结束记录。"],
+]);
 
 export type TimelineEntry =
   | TimelineMessage
@@ -1010,9 +1018,15 @@ function parseQuestionAnswer(
           entries.push({ kind: "notice", text: event.text, kickoff: true, ...source });
         }
         if (inline) {
-          if (data.interruption === "daemonRestart") {
+          const restarted = data.interruption === "daemonRestart";
+          if (restarted) {
             finishUnreportedTools();
             finishInlinePlan();
+          }
+          const recovery = asRecord(data.restartRecovery);
+          if (recovery.phase === "failed" && typeof recovery.error === "string" && recovery.error.trim()) {
+            showInlineFailure(source, t("恢复原会话失败：{0}", t(recovery.error)));
+            break;
           }
           const rawText = event.text?.trim();
           if (
@@ -1021,9 +1035,13 @@ function parseQuestionAnswer(
             rawText !== "已请求打断当前回合。" &&
             !legacyResumeNoticePattern.test(rawText)
           ) {
-            const text =
-              rawText === legacyDaemonRestartNotice || rawText === friendlyDaemonRestartNotice
-                ? t(friendlyDaemonRestartNotice)
+            const outcome = restarted && typeof data.previousTurnOutcome === "string"
+              ? daemonRestartOutcomes.get(data.previousTurnOutcome)
+              : undefined;
+            const text = outcome ? t(outcome)
+              : typeof recovery.phase === "string" ? t(rawText)
+              : legacyDaemonRestartNotices.has(rawText) || rawText === daemonRestartNotice
+                ? t(daemonRestartNotice)
                 : event.text!;
             entries.push({ kind: "notice", text, kickoff, ...source });
           }

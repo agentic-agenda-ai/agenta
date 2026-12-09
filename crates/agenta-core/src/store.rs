@@ -950,7 +950,17 @@ impl Store {
     }
 
     pub async fn append_event(&self, event: &mut SessionEvent) -> Result<i64> {
-        let seq = self.next_seq(&event.session_id).await?;
+        let mut conn = self.pool.acquire().await?;
+        Self::append_event_on(&mut conn, event).await
+    }
+
+    async fn append_event_on(conn: &mut SqliteConnection, event: &mut SessionEvent) -> Result<i64> {
+        let seq = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id = ?",
+        )
+        .bind(&event.session_id)
+        .fetch_one(&mut *conn)
+        .await?;
         event.seq = seq;
         let data = serde_json::to_string(event)?;
         sqlx::query(
@@ -961,19 +971,33 @@ impl Store {
         .bind(seq)
         .bind(data)
         .bind(event.created_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         Ok(seq)
     }
 
-    async fn next_seq(&self, session_id: &str) -> Result<i64> {
-        let row = sqlx::query(
-            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
-        )
-        .bind(session_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.get::<i64, _>("next"))
+    pub async fn save_session_with_event(
+        &self,
+        session: &mut Session,
+        event: &mut SessionEvent,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::save_session_with_event_on(&mut tx, session, event).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn save_session_with_event_on(
+        conn: &mut SqliteConnection,
+        session: &mut Session,
+        event: &mut SessionEvent,
+    ) -> Result<()> {
+        ensure!(session.id == event.session_id, "会话事件 ID 不匹配");
+        Self::append_event_on(conn, event).await?;
+        session.event_count += 1;
+        session.last_event_at = Some(event.created_at);
+        session.updated_at = Utc::now().max(session.updated_at);
+        Self::put_on(conn, "session", &session.id, session).await
     }
 
     pub async fn list_events(
@@ -994,6 +1018,18 @@ impl Store {
             out.push(serde_json::from_str(&data)?);
         }
         Ok(out)
+    }
+
+    pub async fn latest_codex_permission_mode(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT json_extract(data, '$.data.composer.permissionMode')
+             FROM session_events
+             WHERE session_id = ? AND json_type(data, '$.data.composer.permissionMode') = 'text'
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     pub async fn get_session_event(&self, session_id: &str, seq: i64) -> Result<Option<SessionEvent>> {

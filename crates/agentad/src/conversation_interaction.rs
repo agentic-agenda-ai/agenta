@@ -234,6 +234,13 @@ mod tests {
             events[0].data.as_ref().and_then(|d| d.pointer("/composer/permissionMode")).and_then(|v| v.as_str()),
             Some("never")
         );
+        let mut later = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+        later.data = Some(json!({ "composer": { "permissionMode": null } }));
+        state.store.append_event(&mut later).await.unwrap();
+        assert_eq!(
+            state.store.latest_codex_permission_mode(&session.id).await.unwrap().as_deref(),
+            Some("never")
+        );
         assert!(configure_permissions(&state, &session.id, "invalid-mode".into()).await.is_err());
         std::fs::remove_dir_all(&home).unwrap();
     }

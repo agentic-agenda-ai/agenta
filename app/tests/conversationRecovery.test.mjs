@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { conversationRecovery, conversationRunningLabel } from "../src/lib/conversationRecovery.ts";
+import { conversationRecovery, conversationRunningLabel, latestRestartRecoveryPhase } from "../src/lib/conversationRecovery.ts";
 import { todoNextSteps } from "../src/lib/todoLifecycle.ts";
 
 const session = { id: "session", todoId: "todo", status: "running", turnId: "active" };
@@ -48,4 +48,13 @@ test("stop waits for the turn outcome and retains that turn's reason after inter
   assert.deepEqual(conversationRecovery(interrupted, [...events, completion, freshStartupRestart]), {
     kind: "restart", detail: undefined,
   });
+});
+
+test("the restart phase comes from the current attach attempt", () => {
+  const restart = event("notice", { interruption: "daemonRestart" });
+  const restoring = event("notice", { restartRecovery: { phase: "restoring" } });
+  const restored = event("notice", { restartRecovery: { phase: "restored" } });
+  assert.equal(latestRestartRecoveryPhase([restart, restoring, restored, event("status")]), "restored");
+  assert.equal(latestRestartRecoveryPhase([restart, restored, restart]), undefined);
+  assert.equal(latestRestartRecoveryPhase([restart, restored, start]), undefined);
 });

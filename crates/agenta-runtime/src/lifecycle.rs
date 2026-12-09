@@ -54,6 +54,7 @@ pub struct RuntimeEvents {
     activity: Arc<Mutex<Activity>>,
     resume: Option<watch::Sender<Option<Result<(), String>>>>,
     ready: Option<watch::Sender<Option<Result<(), String>>>>,
+    restart_only: bool,
 }
 
 impl RuntimeEvents {
@@ -79,6 +80,14 @@ impl RuntimeEvents {
             })),
             resume: require_resume.then(|| watch::channel(None).0),
             ready: wait_ready.then(|| watch::channel(None).0),
+            restart_only: false,
+        }
+    }
+
+    pub(crate) fn for_restart(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Self {
+        Self {
+            restart_only: true,
+            ..Self::new(tx, true, true)
         }
     }
 
@@ -94,6 +103,10 @@ impl RuntimeEvents {
             Some(tx) => matches!(tx.borrow().as_ref(), Some(Ok(()))),
             None => true,
         }
+    }
+
+    pub(crate) fn idle_restart_attachment(&self) -> bool {
+        self.restart_only && self.is_ready() && self.activity.lock().unwrap().recovering
     }
 
     pub(crate) fn confirm_resume(&self, result: Result<(), String>) -> bool {
@@ -164,6 +177,18 @@ impl RuntimeEvents {
                 a.accepts_input = true;
             }
             _ => {}
+        }
+        // The daemon publishes the restart phase while there is no user turn.
+        // The idle notification still makes the provider available for the next send.
+        if self.restart_only
+            && event.kind == SessionEventKind::Status
+            && matches!(event.status.as_deref(), Some("starting" | "waiting_input"))
+            && self
+                .resume
+                .as_ref()
+                .is_some_and(|ready| ready.borrow().is_none())
+        {
+            return;
         }
         a.emitted += 1;
         let _ = self.tx.send(RuntimeEvent {
