@@ -1,6 +1,6 @@
 use agenta_protocol::{
-    AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions, RuntimeKind, SessionEvent,
-    SessionEventKind, SessionStatus, Todo, Workspace,
+    AcpOptionSelection, Agent, AntigravityPermissionMode, ApprovalReviewer, CodexTurnOptions,
+    RuntimeKind, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,8 @@ pub struct RuntimeContext {
     /// An explicit ACP model override must be accepted before the first prompt.
     pub require_acp_model: bool,
     pub acp_options: Vec<AcpOptionSelection>,
+    /// Agent preset for a new Antigravity session, superseded by a session mode.
+    pub initial_antigravity_permission_mode: Option<AntigravityPermissionMode>,
     pub effort_override: Option<String>,
     pub history_context: Option<String>,
     /// Background prepended to the first user message: durable memory plus a
@@ -1339,6 +1341,7 @@ mod tests {
                 model: String::new(),
                 effort: agenta_protocol::Effort::Medium,
                 reasoning_effort: None,
+                antigravity_permission_mode: None,
                 approval_reviewer: Default::default(),
                 system_prompt: String::new(),
                 skills: Vec::new(),
@@ -1361,6 +1364,7 @@ mod tests {
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
+            initial_antigravity_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: None,
@@ -1471,6 +1475,7 @@ done
                 model: "gpt".into(),
                 effort: agenta_protocol::Effort::High,
                 reasoning_effort: None,
+                antigravity_permission_mode: None,
                 approval_reviewer: ApprovalReviewer::User,
                 system_prompt: String::new(),
                 skills: Vec::new(),
@@ -1493,6 +1498,7 @@ done
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
+            initial_antigravity_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: Some("Agenta 记忆：\n- 历史结论".into()),

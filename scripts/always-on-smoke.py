@@ -308,18 +308,17 @@ def agent_tools_scenario(daemon):
     assert len(pending) == 1 and pending[0]["status"] == "pending", pending
     assert any(m["scopeId"] == todo["id"] for m in snapshot["memories"])
 
-    resolved = rpc("approval.resolve", id=pending[0]["id"], decision="approve")
+    approval_id = pending[0]["id"]
+    resolved = rpc("approval.resolve", id=approval_id, decision="approve")
     assert resolved["status"] == "approved" and "完成" in resolved["result"], resolved
     todo = next(t for t in rpc("todo.list") if t["id"] == todo["id"])
     assert todo["status"] == "done" and todo["progress"] == 100, todo
-    def outcome_delivered():
-        prompts = [e["text"] for e in daemon.transcript(session_id)["events"]
-                   if e["kind"] == "user_message"]
-        return any("已获批准并执行" in prompt for prompt in prompts)
-
-    eventually(outcome_delivered)
+    records = rpc("approval.listForTodo", todoId=todo["id"])
+    assert any(action["id"] == approval_id and action["status"] == "approved" for action in records), records
+    runs = rpc("background.inspect", todoId=todo["id"])["runs"]
+    assert not any(run["key"] == f"approval:{approval_id}" for run in runs), runs
     # A decision is final: the same action cannot be executed twice.
-    replay = rpc_raw(daemon, "approval.resolve", id=pending[0]["id"], decision="approve")
+    replay = rpc_raw(daemon, "approval.resolve", id=approval_id, decision="approve")
     assert replay.get("error") and "已经处理过" in replay["error"]["message"], replay
     print("PASS: agent-scheduled follow-up, memory, durable approval across restart")
 

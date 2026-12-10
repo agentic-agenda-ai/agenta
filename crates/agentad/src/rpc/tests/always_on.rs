@@ -184,7 +184,7 @@ async fn agent_timer_targets_its_origin_and_explains_an_unavailable_legacy_origi
 }
 
 #[tokio::test]
-async fn closed_todo_skips_queued_timer_and_pr_but_delivers_its_approval() {
+async fn closed_todo_skips_legacy_completion_receipts_and_delivers_external_results() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
     let mut updates = state.broadcast_tx.subscribe();
@@ -205,23 +205,65 @@ async fn closed_todo_skips_queued_timer_and_pr_but_delivers_its_approval() {
     )
     .await
     .unwrap();
+    let comment = dispatch(
+        &state,
+        "approval.request",
+        Some(json!({
+            "sessionId": origin.id, "title": "Post the result", "detail": "Test action",
+            "action": {"kind": "githubComment", "url": "https://github.com/example/agenta/pull/42", "body": "Complete"},
+        })),
+    )
+    .await
+    .unwrap();
+    let comment_id = comment["id"].as_str().unwrap();
+    let comment_outcome = resolve_approval(&state, comment_id, "approve").await;
     let approval = request_approval(&state, &origin, "Complete this Todo").await;
     let approval = resolve_approval(&state, &approval, "approve").await;
     assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
 
+    let target = format!("todo:{}", todo.id);
+    let legacy_payload = json!({
+        "todoId": todo.id, "followup": true, "sessionId": origin.id,
+        "prompt": "Legacy completion receipt",
+    });
+    automation::enqueue(&state.store, &approval, &target, "start", &legacy_payload)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE event_queue SET state='failed' WHERE key=?")
+        .bind(&approval)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(run(&background(&state, &todo).await, &approval)["canRetry"], false);
+    assert!(retry_run(&state, &todo, &approval).await.is_err());
+
+    // Simulate a completion callback already retried by an older daemon.
+    let legacy_retry = format!("retry:{approval}");
+    automation::enqueue(&state.store, &legacy_retry, &target, "start", &legacy_payload)
+        .await
+        .unwrap();
+    let comment = agenta_core::actions::get(&state.store, comment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = "已在 example/agenta#42 留言";
+    crate::agent_tools::settle_action(&state, comment, result, false)
+        .await
+        .unwrap();
     restart_during_turn(&state, origin.clone()).await;
 
-    for key in [timer, pr] {
+    for key in [timer, pr, legacy_retry] {
         assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
         assert_eq!(delivery(&state, &key).await, ("done".into(), None, None));
     }
     assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
     assert_eq!(
-        delivery(&state, &approval).await,
+        delivery(&state, &comment_outcome).await,
         ("done".into(), Some(origin.id.clone()), None)
     );
-    wait_for_callback(&mut updates, &origin, "已获批准并执行").await;
-    assert!(received(&state, &origin, "已获批准并执行").await);
+    wait_for_callback(&mut updates, &origin, result).await;
+    assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert!(!received(&state, &origin, "Legacy completion receipt").await);
     assert!(!received(&state, &origin, "Skip the timer after closing").await);
     assert!(!received(&state, &origin, "Skip the PR update after closing").await);
     assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);

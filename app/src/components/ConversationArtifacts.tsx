@@ -165,7 +165,7 @@ export function useConversationWorkspace() {
   return workspace;
 }
 
-function useOpenConversationFile(
+export function useOpenConversationFile(
   session: Session | undefined,
   activeTab: string | undefined,
   openArtifact: (artifact: ConversationArtifact) => void,
@@ -1429,7 +1429,7 @@ function ConversationArtifactIndex({
 const ArtifactCodeLines = lazy(() => import("./ArtifactCodeLines"));
 const PREFERRED_OPEN_APP_KEY = "agenta:preferred-open-app";
 
-function ArtifactPreview({
+export function ArtifactPreview({
   artifact,
   sessionId,
   active,

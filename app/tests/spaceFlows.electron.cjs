@@ -26,6 +26,7 @@ async function buildFixture() {
         import { SpaceAgenda } from "./components/SpaceAgenda";
         import { ConnectSpaceAgentButton, SpaceLocalRun } from "./components/SpaceLocalAgent";
         import { SpaceWorkerSettings } from "./components/SpaceWorkerSettings";
+        import { SpacesView } from "./components/SpacesView";
 
         window.IS_REACT_ACT_ENVIRONMENT = true;
         window.agenta = {};
@@ -53,6 +54,7 @@ async function buildFixture() {
         const openTodo = (...args) => state.nav.push(["todo", ...args]);
         const openWorker = (id) => state.nav.push(["worker", id]);
         const openSession = (id) => state.nav.push(["session", id]);
+        const selectBoardTodo = (_, todoId) => { state.todoId = todoId; render(); };
         function render() {
           const spaces = state.ids.map(id => ({ id, name: id }));
           root.render(state.mode === "attention" ? <SpaceAttention spaces={spaces} onOpenTodo={openTodo} onOpenWorker={openWorker}/> :
@@ -61,6 +63,10 @@ async function buildFixture() {
             state.mode === "connect" ? <ConnectSpaceAgentButton spaceId="a" projectId="project-a" projectName="Project A"/> :
             state.mode === "local" ? <SpaceLocalRun key={state.runId} runId={state.runId} spaceId="a"
               disabled={state.disabled} onOpenSession={openSession}/> :
+            state.mode === "board" ? <SpacesView key={state.boardKey} summary={{ id: "a", name: "Space A" }} listStatus="ready"
+              todoId={state.todoId} projectId={state.projectId ?? undefined} onSelectTodo={selectBoardTodo}
+              onManagementChange={() => {}} onSpaceSnapshot={() => {}} onDraftChange={() => {}}
+              onOpenSession={openSession} resultDraftForRun={() => ({ read: () => undefined, write: () => {} })}/> :
             <SpaceWorkerSettings agent={agent} onOpenSession={openSession}/>);
         }
         window.fixture = {
@@ -267,6 +273,109 @@ async function run() {
   ]);
   assert.equal(await page(() => [...document.querySelectorAll("button")].find(button => button.textContent === "确认在本机开工").disabled), true);
   pass("FLOW-19", "accepted rejection displays syncing feedback and locks duplicate or contradictory responses");
+
+  const updatedAt = new Date(2026, 11, 5).toISOString();
+  const sharedTodo = (id, title, assigneeId, overrides = {}) => ({
+    id, title, assigneeId, projectId: "project-a", status: "in_progress", version: 5,
+    description: "Shared context", doneWhen: "Verified", updatedAt, updatedBy: "me", ...overrides,
+  });
+  const sharedRun = (id, todoId, status, todoVersion, overrides = {}) => ({
+    id, todoId, status, todoVersion, agentId: "registered-agent", dispatchedBy: "me", updatedAt, ...overrides,
+  });
+  const project = { id: "project-a", name: "Project A", reviewPolicy: "assignee", archived: false, agentIds: ["registered-agent"] };
+  const members = [
+    { id: "me", name: "Todo Owner", role: "owner", active: true },
+    { id: "member", name: "Child Owner", role: "member", active: true },
+    { id: "agent-owner", name: "Agent Owner", role: "member", active: true },
+  ];
+  const agents = [{ id: "registered-agent", name: "Remote Agent", memberId: "agent-owner", active: true, online: true, runtime: "fake" }];
+  const board = snapshot("a", {
+    role: "owner", projects: [project, { ...project, id: "project-b", name: "Project B", agentIds: [] }], members, agents, groups: [],
+    todos: [
+      sharedTodo("root", "Release parent", "me"),
+      sharedTodo("child", "Release child", "member", { parentId: "root" }),
+      sharedTodo("same-owner", "Same owner child", "me", { parentId: "root" }),
+      sharedTodo("other", "Other project child", "member", { projectId: "project-b", parentId: "root" }),
+    ],
+    runs: [
+      sharedRun("first-result", "root", "in_review", 2, { result: "Public summary" }),
+      sharedRun("failed", "root", "failed", 3),
+      sharedRun("second-result", "root", "in_review", 4, { result: "Updated summary" }),
+      sharedRun("waiting", "root", "running", 5, { awaitingStart: true }),
+      sharedRun("obsolete", "child", "running", 4),
+    ],
+  });
+  const task = (id) => `.collaboration-task[data-task-id="${id}"]`;
+  const activity = (id) => `.collaboration-activity[data-activity-id="${id}"]`;
+  const textAt = (selector) => page((selector) => document.querySelector(selector)?.innerText, selector);
+  const clickAt = (selector) => page((selector) => fixture.act(() => document.querySelector(selector).click()), selector);
+  const focusedId = () => page(() => document.activeElement.id);
+
+  await update({ mode: "board", todoId: "root", projectId: "project-a", snapshots: { a: board }, workers: [], nav: [] });
+  assert.match(await textAt(".collaboration-graph > .collaboration-participant .collaboration-person"), /Todo Owner.*负责人/s);
+  assert.match(await textAt(".collaboration-branches .collaboration-person"), /Child Owner.*负责人/s);
+  assert.match(await textAt(`.collaboration-branches ${task("same-owner")}`), /Same owner child/);
+  assert.match(await textAt(activity("waiting")), /Remote Agent · 由 Agent Owner 提供.*待接单/s);
+  assert.equal(await textAt(`${task("root")} .collaboration-status`), "待接单");
+  assert.match(await textAt(activity("obsolete")), /旧版本执行/);
+  assert.equal(await textAt(`${task("child")} .collaboration-status`), "进行中");
+  assert.equal(await textAt(`${task("root")} .collaboration-meta`), "Agent 交付 2 轮");
+  assert.equal(await textAt(`${task("child")} .collaboration-meta`), undefined);
+  assert.equal(await textAt(activity("second-result")), undefined);
+  assert.equal(await textAt(activity("failed")), undefined);
+  assert.match(await textAt("#space-run-first-result"), /Public summary/);
+  assert.equal(await textAt(task("other")), undefined);
+  pass("FLOW-20", "project graph keeps parent and child cards distinct and shows current runs with all verifiable Agent submissions counted");
+
+  await clickAt(activity("waiting"));
+  assert.equal(await focusedId(), "space-run-waiting");
+  assert.match(await page((selector) => document.querySelector(selector).getAttribute("aria-label"), activity("waiting")), /查看执行记录/);
+  const revised = { ...board, todos: board.todos.map((todo) => todo.id === "root" ? { ...todo, version: 6 } : todo) };
+  await update({ snapshots: { a: revised } });
+  await click("刷新");
+  await page(() => { window.confirm = () => false; });
+  await set(".space-detail input[name=title]", "Unpublished draft");
+  await clickAt(activity("obsolete"));
+  assert.equal(await textAt(".space-todo-heading h2"), "Release parent");
+  assert.equal(await page(() => document.querySelector(".space-detail input[name=title]").value), "Unpublished draft");
+  await page(() => { window.confirm = () => true; });
+  await clickAt(activity("obsolete"));
+  assert.equal(await textAt(".space-todo-heading h2"), "Release child");
+  assert.equal(await focusedId(), "space-run-obsolete");
+  assert.deepEqual(await page(() => fixture.state.nav), []);
+  pass("FLOW-21", "run links focus the correct shared execution record after confirming a draft discard");
+
+  await click("上级 Todo · Release parent");
+  assert.equal(await textAt(".space-todo-heading h2"), "Release parent");
+  await clickAt(`${task("child")} .collaboration-task-title`);
+  assert.equal(await textAt(".space-todo-heading h2"), "Release child");
+  await click("新建子 Todo");
+  assert.equal(await textAt(".space-detail h2"), "新建子 Todo");
+  assert.match(await textAt(".space-detail"), /上级 Todo · Release child/);
+  const archived = {
+    ...board, projects: [{ ...project, archived: true }],
+    todos: board.todos.map((todo) => todo.assigneeId === "me" ? { ...todo, assigneeId: undefined, status: "done", version: 7 } : todo),
+    runs: board.runs.filter((run) => run.id !== "waiting"),
+  };
+  await update({ boardKey: "archived", todoId: "root", snapshots: { a: archived } });
+  assert.match(await textAt(".collaboration-graph > .collaboration-participant .collaboration-person"), /未指派/);
+  assert.match(await textAt(`.collaboration-branches ${task("same-owner")}`), /Same owner child/);
+  assert.match(await textAt(activity("second-result")), /已提交验收/);
+  assert.equal(await textAt(activity("first-result")), undefined);
+  assert.doesNotMatch(await textAt(".collaboration-graph"), /新建子 Todo/);
+  pass("FLOW-22", "parent and child navigation remain available and archived projects show the latest record and keep creation disabled");
+
+  const legacy = {
+    id: "a", name: "Legacy space", role: "owner", actorId: "me", members, agents, groups: [],
+    todos: [sharedTodo("legacy", "Legacy work", "me", { projectId: undefined })],
+    runs: [sharedRun("legacy-run", "legacy", "running", 5)],
+  };
+  await update({ boardKey: "legacy", todoId: "legacy", projectId: null, snapshots: { a: legacy } });
+  assert.equal(await textAt(`${task("legacy")} .collaboration-status`), "运行中");
+  assert.doesNotMatch(await textAt(".collaboration-graph"), /新建子 Todo|Agent 交付/);
+  await clickAt(activity("legacy-run"));
+  assert.equal(await focusedId(), "space-run-legacy-run");
+  pass("FLOW-23", "legacy snapshots render the collaboration graph without project metadata");
 }
 
 app.whenReady().then(run).then(() => {

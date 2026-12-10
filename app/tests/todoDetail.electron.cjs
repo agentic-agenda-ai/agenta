@@ -41,6 +41,8 @@ function installFixture() {
     url: "https://applink.feishu.cn/client/message/open?message_id=om_fixture#access%5Ftoken=fixture-hidden",
   };
   const lead = todo("lead", "Delegation fixture", "in_progress");
+  lead.groupId = "delegation-team";
+  const leadSession = { ...session("lead-session", lead.id, "Lead coordination", "waiting_input"), agentId: "default-agent" };
   const members = [
     ["no-session", "No session yet"],
     ["question", "Question for owner"],
@@ -50,16 +52,21 @@ function installFixture() {
     ["interrupted", "Interrupted review", "interrupted"],
     ["review-ready", "Submitted review", "waiting_input"],
     ["accepted", "Accepted review", "waiting_input", "done"],
+    ["archived-child", "Archived review", , "archived"],
   ];
   const childTodos = members.map(([id, title, , status]) => ({
-    ...todo(id, title, status ?? "in_progress"), parentId: lead.id,
+    ...todo(id, title, status ?? "in_progress"), parentId: lead.id, groupId: lead.groupId,
+    assigneeAgentId: id === "no-session" || id === "archived-child" ? null : "member-agent",
   }));
   const childSessions = members.flatMap(([id, title, status]) =>
-    status ? [session(`session-${id}`, id, `${title} transcript`, status)] : []);
+    status ? [{ ...session(`session-${id}`, id, `${title} transcript`, status), agentId: "member-agent" }] : []);
+  childTodos.find((entry) => entry.id === "failed").dueAt = new Date().toISOString();
   const running = childSessions.find((entry) => entry.id === "session-running");
   running.runtime = "dsh";
+  running.agentId = "executor";
   childSessions.push(
     { ...session("older-running", "running", "Older session", "failed"), createdAt: "2026-12-04T07:00:00Z" },
+    { ...session("newer-idle", "running", "Later idle session", "waiting_input"), updatedAt: "2026-12-04T08:30:00Z" },
     { ...session("archived-running", "running", "Archived session", "archived"), createdAt: "2026-12-04T09:00:00Z" },
   );
   const origin = session("origin", "review", "Submitting conversation", "archived");
@@ -89,7 +96,7 @@ function installFixture() {
   const evidenceUrl = "https://github.com/example/repo/pull/42#discussion_r123";
   const submission = {
     id: "submission", todoId: reviewTodo.id, sessionId: origin.id, title: "Review the result",
-    detail: "Delivered the test evidence",
+    detail: "## Delivered the test evidence\n\n- Passed `cargo test`.\n- [验收报告](reports/acceptance.md)",
     completionSnapshot: {
       doneWhen: reviewTodo.doneWhen, doneWhenRevision: "review-v1",
       branch: "agenta/fixture", pullRequests: [evidenceUrl, "file:///fixture/hidden-evidence"],
@@ -100,6 +107,8 @@ function installFixture() {
     sessionId: "session-review-ready",
     completionSnapshot: { ...submission.completionSnapshot, doneWhenRevision: null },
   };
+  const previousChildSubmission = { ...childSubmission, id: "child-previous-review", status: "rejected",
+    title: "Previous delivery", createdAt: "2026-12-03T08:00:00Z" };
   const closedQuestion = {
     id: "closed-question", todoId: reviewTodo.id, title: "Expired question",
     detail: "Should this be shipped?", action: { kind: "askUser" }, status: "rejected", createdAt: at,
@@ -120,15 +129,17 @@ function installFixture() {
     agents: [
       { id: origin.agentId, name: "Actual executor", runtime: "fake" },
       { id: reviewTodo.assigneeAgentId, name: "Default executor", runtime: "fake" },
+      { id: "member-agent", name: "Review member", runtime: "dsh" },
     ],
     groups: [
       { id: reviewTodo.groupId, name: "Engineering", emoji: "⚙️", allowedWorkspaceIds: [] },
       { id: "ops", name: "Operations", emoji: "🔧", leadAgentId: "executor", allowedWorkspaceIds: [] },
+      { id: lead.groupId, name: "Delegation team", emoji: "👥", leadAgentId: "default-agent", allowedWorkspaceIds: [] },
     ],
     memberships: [], workspaces: [], inbox: [], routines: [routine], memories: [], runtimes: [], machines: [], sources: [],
     todos: [reviewTodo, editable, directDependent, indirectDependent, prerequisite, archived, completed, followupTodo, lead, ...childTodos],
-    sessions: [origin, archivedSession, backgroundSession, ...childSessions],
-    pendingActions: [submission, childSubmission, waitingQuestion],
+    sessions: [origin, archivedSession, backgroundSession, leadSession, ...childSessions],
+    pendingActions: [submission, childSubmission, previousChildSubmission, waitingQuestion],
     appVersion: "test", home: "/fixture",
   };
   const run = {
@@ -471,6 +482,14 @@ function installFixture() {
           return reply({ ok: true });
         }
         case "session.artifacts": return reply([]);
+        case "session.resolveFile":
+          if (params.sessionId !== origin.id || params.path !== "reports/acceptance.md") return fail("文件不可用");
+          return reply({ source: "workspace", format: "markdown", path: params.path, title: "acceptance.md", updatedAt: at });
+        case "session.artifactPreview":
+          if (params.sessionId !== origin.id || params.source !== "workspace" || params.path !== "reports/acceptance.md") {
+            return fail("无法预览产物");
+          }
+          return reply({ content: "# Test evidence file\n\nVerified in the submitting session.", truncated: false });
         default: return fail("Unexpected fixture RPC " + method);
       }
     }
@@ -561,6 +580,12 @@ async function run() {
     await shows(action, "Verify the checks");
     await shows(action, "完成标准已变更");
     await disabled(`${action} button`, "验收完成");
+    await shows(`${action} .todo-review-markdown h2`, "Delivered the test evidence");
+    await shows(`${action} .todo-review-markdown li code`, "cargo test");
+    await click(`${action} .todo-review-markdown button`, "验收报告");
+    await shows('[role="dialog"] .conversation-artifact-preview h1', "Test evidence file");
+    await click('[role="dialog"] .modal-head button', "×");
+    await shows(`${action} .todo-review-markdown h2`, "Delivered the test evidence");
     // TASK-009, TASK-010: retry history in place and distinguish a closed question from an answer.
     await shows(".todo-approvals [role=alert]", "History read unavailable");
     await click(".todo-approvals button", "重试");
@@ -792,29 +817,49 @@ async function run() {
     await shows(".list-pane", "今天没有安排、到期或跟进事项");
     await shows(".detail-pane h1", "Today follow-up fixture");
     await shows(".detail-pane details[open]", "Keep the result");
+    assert.equal(await page(() => Boolean(document.querySelector('.list-pane [data-todo-id="failed"]'))), false);
 
     await click(".side-item", "全部");
     await click(".todo-row", "Delegation fixture");
+    assert.deepEqual(await page(() => [...document.querySelectorAll(".list-pane [data-todo-id]")]
+      .map((row) => row.dataset.todoId).filter((id) => ["running", "accepted", "review-ready"].includes(id))), []);
     await tab("概览");
-    await shows(".todo-delegations", "1/8 已完成");
+    await shows(".collaboration-graph", "1/9 已完成");
+    await shows(".collaboration-graph", "1 个会话运行中");
+    await shows(".collaboration-graph > .collaboration-participant", "Default executor");
+    await shows(".collaboration-graph > .collaboration-participant", "组长");
+    const memberCards = await page(() => [...document.querySelectorAll(".collaboration-branches .collaboration-person")]
+      .filter((card) => card.querySelector("strong").textContent === "Review member").length);
+    assert.equal(memberCards, 1);
     const delegation = (title, ...labels) => until((title, labels) =>
-      [...document.querySelectorAll(".delegation-row")].some((row) =>
-        row.querySelector(".delegation-title")?.textContent === title &&
+      [...document.querySelectorAll(".collaboration-task")].some((row) =>
+        row.querySelector(".collaboration-task-title")?.textContent === title &&
         labels.every((label) => row.innerText.includes(label))), title, labels);
     await delegation("No session yet", "暂无可用会话");
     // TASK-013: a delegated question is reported as waiting for an answer.
     await delegation("Question for owner", "待回答");
-    await delegation("DSH review", "进行中", "会话 · 运行中");
-    await delegation("Runtime approval", "会话 · 等你批准");
-    await delegation("Failed review", "会话 · 失败");
-    await delegation("Interrupted review", "会话 · 已打断");
-    await delegation("Submitted review", "会话 · 等你输入", "待验收");
-    await delegation("Accepted review", "已完成", "会话 · 等你输入");
+    await delegation("DSH review", "进行中", "运行中", "Actual executor");
+    await delegation("Runtime approval", "等你批准");
+    await delegation("Failed review", "失败");
+    await delegation("Interrupted review", "已打断");
+    await delegation("Submitted review", "待验收", "验收提交 2 轮");
+    await delegation("Accepted review", "已完成", "空闲");
+    await delegation("Archived review", "已归档");
+    const runningActivity = '.collaboration-activity[data-activity-id="session-running"]';
+    assert.equal(await page(() => Boolean(document.querySelector('.collaboration-activity[data-activity-id="newer-idle"]'))), false);
     await page(() => window.todoDetailFixture.interruptDsh());
-    await delegation("DSH review", "会话 · 已打断");
-    await click(".delegation-row", "DSH review");
+    await shows(runningActivity, "已打断");
+    await click(runningActivity, "DSH review transcript");
     await shows(".detail-pane h1", "DSH review");
-    await click(".side-item", "全部 Todo");
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await shows(".transcript-rows", "DSH review transcript");
+    await until(() => document.querySelector('.list-pane [data-todo-id="lead"]')?.getAttribute("aria-current") === "true");
+    await tab("概览");
+    await until(() => Boolean(document.querySelector('.collaboration-task[data-task-id="running"][aria-current="true"]')));
+    await click(".todo-parent-link", "Delegation fixture");
+    await shows(".detail-pane h1", "Delegation fixture");
+    await click(".side-item", "需要我");
+    await shows(".list-pane [data-todo-id='question']", "Question for owner");
     await click(".todo-row", "Submitted review");
     await click("#todo-action-child-submission button", "验收完成");
     await shows(".todo-detail-meta", "已完成");
@@ -834,7 +879,10 @@ async function run() {
     assert.deepEqual(errors, []);
 
     // Multi-session side-by-side tabs + new draft tab + in-place promotion
-    await click(".todo-row", "DSH review");
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Delegation fixture");
+    await tab("概览");
+    await click(runningActivity, "DSH review transcript");
     await tab("对话");
     const sessionTabsSelector = ".conversation-navigator-tabs .conversation-reader-tab";
     await until((selector) => {

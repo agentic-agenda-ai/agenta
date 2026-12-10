@@ -1,5 +1,64 @@
 use super::*;
 
+#[tokio::test]
+async fn an_antigravity_agent_can_save_and_change_its_default_permission_mode() {
+    use agenta_protocol::AntigravityPermissionMode;
+
+    let state = fixture().await;
+    let agent: Agent = serde_json::from_value(
+        dispatch(
+            &state,
+            "agent.create",
+            Some(json!({
+                "name": "Antigravity developer", "runtime": "antigravity", "model": "default",
+                "antigravityPermissionMode": "accept-edits",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        agent.antigravity_permission_mode,
+        Some(AntigravityPermissionMode::AcceptEdits)
+    );
+    for (mode, expected) in [
+        ("full-access", AntigravityPermissionMode::FullAccess),
+        ("default", AntigravityPermissionMode::Default),
+    ] {
+        dispatch(
+            &state,
+            "agent.update",
+            Some(json!({ "agentId": agent.id, "antigravityPermissionMode": mode })),
+        )
+        .await
+        .unwrap();
+        let saved = state.store.get_agent(&agent.id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.antigravity_permission_mode,
+            Some(expected),
+        );
+    }
+
+    let switched = dispatch(
+        &state,
+        "agent.update",
+        Some(json!({ "agentId": agent.id, "runtime": "codex", "model": "gpt-5" })),
+    )
+    .await
+    .unwrap();
+    assert!(switched.get("antigravityPermissionMode").is_none());
+    let rejected = dispatch(
+        &state,
+        "agent.update",
+        Some(json!({ "agentId": agent.id, "antigravityPermissionMode": "full-access" })),
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected.message.contains("仅适用于 Antigravity"));
+    cleanup(state).await;
+}
+
 async fn codex_session(state: &AppState, agent_id: &str) -> Session {
     let mut session = launch(
         state,

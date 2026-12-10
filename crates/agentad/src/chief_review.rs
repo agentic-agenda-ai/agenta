@@ -128,6 +128,7 @@ pub(crate) async fn deliver(state: &AppState, event: &automation::Event) -> Resu
         initial_attachments: Vec::new(),
         require_acp_model: false,
         acp_options: Vec::new(),
+        initial_antigravity_permission_mode: None,
         effort_override: None,
         history_context: None,
         context_notes: None,

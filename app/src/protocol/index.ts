@@ -47,6 +47,7 @@ export type { AddGroupMemberParams } from "./AddGroupMemberParams";
 export type { AddWorkspaceParams } from "./AddWorkspaceParams";
 export type { Agent } from "./Agent";
 export type { AgentPermissions } from "./AgentPermissions";
+export type { AntigravityPermissionMode } from "./AntigravityPermissionMode";
 export type { AppSettings } from "./AppSettings";
 export type { ApprovalKind } from "./ApprovalKind";
 export type { ApprovalOption } from "./ApprovalOption";

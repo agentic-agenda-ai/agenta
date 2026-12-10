@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { AcpOptionSelection, Agent, ConversationCatalogParams, RuntimeKind, Session, SessionEvent } from "../protocol";
+import { antigravityPermissionModes } from "../lib/antigravityPermissions";
 import { useApp } from "../state";
 
 export type NativeCommand = { name: string; description: string; inputHint?: string };
@@ -44,6 +45,7 @@ export function useAcpConversation(
   const agentId = session?.agentId ?? agent?.id;
   const runtime = session?.runtime ?? runtimeOverride ?? agent?.runtime;
   const supported = runtime === "dsh" || runtime === "antigravity";
+  const draftPermissionMode = !session && agent?.runtime === "antigravity" ? agent.antigravityPermissionMode : undefined;
   const key = [runtime, agentId, workspaceId, todoId, groupId].map((part) => part ?? "").join(":");
   const projectKey = `agenta.acp.default:${runtime}:${agentId}:${workspaceId}`;
   const [response, setResponse] = useState<{ key: string; catalog: NativeCatalog }>();
@@ -63,22 +65,21 @@ export function useAcpConversation(
   const nativeOptions = useMemo(() => {
     const rawOptions = (reportedOptions?.length ? reportedOptions : undefined) ?? catalog?.options ?? [];
     if (runtime !== "antigravity") return rawOptions;
-    const antigravityCanonicalModes: NativeOption["choices"] = [
-      { value: "default", name: "需审批", description: "执行命令和修改文件前询问。" },
-      { value: "accept-edits", name: "自动接受编辑", description: "自动批准编辑，其他操作前询问。" },
-      { value: "auto", name: "自动", description: "支持此模式的提供方会自动批准常规操作，其他提供方仍会询问。" },
-      { value: "full-access", name: "完全访问", description: "允许执行命令和编辑，无需确认。" },
-    ];
     let hasModeOption = false;
     const mapped = rawOptions.map((option) => {
       if (option.category !== "mode") return option;
       hasModeOption = true;
       const rawValues = new Set(option.choices.map((choice) => choice.value));
       const hasDefault = rawValues.has("default");
-      const choices = antigravityCanonicalModes.filter((choice) =>
+      const choices = antigravityPermissionModes.filter((choice) =>
         choice.value === "full-access" ? hasDefault : rawValues.has(choice.value),
       );
-      return { ...option, name: "权限", choices };
+      // Preview the Agent default without sending it as an explicit draft override.
+      const previewMode = draftPermissionMode && (
+        choices.find((choice) => choice.value === draftPermissionMode)?.value ??
+        choices.find((choice) => choice.value === "default")?.value
+      );
+      return { ...option, name: "权限", currentValue: previewMode ?? option.currentValue, choices };
     });
     if (!hasModeOption) {
       return [
@@ -87,13 +88,13 @@ export function useAcpConversation(
           id: "mode",
           category: "mode",
           name: "权限",
-          currentValue: "default",
-          choices: antigravityCanonicalModes,
+          currentValue: draftPermissionMode ?? "default",
+          choices: [...antigravityPermissionModes],
         },
       ];
     }
     return mapped;
-  }, [reportedOptions, catalog?.options, runtime]);
+  }, [reportedOptions, catalog?.options, runtime, draftPermissionMode]);
   const remembered = useMemo(() => {
     return supported && workspaceId && !preferAgentPreset
       ? readChoicePreferences<Preferences>(projectKey) ?? {} : {};
