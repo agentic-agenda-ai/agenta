@@ -40,7 +40,7 @@ import { PersonalProjectDialog } from "./PersonalProjectDialog";
 import type { JoinSpaceResult } from "../protocol/JoinSpaceResult";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { WorkspacesView } from "./WorkspacesView";
-import { ComposeIcon, EmptyState, hasOpenModal, ResizableDialog, Toasts } from "./ui";
+import { ComposeIcon, EmptyState, ModalBackdrop, ResizableDialog, Toasts } from "./ui";
 import { ConversationSearch, parseMessageLink, type MessageTarget } from "./ConversationSearch";
 import { useConversationMessageSearch } from "./useConversationMessageSearch";
 import { findPendingQuestion } from "./conversation-composer-state";
@@ -1623,19 +1623,13 @@ export function MainWindow() {
         setCreatingSpace(false);
       }} /> : null}
       {captureMode ? (
-        <div className="modal-backdrop" onMouseDown={() => setCaptureMode(null)}>
+        <ModalBackdrop onClose={() => setCaptureMode(null)} returnFocus={captureTrigger}>
           <ResizableDialog
             className={captureMode === "todo" ? "capture-dialog todo-create-dialog" : "capture-dialog"}
             role="dialog"
             aria-modal
-            returnFocus={captureTrigger}
             aria-label={captureMode === "capture" ? t("快速录入") : undefined}
             aria-labelledby={captureMode === "todo" ? "todo-create-title" : undefined}
-            onKeyDown={(event) => {
-              if (event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing && !hasOpenModal()) {
-                setCaptureMode(null);
-              }
-            }}
           >
             <QuickCapture
               mode={captureMode}
@@ -1649,7 +1643,7 @@ export function MainWindow() {
               onOpenSharedTodo={openCapturedSpaceTodo}
             />
           </ResizableDialog>
-        </div>
+        </ModalBackdrop>
       ) : null}
       <Toasts />
     </EnvironmentFrame>

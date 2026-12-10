@@ -20,7 +20,7 @@ import { conversationDraftKey } from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
 import type { MessageTarget } from "./ConversationSearch";
 import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
-import { ResizableDialog } from "./ui";
+import { ModalBackdrop, ResizableDialog } from "./ui";
 import "./standalone-chat.css";
 
 export default function StandaloneChat({
@@ -426,11 +426,8 @@ export default function StandaloneChat({
       </div>
       {actions.dialog}
       {session && changesOpen ? (
-        <div className="modal-backdrop" onMouseDown={(event) => {
-          if (event.target === event.currentTarget) setChangesOpen(false);
-        }}>
-          <ResizableDialog className="conversation-changes-dialog" role="dialog" aria-modal aria-labelledby="chat-changes-label"
-            onKeyDown={(event) => { if (event.key === "Escape" && !event.nativeEvent.isComposing) setChangesOpen(false); }}>
+        <ModalBackdrop onClose={() => setChangesOpen(false)}>
+          <ResizableDialog className="conversation-changes-dialog" role="dialog" aria-modal aria-labelledby="chat-changes-label">
             <header>
               <h3 id="chat-changes-label">{t("变更")}</h3>
               <button type="button" className="ghost-button" onClick={() => setChangesOpen(false)}>{t("关闭")}</button>
@@ -440,7 +437,7 @@ export default function StandaloneChat({
               setChangesOpen(false);
             }} />
           </ResizableDialog>
-        </div>
+        </ModalBackdrop>
       ) : null}
       {session && projectDialog ? (
         <PromoteConversationDialog session={session} onClose={() => setProjectDialog(false)} onProject={onProject} />

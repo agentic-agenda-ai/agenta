@@ -38,6 +38,9 @@
   --accent-hover: #304968;
   --accent-border: #355374;
   --overlay: rgba(15, 15, 17, 0.65);
+  --modal-scrim: rgb(12 12 14 / 34%);
+  --modal-blur: blur(6px);
+  --modal-shadow: 0 24px 64px -12px rgb(0 0 0 / 56%), 0 3px 12px rgb(0 0 0 / 18%);
   --status-offline: #636366;
   --switch-on: #146ac5;
 }
@@ -73,6 +76,8 @@
   --accent-hover: #d9e9fc;
   --accent-border: #a8c4e8;
   --overlay: rgba(26, 38, 57, 0.38);
+  --modal-scrim: rgb(31 43 61 / 21%);
+  --modal-shadow: 0 24px 64px -16px rgb(28 43 65 / 36%), 0 3px 12px rgb(28 43 65 / 10%);
   --status-offline: #a8b2c1;
   --switch-on: #075fca;
 }
@@ -91,6 +96,12 @@
 
 :root[data-text-size="large"] {
   font-size: 14px;
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  :root {
+    --modal-blur: none;
+  }
 }
 
 @layer base {
@@ -3094,39 +3105,18 @@ label.field-label {
   max-height: calc(100% - 32px);
   display: flex;
   overflow: hidden;
-  border-radius: 12px;
+  border-radius: 14px;
+  box-shadow: var(--modal-shadow);
 }
 
 .capture-dialog > .capture-panel {
   min-height: 0;
+  border-radius: inherit;
+  box-shadow: none;
 }
 
 .todo-create-dialog {
   width: min(640px, calc(100% - 32px));
-}
-
-.todo-create .capture-input {
-  padding: 16px 20px 0;
-  border-bottom: 0;
-}
-
-.todo-create .capture-input textarea {
-  padding: 9px 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: 7px;
-  background: var(--panel-2);
-  font-size: 1.12rem;
-}
-
-.todo-create .capture-input textarea:focus {
-  border-color: var(--accent);
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
-.todo-create .capture-body,
-.todo-create .capture-footer {
-  padding-inline: 20px;
 }
 
 .capture-panel {
@@ -3333,12 +3323,27 @@ label.field-label {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: var(--overlay);
+  background: var(--modal-scrim);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 60;
-  backdrop-filter: blur(3px);
+  backdrop-filter: var(--modal-blur);
+}
+
+.modal-backdrop:has(> .composer-image-lightbox) {
+  background: var(--overlay);
+}
+
+.modal-backdrop[inert] {
+  visibility: hidden;
+  backdrop-filter: none;
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .modal-backdrop {
+    background: var(--overlay);
+  }
 }
 
 .resizable-dialog {
@@ -3391,9 +3396,9 @@ label.field-label {
   flex-direction: column;
   overflow: hidden;
   background: var(--panel);
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--modal-shadow);
 }
 
 .modal-head {
@@ -3449,7 +3454,7 @@ label.field-label {
   flex: none;
 }
 
-.modal-body:has(.multi-choice-columns) {
+.modal-body:has(.multi-choice-columns, .agent-form-grid) {
   container-type: inline-size;
 }
 
@@ -3460,8 +3465,17 @@ label.field-label {
   gap: 8px;
   padding: 12px 24px 12px 18px;
   border-top: 1px solid var(--hairline);
-  background: var(--panel-2);
+  background: color-mix(in srgb, var(--panel-2) 45%, var(--panel));
   flex: none;
+}
+
+.modal-foot > .ghost-button:not(.danger) {
+  border-color: transparent;
+  background: transparent;
+}
+
+.modal-foot > .ghost-button:not(.danger):hover:not(:disabled) {
+  background: var(--panel-3);
 }
 
 .todo-review-evidence {
@@ -5548,6 +5562,56 @@ label.field-label {
   border-color: var(--accent);
   background: rgba(10, 132, 255, 0.14);
   color: var(--text-accent);
+}
+
+.agent-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+.agent-form-runtime {
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+
+.agent-form-help {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+.agent-form-colors {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.agent-form-colors .field-label {
+  margin: 0;
+}
+
+.agent-form-colors .color-swatch {
+  width: 20px;
+  height: 20px;
+}
+
+.agent-form-description {
+  min-height: 54px;
+}
+
+.agent-form-permissions .skill-row {
+  padding-inline: 0;
+}
+
+@container (max-width: 400px) {
+  .agent-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .color-swatches {

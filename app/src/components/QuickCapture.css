@@ -71,6 +71,7 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+
 .capture-criteria-header {
   display: flex;
   flex-wrap: wrap;
@@ -83,13 +84,45 @@
   margin: 0;
 }
 
-.capture-criteria-header .ghost-button {
+.capture-criteria-feedback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
   margin-inline-start: auto;
 }
 
 .capture-criteria-hint {
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: 0.84rem;
+}
+
+.capture-criteria-action {
+  min-block-size: 24px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--text-accent);
+  font-size: 0.84rem;
+  font-weight: 560;
+}
+
+.capture-criteria-action:hover:not(:disabled) {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.capture-criteria-action:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.capture-criteria-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.capture-criteria > .textarea {
+  min-height: 54px;
 }
 
 .capture-project {
@@ -131,4 +164,186 @@
   margin-top: 6px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.todo-create {
+  --todo-create-gutter: 24px;
+}
+
+.todo-create > .modal-head {
+  padding: 14px var(--todo-create-gutter) 6px;
+  border-bottom: 0;
+}
+
+.todo-create > .modal-head h2 {
+  font-size: 1.3rem;
+  font-weight: 650;
+}
+
+.todo-create > .capture-content > .capture-input {
+  padding: 8px var(--todo-create-gutter) 0;
+  border-bottom: 0;
+}
+
+.todo-create .capture-input .capture-command-field > textarea {
+  min-height: 94px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  font-size: 1.3rem;
+}
+
+.todo-create .capture-input .capture-command-field > textarea:focus {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.todo-create .capture-input .capture-command-field > textarea::placeholder {
+  color: var(--muted);
+}
+
+.todo-create > .capture-content > .capture-body {
+  gap: 14px;
+  padding: 14px var(--todo-create-gutter) 12px;
+}
+
+.todo-create .capture-context {
+  gap: 7px 12px;
+}
+
+.todo-create .capture-context .capture-project {
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-size: 0.88rem;
+}
+
+.todo-create .capture-project strong {
+  font-weight: 560;
+}
+
+.todo-create .capture-content :is(.choice-select, .text-input, .capture-criteria > .textarea) {
+  background: var(--panel);
+}
+
+.todo-create .capture-content :is(.choice-select, .text-input) {
+  min-block-size: 32px;
+  padding: 4px 9px;
+}
+
+.todo-create .capture-content :is(.text-input, .capture-criteria > .textarea):focus {
+  border-color: var(--accent);
+}
+
+.todo-create .capture-criteria-header {
+  min-block-size: 24px;
+}
+
+.todo-create .capture-criteria-header .field-label {
+  color: var(--text-soft);
+  font-size: 0.94rem;
+}
+
+.todo-create .capture-criteria > .textarea {
+  display: block;
+  min-height: 62px;
+}
+
+.todo-create .capture-criteria > .textarea::placeholder {
+  color: var(--muted);
+}
+
+.todo-create .capture-options {
+  border-block-start: 1px solid var(--hairline);
+  padding-block-start: 4px;
+}
+
+.todo-create .capture-options-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  inline-size: 100%;
+  min-block-size: 30px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  color: var(--text-soft);
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-align: start;
+}
+
+.todo-create .capture-options-toggle::before {
+  content: "";
+  flex: none;
+  inline-size: 6px;
+  block-size: 6px;
+  margin-inline: 1px 4px;
+  border-inline-end: 1.5px solid var(--muted);
+  border-block-end: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+}
+
+.todo-create .capture-options-toggle[aria-expanded="true"]::before {
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.todo-create .capture-options-toggle:hover {
+  background: var(--row-hover);
+  color: var(--text);
+}
+
+.todo-create .capture-options-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.todo-create .capture-options-toggle > :first-child {
+  flex: none;
+}
+
+.todo-create .capture-options-summary {
+  min-inline-size: 0;
+  margin-inline-start: auto;
+  overflow: hidden;
+  color: var(--muted);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.todo-create .capture-options-fields:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-block-start: 8px;
+}
+
+.todo-create .capture-tags {
+  grid-column: 1 / -1;
+}
+
+@container capture (max-width: 510px) {
+  .todo-create .capture-schedule {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.todo-create > .capture-footer {
+  padding: 10px var(--todo-create-gutter);
+  border-top-color: var(--border);
+  background: var(--panel);
+}
+
+.todo-create > .capture-footer > .ghost-button {
+  padding-inline: 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.todo-create > .capture-footer > .ghost-button:hover:not(:disabled) {
+  background: var(--row-hover);
+  color: var(--text);
 }

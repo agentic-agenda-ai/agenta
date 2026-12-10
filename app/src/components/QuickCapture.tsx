@@ -79,6 +79,7 @@ export function QuickCapture({
   const [sharedFailure, setSharedFailure] = useState("");
   const [askedToStart, setAskedToStart] = useState(false);
   const [creatingTarget, setCreatingTarget] = useState<"group" | "agent" | null>(null);
+  const [showTodoOptions, setShowTodoOptions] = useState(false);
   const [triage, setTriage] = useState<{ text: string; workspaceId: string | null; suggestion: TriageSuggestion } | null>(null);
   const [showCommands, setShowCommands] = useState(false);
   const [caret, setCaret] = useState(-1);
@@ -86,7 +87,9 @@ export function QuickCapture({
   const commandMenuId = useId();
   const dateId = useId();
   const criteriaId = useId();
+  const optionsId = useId();
   const textarea = useRef<HTMLTextAreaElement | null>(null);
+  const criteriaInput = useRef<HTMLTextAreaElement | null>(null);
   const dateInput = useRef<HTMLInputElement | null>(null);
   const plannedStartInput = useRef<HTMLInputElement | null>(null);
   const caretAfterCommand = useRef<number | null>(null);
@@ -225,6 +228,10 @@ export function QuickCapture({
   useEffect(() => {
     if (activeCommandId) document.getElementById(activeCommandId)?.scrollIntoView({ block: "nearest" });
   }, [activeCommandId, text]);
+
+  useEffect(() => {
+    if (manualTodo && invalidDates) setShowTodoOptions(true);
+  }, [manualTodo, invalidDates]);
 
   useEffect(() => {
     if (!online || sharing || !title || choosingCommand || invalidProject || invalidWorkspace ||
@@ -476,6 +483,113 @@ export function QuickCapture({
       onBack={() => switchCapture(false)} onSave={saveShared} />;
   }
 
+  const projectField = projectTodo ? (
+    <div className="capture-project">
+      <span>{t("所属项目")}</span>
+      <strong>{projectName(project, t("个人待办"))}</strong>
+    </div>
+  ) : null;
+  const suggestedCriteria = draft.doneWhen === null ? suggestedDoneWhen : "";
+  const blankCriteria = draft.doneWhen === "" && Boolean(suggestedDoneWhen);
+  const criteriaStatus = suggestedCriteria ? t("将使用建议") : blankCriteria ? t("已留空") : "";
+  const criteria = (
+    <div className="capture-criteria">
+      <div className="capture-criteria-header">
+        <label className="field-label" htmlFor={criteriaId}>{t("完成标准")}</label>
+        {suggestedDoneWhen || draft.doneWhen ? (
+          <div className="capture-criteria-feedback">
+            {criteriaStatus ? <span className="capture-criteria-hint" id={`${criteriaId}-hint`}>{criteriaStatus}</span> : null}
+            <button
+              type="button"
+              className="capture-criteria-action"
+              aria-label={t(blankCriteria ? "使用建议的完成标准" : "清除完成标准")}
+              aria-describedby={criteriaStatus ? `${criteriaId}-hint` : undefined}
+              aria-controls={criteriaId}
+              disabled={locked}
+              onClick={() => {
+                store.edit({ doneWhen: blankCriteria ? null : "" });
+                if (!suggestedDoneWhen) criteriaInput.current?.focus();
+              }}
+            >{t(blankCriteria ? "使用建议" : suggestedCriteria ? "留空" : "清空")}</button>
+          </div>
+        ) : null}
+      </div>
+      <textarea
+        id={criteriaId}
+        ref={criteriaInput}
+        className="textarea"
+        readOnly={locked}
+        value={draft.doneWhen ?? ""}
+        aria-describedby={criteriaStatus ? `${criteriaId}-hint` : undefined}
+        onChange={(event) => store.edit({ doneWhen: event.currentTarget.value })}
+        placeholder={suggestedCriteria || t("怎样算做完？")}
+      />
+    </div>
+  );
+  const schedule = (
+    <>
+      <div className="capture-dates capture-schedule">
+        <div className="capture-due">
+          <label htmlFor={`${dateId}-planned`} className="field-label">{t("计划开始")}</label>
+          <div className="capture-date-controls">
+            <input
+              id={`${dateId}-planned`}
+              ref={plannedStartInput}
+              className="text-input"
+              type="datetime-local"
+              value={draft.plannedStart}
+              disabled={locked}
+              aria-describedby={invalidDates ? `${dateId}-error` : undefined}
+              onChange={(event) => store.edit({ plannedStart: event.currentTarget.value })}
+            />
+            {draft.plannedStart ? (
+              <button type="button" className="ghost-button" disabled={locked}
+                aria-label={t("清除计划开始时间")} onClick={() => {
+                  store.edit({ plannedStart: "" });
+                  plannedStartInput.current?.focus();
+                }}>{t("清空")}</button>
+            ) : null}
+          </div>
+        </div>
+        <div className="capture-due">
+          <label htmlFor={dateId} className="field-label">{t("截止时间")}</label>
+          <div className="capture-date-controls">
+            <input
+              id={dateId}
+              ref={dateInput}
+              className="text-input"
+              type="date"
+              value={date}
+              disabled={locked}
+              aria-describedby={invalidDates ? `${dateId}-error` : undefined}
+              onChange={(event) => store.edit({ dueDate: event.currentTarget.value })}
+            />
+            {date ? (
+              <button type="button" className="ghost-button" disabled={locked}
+                aria-label={t("清除截止日期")} onClick={() => {
+                  store.edit({ dueDate: "" });
+                  dateInput.current?.focus();
+                }}>{t("清空")}</button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+      {startSuggestion ? (
+        <button type="button" className="ghost-button capture-start-suggestion" onClick={() => {
+          store.edit({ plannedStart: startSuggestion });
+          plannedStartInput.current?.focus();
+        }}>{t("采用计划开始建议 {0}", startSuggestion.replace("T", " "))}</button>
+      ) : null}
+    </>
+  );
+  const optionsSummary = manualTodo && !showTodoOptions ? [
+    plannedStartAt && `${t("计划开始")} ${draft.plannedStart.replace("T", " ")}`,
+    dueAt && `${t("截止时间")} ${date}`,
+    draft.priority && t(priorityLabel[draft.priority]),
+    draft.quadrant && t(quadrantLabel[draft.quadrant]),
+    draft.tagsText.trim(),
+  ].filter(Boolean).join(" · ") : "";
+
   return (
     <>
       <div className={manualTodo ? "capture-panel todo-create" : "capture-panel"} onKeyDown={onPanelKeyDown}>
@@ -517,7 +631,7 @@ export function QuickCapture({
               aria-activedescendant={activeCommandId}
               aria-describedby={needsCommandBody && !locked ? `${commandMenuId}-body` : undefined}
               placeholder={commands.length ? t("输入任务，或键入 / 选择指令") : t("想完成什么？")}
-              rows={2}
+              rows={manualTodo ? 3 : 2}
             />
             {activeCommandId ? (
               <div className="capture-command-menu" id={commandMenuId} role="listbox" aria-label={t("输入指令")}>
@@ -544,15 +658,10 @@ export function QuickCapture({
           {needsCommandBody && !locked ? (
             <p id={`${commandMenuId}-body`} className="capture-error" role="status">{t("请在指令后输入内容。")}</p>
           ) : null}
-          {projectTodo || (!manualTodo && todoFields && title) ? (
+          {!manualTodo && (projectTodo || (todoFields && title)) ? (
             <div className="capture-meta">
-              {projectTodo ? (
-                <div className="capture-project">
-                  <span>{t("所属项目")}</span>
-                  <strong>{projectName(project, t("个人待办"))}</strong>
-                </div>
-              ) : null}
-              {!manualTodo && todoFields && title ? (
+              {projectField}
+              {todoFields && title ? (
                 <div className="capture-fields">
                   <div className="capture-field ai">
                     <b>{t("优先级")}</b>
@@ -567,6 +676,7 @@ export function QuickCapture({
             </div>
           ) : null}
           <div className={sendToInbox ? "capture-context capture-context-inbox" : "capture-context"}>
+            {manualTodo ? projectField : null}
             <div>
               <label htmlFor="capture-workspace" className="field-label">{t(projectTodo ? "执行目录" : "工作区")}</label>
               <ChoiceSelect
@@ -678,124 +788,72 @@ export function QuickCapture({
           {todoFields ? (
             <>
               {manualTodo ? (
-                <div className="capture-dates">
-                  <div className="capture-due">
-                    <div className="field-label" id={`${dateId}-priority`}>{t("优先级")}</div>
-                    <ChoiceSelect
-                      aria-labelledby={`${dateId}-priority`}
-                      value={draft.priority ?? "medium"}
-                      disabled={locked}
-                      options={(["low", "medium", "high", "urgent"] as Priority[]).map((value) => ({
-                        value,
-                        label: t(priorityLabel[value]),
-                      }))}
-                      onChange={(priority) => store.edit({ priority })}
-                    />
-                  </div>
-                  <div className="capture-due">
-                    <div className="field-label" id={`${dateId}-quadrant`}>{t("象限")}</div>
-                    <ChoiceSelect
-                      aria-labelledby={`${dateId}-quadrant`}
-                      value={draft.quadrant ?? "not_urgent_important"}
-                      disabled={locked}
-                      options={(["urgent_important", "not_urgent_important", "urgent_not_important", "not_urgent_not_important"] as Quadrant[]).map((value) => ({
-                        value,
-                        label: t(quadrantLabel[value]),
-                      }))}
-                      onChange={(quadrant) => store.edit({ quadrant })}
-                    />
-                  </div>
-                  <div className="capture-due" style={{ gridColumn: "1 / -1" }}>
-                    <label htmlFor={`${dateId}-tags`} className="field-label">{t("标签（逗号分隔，可选）")}</label>
-                    <input
-                      id={`${dateId}-tags`}
-                      className="text-input"
-                      value={draft.tagsText}
-                      disabled={locked}
-                      onChange={(event) => store.edit({ tagsText: event.currentTarget.value })}
-                      placeholder={t("例如：前端, 紧急修复")}
-                    />
-                  </div>
-                </div>
-              ) : null}
-              <div className="capture-dates">
-                <div className="capture-due">
-                  <label htmlFor={`${dateId}-planned`} className="field-label">{t("计划开始")}</label>
-                  <div className="capture-date-controls">
-                    <input
-                      id={`${dateId}-planned`}
-                      ref={plannedStartInput}
-                      className="text-input"
-                      type="datetime-local"
-                      value={draft.plannedStart}
-                      disabled={locked}
-                      onChange={(event) => store.edit({ plannedStart: event.currentTarget.value })}
-                    />
-                    {draft.plannedStart ? (
-                      <button type="button" className="ghost-button" disabled={locked}
-                        aria-label={t("清除计划开始时间")} onClick={() => {
-                          store.edit({ plannedStart: "" });
-                          plannedStartInput.current?.focus();
-                        }}>{t("清空")}</button>
-                    ) : null}
-                  </div>
-                </div>
-                <div className="capture-due">
-                  <label htmlFor={dateId} className="field-label">{t("截止时间")}</label>
-                  <div className="capture-date-controls">
-                    <input
-                      id={dateId}
-                      ref={dateInput}
-                      className="text-input"
-                      type="date"
-                      value={date}
-                      disabled={locked}
-                      onChange={(event) => store.edit({ dueDate: event.currentTarget.value })}
-                    />
-                    {date ? (
-                      <button type="button" className="ghost-button" disabled={locked}
-                        aria-label={t("清除截止日期")} onClick={() => {
-                          store.edit({ dueDate: "" });
-                          dateInput.current?.focus();
-                        }}>{t("清空")}</button>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-              {startSuggestion ? (
-                <button type="button" className="ghost-button capture-start-suggestion" onClick={() => {
-                  store.edit({ plannedStart: startSuggestion });
-                  plannedStartInput.current?.focus();
-                }}>{t("采用计划开始建议 {0}", startSuggestion.replace("T", " "))}</button>
-              ) : null}
-              {invalidDates ? <p className="capture-error" role="alert">{invalidDates}</p> : null}
-              <div className="capture-criteria">
-                <div className="capture-criteria-header">
-                  <label className="field-label" htmlFor={criteriaId}>{t("完成标准")}</label>
-                  {draft.doneWhen === null && suggestedDoneWhen
-                    ? <span className="capture-criteria-hint" id={`${criteriaId}-hint`}>{t("留空使用建议")}</span>
-                    : null}
-                  {suggestedDoneWhen || draft.doneWhen ? (
+                <>
+                  {criteria}
+                  <div className="capture-options">
                     <button
                       type="button"
-                      className="ghost-button"
-                      aria-label={t(draft.doneWhen === "" ? "使用建议的完成标准" : "清除完成标准")}
-                      disabled={locked}
-                      onClick={() => store.edit({ doneWhen: draft.doneWhen === "" ? null : "" })}
-                    >{t(draft.doneWhen === "" ? "使用建议" : "清空")}</button>
-                  ) : null}
-                </div>
-                <textarea
-                  id={criteriaId}
-                  className="textarea"
-                  style={{ minHeight: 54 }}
-                  readOnly={locked}
-                  value={draft.doneWhen ?? ""}
-                  aria-describedby={draft.doneWhen === null && suggestedDoneWhen ? `${criteriaId}-hint` : undefined}
-                  onChange={(event) => store.edit({ doneWhen: event.currentTarget.value })}
-                  placeholder={draft.doneWhen === null && suggestedDoneWhen ? suggestedDoneWhen : t("怎样算做完？")}
-                />
-              </div>
+                      className="capture-options-toggle"
+                      aria-expanded={showTodoOptions}
+                      aria-controls={optionsId}
+                      aria-labelledby={`${optionsId}-label`}
+                      aria-describedby={optionsSummary ? `${optionsId}-summary` : undefined}
+                      onClick={() => setShowTodoOptions((open) => !open)}
+                    >
+                      <span id={`${optionsId}-label`}>{t("更多选项")}</span>
+                      {optionsSummary ? (
+                        <span className="capture-options-summary" id={`${optionsId}-summary`} title={optionsSummary}>
+                          {optionsSummary}
+                        </span>
+                      ) : null}
+                    </button>
+                    <div className="capture-options-fields" id={optionsId} hidden={!showTodoOptions}>
+                      <div className="capture-dates">
+                        <div className="capture-due">
+                          <div className="field-label" id={`${dateId}-priority`}>{t("优先级")}</div>
+                          <ChoiceSelect
+                            aria-labelledby={`${dateId}-priority`}
+                            value={draft.priority ?? "medium"}
+                            disabled={locked}
+                            options={(["low", "medium", "high", "urgent"] as Priority[]).map((value) => ({
+                              value,
+                              label: t(priorityLabel[value]),
+                            }))}
+                            onChange={(priority) => store.edit({ priority })}
+                          />
+                        </div>
+                        <div className="capture-due">
+                          <div className="field-label" id={`${dateId}-quadrant`}>{t("象限")}</div>
+                          <ChoiceSelect
+                            aria-labelledby={`${dateId}-quadrant`}
+                            value={draft.quadrant ?? "not_urgent_important"}
+                            disabled={locked}
+                            options={(["urgent_important", "not_urgent_important", "urgent_not_important", "not_urgent_not_important"] as Quadrant[]).map((value) => ({
+                              value,
+                              label: t(quadrantLabel[value]),
+                            }))}
+                            onChange={(quadrant) => store.edit({ quadrant })}
+                          />
+                        </div>
+                        <div className="capture-due capture-tags">
+                          <label htmlFor={`${dateId}-tags`} className="field-label">{t("标签（逗号分隔，可选）")}</label>
+                          <input
+                            id={`${dateId}-tags`}
+                            className="text-input"
+                            value={draft.tagsText}
+                            disabled={locked}
+                            onChange={(event) => store.edit({ tagsText: event.currentTarget.value })}
+                            placeholder={t("例如：前端, 紧急修复")}
+                          />
+                        </div>
+                      </div>
+                      {schedule}
+                    </div>
+                  </div>
+                </>
+              ) : schedule}
+              {invalidDates ? <p id={`${dateId}-error`} className="capture-error" role="alert">{invalidDates}</p> : null}
+              {!manualTodo ? criteria : null}
             </>
           ) : null}
         </div>

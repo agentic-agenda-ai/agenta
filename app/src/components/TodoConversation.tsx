@@ -30,6 +30,7 @@ import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } fro
 import { useApp } from "../state";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
 import { ConversationFilesDialog } from "./ConversationFiles";
+import { ModalBackdrop } from "./ui";
 import { ConversationOverview, type ConversationToolAction } from "./ConversationOverview";
 import { ComposerPalette, type ComposerPaletteItem } from "./ComposerPalette";
 import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker";
@@ -2597,7 +2598,6 @@ function DraftAttachmentCard({ file, disabled, onPreview, onRemove }: {
 
 function DraftImageLightbox({ file, onClose }: { file: File; onClose: () => void }) {
   const [src, setSrc] = useState<string>();
-  const closeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     const url = URL.createObjectURL(file);
@@ -2605,31 +2605,19 @@ function DraftImageLightbox({ file, onClose }: { file: File; onClose: () => void
     return () => URL.revokeObjectURL(url);
   }, [file]);
 
-  useEffect(() => {
-    closeRef.current?.focus();
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="composer-image-lightbox" role="dialog" aria-modal="true" aria-label={file.name}
-        onMouseDown={(event) => event.stopPropagation()}>
+    <ModalBackdrop onClose={onClose} initialFocus="button">
+      <div className="t3-portal composer-image-lightbox" role="dialog" aria-modal="true" aria-label={file.name}
+        tabIndex={-1}>
         <header>
           <span className="composer-image-lightbox-title" title={file.name}>
             {file.name} <small>{formatBytes(file.size)}</small>
           </span>
-          <button ref={closeRef} type="button" className="ghost-button" onClick={onClose}>{t("关闭")}</button>
+          <button type="button" className="ghost-button" onClick={onClose}>{t("关闭")}</button>
         </header>
         {src ? <img src={src} alt={file.name} /> : null}
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 

@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useState } from "react";
 import { t } from "../lib/i18n";
 import type { ConversationSearchHit, Session } from "../protocol";
 import { useApp } from "../state";
-import { ResizableDialog } from "./ui";
+import { ModalBackdrop, ResizableDialog } from "./ui";
 import "./ConversationFeatures.css";
 
 export type MessageTarget = { sessionId: string; seq?: number };
@@ -59,14 +59,10 @@ export function ConversationSearch({ sessions, close, open }: {
   }
 
   return (
-    <div className="modal-backdrop" onMouseDown={close}>
-      <ResizableDialog className="conversation-search-dialog" role="dialog" aria-modal aria-labelledby={labelId}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-          if (event.key === "Escape") { event.preventDefault(); close(); }
-        }}>
+    <ModalBackdrop onClose={close} initialFocus='input[role="combobox"]'>
+      <ResizableDialog className="conversation-search-dialog" role="dialog" aria-modal aria-labelledby={labelId}>
         <label id={labelId} className="sr-only" htmlFor={`${listId}-input`}>{t("搜索对话")}</label>
-        <input id={`${listId}-input`} className="input" role="combobox" autoFocus autoComplete="off"
+        <input id={`${listId}-input`} className="input" role="combobox" autoComplete="off"
           aria-expanded aria-controls={listId} aria-autocomplete="list"
           aria-activedescendant={hits.length ? `${listId}-${selected}` : undefined}
           placeholder={t("搜索对话标题或消息，也可粘贴消息链接")}
@@ -97,6 +93,6 @@ export function ConversationSearch({ sessions, close, open }: {
             : link || !trimmed || data?.query === trimmed ? t("没有匹配的对话") : t("正在搜索…")
         }</p> : null}
       </ResizableDialog>
-    </div>
+    </ModalBackdrop>
   );
 }

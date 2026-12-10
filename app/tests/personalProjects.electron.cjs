@@ -321,11 +321,15 @@ async function run() {
   const modalClosed = () => find(".app-main:not([inert])");
   const disabled = (selector) => page((selector) => document.querySelector(selector)?.disabled, selector);
   const focused = async (selector) => {
-    const matches = await page((selector) => new Promise((resolve) => {
+    const focus = await page((selector) => new Promise((resolve) => {
       // Focus moves after React commits and the narrow layout reveals its target.
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve(document.activeElement?.matches(selector))));
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        const element = document.activeElement;
+        resolve({ matches: element?.matches(selector), element: element?.tagName,
+          name: element?.id || element?.getAttribute("aria-labelledby") || element?.className });
+      }));
     }), selector);
-    assert.equal(matches, true, `Expected focus on ${selector}`);
+    assert.equal(focus.matches, true, `Expected focus on ${selector}, found ${focus.element} ${focus.name}`);
   };
   const verified = (id, name) => console.log(`NAV-${id} ${name}`);
 
@@ -460,12 +464,15 @@ async function run() {
     await click(".agenda-narrow-back button", "返回列表");
     await click(".list-create-action", "新建 Todo");
     await focused(".capture-input textarea");
+    assert.equal(await page(() => document.querySelector(".capture-options-fields").hidden), true);
+    await click(".capture-options-toggle", "更多选项");
     const captureFits = await page(() => {
       const content = document.querySelector(".capture-content");
       const footer = document.querySelector(".capture-footer").getBoundingClientRect();
       return content.scrollHeight > content.clientHeight && footer.bottom <= innerHeight;
     });
-    assert(captureFits, "New Todo keeps its actions visible while the form scrolls");
+    assert(captureFits, "New Todo keeps its actions visible while expanded options scroll");
+    await click(".capture-options-toggle", "更多选项");
     await page(() => document.querySelector(".dialog-resize-handle").focus());
     await key(".dialog-resize-handle", { key: "Tab" });
     await focused(".todo-create .close");
@@ -475,11 +482,14 @@ async function run() {
     window.setContentSize(1280, 850);
     await click(".list-create-action", "新建 Todo");
     await find("#capture-target");
+    await page(() => document.querySelector("#capture-target").focus());
     await input("#capture-target", "__choice_action__:create-group");
-    await find(".modal h2", "新建小组");
+    const activeLayer = "body > .modal-backdrop:not([inert])";
+    await find(`${activeLayer} .modal h2`, "新建小组");
     const nestedBounds = await page(() => {
-      const backdrop = document.querySelector(".capture-dialog .modal-backdrop")?.getBoundingClientRect();
-      const modal = document.querySelector(".capture-dialog .modal")?.getBoundingClientRect();
+      const active = document.querySelector("body > .modal-backdrop:not([inert])");
+      const backdrop = active?.getBoundingClientRect();
+      const modal = active?.querySelector(".modal")?.getBoundingClientRect();
       return backdrop && modal ? {
         backdrop: { width: backdrop.width, height: backdrop.height },
         modal: { left: modal.left, top: modal.top, right: modal.right, bottom: modal.bottom, width: modal.width, height: modal.height },
@@ -492,26 +502,51 @@ async function run() {
     assert(nestedBounds.modal.width > 0 && nestedBounds.modal.height > 0 &&
       nestedBounds.modal.left >= 0 && nestedBounds.modal.top >= 0 &&
       nestedBounds.modal.right <= nestedBounds.innerWidth && nestedBounds.modal.bottom <= nestedBounds.innerHeight);
-    await key(".modal .close", { key: "Escape" });
-    await page(() => new Promise((resolve, reject) => {
-      const observer = new MutationObserver(check);
-      const timer = setTimeout(() => {
-        observer.disconnect();
-        reject(new Error("Nested modal did not close on Escape"));
-      }, 6000);
-      function check() {
-        if (document.querySelector(".modal")) return;
-        observer.disconnect();
-        clearTimeout(timer);
-        resolve(true);
-      }
-      observer.observe(document.body, { subtree: true, childList: true });
-      check();
-    }));
-    assert.deepEqual(await page(() => ({
-      modals: document.querySelectorAll(".modal").length,
-      captureOpen: Boolean(document.querySelector(".capture-dialog")),
-    })), { modals: 0, captureOpen: true });
+    const groupName = 'input[placeholder="推理优化"]';
+    const groupLead = 'select[aria-labelledby="group-lead-label"]';
+    await input(groupName, "待配置的小组");
+    await page((groupLead) => document.querySelector(groupLead).focus(), groupLead);
+    const groupScroll = await page(() => {
+      const body = document.querySelector(".modal-body");
+      body.scrollTop += 25;
+      return body.scrollTop;
+    });
+    await input(groupLead, "__choice_action__:create-agent");
+    await find(`${activeLayer} .modal h2`, "新建 Agent");
+    await focused(`${activeLayer} input[placeholder="例如：小研"]`);
+    const blur = await page(() => matchMedia("(prefers-reduced-transparency: reduce), (forced-colors: active)").matches
+      ? "none" : "blur(6px)");
+    assert.deepEqual(await page(() => [...document.querySelectorAll("body > .modal-backdrop")].map((layer) => {
+      const style = getComputedStyle(layer);
+      return [layer.inert, style.visibility, style.backdropFilter];
+    })), [[true, "hidden", "none"], [true, "hidden", "none"], [false, "visible", blur]]);
+    assert.equal(await page(() => {
+      const preview = document.createElement("dialog");
+      document.body.append(preview);
+      preview.showModal();
+      const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      preview.dispatchEvent(event);
+      preview.close();
+      preview.remove();
+      return event.defaultPrevented;
+    }), false, "An open native dialog gets first use of Escape");
+    await key(`${activeLayer} .close`, { key: "Escape" });
+    await find(`${activeLayer} .modal h2`, "新建小组");
+    assert.equal(await field(groupName), "待配置的小组");
+    await focused(groupLead);
+    assert.equal(await page(() => document.querySelector(".modal-body").scrollTop), groupScroll);
+    await key(`${activeLayer} .close`, { key: "Escape" });
+    await find(`${activeLayer} .todo-create h2`, "新建 Todo");
+    await focused("#capture-target");
+    await input(".capture-input textarea", "优化响应延迟");
+    await find(".capture-criteria-hint", "将使用建议");
+    await click(".capture-criteria-action", "留空");
+    await find(".capture-criteria-hint", "已留空");
+    assert.equal(await page(() => document.querySelector(".capture-criteria textarea").placeholder), "怎样算做完？");
+    await click(".capture-criteria-action", "使用建议");
+    await find(".capture-criteria-hint", "将使用建议");
+    assert.match(await page(() => document.querySelector(".capture-criteria textarea").placeholder), /基线对比/);
+    await input(".capture-input textarea", "");
     await key(".todo-create .close", { key: "Escape" });
     await modalClosed();
     await click(".todo-copy-actions button", "发布副本");

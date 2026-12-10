@@ -1145,6 +1145,24 @@ async function run() {
     await click(".composer-attachments button[aria-label]");
     log("COMPOSER-03");
 
+    await page(async () => {
+      const fileInput = document.querySelector('.todo-composer input[type="file"]');
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const image = await new Promise((resolve) => canvas.toBlob(resolve));
+      const data = new DataTransfer();
+      data.items.add(new File([image], "draft.png", { type: "image/png" }));
+      fileInput.files = data.files;
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click(".composer-attachment-thumb");
+    await until(() => document.activeElement?.matches(".composer-image-lightbox button"));
+    assert.notEqual(await page(() => getComputedStyle(document.querySelector(".composer-image-lightbox")).backgroundColor),
+      "rgba(0, 0, 0, 0)");
+    await press("Escape");
+    await until(() => !document.querySelector(".composer-image-lightbox"));
+    await click(".composer-attachment-remove");
+
     await click(".composer-agent-trigger");
     assert.equal(await page(() => document.body.innerText.includes("Outside agent")), false);
     await until(() => {

@@ -1,14 +1,16 @@
 import { t } from "../lib/i18n";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode, type RefObject } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { useApp } from "../state";
 import { initials } from "../lib/format";
 import { AgentaWordmark } from "./Brand";
 
-const modalStack: symbol[] = [];
+type ModalLayer = {
+  backdrop: HTMLDivElement;
+  lastFocused: HTMLElement | null;
+};
 
-export function hasOpenModal() {
-  return modalStack.length > 0;
-}
+const modalStack: ModalLayer[] = [];
 
 const resizeDirections: Partial<Record<string, [number, number]>> = {
   ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
@@ -52,38 +54,16 @@ function dialogControls(dialog: HTMLDivElement) {
       !element.parentElement?.closest("select") && element.checkVisibility({ visibilityProperty: true }));
 }
 
-export function ResizableDialog({ className, width, children, initialFocus, returnFocus, onKeyDown, ...props }: Pick<
-  ComponentPropsWithoutRef<"div">, "role" | "aria-modal" | "aria-label" | "aria-labelledby" | "onKeyDown"
+export function ResizableDialog({ className, width, children, ...props }: Pick<
+  ComponentPropsWithoutRef<"div">, "role" | "aria-modal" | "aria-label" | "aria-labelledby"
 > & {
   className: string;
   width?: number;
   children: ReactNode;
-  initialFocus?: string;
-  returnFocus?: RefObject<HTMLElement | null>;
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const drag = useRef<{ pointerId: number; x: number; y: number; width: number; height: number }>(null);
   const [size, setSize] = useState<{ width: number; height: number }>();
-
-  useLayoutEffect(() => {
-    const dialog = panel.current;
-    if (!dialog) return;
-    if (!dialog.contains(document.activeElement)) {
-      const controls = initialFocus ? dialogControls(dialog) : [];
-      const start = initialFocus ? controls.find((element) => element.matches(initialFocus)) ?? controls[0] : undefined;
-      (start ?? dialog).focus();
-    }
-
-    return () => {
-      const trigger = returnFocus?.current;
-      // React removes the dialog and updates the background before restoring focus.
-      queueMicrotask(() => {
-        if (!dialog.isConnected && trigger?.isConnected && document.activeElement === document.body) {
-          trigger.focus({ preventScroll: true });
-        }
-      });
-    };
-  }, [initialFocus, returnFocus]);
 
   function resize(width: number, height: number) {
     setSize({ width: Math.max(0, width), height: Math.max(0, height) });
@@ -100,7 +80,6 @@ export function ResizableDialog({ className, width, children, initialFocus, retu
       onMouseDown={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
         if (event.target instanceof Element && event.target.closest('[role="dialog"]') !== event.currentTarget) return;
-        onKeyDown?.(event);
         if (event.key !== "Tab" || event.defaultPrevented || event.currentTarget.querySelector(openChoice)) return;
         const controls = dialogControls(event.currentTarget);
         const first = controls[0];
@@ -144,6 +123,96 @@ export function ResizableDialog({ className, width, children, initialFocus, retu
   );
 }
 
+export function ModalBackdrop({
+  onClose,
+  children,
+  initialFocus,
+  returnFocus,
+}: {
+  onClose: () => void;
+  children: ReactNode;
+  initialFocus?: string;
+  returnFocus?: RefObject<HTMLElement | null>;
+}) {
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useLayoutEffect(() => {
+    const backdrop = backdropRef.current!;
+    const active = document.activeElement;
+    const layer: ModalLayer = {
+      backdrop,
+      lastFocused: active instanceof HTMLElement && backdrop.contains(active) ? active : null,
+    };
+    const rememberFocus = (event: FocusEvent) => {
+      if (event.target instanceof HTMLElement) layer.lastFocused = event.target;
+    };
+
+    // Keep the previous form mounted so closing a child restores the draft and its scroll position.
+    const previous = modalStack.at(-1);
+    if (previous) {
+      if (active instanceof HTMLElement && previous.backdrop.contains(active)) previous.lastFocused = active;
+      previous.backdrop.inert = true;
+    }
+    modalStack.push(layer);
+    backdrop.addEventListener("focusin", rememberFocus);
+    if (!layer.lastFocused) {
+      const dialog = backdrop.querySelector<HTMLDivElement>('[role="dialog"]');
+      const controls = initialFocus && dialog ? dialogControls(dialog) : [];
+      const start = initialFocus ? controls.find((element) => element.matches(initialFocus)) ?? controls[0] : dialog;
+      (start ?? dialog)?.focus();
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" && !event.defaultPrevented && !event.repeat &&
+        !event.isComposing && event.keyCode !== 229 &&
+        modalStack.at(-1) === layer && !backdrop.querySelector(openChoice) &&
+        !document.querySelector("dialog:modal")
+      ) {
+        event.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      backdrop.removeEventListener("focusin", rememberFocus);
+      const index = modalStack.indexOf(layer);
+      modalStack.splice(index, 1);
+      if (index !== modalStack.length) return;
+
+      const parent = modalStack.at(-1);
+      if (parent) parent.backdrop.inert = false;
+      queueMicrotask(() => {
+        if (backdrop.isConnected || document.activeElement !== document.body || modalStack.at(-1) !== parent) return;
+        const trigger = returnFocus?.current;
+        if (trigger && (!parent || parent.backdrop.contains(trigger))) trigger.focus({ preventScroll: true });
+        if (document.activeElement === document.body) parent?.lastFocused?.focus({ preventScroll: true });
+        if (document.activeElement === document.body) {
+          parent?.backdrop.querySelector<HTMLElement>('[role="dialog"]')?.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, [initialFocus, returnFocus]);
+
+  return createPortal(
+    <div
+      ref={backdropRef}
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        event.stopPropagation();
+        if (event.target !== event.currentTarget) return;
+        event.preventDefault();
+        onCloseRef.current();
+      }}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
 export function Modal({
   title,
   onClose,
@@ -159,45 +228,13 @@ export function Modal({
   footer?: ReactNode;
   width?: number;
   initialFocus?: string;
-  returnFocus?: RefObject<HTMLButtonElement | null>;
+  returnFocus?: RefObject<HTMLElement | null>;
 }) {
   const titleId = useId();
-  const modalIdRef = useRef<symbol | null>(null);
-  if (modalIdRef.current === null) modalIdRef.current = Symbol("modal");
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const id = modalIdRef.current!;
-    modalStack.push(id);
-    const onKey = (event: KeyboardEvent) => {
-      if (
-        event.key === "Escape" && !event.defaultPrevented && !event.isComposing &&
-        modalStack[modalStack.length - 1] === id && !document.querySelector(openChoice)
-      ) {
-        event.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      const index = modalStack.lastIndexOf(id);
-      if (index !== -1) modalStack.splice(index, 1);
-    };
-  }, []);
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => {
-        event.stopPropagation();
-        if (event.target !== event.currentTarget) return;
-        if (initialFocus) event.preventDefault();
-        onCloseRef.current();
-      }}
-    >
-      <ResizableDialog className="modal" width={width} initialFocus={initialFocus} returnFocus={returnFocus}
+    <ModalBackdrop onClose={onClose} initialFocus={initialFocus} returnFocus={returnFocus}>
+      <ResizableDialog className="modal" width={width}
         role="dialog" aria-modal="true" aria-labelledby={titleId}>
         <div className="modal-head">
           <h2 id={titleId}>{title}</h2>
@@ -208,7 +245,7 @@ export function Modal({
         <div className="modal-body">{children}</div>
         {footer ? <div className="modal-foot">{footer}</div> : null}
       </ResizableDialog>
-    </div>
+    </ModalBackdrop>
   );
 }
 

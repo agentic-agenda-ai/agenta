@@ -468,6 +468,7 @@ export function AgentFormModal({
   onSaved: (agent: Agent) => Promise<void>;
 }) {
   const { bootstrap, rpc } = useApp();
+  const fieldId = useId();
   const skillLabelId = useId();
   const runtimes = (bootstrap?.runtimes ?? []).filter(
     (runtime) => runtime.available && runtime.adapterReady,
@@ -591,7 +592,8 @@ export function AgentFormModal({
   return (
     <Modal
       title={agent ? t("编辑 Agent") : t("新建 Agent")}
-      width={660}
+      width={600}
+      initialFocus={`[id="${fieldId}-name"]`}
       onClose={onClose}
       footer={
         <>
@@ -621,17 +623,19 @@ export function AgentFormModal({
           </div>
         </div>
       ) : null}
-      <div className="form-row-2">
+      <div className="agent-form-grid">
         <div>
-          <div className="field-label">{t("名称")}</div>
-          <input className="text-input" value={name} onChange={(event) => setName(event.target.value)} placeholder={t("例如：小研")} />
+          <label className="field-label" htmlFor={`${fieldId}-name`}>{t("名称")}</label>
+          <input id={`${fieldId}-name`} className="text-input" value={name}
+            onChange={(event) => setName(event.target.value)} placeholder={t("例如：小研")} />
         </div>
         <div>
-          <div className="field-label">{t("一句话定位")}</div>
-          <input className="text-input" value={title} onChange={(event) => setTitle(event.target.value)} placeholder={t("推理优化工程师")} />
+          <label className="field-label" htmlFor={`${fieldId}-title`}>{t("一句话定位")}</label>
+          <input id={`${fieldId}-title`} className="text-input" value={title}
+            onChange={(event) => setTitle(event.target.value)} placeholder={t("推理优化工程师")} />
         </div>
       </div>
-      <div>
+      <div className="agent-form-colors">
         <div className="field-label">{t("头像配色")}</div>
         <div className="color-swatches">
           <Avatar name={name.trim() || "A"} color={color} />
@@ -649,10 +653,11 @@ export function AgentFormModal({
         </div>
       </div>
       <div>
-        <div className="field-label">{t("描述")}</div>
-        <textarea className="textarea" value={description} onChange={(event) => setDescription(event.target.value)} placeholder={t("它擅长什么、什么时候找它。")} />
+        <label className="field-label" htmlFor={`${fieldId}-description`}>{t("描述")}</label>
+        <textarea id={`${fieldId}-description`} className="textarea agent-form-description" rows={2}
+          value={description} onChange={(event) => setDescription(event.target.value)} placeholder={t("它擅长什么、什么时候找它。")} />
       </div>
-      <div className="form-row-2">
+      <div className="agent-form-grid agent-form-runtime">
         <div>
           <div className="field-label" id="agent-runtime-label">{t("运行时")}</div>
           <ChoiceSelect
@@ -680,35 +685,6 @@ export function AgentFormModal({
             />
           )}
         </div>
-      </div>
-      {runtime === "codex" ? (
-        <div>
-          <div className="form-row-2">
-            <div>
-              <div className="field-label" id="agent-effort-label">{t("思考强度")}</div>
-              <ChoiceSelect
-                aria-labelledby="agent-effort-label"
-                value={activeEffort}
-                options={effortChoices.map((value) => ({ value, label: formatEffortLabel(value) }))}
-                onChange={setReasoningEffort}
-              />
-            </div>
-            <div>
-              <div className="field-label" id="agent-reviewer-label">{t("命令审批方式")}</div>
-              <ChoiceSelect
-                aria-labelledby="agent-reviewer-label"
-                value={approvalReviewer}
-                options={(["user", "auto_review"] as const).map((value) => ({
-                  value,
-                  label: t(approvalReviewerLabel[value]),
-                }))}
-                onChange={setApprovalReviewer}
-              />
-            </div>
-          </div>
-          <p className="settings-row-meta">{t("控制 Codex 执行命令时的审批方式；新建会话时沿用，单个会话可在对话里改。")}</p>
-        </div>
-      ) : (
         <div>
           <div className="field-label" id="agent-effort-label">{t("思考强度")}</div>
           <ChoiceSelect
@@ -718,8 +694,28 @@ export function AgentFormModal({
             onChange={setReasoningEffort}
           />
         </div>
-      )}
-      <div>
+        {runtime === "codex" ? (
+          <>
+            <div>
+              <div className="field-label" id="agent-reviewer-label">{t("命令审批方式")}</div>
+              <ChoiceSelect
+                aria-labelledby="agent-reviewer-label"
+                aria-describedby={`${fieldId}-reviewer-help`}
+                value={approvalReviewer}
+                options={(["user", "auto_review"] as const).map((value) => ({
+                  value,
+                  label: t(approvalReviewerLabel[value]),
+                }))}
+                onChange={setApprovalReviewer}
+              />
+            </div>
+            <p id={`${fieldId}-reviewer-help`} className="agent-form-help">
+              {t("新会话沿用此审批方式，每个会话可以单独修改。")}
+            </p>
+          </>
+        ) : null}
+      </div>
+      <div className="agent-form-permissions">
         <div className="field-label">{t("权限")}</div>
         <label className="skill-row">
           <span className="skill-row-text">
@@ -758,8 +754,9 @@ export function AgentFormModal({
         </div>
       ) : null}
       <div>
-        <div className="field-label">{t("系统提示词（可选）")}</div>
-        <textarea className="textarea" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} placeholder={t("你是一个…")} />
+        <label className="field-label" htmlFor={`${fieldId}-prompt`}>{t("系统提示词（可选）")}</label>
+        <textarea id={`${fieldId}-prompt`} className="textarea" value={systemPrompt}
+          onChange={(event) => setSystemPrompt(event.target.value)} placeholder={t("你是一个…")} />
       </div>
     </Modal>
   );
