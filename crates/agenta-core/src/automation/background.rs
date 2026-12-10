@@ -1,6 +1,6 @@
 //! Todo controls and history over the scheduler's durable queue.
 use super::{enqueue_on, Start};
-use crate::Store;
+use crate::{actions, Store};
 use agenta_protocol::{
     BackgroundRun, BackgroundRunStatus, BackgroundTrigger, SourceKind, Todo, TodoBackground,
 };
@@ -36,7 +36,12 @@ struct Run {
     payload: Value,
 }
 
-fn read_run(row: sqlx::sqlite::SqliteRow, todo: &Todo, paused: bool) -> Result<Run> {
+async fn read_run(
+    conn: &mut SqliteConnection,
+    row: sqlx::sqlite::SqliteRow,
+    todo: &Todo,
+    paused: bool,
+) -> Result<Run> {
     use BackgroundRunStatus as Status;
     use BackgroundTrigger as Trigger;
     let key: String = row.try_get("key")?;
@@ -88,7 +93,8 @@ fn read_run(row: sqlx::sqlite::SqliteRow, todo: &Todo, paused: bool) -> Result<R
                 && (!start.followup || start.prompt.is_some_and(|prompt| !prompt.trim().is_empty()))
                 && (!response
                     || (start.followup && start.session_id.is_some()))
-        });
+        })
+        && !actions::is_successful_completion_callback(conn, &key, &todo.id).await?;
     let reason = note.map(str::to_owned).or(row.try_get("error")?);
     let record = BackgroundRun {
         retry_of: key.strip_prefix("retry:").map(str::to_owned),
@@ -129,11 +135,11 @@ pub async fn inspect(store: &Store, todo_id: &str) -> Result<TodoBackground> {
         .bind(target(todo_id))
         .fetch_all(&mut *tx)
         .await?;
+    let mut runs = Vec::with_capacity(rows.len());
+    for row in rows {
+        runs.push(read_run(&mut tx, row, &todo, paused).await?.record);
+    }
     tx.commit().await?;
-    let runs = rows
-        .into_iter()
-        .map(|row| Ok(read_run(row, &todo, paused)?.record))
-        .collect::<Result<_>>()?;
     Ok(TodoBackground { paused, runs })
 }
 
@@ -155,7 +161,7 @@ pub async fn retry(store: &Store, todo_id: &str, key: &str) -> Result<Option<Tod
     let Run {
         record,
         mut payload,
-    } = read_run(row, &todo, false)?;
+    } = read_run(&mut tx, row, &todo, false).await?;
     ensure!(record.can_retry, "这条后台执行记录当前无法重试");
     let changed = release_failure_hold(&mut tx, &todo, &record, &mut payload).await?;
     if payload["followup"].as_bool() == Some(true) {

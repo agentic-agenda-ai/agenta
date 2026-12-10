@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import type { ChiefReview, PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
+import type { ChiefReview, ConversationArtifact, PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { isChiefReviewActive } from "../lib/todoLifecycle";
+import { ArtifactPreview, useOpenConversationFile } from "./ConversationArtifacts";
+import { Markdown } from "./Markdown";
 import { todoPullRequestUrl } from "./TodoPullRequests";
+import { Modal } from "./ui";
 
 function actionLabel(action: PendingAction): string {
   switch (action.action.kind) {
@@ -110,12 +113,16 @@ function ChiefReviewSummary({ review }: { review?: ChiefReview | null }) {
   );
 }
 
-function ReviewEvidence({ action, currentCriteria, onOpenLink }: {
+function ReviewEvidence({ action, session, currentCriteria, onOpenLink }: {
   action: PendingAction;
+  session?: Session;
   currentCriteria?: string;
   onOpenLink: (url: string) => void;
 }) {
   const { bootstrap } = useApp();
+  const [artifact, setArtifact] = useState<ConversationArtifact>();
+  const fileLink = useRef<HTMLButtonElement>(null);
+  const openFile = useOpenConversationFile(session, undefined, setArtifact);
   const snapshot = action.completionSnapshot;
   const workspaceName = snapshot?.workspaceId
     ? bootstrap?.workspaces.find((w) => w.id === snapshot.workspaceId)?.name ?? snapshot.workspaceId
@@ -136,7 +143,12 @@ function ReviewEvidence({ action, currentCriteria, onOpenLink }: {
           <dd>{currentCriteria.trim() || t("未填写完成标准")}</dd>
         </> : null}
         <dt>{t("交付说明")}</dt>
-        <dd>{action.detail}</dd>
+        <dd className="todo-review-markdown">
+          <Markdown text={action.detail} onOpenFile={openFile && ((path) => {
+            fileLink.current = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+            void openFile(path);
+          })} />
+        </dd>
         {evidence?.length || snapshot?.pullRequests.length ? <>
           <dt>{t("证据引用")}</dt>
           {evidence?.length ? <dd>{evidence.join(" · ")}</dd> : null}
@@ -152,6 +164,11 @@ function ReviewEvidence({ action, currentCriteria, onOpenLink }: {
           })}
         </> : null}
       </dl>
+      {artifact && session ? (
+        <Modal title={artifact.title} width={800} onClose={() => setArtifact(undefined)} returnFocus={fileLink}>
+          <ArtifactPreview artifact={artifact} sessionId={session.id} active />
+        </Modal>
+      ) : null}
     </>
   );
 }
@@ -352,7 +369,8 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
           <span className="settings-row-meta">{outcomeLabel(action)} · {action.resolvedAt
             ? dateTime(action.resolvedAt) : t("提交于 {0}", dateTime(action.createdAt))}</span>
         </div>
-        {action.action.kind === "todoComplete" ? <ReviewEvidence action={action} onOpenLink={onOpenLink} />
+        {action.action.kind === "todoComplete" ? <ReviewEvidence action={action} onOpenLink={onOpenLink}
+          session={sessions.find((entry) => entry.id === action.sessionId)} />
           : <p className="approval-detail">{action.detail}</p>}
         {action.result ? <p className="todo-action-result">{t(action.result)}</p> : null}
         {sourceLink(action)}
@@ -387,7 +405,8 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
               <span className="approval-kind">{actionLabel(action)}</span>
             </div>
             {review ? (
-              <ReviewEvidence action={action} currentCriteria={criteriaBlock ? todo.doneWhen : undefined} onOpenLink={onOpenLink} />
+              <ReviewEvidence action={action} currentCriteria={criteriaBlock ? todo.doneWhen : undefined}
+                onOpenLink={onOpenLink} session={sessions.find((entry) => entry.id === action.sessionId)} />
             ) : <p className="approval-detail">{action.detail}</p>}
             {action.action.kind === "larkReply" ? (
               <blockquote className="approval-payload">{action.action.text}</blockquote>

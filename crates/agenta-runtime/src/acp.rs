@@ -13,8 +13,8 @@ use crate::manager::{
 use crate::RuntimeEvents;
 use crate::{acp_skills, skill_catalog};
 use agenta_protocol::{
-    AcpOptionSelection, ApprovalKind, ApprovalOption, ApprovalRequest, ModelInfo, RuntimeKind,
-    SessionEvent, SessionEventKind, SessionStatus,
+    AcpOptionSelection, AntigravityPermissionMode, ApprovalKind, ApprovalOption, ApprovalRequest,
+    ModelInfo, RuntimeKind, SessionEvent, SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -1113,6 +1113,7 @@ struct AcpComposerState {
     config_options: Vec<Value>,
     legacy_model: Option<Value>,
     legacy_mode: Option<Value>,
+    last_reported_mode: Option<String>,
 }
 
 impl AcpComposerState {
@@ -1139,6 +1140,12 @@ impl AcpComposerState {
 
     fn model(&self) -> Option<&Value> {
         model_select(&self.config_options).or(self.legacy_model.as_ref())
+    }
+
+    fn mode(&self) -> Option<&Value> {
+        self.selectors()
+            .find(|(option, _)| option_category(option) == "mode")
+            .map(|(option, _)| option)
     }
 
     fn apply(&mut self, update: AcpComposerUpdate, runtime: RuntimeKind) -> Map<String, Value> {
@@ -1193,6 +1200,15 @@ impl AcpComposerState {
             }
         }
         if rebuild {
+            // A current_mode_update may report a mode without providing choices.
+            if let Some(mode) = self
+                .mode()
+                .and_then(|option| option["currentValue"].as_str())
+                .map(str::to_owned)
+                .or(current_mode)
+            {
+                self.last_reported_mode = Some(mode);
+            }
             let model = self.model();
             let choices = model
                 .into_iter()
@@ -1469,18 +1485,33 @@ impl AcpClient {
     ) {
         let mut data = self.composer.apply(update, runtime);
         if runtime == RuntimeKind::Antigravity {
-            let mode = self.composer.selectors()
-                .find(|(option, _)| option_category(option) == "mode")
-                .and_then(|(option, _)| option["currentValue"].as_str())
-                .map(str::to_owned);
-            if let Some(mode) = mode {
-                if mode != "default" {
-                    self.antigravity_full_access = false;
-                }
-                let value = json!(if self.antigravity_full_access { "full-access" } else { &mode });
-                if self.composer.data.get("permissionMode") != Some(&value) {
-                    self.composer.data.insert("permissionMode".into(), value.clone());
-                    data.insert("permissionMode".into(), value);
+            if self
+                .composer
+                .last_reported_mode
+                .as_deref()
+                .is_some_and(|mode| mode != "default")
+            {
+                self.antigravity_full_access = false;
+            }
+            let reported = self.composer.mode().and_then(|option| {
+                Some((option["id"].as_str()?, option["currentValue"].as_str()?))
+            });
+            if let Some((config_id, native_mode)) = reported {
+                let mode = json!(if self.antigravity_full_access {
+                    "full-access"
+                } else {
+                    native_mode
+                });
+                let config_id = json!(config_id);
+                if self.composer.data.get("permissionMode") != Some(&mode)
+                    || self.composer.data.get("permissionModeConfigId") != Some(&config_id)
+                {
+                    data.insert("permissionMode".into(), mode.clone());
+                    data.insert("permissionModeConfigId".into(), config_id.clone());
+                    self.composer.data.insert("permissionMode".into(), mode);
+                    self.composer
+                        .data
+                        .insert("permissionModeConfigId".into(), config_id);
                 }
             }
         }
@@ -1680,6 +1711,27 @@ impl AcpClient {
             self.handle_message(message, tx, ctx).await?;
         }
         Ok(())
+    }
+
+    async fn wait_for_startup_options(
+        &mut self,
+        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+        tx: &RuntimeEvents,
+        ctx: &RuntimeContext,
+        options_missing: impl Fn(&AcpComposerState) -> bool,
+    ) -> Result<()> {
+        self.drain_updates(msg_rx, tx, ctx).await?;
+        tokio::time::timeout(STARTUP_UPDATE_WAIT, async {
+            while options_missing(&self.composer) {
+                let Some(message) = msg_rx.recv().await else {
+                    break;
+                };
+                self.handle_message(message, tx, ctx).await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or(Ok(()))
     }
 
     fn ensure_configurable(&self) -> Result<()> {
@@ -2923,25 +2975,15 @@ async fn configure_session(
     tx: &RuntimeEvents,
     ctx: &RuntimeContext,
 ) -> Result<()> {
-    client.drain_updates(msg_rx, tx, ctx).await?;
-    let startup_updates = tokio::time::timeout(STARTUP_UPDATE_WAIT, async {
-        while (ctx.require_acp_model && client.composer.model().is_none())
-            || ctx
-                .acp_options
-                .iter()
-                .any(|selection| client.composer.selector(&selection.config_id).is_none())
-        {
-            let Some(message) = msg_rx.recv().await else {
-                break;
-            };
-            client.handle_message(message, tx, ctx).await?;
-        }
-        Ok::<(), anyhow::Error>(())
-    })
-    .await;
-    if let Ok(result) = startup_updates {
-        result?;
-    }
+    client
+        .wait_for_startup_options(msg_rx, tx, ctx, |composer| {
+            (ctx.require_acp_model && composer.model().is_none())
+                || ctx
+                    .acp_options
+                    .iter()
+                    .any(|selection| composer.selector(&selection.config_id).is_none())
+        })
+        .await?;
 
     // The model can change which effort and other values the provider offers.
     if ctx.require_acp_model {
@@ -3007,12 +3049,14 @@ async fn configure_session(
     }
     if ctx.require_acp_model || ctx.send_initial_prompt {
         client.drain_updates(msg_rx, tx, ctx).await?;
+    }
+    configure_initial_antigravity_mode(client, msg_rx, tx, ctx).await?;
+    if ctx.require_acp_model {
         anyhow::ensure!(
-            !ctx.require_acp_model
-                || client
-                    .composer
-                    .model()
-                    .is_some_and(|model| model["currentValue"] == ctx.agent.model),
+            client
+                .composer
+                .model()
+                .is_some_and(|model| model["currentValue"] == ctx.agent.model),
             "ACP 会话没有保留指定模型，未发送消息"
         );
     }
@@ -3025,6 +3069,110 @@ async fn configure_session(
             );
         }
     }
+    Ok(())
+}
+
+async fn configure_initial_antigravity_mode(
+    client: &mut AcpClient,
+    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+    tx: &RuntimeEvents,
+    ctx: &RuntimeContext,
+) -> Result<()> {
+    if ctx.agent.runtime != RuntimeKind::Antigravity || ctx.resume_session_id.is_some() {
+        return Ok(());
+    }
+    let Some(wanted) = ctx.initial_antigravity_permission_mode else {
+        return Ok(());
+    };
+    let permissions = &ctx.agent.permissions;
+    let allowed = match wanted {
+        AntigravityPermissionMode::Default => true,
+        AntigravityPermissionMode::AcceptEdits => permissions.can_write,
+        // Native Auto can approve multiple kinds of operations. Commands and
+        // other tools approved by Full access can also use the network.
+        AntigravityPermissionMode::Auto | AntigravityPermissionMode::FullAccess => {
+            permissions.can_write && permissions.can_run_commands && permissions.can_network
+        }
+    };
+    let wanted = wanted.as_str();
+    // Providers may publish the mode selector in a startup update, including
+    // after the model or effort has changed.
+    client
+        .wait_for_startup_options(msg_rx, tx, ctx, |composer| composer.mode().is_none())
+        .await?;
+    if ctx.acp_options.iter().any(|selection| {
+        client
+            .composer
+            .selector(&selection.config_id)
+            .is_some_and(|(option, _)| option_category(option) == "mode")
+    }) {
+        return Ok(());
+    }
+    let config_id = client
+        .composer
+        .mode()
+        .and_then(|option| option["id"].as_str())
+        .map(str::to_owned);
+    if let Some(config_id) = config_id.filter(|_| allowed) {
+        match client
+            .configure_option(msg_rx, &config_id, wanted, tx, ctx)
+            .await
+        {
+            Ok(_) => {
+                client.drain_updates(msg_rx, tx, ctx).await?;
+                if client.option_selected(&config_id, wanted) {
+                    return Ok(());
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, %wanted, "could not apply Agent's Antigravity permission mode");
+            }
+        }
+    }
+
+    if let Some(option) = client.composer.mode().filter(|option| {
+        wanted != "default"
+            && option["currentValue"] != "default"
+            && has_config_choice(option, "default")
+    }) {
+        let config_id = option["id"].as_str().unwrap_or_default().to_owned();
+        if let Err(error) = client
+            .configure_option(msg_rx, &config_id, "default", tx, ctx)
+            .await
+        {
+            tracing::warn!(%error, "could not select supervised Antigravity mode");
+        }
+    }
+    client.drain_updates(msg_rx, tx, ctx).await?;
+    let effective = if client.antigravity_full_access {
+        Some("full-access")
+    } else {
+        client.composer.last_reported_mode.as_deref()
+    };
+    let state = match effective {
+        Some("default") if wanted == "default" => return Ok(()),
+        Some("default") => "已使用受监督模式（default）",
+        Some("plan") => "当前模式为 plan",
+        Some(mode) => anyhow::bail!(
+            "Antigravity 无法应用 Agent 默认权限模式 {wanted}，当前模式为 {mode}，未发送消息"
+        ),
+        None => "运行时未报告当前模式",
+    };
+    let (reason, detail) = if allowed {
+        ("unavailable", "运行时未提供或未确认该模式")
+    } else {
+        ("restricted", "受 Agent 或小组权限限制")
+    };
+    let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
+    event.text = Some(format!(
+        "Antigravity 无法应用 Agent 默认权限模式 {wanted}（{detail}），{state}。"
+    ));
+    event.data = Some(json!({"antigravityPermissionFallback": {
+        "requestedMode": wanted,
+        "effectiveMode": effective,
+        "reason": reason,
+    }}));
+    emit(tx, event);
     Ok(())
 }
 
@@ -3686,6 +3834,7 @@ mod tests {
                 model: String::new(),
                 effort: Effort::Medium,
                 reasoning_effort: None,
+                antigravity_permission_mode: None,
                 approval_reviewer: Default::default(),
                 system_prompt: "Agent persona".into(),
                 skills: Vec::new(),
@@ -3707,6 +3856,7 @@ mod tests {
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
+            initial_antigravity_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: None,

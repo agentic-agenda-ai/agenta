@@ -1,7 +1,8 @@
 import { t } from "../lib/i18n";
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import type { AddGroupMemberParams, Agent, AgentPermissions, ApprovalReviewer, CreateAgentParams, Group, RuntimeKind } from "../protocol";
+import type { AddGroupMemberParams, Agent, AgentPermissions, AntigravityPermissionMode, ApprovalReviewer, CreateAgentParams, Group, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
+import { antigravityPermissionModes } from "../lib/antigravityPermissions";
 import { approvalReviewerLabel, effortBucket, formatEffortLabel, runtimeLabel } from "../lib/format";
 import { AddGroupIcon, GroupBadge, UnsetIcon } from "./choiceIcons";
 import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
@@ -221,6 +222,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const [savingPerm, setSavingPerm] = useState(false);
   const { bot, permissions, skillIsolation } = agent;
+  const antigravityMode = antigravityPermissionModes.find((mode) => mode.value === agent.antigravityPermissionMode);
   const memberships = (bootstrap?.memberships ?? []).filter((entry) => entry.agentId === agent.id);
   const canJoinGroup = bootstrap?.groups.some((group) => !memberships.some((entry) => entry.groupId === group.id));
   const botGroupName = bot?.groupId
@@ -268,6 +270,12 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
             <>
               <dt>{t("命令审批")}</dt>
               <dd>{t(approvalReviewerLabel[agent.approvalReviewer])}</dd>
+            </>
+          ) : null}
+          {agent.runtime === "antigravity" ? (
+            <>
+              <dt>{t("默认审批模式")}</dt>
+              <dd>{t(antigravityMode?.name ?? "需审批")}</dd>
             </>
           ) : null}
         </dl>
@@ -492,6 +500,9 @@ export function AgentFormModal({
   const [approvalReviewer, setApprovalReviewer] = useState<ApprovalReviewer>(
     agent?.approvalReviewer ?? "user",
   );
+  const [antigravityPermissionMode, setAntigravityPermissionMode] = useState<AntigravityPermissionMode | undefined>(
+    agent?.antigravityPermissionMode ?? undefined,
+  );
   const [systemPrompt, setSystemPrompt] = useState(agent?.systemPrompt ?? "");
   const [permissions, setPermissions] = useState<AgentPermissions>(
     agent?.permissions ?? { canWrite: true, canNetwork: true, canRunCommands: true, allowedMachines: ["local"] },
@@ -570,6 +581,7 @@ export function AgentFormModal({
         effort: effortBucket(activeEffort),
         reasoningEffort: activeEffort,
         approvalReviewer: runtime === "codex" ? approvalReviewer : ("user" as const),
+        antigravityPermissionMode: runtime === "antigravity" ? antigravityPermissionMode : undefined,
         systemPrompt: systemPrompt.trim(),
         permissions,
       };
@@ -719,6 +731,20 @@ export function AgentFormModal({
           />
         </div>
       )}
+      {runtime === "antigravity" ? (
+        <div>
+          <div className="field-label" id="antigravity-permission-label">{t("默认审批模式")}</div>
+          <ChoiceSelect
+            aria-labelledby="antigravity-permission-label"
+            value={antigravityPermissionMode ?? "default"}
+            options={antigravityPermissionModes.map(({ value, name, description }) => ({
+              value, label: t(name), detail: t(description),
+            }))}
+            onChange={setAntigravityPermissionMode}
+          />
+          <p className="settings-row-meta">{t("用于此 Agent 的新会话和 Todo 自动开工。所选模式不可用时优先使用「需审批」。")}</p>
+        </div>
+      ) : null}
       <div>
         <div className="field-label">{t("权限")}</div>
         <label className="skill-row">

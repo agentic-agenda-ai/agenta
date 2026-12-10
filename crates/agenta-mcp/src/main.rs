@@ -701,7 +701,7 @@ fn tools() -> Value {
         },
         {
             "name": "request_approval",
-            "description": "提交 Todo 验收、回复飞书或评论 GitHub PR。提交验收时，在 detail 中按完成标准写出实际结果、验证证据和限制。飞书群触发 Todo 只在工作结束后用 larkReply 提交最终结果，群策略可能直接授权投递。其他动作由用户批准。仍需等待外部结果时，安排跟进。",
+            "description": "提交 Todo 验收、回复飞书或评论 GitHub PR。提交验收时，用 Markdown 在 detail 中简述实际结果、关键验证证据和限制。长报告或交付文件放在本会话工作目录，并用相对路径链接，例如 [验收报告](reports/acceptance.md)，用户可在概览打开。飞书群触发 Todo 只在工作结束后用 larkReply 提交最终结果，群策略可能直接授权投递。其他动作由用户批准。仍需等待外部结果时，安排跟进。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -729,7 +729,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "agent": {"type": "string", "description": "成员的名字或 id"},
-                    "title": {"type": "string", "description": "一句话任务标题，会显示在 Todo 列表里"},
+                    "title": {"type": "string", "description": "一句话任务标题，显示在父 Todo 的委派列表里"},
                     "prompt": {"type": "string", "description": "给成员的完整说明：目标、边界、做到什么算完成"},
                     "workspace_id": {"type": "string", "description": "可选，指定工作区；默认沿用当前 Todo 的工作区"}
                 },

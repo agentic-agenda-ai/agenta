@@ -149,7 +149,7 @@ export function TodoDetail({
   onSessionProject?: (workspace: Workspace, sessionId: string) => void;
   messageTarget?: MessageTarget & { request: number };
   onForkedConversation?: (session: Session) => void;
-  onOpenTodo?: (todo: Todo) => void;
+  onOpenTodo?: (todo: Todo, sessionId?: string) => void;
   onOpenSharedCopy?: (spaceId: string, projectId: string, todoId: string) => void;
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
@@ -317,6 +317,7 @@ export function TodoDetail({
     !readOnly, readOnly ? undefined : onForkedConversation);
   const events = actions.visible;
   const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
+  const delegationParent = bootstrap?.todos.find((entry) => entry.id === todo.parentId);
   const assignee = bootstrap?.agents.find((entry) => entry.id === todo.assigneeAgentId);
   const lead = bootstrap?.agents.find((entry) => entry.id === group?.leadAgentId);
   const groupMemberIds = useMemo(() => {
@@ -1090,6 +1091,11 @@ export function TodoDetail({
           {todo.plannedStartAt ? <span className="todo-detail-fact">{t("计划开始")} {dateTime(todo.plannedStartAt)}</span> : null}
           {todo.dueAt ? <span className="todo-detail-fact todo-detail-due">{t("截止")} {dateTime(todo.dueAt)}</span> : null}
         </div>
+        {delegationParent && onOpenTodo ? (
+          <button type="button" className="ghost-button todo-parent-link" onClick={() => onOpenTodo(delegationParent)}>
+            {t("上级 Todo")} · {summarizeTodoTitle(delegationParent.title)}
+          </button>
+        ) : null}
         {prerequisites.length > 0 ? (
           <div className="todo-prerequisites">
             <span className="field-label">{t("前置 Todo")}</span>
@@ -1353,6 +1359,8 @@ export function TodoDetail({
         {tab === "overview" ? (
           <>
             {showAttentionBanner ? attentionBanner(activeSession, true) : null}
+            <TodoDelegations todo={todo} sessions={sessions} onOpenTodo={onOpenTodo}
+              onOpenConversation={(session) => selectConversation(session, false)} />
             <div className="card todo-overview-content">
               <section>
                 <h3>{t("描述")}</h3>
@@ -1419,7 +1427,6 @@ export function TodoDetail({
               </div>
             </div>
             <TodoPullRequests todo={todo} onOpenLink={openLink} />
-            <TodoDelegations todo={todo} onOpenTodo={onOpenTodo} />
             <footer className="todo-overview-footer">
               <div className="todo-overview-tools">
                 <button type="button" className="ghost-button" onClick={() => void copyHandoff()}>{t("复制交接摘要")}</button>

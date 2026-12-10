@@ -85,13 +85,19 @@ pub(crate) async fn record_locked(
                 }
                 if current {
                     if session.runtime == agenta_protocol::RuntimeKind::Antigravity {
-                        if let Some(mode) = event.data.as_ref()
-                            .and_then(|data| data.pointer("/composer/permissionMode"))
-                            .and_then(serde_json::Value::as_str)
-                        {
+                        let composer = event.data.as_ref().and_then(|data| data.get("composer"));
+                        if let Some(mode) = composer.and_then(|data| data["permissionMode"].as_str()) {
+                            let config_id = composer
+                                .and_then(|data| data["permissionModeConfigId"].as_str())
+                                .unwrap_or("mode");
                             let options = session.acp_options.get_or_insert_with(Vec::new);
-                            options.retain(|selection| selection.config_id != "mode");
-                            options.push(agenta_protocol::AcpOptionSelection { config_id: "mode".into(), value: mode.into() });
+                            options.retain(|selection| {
+                                selection.config_id != "mode" && selection.config_id != config_id
+                            });
+                            options.push(agenta_protocol::AcpOptionSelection {
+                                config_id: config_id.into(),
+                                value: mode.into(),
+                            });
                         }
                     }
                     if let Some(turn_id) = event.data.as_ref().and_then(|data| data.get("turnId")) {

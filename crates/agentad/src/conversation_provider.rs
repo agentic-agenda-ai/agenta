@@ -488,6 +488,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
+            initial_antigravity_permission_mode: None,
             codex_options: None,
             effort_override: None,
             permission_mode: None,

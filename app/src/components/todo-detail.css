@@ -312,9 +312,12 @@
   border: 0;
 }
 
-.todo-delegations .todo-action-source { justify-content: space-between; }
-.todo-delegations .delegation-status.done { text-decoration: none; }
-.todo-delegations .delegation-arrow { color: var(--muted); }
+.todo-parent-link {
+  margin-block-start: 5px;
+  max-width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
 
 .todo-pull-requests .pr-row {
   display: grid;

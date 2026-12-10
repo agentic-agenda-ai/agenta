@@ -390,6 +390,9 @@ pub struct Agent {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub approval_reviewer: ApprovalReviewer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub antigravity_permission_mode: Option<AntigravityPermissionMode>,
     pub system_prompt: String,
     pub skills: Vec<String>,
     // Older agents already had an enforced allowlist, including empty lists.
@@ -2197,6 +2200,27 @@ pub struct ConfigureAcpOptionParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
 #[ts(export)]
+pub enum AntigravityPermissionMode {
+    Default,
+    AcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+impl AntigravityPermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "accept-edits",
+            Self::Auto => "auto",
+            Self::FullAccess => "full-access",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
 pub enum CodexPermissionPreset {
     AskForApproval,
     AutoAcceptEdits,
@@ -2366,6 +2390,9 @@ pub struct CreateAgentParams {
     #[ts(optional = nullable)]
     pub reasoning_effort: Option<String>,
     pub approval_reviewer: Option<ApprovalReviewer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub antigravity_permission_mode: Option<AntigravityPermissionMode>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
     pub skill_isolation: Option<bool>,
@@ -2392,6 +2419,9 @@ pub struct UpdateAgentParams {
     #[ts(optional = nullable)]
     pub reasoning_effort: Option<String>,
     pub approval_reviewer: Option<ApprovalReviewer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub antigravity_permission_mode: Option<AntigravityPermissionMode>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
     pub skill_isolation: Option<bool>,

@@ -277,6 +277,26 @@ pub async fn get(store: &Store, id: &str) -> Result<Option<PendingAction>> {
     get_on(&mut conn, id).await
 }
 
+/// Older daemons queued a model receipt after successfully completing a Todo.
+pub async fn is_successful_completion_callback<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    key: &str,
+    todo_id: &str,
+) -> Result<bool> {
+    let Some(id) = key.trim_start_matches("retry:").strip_prefix("approval:") else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pending_actions
+         WHERE id=? AND todo_id=? AND status='approved'
+           AND json_extract(action,'$.kind')='todoComplete')",
+    )
+    .bind(id)
+    .bind(todo_id)
+    .fetch_one(executor)
+    .await?)
+}
+
 /// Keep review history with the Todo even when newer actions fill the feed.
 pub async fn list(store: &Store) -> Result<Vec<PendingAction>> {
     let rows = sqlx::query(
@@ -317,8 +337,8 @@ pub async fn list_for_todo(store: &Store, todo_id: &str) -> Result<Vec<PendingAc
     rows.iter().map(from_row).collect()
 }
 
-/// Claim a decision once. Todo acceptance also saves its local effects and
-/// its addressed outcome before committing the decision.
+/// Claim a decision once. Todo acceptance commits its local effects and its
+/// approval record together.
 pub async fn resolve(
     store: &Store,
     params: ResolveActionParams,
@@ -474,7 +494,7 @@ async fn resolve_todo_completion_on(
         .context("Todo 已删除")?;
 
     let approved = action.status == PendingActionStatus::Approved;
-    let (update, result, prompt) = if approved {
+    let (update, result, rejection_prompt) = if approved {
         ensure!(todo.status.is_open(), "Todo 已经完成或归档");
         let snapshot = action
             .completion_snapshot
@@ -495,12 +515,7 @@ async fn resolve_todo_completion_on(
             ),
             ..Default::default()
         };
-        let result = "Todo 已标记为完成".to_string();
-        let prompt = format!(
-            "你请求批准的动作「{}」已获批准并执行：{result}。这个 Todo 已结束，不需要再推进。",
-            action.title
-        );
-        (Some(update), result, prompt)
+        (Some(update), "Todo 已标记为完成".to_string(), None)
     } else {
         let feedback = feedback.map(str::trim);
         if let Some(feedback) = feedback {
@@ -526,18 +541,17 @@ async fn resolve_todo_completion_on(
 
         let result = "用户拒绝了此操作";
         let prompt = format!("你请求批准的动作「{}」被用户拒绝了。", action.title);
-        match feedback {
+        let (result, prompt) = match feedback {
             Some(feedback) => (
-                update,
                 format!("{result}。验收反馈：{feedback}"),
                 format!("{prompt}请根据用户的验收反馈修改，再请求验收。\n\n用户反馈：\n{feedback}"),
             ),
             None => (
-                update,
                 result.to_string(),
                 format!("{prompt}不要重复执行；如果仍有其他做法，说明取舍后再继续。"),
             ),
-        }
+        };
+        (update, result, Some(prompt))
     };
 
     let todo = if let Some(update) = update {
@@ -553,7 +567,7 @@ async fn resolve_todo_completion_on(
         Vec::new()
     };
     let action = finish_on(conn, &action.id, &result, false).await?;
-    if !action.session_id.is_empty() {
+    if let Some(prompt) = rejection_prompt.filter(|_| !action.session_id.is_empty()) {
         automation::enqueue_on(
             conn,
             &format!("approval:{}", action.id),

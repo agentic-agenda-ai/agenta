@@ -236,12 +236,14 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     let Some(todo) = state.store.get_todo(&request.todo_id).await? else {
         return finish(state, event, None, false).await;
     };
-    // The durable trigger key identifies approval outcomes independently of
-    // their address. Only an approval can call back after its Todo closes.
+    // The durable trigger key identifies user responses independently of their address.
     let approval_outcome = event.trigger_key().starts_with("approval:");
     let question_outcome = event.trigger_key().starts_with("question:");
     let user_response = approval_outcome || question_outcome;
     if !todo.status.is_open() && !user_response {
+        return finish(state, event, None, false).await;
+    }
+    if actions::is_successful_completion_callback(state.store.pool(), &event.key, &todo.id).await? {
         return finish(state, event, None, false).await;
     }
     if let Some(reason) = agenta_core::service::todo_dependency_block(&state.store, &todo)

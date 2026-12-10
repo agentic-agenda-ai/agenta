@@ -11,13 +11,12 @@ import { t } from "../lib/i18n";
 import { useApp } from "../state";
 import { ComposeIcon, EmptyState, Modal } from "./ui";
 import { SearchField } from "./SearchField";
+import { SpaceCollaboration, spaceRunStages as runStages, spaceTodoStages as stages } from "./SpaceCollaboration";
 import { ConnectSpaceAgentButton, SpaceLocalRun } from "./SpaceLocalAgent";
 import type { WorkerResultDraft } from "./SpaceWorkerSettings";
 import "./spaces.css";
 
-const stages = { open: "待开始", in_progress: "进行中", in_review: "待验收", done: "已完成" } as const;
 const followupStages = { scheduled: "已安排", waiting: "等待执行", dispatched: "已派工", cancelled: "已取消", failed: "执行失败" } as const;
-const runStages = { queued: "排队中", running: "运行中", in_review: "待验收", failed: "执行失败" } as const;
 
 type Mutation = (method: string, params: object, onSuccess?: () => void) => void;
 
@@ -195,6 +194,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   const focusProject = useRef(false);
   const detailPanel = useRef<HTMLElement>(null);
   const focusTodo = useRef(false);
+  const focusRun = useRef<string>(undefined);
   const projectForm = useRef<HTMLFieldSetElement>(null);
   const creationForm = useRef<HTMLFormElement>(null);
   const [localProjectId, setLocalProjectId] = useState<string>();
@@ -221,7 +221,8 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   const draftInProject = draftTodo && (!project || (projectOf(draftTodo) ?? defaultProjectId) === project.id);
   const selectedTodoId = activeProjectId && !onSelectProject
     ? localBookmarks.current.get(activeProjectId) ?? todoId : todoId;
-  const todo = (draftInProject ? draftTodo : undefined) ?? projectTodos.find((item) => item.id === selectedTodoId);
+  const selectedTodo = projectTodos.find((item) => item.id === selectedTodoId);
+  const todo = (draftInProject ? draftTodo : undefined) ?? selectedTodo;
   const parent = todo ? projectTodos.find((item) => item.id === parentOf(todo)) : undefined;
   const children = todo ? projectTodos.filter((item) => parentOf(item) === todo.id) : [];
   const creationParent = projectTodos.find((item) => item.id === parentId);
@@ -260,16 +261,22 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     }
   }
 
-  function openRelatedTodo(id: string) {
+  function openRelatedTodo(id: string, runId?: string) {
     if (!discardCurrentDraft()) return;
     if (staleDraft) void run(() => read(true));
     focusTodo.current = true;
+    focusRun.current = runId;
     selectTodo(id);
     if (!visibleTodos.some((entry) => entry.id === id)) {
       setStage("");
       setSearch("");
     }
     setCreating(false);
+  }
+
+  function openExecutionRecord(todoId: string, runId: string) {
+    if (todoId === todo?.id) document.getElementById(`space-run-${runId}`)?.focus();
+    else openRelatedTodo(todoId, runId);
   }
 
   function startCreating(parentId?: string) {
@@ -318,7 +325,9 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     if (panel) panel.scrollTop = 0;
     if (!focusTodo.current || !todo?.id || creating) return;
     focusTodo.current = false;
-    panel?.querySelector<HTMLElement>(".space-todo-heading h2")?.focus();
+    const record = focusRun.current ? document.getElementById(`space-run-${focusRun.current}`) : undefined;
+    focusRun.current = undefined;
+    (record ?? panel?.querySelector<HTMLElement>(".space-todo-heading h2"))?.focus();
   }, [todo?.id, creating]);
 
   const clearDraftOnLeave = useEffectEvent(() => onDraftChange(false));
@@ -606,25 +615,16 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                   archived={archived} running={running} disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
                   onDiscard={() => { if (discardCurrentDraft()) setEditorReset((current) => current + 1); }}
                   onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate}>
-                  {project ? (
-                    <section className="space-fields space-todo-links" aria-label={t("关联 Todo")}>
-                      <div className="space-actions">
+                  <div className="space-todo-links">
+                    <SpaceCollaboration space={space} todo={selectedTodo ?? todo} children={project ? children : []}
+                      onOpenTodo={busy ? undefined : openRelatedTodo} onOpenRun={busy ? undefined : openExecutionRecord}
+                      tools={project && (parent || !archived) ? <div className="space-actions">
                         {parent ? <button className="ghost-button" disabled={busy} type="button"
                           onClick={() => openRelatedTodo(parent.id)}>{t("上级 Todo")} · {parent.title}</button> : null}
                         {!archived ? <button className="ghost-button" disabled={locked || needsRefresh || staleDraft} type="button"
                           onClick={() => startCreating(todo.id)}>{t("新建子 Todo")}</button> : null}
-                      </div>
-                      {children.length ? (
-                        <ul aria-label={t("子 Todo")}>
-                          {children.map((child) => <li key={child.id}>
-                            <button className="ghost-button" disabled={busy} type="button"
-                              onClick={() => openRelatedTodo(child.id)}>{child.title}</button>
-                            <span className="settings-row-meta">{t(stages[child.status])}</span>
-                          </li>)}
-                        </ul>
-                      ) : null}
-                    </section>
-                  ) : null}
+                      </div> : undefined} />
+                  </div>
                 </SpaceTodoDetail>
                 {project && "followups" in space && Array.isArray(space.followups) ? (
                   <SpaceTodoFollowups key={todo.id} todo={todo} entries={space.followups}
@@ -634,7 +634,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                   <section className="space-fields" aria-label={t("执行记录")}>
                     <h3>{t("执行记录")}</h3>
                     {runs.map((run) => (
-                      <div key={run.id} id={`space-run-${run.id}`} className="space-group">
+                      <div key={run.id} id={`space-run-${run.id}`} className="space-group" tabIndex={-1}>
                         <SpaceRow title={space.agents.find((agent) => agent.id === run.agentId)?.name ?? t("Agent")}
                           meta={[
                             t(run.awaitingStart && run.status === "running" ? "待接单" : runStages[run.status]),

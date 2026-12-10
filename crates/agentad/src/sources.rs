@@ -789,6 +789,7 @@ mod tests {
             effort: Effort::Low,
             reasoning_effort: None,
             approval_reviewer: Default::default(),
+            antigravity_permission_mode: None,
             system_prompt: String::new(),
             skills: Vec::new(),
             skill_isolation: false,

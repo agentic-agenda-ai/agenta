@@ -177,7 +177,7 @@ fn comment_review() -> ApprovalAction {
 }
 
 #[tokio::test]
-async fn todo_acceptance_rolls_back_if_its_outcome_cannot_be_queued() {
+async fn todo_acceptance_persists_its_outcome_without_queueing_a_turn() {
     use agenta_core::{actions, automation};
 
     let state = fixture().await;
@@ -195,7 +195,8 @@ async fn todo_acceptance_rolls_back_if_its_outcome_cannot_be_queued() {
     };
 
     sqlx::query(
-        "CREATE TRIGGER fail_outcome BEFORE INSERT ON event_queue
+        "CREATE TRIGGER fail_outcome BEFORE UPDATE OF result ON pending_actions
+         WHEN NEW.status='approved'
          BEGIN SELECT RAISE(ABORT, 'acceptance outcome write failed'); END",
     )
     .execute(state.store.pool())
@@ -229,6 +230,8 @@ async fn todo_acceptance_rolls_back_if_its_outcome_cannot_be_queued() {
     let approved = approve().await.unwrap();
     assert_eq!(approved["status"], "approved");
     assert_eq!(approved["result"], "Todo 已标记为完成");
+    assert!(approved["resolvedAt"].is_string());
+    assert_eq!(approved["completionSnapshot"], json!(review.completion_snapshot));
     let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
     assert_eq!(saved.status, TodoStatus::Done);
     assert_eq!(saved.progress, 100);
@@ -242,6 +245,32 @@ async fn todo_acceptance_rolls_back_if_its_outcome_cannot_be_queued() {
     assert_eq!(expired.status, PendingActionStatus::Failed);
     assert!(expired.result.unwrap().contains("已失效"));
 
+    let history = dispatch(
+        &state,
+        "approval.listForTodo",
+        Some(json!({"todoId": todo.id})),
+    )
+    .await
+    .unwrap();
+    assert!(history.as_array().unwrap().contains(&approved));
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ServerEvent::TodoUpserted { todo } if todo.id == saved.id && todo.status == TodoStatus::Done
+    ));
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ServerEvent::PendingActionUpserted { action }
+            if action.id == other.id && action.status == PendingActionStatus::Failed
+    ));
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ServerEvent::PendingActionUpserted { action } if json!(action) == approved
+    ));
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ServerEvent::BackgroundChanged { todo_id } if todo_id == todo.id
+    ));
+
     let repeated = dispatch(
         &state,
         "approval.resolve",
@@ -251,22 +280,11 @@ async fn todo_acceptance_rolls_back_if_its_outcome_cannot_be_queued() {
     .unwrap_err();
     assert_eq!(repeated.code, -32009);
     assert!(repeated.message.contains("已经处理"));
-    let outcome = automation::claim(&state.store, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(outcome.key, format!("approval:{}", review.id));
-    assert_eq!(outcome.target, format!("todo:{}", todo.id));
-    assert_eq!(outcome.payload["sessionId"], session.id);
-    assert!(outcome.payload["prompt"]
-        .as_str()
-        .unwrap()
-        .contains("已获批准并执行"));
     let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_queue")
         .fetch_one(state.store.pool())
         .await
         .unwrap();
-    assert_eq!(queued, 1);
+    assert_eq!(queued, 0);
     cleanup(state).await;
 }
 

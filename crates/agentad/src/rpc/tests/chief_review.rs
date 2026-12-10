@@ -378,8 +378,7 @@ async fn user_manual_override_and_criteria_drift_are_handled_safely() {
         TodoStatus::Done
     );
     assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
-    // Clear approval callback event queued by approval.resolve.
-    let _ = scheduler::deliver_next_for_test(&state).await.unwrap();
+    assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
     assert_eq!(
         state
             .store

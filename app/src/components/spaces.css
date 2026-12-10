@@ -126,7 +126,3 @@
 .space-followups { border-top: 1px solid var(--border); padding: 10px 0; }
 .space-followups summary { cursor: pointer; font-weight: 600; }
 .space-followups > .space-fields { padding-top: 10px; }
-
-.space-todo-links ul { margin: 0; padding: 0; list-style: none; }
-.space-todo-links li { display: flex; align-items: center; gap: 8px; }
-.space-todo-links .space-actions:empty { display: none; }

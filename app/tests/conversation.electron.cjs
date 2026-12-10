@@ -23,8 +23,13 @@ function installFixture() {
       { id: "member", name: "Team agent", runtime: "codex", model: "fixture-model", effort: "medium" },
       { id: "outsider", name: "Outside agent", runtime: "fake", model: "fake-smart", effort: "medium" },
       { id: "secondary", name: "Second agent", runtime: "codex", model: "fixture-alt", effort: "low" },
+      { id: "antigravity-agent", name: "Antigravity developer", runtime: "antigravity", model: "gemini-4-neon", effort: "high",
+        permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] } },
     ],
-    groups: [{ id: "team", leadAgentId: "member", allowedWorkspaceIds: ["repo"] }],
+    groups: [
+      { id: "team", leadAgentId: "member", allowedWorkspaceIds: ["repo"] },
+      { id: "antigravity-team", leadAgentId: "antigravity-agent", allowedWorkspaceIds: ["repo"] },
+    ],
     memberships: [{ groupId: "team", agentId: "secondary" }], workspaces: [workspace], inbox: [], routines: [], memories: [],
     runtimes: [{
       kind: "codex", name: "Codex", available: true, adapterReady: true, loggedIn: true, capabilities: { images: true },
@@ -217,6 +222,13 @@ function installFixture() {
         case "session.fork": return respond({ ...project, id: "child" });
         case "session.rewind": return respond({ session: project, text: "Restored earlier prompt", attachments: [] });
         case "session.create": return respond({ ...project, id: "created", todoId: null });
+        case "agent.update": {
+          const { agentId, ...changes } = params;
+          const agent = snapshot.agents.find((entry) => entry.id === agentId);
+          Object.assign(agent, changes);
+          this.onmessage?.({ data: JSON.stringify({ type: "agentUpserted", agent }) });
+          return respond(agent);
+        }
         default: return emit({ error: { message: "Unexpected fixture RPC: " + method } });
       }
     }
@@ -1290,6 +1302,33 @@ async function run() {
     await click(openedTabs, "Other transcript");
     await value(sessionDraft, "second session draft");
     log("CONV-MULTI");
+
+    await click("nav button", "antigravity-agent");
+    await shows(".modal", "默认审批模式");
+    await page(() => {
+      const select = document.querySelector('select[aria-labelledby="antigravity-permission-label"]');
+      select.value = "full-access";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click(".modal-foot button", "保存");
+    await shows('.composer-footer-permission[data-mode="full-access"]', "完全访问");
+    assert.equal((await lastCall("agent.update")).antigravityPermissionMode, "full-access");
+    const createWithMode = async (prompt) => {
+      const before = await count("session.create");
+      await fill(field, prompt);
+      await click(".composer-send-actions .send-button");
+      await until((n) => window.fixture.calls.filter((c) => c.method === "session.create").length > n, before);
+      const created = await lastCall("session.create");
+      assert.equal(created.agentId, "antigravity-agent");
+      await until(() => !document.querySelector(".composer-shell--standalone > .todo-conversation-status")?.innerText.includes("发送中"));
+      return created.acpOptions?.find((option) => option.configId === "mode")?.value;
+    };
+    assert.equal(await createWithMode("Use the saved Agent default"), undefined);
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
+    await shows('.composer-footer-permission[data-mode="accept-edits"]', "自动接受编辑");
+    assert.equal(await createWithMode("Override the mode once"), "accept-edits");
+    log("COMPOSER-ANTIGRAVITY-AGENT-DEFAULT");
   } finally {
     win.destroy();
   }

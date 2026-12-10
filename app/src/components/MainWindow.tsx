@@ -137,6 +137,10 @@ function listKey(view: View, scope: TodoShortcut | null) {
   return scope ? `${view}:${scope.kind}:${scope.id}` : view;
 }
 
+function todoListAnchor(todo: Todo, todosById: ReadonlyMap<string, Todo>): Todo {
+  return (todo.parentId ? todosById.get(todo.parentId) : undefined) ?? todo;
+}
+
 function sessionTitle(session: Session) {
   return session.title.trim() || t("未命名会话");
 }
@@ -416,8 +420,10 @@ export function MainWindow() {
   }, [view, activeSpace, activeSpaceId, spaceId, spaceProjectId, selectedScope, filters, search, selectedTodoId, selectedSessionId, selectedLinkedSessionId,
     selectedApprovalId, workspaceTab, sessionMode, showNarrowDetail, conversationSelection]);
 
+  const todosById = useMemo(() => new Map(bootstrap?.todos.map((todo) => [todo.id, todo])), [bootstrap?.todos]);
   const {
     allTodos,
+    mainTodos,
     archivedTodos,
     needsMeTodos,
     nextSteps,
@@ -435,9 +441,11 @@ export function MainWindow() {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const pendingByTodo = pendingApprovalsByTodo(activeSessions);
     const standaloneApprovals = activeSessions.filter((session) => !session.todoId && session.pendingApproval);
-    const storedTodos = bootstrap?.todos ?? [];
+    const storedTodos = [...todosById.values()];
     const allTodos = storedTodos.filter((todo) => todo.status !== "archived");
-    const archivedTodos = storedTodos.filter((todo) => todo.status === "archived");
+    const mainTodos = allTodos.filter((todo) => todoListAnchor(todo, todosById) === todo);
+    const archivedTodos = storedTodos.filter((todo) =>
+      todo.status === "archived" && todoListAnchor(todo, todosById) === todo);
     const nextSteps = todoNextSteps(allTodos, activeSessions, pendingByTodo,
       bootstrap?.pendingActions ?? [], bootstrap?.routines ?? [],
       (session) => conversationRunningLabel(session, eventsBySession[session.id], connection === "online"));
@@ -453,21 +461,24 @@ export function MainWindow() {
     const inboxCount = (bootstrap?.inbox ?? []).filter((item) => inboxSection(item) === "pending").length;
     const runningByProject = new Map<string, number>();
     const runningByGroup = new Map<string, number>();
-    let runningTodoCount = 0;
+    const runningTodoIds = new Set<string>();
     for (const todo of allTodos) {
       if (nextSteps.get(todo.id)?.kind !== "running") continue;
-      runningTodoCount += 1;
-      const project = projects && todoProject(todo, projects);
+      const anchor = todoListAnchor(todo, todosById);
+      if (anchor.status === "archived" || runningTodoIds.has(anchor.id)) continue;
+      runningTodoIds.add(anchor.id);
+      const project = projects && todoProject(anchor, projects);
       if (project) {
         runningByProject.set(project.id, (runningByProject.get(project.id) ?? 0) + 1);
       }
-      if (todo.groupId) {
-        runningByGroup.set(todo.groupId, (runningByGroup.get(todo.groupId) ?? 0) + 1);
+      if (anchor.groupId) {
+        runningByGroup.set(anchor.groupId, (runningByGroup.get(anchor.groupId) ?? 0) + 1);
       }
     }
     const runningStandaloneCount = activeSessions.filter((session) => !session.todoId && isRunning(session)).length;
     return {
       allTodos,
+      mainTodos,
       archivedTodos,
       needsMeTodos,
       nextSteps,
@@ -475,12 +486,12 @@ export function MainWindow() {
       activeSessions,
       standaloneApprovals,
       inboxCount,
-      runningTodoCount,
+      runningTodoCount: runningTodoIds.size,
       runningStandaloneCount,
       runningByProject,
       runningByGroup,
     };
-  }, [bootstrap, eventsBySession, connection, projects]);
+  }, [bootstrap, eventsBySession, connection, projects, todosById]);
   const workspaceShortcutId = selectedScope?.kind === "workspace" ? selectedScope.id : undefined;
   const workspaceScope = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceShortcutId);
   const workspaceScopeId = workspaceShortcutId === temporaryWorkspaceId ? temporaryWorkspaceId : workspaceScope?.id;
@@ -526,13 +537,13 @@ export function MainWindow() {
   const archiveView = view === "archive";
   const todoScopeView = view === "all" || view === "needs_me" || agendaView || archiveView;
   const todoView = todoScopeView && !conversationView;
-  const todayBuckets = useMemo(() => todayTodos(allTodos, bootstrap?.routines ?? [], agendaNow),
-    [allTodos, bootstrap?.routines, agendaNow]);
-  const agendaBuckets = useMemo(() => upcomingView ? upcomingTodos(allTodos, bootstrap?.routines ?? [], agendaNow) : todayBuckets,
-    [upcomingView, allTodos, bootstrap?.routines, agendaNow, todayBuckets]);
+  const todayBuckets = useMemo(() => todayTodos(mainTodos, bootstrap?.routines ?? [], agendaNow),
+    [mainTodos, bootstrap?.routines, agendaNow]);
+  const agendaBuckets = useMemo(() => upcomingView ? upcomingTodos(mainTodos, bootstrap?.routines ?? [], agendaNow) : todayBuckets,
+    [upcomingView, mainTodos, bootstrap?.routines, agendaNow, todayBuckets]);
   const candidates = view === "needs_me" ? needsMeTodos : archiveView ? archivedTodos
-    : agendaView ? allTodos.filter((todo) => agendaBuckets.has(todo.id))
-    : projectScope?.archived ? [...allTodos, ...archivedTodos] : allTodos;
+    : agendaView ? mainTodos.filter((todo) => agendaBuckets.has(todo.id))
+    : projectScope?.archived ? [...mainTodos, ...archivedTodos] : mainTodos;
   const scopedCandidates = candidates.filter((todo) => matchesScope(todo, scope));
   const todos = todoView ? sortTodos(filterTodos(scopedCandidates, scopedFilters, search, agendaNow),
     archiveView ? "recent" : agendaView || view === "needs_me" ? "priority" : sort, view === "needs_me") : [];
@@ -555,9 +566,15 @@ export function MainWindow() {
     ? allTodos.find((todo) => todo.id === selectedTodoId && matchesScope(todo, scope) && activeSessions.some((session) =>
       session.id === selectedSessionId && session.todoId === todo.id))
     : undefined;
-  const selectedTodo = todos.find((todo) => todo.id === selectedTodoId) ?? retainedTodo ??
+  const selectedRecord = selectedTodoId ? todosById.get(selectedTodoId) : undefined;
+  const selectedRow = todos.find((todo) => todo.id === selectedTodoId);
+  const selectedParentRow = selectedRecord?.parentId
+    ? todos.find((todo) => todo.id === selectedRecord.parentId)
+    : undefined;
+  const selectedTodo = selectedRow ?? (selectedParentRow ? selectedRecord : undefined) ?? retainedTodo ??
     (previousAgendaTodo ? filterTodos([previousAgendaTodo], scopedFilters, search, agendaNow)[0] : undefined) ??
     remoteConversationTodo;
+  const selectedRowId = selectedApproval ? null : (selectedRow ?? selectedParentRow)?.id ?? null;
   useEffect(() => {
     try {
       localStorage.setItem(pinStorageKey, JSON.stringify(pins));
@@ -833,7 +850,7 @@ export function MainWindow() {
     if (!result || result.bookmarked) return;
     const includeArchived = shortcut.kind === "project" && projects?.some((project) =>
       project.id === shortcut.id && project.archived);
-    const scopedTodos = (includeArchived ? [...allTodos, ...archivedTodos] : allTodos)
+    const scopedTodos = (includeArchived ? [...mainTodos, ...archivedTodos] : mainTodos)
       .filter((todo) => matchesScope(todo, shortcut));
     setSelectedTodoId((current) => {
       if (scopedTodos.some((todo) => todo.id === current)) return current;
@@ -928,9 +945,13 @@ export function MainWindow() {
     });
   }
 
-  function selectTodo(todo: Todo) {
+  function selectTodo(todo: Todo, sessionId?: string) {
     setRetainedApprovalTodo(null);
     setSelectedApprovalId(null);
+    if (sessionId) {
+      focusTodo(todo.id, sessionId);
+      return;
+    }
     setShowNarrowDetail(true);
     if (selectedTodoId === todo.id) {
       setConversationRequest((current) => current + 1);
@@ -948,16 +969,18 @@ export function MainWindow() {
   }
 
   function openTodoLocation(todoId: string, sessionId: string | null, todo?: Todo) {
-    const destination = todoDestination(todo);
-    if (!navigate(todo?.status === "archived" ? "archive" : "all")) return false;
-    if (todo?.status !== "archived") setSelectedScope(destination);
+    const anchor = todo && todoListAnchor(todo, todosById);
+    if (!navigate(anchor?.status === "archived" ? "archive" : "all")) return false;
+    if (anchor?.status !== "archived") setSelectedScope(todoDestination(anchor));
     focusTodo(todoId, sessionId);
     return true;
   }
 
   function openTodoFromConversation(todo: Todo, sessionId: string) {
-    const nextScope = todoDestination(todo) ?? (workspaceScopeId && matchesScope(todo, scope) ? scope : null);
-    if (!navigate("all")) return;
+    const anchor = todoListAnchor(todo, todosById);
+    const nextScope = anchor.status === "archived" ? null
+      : todoDestination(anchor) ?? (workspaceScopeId && matchesScope(anchor, scope) ? scope : null);
+    if (!navigate(anchor.status === "archived" ? "archive" : "all")) return;
     setSelectedScope(nextScope);
     setConversationSelection({ sessionId, scopeId: nextScope?.id, standalone: false });
     setSelectedLinkedSessionId(sessionId);
@@ -1167,12 +1190,12 @@ export function MainWindow() {
     }
   }
 
-  function openLinkedTodo(todo: Todo) {
+  function openLinkedTodo(todo: Todo, sessionId?: string) {
     const matchesArchive = archiveView === (todo.status === "archived");
-    if (matchesArchive && todos.some((entry) => entry.id === todo.id) && !conversationView) {
-      selectTodo(todo);
+    if (todos.some((entry) => entry.id === todo.parentId || (matchesArchive && entry.id === todo.id))) {
+      selectTodo(todo, sessionId);
     } else {
-      openTodoLocation(todo.id, null, todo);
+      openTodoLocation(todo.id, sessionId ?? null, todo);
     }
   }
 
@@ -1205,12 +1228,12 @@ export function MainWindow() {
   const todoListProps = {
     bootstrap, nextSteps, needsMeView: view === "needs_me", archiveView,
     agendaBuckets: agendaView ? agendaBuckets : undefined, upcomingView, empty,
-    selectedTodoId: selectedApproval ? null : selectedTodoId, onSelect: selectTodo,
+    selectedTodoId: selectedRowId, onSelect: selectTodo,
   };
   const todoRows = layout === "list" || view !== "all" ? (
     <TodoList {...todoListProps} todos={todos} />
   ) : (
-    <TodoBoard todos={todos} layout={layout} nextSteps={nextSteps} closureBlocks={closureBlocks} selectedTodoId={selectedTodoId}
+    <TodoBoard todos={todos} layout={layout} nextSteps={nextSteps} closureBlocks={closureBlocks} selectedTodoId={selectedRowId}
       empty={empty} onSelect={selectTodo} />
   );
   const listTitle = conversationView ? conversationTitle : todoTitle;

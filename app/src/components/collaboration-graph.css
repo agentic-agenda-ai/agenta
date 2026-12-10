@@ -1,0 +1,190 @@
+.collaboration-graph {
+  min-width: 0;
+}
+
+.collaboration-graph-heading,
+.collaboration-person,
+.collaboration-task-heading,
+.collaboration-activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.collaboration-graph > .collaboration-graph-heading {
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.collaboration-graph > .collaboration-graph-heading h3 {
+  margin: 0;
+  margin-inline-end: auto;
+}
+
+.collaboration-participant {
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.collaboration-graph > .collaboration-participant {
+  border-inline-start: 3px solid var(--accent);
+}
+
+.collaboration-person > strong {
+  overflow-wrap: anywhere;
+  font-size: 0.88rem;
+}
+
+.collaboration-person .avatar {
+  width: 22px;
+  height: 22px;
+  font-size: 0.75rem;
+}
+
+.collaboration-person > span:last-child,
+.collaboration-meta,
+.collaboration-summary {
+  color: var(--muted);
+  font-size: 0.81rem;
+}
+
+:is(.collaboration-branches, .collaboration-tasks, .collaboration-activities) {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.collaboration-branches {
+  --branch-indent: 22px;
+  --branch-gap: 7px;
+  --branch-line: color-mix(in srgb, var(--muted) 55%, var(--border));
+  gap: var(--branch-gap);
+  padding-block-start: var(--branch-gap);
+  padding-inline-start: var(--branch-indent);
+}
+
+.collaboration-branches > li {
+  position: relative;
+  min-width: 0;
+}
+
+.collaboration-branches > li::before,
+.collaboration-branches > li:not(:last-child)::after {
+  position: absolute;
+  inset-inline-start: calc(-1 * var(--branch-indent) + 9px);
+  border-inline-start: 1px solid var(--branch-line);
+  content: "";
+  pointer-events: none;
+}
+
+.collaboration-branches > li::before {
+  inset-block-start: calc(-1 * var(--branch-gap));
+  inline-size: calc(var(--branch-indent) - 9px);
+  block-size: calc(20px + var(--branch-gap));
+  border-block-end: 1px solid var(--branch-line);
+  border-end-start-radius: 4px;
+}
+
+.collaboration-branches > li:not(:last-child)::after {
+  inset-block: 20px 0;
+}
+
+.collaboration-tasks {
+  gap: 7px;
+  margin-block-start: 7px;
+}
+
+.collaboration-task {
+  min-width: 0;
+  padding-block-start: 7px;
+  border-block-start: 1px solid var(--border);
+}
+
+.collaboration-task-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.collaboration-task[aria-current="true"] .collaboration-task-title {
+  color: var(--text-accent);
+}
+
+button.collaboration-task-title,
+button.collaboration-activity {
+  border: 0;
+  background: transparent;
+  text-align: start;
+  cursor: pointer;
+}
+
+button.collaboration-task-title:hover {
+  color: var(--text-accent);
+  text-decoration: underline;
+}
+
+button.collaboration-task-title { padding: 0; }
+
+.collaboration-status {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.79rem;
+}
+
+.collaboration-status[data-tone="running"] { color: var(--text-accent); }
+.collaboration-status[data-tone="running"]::before {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 0.1em;
+  content: "";
+}
+
+.collaboration-status[data-tone="waiting"] { color: var(--text-warning); }
+.collaboration-status[data-tone="completed"] { color: var(--text-success); }
+.collaboration-status[data-tone="failed"] { color: var(--text-danger); }
+
+.collaboration-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin: 3px 0 0;
+}
+
+.collaboration-activities {
+  gap: 3px;
+  margin-block-start: 4px;
+}
+
+.collaboration-activity {
+  width: 100%;
+  padding: 3px 6px;
+  border-radius: 5px;
+  color: var(--text-soft);
+  font-size: 0.82rem;
+}
+
+button.collaboration-activity:hover { background: var(--panel-3); }
+
+.collaboration-activity-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.collaboration-open-arrow { color: var(--text-accent); }
