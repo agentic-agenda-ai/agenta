@@ -21,6 +21,8 @@ const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const TEXT_SAMPLE_BYTES: u64 = 8 * 1024;
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
+const OUTSIDE_WORKSPACE_MESSAGE: &str =
+    "链接指向会话目录外的文件。请让 Agent 把文件保存到当前会话目录，再发送链接。";
 
 pub(crate) async fn list(
     state: &AppState,
@@ -56,14 +58,29 @@ pub(crate) async fn resolve_file(
 ) -> Result<ConversationArtifact, RpcError> {
     let session = load_session(state, &params.session_id).await?;
     let home = state.home.clone();
-    let artifact = tokio::task::spawn_blocking(move || {
+    let requested = link_path(&params.path).ok_or_else(|| not_found("文件不可用"))?;
+    tokio::task::spawn_blocking(move || {
         let workspace = workspace_root(&session);
         let native = native_root(&home, &session);
-        resolve_link(workspace.as_deref(), native.as_deref(), &params.path)
+        resolve_link(workspace.as_deref(), native.as_deref(), &requested).ok_or_else(|| {
+            // Failed absolute links get the same guidance whether the external file exists or not.
+            let within_scope = [
+                session.worktree_path.as_deref().map(Path::new),
+                workspace.as_deref(),
+                native.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|root| requested.starts_with(root));
+            not_found(if requested.is_absolute() && !within_scope {
+                OUTSIDE_WORKSPACE_MESSAGE
+            } else {
+                "文件不可用"
+            })
+        })
     })
     .await
-    .map_err(internal)?;
-    artifact.ok_or_else(|| not_found("文件不可用"))
+    .map_err(internal)?
 }
 
 pub(crate) async fn preview(
@@ -145,20 +162,23 @@ fn artifact_file(
     }
 }
 
+fn link_path(requested: &str) -> Option<PathBuf> {
+    if requested.starts_with("file://") {
+        url::Url::parse(requested).ok()?.to_file_path().ok()
+    } else {
+        Some(PathBuf::from(requested))
+    }
+}
+
 fn resolve_link(
     workspace: Option<&Path>,
     native: Option<&Path>,
-    requested: &str,
+    requested: &Path,
 ) -> Option<ConversationArtifact> {
     if workspace.is_none() && native.is_none() {
         return None;
     }
-    let requested = if requested.starts_with("file://") {
-        url::Url::parse(requested).ok()?.to_file_path().ok()?
-    } else {
-        PathBuf::from(requested)
-    };
-    let (requested, file, line, column) = match canonical_link(workspace, native, &requested) {
+    let (requested, file, line, column) = match canonical_link(workspace, native, requested) {
         Ok((requested, file)) => (requested, file, None, None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let (path, line, column) = link_locator(requested.to_str()?)?;

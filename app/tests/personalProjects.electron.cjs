@@ -313,6 +313,9 @@ async function run() {
   const listTitle = (label) => find(".list-title-line h2", label);
   const listText = () => page(() => [...document.querySelectorAll(".todo-row")].map((row) => row.innerText).join("\n"));
   const dialog = "[role=dialog]";
+  const todoTitle = ".todo-create .capture-input textarea";
+  const todoPrompt = ".todo-create .capture-initial-prompt textarea";
+  const todoSubmit = ".todo-create .capture-actions .primary-button";
   const key = (selector, init) => page((selector, init) => {
     document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
   }, selector, init);
@@ -348,7 +351,7 @@ async function run() {
     await find(".app-main:not([inert])");
   }
 
-  async function newTodo(projectName, title, expectedDirectory, expectedGroup) {
+  async function newTodo(projectName, title, expectedDirectory, expectedGroup, prompt = "") {
     await click(".list-create-action", "新建 Todo");
     await find(".capture-project", projectName);
     assert.equal(await field("#capture-workspace"), expectedDirectory);
@@ -357,7 +360,8 @@ async function run() {
       document.querySelector('#capture-target option[value="__choice_action__:create-group"]') &&
       document.querySelector('#capture-target option[value="__choice_action__:create-agent"]')
     )), true);
-    await input(".capture-input textarea", title);
+    await input(todoTitle, title);
+    if (prompt) await input(todoPrompt, prompt);
     await click(`${dialog} button.primary-button`, "创建 Todo");
     await find(".todo-row", title);
   }
@@ -392,11 +396,21 @@ async function run() {
     assert.deepEqual((await calls("project.create"))[0], { name: "Agenta 发版" });
     await newTodo("Agenta 发版", "发版准备", "__temporary_workspace__", "");
     await configure("release");
-    await newTodo("Agenta 发版", "补 SSH 断线测试", "repo", "release");
+    const createOnlyPrompt = "/do 在这里是要记录的字面内容\n  补齐断线和重连用例。\n";
+    await newTodo("Agenta 发版", "补 SSH 断线测试", "repo", "release", createOnlyPrompt);
 
     await newProject("Agenta 日常维护");
     await configure("maintenance");
-    await newTodo("Agenta 日常维护", "巡检后台队列", "repo", "maintenance");
+    const legacyPrompt = "巡检后台队列\n确认等待中的任务和下次跟进时间。";
+    await page((text) => {
+      sessionStorage.setItem('agenta.capture-draft.["todo","project","project-2"]', JSON.stringify({ text }));
+    }, `/todo ${legacyPrompt}`);
+    await click(".list-create-action", "新建 Todo");
+    await focused(todoTitle);
+    assert.equal(await field(todoTitle), "/todo 巡检后台队列");
+    assert.equal(await field(todoPrompt), legacyPrompt);
+    await key(todoTitle, { key: "Enter", metaKey: true });
+    await find(".todo-row", "巡检后台队列");
     assert.doesNotMatch(await listText(), /补 SSH/);
     await input(".agenda-list-search input", "巡检");
 
@@ -463,8 +477,12 @@ async function run() {
     window.setContentSize(640, 380);
     await click(".agenda-narrow-back button", "返回列表");
     await click(".list-create-action", "新建 Todo");
-    await focused(".capture-input textarea");
+    await focused(todoTitle);
+    await find(".capture-title-header label", "短标题");
+    await find(".capture-initial-prompt label", "初始提示词（可选）");
+    await find(".capture-title-count", "0/80 字");
     assert.equal(await page(() => document.querySelector(".capture-options-fields").hidden), true);
+    assert.equal(await page(() => document.querySelector(".capture-criteria textarea").getClientRects().length), 0);
     await click(".capture-options-toggle", "更多选项");
     const captureFits = await page(() => {
       const content = document.querySelector(".capture-content");
@@ -538,7 +556,8 @@ async function run() {
     await key(`${activeLayer} .close`, { key: "Escape" });
     await find(`${activeLayer} .todo-create h2`, "新建 Todo");
     await focused("#capture-target");
-    await input(".capture-input textarea", "优化响应延迟");
+    await input(todoTitle, "优化响应延迟");
+    await click(".capture-options-toggle", "更多选项");
     await find(".capture-criteria-hint", "将使用建议");
     await click(".capture-criteria-action", "留空");
     await find(".capture-criteria-hint", "已留空");
@@ -546,7 +565,7 @@ async function run() {
     await click(".capture-criteria-action", "使用建议");
     await find(".capture-criteria-hint", "将使用建议");
     assert.match(await page(() => document.querySelector(".capture-criteria textarea").placeholder), /基线对比/);
-    await input(".capture-input textarea", "");
+    await input(todoTitle, "");
     await key(".todo-create .close", { key: "Escape" });
     await modalClosed();
     await click(".todo-copy-actions button", "发布副本");
@@ -616,6 +635,72 @@ async function run() {
       { projectId: "project-2", workspaceIds: ["repo"], groupId: "maintenance" },
       { projectId: "personal", workspaceIds: [], groupId: null },
     ]);
+    assert.deepEqual(created.map(({ description }) => description), ["", createOnlyPrompt, legacyPrompt, "个人快录任务"]);
+    assert.deepEqual(await calls("session.create"), []);
+
+    await project("Agenta 发版");
+    await click(".list-create-action", "新建 Todo");
+    await focused(todoTitle);
+    const contextBottoms = await page(() => [".todo-create .capture-project strong", "#capture-workspace", "#capture-target"]
+      .map((selector) => document.querySelector(selector).getBoundingClientRect().bottom));
+    assert.ok(Math.max(...contextBottoms) - Math.min(...contextBottoms) <= 1, "Project, directory and owner share a row");
+    const extraPrompt = "另补背景\n保留这段文字。";
+    await input(todoPrompt, extraPrompt);
+    assert.equal(await disabled(todoSubmit), true, "An initial prompt alone does not create a Todo");
+    const pasted = `${"🧪".repeat(81)}\n第一段\n末行`;
+    await window.webContents.insertText(pasted);
+    await find(".capture-title-count", "81/80 字");
+    await find(".capture-title-validation [role=alert]", "标题须为单行，最多 80 个字符");
+    assert.equal(await field(todoTitle), pasted);
+    assert.equal(await disabled(todoSubmit), true);
+    await input("#capture-target", "maintenance");
+    await click(".capture-options-toggle", "更多选项");
+    await input(".capture-criteria textarea", "同时核对日志");
+    await click(".todo-create .capture-footer button", "取消");
+    await modalClosed();
+
+    await click(".list-create-action", "新建 Todo");
+    assert.equal(await field(todoTitle), pasted);
+    assert.equal(await field(todoPrompt), extraPrompt);
+    assert.equal(await field("#capture-target"), "maintenance");
+    await find(".capture-options-summary", "同时核对日志");
+    await click(".capture-title-validation button", "将全文移入初始提示词");
+    assert.equal(await field(todoTitle), `${"🧪".repeat(79)}…`);
+    assert.equal(await disabled(todoSubmit), false);
+    const mergedPrompt = `${pasted}\n\n${extraPrompt}`;
+    assert.equal(await field(todoPrompt), mergedPrompt);
+    await input(todoTitle, "核对完整的开工指令");
+    await key(todoTitle, { key: "Enter", keyCode: 229 });
+    await key(todoPrompt, { key: "Enter", metaKey: true, isComposing: true });
+    await key(todoPrompt, { key: "Enter" });
+    assert.equal((await calls("todo.create")).length, created.length);
+    await click(".todo-create .capture-actions button", "创建并开始");
+    await find(".todo-row", "核对完整的开工指令");
+    const started = (await calls("todo.create")).at(-1);
+    assert.equal(started.title, "核对完整的开工指令");
+    assert.equal(started.description, mergedPrompt);
+    assert.equal(started.doneWhen, "同时核对日志");
+    assert.equal(started.groupId, "maintenance");
+    assert.deepEqual(started.workspaceIds, ["repo"]);
+    const startedId = await page((requestId) => window.projectFixture.snapshot.todos
+      .find((todo) => todo.requestId === requestId).id, started.requestId);
+    assert.deepEqual(await calls("session.create"), [{ todoId: startedId, requestId: started.requestId }]);
+
+    await click(".list-create-action", "新建 Todo");
+    await input(todoTitle, "/in");
+    await find(".capture-command-menu [role=option]", "/inbox");
+    await key(todoTitle, { key: "Tab" });
+    assert.equal(await field(todoTitle), "/inbox ");
+    await input(todoTitle, "/inbox 留待分拣");
+    await input(todoPrompt, "把详细内容一并保存。");
+    await key(todoTitle, { key: "Enter" });
+    await modalClosed();
+    const inboxRequests = await calls("inbox.capture");
+    assert.equal(inboxRequests.length, 1);
+    const [{ requestId, ...captured }] = inboxRequests;
+    assert.ok(requestId);
+    assert.deepEqual(captured, { text: "留待分拣\n\n把详细内容一并保存。", workspaceId: null, kind: "manual" });
+
     const captureWindow = new BrowserWindow({ show: false, width: 780, height: 370,
       webPreferences: { preload, contextIsolation: false, backgroundThrottling: false } });
     try {

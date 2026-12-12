@@ -61,6 +61,10 @@ fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PendingAction> {
     let action: String = row.try_get("action")?;
     let snapshot: Option<String> = row.try_get("completion_snapshot")?;
     let chief_review: Option<String> = row.try_get("chief_review")?;
+    let question_wait_until = row
+        .try_get::<Option<i64>, _>("question_wait_until")?
+        .and_then(DateTime::from_timestamp_millis)
+        .filter(|until| status == "pending" && *until > Utc::now());
     Ok(PendingAction {
         id: row.try_get("id")?,
         session_id: row.try_get("session_id")?,
@@ -71,6 +75,7 @@ fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PendingAction> {
         completion_snapshot: snapshot.as_deref().map(serde_json::from_str).transpose()?,
         chief_review: chief_review.as_deref().map(serde_json::from_str).transpose()?,
         status: PendingActionStatus::parse(&status).context("未知的待批准动作状态")?,
+        question_wait_until,
         auto_authorized: row.try_get("auto_authorized")?,
         result: row.try_get("result")?,
         created_at: DateTime::from_timestamp_millis(row.try_get("created_at")?)
@@ -244,7 +249,7 @@ fn truncate(value: &str, limit: usize) -> String {
 
 async fn get_on(conn: &mut SqliteConnection, id: &str) -> Result<Option<PendingAction>> {
     let row = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized,chief_review
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized,chief_review,question_wait_until
          FROM pending_actions WHERE id=?",
     )
     .bind(id)
@@ -300,7 +305,7 @@ pub async fn is_successful_completion_callback<'e>(
 /// Keep review history with the Todo even when newer actions fill the feed.
 pub async fn list(store: &Store) -> Result<Vec<PendingAction>> {
     let rows = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized,chief_review
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized,chief_review,question_wait_until
          FROM pending_actions
          WHERE status='pending' OR json_extract(action,'$.kind')='todoComplete'
             OR id IN (
@@ -317,7 +322,7 @@ pub async fn list(store: &Store) -> Result<Vec<PendingAction>> {
 
 pub async fn pending_for_todo(store: &Store, todo_id: &str) -> Result<Vec<PendingAction>> {
     let rows = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized,chief_review
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized,chief_review,question_wait_until
          FROM pending_actions WHERE todo_id=? AND status='pending' ORDER BY created_at",
     )
     .bind(todo_id)
@@ -328,13 +333,92 @@ pub async fn pending_for_todo(store: &Store, todo_id: &str) -> Result<Vec<Pendin
 
 pub async fn list_for_todo(store: &Store, todo_id: &str) -> Result<Vec<PendingAction>> {
     let rows = sqlx::query(
-        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized,chief_review
+        "SELECT id,session_id,todo_id,title,detail,action,status,result,created_at,resolved_at,completion_snapshot,auto_authorized,chief_review,question_wait_until
          FROM pending_actions WHERE todo_id=? ORDER BY created_at DESC, rowid DESC",
     )
     .bind(todo_id)
     .fetch_all(store.pool())
     .await?;
     rows.iter().map(from_row).collect()
+}
+
+/// Publish or clear the current wait without overwriting a newer waiter or a user decision.
+pub async fn update_question_wait(
+    store: &Store,
+    id: &str,
+    previous: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+) -> Result<Option<PendingAction>> {
+    let row = sqlx::query(
+        "UPDATE pending_actions SET question_wait_until=?3 WHERE id=?1 AND status='pending'
+         AND (question_wait_until IS ?2 OR (?2 IS NULL AND question_wait_until<=?4)) RETURNING *",
+    )
+    .bind(id)
+    .bind(previous.map(|time| time.timestamp_millis()))
+    .bind(until.map(|time| time.timestamp_millis()))
+    .bind(Utc::now().timestamp_millis())
+    .fetch_optional(store.pool())
+    .await?;
+    row.as_ref().map(from_row).transpose()
+}
+
+/// The answer and its fallback already exist in the durable queue. A short
+/// lease lets the bridge reply to the live tool before the scheduler can send
+/// a follow-up. An unconfirmed lease is reclaimed on expiry or daemon restart.
+pub async fn lease_question_reply(
+    store: &Store,
+    session_id: &str,
+    id: &str,
+) -> Result<Option<(String, String)>> {
+    let lease = new_id();
+    let answer: Option<String> = sqlx::query_scalar(
+        "UPDATE event_queue SET state='leased', lease=?, lease_until=?
+         WHERE key=? AND state='ready' AND json_extract(payload,'$.sessionId')=?
+         AND json_type(payload,'$.questionAnswer.answer')='text'
+         RETURNING json_extract(payload,'$.questionAnswer.answer')",
+    )
+    .bind(&lease)
+    .bind((Utc::now() + chrono::Duration::seconds(10)).timestamp_millis())
+    .bind(format!("question:{id}"))
+    .bind(session_id)
+    .fetch_optional(store.pool())
+    .await?;
+    Ok(answer.map(|answer| (lease, answer)))
+}
+
+pub async fn confirm_question_reply(
+    store: &Store,
+    session_id: &str,
+    id: &str,
+    lease: &str,
+) -> Result<Option<String>> {
+    // A live reply is not a background run. The answered action keeps the audit record.
+    Ok(sqlx::query_scalar(
+        "DELETE FROM event_queue WHERE key=? AND state='leased' AND lease=?
+         AND json_extract(payload,'$.sessionId')=?
+         RETURNING json_extract(payload,'$.todoId')",
+    )
+    .bind(format!("question:{id}"))
+    .bind(lease)
+    .bind(session_id)
+    .fetch_optional(store.pool())
+    .await?)
+}
+
+pub(crate) async fn has_queued_question_reply_on(
+    conn: &mut SqliteConnection,
+    todo_id: &str,
+    session_id: Option<&str>,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM event_queue WHERE target=?1 AND state IN ('ready','leased')
+         AND (key GLOB 'question:*' OR key GLOB 'retry:question:*')
+         AND (?2 IS NULL OR json_extract(payload,'$.sessionId')=?2))",
+    )
+    .bind(format!("todo:{todo_id}"))
+    .bind(session_id)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Claim a decision once. Todo acceptance commits its local effects and its

@@ -213,7 +213,24 @@ pub(super) fn context_usage(params: &Value) -> Option<Value> {
     Some(Value::Object(fields))
 }
 
-pub(super) fn rate_limit_bucket(snapshot: &Value, fallback_id: Option<&str>) -> Option<Value> {
+pub(crate) fn rate_limit_buckets(data: &Value) -> Vec<Value> {
+    let mut buckets: Vec<_> = data
+        .get("rateLimitsByLimitId")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, value)| rate_limit_bucket(value, Some(id)))
+        .collect();
+    if buckets.is_empty() {
+        buckets.extend(
+            data.get("rateLimits")
+                .and_then(|value| rate_limit_bucket(value, None)),
+        );
+    }
+    buckets
+}
+
+fn rate_limit_bucket(snapshot: &Value, fallback_id: Option<&str>) -> Option<Value> {
     let mut fields = Map::new();
     for key in ["primary", "secondary"] {
         let Some(window) = snapshot.get(key) else {

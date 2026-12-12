@@ -6,4 +6,4 @@ export type Routine = { id: string, title: string, prompt: string, firstRunAt: s
  * Set when an Agent scheduled this follow-up from its own session. The
  * session can then replace or cancel only its own pending follow-up.
  */
-originSessionId?: string | null, };
+originSessionId?: string | null, scheduledWhileCompletedAt?: string | null, };

@@ -1,3 +1,4 @@
+import { ArrowLeftIcon, PlugIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { flushConversationDrafts } from "../lib/conversation-drafts";
 import { t } from "../lib/i18n";
@@ -20,7 +21,7 @@ const connectionErrors: Record<string, string> = {
 export function EnvironmentFrame({ children, capture = false, toolbar }: {
   children: ReactNode;
   capture?: boolean;
-  toolbar?: { quickCapture: ReactNode; inert: boolean };
+  toolbar?: { quickCapture: ReactNode; activity?: ReactNode; inert: boolean };
 }) {
   const { connection, loading } = useApp();
   const [remote, setRemote] = useState<AgentaRemoteStatus | null>(null);
@@ -83,30 +84,37 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
     <div className="environment-frame">
       <div className={`environment-bar${capture ? " capture-environment-bar" : canSwitch ? " desktop-environment-bar" : ""}`}
         data-connection={connection} inert={toolbar?.inert || editing}>
-        {!capture && <AgentaWordmark className="brand" />}
-        {canSwitch && isRemote && (
-          <span className="environment-status" role="status">
-            <strong>{t("SSH 远端")}</strong>
-            {remote && <span className="environment-host" title={remote.host}>{remote.host} · {remote.port}</span>}
-            {remoteMessage && <span>{remoteMessage}</span>}
-          </span>
-        )}
-        {canSwitch && isRemote && connection !== "online" && remote?.phase !== "connecting" && (
-          <button className="ghost-button" disabled={busy} onClick={() => void bridge.retryEnvironment()}>{t("立即重试")}</button>
-        )}
-        {(toolbar?.quickCapture || (canSwitch && !capture)) && (
+        <div className="environment-identity">
+          {!capture && <AgentaWordmark className="brand" />}
+          {canSwitch && isRemote && (
+            <span className="environment-status" role="status">
+              <strong>{t("SSH 远端")}</strong>
+              {remote && <span className="environment-host" title={remote.host}>{remote.host} · {remote.port}</span>}
+              {remoteMessage && <span>{remoteMessage}</span>}
+            </span>
+          )}
+          {canSwitch && isRemote && connection !== "online" && remote?.phase !== "connecting" && (
+            <button className="ghost-button" disabled={busy} onClick={() => void bridge.retryEnvironment()}>{t("立即重试")}</button>
+          )}
+        </div>
+        {toolbar?.activity ? <div className="environment-activity">{toolbar.activity}</div> : null}
+        {(toolbar?.activity || toolbar?.quickCapture || (canSwitch && !capture)) && (
           <div className="environment-actions">
             {toolbar?.quickCapture}
             {canSwitch && !capture && (
               <>
                 {error && !editing && <span className="environment-error" role="alert">{t(error)}</span>}
-                {isRemote && <button className="ghost-button" disabled={busy} onClick={() => void switchTo(null)}>{t("返回本机")}</button>}
-                <button ref={settingsButton} className="ghost-button" disabled={busy} onClick={() => {
+                {isRemote && <button className="ghost-button environment-connect-action" disabled={busy}
+                  aria-label={t("返回本机")} title={t("返回本机")} onClick={() => void switchTo(null)}>
+                  <ArrowLeftIcon size={15} aria-hidden="true" /><span>{t("返回本机")}</span>
+                </button>}
+                <button ref={settingsButton} className="ghost-button environment-connect-action" disabled={busy}
+                  aria-label={t("连接设置")} title={t("连接设置")} onClick={() => {
                   setHost(remote?.host ?? "");
                   setPort(String(remote?.port ?? 4719));
                   setError("");
                   setEditing(true);
-                }}>{t("连接设置")}</button>
+                }}><PlugIcon size={15} aria-hidden="true" /><span>{t("连接设置")}</span></button>
               </>
             )}
           </div>

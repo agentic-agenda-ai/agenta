@@ -5,6 +5,7 @@ import { copyTextWithFeedback } from "../lib/clipboard";
 import { dateTime, formatNeedsMeReason, todoStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { cadenceLabel, routinePhase, routineScopeError } from "../lib/schedule";
+import { matchesTodoFollowupTarget } from "../lib/todoLifecycle";
 import { RoutineEditor } from "./RoutineEditor";
 import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage";
 import { routineErrorText } from "./routineText";
@@ -17,7 +18,7 @@ function describeRoutine(routine: Routine, todos: Todo[], groups: Group[], works
   const phase = routinePhase(routine, now);
   const targetError = routine.todoId
     ? !linkedTodo ? "目标 Todo 已删除"
-      : linkedTodo.status === "done" || linkedTodo.status === "archived" ? "目标 Todo 已完成或归档" : null
+      : !matchesTodoFollowupTarget(linkedTodo, routine) ? "目标 Todo 已完成或归档" : null
     : routineScopeError(routine.groupId, routine.workspaceId, group, workspace);
   const waitingTodo = routine.todoId && phase !== "missed" && phase !== "paused" &&
     (linkedTodo?.status === "blocked" || linkedTodo?.status === "needs_me") ? linkedTodo : null;
@@ -54,7 +55,7 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
   const [actionError, setActionError] = useState<string | null>(null);
   const { routine, linkedTodo, group, workspace, phase, targetError, waitingTodo, lastError, warning, attention } = row;
   const needsNewTime = phase === "missed" || phase === "triggered";
-  const canEdit = !routine.todoId || !targetError;
+  const canEdit = !routine.todoId || (!targetError && linkedTodo?.status !== "done");
   const targetNote = targetError === "目标 Todo 已完成或归档" ? t("重新打开这条 Todo 后即可添加跟进。")
     : targetError && targetError !== routine.lastError ? t(targetError) : null;
   const manualFollowup = Boolean(routine.todoId && canEdit && !routine.enabled && (phase === "missed" || lastError));

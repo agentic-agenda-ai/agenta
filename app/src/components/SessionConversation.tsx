@@ -1,5 +1,6 @@
 import {
   ArrowDownIcon,
+  ArrowRightLeftIcon,
   ChevronRightIcon,
   CopyIcon,
   GitForkIcon,
@@ -7,6 +8,7 @@ import {
   LinkIcon,
   PencilIcon,
   QuoteIcon,
+  TriangleAlertIcon,
 } from "lucide-react";
 import {
   memo,
@@ -24,7 +26,10 @@ import {
 import type { Session, SessionEvent } from "../protocol";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { conversationRecovery } from "../lib/conversationRecovery";
-import { clockTime, truncate } from "../lib/format";
+import {
+  captureConversationScroll, getConversationScrollPosition, restoreConversationScroll, saveConversationScrollPosition,
+} from "../lib/conversation-scroll";
+import { clockTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
 import {
@@ -34,6 +39,7 @@ import {
 } from "../lib/conversation-drafts";
 import {
   matchedOptimisticIds,
+  preSendFailure,
   reconcileOptimisticMessages,
   removeOptimisticMessage,
   retryOptimisticMessage,
@@ -63,12 +69,12 @@ import {
   type TurnWork,
 } from "../lib/timeline";
 import { useApp } from "../state";
-import { findPendingQuestion } from "./conversation-composer-state";
+import { findPendingQuestion, isBlockingQuestion } from "./conversation-composer-state";
 import { useConversationWorkspace } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { SessionTranscriptAttachment } from "./SessionTranscriptAttachment";
 import { ProposedPlanCard } from "./chat/ProposedPlanCard";
-import { workToolIcon } from "./chat/WorkLog";
+import { WorkLogToolOutcome, WorkLogToolRow, workToolIcon } from "./chat/WorkLog";
 import { Spinner } from "./t3-ui/spinner";
 import "./session-transcript.css";
 
@@ -104,6 +110,7 @@ const toolStatusLabels = {
   running: "运行中",
   completed: "已完成",
   failed: "失败",
+  declined: "已拒绝",
   interrupted: "已打断",
 };
 const toolLabels = new Map([
@@ -182,10 +189,14 @@ function entryContainsAnchor(entry: CompactEntry | TurnWork, anchorSeq: number):
   return entry.seq === anchorSeq;
 }
 
+function isSearchableWorkMessage(entry: InlineEntry) {
+  return entry.kind !== "actions" && entry.kind !== "reasoning" && isTimelineMessage(entry);
+}
+
 function collapsedMessageAnchors(entries: readonly InlineEntry[]): ReactNode {
   const seqs: number[] = [];
   for (const item of entries) {
-    if (item.kind !== "actions" && item.kind !== "reasoning" && isTimelineMessage(item)) {
+    if (isSearchableWorkMessage(item)) {
       seqs.push(item.seq);
     }
   }
@@ -215,12 +226,15 @@ const ConversationLog = memo(function ConversationLog({
   targetSeq,
   targetRequest,
 }: SessionConversationProps) {
-  const { inlineActivity, showExecution, showMessages, openFile } = useConversationWorkspace();
+  const { inlineActivity, showExecution, showMessages, openFile, finding } = useConversationWorkspace();
   const view: TimelineView = showExecution ? "execution" : inlineActivity ? "inline" : "conversation";
   const [showJump, setShowJump] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
+  const scrollKey = `${sessionId}:${view}`;
+  const restoredScrollKey = useRef<string | undefined>(undefined);
+  const saveScrollFrame = useRef(0);
   const { bootstrap, connection } = useApp();
   const language = interfaceLanguage();
   const session = selectedSession ?? bootstrap?.sessions.find((entry) => entry.id === sessionId);
@@ -228,13 +242,18 @@ const ConversationLog = memo(function ConversationLog({
     view === "inline" && (events?.at(-1)?.seq ?? 0) > (session?.eventCount ?? 0)
       ? undefined
       : session?.status;
+  // Pre-send failures belong to the composer. The event remains in persisted history.
+  const transcriptEvents = useMemo(
+    () => events?.filter((event) => !preSendFailure(event)) ?? emptyEvents,
+    [events],
+  );
   const timeline = useMemo(
-    () => buildTimeline(events ?? emptyEvents, view, sessionStatus),
-    [events, view, language, sessionStatus],
+    () => buildTimeline(transcriptEvents, view, sessionStatus),
+    [transcriptEvents, view, language, sessionStatus],
   );
   const rows = useMemo(
-    () => (view === "inline" ? compactInlineActivity(timeline, events ?? emptyEvents, sessionStatus) : timeline),
-    [events, timeline, view, sessionStatus],
+    () => (view === "inline" ? compactInlineActivity(timeline, transcriptEvents, sessionStatus) : timeline),
+    [transcriptEvents, timeline, view, sessionStatus],
   );
   const visibleTimes = useMemo(
     () => (view === "inline" ? messageTimeMarkers(timeline) : undefined),
@@ -261,7 +280,7 @@ const ConversationLog = memo(function ConversationLog({
     if (!progress || !session) return progress;
     const question = findPendingQuestion(history, session);
     const waitingForAnswer =
-      question &&
+      question && isBlockingQuestion(question) &&
       (progress.beforeSeq === undefined ? session.status === "running" : question.seq >= progress.beforeSeq);
     if (waitingForAnswer || conversationRecovery(session, history)?.kind === "stopping") return;
     return progress;
@@ -271,15 +290,23 @@ const ConversationLog = memo(function ConversationLog({
     [rows, view, work?.beforeSeq],
   );
   const anchorSeq = targetSeq === undefined ? undefined : findMessageAnchor(timeline, targetSeq);
+  const hydrated = events !== undefined;
 
   useImperativeHandle(logRef, () => scrollRef.current!, []);
 
   const syncLatest = useCallback(() => {
     const log = scrollRef.current;
-    if (!log) return;
+    if (!log?.clientHeight) return;
+    if (restoredScrollKey.current !== scrollKey) {
+      if (!hydrated) return;
+      const previous = getConversationScrollPosition(scrollKey);
+      restoredScrollKey.current = scrollKey;
+      followLatest.current = previous?.following ?? true;
+      if (previous) restoreConversationScroll(log, previous);
+    }
     if (followLatest.current) log.scrollTop = log.scrollHeight;
     setShowJump(!isNearLatest(log));
-  }, []);
+  }, [hydrated, scrollKey]);
 
   useLayoutEffect(syncLatest, [syncLatest, displayRows, unmatchedOptimistic, work]);
   useLayoutEffect(() => {
@@ -288,6 +315,16 @@ const ConversationLog = memo(function ConversationLog({
     if (rowsRef.current) observer.observe(rowsRef.current);
     return () => observer.disconnect();
   }, [syncLatest]);
+  useLayoutEffect(() => {
+    const log = scrollRef.current;
+    return () => {
+      cancelAnimationFrame(saveScrollFrame.current);
+      // A tab switch can unmount the log before the browser dispatches scroll.
+      if (log?.clientHeight && restoredScrollKey.current === scrollKey) {
+        saveConversationScrollPosition(scrollKey, captureConversationScroll(log, isNearLatest(log)));
+      }
+    };
+  }, [scrollKey]);
 
   useLayoutEffect(() => {
     if (anchorSeq === undefined) return;
@@ -332,12 +369,28 @@ const ConversationLog = memo(function ConversationLog({
             summaryText={summaryText}
             entries={entry.entries}
             forceOpen={forceOpen}
+            searching={finding}
             renderEntry={renderRow}
           />
         );
       }
       if (entry.kind === "actions") {
         return <ActionGroupRow key={entry.seq} group={entry} onOpenFile={openFile} />;
+      }
+      if (entry.kind === "modelHandoff") {
+        const label = t("上下文交接 · {0} → {1}", entry.from, entry.to);
+        return (
+          <div
+            key={`model-handoff-${entry.seq}`}
+            className="transcript-milestone transcript-milestone-static"
+            data-model-handoff=""
+          >
+            <span className="transcript-milestone-icon">
+              <ArrowRightLeftIcon className="size-3.5" aria-hidden="true" />
+            </span>
+            <span className="transcript-milestone-label" title={label}>{label}</span>
+          </div>
+        );
       }
       if (entry.kind === "reasoning") {
         const live = entry.status === "running" && workActive;
@@ -360,6 +413,7 @@ const ConversationLog = memo(function ConversationLog({
         <MessageRow
           key={entry.seq}
           entry={entry}
+          streaming={entry.kind === "assistant" && entry.finalSeq === undefined && workActive}
           sessionId={sessionId}
           isTarget={entry.seq === anchorSeq}
           showTime={visibleTimes?.has(entry.seq) ?? true}
@@ -372,7 +426,7 @@ const ConversationLog = memo(function ConversationLog({
         <TimelineRow key={entry.seq} entry={entry} view={view} onOpenFile={openFile} />
       );
     },
-    [anchorSeq, language, onEditMessage, onForkMessage, onQuote, openFile, sessionId, view, visibleTimes, workActive],
+    [anchorSeq, finding, language, onEditMessage, onForkMessage, onQuote, openFile, sessionId, view, visibleTimes, workActive],
   );
 
   const renderDisplayRow = useCallback(
@@ -385,6 +439,7 @@ const ConversationLog = memo(function ConversationLog({
             entry={entry}
             english={language === "en"}
             forceOpen={forceOpen}
+            searching={finding}
             onOpenFile={openFile}
             renderInner={renderRow}
           />
@@ -392,7 +447,7 @@ const ConversationLog = memo(function ConversationLog({
       }
       return renderRow(entry);
     },
-    [anchorSeq, language, openFile, renderRow],
+    [anchorSeq, finding, language, openFile, renderRow],
   );
 
   const renderedDisplayRows = useMemo(
@@ -426,8 +481,16 @@ const ConversationLog = memo(function ConversationLog({
         aria-label={t("会话时间线")}
         tabIndex={0}
         onScroll={(event) => {
-          followLatest.current = isNearLatest(event.currentTarget);
+          const log = event.currentTarget;
+          followLatest.current = isNearLatest(log);
           setShowJump(!followLatest.current);
+          cancelAnimationFrame(saveScrollFrame.current);
+          if (restoredScrollKey.current === scrollKey && log.clientHeight) {
+            saveConversationScrollPosition(scrollKey, { scrollTop: log.scrollTop, following: followLatest.current });
+            saveScrollFrame.current = requestAnimationFrame(() => {
+              if (log.clientHeight) saveConversationScrollPosition(scrollKey, captureConversationScroll(log, followLatest.current));
+            });
+          }
           onScroll?.(event);
         }}
       >
@@ -455,6 +518,7 @@ const MessageRow = memo(function MessageRow({
   sessionId,
   isTarget,
   showTime,
+  streaming,
   onOpenFile,
   onEditMessage,
   onForkMessage,
@@ -464,6 +528,7 @@ const MessageRow = memo(function MessageRow({
   sessionId: string;
   isTarget: boolean;
   showTime: boolean;
+  streaming: boolean;
   onOpenFile?: OpenFile;
 }) {
   const { toast } = useApp();
@@ -512,11 +577,11 @@ const MessageRow = memo(function MessageRow({
                 <summary>
                   <HelpCircleIcon className="size-3.5" aria-hidden="true" />
                   <span className="qa-question-label">{t("回答了提问")}</span>
-                  <span className="qa-question-preview">
-                    {truncate(qa.question.replace(/\s+/g, " ").trim(), 72)}
-                  </span>
+                  <ChevronRightIcon className="qa-question-toggle size-3.5" aria-hidden="true" />
                 </summary>
-                <div className="qa-question-full">{qa.question}</div>
+                <div className="qa-question-full question-markdown" dir="auto">
+                  <Markdown text={qa.question} onOpenFile={onOpenFile} />
+                </div>
               </details>
               <div className="qa-answer-body" ref={body} data-thread-find-text="true">
                 {qa.answer}
@@ -545,7 +610,7 @@ const MessageRow = memo(function MessageRow({
           {entry.kind === "proposedPlan" ? (
             <ProposedPlanCard text={entry.text} onOpenFile={onOpenFile} />
           ) : (
-            <Markdown text={entry.text} onOpenFile={onOpenFile} />
+            <Markdown text={entry.text} onOpenFile={onOpenFile} streaming={streaming} />
           )}
         </div>
       )}
@@ -691,12 +756,14 @@ const FinishedWorkRow = memo(function FinishedWorkRow({
   summaryText,
   entries,
   forceOpen = false,
+  searching = false,
   renderEntry,
 }: {
   label: string;
   summaryText: string;
   entries: readonly InlineEntry[];
   forceOpen?: boolean;
+  searching?: boolean;
   renderEntry: (entry: InlineEntry) => ReactNode;
 }) {
   const detailsRef = useRef<HTMLDetailsElement>(null);
@@ -729,8 +796,10 @@ const FinishedWorkRow = memo(function FinishedWorkRow({
           <ChevronRightIcon className="transcript-milestone-chevron size-3.5" aria-hidden="true" />
         </span>
       </summary>
-      {expanded ? (
-        <div className="transcript-finished-entries">{entries.map(renderEntry)}</div>
+      {expanded || searching ? (
+        <div className="transcript-finished-entries">
+          {(expanded ? entries : entries.filter(isSearchableWorkMessage)).map(renderEntry)}
+        </div>
       ) : (
         collapsedMessageAnchors(entries)
       )}
@@ -742,12 +811,14 @@ const TurnWorkRow = memo(function TurnWorkRow({
   entry,
   english,
   forceOpen = false,
+  searching = false,
   onOpenFile,
   renderInner,
 }: {
   entry: TurnWork;
   english: boolean;
   forceOpen?: boolean;
+  searching?: boolean;
   onOpenFile?: OpenFile;
   renderInner: (item: InlineEntry) => ReactNode;
 }) {
@@ -767,11 +838,13 @@ const TurnWorkRow = memo(function TurnWorkRow({
   const showRollup =
     !entry.live || stepCount >= 2 || entry.entries.length >= 2 || Boolean(entry.hasTrailingAssistant);
   const hasFailed = entry.summary.states.has("failed");
+  const hasDeclined = entry.summary.states.has("declined");
   const hasInterrupted = entry.summary.states.has("interrupted");
   const rollupState =
-    !entry.live || hasFailed ? (
+    !entry.live || hasFailed || hasDeclined ? (
       <span className="transcript-group-states">
         {hasFailed ? <ActivityStatus status="failed" /> : null}
+        {hasDeclined ? <ActivityStatus status="declined" /> : null}
         {!entry.live && hasInterrupted ? <ActivityStatus status="interrupted" /> : null}
       </span>
     ) : null;
@@ -811,9 +884,9 @@ const TurnWorkRow = memo(function TurnWorkRow({
             {rollupState}
             <ChevronRightIcon className="transcript-milestone-chevron size-3.5" aria-hidden="true" />
           </summary>
-          {expanded ? (
+          {expanded || searching ? (
             <div className="transcript-activity-content transcript-turn-entries">
-              {entry.entries.map(renderInner)}
+              {(expanded ? entry.entries : entry.entries.filter(isSearchableWorkMessage)).map(renderInner)}
             </div>
           ) : (
             collapsedMessageAnchors(entry.entries)
@@ -859,45 +932,20 @@ const LiveActionRow = memo(function LiveActionRow({
     return <ActivityRow entry={entry} view="inline" onOpenFile={onOpenFile} />;
   }
   const changes = entry.changes ?? [];
-  const rawSubject = toolSubject(entry);
-  const compactSubject = rawSubject?.replace(/\s+/g, " ").trim();
   const isSearch = entry.name === "web_search";
   const label = isSearch
     ? t(entry.status === "running" ? "正在联网搜索…" : "联网搜索")
     : changes.length
       ? t("文件变更（{0}）", changes.length)
       : t(toolLabels.get(entry.name) ?? entry.name);
-  const subject = changes.length ? changes[0]?.path : compactSubject;
-  const iconName = changes.length ? "file" : entry.name;
-  const output =
-    changes.length && entry.output.trim() === changes.map(({ path }) => path).join("\n")
-      ? ""
-      : entry.output;
-  const fullTitle =
-    entry.command ||
-    (rawSubject && (rawSubject.length > 90 || rawSubject.includes("\n")) ? rawSubject : undefined);
-  const hasBody = Boolean(changes.length || output || fullTitle || entry.cwd);
   return (
-    <Milestone
-      iconName={iconName}
+    <WorkLogToolRow
+      entry={entry}
+      iconName={changes.length ? "file" : entry.name}
       label={label}
-      subject={subject}
-      view="inline"
-      live={entry.status === "running"}
-      state={entry.status !== "completed" ? <ActivityStatus status={entry.status} exitCode={entry.exitCode} /> : null}
-      renderBody={
-        hasBody
-          ? () => (
-              <ToolDetailsBody
-                fullTitle={fullTitle}
-                cwd={entry.cwd}
-                changes={changes}
-                output={output}
-                onOpenFile={onOpenFile}
-              />
-            )
-          : undefined
-      }
+      subject={changes[0]?.path ?? toolSubject(entry)}
+      liveStrip
+      renderChanges={(files) => <ChangedFiles changes={files} onOpenFile={onOpenFile} inline />}
     />
   );
 });
@@ -929,6 +977,7 @@ function MessageAction({
 
 function Milestone({
   className,
+  icon: iconOverride,
   iconName,
   label,
   subject,
@@ -940,6 +989,7 @@ function Milestone({
   children,
 }: {
   className?: string;
+  icon?: ReactNode;
   iconName?: string;
   label: string;
   subject?: string;
@@ -953,7 +1003,7 @@ function Milestone({
   const [open, setOpen] = useState(false);
   if (view === "execution") return renderBody ? renderBody() : children;
   const inline = view === "inline";
-  const icon = inline && iconName ? workToolIcon(iconName, undefined, tone) : null;
+  const icon = inline ? iconOverride ?? (iconName ? workToolIcon(iconName, undefined, tone) : null) : null;
   const heading = (
     <>
       {icon ? <span className="transcript-milestone-icon">{icon}</span> : null}
@@ -1239,34 +1289,6 @@ function toolSubject(entry: Extract<ActivityEntry, { kind: "tool" }>) {
     : entry.changes?.[0]?.path;
 }
 
-function ToolDetailsBody({
-  fullTitle,
-  cwd,
-  changes,
-  output,
-  onOpenFile,
-}: {
-  fullTitle?: string;
-  cwd?: string;
-  changes: FileChange[];
-  output: string;
-  onOpenFile?: OpenFile;
-}) {
-  if (!changes.length && !output && !fullTitle && !cwd) return null;
-  return (
-    <>
-      {fullTitle ? <pre className="transcript-tool-output">{fullTitle}</pre> : null}
-      {cwd ? (
-        <div className="transcript-tool-cwd">
-          {t("工作目录")} {cwd}
-        </div>
-      ) : null}
-      {changes.length ? <ChangedFiles changes={changes} onOpenFile={onOpenFile} inline /> : null}
-      {output ? <ActivityOutput text={output} /> : null}
-    </>
-  );
-}
-
 const ToolActivity = memo(function ToolActivity({
   entry,
   view,
@@ -1279,37 +1301,12 @@ const ToolActivity = memo(function ToolActivity({
   const [expanded, setExpanded] = useState(false);
   const label = t(toolLabels.get(entry.name) ?? entry.name);
   if (view === "inline") {
-    const changes = entry.changes ?? [];
-    const subject = toolSubject(entry);
-    const output =
-      changes.length && entry.output.trim() === changes.map(({ path }) => path).join("\n")
-        ? ""
-        : entry.output;
-    const fullTitle =
-      entry.command ||
-      (subject && (subject.length > 90 || subject.includes("\n")) ? subject : undefined);
-    const hasBody = Boolean(changes.length || output || fullTitle || entry.cwd);
     return (
-      <Milestone
-        iconName={entry.name}
+      <WorkLogToolRow
+        entry={entry}
         label={label}
-        subject={subject}
-        view={view}
-        live={entry.status === "running"}
-        state={<ActivityStatus status={entry.status} exitCode={entry.exitCode} />}
-        renderBody={
-          hasBody
-            ? () => (
-                <ToolDetailsBody
-                  fullTitle={fullTitle}
-                  cwd={entry.cwd}
-                  changes={changes}
-                  output={output}
-                  onOpenFile={onOpenFile}
-                />
-              )
-            : undefined
-        }
+        subject={toolSubject(entry)}
+        renderChanges={(files) => <ChangedFiles changes={files} onOpenFile={onOpenFile} inline />}
       />
     );
   }
@@ -1321,7 +1318,7 @@ const ToolActivity = memo(function ToolActivity({
       : execution
         ? `${entry.output.slice(0, 1400)}\n…`
         : `…\n${entry.output.slice(-1400)}`;
-  const state = <ActivityStatus status={entry.status} exitCode={entry.exitCode} />;
+  const state = <WorkLogToolOutcome entry={entry} />;
   return (
     <Milestone
       iconName={entry.name}
@@ -1366,7 +1363,7 @@ const TimelineRow = memo(function TimelineRow({
   view,
   onOpenFile,
 }: {
-  entry: Exclude<TimelineEntry, TimelineMessage>;
+  entry: Exclude<TimelineEntry, TimelineMessage | { kind: "modelHandoff" }>;
   view: TimelineView;
   onOpenFile?: OpenFile;
 }) {
@@ -1397,9 +1394,12 @@ const TimelineRow = memo(function TimelineRow({
     const text = entry.text.trim();
     const label = text.split("\n", 1)[0];
     const hasBody = text !== label || label.length > 90;
+    const icon = entry.turnInterrupted ? (
+      <TriangleAlertIcon className="size-3.5 text-warning-foreground" aria-hidden="true" />
+    ) : workToolIcon("approval", undefined, entry.kind);
     return (
       <Milestone
-        iconName="approval"
+        icon={icon}
         label={label}
         tone={entry.kind}
         view={view}

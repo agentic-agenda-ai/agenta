@@ -46,15 +46,18 @@ export function matchesWorkspace(todo: Todo, workspaceId: string): boolean {
   return !workspaceId || todo.workspaceIds.includes(workspaceId);
 }
 
+export function matchesAssignee(groupId: string | null, agentId: string | null, filter: string): boolean {
+  if (!filter) return true;
+  return filter.startsWith("agent:") ? agentId === filter.slice(6) : groupId === filter;
+}
+
 export function filterTodos(todos: Todo[], filters: TodoFilters, search: string, now?: Date): Todo[] {
   const terms = todoSearchTerms(search);
   return todos.filter((todo) =>
     (!filters.status || todo.status === filters.status) &&
     (!filters.due || todoDueByEndOfDay(todo, now)) &&
     matchesWorkspace(todo, filters.workspaceId) &&
-    (!filters.groupId || (filters.groupId.startsWith("agent:")
-      ? todo.assigneeAgentId === filters.groupId.slice(6)
-      : todo.groupId === filters.groupId)) &&
+    matchesAssignee(todo.groupId, todo.assigneeAgentId, filters.groupId) &&
     (!filters.tag || todo.tags.includes(filters.tag)) &&
     matchesTodoSearch(todo, terms)
   );

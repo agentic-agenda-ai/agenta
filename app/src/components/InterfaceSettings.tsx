@@ -1,6 +1,6 @@
 import { t } from "../lib/i18n";
 import { updatePreferences, usePreferences, type Preferences } from "../lib/preferences";
-import { ChoiceSelect } from "./ChoiceControls";
+import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
 import { SettingsPage } from "./SettingsPage";
 
 export function InterfaceLanguageSetting() {
@@ -24,35 +24,6 @@ export function InterfaceLanguageSetting() {
               { value: "en", label: "English" },
             ]}
             onChange={(language) => updatePreferences({ language })}
-          />
-        </div>
-      </div>
-    </section>
-  );
-}
-
-export function ComposerShortcutSetting() {
-  const preferences = usePreferences();
-  return (
-    <section aria-labelledby="settings-composer-shortcut-title">
-      <h2 className="settings-section-title" id="settings-composer-shortcut-title">{t("发送与快捷键")}</h2>
-      <div className="settings-panel">
-        <div className="setting-choice-row">
-          <div className="setting-copy">
-            <label htmlFor="settings-running-send-behavior">{t("运行中发消息")}</label>
-            <p id="settings-running-send-help">
-              {t("Agent 执行过程中，设置 Enter 和 ⌘↵ 分别用于排队还是立即发送（Shift+Enter 始终换行）。")}
-            </p>
-          </div>
-          <ChoiceSelect
-            id="settings-running-send-behavior"
-            aria-describedby="settings-running-send-help"
-            value={preferences.runningSendBehavior}
-            options={[
-              { value: "queue", label: t("Enter 排队下一轮 · ⌘↵ 立即发送") },
-              { value: "immediate", label: t("Enter 立即发送 · ⌘↵ 排队下一轮") },
-            ]}
-            onChange={(runningSendBehavior) => updatePreferences({ runningSendBehavior })}
           />
         </div>
       </div>
@@ -130,6 +101,27 @@ export function AppearanceSettings() {
             <strong>{t("整理本周项目进展")}</strong>
             <p>{t("检查待办事项，记录下一步。")}</p>
           </figure>
+        </div>
+      </section>
+      <section aria-labelledby="settings-sidebar-title">
+        <h2 className="settings-section-title" id="settings-sidebar-title">{t("侧栏")}</h2>
+        <div className="settings-panel">
+          <div className="compact-setting-row">
+            <label htmlFor="settings-show-sidebar-groups">{t("显示小组")}</label>
+            <ToggleSwitch
+              id="settings-show-sidebar-groups"
+              checked={preferences.showSidebarGroups}
+              onChange={(showSidebarGroups) => updatePreferences({ showSidebarGroups })}
+            />
+          </div>
+          <div className="compact-setting-row">
+            <label htmlFor="settings-show-sidebar-agents">{t("显示 Agent")}</label>
+            <ToggleSwitch
+              id="settings-show-sidebar-agents"
+              checked={preferences.showSidebarAgents}
+              onChange={(showSidebarAgents) => updatePreferences({ showSidebarAgents })}
+            />
+          </div>
         </div>
       </section>
     </SettingsPage>

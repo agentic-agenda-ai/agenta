@@ -8,6 +8,7 @@ import type {
   PendingAction,
   Priority,
   Quadrant,
+  RuntimeInfo,
   RuntimeKind,
   SessionStatus,
   SourceRef,
@@ -46,6 +47,15 @@ export const runtimeLabel: Record<RuntimeKind, string> = {
   antigravity: "Antigravity",
   fake: "Fake",
 };
+
+export function runtimeStatusLabel(runtime: RuntimeInfo): string {
+  if (!runtime.available) return "未安装";
+  if (runtime.authStatus === "authentication_required") return "未登录";
+  if (runtime.authStatus === "unverified") return "登录状态未确认";
+  if (!runtime.adapterReady) return "待接入";
+  if (runtime.kind === "fake") return "可用";
+  return runtime.loggedIn ? "已登录" : "未登录";
+}
 
 export const effortLabel: Record<Effort, string> = {
   low: "低",
@@ -145,6 +155,10 @@ export function dueLabel(value: string | null): string {
 
 export function dateTime(value: string, timeZone?: string): string {
   return new Date(value).toLocaleString(interfaceLanguage(), { dateStyle: "medium", timeStyle: "short", timeZone });
+}
+
+export function followupLabel(at: string): string {
+  return t("等待定时跟进 · {0}", dateTime(at));
 }
 
 export function truncate(value: string, length: number): string {

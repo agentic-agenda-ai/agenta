@@ -1,0 +1,23 @@
+.settings-page-content:has(.background-limit-settings) {
+  max-inline-size: 640px;
+}
+
+.background-limits-fields {
+  display: grid;
+  gap: 20px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.background-limit-settings .background-limit-input {
+  inline-size: 7rem;
+  min-block-size: 30px;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.background-limit-settings .settings-form-actions {
+  margin-block-start: 14px;
+}

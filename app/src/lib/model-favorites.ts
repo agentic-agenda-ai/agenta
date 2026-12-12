@@ -65,6 +65,47 @@ export function formatModelTitle(
   return { title, provider };
 }
 
+export function resolveModelChoice(
+  models: readonly UnifiedModelChoice[],
+  runtime: RuntimeKind,
+  modelId: string,
+): UnifiedModelChoice | undefined {
+  const exact = models.find((entry) => entry.runtime === runtime && entry.id === modelId);
+  if (exact || runtime !== "dsh") return exact;
+
+  const identity = decodeModelIdentity(runtime, modelId);
+  const matches = models.filter((entry) => {
+    if (entry.runtime !== runtime) return false;
+    const candidate = decodeModelIdentity(runtime, entry.id);
+    return candidate.model === identity.model &&
+      (!identity.provider || identity.provider === (candidate.provider ?? entry.provider));
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function normalizeModelSearch(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/[\s_/\p{Pd}]+/gu, " ").trim();
+}
+
+export function searchModelChoices(models: readonly UnifiedModelChoice[], search: string): UnifiedModelChoice[] {
+  const query = normalizeModelSearch(search);
+  if (!query) return [...models];
+  const tokens = query.split(" ");
+  const exactId = search.trim().normalize("NFKC").toLowerCase();
+
+  return models.flatMap((entry) => {
+    const identity = decodeModelIdentity(entry.runtime, entry.id);
+    const names = [entry.name, entry.rawName, entry.id, identity.model].map(normalizeModelSearch);
+    const sources = [entry.runtime, entry.runtimeName, entry.provider ?? "", identity.provider ?? ""]
+      .map(normalizeModelSearch);
+    const fields = [...names, ...sources];
+    if (!tokens.every((token) => fields.some((field) => field.includes(token)))) return [];
+
+    const rank = entry.id.normalize("NFKC").toLowerCase() === exactId ? 0 : names.includes(query) ? 1 : 2;
+    return [{ entry, rank }];
+  }).sort((a, b) => a.rank - b.rank).map(({ entry }) => entry);
+}
+
 export function normalizeEffort(value: string | null | undefined): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
@@ -218,7 +259,6 @@ export function loadFavoriteModels(
     ? localStorage
     : undefined,
 ): FavoriteModelRef[] {
-  const valid = new Set(models.map((m) => `${m.runtime}:${m.id}`));
   if (storage) {
     try {
       const raw = storage.getItem(FAVORITES_STORAGE_KEY);
@@ -228,25 +268,17 @@ export function loadFavoriteModels(
           const clean: FavoriteModelRef[] = [];
           const seen = new Set<string>();
           for (const item of parsed) {
-            if (
-              item &&
-              typeof item === "object" &&
-              "runtime" in item &&
-              "modelId" in item &&
-              typeof item.runtime === "string" &&
-              typeof item.modelId === "string"
-            ) {
-              const key = `${item.runtime}:${item.modelId}`;
-              if (valid.has(key) && !seen.has(key)) {
-                seen.add(key);
-                clean.push({
-                  runtime: item.runtime as RuntimeKind,
-                  modelId: item.modelId,
-                });
-              }
-            }
+            if (!item || typeof item !== "object" || typeof item.modelId !== "string") continue;
+            const runtime = RUNTIME_ORDER.find((kind) => kind === item.runtime);
+            if (!runtime || !item.modelId.trim()) continue;
+            const key = `${runtime}:${item.modelId}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            // A partial catalog does not invalidate a saved favorite.
+            clean.push({ runtime, modelId: item.modelId });
+            if (clean.length === MAX_FAVORITES) break;
           }
-          return clean.slice(0, MAX_FAVORITES);
+          return clean;
         }
       }
     } catch {

@@ -63,3 +63,15 @@ test("a later approval request can put the Todo back in the queue", () => {
   };
   assert.deepEqual(mergeWorkSnapshot(approved, nextApproval), nextApproval);
 });
+
+test("late snapshots cannot make a viewed result unread again", () => {
+  const todo = { ...approved.todos[0], status: "done", completedAt: approved.todos[0].updatedAt, completionUnread: true };
+  const session = { ...approved.sessions[0], eventCount: 12, unread: true };
+  const read = { todos: [{ ...todo, completionUnread: false }], sessions: [{ ...session, unread: false }] };
+  assert.deepEqual(mergeWorkSnapshot(read, { todos: [todo], sessions: [session] }), read);
+  const next = {
+    todos: [{ ...todo, updatedAt: "2026-12-01T09:00:00Z", completedAt: "2026-12-01T09:00:00Z" }],
+    sessions: [{ ...session, eventCount: 18 }],
+  };
+  assert.deepEqual(mergeWorkSnapshot(read, next), next);
+});

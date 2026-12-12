@@ -1,8 +1,8 @@
 //! A stdio MCP server that exposes Agenta's Agent tools.
 //!
 //! The runtime launches one bridge per session and injects the session id, so
-//! a tool call can never address another Agent's Todo. The bridge holds no
-//! state: it forwards to `agentad`, which owns the clock, the policy and the
+//! a tool call can never address another Agent's Todo. The bridge keeps no
+//! durable state. Its requests go to `agentad`, which owns the clock, the policy and the
 //! credentials for external writes.
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
@@ -14,11 +14,18 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // Approval execution can wait on `lark-cli`, so allow more than a UI call.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
+// The daemon's longest in-turn wait is 120 seconds. Leave time for the HTTP reply.
+const QUESTION_READ_TIMEOUT: Duration = Duration::from_secs(125);
 
 struct Bridge {
     session_id: String,
     token: String,
     addr: SocketAddr,
+}
+
+struct QuestionReceipt {
+    id: String,
+    lease: String,
 }
 
 fn main() {
@@ -73,22 +80,32 @@ fn main() {
             .unwrap_or_default()
             .to_string();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let response = match bridge.handle(&method, params) {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err(RpcFailure::Protocol(code, message)) => {
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-            }
-            Err(RpcFailure::Daemon(message)) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "content": [{"type": "text", "text": message}],
-                    "isError": true,
-                },
-            }),
+        let (response, receipt) = match bridge.handle(&method, params) {
+            Ok((result, receipt)) => (
+                json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                receipt,
+            ),
+            Err(RpcFailure::Protocol(code, message)) => (
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+                None,
+            ),
+            Err(RpcFailure::Daemon(message)) => (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": message}],
+                        "isError": true,
+                    },
+                }),
+                None,
+            ),
         };
         if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
             break;
+        }
+        if let Some(receipt) = receipt {
+            bridge.confirm_question_reply(receipt);
         }
     }
 }
@@ -105,24 +122,31 @@ enum RpcFailure {
 }
 
 impl Bridge {
-    fn handle(&self, method: &str, params: Value) -> Result<Value, RpcFailure> {
-        match method {
-            "initialize" => Ok(json!({
+    fn handle(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Option<QuestionReceipt>), RpcFailure> {
+        let result = match method {
+            "initialize" => json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "agenta", "version": env!("CARGO_PKG_VERSION")},
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
-            "tools/call" => self.call_tool(params),
-            other => Err(RpcFailure::Protocol(
-                -32601,
-                format!("unknown method {other}"),
-            )),
-        }
+            }),
+            "ping" => json!({}),
+            "tools/list" => json!({"tools": tools()}),
+            "tools/call" => return self.call_tool(params),
+            other => {
+                return Err(RpcFailure::Protocol(
+                    -32601,
+                    format!("unknown method {other}"),
+                ))
+            }
+        };
+        Ok((result, None))
     }
 
-    fn call_tool(&self, params: Value) -> Result<Value, RpcFailure> {
+    fn call_tool(&self, params: Value) -> Result<(Value, Option<QuestionReceipt>), RpcFailure> {
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -131,6 +155,7 @@ impl Bridge {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let mut receipt = None;
         let text = match name {
             "get_todo_context" => {
                 check_handoff_args(&args, &[])?;
@@ -141,16 +166,9 @@ impl Bridge {
                 serde_json::to_string_pretty(&context).unwrap_or_else(|_| context.to_string())
             }
             "ask_user" => {
-                check_handoff_args(&args, &["question"])?;
-                let question = string_arg(&args, "question")?;
-                let action = self.rpc(
-                    "session.askUser",
-                    json!({"sessionId": self.session_id, "question": question}),
-                )?;
-                format!(
-                    "问题已保存（{}），用户可在「需要我」作答，答案将回到这段会话。",
-                    action["id"].as_str().unwrap_or_default()
-                )
+                let (text, live_receipt) = self.ask_user(&args)?;
+                receipt = live_receipt;
+                text
             }
             "schedule_followup" => self.schedule_followup(&args)?,
             "cancel_followup" => self.cancel_followup()?,
@@ -170,10 +188,66 @@ impl Bridge {
                 ))
             }
         };
-        Ok(json!({
-            "content": [{"type": "text", "text": text}],
-            "isError": false,
-        }))
+        Ok((
+            json!({
+                "content": [{"type": "text", "text": text}],
+                "isError": false,
+            }),
+            receipt,
+        ))
+    }
+
+    fn ask_user(&self, args: &Value) -> Result<(String, Option<QuestionReceipt>), RpcFailure> {
+        check_handoff_args(args, &["question", "mode"])?;
+        let question = string_arg(args, "question")?;
+        let wait = match args.get("mode").map(Value::as_str) {
+            None | Some(Some("continue")) => false,
+            Some(Some("await")) => true,
+            _ => {
+                return Err(RpcFailure::Protocol(
+                    -32602,
+                    "mode must be continue or await".into(),
+                ))
+            }
+        };
+        let action = self.rpc(
+            "session.askUser",
+            json!({"sessionId": self.session_id, "question": question}),
+        )?;
+        let id = action["id"].as_str().unwrap_or_default();
+        if wait && !id.is_empty() {
+            // An older or restarting daemon may only support the saved handoff.
+            if let Ok(reply) = self.rpc_with_timeout(
+                "session.awaitQuestion",
+                json!({"sessionId": self.session_id, "id": id}),
+                QUESTION_READ_TIMEOUT,
+            ) {
+                if let (Some(answer), Some(lease)) =
+                    (reply["answer"].as_str(), reply["lease"].as_str())
+                {
+                    return Ok((
+                        format!("用户已回答问题（{id}）。\n\n答复\n{answer}"),
+                        Some(QuestionReceipt {
+                            id: id.to_string(),
+                            lease: lease.to_string(),
+                        }),
+                    ));
+                }
+            }
+        }
+        Ok((
+            format!("问题已保存（{id}），用户可在「需要我」作答，答案将回到这段会话。"),
+            None,
+        ))
+    }
+
+    fn confirm_question_reply(&self, receipt: QuestionReceipt) {
+        // A failed write or a bridge exit leaves the durable follow-up eligible for delivery.
+        let _ = self.rpc_with_timeout(
+            "session.confirmQuestionReply",
+            json!({"sessionId": self.session_id, "id": receipt.id, "lease": receipt.lease}),
+            CONNECT_TIMEOUT,
+        );
     }
 
     fn schedule_followup(&self, args: &Value) -> Result<String, RpcFailure> {
@@ -390,6 +464,15 @@ impl Bridge {
     }
 
     fn rpc(&self, method: &str, params: Value) -> Result<Value, RpcFailure> {
+        self.rpc_with_timeout(method, params, READ_TIMEOUT)
+    }
+
+    fn rpc_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcFailure> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -398,7 +481,7 @@ impl Bridge {
         })
         .to_string();
         let response = self
-            .post(&body)
+            .post(&body, timeout)
             .map_err(|error| RpcFailure::Daemon(format!("无法连接 Agenta 守护进程：{error}")))?;
         let (status, body) = response;
         let value: Value = serde_json::from_slice(&body)
@@ -417,9 +500,9 @@ impl Bridge {
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    fn post(&self, body: &str) -> io::Result<(u16, Vec<u8>)> {
+    fn post(&self, body: &str, timeout: Duration) -> io::Result<(u16, Vec<u8>)> {
         let mut stream = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT)?;
-        stream.set_read_timeout(Some(READ_TIMEOUT))?;
+        stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
         let request = format!(
             "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -650,16 +733,19 @@ fn tools() -> Value {
         },
         {
             "name": "ask_user",
-            "description": "异步向用户提出明确问题并持久保存到「需要我」，适合后台、定时跟进或无人值守会话（以及无原生提问工具的运行时）。用户稍后作答时答案会回到原会话，重启后仍可处理；前台在线交互且运行时支持原生提问工具（如 request_user_input）时，优先使用原生提问。",
+            "description": "向用户提问并持久保存到「需要我」。continue（默认）立即返回，适合后台或可继续做其他工作的提问。await 在当前工具调用中等待答复（Codex 最多 120 秒，ACP 最多 45 秒）。若返回保存回执，答复会由 Agenta 送回原会话，重启后仍可处理。前台在线交互优先使用运行时提供的原生提问工具。",
             "inputSchema": {
                 "type": "object",
-                "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 4000}},
+                "properties": {
+                    "question": {"type": "string", "minLength": 1, "maxLength": 4000},
+                    "mode": {"type": "string", "enum": ["continue", "await"], "default": "continue"}
+                },
                 "required": ["question"], "additionalProperties": false
             }
         },
         {
             "name": "schedule_followup",
-            "description": "为当前 Todo 安排一次自动跟进：到点后 Agenta 会唤醒这段对话，让你继续推进。同一会话同一 Todo 只保留一个跟进，再次调用会替换它。适合等待 CI、等对方回复、隔一段时间再检查的场景。",
+            "description": "为当前 Todo 安排一次自动跟进。到点后 Agenta 会唤醒这段对话。同一会话同一 Todo 只保留一个待执行跟进，再次调用会替换它。收到包含时间的成功回执后再告诉用户已安排，失败时说明原因。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -933,8 +1019,23 @@ mod tests {
                 ));
             }
         }
+        assert!(matches!(
+            bridge.call_tool(json!({"name": "ask_user", "arguments": {"question": "Which release?", "mode": "invalid"}})),
+            Err(RpcFailure::Protocol(-32602, _))
+        ));
         let server = std::thread::spawn(move || {
-            for method in ["session.getTodoContext", "session.askUser"] {
+            for (method, result) in [
+                ("session.getTodoContext", json!({"title": "Edited goal"})),
+                ("session.askUser", json!({"id": "legacy-id"})),
+                ("session.askUser", json!({"id": "live-id"})),
+                (
+                    "session.awaitQuestion",
+                    json!({"answer": "Release 7", "lease": "live-lease"}),
+                ),
+                ("session.confirmQuestionReply", json!({"confirmed": true})),
+                ("session.askUser", json!({"id": "deferred-id"})),
+                ("session.awaitQuestion", Value::Null),
+            ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(CONNECT_TIMEOUT)).unwrap();
                 let mut reader = Reader::new(&mut stream);
@@ -950,9 +1051,15 @@ mod tests {
                 assert_eq!(body["method"], method);
                 assert_eq!(body["params"]["sessionId"], "bound-session");
                 assert!(body["params"].get("todoId").is_none());
-                let result =
-                    json!({"result": {"id": "question-id", "title": "Edited goal"}, "error": null})
-                        .to_string();
+                if method == "session.askUser" {
+                    assert_eq!(body["params"]["question"], "Which release?");
+                    assert!(body["params"].get("mode").is_none());
+                }
+                if method == "session.confirmQuestionReply" {
+                    assert_eq!(body["params"]["id"], "live-id");
+                    assert_eq!(body["params"]["lease"], "live-lease");
+                }
+                let result = json!({"result": result, "error": null}).to_string();
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
@@ -962,7 +1069,7 @@ mod tests {
                 .unwrap();
             }
         });
-        let context = bridge
+        let (context, _) = bridge
             .call_tool(json!({"name": "get_todo_context"}))
             .ok()
             .unwrap();
@@ -970,10 +1077,26 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Edited goal"));
-        bridge
-            .call_tool(json!({"name": "ask_user", "arguments": {"question": "Which release?"}}))
-            .ok()
-            .unwrap();
+        let call = |mode: Option<&str>| {
+            let mut arguments = json!({"question": "Which release?"});
+            if let Some(mode) = mode {
+                arguments["mode"] = json!(mode);
+            }
+            bridge
+                .call_tool(json!({"name": "ask_user", "arguments": arguments}))
+                .ok()
+                .unwrap()
+        };
+        let (legacy, receipt) = call(None);
+        assert!(receipt.is_none());
+        assert!(legacy["content"][0]["text"].as_str().unwrap().contains("legacy-id"));
+        let (live, receipt) = call(Some("await"));
+        assert!(live["content"][0]["text"].as_str().unwrap().contains("Release 7"));
+        assert!(live.get("lease").is_none());
+        bridge.confirm_question_reply(receipt.unwrap());
+        let (deferred, receipt) = call(Some("await"));
+        assert!(receipt.is_none());
+        assert!(deferred["content"][0]["text"].as_str().unwrap().contains("deferred-id"));
         server.join().unwrap();
     }
 }

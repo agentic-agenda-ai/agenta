@@ -126,17 +126,18 @@ function installFixture() {
       const { id, method, params } = JSON.parse(message);
       const emit = (payload) => this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
       fixture.calls.push({ method, params });
-      if (fixture.fail[method]) {
-        fixture.fail[method] -= 1;
-        emit({ error: { message: "Fixture request failed" } });
-        return;
-      }
-      const respond = (result) => {
+      const settle = (payload) => {
         if (fixture.hold[method]) {
           fixture.hold[method] = false;
-          fixture.delayed[method] = () => { delete fixture.delayed[method]; emit({ result }); };
-        } else emit({ result });
+          fixture.delayed[method] = () => { delete fixture.delayed[method]; emit(payload); };
+        } else emit(payload);
       };
+      if (fixture.fail[method]) {
+        fixture.fail[method] -= 1;
+        settle({ error: { message: "Fixture request failed" } });
+        return;
+      }
+      const respond = (result) => settle({ result });
       switch (method) {
         case "app.bootstrap": return respond(snapshot);
         case "session.events": return respond({
@@ -144,6 +145,17 @@ function installFixture() {
           events: events[params.sessionId].filter(({ seq }) => seq > (params.afterSeq ?? 0)),
         });
         case "session.queue": return respond(fixture.queue);
+        case "session.queueSendNow": {
+          fixture.queue = { ...fixture.queue, messages: fixture.queue.messages.filter(({ id }) => id !== params.id) };
+          return respond(fixture.queue);
+        }
+        case "session.queueEdit": {
+          fixture.queue = {
+            ...fixture.queue, messages: fixture.queue.messages.map((entry) =>
+              entry.id === params.id ? { ...entry, text: params.text } : entry),
+          };
+          return respond(fixture.queue);
+        }
         case "session.changeSources": return respond(sources);
         case "session.changes": return respond(params.source.kind === "uncommitted" ? { diff: "", stat: "" } : diff);
         case "session.artifacts": return respond([report]);
@@ -214,8 +226,16 @@ function installFixture() {
           }
           return respond({ ok: true });
         }
+        case "session.send": {
+          const failure = fixture.sendFailure;
+          fixture.sendFailure = undefined;
+          if (failure) {
+            if (failure.event) fixture.event("error", failure.event.data, { text: failure.event.text });
+            return emit({ error: { code: -32000, message: failure.message } });
+          }
+          return respond({ ok: true });
+        }
         case "session.queueAdd":
-        case "session.send":
         case "session.resume":
         case "session.approve":
         case "session.interrupt": return respond({ ok: true });
@@ -682,9 +702,28 @@ async function run() {
     });
     await page(() => { window.fixture.fail["session.send"] = 1; });
     await click(".composer-send-actions .send-button");
-    await shows(".composer-attachment-error", "消息发送失败，请重试。");
+    await shows(".composer-send-notice", "消息发送失败，请重试。");
     await value(field, "Will fail rollback");
     assert.equal(await page(() => Boolean(document.querySelector(".composer-stop"))), false);
+    await click("nav button", "other");
+    await shows(".transcript-rows", "Other prompt");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-send-notice"))), false);
+    await click("nav button", "project");
+    await shows(".composer-send-notice", "消息发送失败，请重试。");
+    await value(field, "Will fail rollback");
+    await page(() => {
+      window.fixture.fail["session.send"] = 1;
+      window.fixture.hold["session.send"] = true;
+    });
+    await click(".composer-send-actions .send-button");
+    await waitCall("session.send");
+    await click("nav button", "other");
+    await shows(".transcript-rows", "Other prompt");
+    await release("session.send");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-send-notice"))), false);
+    await click("nav button", "project");
+    await shows(".composer-send-notice", "消息发送失败，请重试。");
+    await value(field, "Will fail rollback");
     await fill(field, "");
     process.stdout.write(`OPTIMISTIC_STOP_MS=${stopElapsedMs}\n`);
     log("CONV-OPTIMISTIC-STOP");
@@ -880,7 +919,9 @@ async function run() {
     await fill(field, "Keep this Codex follow-up");
     const sendsBeforeSteer = await count("session.send");
     await sendWithModifier();
-    await shows(".composer-attachment-error", codexSteerError);
+    await shows(".composer-send-notice", "消息仍在输入框。");
+    await click(".composer-send-notice button", "详情");
+    await shows(".composer-send-notice pre", codexSteerError);
     await value(field, "Keep this Codex follow-up");
     assert.equal((await lastCall("session.steer")).expectedTurnId, "resumed-turn");
     assert.equal((await lastCall("session.steer")).queueIfUnavailable, true);
@@ -914,6 +955,7 @@ async function run() {
       window.fixture.updateQueue({ messages: [], paused: false, sendingId: null, error: null });
     });
     await until(() => !document.querySelector(".conversation-queue"));
+    await until(() => !document.querySelector(".composer-send-notice"));
 
     await page(() => window.fixture.update({ status: "running", turnId: "late-steer" }));
     await fill(field, "Delivered before queue refresh");
@@ -939,6 +981,78 @@ async function run() {
     await page(() => window.fixture.update({ status: "waiting_input", turnId: null }));
     log("CONV-CODEX-STEER-RACE");
 
+    // Read the legacy failure from history, then reproduce the same error from both live sources.
+    const restoreFailure = '无法恢复原 ACP 会话，消息尚未发送: session/load 失败: {"code":-32000,"message":"Authentication required"}';
+    const loginMessage = "请登录 Antigravity 后重试。";
+    const sendNotice = ".composer-send-notice";
+    await page((message) => {
+      window.fixture.update({ todoId: null, runtime: "antigravity", model: "gemini-4-neon", nativeSessionId: "agy-fixture" });
+      window.fixture.event("error", null, { text: "运行时出错：" + message }, false);
+    }, restoreFailure);
+    await click("nav button", "other");
+    await shows(".transcript-rows", "Other prompt");
+    await click("nav button", "project");
+    await shows(sendNotice, loginMessage);
+
+    await fill(field, "?");
+    await page((message) => {
+      window.fixture.sendFailure = {
+        message,
+        event: { data: { phase: "before_send", reason: "authentication_required" }, text: "运行时出错：" + message },
+      };
+    }, restoreFailure);
+    const authSendCount = await count("session.send");
+    await click(".composer-send-actions .send-button");
+    await until((count) => window.fixture.calls.filter(({ method }) => method === "session.send").length === count + 1, authSendCount);
+    await value(field, "?");
+    await shows(sendNotice, loginMessage);
+    assert.deepEqual(await page((notice) => {
+      const banner = document.querySelector(notice);
+      const transcript = document.querySelector(".transcript-rows");
+      return {
+        count: document.querySelectorAll(notice).length,
+        outsideEditor: !banner.closest(".todo-composer"),
+        detailsCollapsed: banner.querySelector("pre").hidden,
+        leakedError: transcript.innerText.includes("Authentication required") ||
+          Boolean(document.querySelector(".composer-attachment-error")),
+        authToast: [...document.querySelectorAll("[data-toast=error]")].some((toast) =>
+          toast.innerText.includes("Authentication required")),
+        unsentBubble: Boolean(transcript.querySelector(".is-optimistic")) ||
+          [...transcript.querySelectorAll(".transcript-message")].some((message) => message.innerText.trim() === "?"),
+      };
+    }, sendNotice), {
+      count: 1, outsideEditor: true, detailsCollapsed: true, leakedError: false, authToast: false, unsentBubble: false,
+    });
+    await click(`${sendNotice} button`, "详情");
+    await shows(`${sendNotice} pre`, "Authentication required");
+    await click("nav button", "other");
+    await shows(".transcript-rows", "Other prompt");
+    assert.equal(await page((notice) => Boolean(document.querySelector(notice)), sendNotice), false);
+    await click("nav button", "project");
+    await shows(sendNotice, loginMessage);
+    await value(field, "?");
+    assert.equal(await page((notice) => document.querySelector(`${notice} pre`).hidden, sendNotice), true);
+
+    await page(() => { window.fixture.hold["session.send"] = true; });
+    await click(".composer-send-actions .send-button");
+    await waitCall("session.send");
+    await shows(sendNotice, loginMessage);
+    await release("session.send");
+    await until((notice) => !document.querySelector(notice), sendNotice);
+    await value(field, "");
+    await page(() => {
+      window.fixture.event("user_message", null, { text: "?" });
+      window.fixture.event("turn_started", { turn: { id: "provider-turn" } });
+      window.fixture.event("error", { turnId: "provider-turn", reason: "authentication_required" }, {
+        text: "Authentication required during the running turn",
+      });
+      window.fixture.event("turn_completed", { turn: { id: "provider-turn" } }, { status: "failed" });
+    });
+    await shows(".transcript-rows", "Authentication required during the running turn");
+    assert.equal(await page((notice) => Boolean(document.querySelector(notice)), sendNotice), false);
+    await page(() => window.fixture.update({ todoId: "todo", runtime: "codex", model: "fixture-model", nativeSessionId: null }));
+    log("CONV-ANTIGRAVITY-BEFORE-SEND");
+
     // CONV-ASYNC-SEND-FAIL: Async post-RPC failure never loses messages (auto-restores or offers retry/restore actions)
     await fill(field, "Lost on async auth fail");
     const sendAsyncBefore1 = await count("session.send");
@@ -950,7 +1064,7 @@ async function run() {
       window.fixture.update({ status: "failed", turnId: null });
     });
     await value(field, "Lost on async auth fail");
-    await shows(".composer-attachment-error", "Authentication required");
+    await shows(".transcript-rows", "运行时出错：session/load 失败：Authentication required");
     await until(() => !document.querySelector(".transcript-message.is-optimistic"));
     await fill(field, "");
     await value(field, "");
@@ -1347,16 +1461,218 @@ async function run() {
     await shows('.composer-footer-permission[data-mode="accept-edits"]', "自动接受编辑");
     assert.equal(await createWithMode("Override the mode once"), "accept-edits");
     log("COMPOSER-ANTIGRAVITY-AGENT-DEFAULT");
+
+    await click("nav button", "project");
+    await page(() => {
+      window.fixture.event("assistant_message", { itemId: "thread-find-formatting" }, {
+        text: "Search the **rare** phrase.\n\nSearch the _rare_ phrase again.",
+      });
+      window.fixture.event("plan", {}, {
+        text: "# Detailed plan\n\n" + Array.from({ length: 23 }, (_, index) => "- Item " + (index + 1)).join("\n") +
+          "\n- Unfold this distant result",
+      });
+    });
+    await shows(".transcript-rows", "Detailed plan");
+    await page((selector) => {
+      const input = document.querySelector(selector);
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    const findInput = '[data-thread-find-bar] input';
+    const findKey = (key, shiftKey = false) => page((selector, key, shiftKey) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", {
+        key, shiftKey, bubbles: true, cancelable: true,
+      }));
+    }, findInput, key, shiftKey);
+    await until((selector) => document.activeElement === document.querySelector(selector), findInput);
+    await fill(findInput, "THE RARE PHRASE");
+    await until(() => CSS.highlights.get("t3-thread-find")?.size === 2);
+    assert.deepEqual(await page(() => [...CSS.highlights.get("t3-thread-find")].map((range) => range.toString())), [
+      "the rare phrase", "the rare phrase",
+    ]);
+    const initialFind = await page(() => document.querySelector('[data-thread-find-bar] [aria-live="polite"]').textContent);
+    await findKey("Enter");
+    await until((initial) => document.querySelector('[data-thread-find-bar] [aria-live="polite"]').textContent !== initial, initialFind);
+    await findKey("Enter", true);
+    await until((initial) => document.querySelector('[data-thread-find-bar] [aria-live="polite"]').textContent === initial, initialFind);
+    await page(() => window.fixture.event("assistant_message", { itemId: "thread-find-refresh" }, { text: "The rare phrase streamed." }));
+    await until(() => CSS.highlights.get("t3-thread-find")?.size === 3);
+    assert.equal(await page(() => document.querySelector('[data-thread-find-bar] [aria-live="polite"]').textContent), initialFind);
+    await fill(findInput, "unfold this distant result");
+    await until(() => !document.querySelector(".conversation-proposed-plan [data-thread-find-fold]"));
+    await findKey("Escape");
+    await until((selector) => !document.querySelector("[data-thread-find-bar]") &&
+      !CSS.highlights.has("t3-thread-find") && document.activeElement === document.querySelector(selector), field);
+    log("CONV-THREAD-FIND");
+
+    await page(() => {
+      for (let index = 0; index < 30; index++) {
+        window.fixture.event("assistant_message", { itemId: "scroll-" + index }, { text: "Scroll sample " + index });
+      }
+    });
+    await until(() => document.querySelector(".transcript-rows").textContent.includes("Scroll sample 29"));
+    await page(() => { document.querySelector(".event-log").scrollTop = 180; });
+    await exists(".transcript-jump");
+    await click("nav button", "other");
+    await shows(".transcript-rows", "Other prompt");
+    await click("nav button", "project");
+    await until(() => Math.abs(document.querySelector(".event-log").scrollTop - 180) < 4);
+    log("CONV-TIMELINE-RESTORE");
+
+    await page(() => {
+      window.fixture.update({ status: "waiting_input", turnId: null });
+      window.fixture.updateQueue({
+        messages: [
+          { id: "queue-first", text: "Queue first", attachmentNames: [] },
+          { id: "queue-latest", text: "Queue latest", attachmentNames: [] },
+        ],
+        paused: true, error: null, sendingId: null,
+      });
+    });
+    await shows(".conversation-queue", "Queue latest");
+    await fill(field, "Rejected queue entry");
+    await page(() => {
+      window.fixture.fail["session.queueAdd"] = 1;
+      window.fixture.hold["session.queueAdd"] = true;
+    });
+    await click('.composer-send-actions .send-button[data-action="queue"]');
+    await waitCall("session.queueAdd");
+    await shows(".conversation-queue", "Rejected queue entry");
+    await fill(field, "Newer editor draft");
+    await release("session.queueAdd");
+    await shows(".composer-send-notice", "消息发送失败，请重试。");
+    await value(field, "Newer editor draft");
+    await shows(".composer-stash-preview", "Rejected queue entry");
+    await until(() => !document.querySelector(".conversation-queue").innerText.includes("Rejected queue entry"));
+    await click(".composer-stash-actions button", "取回");
+    await value(field, "Rejected queue entry");
+    await click(".composer-stash-actions button", "清空");
+    await shows(".composer-attachments", "second.txt");
+
+    await fill(field, "");
+    await page((selector) => {
+      const editor = document.querySelector(selector);
+      editor.focus();
+      editor.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Enter", metaKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    }, field);
+    await until(() => window.fixture.calls.some((call) => call.method === "session.queueSendNow" && call.params.id === "queue-first"));
+    await until(() => !document.querySelector(".conversation-queue").textContent.includes("Queue first"));
+
+    await page((selector) => {
+      const editor = document.querySelector(selector);
+      editor.focus();
+      getSelection().collapse(editor, 0);
+      editor.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true, cancelable: true }));
+    }, field);
+    const queueEditor = '.conversation-queue textarea[aria-label="编辑排队消息"]';
+    await value(queueEditor, "Queue latest");
+    await fill(queueEditor, "Queue edit to save");
+    const submitQueueEdit = () => page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Enter", metaKey: true, bubbles: true, cancelable: true,
+      }));
+    }, queueEditor);
+    await page(() => { window.fixture.fail["session.queueEdit"] = 1; });
+    const queueEditCount = await count("session.queueEdit");
+    await submitQueueEdit();
+    await until((count) => window.fixture.calls.filter(({ method }) => method === "session.queueEdit").length === count + 1, queueEditCount);
+    await exists(`${queueEditor}:enabled`);
+    await value(queueEditor, "Queue edit to save");
+    assert.equal(await page(() => window.fixture.queue.messages[0].text), "Queue latest");
+    await submitQueueEdit();
+    await shows(".conversation-queue", "Queue edit to save");
+    await click(".conversation-queue .conversation-queue-row button", "编辑");
+    await fill(queueEditor, "Keep this racing edit");
+    await page(() => window.fixture.updateQueue({ messages: [], paused: false, error: null, sendingId: null }));
+    await shows(".composer-stash-preview", "Keep this racing edit");
+    await value(field, "");
+    await shows(".composer-attachments", "second.txt");
+    log("CONV-QUEUE-KEYBOARD-RECOVERY");
+    await page((selector) => {
+      const editor = document.querySelector(selector);
+      editor.focus();
+      const data = new DataTransfer();
+      data.setData("text/plain", "~~~sh\necho \n~~~");
+      editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    }, field);
+    await shows(field + " pre code", "echo");
+    await page((selector) => {
+      const code = document.querySelector(selector + " pre code");
+      getSelection().collapse(code.firstChild, code.firstChild.length);
+      document.execCommand("insertText", false, "$HOME");
+    }, field);
+    await shows(field + " pre code", "$HOME");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-palette:popover-open"))), false);
+    log("CONV-LITERAL-CODE-TRIGGERS");
+
+    await click("nav button", "multi");
+    await shows(".session-conversation[data-inline] .transcript-rows", "First project prompt");
+    const legacyHandoff = "This session was recorded with model `gpt-before` but is resuming with `gpt-after`. "
+      + "Consider switching back to `gpt-before` as it may affect Codex performance.";
+    const warning = legacyHandoff + " Check the runtime configuration.";
+    await page((legacy, warning) => {
+      const fixture = window.fixture;
+      const save = (kind, data, extra) => fixture.event(kind, data, extra, false);
+      const turn = { turnId: "handoff-prior" };
+      save("user_message", {}, { text: "Prompt for the previous model" });
+      save("turn_started", turn, { createdAt: "2026-12-04T08:01:00Z" });
+      save("tool_completed", { itemId: "handoff-command", ...turn }, {
+        tool: "bash", title: "Previous model command", status: "completed", createdAt: "2026-12-04T08:01:01Z",
+      });
+      save("assistant_message", turn, { text: "Reply from the previous model", createdAt: "2026-12-04T08:01:02Z" });
+      save("turn_completed", turn, { status: "completed", createdAt: "2026-12-04T08:01:03Z" });
+      save("notice", {}, { text: legacy });
+      save("notice", {}, { text: legacy });
+      save("notice", {}, { text: warning });
+      fixture.resyncHistory();
+    }, legacyHandoff, warning);
+    await shows(".transcript-rows", warning);
+
+    const longModel = "Antigravity · Gemini " + "Extended ".repeat(30).trimEnd();
+    await page((legacy, longModel) => {
+      const fixture = window.fixture;
+      fixture.event("notice", { modelHandoff: { from: "Codex · GPT After", to: longModel } });
+      fixture.event("status", { modelHandoff: { from: longModel, to: "Codex · GPT Before" } }, {
+        status: "failed", text: "Runtime failure after handoff",
+      });
+      fixture.event("notice", {}, { text: legacy });
+    }, legacyHandoff, longModel);
+    await shows(".transcript-rows", "Runtime failure after handoff");
+    const labels = [
+      "上下文交接 · gpt-before → gpt-after",
+      "上下文交接 · Codex · GPT After → " + longModel,
+      "上下文交接 · " + longModel + " → Codex · GPT Before",
+      "上下文交接 · gpt-before → gpt-after",
+    ];
+    assert.deepEqual(await page(() => [...document.querySelectorAll("[data-model-handoff]")].map(
+      (row) => [row.textContent, row.querySelector("span[title]")?.title],
+    )), labels.map((label) => [label, label]));
+    assert.deepEqual(await page((prefix) => [...document.querySelectorAll('[data-tone="notice"] .transcript-milestone-label')]
+      .map((label) => label.textContent).filter((text) => text.startsWith(prefix)), legacyHandoff), [warning]);
+    assert.ok(await page(() => {
+      const rows = [...document.querySelectorAll("[data-model-handoff]")];
+      const reply = rows[0].previousElementSibling;
+      const longLabel = rows[1].querySelector("span[title]");
+      return reply.textContent.includes("Reply from the previous model") &&
+        reply.previousElementSibling.matches("details.transcript-finished-work:not([open])") &&
+        rows.every((row) => !row.closest("details") && !row.querySelector("details, button, summary")) &&
+        longLabel.scrollWidth > longLabel.clientWidth &&
+        getComputedStyle(longLabel).textOverflow === "ellipsis" &&
+        getComputedStyle(longLabel).whiteSpace === "nowrap";
+    }));
+    log("CONV-MODEL-HANDOFF");
   } finally {
     win.destroy();
   }
 }
 
 app.whenReady().then(run).then(() => {
-  rmSync(profile, { recursive: true, force: true });
+  rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
   app.exit(0);
 }).catch((error) => {
   console.error(error);
-  rmSync(profile, { recursive: true, force: true });
+  rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
   app.exit(1);
 });

@@ -11,4 +11,4 @@ export type TodoFilters = TodoScope & {
   tag: string;
 };
 
-export type TodoShortcut = { kind: "workspace" | "group" | "project"; id: string };
+export type TodoShortcut = { kind: "workspace" | "group" | "project" | "agent"; id: string };

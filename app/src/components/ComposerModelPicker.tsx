@@ -1,5 +1,5 @@
 import { CheckIcon, SearchIcon, StarIcon as LucideStarIcon, XIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { t } from "../lib/i18n";
 import { runtimeLabel } from "../lib/format";
 import {
@@ -8,9 +8,11 @@ import {
   loadFavoriteModels,
   normalizeEffort,
   pickEffortForModel,
+  resolveModelChoice,
   RUNTIME_ORDER,
   runtimeIsUsable,
   saveFavoriteModels,
+  searchModelChoices,
   toggleFavoriteModel,
   type FavoriteModelRef,
   type UnifiedModelChoice,
@@ -30,6 +32,14 @@ type RailTab = "favorites" | RuntimeKind;
 
 function modelKey(runtime: RuntimeKind, id: string) {
   return `${runtime}:${id}`;
+}
+
+function unavailableModel(runtime: RuntimeKind, id: string): UnifiedModelChoice {
+  const { title, provider } = formatModelTitle(runtime, id, "");
+  return {
+    runtime, id, runtimeName: runtimeLabel[runtime], name: title, rawName: id, provider,
+    description: "", efforts: [], codexFast: false, isDefault: false,
+  };
 }
 
 export function ComposerModelPicker({
@@ -104,6 +114,7 @@ export function ComposerModelPicker({
   const effortColumnRef = useRef<HTMLDivElement>(null);
   const popover = useComposerPopover(anchor);
   const composing = useRef(false);
+  const listId = useId();
   const [optimisticTarget, setOptimisticTarget] = useState<{
     runtime: RuntimeKind;
     modelId: string;
@@ -135,14 +146,24 @@ export function ComposerModelPicker({
   const effectiveEffort = normalizeEffort(optimisticTarget ? optimisticTarget.effort : activeEffort);
   const effectiveFast = optimisticTarget?.fast ?? codexFast;
 
+  const catalogSelection = useMemo(
+    () => effectiveRuntime && effectiveModelId ? resolveModelChoice(models, effectiveRuntime, effectiveModelId) : undefined,
+    [effectiveRuntime, effectiveModelId, models],
+  );
+  const activeModel = useMemo(() => {
+    if (!effectiveRuntime || !effectiveModelId) return undefined;
+    return catalogSelection ?? unavailableModel(effectiveRuntime, effectiveModelId);
+  }, [catalogSelection, effectiveRuntime, effectiveModelId]);
+  const activeKey = activeModel && modelKey(activeModel.runtime, activeModel.id);
+
   const [favorites, setFavorites] = useState<FavoriteModelRef[]>(() => loadFavoriteModels(models));
   const [railTab, setRailTab] = useState<RailTab>(() => {
-    const activeKey = effectiveRuntime && effectiveModelId ? modelKey(effectiveRuntime, effectiveModelId) : undefined;
-    const isFav = activeKey && favorites.some((fav) => modelKey(fav.runtime, fav.modelId) === activeKey);
-    return isFav ? "favorites" : effectiveRuntime ?? "favorites";
+    return favorites.some((fav) => modelKey(fav.runtime, fav.modelId) === activeKey)
+      ? "favorites"
+      : effectiveRuntime ?? "favorites";
   });
   const [search, setSearch] = useState("");
-  const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const [highlightedKey, setHighlightedKey] = useState<string>();
 
   const modelByKey = useMemo(
     () => new Map(models.map((entry) => [modelKey(entry.runtime, entry.id), entry])),
@@ -152,48 +173,40 @@ export function ComposerModelPicker({
     () => new Set(favorites.map((entry) => modelKey(entry.runtime, entry.modelId))),
     [favorites],
   );
+  const favoriteModels = useMemo(() => favorites.map(({ runtime, modelId }) =>
+    modelByKey.get(modelKey(runtime, modelId)) ?? unavailableModel(runtime, modelId),
+  ), [favorites, modelByKey]);
   const runtimeByKind = useMemo(
     () => new Map(runtimes.map((entry) => [entry.kind, entry])),
     [runtimes],
   );
 
-  const query = search.trim().toLowerCase();
+  const query = search.trim();
   const visibleModels = useMemo(() => {
-    if (query) {
-      return models.filter((entry) =>
-        [entry.name, entry.rawName, entry.id, entry.provider, entry.runtimeName, runtimeLabel[entry.runtime]]
-          .some((part) => part?.toLowerCase().includes(query)),
-      );
-    }
-    if (railTab === "favorites") {
-      return favorites.flatMap((fav) => {
-        const entry = modelByKey.get(modelKey(fav.runtime, fav.modelId));
-        return entry ? [entry] : [];
-      });
-    }
-    return models.filter((entry) => entry.runtime === railTab);
-  }, [favorites, modelByKey, models, query, railTab]);
+    if (!query && railTab === "favorites") return favoriteModels;
+    const candidates = new Map(modelByKey);
+    for (const entry of favoriteModels) candidates.set(modelKey(entry.runtime, entry.id), entry);
+    if (activeModel && activeKey) candidates.set(activeKey, activeModel);
+    const choices = [...candidates.values()];
+    return query ? searchModelChoices(choices, query) : choices.filter((entry) => entry.runtime === railTab);
+  }, [activeKey, activeModel, favoriteModels, modelByKey, query, railTab]);
+  const rows = visibleModels.map((model) => ({
+    model, key: modelKey(model.runtime, model.id), blocked: modelBlockedReason(model),
+  }));
+  const selectableRows = rows.filter((row) => !row.blocked);
+  const highlighted = selectableRows.find((row) => row.key === highlightedKey)
+    ?? (!query ? selectableRows.find((row) => row.key === activeKey) : undefined)
+    ?? selectableRows[0];
+  const highlightedIndex = highlighted ? rows.indexOf(highlighted) : -1;
 
   useLayoutEffect(() => {
     searchInput.current?.focus({ preventScroll: true });
   }, [anchor]);
 
-  useEffect(() => {
-    setFavorites((current) => {
-      const next = current.filter((fav) => modelByKey.has(modelKey(fav.runtime, fav.modelId)));
-      return next.length === current.length ? current : next;
-    });
-  }, [modelByKey]);
-
   useLayoutEffect(() => {
-    const activeIndex = visibleModels.findIndex(
-      (entry) => entry.runtime === effectiveRuntime && entry.id === effectiveModelId,
-    );
-    const index = Math.max(0, activeIndex);
-    setHighlightedIndex(index);
-    if (modelList.current) modelList.current.scrollTop = 0;
-    revealModel(index);
-  }, [railTab, query]);
+    if (highlightedKey !== highlighted?.key) setHighlightedKey(highlighted?.key);
+    revealModel(highlightedIndex);
+  }, [highlighted?.key, highlightedIndex, highlightedKey, visibleModels]);
 
   function revealModel(index: number) {
     const list = modelList.current;
@@ -205,38 +218,28 @@ export function ComposerModelPicker({
     else if (option.bottom > viewport.bottom) list.scrollTop += option.bottom - viewport.bottom;
   }
 
-  function focusEffort(target: "levels" | "any" = "levels") {
+  function focusEffort() {
     const container = effortColumnRef.current;
-    if (!container) return;
-    const checkedLevel = container.querySelector<HTMLElement>(
+    const level = container?.querySelector<HTMLElement>(
       '[data-effort-level][aria-checked="true"]:not(:disabled)',
-    );
-    const firstLevel = container.querySelector<HTMLElement>('[data-effort-level]:not(:disabled)');
-    const anyRow =
-      target === "any" ? container.querySelector<HTMLElement>('[data-effort-row]:not(:disabled)') : null;
-    const targetEl = checkedLevel ?? firstLevel ?? anyRow;
-    if (targetEl) {
-      targetEl.focus({ preventScroll: true });
-    } else {
-      popover.current?.focus({ preventScroll: true });
-    }
+    ) ?? container?.querySelector<HTMLElement>('[data-effort-level]:not(:disabled)');
+    level?.focus({ preventScroll: true });
+    level?.scrollIntoView({ block: "nearest" });
+    return Boolean(level);
   }
 
-  // Right Effort column + Footer always follow the active selected model (never pointer hover).
-  const activeModel = useMemo(() => {
-    if (effectiveRuntime && effectiveModelId) {
-      const exact = modelByKey.get(modelKey(effectiveRuntime, effectiveModelId));
-      if (exact) return exact;
-    }
-    return visibleModels[0] ?? models[0];
-  }, [effectiveModelId, effectiveRuntime, modelByKey, models, visibleModels]);
+  const selectedOrDefaultEffort = pickEffortForModel(activeModel, effectiveEffort);
 
-  const selectedOrDefaultEffort = activeModel
-    ? pickEffortForModel(activeModel, effectiveEffort)
-    : undefined;
+  function modelAvailabilityReason(model: UnifiedModelChoice): string | undefined {
+    if (!connected) return t("连接恢复后可用");
+    if (!runtimeIsUsable(runtimeByKind.get(model.runtime))) return t("运行时当前不可用");
+    if (!modelByKey.has(modelKey(model.runtime, model.id))) return t("当前不可用");
+    return undefined;
+  }
 
   function modelBlockedReason(model: UnifiedModelChoice): string | undefined {
-    if (!connected) return t("连接恢复后可用");
+    const unavailable = modelAvailabilityReason(model);
+    if (unavailable) return unavailable;
     if (isSession && runtimeBusy && model.runtime !== sessionRuntime) {
       return t("当前回合结束后可切换运行时");
     }
@@ -247,7 +250,7 @@ export function ComposerModelPicker({
   }
 
   function handleSelectModel(model: UnifiedModelChoice, chosenEffort?: string) {
-    if (modelBlockedReason(model)) return;
+    if (modelBlockedReason(model) || (chosenEffort !== undefined && !model.efforts.includes(chosenEffort))) return;
     const effort = chosenEffort ?? pickEffortForModel(model, effectiveEffort);
     const nextFast =
       model.runtime === "codex"
@@ -264,19 +267,19 @@ export function ComposerModelPicker({
       fast: nextFast,
     };
     setOptimisticTarget(nextTarget);
-    const visibleIndex = visibleModels.findIndex(
-      (entry) => entry.runtime === model.runtime && entry.id === model.id,
-    );
-    if (visibleIndex >= 0) setHighlightedIndex(visibleIndex);
+    const key = modelKey(model.runtime, model.id);
+    if (rows.some((row) => row.key === key)) setHighlightedKey(key);
     onSelectTarget(nextTarget);
     if (chosenEffort === undefined) {
-      requestAnimationFrame(() => focusEffort("levels"));
+      requestAnimationFrame(() => {
+        if (!focusEffort()) searchInput.current?.focus({ preventScroll: true });
+      });
     }
   }
 
   function handleSelectFast(nextFast: boolean) {
     if (!activeModel || activeModel.runtime !== "codex" || modelBlockedReason(activeModel)) return;
-    if (nextFast === effectiveFast) return;
+    if (nextFast === effectiveFast || (nextFast && !activeModel.codexFast)) return;
     const nextTarget = {
       runtime: activeModel.runtime,
       modelId: activeModel.id,
@@ -288,11 +291,28 @@ export function ComposerModelPicker({
   }
 
   function handleToggleFavorite(ref: FavoriteModelRef) {
-    setFavorites((current) => {
-      const next = toggleFavoriteModel(current, ref);
-      saveFavoriteModels(next);
-      return next;
-    });
+    const next = toggleFavoriteModel(favorites, ref);
+    if (railTab === "favorites" && !query && next.length < favorites.length) {
+      searchInput.current?.focus({ preventScroll: true });
+    }
+    setFavorites(next);
+    saveFavoriteModels(next);
+  }
+
+  function changeSearch(value: string) {
+    setSearch(value);
+    setHighlightedKey(undefined);
+    if (modelList.current) modelList.current.scrollTop = 0;
+  }
+
+  function selectRailTab(tab: RailTab) {
+    setRailTab(tab);
+    changeSearch("");
+    searchInput.current?.focus({ preventScroll: true });
+  }
+
+  function optionId(key: string) {
+    return `${listId}-${encodeURIComponent(JSON.stringify(key))}`;
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
@@ -300,6 +320,7 @@ export function ComposerModelPicker({
       if (event.key === "Escape") event.stopPropagation();
       return;
     }
+    if (event.defaultPrevented) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -307,16 +328,15 @@ export function ComposerModelPicker({
       return;
     }
     if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) {
-      const favIndex = Number(event.key) - 1;
-      const fav = favorites[favIndex];
-      const model = fav ? modelByKey.get(modelKey(fav.runtime, fav.modelId)) : undefined;
-      if (model && !modelBlockedReason(model)) {
+      const model = favoriteModels[Number(event.key) - 1];
+      if (model) {
         event.preventDefault();
         event.stopPropagation();
-        handleSelectModel(model);
+        if (!event.repeat) handleSelectModel(model);
       }
       return;
     }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 
     const insideEffort =
       event.target instanceof Node && effortColumnRef.current?.contains(event.target);
@@ -345,29 +365,28 @@ export function ComposerModelPicker({
     if (
       event.key === "ArrowRight" &&
       searchInput.current.selectionStart === searchInput.current.selectionEnd &&
-      searchInput.current.selectionEnd === search.length
+      searchInput.current.selectionEnd === search.length &&
+      focusEffort()
     ) {
       event.preventDefault();
-      focusEffort("any");
       return;
     }
-    if (visibleModels.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+    if (highlighted && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
       const step = event.key === "ArrowDown" ? 1 : -1;
-      const next = (highlightedIndex + step + visibleModels.length) % visibleModels.length;
-      setHighlightedIndex(next);
-      revealModel(next);
+      const index = selectableRows.indexOf(highlighted);
+      const next = (index + step + selectableRows.length) % selectableRows.length;
+      setHighlightedKey(selectableRows[next].key);
       return;
     }
-    if (event.key === "Enter" && !event.shiftKey) {
-      const chosen = visibleModels[highlightedIndex];
-      if (chosen && !modelBlockedReason(chosen)) {
-        event.preventDefault();
-        handleSelectModel(chosen);
-      }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (highlighted && !event.repeat) handleSelectModel(highlighted.model);
     }
   }
 
+  const activeUnavailable = activeModel ? modelAvailabilityReason(activeModel) : undefined;
   const activeBlocked = activeModel ? modelBlockedReason(activeModel) : undefined;
   const fallbackPermissionOptions: PermissionOptionItem[] = useMemo(() => {
     if (permissionOptions?.length) return [...permissionOptions];
@@ -381,7 +400,7 @@ export function ComposerModelPicker({
   }, [effectivePermissions, permissionName, permissionOptions]);
 
   const showSpeedControl =
-    activeModel?.runtime === "codex" && (activeModel.codexFast || effectiveFast);
+    catalogSelection?.runtime === "codex" && (catalogSelection.codexFast || effectiveFast);
 
   return (
     <div
@@ -408,10 +427,7 @@ export function ComposerModelPicker({
             className={`picker-rail-btn${railTab === "favorites" && !query ? " is-active" : ""}`}
             data-tooltip={t("常用模型")}
             aria-label={t("常用模型")}
-            onClick={() => {
-              setRailTab("favorites");
-              setSearch("");
-            }}
+            onClick={() => selectRailTab("favorites")}
           >
             <LucideStarIcon className="size-4 fill-current" aria-hidden="true" />
           </button>
@@ -431,10 +447,7 @@ export function ComposerModelPicker({
                 title={!usable ? info?.detail || t("运行时当前不可用") : undefined}
                 data-tooltip={usable ? runtimeLabel[kind] : undefined}
                 aria-label={runtimeLabel[kind]}
-                onClick={() => {
-                  setRailTab(kind);
-                  setSearch("");
-                }}
+                onClick={() => selectRailTab(kind)}
               >
                 <RuntimeIcon runtime={kind} size={16} />
               </button>
@@ -448,14 +461,16 @@ export function ComposerModelPicker({
             <input
               ref={searchInput}
               type="text"
+              role="combobox"
+              aria-expanded={true}
+              aria-controls={listId}
+              aria-autocomplete="list"
+              aria-activedescendant={highlighted ? optionId(highlighted.key) : undefined}
               className="picker-search-input"
               value={search}
               aria-label={t("搜索模型…")}
               placeholder={t("搜索模型…")}
-              onChange={(event) => {
-                setSearch(event.currentTarget.value);
-                setHighlightedIndex(0);
-              }}
+              onChange={(event) => changeSearch(event.currentTarget.value)}
               onCompositionStart={() => {
                 composing.current = true;
               }}
@@ -469,8 +484,8 @@ export function ComposerModelPicker({
                 className="picker-search-clear"
                 aria-label={t("清空")}
                 onClick={() => {
-                  setSearch("");
-                  searchInput.current?.focus();
+                changeSearch("");
+                searchInput.current?.focus({ preventScroll: true });
                 }}
               >
                 <XIcon className="size-3.5" aria-hidden="true" />
@@ -478,8 +493,8 @@ export function ComposerModelPicker({
             ) : null}
           </div>
 
-          <div ref={modelList} className="picker-model-list" role="listbox" aria-label={t("模型列表")}>
-            {visibleModels.length === 0 ? (
+          <div ref={modelList} id={listId} className="picker-model-list" role="listbox" aria-label={t("模型列表")}>
+            {rows.length === 0 ? (
               <div className="picker-model-empty">
                 {query
                   ? t("没有匹配的模型")
@@ -488,15 +503,15 @@ export function ComposerModelPicker({
                     : t("当前运行时暂无可用模型")}
               </div>
             ) : (
-              visibleModels.map((entry, index) => {
-                const key = modelKey(entry.runtime, entry.id);
-                const isActive = entry.runtime === effectiveRuntime && entry.id === effectiveModelId;
-                const isHighlighted = index === highlightedIndex;
-                const blocked = modelBlockedReason(entry);
+              rows.map(({ model: entry, key, blocked }, index) => {
+                const id = optionId(key);
+                const isActive = key === activeKey;
+                const isHighlighted = key === highlighted?.key;
                 const starred = favoriteSet.has(key);
                 const showShortcut = railTab === "favorites" && !query && index < 9;
                 const showCrossRuntime =
                   isSession && sessionRuntime && entry.runtime !== sessionRuntime;
+                const source = entry.provider ?? (query || showCrossRuntime ? runtimeLabel[entry.runtime] : undefined);
                 return (
                   <div
                     key={key}
@@ -505,12 +520,15 @@ export function ComposerModelPicker({
                     data-highlighted={isHighlighted || undefined}
                     data-disabled={blocked ? true : undefined}
                     onPointerMove={() => {
-                      setHighlightedIndex(index);
+                      if (!blocked) setHighlightedKey(key);
                     }}
                   >
                     <button
                       type="button"
+                      id={id}
                       role="option"
+                      aria-label={[entry.name, runtimeLabel[entry.runtime], entry.provider].filter(Boolean).join(", ")}
+                      aria-describedby={blocked ? `${id}-reason` : undefined}
                       aria-selected={isActive}
                       aria-disabled={Boolean(blocked) || undefined}
                       disabled={Boolean(blocked)}
@@ -524,10 +542,11 @@ export function ComposerModelPicker({
                       onClick={() => handleSelectModel(entry)}
                     >
                       <RuntimeIcon runtime={entry.runtime} size={15} className="picker-model-icon" />
-                      <span className="picker-model-name">{entry.name}</span>
-                      {query || showCrossRuntime ? (
-                        <span className="picker-model-runtime-tag">{runtimeLabel[entry.runtime]}</span>
-                      ) : null}
+                      <span className="picker-model-label">
+                        <span className="picker-model-name">{entry.name}</span>
+                        {blocked ? <span className="picker-model-reason" id={`${id}-reason`}>{blocked}</span> : null}
+                      </span>
+                      {source ? <span className="picker-model-runtime-tag" title={source}>{source}</span> : null}
                       {isActive ? (
                         <CheckIcon className="picker-model-check size-3.5 shrink-0" aria-hidden="true" />
                       ) : null}
@@ -570,39 +589,38 @@ export function ComposerModelPicker({
           </div>
 
           <div className="picker-effort-list" role="radiogroup" aria-label={t("推理强度")}>
-            {!activeModel || activeModel.efforts.length === 0 ? (
-              <div className="picker-effort-empty">{t("没有可选的推理强度")}</div>
-            ) : (
-              activeModel.efforts.map((effort) => {
-                const selected = selectedOrDefaultEffort === effort;
-                const isDefaultEffort = activeModel.defaultEffort === effort;
-                return (
-                  <button
-                    key={effort}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    data-effort-row="true"
-                    data-effort-level={effort}
-                    tabIndex={selected ? 0 : -1}
-                    disabled={Boolean(activeBlocked)}
-                    title={activeBlocked}
-                    className={`picker-effort-option${selected ? " is-selected" : ""}`}
-                    onClick={() => handleSelectModel(activeModel, effort)}
-                  >
-                    <span className="min-w-0 flex-1 truncate">{reasoningName(effort)}</span>
-                    <span className="inline-flex shrink-0 items-center gap-1.5">
-                      {!selected && isDefaultEffort ? (
-                        <span className="picker-effort-default">{t("默认")}</span>
-                      ) : null}
-                      {selected ? (
-                        <CheckIcon className="picker-model-check size-3.5 shrink-0" aria-hidden="true" />
-                      ) : null}
-                    </span>
-                  </button>
-                );
-              })
-            )}
+            {activeBlocked || !activeModel?.efforts.length ? (
+              <div className="picker-effort-empty" role="status">{activeBlocked ?? t("没有可选的推理强度")}</div>
+            ) : null}
+            {activeModel?.efforts.map((effort) => {
+              const selected = selectedOrDefaultEffort === effort;
+              const isDefaultEffort = activeModel.defaultEffort === effort;
+              return (
+                <button
+                  key={effort}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  data-effort-row="true"
+                  data-effort-level={effort}
+                  tabIndex={selected ? 0 : -1}
+                  disabled={Boolean(activeBlocked)}
+                  title={activeBlocked}
+                  className={`picker-effort-option${selected ? " is-selected" : ""}`}
+                  onClick={() => handleSelectModel(activeModel, effort)}
+                >
+                  <span className="min-w-0 flex-1 truncate">{reasoningName(effort)}</span>
+                  <span className="inline-flex shrink-0 items-center gap-1.5">
+                    {!selected && isDefaultEffort ? (
+                      <span className="picker-effort-default">{t("默认")}</span>
+                    ) : null}
+                    {selected ? (
+                      <CheckIcon className="picker-model-check size-3.5 shrink-0" aria-hidden="true" />
+                    ) : null}
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           {isSession && sessionRuntime && activeModel && activeModel.runtime !== sessionRuntime ? (
@@ -626,7 +644,7 @@ export function ComposerModelPicker({
                 role="radio"
                 aria-checked={!effectiveFast}
                 data-checked={!effectiveFast || undefined}
-                disabled={!connected || Boolean(activeBlocked)}
+                disabled={Boolean(activeBlocked)}
                 className="picker-speed-segment"
                 onClick={() => handleSelectFast(false)}
               >
@@ -637,7 +655,8 @@ export function ComposerModelPicker({
                 role="radio"
                 aria-checked={effectiveFast}
                 data-checked={effectiveFast || undefined}
-                disabled={!connected || Boolean(activeBlocked)}
+                disabled={Boolean(activeBlocked) || !catalogSelection.codexFast}
+                title={activeBlocked ?? (!catalogSelection.codexFast ? t("当前不可用") : undefined)}
                 className="picker-speed-segment"
                 onClick={() => handleSelectFast(true)}
               >
@@ -650,9 +669,10 @@ export function ComposerModelPicker({
             <button
               type="button"
               className="picker-footer-action"
-              disabled={!connected}
-              title={t("将当前模型设为当前工作区下此 Agent 的默认模型")}
+              disabled={Boolean(activeUnavailable)}
+              title={activeUnavailable ?? t("将当前模型设为当前工作区下此 Agent 的默认模型")}
               onClick={() => {
+                if (activeUnavailable) return;
                 onSaveWorkspaceDefault(activeModel.runtime, activeModel.id, selectedOrDefaultEffort);
               }}
             >

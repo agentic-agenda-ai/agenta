@@ -1,7 +1,7 @@
 import { t } from "../lib/i18n";
 import { useEffect, useMemo, useState } from "react";
-import type { Effort, RuntimeInfo, RuntimeKind } from "../protocol";
-import { formatEffortLabel, runtimeLabel } from "../lib/format";
+import type { Effort, RuntimeKind } from "../protocol";
+import { formatEffortLabel, runtimeLabel, runtimeStatusLabel } from "../lib/format";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { AgentaWordmark } from "./Brand";
@@ -66,13 +66,6 @@ export function Onboarding() {
     if (directory) setWorkingDir(directory);
   }
 
-  function runtimeStatus(runtime: RuntimeInfo) {
-    if (!runtime.available) return t("未安装");
-    if (!runtime.adapterReady) return t("待接入");
-    if (runtime.kind === "fake") return t("可用");
-    return runtime.loggedIn ? t("已登录") : t("未登录");
-  }
-
   return (
     <div className="overlay">
       <form className="onboarding-sheet" aria-labelledby="onboarding-title" onSubmit={(event) => {
@@ -92,7 +85,7 @@ export function Onboarding() {
               value={kind}
               options={runtimes.map((runtime) => ({
                 value: runtime.kind,
-                label: `${runtimeLabel[runtime.kind]} · ${runtimeStatus(runtime)}`,
+                label: `${runtimeLabel[runtime.kind]} · ${t(runtimeStatusLabel(runtime))}`,
                 disabled: !runtime.available || !runtime.adapterReady,
               }))}
               onChange={setKind}

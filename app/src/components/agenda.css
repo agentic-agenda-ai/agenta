@@ -147,20 +147,25 @@
     padding-inline: 2px;
   }
 
-  .todo-main[data-agenda-panel] :is(.side-label, .side-more, .side-new-conversation, .side-section) {
+  .todo-main[data-agenda-panel] :is(.side-label, .side-new-conversation, .side-section) {
     display: none;
-  }
-
-  .todo-main[data-agenda-panel] .side-entry:is(:hover, :has(:focus-visible), :has(.side-more[aria-expanded="true"])) .side-badges,
-  .todo-main[data-agenda-panel] .side-entry .side-badges {
-    opacity: 1;
-    pointer-events: auto;
   }
 
   .todo-main[data-agenda-panel] .side-count {
     position: absolute;
     inset: 0 0 auto auto;
     font-size: 0.58rem;
+  }
+
+  .todo-main[data-agenda-panel] .side-signals {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 1px;
+    grid-template-areas: "results" "running";
+    grid-template-columns: 9px;
+    grid-template-rows: 6px 9px;
+    align-content: center;
+    gap: 3px;
   }
 }
 

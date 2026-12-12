@@ -1,6 +1,6 @@
 import { PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { runtimeLabel } from "../lib/format";
+import { runtimeLabel, runtimeStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import type { Bootstrap, RuntimeInfo, RuntimeKind, UpdateSettingsParams } from "../protocol";
 import { useApp } from "../state";
@@ -21,13 +21,6 @@ const RESERVED_ENV_KEYS = new Set([
 
 function runtimeReady(runtime: RuntimeInfo) {
   return runtime.available && runtime.adapterReady && (runtime.loggedIn || runtime.kind === "fake");
-}
-
-function runtimeStatusLabel(runtime: RuntimeInfo) {
-  if (!runtime.available) return "未安装";
-  if (!runtime.adapterReady) return "待接入";
-  if (runtime.kind === "fake") return "可用";
-  return runtime.loggedIn ? "已登录" : "未登录";
 }
 
 function runtimeStatusTone(runtime: RuntimeInfo): "ok" | "warn" | "off" {
@@ -330,7 +323,8 @@ export function RuntimesView() {
 
   const selectedVersion = formatVersion(selected?.version);
   const selectedSubtitle = selected
-    ? [selectedVersion, t("{0} 个模型", selected.models.length)].filter(Boolean).join(" · ")
+    ? [selectedVersion, selected.authStatus === "authentication_required"
+      ? null : t("{0} 个模型", selected.models.length)].filter(Boolean).join(" · ")
     : undefined;
 
   return (
@@ -352,7 +346,8 @@ export function RuntimesView() {
             return {
               id: runtime.kind,
               name: runtimeLabel[runtime.kind],
-              subtitle: version ?? t("{0} 个模型", runtime.models.length),
+              subtitle: version ?? (runtime.authStatus === "authentication_required"
+                ? "" : t("{0} 个模型", runtime.models.length)),
               icon: <RuntimeIcon runtime={runtime.kind} size={20} />,
               badge: (
                 <SettingsStatus tone={runtimeStatusTone(runtime)}>
@@ -373,7 +368,7 @@ export function RuntimesView() {
         >
           <div className="settings-entity-block">
             <h3>{t("连接状态")}</h3>
-            <div className="settings-detail-text">{selected.detail}</div>
+            <div className="settings-detail-text">{t(selected.detail)}</div>
             {selected.path ? (
               <dl className="settings-data" style={{ marginTop: 10 }}>
                 <dt>{t("路径")}</dt>
@@ -393,7 +388,9 @@ export function RuntimesView() {
 
           <div className="settings-entity-block">
             <h3>{t("可用模型")}</h3>
-            {selected.models.length > 0 ? (
+            {selected.authStatus === "authentication_required" ? (
+              <p className="settings-row-meta">{t("登录后可检测可用模型。")}</p>
+            ) : selected.models.length > 0 ? (
               <ul className="runtime-model-list">
                 {selected.models.map((model) => (
                   <li className="runtime-model-row" key={model.id}>

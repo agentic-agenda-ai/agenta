@@ -83,7 +83,8 @@ export default function StandaloneChat({
   const actions = useConversationActions(session, currentId ? eventsBySession[currentId] : undefined, true, onForkedConversation);
   const events = actions.visible;
   const online = connection === "online";
-  useAutoMarkSessionRead(session, online && tabs.active?.kind === "session", rpc);
+  const detailBody = useRef<HTMLDivElement>(null);
+  useAutoMarkSessionRead(session, online && tabs.active?.kind === "session", rpc, detailBody);
   const group = bootstrap?.groups.find((entry) => entry.id === (groupId ?? bootstrap.settings.defaultGroupId));
   const workspaces = bootstrap?.workspaces ?? [];
   const directoryOptions = mergeWorkspaces(workspaces);
@@ -131,7 +132,7 @@ export default function StandaloneChat({
         if (input.queue) {
           const queue = await rpc<import("../protocol").ConversationQueue>("session.queueAdd", {
             sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
-          });
+          }, { quiet: true });
           void refresh().catch(() => {});
           return { ok: true as const, queue };
         }
@@ -140,7 +141,7 @@ export default function StandaloneChat({
           input.expectedTurnId ? "session.steer" : "session.send",
           { sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
             ...(codexSteer ? { queueIfUnavailable: true } : {}) },
-          { quiet: codexSteer },
+          { quiet: true },
         );
         if (delivery?.queue) {
           void refresh().catch(() => {});
@@ -172,14 +173,13 @@ export default function StandaloneChat({
           }
           params.requestId = pendingCreate.current.requestId;
         }
-        const created = await rpc<Session>("session.create", params);
+        const created = await rpc<Session>("session.create", params, { quiet: true });
         pendingCreate.current = undefined;
         if (active.current) onStarted(created);
       }
       void refresh().catch(() => {});
       return true;
     } catch (error) {
-      // The RPC shows the error.
       return { ok: false as const, error: error instanceof Error ? error.message : undefined };
     } finally {
       submitLock.current = false;
@@ -370,7 +370,7 @@ export default function StandaloneChat({
   return (
     <ConversationArtifactWorkspace session={session} heading={heading}
       navigation={independent ? { sessions: session ? [session] : [], tabs, changes } : undefined}>
-      <div className="detail-body todo-session-body" data-standalone-draft={independent && !session ? "" : undefined}>
+      <div ref={detailBody} className="detail-body todo-session-body" data-standalone-draft={independent && !session ? "" : undefined}>
         {historyFeedback && !events ? <div className="todo-empty-conversation">{historyFeedback}</div> : (
           <>
             <TodoConversation session={session} events={events} pendingApprovalId={archived ? undefined : session?.pendingApproval?.id}

@@ -83,7 +83,7 @@ fn workspace_links_handle_locators_and_literal_path_characters() {
     fixture.write("work/src/main.rs", "fn main() {}\n");
     fixture.write("work/src/main.rs:5:9", "literal name\n");
     let root = fixture.0.join("work");
-    let resolve = |path: &str| resolve_link(Some(&root), None, path).unwrap();
+    let resolve = |path: &str| resolve_link(Some(&root), None, &link_path(path).unwrap()).unwrap();
 
     let markdown = resolve(url::Url::from_file_path(&heading).unwrap().as_str());
     assert_eq!(markdown.path, "my report #1?.md");
@@ -163,6 +163,17 @@ async fn session_file_rpc_previews_unindexed_code_and_revalidates_scope() {
     );
 
     let escaped = sibling.to_str().unwrap();
+    let missing_sibling = fixture.0.join("missing.png");
+    for path in [escaped, missing_sibling.to_str().unwrap()] {
+        assert_eq!(
+            resolve(path).await.unwrap_err().message,
+            OUTSIDE_WORKSPACE_MESSAGE
+        );
+    }
+    assert_eq!(
+        resolve("missing.png").await.unwrap_err().message,
+        "文件不可用"
+    );
     for path in [escaped, "../../main.rs", ".git/private.md"] {
         assert_eq!(resolve(path).await.unwrap_err().code, -32004, "{path}");
         for method in ["session.artifactPreview", "session.artifactLocation"] {
@@ -192,7 +203,7 @@ fn image_preview_is_bounded_and_the_artifact_index_keeps_its_allowlist() {
     fs::write(&png, STANDARD.decode(encoded).unwrap()).unwrap();
     fixture.write("data.bin", "\0binary\0");
     fixture.write("report.html", "<h1>Report</h1>");
-    let resolve = |path: &str| resolve_link(Some(&fixture.0), None, path).unwrap();
+    let resolve = |path: &str| resolve_link(Some(&fixture.0), None, Path::new(path)).unwrap();
     assert_eq!(resolve("pixel.png").format, ArtifactFormat::Image);
     assert_eq!(resolve("data.bin").format, ArtifactFormat::File);
     let listed = workspace_artifacts(
@@ -275,7 +286,8 @@ fn antigravity_reports_are_user_facing_and_bound_to_the_native_session() {
 
     let workspace = fixture.0.join("work");
     fixture.write("work/first_report.md", "# Workspace copy");
-    let resolve_link = |path: &str| super::resolve_link(Some(&workspace), Some(&root), path);
+    let resolve_link =
+        |path: &str| super::resolve_link(Some(&workspace), Some(&root), Path::new(path));
     assert_eq!(
         resolve_link("first_report.md").unwrap().source,
         ArtifactSource::Workspace

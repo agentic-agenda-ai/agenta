@@ -1,5 +1,5 @@
 import { CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon } from "lucide-react";
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { copyTextWithFeedback } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
@@ -20,6 +20,14 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   const { toast } = useApp();
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const body = bodyRef.current;
+    const reveal = () => setExpanded(true);
+    body?.addEventListener("beforematch", reveal);
+    return () => body?.removeEventListener("beforematch", reveal);
+  }, []);
 
   const lines = text.split(/\r\n?|\n/);
   const canCollapse = lines.length > MAX_COLLAPSED_LINES;
@@ -43,7 +51,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
           <Badge variant="secondary" size="sm" className="conversation-plan-label">
             {t("建议计划")}
           </Badge>
-          <h3 data-thread-find-text="true" className="m-0 truncate text-sm font-medium text-foreground">
+          <h3 className="m-0 truncate text-sm font-medium text-foreground">
             {title}
           </h3>
         </div>
@@ -59,6 +67,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
       </div>
       <div className="mt-3">
         <div
+          ref={bodyRef}
           className={cn(
             "relative",
             canCollapse && !expanded && "max-h-72 overflow-hidden",

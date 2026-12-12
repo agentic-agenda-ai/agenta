@@ -24,21 +24,166 @@ async fn idle_session(
     wait_for_input(updates, &session.id).await
 }
 
-async fn queue_timer(state: &AppState, session: &Session, prompt: &str) -> (Routine, String) {
-    let routine: Routine = serde_json::from_value(
-        dispatch(
-            state,
-            "session.followup",
-            Some(json!({"sessionId": session.id, "delaySeconds": 60, "prompt": prompt})),
-        )
-        .await
-        .unwrap(),
+async fn schedule_timer(
+    state: &AppState,
+    session: &Session,
+    prompt: &str,
+) -> Result<Routine, RpcError> {
+    let result = delivery_rpc(
+        state,
+        "session.followup",
+        Some(json!({"sessionId": session.id, "delaySeconds": 60, "prompt": prompt})),
     )
-    .unwrap();
+    .await?;
+    Ok(serde_json::from_value(result).unwrap())
+}
+
+async fn queue_timer(state: &AppState, session: &Session, prompt: &str) -> (Routine, String) {
+    let routine = schedule_timer(state, session, prompt).await.unwrap();
     let due = routine.next_run_at.unwrap();
     routines::tick(&state.store, due).await.unwrap();
     let key = format!("routine:{}:{}", routine.id, due.timestamp_millis());
     (routine, key)
+}
+
+#[tokio::test]
+async fn changing_launch_limits_rechecks_queued_work_without_restart() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let initial = state.bootstrap().await.unwrap().settings.background_limits;
+    assert!(initial.is_none_or(|limits| !limits.enabled));
+
+    let update = |enabled, hours| dispatch(&state, "settings.update", Some(json!({
+        "backgroundLimits": {
+            "enabled": enabled,
+            "launchWindow": {"hours": hours, "maxTotal": 1},
+        },
+    })));
+    assert_eq!(update(true, 0).await.unwrap_err().code, -32602);
+    assert_eq!(update(true, 24).await.unwrap()["backgroundLimits"]["launchWindow"]["hours"], 24);
+
+    let historic = start_todo(&state).await;
+    let now = Utc::now();
+    automation::enqueue(&state.store, "start:historic", &format!("todo:{}", historic.id), "start",
+        &json!({"todoId": historic.id})).await.unwrap();
+    let event = automation::claim(&state.store, now).await.unwrap().unwrap();
+    automation::reserve_dispatch(&state.store, &event, "historic", now - chrono::Duration::hours(2)).await.unwrap();
+    routines::finish(&state.store, &event, None, false).await.unwrap();
+
+    let todo = start_todo(&state).await;
+    automation::enqueue(&state.store, "start:queued", &format!("todo:{}", todo.id), "start",
+        &json!({"todoId": todo.id, "prompt":"Begin first task"})).await.unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(run(&background(&state, &todo).await, "start:queued")["reason"], automation::WAITING_FOR_LAUNCH_SLOT);
+    assert!(state.store.sessions_for_todo(&todo.id).await.unwrap().is_empty());
+    assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
+
+    update(true, 1).await.unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(delivery(&state, "start:queued").await.0, "done");
+    let next = start_todo(&state).await;
+    automation::enqueue(&state.store, "start:second", &format!("todo:{}", next.id), "start",
+        &json!({"todoId": next.id, "prompt":"Begin second task"})).await.unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(run(&background(&state, &next).await, "start:second")["reason"], automation::WAITING_FOR_LAUNCH_SLOT);
+    update(false, 1).await.unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(delivery(&state, "start:second").await.0, "done");
+
+    let reopened = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let saved = reopened.settings("").await.unwrap().background_limits.unwrap();
+    assert!(!saved.enabled);
+    assert_eq!(saved.launch_window.unwrap().hours, 1);
+    reopened.pool().close().await;
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn timer_concurrency_leaves_other_background_sessions_eligible() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let occupied = start_todo(&state).await;
+    let mut active = idle_session(&state, &mut updates, &occupied, "First timer").await;
+    let (_, key) = queue_timer(&state, &active, "Hold the timer slot").await;
+    let event = automation::claim(&state.store, Utc::now()).await.unwrap().unwrap();
+    assert_eq!(event.key, key);
+    automation::reserve_dispatch(&state.store, &event, &active.id, Utc::now()).await.unwrap();
+    routines::finish(&state.store, &event, None, false).await.unwrap();
+    active.status = SessionStatus::WaitingApproval;
+    state.store.save_session(&active).await.unwrap();
+
+    let other = start_todo(&state).await;
+    let origin = idle_session(&state, &mut updates, &other, "Second timer").await;
+    let (_, key) = queue_timer(&state, &origin, "Continue the second timer").await;
+    let direct = start_todo(&state).await;
+    automation::enqueue(&state.store, "start:direct", &format!("todo:{}", direct.id), "start",
+        &json!({"todoId":direct.id, "prompt":"Start outside the timer queue"})).await.unwrap();
+
+    dispatch(&state, "settings.update", Some(json!({"backgroundLimits":{
+        "enabled":true, "maxConcurrentTimers":1,
+    }}))).await.unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(run(&background(&state, &other).await, &key)["reason"], automation::WAITING_FOR_TIMER_SLOT);
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(delivery(&state, "start:direct").await.0, "done");
+    assert!(!received(&state, &origin, "Continue the second timer").await);
+
+    dispatch(&state, "settings.update", Some(json!({"backgroundLimits":{
+        "enabled":true, "maxConcurrentTimers":2,
+    }}))).await.unwrap();
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    wait_for_callback(&mut updates, &origin, "Continue the second timer").await;
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn restart_requeues_an_undelivered_quota_hold_unless_work_has_already_continued() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let reason = "已达到过去 24 小时的后台运行次数上限，请核对后继续";
+    let mut held = Vec::new();
+    for continued in [false, true] {
+        let todo = start_todo(&state).await;
+        let origin = idle_session(&state, &mut updates, &todo, "Initial work").await;
+        let (routine, key) = queue_timer(&state, &origin, "Check again").await;
+        let event = automation::claim(&state.store, Utc::now()).await.unwrap().unwrap();
+        assert_eq!(event.key, key);
+        automation::record_origin(&state.store, &event, &origin.id).await.unwrap();
+        routines::finish(&state.store, &event, Some(reason), true).await.unwrap();
+        assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::NeedsMe);
+        if continued {
+            let mut manual = SessionEvent::new(&origin.id, 0, SessionEventKind::UserMessage).text("I continued manually");
+            manual.created_at = Utc::now() + chrono::Duration::milliseconds(100);
+            state.store.append_event(&mut manual).await.unwrap();
+            dispatch(&state, "todo.update", Some(json!({"id":todo.id, "progress":85}))).await.unwrap();
+        }
+        held.push((todo, origin, routine, key, continued));
+    }
+
+    scheduler::recover(&state).await.unwrap();
+    scheduler::recover(&state).await.unwrap();
+    for (todo, _, routine, key, continued) in &held {
+        let restored = saved_todo(&state, todo).await;
+        assert_eq!(restored.status, TodoStatus::InProgress);
+        assert_eq!(restored.needs_me_reason, None);
+        if *continued {
+            assert_eq!(restored.progress, 85);
+        }
+        assert_eq!(delivery(&state, key).await.0, if *continued { "cancelled" } else { "ready" });
+        assert_eq!(routines::find(&state.store, &routine.id).await.unwrap().unwrap().last_error, None);
+    }
+
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    wait_for_callback(&mut updates, &held[0].1, "Check again").await;
+    assert_eq!(delivery(&state, &held[0].3).await.1.as_deref(), Some(held[0].1.id.as_str()));
+    assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert!(!received(&state, &held[1].1, "Check again").await);
+    consumer.abort();
+    cleanup(state).await;
 }
 
 async fn request_approval(state: &AppState, session: &Session, title: &str) -> String {
@@ -178,6 +323,122 @@ async fn agent_timer_targets_its_origin_and_explains_an_unavailable_legacy_origi
         state.store.sessions_for_todo(&todo.id).await.unwrap().len(),
         2
     );
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn completed_todo_followup_requires_a_new_message_in_its_linked_session() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let origin = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let sibling = idle_session(&state, &mut updates, &todo, "Newer session").await;
+    let approval = request_approval(&state, &origin, "Accept the result").await;
+    resolve_approval(&state, &approval, "approve").await;
+    let completed = saved_todo(&state, &todo).await;
+    assert_eq!(completed.status, TodoStatus::Done);
+    assert!(completed.completion_unread);
+    let completed_at = completed.completed_at.unwrap();
+
+    let prompt = "Check the finished result";
+    schedule_timer(&state, &origin, prompt)
+        .await
+        .expect_err("a message from before completion cannot authorize a follow-up");
+
+    let user_message = "Continue the finished discussion";
+    delivery_rpc(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": origin.id, "text": user_message})),
+    )
+    .await
+    .unwrap();
+    wait_for_callback(&mut updates, &origin, user_message).await;
+    assert!(received(&state, &origin, user_message).await);
+    schedule_timer(&state, &sibling, prompt)
+        .await
+        .expect_err("a user message in another session cannot authorize a follow-up");
+    assert!(routines::list(&state.store).await.unwrap().is_empty());
+
+    let (routine, key) = queue_timer(&state, &origin, prompt).await;
+    let scheduled_at = routine.scheduled_while_completed_at.unwrap();
+    assert!(scheduled_at >= completed_at);
+    let persisted = routines::find(&state.store, &routine.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.scheduled_while_completed_at, Some(scheduled_at));
+
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
+    wait_for_callback(&mut updates, &origin, prompt).await;
+    let history = background(&state, &todo).await;
+    let followup = run(&history, &key);
+    assert_eq!(followup["status"], "delivered");
+    assert_eq!(followup["sessionId"], origin.id);
+    assert!(received(&state, &origin, prompt).await);
+    assert!(!received(&state, &sibling, prompt).await);
+    assert_eq!(
+        state.store.sessions_for_todo(&todo.id).await.unwrap().len(),
+        2
+    );
+    let after_followup = saved_todo(&state, &todo).await;
+    assert_eq!(after_followup.status, TodoStatus::Done);
+    assert_eq!(after_followup.completed_at, Some(completed_at));
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn completed_todo_followup_skips_a_timer_queued_before_recompletion() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let origin = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let prompt = "Obsolete follow-up";
+    let (routine, key) = queue_timer(&state, &origin, prompt).await;
+    assert!(routine.scheduled_while_completed_at.is_none());
+
+    // Approval leaves the queued occurrence for the scheduler to evaluate.
+    let approval = request_approval(&state, &origin, "Accept the first result").await;
+    resolve_approval(&state, &approval, "approve").await;
+    let first_completed_at = saved_todo(&state, &todo).await.completed_at.unwrap();
+    delivery_rpc(
+        &state,
+        "todo.complete",
+        Some(json!({"id": todo.id, "done": false})),
+    )
+    .await
+    .unwrap();
+    let approval = request_approval(&state, &origin, "Accept the result again").await;
+    resolve_approval(&state, &approval, "approve").await;
+    let completed_at = saved_todo(&state, &todo).await.completed_at.unwrap();
+    assert!(completed_at > first_completed_at);
+
+    let user_message = "Continue after the second acceptance";
+    delivery_rpc(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": origin.id, "text": user_message})),
+    )
+    .await
+    .unwrap();
+    wait_for_callback(&mut updates, &origin, user_message).await;
+
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(
+        run(&background(&state, &todo).await, &key)["status"],
+        "skipped"
+    );
+    assert!(!received(&state, &origin, prompt).await);
+    let after_tick = saved_todo(&state, &todo).await;
+    assert_eq!(after_tick.status, TodoStatus::Done);
+    assert_eq!(after_tick.completed_at, Some(completed_at));
 
     consumer.abort();
     cleanup(state).await;
@@ -695,6 +956,193 @@ async fn reopen_background(
         .unwrap();
     scheduler::recover(state).await.unwrap();
     tokio::spawn(crate::events::consume(state.clone(), events))
+}
+
+async fn persist_running_turn(state: &AppState, session: &mut Session) {
+    // The fake runtime does not supply a turn ID for an unfinished turn.
+    session.status = SessionStatus::Running;
+    session.turn_id = Some(new_id());
+    let mut started = SessionEvent::new(&session.id, 0, SessionEventKind::TurnStarted);
+    started.status = Some("inProgress".into());
+    started.data = Some(json!({"turn": {"id": session.turn_id, "status": "inProgress"}}));
+    state
+        .store
+        .save_session_with_event(session, &mut started)
+        .await
+        .unwrap();
+}
+
+async fn recovered_restart(state: &AppState, origin: &Session) -> (Session, i64) {
+    let session = state.store.get_session(&origin.id).await.unwrap().unwrap();
+    assert_eq!(session.status, SessionStatus::Interrupted);
+    let events = state.store.list_events(&origin.id, None).await.unwrap();
+    let notice = events.last().unwrap();
+    assert_eq!(notice.kind, SessionEventKind::Notice);
+    let data = notice.data.as_ref().unwrap();
+    assert_eq!(data["interruption"], "daemonRestart");
+    assert_eq!(data["turnId"], json!(origin.turn_id));
+    (session, notice.seq)
+}
+
+async fn assert_restart_timer_delivery(
+    state: &AppState,
+    updates: &mut broadcast::Receiver<ServerEvent>,
+    todo: &Todo,
+    origin: &Session,
+    restart_seq: i64,
+    key: &str,
+    prompt: &str,
+) {
+    assert!(scheduler::deliver_next_for_test(state).await.unwrap());
+    let history = background(state, todo).await;
+    let entry = run(&history, key);
+    assert_eq!(entry["status"], "delivered", "{entry}");
+    assert_eq!(entry["sessionId"], origin.id);
+    wait_for_callback(updates, origin, prompt).await;
+
+    let messages: Vec<_> = state
+        .store
+        .list_events(&origin.id, Some(restart_seq))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == SessionEventKind::UserMessage)
+        .filter_map(|event| event.text)
+        .collect();
+    assert_eq!(messages, [prompt]);
+}
+
+#[tokio::test]
+async fn agent_timers_after_restart_continue_open_and_completed_todos_in_place() {
+    let (mut state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let open = start_todo(&state).await;
+    let mut open_origin = idle_session(&state, &mut updates, &open, "Open Todo").await;
+    let sibling = idle_session(&state, &mut updates, &open, "Sibling session").await;
+    let open_prompt = "Check progress after restart";
+    let (_, open_key) = queue_timer(&state, &open_origin, open_prompt).await;
+
+    let done = start_todo(&state).await;
+    let mut done_origin = idle_session(&state, &mut updates, &done, "Completed Todo").await;
+    let approval = request_approval(&state, &done_origin, "Accept the result").await;
+    resolve_approval(&state, &approval, "approve").await;
+    let completed_at = saved_todo(&state, &done).await.completed_at.unwrap();
+    let user_message = "Continue after acceptance";
+    delivery_rpc(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": done_origin.id, "text": user_message})),
+    )
+    .await
+    .unwrap();
+    wait_for_callback(&mut updates, &done_origin, user_message).await;
+    let done_prompt = "Check the accepted result after restart";
+    let scheduled = schedule_timer(&state, &done_origin, done_prompt)
+        .await
+        .unwrap();
+    let due = scheduled.next_run_at.unwrap();
+
+    persist_running_turn(&state, &mut open_origin).await;
+    persist_running_turn(&state, &mut done_origin).await;
+    let consumer = reopen_background(&mut state, consumer).await;
+    let (_, open_restart) = recovered_restart(&state, &open_origin).await;
+    let (mut restored, done_restart) = recovered_restart(&state, &done_origin).await;
+    record_restart_phase_locked(&state, &mut restored, done_restart, "restored", None)
+        .await
+        .unwrap();
+
+    let held = saved_todo(&state, &open).await;
+    assert_eq!(held.status, TodoStatus::NeedsMe);
+    assert_eq!(
+        held.needs_me_reason.as_deref(),
+        Some(service::RESTART_NEEDS_ME_REASON)
+    );
+    assert_eq!(
+        run(&background(&state, &open).await, &open_key)["status"],
+        "queued"
+    );
+    let recovered_done = saved_todo(&state, &done).await;
+    assert_eq!(recovered_done.status, TodoStatus::Done);
+    assert_eq!(recovered_done.completed_at, Some(completed_at));
+    let saved_schedule = routines::find(&state.store, &scheduled.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_schedule.next_run_at, Some(due));
+
+    assert_restart_timer_delivery(
+        &state,
+        &mut updates,
+        &open,
+        &open_origin,
+        open_restart,
+        &open_key,
+        open_prompt,
+    )
+    .await;
+    let resumed = saved_todo(&state, &open).await;
+    assert_eq!(resumed.status, TodoStatus::InProgress);
+    assert!(resumed.needs_me_reason.is_none());
+    assert!(!received(&state, &sibling, open_prompt).await);
+
+    routines::tick(&state.store, due).await.unwrap();
+    let done_key = format!("routine:{}:{}", scheduled.id, due.timestamp_millis());
+    assert_restart_timer_delivery(
+        &state,
+        &mut updates,
+        &done,
+        &done_origin,
+        done_restart,
+        &done_key,
+        done_prompt,
+    )
+    .await;
+    let after = saved_todo(&state, &done).await;
+    assert_eq!(after.status, TodoStatus::Done);
+    assert_eq!(after.completed_at, Some(completed_at));
+
+    routines::tick(&state.store, due).await.unwrap();
+    assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn agent_timers_after_restart_respect_a_persisted_stop_request() {
+    let (mut state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let mut origin = idle_session(&state, &mut updates, &todo, "Origin").await;
+    let prompt = "Leave the stopped turn alone";
+    let (_, key) = queue_timer(&state, &origin, prompt).await;
+    persist_running_turn(&state, &mut origin).await;
+
+    let mut stop = SessionEvent::new(&origin.id, 0, SessionEventKind::Notice);
+    stop.data = Some(json!({"turnId": origin.turn_id, "stopRequested": true}));
+    state
+        .store
+        .save_session_with_event(&mut origin, &mut stop)
+        .await
+        .unwrap();
+    let consumer = reopen_background(&mut state, consumer).await;
+    recovered_restart(&state, &origin).await;
+
+    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    let history = background(&state, &todo).await;
+    let entry = run(&history, &key);
+    assert!(entry["dispatchedAt"].is_null(), "{entry}");
+    assert!(!received(&state, &origin, prompt).await);
+    let held = saved_todo(&state, &todo).await;
+    assert_eq!(held.status, TodoStatus::NeedsMe);
+    assert_eq!(
+        held.needs_me_reason.as_deref(),
+        Some(service::RESTART_NEEDS_ME_REASON)
+    );
+
+    consumer.abort();
+    cleanup(state).await;
 }
 
 #[tokio::test]

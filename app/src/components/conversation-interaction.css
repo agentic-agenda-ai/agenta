@@ -1,8 +1,17 @@
 .conversation-interaction {
   display: grid;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
   font-size: 13px;
   overflow-wrap: anywhere;
+}
+
+.conversation-interaction-body,
+.pending-question-banner {
+  max-block-size: 42vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-inline: 2px;
 }
 
 .conversation-interaction fieldset {
@@ -17,13 +26,43 @@
   font-weight: 600;
 }
 
-.conversation-interaction p {
-  margin: 2px 0 4px;
+.conversation-interaction fieldset + fieldset {
+  margin-block-start: 12px;
+}
+
+.conversation-interaction-option:has(input:enabled) {
+  cursor: pointer;
 }
 
 .conversation-interaction-option input {
   flex: none;
   margin: 2px 0 0;
+}
+
+.conversation-option-description {
+  padding-inline: 2rem .625rem;
+  padding-block-end: 4px;
+  font-size: 12px;
+}
+
+.question-markdown {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.question-markdown > .md.chat-markdown {
+  font-size: inherit;
+  line-height: 1.55;
+  color: inherit;
+}
+
+.question-markdown > .md > :first-child { margin-block-start: 0; }
+.question-markdown > .md > :last-child { margin-block-end: 0; }
+
+.approval-question-detail {
+  margin-block: 6px;
+  font-size: 0.9rem;
 }
 
 .conversation-interaction-actions {
@@ -34,17 +73,37 @@
   gap: 6px;
 }
 
+.conversation-question-status {
+  margin-block: 0;
+  margin-inline: 0 auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.conversation-question-error {
+  margin: 0;
+  color: var(--text-danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .pending-question-item + .pending-question-item {
   padding-top: 8px;
   border-top: 1px solid var(--t3-contrast-border);
 }
 
-.pending-question-text {
-  margin: 0;
+.question-answer-form {
+  display: grid;
+  gap: 6px;
+  margin-block-start: 8px;
 }
 
 .pending-question-input {
   resize: vertical;
   min-height: 54px;
   max-height: 180px;
+}
+
+.qa-question-fold[open] .qa-question-toggle {
+  transform: rotate(90deg);
 }

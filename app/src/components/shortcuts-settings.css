@@ -1,0 +1,31 @@
+.shortcuts-settings {
+  display: grid;
+  gap: 22px;
+}
+
+.settings-page-content:has(.shortcuts-settings) {
+  max-inline-size: 640px;
+}
+
+.shortcuts-settings .compact-setting-row .choice-select {
+  inline-size: clamp(96px, 27vw, 136px);
+  min-block-size: 30px;
+}
+
+.settings-keycap {
+  min-inline-size: 36px;
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font: 500 0.86rem/1.3 var(--font-mono, monospace);
+  text-align: center;
+  white-space: nowrap;
+}
+
+.shortcut-status {
+  margin: 0 0 9px;
+  color: var(--muted);
+  font-size: 0.88rem;
+}

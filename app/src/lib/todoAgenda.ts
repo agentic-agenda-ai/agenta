@@ -1,4 +1,6 @@
 import type { Routine, Todo } from "../protocol";
+// @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
+import { isScheduledTodoFollowup } from "./todoLifecycle.ts";
 
 export type TodayBucket = "overdue" | "today" | "followup" | "missed_start" | "planned";
 export type TodayEntry = { bucket: TodayBucket; at: number; missedStart?: true };
@@ -22,19 +24,26 @@ export function upcomingTodos(todos: Todo[], routines: Routine[], now: Date): Ma
 function agendaEntries(todos: Todo[], routines: Routine[], now: Date, upcoming: boolean): Map<string, TodayEntry> {
   const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+  const todosById = new Map(todos.map((todo) => [todo.id, todo]));
   const followups = new Map<string, number>();
   for (const routine of routines) {
-    const next = routine.nextRunAt ? Date.parse(routine.nextRunAt) : NaN;
-    if (routine.todoId && routine.enabled && (upcoming ? next >= end : next >= start && next < end)) {
-      const previous = followups.get(routine.todoId) ?? Infinity;
-      if (next < previous) followups.set(routine.todoId, next);
+    const todo = routine.todoId ? todosById.get(routine.todoId) : undefined;
+    if (!todo || !isScheduledTodoFollowup(todo, routine)) continue;
+    const next = Date.parse(routine.nextRunAt);
+    if (upcoming ? next >= end : next >= start && next < end) {
+      const previous = followups.get(todo.id) ?? Infinity;
+      if (next < previous) followups.set(todo.id, next);
     }
   }
   const result = new Map<string, TodayEntry>();
   for (const todo of todos) {
-    if (todo.status === "done" || todo.status === "archived") continue;
-    const deadline = dueTime(todo);
+    if (todo.status === "archived") continue;
     const followup = followups.get(todo.id);
+    if (todo.status === "done") {
+      if (followup !== undefined) result.set(todo.id, { bucket: "followup", at: followup });
+      continue;
+    }
+    const deadline = dueTime(todo);
     const planned = Date.parse(todo.plannedStartAt ?? "");
     if (upcoming) {
       const candidates: TodayEntry[] = [];

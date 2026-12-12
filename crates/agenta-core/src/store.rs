@@ -1,10 +1,10 @@
 use agenta_protocol::{
     Agent, AppSettings, ApprovalReviewer, ConversationSearchHit, CreateProjectParams, Group, Id,
-    InboxItem, Membership, Project, RouterRole, Session, SessionEvent, SessionStatus, Todo,
+    InboxItem, Membership, Project, RouterRole, Session, SessionEvent, SessionStatus, Todo, TodoStatus,
     Workspace,
 };
 use anyhow::{ensure, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -192,6 +192,7 @@ impl Store {
             ("completion_snapshot", "TEXT"),
             ("auto_authorized", "INTEGER NOT NULL DEFAULT 0"),
             ("chief_review", "TEXT"),
+            ("question_wait_until", "INTEGER"),
         ] {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_actions') WHERE name=?)",
@@ -208,6 +209,30 @@ impl Store {
             }
         }
         crate::projects::migrate_on(&mut tx).await?;
+        // Existing idle sessions can have a completed turn in their audit log
+        // even after the unread flag has been cleared.
+        sqlx::query(
+            "UPDATE entities AS session SET data=json_set(data, '$.lastTurnOutcome', (
+                SELECT CASE
+                    WHEN json_extract(e.data,'$.kind')='turn_completed' THEN
+                        CASE json_extract(e.data,'$.status')
+                            WHEN 'completed' THEN 'completed'
+                            WHEN 'end_turn' THEN 'completed'
+                            WHEN 'failed' THEN 'failed'
+                            WHEN 'interrupted' THEN 'interrupted'
+                            WHEN 'cancelled' THEN 'interrupted'
+                        END
+                END
+                FROM session_events e WHERE e.session_id=session.id
+                    AND (json_extract(e.data,'$.kind') IN ('user_message','turn_started')
+                         OR (json_extract(e.data,'$.kind')='turn_completed'
+                             AND COALESCE(json_extract(e.data,'$.data.superseded'),0)=0))
+                ORDER BY e.seq DESC LIMIT 1
+            )) WHERE kind='session' AND json_extract(data,'$.status')='waiting_input'
+                AND json_type(data,'$.lastTurnOutcome') IS NULL",
+        )
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         crate::automation::migrate(self).await?;
         crate::collaboration::migrate(self).await?;
@@ -348,6 +373,14 @@ impl Store {
             .await
     }
 
+    pub async fn save_settings_with_limit_change(&self, settings: &AppSettings) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::kv_set_on(&mut *tx, "settings", &serde_json::to_string(settings)?).await?;
+        crate::automation::recheck_limit_waits(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn router(&self) -> Result<Option<RouterRole>> {
         match self.kv_get("router").await? {
             Some(value) => Ok(Some(serde_json::from_str(&value)?)),
@@ -368,6 +401,10 @@ impl Store {
     }
 
     pub async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
+        Self::kv_set_on(&self.pool, key, value).await
+    }
+
+    async fn kv_set_on<'e>(executor: impl Executor<'e, Database = Sqlite>, key: &str, value: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -375,7 +412,7 @@ impl Store {
         .bind(key)
         .bind(value)
         .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
+        .execute(executor)
         .await?;
         Ok(())
     }
@@ -620,6 +657,28 @@ impl Store {
         })
         .transpose()
         .context("decode started todo")
+    }
+
+    pub async fn mark_todo_completion_read(
+        &self,
+        id: &str,
+        completed_at: DateTime<Utc>,
+    ) -> Result<Option<Todo>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let todo = Self::get_todo_on(&mut *tx, id).await?;
+        let updated = if let Some(mut todo) = todo.filter(|todo| {
+            todo.status == TodoStatus::Done
+                && todo.completion_unread
+                && todo.completed_at == Some(completed_at)
+        }) {
+            todo.completion_unread = false;
+            Self::save_todo_on(&mut tx, &todo).await?;
+            Some(todo)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(updated)
     }
 
     pub async fn delete_todo(&self, id: &str) -> Result<bool> {
@@ -981,8 +1040,17 @@ impl Store {
         session: &mut Session,
         event: &mut SessionEvent,
     ) -> Result<()> {
+        self.save_session_with_events(session, std::slice::from_mut(event))
+            .await
+    }
+
+    pub async fn save_session_with_events(
+        &self,
+        session: &mut Session,
+        events: &mut [SessionEvent],
+    ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        Self::save_session_with_event_on(&mut tx, session, event).await?;
+        Self::save_session_with_events_on(&mut tx, session, events).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -992,10 +1060,20 @@ impl Store {
         session: &mut Session,
         event: &mut SessionEvent,
     ) -> Result<()> {
-        ensure!(session.id == event.session_id, "会话事件 ID 不匹配");
-        Self::append_event_on(conn, event).await?;
-        session.event_count += 1;
-        session.last_event_at = Some(event.created_at);
+        Self::save_session_with_events_on(conn, session, std::slice::from_mut(event)).await
+    }
+
+    async fn save_session_with_events_on(
+        conn: &mut SqliteConnection,
+        session: &mut Session,
+        events: &mut [SessionEvent],
+    ) -> Result<()> {
+        for event in events {
+            ensure!(session.id == event.session_id, "会话事件 ID 不匹配");
+            Self::append_event_on(conn, event).await?;
+            session.event_count += 1;
+            session.last_event_at = Some(event.created_at);
+        }
         session.updated_at = Utc::now().max(session.updated_at);
         Self::put_on(conn, "session", &session.id, session).await
     }

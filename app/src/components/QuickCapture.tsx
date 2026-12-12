@@ -11,7 +11,7 @@ import {
 } from "../lib/quickCaptureDraft";
 import {
   captureCommandToken, captureDueAt, captureIsComposing, capturePlannedStartAt, completeCaptureCommand,
-  firstCaptureLine, hasCaptureContent, suggestedCaptureDate, suggestedCaptureStart,
+  captureTodoTitle, captureTodoTitleLimit, firstCaptureLine, hasCaptureContent, suggestedCaptureDate, suggestedCaptureStart,
 } from "../lib/quickCaptureInput";
 import { summarizeTodoTitle, temporaryWorkspaceId } from "../lib/todos";
 import { AgentFormModal } from "./AgentsView";
@@ -85,6 +85,8 @@ export function QuickCapture({
   const [caret, setCaret] = useState(-1);
   const [activeCommand, setActiveCommand] = useState(0);
   const commandMenuId = useId();
+  const titleId = useId();
+  const promptId = useId();
   const dateId = useId();
   const criteriaId = useId();
   const optionsId = useId();
@@ -100,6 +102,17 @@ export function QuickCapture({
   const manualTodo = mode === "todo";
   const trimmedText = text.trim();
   const command = matchInputCommand(text, commands);
+  const legacyDescription = command?.content ?? trimmedText;
+  const todoContent = command?.content ?? trimmedText.replace(/^帮我[：:\s]*/u, "").trim();
+  const manualTitle = manualTodo ? captureTodoTitle(todoContent) : null;
+  const shortTitleInput = manualTitle?.needsShortening
+    ? text.slice(0, text.lastIndexOf(todoContent)) + manualTitle.title
+    : text;
+  const initialPrompt = draft.initialPrompt ?? "";
+  const prompt = manualTodo && hasCaptureContent(initialPrompt) ? initialPrompt : "";
+  // Recovered or moved text can already include the title, including a shortened title.
+  const manualBody = prompt && captureTodoTitle(prompt).title === manualTitle?.title
+    ? prompt : [todoContent, prompt].filter(Boolean).join("\n\n");
   const commandLabels = {
     todo: t("只创建"),
     inbox: t("放入收件箱"),
@@ -109,7 +122,7 @@ export function QuickCapture({
   const commandOptions = commandToken ? suggestInputCommands(commandToken.query, commands) : [];
   const activeCommandIndex = Math.min(activeCommand, commandOptions.length - 1);
   const activeCommandId = activeCommandIndex >= 0 ? `${commandMenuId}-${activeCommandIndex}` : undefined;
-  const triageText = command?.content ?? text;
+  const triageText = prompt ? manualBody : command?.content ?? text;
   const saveOnly = command?.action === "todo";
   const sendToInbox = command?.action === "inbox";
   const startCommand = command?.action === "start";
@@ -139,7 +152,7 @@ export function QuickCapture({
   const canUseWorkspace = (group: (typeof groups)[number]) =>
     !workspaceId || allowsWorkspace(group, workspaceId);
   const eligible = (id?: string | null) => groups.find((group) => group.id === id && canUseWorkspace(group))?.id;
-  const suggestion = !sendToInbox && triage?.text === text && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
+  const suggestion = !sendToInbox && triage?.text === triageText && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
   const routedGroupId = manualTodo || saveOnly ? undefined : eligible(suggestion?.groupId);
   // The router still includes legacy directory defaults and wildcard rules in its suggestion.
   const explicitRule = routedGroupId && bootstrap?.router?.rules.some((rule) =>
@@ -164,13 +177,14 @@ export function QuickCapture({
   const targetGroup = groups.find((group) => group.id === groupId);
   const invalidGroup = !sendToInbox && !!groupId && (!targetGroup || !canUseWorkspace(targetGroup));
   const invalidAgent = !sendToInbox && !!directAgentId && !directAgent;
-  const content = command?.content ?? (chat
+  const content = !command && chat
     ? trimmedText.replace(/^只开个会话[：:\s]*/u, "").trim()
-    : trimmedText.replace(/^帮我[：:\s]*/u, "").trim());
-  const title = summarizeTodoTitle(firstCaptureLine(content));
-  const suggestedDoneWhen = title ? draftDoneWhen(content, title) : "";
+    : todoContent;
+  const title = manualTitle?.title ?? summarizeTodoTitle(firstCaptureLine(content));
+  const taskBody = manualTodo ? manualBody : content;
+  const suggestedDoneWhen = title ? draftDoneWhen(taskBody, title) : "";
   const doneWhen = draft.doneWhen ?? suggestedDoneWhen;
-  const date = draft.dueDate ?? suggestedCaptureDate(content);
+  const date = draft.dueDate ?? suggestedCaptureDate(taskBody);
   const dueAt = captureDueAt(date);
   const plannedStartAt = capturePlannedStartAt(draft.plannedStart);
   const todoFields = !chat && !sendToInbox;
@@ -186,11 +200,17 @@ export function QuickCapture({
   const needsCommandBody = !!command && !title;
   const canStart = (Boolean(groupId && !invalidGroup) || Boolean(directAgent && !invalidAgent)) && !saveOnly;
   const needsGroup = !invalidGroup && !invalidAgent && !canStart && !!title && (startCommand || (!command && !chat && askedToStart));
-  const canSubmit = !!title && !invalidProject && !invalidWorkspace && !invalidGroup && !invalidAgent && !invalidDates &&
+  const canSubmit = !!title && !manualTitle?.needsShortening && !invalidProject && !invalidWorkspace && !invalidGroup && !invalidAgent && !invalidDates &&
     !choosingCommand && (!startCommand || canStart)
     && !locked && online;
   const primaryLabel = command ? commandLabels[command.action]
     : manualTodo ? t("创建 Todo") : chat ? t("开始对话") : t("只创建");
+
+  useLayoutEffect(() => {
+    if (manualTodo && draft.initialPrompt === null) {
+      store.edit({ text: shortTitleInput, initialPrompt: legacyDescription });
+    }
+  }, [manualTodo, draft.initialPrompt, shortTitleInput, legacyDescription, store]);
 
   useLayoutEffect(() => {
     mountedStore.current = store;
@@ -240,7 +260,7 @@ export function QuickCapture({
     const handle = window.setTimeout(async () => {
       try {
         const result = await rpc<TriageSuggestion>("router.suggest", { text: triageText, workspaceId });
-        if (!cancelled) setTriage({ text, workspaceId, suggestion: result });
+        if (!cancelled) setTriage({ text: triageText, workspaceId, suggestion: result });
       } catch {
         // RPC failures are shown by useApp.
       }
@@ -281,7 +301,7 @@ export function QuickCapture({
     const requestId = crypto.randomUUID();
     const kind = manualTodo ? "manual" : "capture";
     if (sendToInbox) {
-      return { method: "inbox.capture", params: { requestId, text: content, workspaceId, kind } };
+      return { method: "inbox.capture", params: { requestId, text: taskBody, workspaceId, kind } };
     }
     if (chat) {
       return {
@@ -301,7 +321,7 @@ export function QuickCapture({
       params: {
         requestId,
         title,
-        description: command?.content ?? trimmedText,
+        description: manualTodo ? prompt : legacyDescription,
         doneWhen: doneWhen.trim() || null,
         status: groupId || directAgentId ? "ready" : "unscheduled",
         priority: draft.priority ?? suggestion?.priority ?? "medium",
@@ -411,7 +431,7 @@ export function QuickCapture({
   }
 
   function changeText(value: string) {
-    const cleared = hasCaptureContent(text) && !hasCaptureContent(value);
+    const cleared = !manualTodo && hasCaptureContent(text) && !hasCaptureContent(value);
     store.edit(
       cleared
         ? { text: value, doneWhen: null, dueDate: null, plannedStart: "", priority: null, quadrant: null, tagsText: "" }
@@ -419,6 +439,15 @@ export function QuickCapture({
     );
     setTriage(null);
     setAskedToStart(false);
+  }
+
+  function moveTitleToPrompt() {
+    caretAfterCommand.current = shortTitleInput.length;
+    store.edit({
+      text: shortTitleInput,
+      initialPrompt: [command?.content ?? text, initialPrompt].filter(Boolean).join("\n\n"),
+    });
+    textarea.current?.focus();
   }
 
   function changeWorkspace(workspaceChoice: string | null) {
@@ -483,10 +512,11 @@ export function QuickCapture({
       onBack={() => switchCapture(false)} onSave={saveShared} />;
   }
 
+  const projectDisplayName = projectTodo ? projectName(project, t("个人待办")) : "";
   const projectField = projectTodo ? (
     <div className="capture-project">
-      <span>{t("所属项目")}</span>
-      <strong>{projectName(project, t("个人待办"))}</strong>
+      <span className={manualTodo ? "field-label" : undefined}>{t("所属项目")}</span>
+      <strong title={manualTodo ? projectDisplayName : undefined}>{projectDisplayName}</strong>
     </div>
   ) : null;
   const suggestedCriteria = draft.doneWhen === null ? suggestedDoneWhen : "";
@@ -583,6 +613,7 @@ export function QuickCapture({
     </>
   );
   const optionsSummary = manualTodo && !showTodoOptions ? [
+    draft.doneWhen !== null && `${t("完成标准")} ${criteriaStatus || draft.doneWhen}`,
     plannedStartAt && `${t("计划开始")} ${draft.plannedStart.replace("T", " ")}`,
     dueAt && `${t("截止时间")} ${date}`,
     draft.priority && t(priorityLabel[draft.priority]),
@@ -605,8 +636,17 @@ export function QuickCapture({
         <div className="capture-input">
           {!manualTodo ? <span className="plus" aria-hidden="true">＋</span> : null}
           <div className="capture-command-field">
+            {manualTitle ? (
+              <div className="capture-title-header">
+                <label className="field-label" htmlFor={titleId}>{t("短标题")}</label>
+                <span className="capture-title-count" id={`${titleId}-count`}>
+                  {t("{0}/{1} 字", manualTitle.length, captureTodoTitleLimit)}
+                </span>
+              </div>
+            ) : null}
             <textarea
               ref={textarea}
+              id={manualTodo ? titleId : undefined}
               value={text}
               readOnly={locked}
               onChange={(event) => {
@@ -625,14 +665,31 @@ export function QuickCapture({
               onCompositionStart={() => { composing.current = true; }}
               onCompositionEnd={() => { composing.current = false; }}
               onKeyDown={onInputKeyDown}
-              aria-label={sendToInbox ? t("收件箱内容") : chat ? t("第一条消息") : t("Todo 内容")}
+              aria-label={manualTodo ? undefined : sendToInbox ? t("收件箱内容") : chat ? t("第一条消息") : t("Todo 内容")}
               aria-autocomplete={commands.length ? "list" : undefined}
               aria-controls={activeCommandId ? commandMenuId : undefined}
               aria-activedescendant={activeCommandId}
-              aria-describedby={needsCommandBody && !locked ? `${commandMenuId}-body` : undefined}
+              aria-required={manualTodo || undefined}
+              aria-invalid={manualTitle?.needsShortening || undefined}
+              aria-describedby={[
+                manualTitle && `${titleId}-count`,
+                manualTitle?.needsShortening && `${titleId}-error`,
+                needsCommandBody && !locked && `${commandMenuId}-body`,
+              ].filter(Boolean).join(" ") || undefined}
               placeholder={commands.length ? t("输入任务，或键入 / 选择指令") : t("想完成什么？")}
-              rows={manualTodo ? 3 : 2}
+              rows={manualTitle && !manualTitle.needsShortening ? 1 : 2}
+              wrap={manualTitle && !manualTitle.needsShortening ? "off" : undefined}
             />
+            {manualTitle?.needsShortening ? (
+              <div className="capture-title-validation">
+                <p className="capture-error" id={`${titleId}-error`} role="alert">
+                  {t("标题须为单行，最多 {0} 个字符。", captureTodoTitleLimit)}
+                </p>
+                <button type="button" className="capture-criteria-action" disabled={locked} onClick={moveTitleToPrompt}>
+                  {t("将全文移入初始提示词")}
+                </button>
+              </div>
+            ) : null}
             {activeCommandId ? (
               <div className="capture-command-menu" id={commandMenuId} role="listbox" aria-label={t("输入指令")}>
                 {commandOptions.map(({ prefix, action }, index) => (
@@ -657,6 +714,24 @@ export function QuickCapture({
         <div className="capture-body">
           {needsCommandBody && !locked ? (
             <p id={`${commandMenuId}-body`} className="capture-error" role="status">{t("请在指令后输入内容。")}</p>
+          ) : null}
+          {manualTodo ? (
+            <div className="capture-initial-prompt">
+              <label className="field-label" htmlFor={promptId}>{t("初始提示词（可选）")}</label>
+              <textarea
+                id={promptId}
+                className="textarea"
+                rows={2}
+                value={initialPrompt}
+                readOnly={locked}
+                onChange={(event) => store.edit({ initialPrompt: event.currentTarget.value })}
+                onCompositionStart={() => { composing.current = true; }}
+                onCompositionEnd={() => { composing.current = false; }}
+                onKeyDown={(event) => {
+                  if (event.metaKey || event.ctrlKey) onInputKeyDown(event);
+                }}
+              />
+            </div>
           ) : null}
           {!manualTodo && (projectTodo || (todoFields && title)) ? (
             <div className="capture-meta">
@@ -788,69 +863,67 @@ export function QuickCapture({
           {todoFields ? (
             <>
               {manualTodo ? (
-                <>
-                  {criteria}
-                  <div className="capture-options">
-                    <button
-                      type="button"
-                      className="capture-options-toggle"
-                      aria-expanded={showTodoOptions}
-                      aria-controls={optionsId}
-                      aria-labelledby={`${optionsId}-label`}
-                      aria-describedby={optionsSummary ? `${optionsId}-summary` : undefined}
-                      onClick={() => setShowTodoOptions((open) => !open)}
-                    >
-                      <span id={`${optionsId}-label`}>{t("更多选项")}</span>
-                      {optionsSummary ? (
-                        <span className="capture-options-summary" id={`${optionsId}-summary`} title={optionsSummary}>
-                          {optionsSummary}
-                        </span>
-                      ) : null}
-                    </button>
-                    <div className="capture-options-fields" id={optionsId} hidden={!showTodoOptions}>
-                      <div className="capture-dates">
-                        <div className="capture-due">
-                          <div className="field-label" id={`${dateId}-priority`}>{t("优先级")}</div>
-                          <ChoiceSelect
-                            aria-labelledby={`${dateId}-priority`}
-                            value={draft.priority ?? "medium"}
-                            disabled={locked}
-                            options={(["low", "medium", "high", "urgent"] as Priority[]).map((value) => ({
-                              value,
-                              label: t(priorityLabel[value]),
-                            }))}
-                            onChange={(priority) => store.edit({ priority })}
-                          />
-                        </div>
-                        <div className="capture-due">
-                          <div className="field-label" id={`${dateId}-quadrant`}>{t("象限")}</div>
-                          <ChoiceSelect
-                            aria-labelledby={`${dateId}-quadrant`}
-                            value={draft.quadrant ?? "not_urgent_important"}
-                            disabled={locked}
-                            options={(["urgent_important", "not_urgent_important", "urgent_not_important", "not_urgent_not_important"] as Quadrant[]).map((value) => ({
-                              value,
-                              label: t(quadrantLabel[value]),
-                            }))}
-                            onChange={(quadrant) => store.edit({ quadrant })}
-                          />
-                        </div>
-                        <div className="capture-due capture-tags">
-                          <label htmlFor={`${dateId}-tags`} className="field-label">{t("标签（逗号分隔，可选）")}</label>
-                          <input
-                            id={`${dateId}-tags`}
-                            className="text-input"
-                            value={draft.tagsText}
-                            disabled={locked}
-                            onChange={(event) => store.edit({ tagsText: event.currentTarget.value })}
-                            placeholder={t("例如：前端, 紧急修复")}
-                          />
-                        </div>
+                <div className="capture-options">
+                  <button
+                    type="button"
+                    className="capture-options-toggle"
+                    aria-expanded={showTodoOptions}
+                    aria-controls={optionsId}
+                    aria-labelledby={`${optionsId}-label`}
+                    aria-describedby={optionsSummary ? `${optionsId}-summary` : undefined}
+                    onClick={() => setShowTodoOptions((open) => !open)}
+                  >
+                    <span id={`${optionsId}-label`}>{t("更多选项")}</span>
+                    {optionsSummary ? (
+                      <span className="capture-options-summary" id={`${optionsId}-summary`} title={optionsSummary}>
+                        {optionsSummary}
+                      </span>
+                    ) : null}
+                  </button>
+                  <div className="capture-options-fields" id={optionsId} hidden={!showTodoOptions}>
+                    {criteria}
+                    <div className="capture-dates">
+                      <div className="capture-due">
+                        <div className="field-label" id={`${dateId}-priority`}>{t("优先级")}</div>
+                        <ChoiceSelect
+                          aria-labelledby={`${dateId}-priority`}
+                          value={draft.priority ?? "medium"}
+                          disabled={locked}
+                          options={(["low", "medium", "high", "urgent"] as Priority[]).map((value) => ({
+                            value,
+                            label: t(priorityLabel[value]),
+                          }))}
+                          onChange={(priority) => store.edit({ priority })}
+                        />
                       </div>
-                      {schedule}
+                      <div className="capture-due">
+                        <div className="field-label" id={`${dateId}-quadrant`}>{t("象限")}</div>
+                        <ChoiceSelect
+                          aria-labelledby={`${dateId}-quadrant`}
+                          value={draft.quadrant ?? "not_urgent_important"}
+                          disabled={locked}
+                          options={(["urgent_important", "not_urgent_important", "urgent_not_important", "not_urgent_not_important"] as Quadrant[]).map((value) => ({
+                            value,
+                            label: t(quadrantLabel[value]),
+                          }))}
+                          onChange={(quadrant) => store.edit({ quadrant })}
+                        />
+                      </div>
+                      <div className="capture-due capture-tags">
+                        <label htmlFor={`${dateId}-tags`} className="field-label">{t("标签（逗号分隔，可选）")}</label>
+                        <input
+                          id={`${dateId}-tags`}
+                          className="text-input"
+                          value={draft.tagsText}
+                          disabled={locked}
+                          onChange={(event) => store.edit({ tagsText: event.currentTarget.value })}
+                          placeholder={t("例如：前端, 紧急修复")}
+                        />
+                      </div>
                     </div>
+                    {schedule}
                   </div>
-                </>
+                </div>
               ) : schedule}
               {invalidDates ? <p id={`${dateId}-error`} className="capture-error" role="alert">{invalidDates}</p> : null}
               {!manualTodo ? criteria : null}

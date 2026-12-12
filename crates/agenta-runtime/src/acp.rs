@@ -14,7 +14,7 @@ use crate::RuntimeEvents;
 use crate::{acp_skills, skill_catalog};
 use agenta_protocol::{
     AcpOptionSelection, AntigravityPermissionMode, ApprovalKind, ApprovalOption, ApprovalRequest,
-    ModelInfo, RuntimeKind, SessionEvent, SessionEventKind, SessionStatus,
+    ModelInfo, RuntimeAuthStatus, RuntimeKind, SessionEvent, SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -35,6 +35,87 @@ const STARTUP_UPDATE_WAIT: Duration = Duration::from_millis(1_500);
 const ACP_QUEUED_PROMPT_ACCEPT_DELAY: Duration = Duration::from_millis(300);
 const ACP_MAX_PROMPT_RETRIES: u8 = 3;
 const AGENT_THOUGHT_CHUNK: &str = "agent_thought_chunk";
+const AUTHENTICATION_REQUIRED: &str = "authentication_required";
+const AUTH_REQUIRED_CODE: i64 = -32000;
+
+#[derive(Debug)]
+struct AcpRequestError {
+    method: String,
+    code: Option<i64>,
+    message: String,
+    auth_required: bool,
+}
+
+impl AcpRequestError {
+    fn new(method: &str, error: &Value) -> Self {
+        let code = error["code"].as_i64();
+        let message = error["message"].as_str().or_else(|| error.as_str()).unwrap_or("");
+        // Some ACP bridges reuse -32000 for transport failures.
+        let auth_required = is_authentication_message(message)
+            || (code == Some(AUTH_REQUIRED_CODE)
+                && (message.trim().is_empty()
+                    || error.pointer("/data/authMethods").is_some_and(Value::is_array)))
+            || (method == "authenticate"
+                && code == Some(-32603)
+                && message.starts_with("No browser is available here"));
+        let message = if auth_required {
+            "Authentication required"
+        } else if message.is_empty() || message.contains("https://accounts.google.com/") {
+            "ACP 返回错误"
+        } else {
+            message
+        };
+        Self {
+            method: method.to_string(),
+            code,
+            message: message.to_string(),
+            auth_required,
+        }
+    }
+}
+
+impl std::fmt::Display for AcpRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} 失败", self.method)?;
+        if let Some(code) = self.code {
+            write!(f, " (ACP {code})")?;
+        }
+        write!(f, "：{}", self.message)
+    }
+}
+
+impl std::error::Error for AcpRequestError {}
+
+fn is_authentication_message(message: &str) -> bool {
+    let headline = message
+        .trim()
+        .split([':', '.', '\n'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        headline.as_str(),
+        "authentication required"
+            | "auth_required"
+            | "authentication is required"
+            | "unauthenticated"
+            | "not authenticated"
+            | "not logged in"
+            | "login required"
+            | "sign-in required"
+            | "sign in required"
+            | "antigravity requires sign-in"
+            | "invalid_grant"
+    )
+}
+
+pub(crate) fn is_authentication_required(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<AcpRequestError>() {
+        return error.auth_required;
+    }
+    error.chain().any(|source| is_authentication_message(&source.to_string()))
+}
 
 fn acp_retry_backoff(attempt: u8) -> Duration {
     if cfg!(test) {
@@ -48,6 +129,9 @@ fn acp_retry_backoff(attempt: u8) -> Duration {
 }
 
 fn is_unrecoverable_resume_error(error: &anyhow::Error) -> bool {
+    if is_authentication_required(error) {
+        return true;
+    }
     let lower = format!("{error:#}").to_ascii_lowercase();
     [
         "authentication required",
@@ -159,6 +243,15 @@ fn simple_event(
     emit(tx, event);
 }
 
+fn emit_acp_error(tx: &RuntimeEvents, session_id: &str, error: AcpRequestError) {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Error);
+    event.text = Some(error.message);
+    if error.auth_required {
+        event.data = Some(json!({"reason": AUTHENTICATION_REQUIRED}));
+    }
+    emit(tx, event);
+}
+
 /// How to start one ACP endpoint.
 #[derive(Debug, Clone)]
 pub struct AcpLaunch {
@@ -232,17 +325,39 @@ pub fn dsh_binary() -> Option<PathBuf> {
 }
 
 pub fn antigravity_binary() -> Option<PathBuf> {
+    find_antigravity_binary(&["antigravity-acp", "agy-acp", "antigravity"], |_| true)
+}
+
+pub(crate) fn antigravity_usage_binary() -> Option<PathBuf> {
+    crate::detect::find_binary("agy", &["/opt/homebrew/bin/agy", "/usr/local/bin/agy"])
+        .or_else(|| {
+            dirs::home_dir()
+                .map(|home| home.join(".local/bin/agy"))
+                .filter(|path| path.is_file())
+        })
+        .or_else(|| {
+            find_antigravity_binary(&["agy", "antigravity"], |path| {
+                let is_cli = |path: &Path| {
+                    path.file_name()
+                        .is_some_and(|name| name == "agy" || name == "antigravity")
+                };
+                is_cli(path) || path.canonicalize().is_ok_and(|path| is_cli(&path))
+            })
+        })
+}
+
+fn find_antigravity_binary(names: &[&str], accepts: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AGENTA_ANTIGRAVITY_BIN") {
         let path = PathBuf::from(path);
-        if path.exists() {
+        if path.exists() && accepts(&path) {
             return Some(path);
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
-        for name in ["antigravity-acp", "agy-acp", "antigravity"] {
+        for name in names {
             for dir in std::env::split_paths(&paths) {
                 let candidate = dir.join(name);
-                if candidate.exists() {
+                if candidate.exists() && accepts(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -259,7 +374,7 @@ pub fn antigravity_binary() -> Option<PathBuf> {
                 let mut candidates: Vec<PathBuf> = entries
                     .flatten()
                     .map(|entry| entry.path().join("antigravity"))
-                    .filter(|candidate| candidate.exists())
+                    .filter(|candidate| candidate.exists() && accepts(candidate))
                     .collect();
                 candidates.sort();
                 if let Some(candidate) = candidates.pop() {
@@ -274,7 +389,7 @@ pub fn antigravity_binary() -> Option<PathBuf> {
     ]
     .into_iter()
     .map(PathBuf::from)
-    .find(|candidate| candidate.exists())
+    .find(|candidate| candidate.exists() && accepts(candidate))
 }
 
 /// Build the launch descriptor for DeepSeek Harness.
@@ -372,27 +487,45 @@ fn antigravity_entry() -> Option<(AcpLaunch, bool)> {
     ))
 }
 
-pub(crate) async fn antigravity_descriptor(
+pub(crate) async fn probe_antigravity(
     agenta_home: &Path,
     configured_env: &BTreeMap<String, String>,
-) -> Result<Option<AcpLaunch>> {
+    timeout: Duration,
+) -> Result<Option<AcpProbe>> {
     let Some((mut launch, native)) = antigravity_entry() else {
         return Ok(None);
     };
-    if native {
-        prepare_antigravity_launch(
-            &mut launch,
-            agenta_home,
-            crate::antigravity_skills::session_home(agenta_home, "probe"),
-            None,
-            false,
-            Some(&[]),
-            Vec::new(),
-        )
-        .await?;
+    let home = agenta_home
+        .join("runtimes/antigravity-probes")
+        .join(uuid::Uuid::new_v4().to_string());
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.recursive(true).create(&home).await?;
+    let result = async {
+        let cwd = tokio::fs::canonicalize(&home).await?;
+        if native {
+            // Resolve the current user settings on each check. Old probe state
+            // can identify a different account or installation.
+            prepare_antigravity_launch(
+                &mut launch,
+                &cwd,
+                cwd.join("gemini"),
+                None,
+                false,
+                Some(&[]),
+                Vec::new(),
+            )
+            .await?;
+        }
+        apply_runtime_env(&mut launch, RuntimeKind::Antigravity, configured_env);
+        probe(&launch, &cwd, timeout).await.map(Some)
     }
-    apply_runtime_env(&mut launch, RuntimeKind::Antigravity, configured_env);
-    Ok(Some(launch))
+    .await;
+    if let Err(error) = tokio::fs::remove_dir_all(&home).await {
+        tracing::warn!(%error, "could not remove Antigravity probe directory");
+    }
+    result
 }
 
 async fn prepare_antigravity_launch(
@@ -541,6 +674,7 @@ pub struct AcpProbe {
     pub load_session: bool,
     pub images: bool,
     pub mcp: bool,
+    pub(crate) auth_status: Option<RuntimeAuthStatus>,
 }
 
 /// Capabilities advertised by an ACP agent in `initialize`.
@@ -590,7 +724,8 @@ fn antigravity_auto_allow(
     }
 }
 
-fn capabilities_from_init(init: &Value) -> AcpCapabilities {    let auth_methods = init
+fn capabilities_from_init(init: &Value) -> AcpCapabilities {
+    let auth_methods = init
         .get("authMethods")
         .and_then(Value::as_array)
         .map(|methods| {
@@ -636,7 +771,7 @@ pub async fn probe(launch: &AcpLaunch, cwd: &Path, timeout: Duration) -> Result<
     } else {
         RuntimeKind::Dsh
     };
-    let (init, composer) = probe_inner(launch, cwd, runtime, false, timeout).await?;
+    let (init, composer, auth_status) = probe_inner(launch, cwd, runtime, false, timeout).await?;
     let capabilities = capabilities_from_init(&init);
     if launch.label == "Antigravity ACP"
         && (!capabilities.load_session
@@ -670,6 +805,7 @@ pub async fn probe(launch: &AcpLaunch, cwd: &Path, timeout: Duration) -> Result<
         load_session: capabilities.load_session,
         images: capabilities.images,
         mcp: capabilities.mcp,
+        auth_status,
     })
 }
 
@@ -679,7 +815,7 @@ async fn probe_inner(
     runtime: RuntimeKind,
     wait_for_updates: bool,
     timeout: Duration,
-) -> Result<(Value, AcpComposerState)> {
+) -> Result<(Value, AcpComposerState, Option<RuntimeAuthStatus>)> {
     let mut child = launch
         .command()
         .current_dir(cwd)
@@ -696,12 +832,37 @@ async fn probe_inner(
         lines: BufReader::new(stdout).lines(),
     };
     let deadline = tokio::time::Instant::now() + timeout;
-    let (init, session, early_updates) = tokio::time::timeout_at(deadline, async {
+    let (init, session, early_updates, auth_status) = tokio::time::timeout_at(deadline, async {
         let (init, _) = probe.request(1, "initialize", initialize_params()).await?;
+        let mut auth_status = (runtime == RuntimeKind::Antigravity).then_some(RuntimeAuthStatus::Unverified);
+        if runtime == RuntimeKind::Antigravity
+            && init.pointer("/agentCapabilities/auth/status").is_some_and(Value::is_object)
+        {
+            let status_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+            let result = tokio::time::timeout_at(
+                status_deadline,
+                probe.request(4, "auth/status", json!({})),
+            )
+            .await;
+            if let Ok(result) = result {
+                match result {
+                    Ok((status, _)) if status["state"] == "unauthenticated" => {
+                        return Err(anyhow!("Authentication required"));
+                    }
+                    Ok((status, _)) if status["state"] == "authenticated" => {
+                        auth_status = Some(RuntimeAuthStatus::Authenticated);
+                    }
+                    Err(error) if is_authentication_required(&error) => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+        // Antigravity may return a session ID and model options without a login.
+        // Keep this probe non-interactive and use explicit auth evidence only.
         let (session, updates) = probe
             .request(2, "session/new", json!({"cwd": cwd, "mcpServers": []}))
             .await?;
-        Ok::<_, anyhow::Error>((init, session, updates))
+        Ok::<_, anyhow::Error>((init, session, updates, auth_status))
     })
     .await
     .context("ACP 会话启动探测超时")??;
@@ -743,7 +904,7 @@ async fn probe_inner(
         Ok::<(), anyhow::Error>(())
     }).await;
     let _ = child.kill().await;
-    Ok((init, composer))
+    Ok((init, composer, auth_status))
 }
 
 fn probe_update(
@@ -800,7 +961,7 @@ impl ProbeConnection {
         while let Some(message) = self.next_message().await? {
             if message["id"].as_u64() == Some(id) && message.get("method").is_none() {
                 if let Some(error) = message.get("error") {
-                    return Err(anyhow!("{method} 失败：{error}"));
+                    return Err(AcpRequestError::new(method, error).into());
                 }
                 return Ok((message["result"].clone(), updates));
             }
@@ -1585,7 +1746,7 @@ impl AcpClient {
                 && message.get("id").and_then(Value::as_u64) == Some(id)
             {
                 if let Some(error) = message.get("error") {
-                    return Err(anyhow!("{method} 失败：{error}"));
+                    return Err(AcpRequestError::new(method, error).into());
                 }
                 return Ok(message.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -1852,11 +2013,13 @@ impl AcpClient {
                 let next_steer = self.pending_steer.take();
                 self.finish_thought(tx, &ctx.session_id);
                 if let Some(error) = message.get("error") {
-                    let text = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("ACP prompt 失败");
-                    let (transient, connection_lost) = is_transient_prompt_error(text);
+                    let error = AcpRequestError::new("session/prompt", error);
+                    let (transient, connection_lost) = if error.auth_required {
+                        (false, false)
+                    } else {
+                        is_transient_prompt_error(&error.message)
+                    };
+                    let text = &error.message;
                     if next_steer.is_none()
                         && transient
                         && self
@@ -1894,6 +2057,10 @@ impl AcpClient {
                                 "willRetry": false,
                                 "modelConnectionLost": connection_lost,
                             }));
+                        }
+                        if error.auth_required {
+                            let data = err_event.data.get_or_insert_with(|| json!({}));
+                            data["reason"] = json!(AUTHENTICATION_REQUIRED);
                         }
                         emit(tx, err_event);
                         if let Some(steer) = next_steer {
@@ -1940,11 +2107,7 @@ impl AcpClient {
                     }
                 }
             } else if let Some(error) = message.get("error") {
-                let text = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ACP 返回错误");
-                simple_event(tx, &ctx.session_id, SessionEventKind::Error, text);
+                emit_acp_error(tx, &ctx.session_id, AcpRequestError::new("ACP", error));
             }
         }
         Ok(())
@@ -2207,12 +2370,8 @@ impl AcpClient {
                 }
             }
             "error" => {
-                let text = params
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .or_else(|| params.get("message").and_then(Value::as_str))
-                    .unwrap_or("ACP 返回错误");
-                simple_event(tx, session_id, SessionEventKind::Error, text);
+                let error = params.get("error").unwrap_or(&params);
+                emit_acp_error(tx, session_id, AcpRequestError::new("ACP", error));
             }
             other => tracing::debug!(other, "unhandled ACP notification"),
         }
@@ -3319,7 +3478,7 @@ pub async fn conversation_catalog(
         }
         _ => return Err(anyhow!("此运行时不使用 ACP")),
     };
-    let (init, composer) =
+    let (init, composer, _) =
         probe_inner(&launch, Path::new(&ctx.cwd), runtime, true, timeout).await?;
     let capabilities = capabilities_from_init(&init);
     let configured_model = composer
@@ -3357,12 +3516,14 @@ pub async fn run(
     emit(&tx, status_event(&session_id, SessionStatus::Starting));
 
     tokio::fs::create_dir_all(&ctx.cwd).await.ok();
+    // Antigravity can write OAuth URLs to stderr outside the ACP stream.
+    let log_stderr = ctx.agent.runtime != RuntimeKind::Antigravity;
     let mut child = launch
         .command()
         .current_dir(&ctx.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(if log_stderr { Stdio::piped() } else { Stdio::null() })
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("启动 {} 失败", launch.label))?;
@@ -3375,17 +3536,14 @@ pub async fn run(
         .stdout
         .take()
         .ok_or_else(|| anyhow!("ACP stdout 不可用"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow!("ACP stderr 不可用"))?;
-
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            tracing::debug!(target: "acp", "{line}");
-        }
-    });
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::debug!(target: "acp", "{line}");
+            }
+        });
+    }
 
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<Value>();
     tokio::spawn(async move {
@@ -3397,7 +3555,7 @@ pub async fn run(
                         break;
                     }
                 }
-                Err(error) => tracing::warn!(%error, line, "ACP emitted non-json line"),
+                Err(error) => tracing::debug!(%error, "ACP emitted a non-JSON line"),
             }
         }
     });
@@ -3438,7 +3596,7 @@ pub async fn run(
     let init = client
         .request_until(&mut msg_rx, "initialize", initialize_params(), &tx, &ctx)
         .await?;
-    tracing::info!(?init, "ACP initialized");
+    tracing::info!(runtime = ctx.agent.runtime.as_str(), "ACP initialized");
 
     let capabilities = capabilities_from_init(&init);
     let resume_id = ctx.resume_session_id.clone();
@@ -3455,7 +3613,9 @@ pub async fn run(
             };
             // A provider can advertise resume but only be able to load some
             // stored conversations. Agenta already has the replayed events.
-            if restored.is_err() && capabilities.load_session {
+            if capabilities.load_session
+                && restored.as_ref().is_err_and(|error| !is_authentication_required(error))
+            {
                 client.setup_composer_updates.clear();
                 client.suppress_updates = true;
                 restored = client
@@ -4518,7 +4678,7 @@ done
         .await;
         let requests = tokio::fs::read_to_string(cwd.join("requests.jsonl")).await?;
         tokio::fs::remove_dir_all(root).await?;
-        let (_, catalog) = result?;
+        let (_, catalog, _) = result?;
         assert_eq!(
             catalog.data.get("commands"),
             Some(&json!([
@@ -4553,6 +4713,77 @@ done
         )
         .await;
         assert!(result.err().unwrap().to_string().contains("探测超时"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_probe_distinguishes_session_readiness_from_authentication() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "Antigravity ACP",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            auth_status=''
+            case "$AGENTA_AUTH_FIXTURE" in
+                authenticated|unauthenticated) auth_status=',"status":{}' ;;
+            esac
+            printf '{"id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"auth":{"logout":{}%s}},"authMethods":[{"id":"oauth-personal"}]}}\n' "$id" "$auth_status"
+            ;;
+        *'"method":"auth/status"'*)
+            printf '{"id":%s,"result":{"state":"%s"}}\n' "$id" "$AGENTA_AUTH_FIXTURE"
+            ;;
+        *'"method":"session/new"'*)
+            case "$AGENTA_AUTH_FIXTURE" in
+                unverified|authenticated) printf '{"id":%s,"result":{"sessionId":"fixture"}}\n' "$id" ;;
+                rejected) printf '{"id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id" ;;
+                network) printf '{"id":%s,"error":{"code":-32000,"message":"connection reset"}}\n' "$id" ;;
+                *) exit 9 ;;
+            esac
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 9 ;;
+    esac
+done
+"#,
+        );
+        for (scenario, expected) in [
+            ("unverified", Ok(RuntimeAuthStatus::Unverified)),
+            ("authenticated", Ok(RuntimeAuthStatus::Authenticated)),
+            ("unauthenticated", Err(true)),
+            ("rejected", Err(true)),
+            ("network", Err(false)),
+        ] {
+            let mut launch = launch.clone();
+            launch.env.push(("AGENTA_AUTH_FIXTURE".into(), scenario.into()));
+            let result = probe(&launch, &std::env::temp_dir(), Duration::from_secs(4))
+                .await
+                .map(|probe| probe.auth_status.unwrap())
+                .map_err(|error| is_authentication_required(&error));
+            assert_eq!(result, expected, "{scenario}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn acp_authentication_classifier_uses_structured_errors_and_narrow_messages() {
+        let error = AcpRequestError::new(
+            "session/load",
+            &json!({
+                "code": -32000,
+                "message": "Authentication required",
+                "data": {"private": "value should stay out of diagnostic output"}
+            }),
+        );
+        let error = anyhow::Error::new(error).context("cannot restore existing session");
+        assert!(is_authentication_required(&error));
+        assert!(!format!("{error:#}").contains("value should stay out"));
+        assert!(is_authentication_required(&anyhow!("Login required").context("ACP")));
+        for message in ["connection reset", "407 Proxy Authentication Required", "MCP unauthorized"] {
+            let error = AcpRequestError::new("session/new", &json!({"code": -32000, "message": message}));
+            assert!(!is_authentication_required(&error.into()), "{message}");
+        }
     }
 
     #[tokio::test]
@@ -5120,7 +5351,7 @@ done
         let err = tokio::time::timeout(Duration::from_secs(5), run(ctx, cmd_rx, event_tx, launch))
             .await?
             .unwrap_err();
-        assert!(format!("{err:#}").contains("Authentication required"), "{err:#}");
+        assert!(is_authentication_required(&err), "{err:#}");
         while let Ok(event) = events.try_recv() {
             assert_ne!(event.kind, SessionEventKind::UserMessage);
             assert_ne!(event.kind, SessionEventKind::TurnStarted);
@@ -5131,7 +5362,12 @@ done
 
     #[tokio::test]
     async fn acp_manual_resume_uses_the_original_session_and_reports_a_failed_prompt() -> Result<()> {
-        let launch = AcpLaunch::shell(
+        assert_failed_resumed_prompt("connection reset", None).await?;
+        assert_failed_resumed_prompt("Authentication required", Some(AUTHENTICATION_REQUIRED)).await
+    }
+
+    async fn assert_failed_resumed_prompt(message: &str, reason: Option<&str>) -> Result<()> {
+        let mut launch = AcpLaunch::shell(
             "ACP resume fixture",
             r#"
 while IFS= read -r request; do
@@ -5147,7 +5383,7 @@ while IFS= read -r request; do
             ;;
         *'"method":"session/prompt"'*'"sessionId":"original"'*)
             case "$request" in *'从断点继续'*) ;; *) exit 8 ;; esac
-            printf '{"id":%s,"error":{"code":-32000,"message":"connection reset"}}\n' "$id"
+            printf '{"id":%s,"error":{"code":-32000,"message":"%s"}}\n' "$id" "$AGENTA_PROMPT_ERROR_FIXTURE"
             ;;
         *'"method":"session/close"'*) exit 0 ;;
         *) exit 9 ;;
@@ -5155,6 +5391,7 @@ while IFS= read -r request; do
 done
 "#,
         );
+        launch.env.push(("AGENTA_PROMPT_ERROR_FIXTURE".into(), message.into()));
         let mut ctx = composer_context(std::env::temp_dir());
         ctx.send_initial_prompt = false;
         ctx.resume_session_id = Some("original".into());
@@ -5183,8 +5420,10 @@ done
                 saw_notice |= event.kind == SessionEventKind::Notice
                     && event.data == Some(json!({"autoResume": true, "reason": "manualResume"}));
                 if event.kind == SessionEventKind::Error {
-                    assert_eq!(event.text.as_deref(), Some("connection reset"));
-                    assert_eq!(event.data.unwrap()["willRetry"], false);
+                    assert_eq!(event.text.as_deref(), Some(message));
+                    let data = event.data.unwrap();
+                    assert_eq!(data["willRetry"], false);
+                    assert_eq!(data["reason"].as_str(), reason);
                 }
                 if event.status.as_deref() == Some("failed") {
                     break;

@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
-import type { Bootstrap, Delivery, ServerEvent, Session } from "../protocol";
+import { useEffect, useRef, type RefObject } from "react";
+import type { Bootstrap, Delivery, MarkTodoCompletionReadParams, ServerEvent, Session, Todo } from "../protocol";
 import { t } from "./i18n";
 import { summarizeTodoTitle } from "./todos";
 
@@ -21,56 +21,76 @@ type CompletionOptions = {
 /** How often the renderer asks whether held notifications are released. */
 const DRAIN_INTERVAL_MS = 20_000;
 
-const activeViewingCounts = new Map<string, number>();
+const activeViews = new Map<string, Set<HTMLElement>>();
 
-export function retainViewingSession(sessionId: string): () => void {
-  activeViewingCounts.set(sessionId, (activeViewingCounts.get(sessionId) ?? 0) + 1);
-  return () => {
-    const next = (activeViewingCounts.get(sessionId) ?? 1) - 1;
-    if (next <= 0) activeViewingCounts.delete(sessionId);
-    else activeViewingCounts.set(sessionId, next);
-  };
+function isSessionActivelyViewed(sessionId: string): boolean {
+  return [...activeViews.get(sessionId) ?? []].some((element) => element.getClientRects().length > 0);
 }
 
-export function isSessionActivelyViewed(sessionId: string): boolean {
-  return (activeViewingCounts.get(sessionId) ?? 0) > 0;
+function useMarkVisibleAsRead(
+  stamp: string | undefined,
+  view: RefObject<HTMLElement | null>,
+  mark: () => Promise<unknown>,
+) {
+  const markRef = useRef(mark);
+  markRef.current = mark;
+  useEffect(() => {
+    const element = view.current;
+    if (!stamp || !element) return;
+    let requested = false;
+    const markIfVisible = () => {
+      if (requested || document.hidden || !document.hasFocus() || !element.getClientRects().length) return;
+      requested = true;
+      void markRef.current().catch(() => { requested = false; });
+    };
+    markIfVisible();
+    // At narrow widths the selected detail stays mounted behind the list.
+    const observer = new ResizeObserver(markIfVisible);
+    observer.observe(element);
+    window.addEventListener("focus", markIfVisible);
+    document.addEventListener("visibilitychange", markIfVisible);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("focus", markIfVisible);
+      document.removeEventListener("visibilitychange", markIfVisible);
+    };
+  }, [stamp, view]);
 }
 
 export function useAutoMarkSessionRead(
   session: Pick<Session, "id" | "unread" | "lastEventAt" | "updatedAt"> | undefined,
   active: boolean,
   rpc: Rpc,
+  view: RefObject<HTMLElement | null>,
 ) {
-  const rpcRef = useRef(rpc);
-  rpcRef.current = rpc;
-  const lastMarked = useRef<string>(undefined);
-  const sessionId = session?.id;
-  const unread = Boolean(session?.unread);
-  const stamp = session ? `${session.id}:${session.lastEventAt ?? session.updatedAt}` : undefined;
-
+  const sessionId = active ? session?.id : undefined;
   useEffect(() => {
-    if (!active || !sessionId) return;
-    return retainViewingSession(sessionId);
-  }, [active, sessionId]);
-
-  useEffect(() => {
-    if (!active || !sessionId || !unread || !stamp) return;
-    const markIfVisible = () => {
-      if (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus())) return;
-      if (lastMarked.current === stamp) return;
-      lastMarked.current = stamp;
-      void rpcRef.current("session.markRead", { sessionId }, { quiet: true }).catch(() => {
-        if (lastMarked.current === stamp) lastMarked.current = undefined;
-      });
-    };
-    markIfVisible();
-    window.addEventListener("focus", markIfVisible);
-    document.addEventListener("visibilitychange", markIfVisible);
+    const element = view.current;
+    if (!sessionId || !element) return;
+    const views = activeViews.get(sessionId) ?? new Set<HTMLElement>();
+    views.add(element);
+    activeViews.set(sessionId, views);
     return () => {
-      window.removeEventListener("focus", markIfVisible);
-      document.removeEventListener("visibilitychange", markIfVisible);
+      views.delete(element);
+      if (!views.size) activeViews.delete(sessionId);
     };
-  }, [active, sessionId, stamp, unread]);
+  }, [sessionId, view]);
+
+  useMarkVisibleAsRead(sessionId && session?.unread ? `${sessionId}:${session.lastEventAt ?? session.updatedAt}` : undefined,
+    view, () => rpc("session.markRead", { sessionId }, { quiet: true }));
+}
+
+export function useAutoMarkTodoCompletionRead(
+  todo: Todo,
+  active: boolean,
+  rpc: Rpc,
+  view: RefObject<HTMLElement | null>,
+) {
+  const completedAt = active && todo.status === "done" && todo.completionUnread ? todo.completedAt : null;
+  useMarkVisibleAsRead(completedAt ? `${todo.id}:${completedAt}` : undefined, view, () => {
+    if (!completedAt) return Promise.resolve();
+    return rpc("todo.markCompletionRead", { id: todo.id, completedAt } satisfies MarkTodoCompletionReadParams, { quiet: true });
+  });
 }
 
 /**

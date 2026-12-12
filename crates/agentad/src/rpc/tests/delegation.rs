@@ -71,6 +71,18 @@ async fn lead_delegates_checks_and_accepts_a_member_task() {
     assert_eq!(delegated["todo"]["groupId"], group.id);
     assert_eq!(delegated["todo"]["assigneeAgentId"], helper.id);
     assert_eq!(delegated["todo"]["status"], "in_progress");
+    let source = &delegated["todo"]["source"];
+    assert_eq!(source["kind"], "agent");
+    assert_eq!(source["externalId"], parent.id);
+    let detail: Value = serde_json::from_str(source["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        detail,
+        json!({
+            "sourceAgentId": lead.agent_id,
+            "sourceSessionId": session.id,
+            "targetAgentId": helper.id,
+        })
+    );
     assert!(delegated["sessionId"].as_str().is_some());
     assert!(delegated["worktreePath"]
         .as_str()
@@ -140,6 +152,27 @@ async fn lead_delegates_checks_and_accepts_a_member_task() {
     assert!(memories
         .iter()
         .any(|memory| memory.content == "验收「查命中率为什么掉到 92%」：命中率回到 96.8%，确认是前缀里带了时间戳"));
+
+    let updated_group = dispatch(
+        &state,
+        "group.update",
+        Some(json!({"groupId": group.id, "leadAgentId": helper.id})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated_group["leadAgentId"], helper.id);
+    for (id, assignee) in [(&parent.id, &helper.id), (&child_id, &lead.agent_id)] {
+        let updated = dispatch(
+            &state,
+            "todo.update",
+            Some(json!({"id": id, "assigneeAgentId": assignee})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["assigneeAgentId"], *assignee);
+    }
+    let saved_child = state.store.get_todo(&child_id).await.unwrap().unwrap();
+    assert_eq!(&json!(saved_child.source), source);
 
     drop(consumer);
     cleanup(state).await;

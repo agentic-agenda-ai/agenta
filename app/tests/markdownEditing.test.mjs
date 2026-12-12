@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+
+const vite = await createServer({
+  root: fileURLToPath(new URL("../", import.meta.url)),
+  appType: "custom",
+  configFile: false,
+  optimizeDeps: { noDiscovery: true },
+  server: { middlewareMode: true, ws: false, watch: null },
+});
+const {
   continueMarkdownLine,
   indentMarkdownSelection,
   wrapMarkdownCodeBlock,
   wrapMarkdownSelection,
-} from "../src/lib/markdown-editing.ts";
+} = await vite.ssrLoadModule("/src/lib/markdown-editing.ts").finally(() => vite.close());
 
 test("wrapMarkdownSelection wraps, unwraps, and inserts placeholders cleanly", () => {
   const bold = wrapMarkdownSelection({ text: "hello world", start: 6, end: 11 }, "**");

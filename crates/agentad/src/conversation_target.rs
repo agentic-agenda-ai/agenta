@@ -86,6 +86,68 @@ pub(crate) fn model_display_name(
     model_id.to_owned()
 }
 
+async fn model_handoff_labels(
+    state: &AppState,
+    previous_runtime: RuntimeKind,
+    previous_model: &str,
+    session: &Session,
+) -> Option<(String, String)> {
+    let runtime_changed = previous_runtime != session.runtime;
+    if !runtime_changed && previous_model == session.model {
+        return None;
+    }
+    let runtimes = state.runtimes.read().await;
+    let label = |runtime: RuntimeKind, model: &str| {
+        let catalog = runtimes
+            .iter()
+            .find(|entry| entry.kind == runtime)
+            .and_then(|entry| entry.models.iter().find(|entry| entry.id == model));
+        let name = model_display_name(runtime, model, catalog);
+        if runtime_changed {
+            format!("{} · {name}", runtime.display_name())
+        } else {
+            name
+        }
+    };
+    Some((
+        label(previous_runtime, previous_model),
+        label(session.runtime, &session.model),
+    ))
+}
+
+pub(crate) async fn save_model_selection(
+    state: &AppState,
+    session: &mut Session,
+    previous_model: &str,
+    mut event: Option<SessionEvent>,
+) -> Result<(), RpcError> {
+    if let Some((from, to)) =
+        model_handoff_labels(state, session.runtime, previous_model, session).await
+    {
+        let event = event.get_or_insert_with(|| {
+            SessionEvent::new(&session.id, 0, SessionEventKind::Notice)
+                .text(format!("上下文交接 · {from} → {to}"))
+        });
+        event.data.get_or_insert_with(|| json!({}))["modelHandoff"] =
+            json!({ "from": from, "to": to });
+    }
+    session.updated_at = Utc::now();
+    if let Some(mut event) = event {
+        state
+            .store
+            .save_session_with_event(session, &mut event)
+            .await
+            .map_err(internal)?;
+        state.broadcast(ServerEvent::SessionEvent { event });
+    } else {
+        state.store.save_session(session).await.map_err(internal)?;
+    }
+    state.broadcast(ServerEvent::SessionUpserted {
+        session: session.clone(),
+    });
+    Ok(())
+}
+
 pub(crate) fn effort_display_name(effort: &str) -> &str {
     match effort {
         "none" => "关闭",
@@ -375,7 +437,7 @@ pub(crate) async fn configure_target(
             {
                 return Err(conflict("ACP 会话已变更"));
             }
-            session.model = target_model;
+            let previous_model = std::mem::replace(&mut session.model, target_model);
             session.reasoning_effort = target_reasoning_effort;
             if let Some(eff) = session.reasoning_effort.as_deref() {
                 session.effort = effort_bucket(eff, session.effort);
@@ -383,11 +445,7 @@ pub(crate) async fn configure_target(
             if explicit_effort_given || clear_effort {
                 session.acp_options = strip_effort_acp_options(session.acp_options);
             }
-            session.updated_at = Utc::now();
-            state.store.save_session(&session).await.map_err(internal)?;
-            state.broadcast(ServerEvent::SessionUpserted {
-                session: session.clone(),
-            });
+            save_model_selection(&state, &mut session, &previous_model, None).await?;
             Ok(session)
         })
         .await
@@ -418,10 +476,10 @@ pub(crate) async fn configure_target(
 
         let previous_agent_id = session.agent_id.clone();
         let previous_runtime = session.runtime;
+        let previous_model = std::mem::replace(&mut session.model, target_model.clone());
         session.agent_id = target_agent.id.clone();
         session.membership_id = target_membership_id;
         session.runtime = target_runtime;
-        session.model = target_model.clone();
         session.reasoning_effort = target_reasoning_effort.clone();
         session.effort = session
             .reasoning_effort
@@ -502,12 +560,6 @@ pub(crate) async fn configure_target(
                 "permissionPresets": Value::Null,
             }
         }));
-        state
-            .store
-            .append_event(&mut status_event)
-            .await
-            .map_err(internal)?;
-
         let model_label = model_display_name(target_runtime, &session.model, catalog_model.as_ref());
         let effort_suffix = session
             .reasoning_effort
@@ -528,22 +580,20 @@ pub(crate) async fn configure_target(
         };
         let mut notice_event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
         notice_event.text = Some(notice_text);
+        if let Some((from, to)) =
+            model_handoff_labels(state, previous_runtime, &previous_model, &session).await
+        {
+            notice_event.data = Some(json!({ "modelHandoff": { "from": from, "to": to } }));
+        }
+        let mut events = [status_event, notice_event];
         state
             .store
-            .append_event(&mut notice_event)
+            .save_session_with_events(&mut session, &mut events)
             .await
             .map_err(internal)?;
-
-        session.event_count += 2;
-        session.last_event_at = Some(notice_event.created_at);
-        session.updated_at = Utc::now();
-        state.store.save_session(&session).await.map_err(internal)?;
-        state.broadcast(ServerEvent::SessionEvent {
-            event: status_event,
-        });
-        state.broadcast(ServerEvent::SessionEvent {
-            event: notice_event,
-        });
+        for event in events {
+            state.broadcast(ServerEvent::SessionEvent { event });
+        }
         state.broadcast(ServerEvent::SessionUpserted {
             session: session.clone(),
         });
@@ -584,17 +634,13 @@ pub(crate) async fn configure_target(
             permission_preset: previous.permission_preset,
         };
         validate_codex_options(state, RuntimeKind::Codex, &session.model, &next_options).await?;
-        session.model = target_model;
+        let previous_model = std::mem::replace(&mut session.model, target_model);
         session.reasoning_effort = target_reasoning_effort;
         if let Some(eff) = session.reasoning_effort.as_deref() {
             session.effort = effort_bucket(eff, session.effort);
         }
         session.codex_options = Some(next_options);
-        session.updated_at = Utc::now();
-        state.store.save_session(&session).await.map_err(internal)?;
-        state.broadcast(ServerEvent::SessionUpserted {
-            session: session.clone(),
-        });
+        save_model_selection(state, &mut session, &previous_model, None).await?;
         return Ok(session);
     }
 
@@ -644,7 +690,7 @@ async fn update_stopped_or_fake_locked(
             .map_err(internal)?;
     }
 
-    session.model = target_model;
+    let previous_model = std::mem::replace(&mut session.model, target_model);
     session.reasoning_effort = target_reasoning_effort;
     if let Some(eff) = session.reasoning_effort.as_deref() {
         session.effort = effort_bucket(eff, fallback_effort);
@@ -665,21 +711,6 @@ async fn update_stopped_or_fake_locked(
             "effort": session.reasoning_effort,
         }
     }));
-    state
-        .store
-        .append_event(&mut status_event)
-        .await
-        .map_err(internal)?;
-
-    session.event_count += 1;
-    session.last_event_at = Some(status_event.created_at);
-    session.updated_at = Utc::now();
-    state.store.save_session(&session).await.map_err(internal)?;
-    state.broadcast(ServerEvent::SessionEvent {
-        event: status_event,
-    });
-    state.broadcast(ServerEvent::SessionUpserted {
-        session: session.clone(),
-    });
+    save_model_selection(state, &mut session, &previous_model, Some(status_event)).await?;
     Ok(session)
 }

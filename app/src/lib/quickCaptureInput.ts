@@ -6,6 +6,20 @@ export function firstCaptureLine(text: string): string {
   return text.split(/\r\n?|\n/).find(hasCaptureContent) ?? "";
 }
 
+export const captureTodoTitleLimit = 80;
+
+export function captureTodoTitle(content: string) {
+  const text = content.trim();
+  const line = firstCaptureLine(text.replace(/[\u2028\u2029]/gu, "\n")).trim();
+  const characters = Array.from(line);
+  const tooLong = characters.length > captureTodoTitleLimit;
+  return {
+    title: tooLong ? `${characters.slice(0, captureTodoTitleLimit - 1).join("").trimEnd()}…` : line,
+    length: characters.length,
+    needsShortening: Boolean(line) && (tooLong || line !== text),
+  };
+}
+
 export function captureCommandToken(text: string, caret: number) {
   const match = /^(\s*)(\/[^\s:：]*)/u.exec(text);
   if (!match) return undefined;

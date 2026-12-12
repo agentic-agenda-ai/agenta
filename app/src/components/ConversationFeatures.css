@@ -8,6 +8,8 @@
 .conversation-queue-error { margin: 0; }
 .conversation-queue-edit { display: grid; gap: 6px; }
 .conversation-queue-edit .conversation-feature-actions { justify-content: flex-end; }
+.conversation-queue-recovered { display: grid; gap: 4px; padding: 4px 8px; }
+.conversation-queue-recovered pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .conversation-search-dialog { display: flex; flex-direction: column; width: min(610px, 90vw); height: auto; max-height: 72vh; padding: 12px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 18px 42px #10162338; }
 .conversation-search-dialog > input { width: 100%; }
 .conversation-search-results { list-style: none; padding: 4px 0 0; margin: 0; min-height: 0; overflow: auto; }

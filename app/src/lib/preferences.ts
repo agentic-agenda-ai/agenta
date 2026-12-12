@@ -1,17 +1,26 @@
 import { useSyncExternalStore } from "react";
+import {
+  captureShortcutOptions, defaultCaptureShortcut, readAppShortcuts, type AppShortcuts, type ComposerSendKey,
+} from "./shortcuts";
 
 const themes = ["system", "light", "dark"] as const;
 const languages = ["system", "zh-CN", "en"] as const;
 const fonts = ["system", "serif", "mono"] as const;
 const textSizes = ["small", "default", "large"] as const;
 const runningSendBehaviors = ["queue", "immediate"] as const;
+const composerSendKeys: readonly ComposerSendKey[] = ["enter", "modEnter"];
 
 export type Preferences = {
   theme: (typeof themes)[number];
   language: (typeof languages)[number];
   font: (typeof fonts)[number];
   textSize: (typeof textSizes)[number];
+  showSidebarGroups: boolean;
+  showSidebarAgents: boolean;
+  composerSendKey: ComposerSendKey;
   runningSendBehavior: (typeof runningSendBehaviors)[number];
+  captureShortcut: string;
+  shortcuts: AppShortcuts;
 };
 
 const defaults: Preferences = {
@@ -19,7 +28,12 @@ const defaults: Preferences = {
   language: "zh-CN",
   font: "system",
   textSize: "default",
+  showSidebarGroups: false,
+  showSidebarAgents: false,
+  composerSendKey: "enter",
   runningSendBehavior: "queue",
+  captureShortcut: defaultCaptureShortcut,
+  shortcuts: readAppShortcuts(),
 };
 const key = "agenta.interface-preferences";
 const listeners = new Set<() => void>();
@@ -38,7 +52,12 @@ function readPreferences(): Preferences | null {
       language: choice(data.language, languages, defaults.language),
       font: choice(data.font, fonts, defaults.font),
       textSize: choice(data.textSize, textSizes, defaults.textSize),
+      showSidebarGroups: typeof data.showSidebarGroups === "boolean" ? data.showSidebarGroups : defaults.showSidebarGroups,
+      showSidebarAgents: typeof data.showSidebarAgents === "boolean" ? data.showSidebarAgents : defaults.showSidebarAgents,
+      composerSendKey: choice(data.composerSendKey, composerSendKeys, defaults.composerSendKey),
       runningSendBehavior: choice(data.runningSendBehavior, runningSendBehaviors, defaults.runningSendBehavior),
+      captureShortcut: choice(data.captureShortcut, captureShortcutOptions, defaults.captureShortcut),
+      shortcuts: readAppShortcuts(data.shortcuts),
     };
   } catch {
     return null;

@@ -19,8 +19,9 @@ use agenta_protocol::{
     ScheduleFollowupParams, ServerEvent, Session, SourceKind, SourceRef, SteerDelegationParams,
     Todo, TodoContext, TodoStatus, UpdateTodoParams,
 };
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
 
 pub(crate) struct SessionScope {
     pub(crate) session: Session,
@@ -213,14 +214,146 @@ pub(crate) async fn ask_user(
     Ok(action)
 }
 
+pub(crate) async fn await_question(
+    state: &AppState,
+    session_id: &str,
+    id: &str,
+    wait: std::time::Duration,
+) -> Result<serde_json::Value, RpcError> {
+    let mut updates = state.broadcast_tx.subscribe();
+    let mut origin_turn = None;
+    let mut advertised_wait = None;
+    let until = Utc::now() + Duration::from_std(wait).map_err(internal)?;
+    tokio::time::timeout(wait, async {
+        loop {
+            {
+                let _update = state.session_updates.lock().await;
+                let scope = handoff_scope(state, session_id).await?;
+                let todo = require_todo(&scope)?;
+                let action = actions::get(&state.store, id)
+                    .await
+                    .map_err(internal)?
+                    .filter(|action| {
+                        action.session_id == session_id
+                            && action.todo_id.as_deref() == Some(todo.id.as_str())
+                            && matches!(action.action, ApprovalAction::AskUser)
+                    })
+                    .ok_or_else(|| not_found("这段会话没有该问题"))?;
+                let active_turn = state.runtime_manager.interruptible_turn(session_id).await;
+                if !todo.status.is_open()
+                    || todo.status == TodoStatus::Blocked
+                    || !crate::conversation_queue::busy(&scope.session)
+                    || active_turn.is_none()
+                    || (origin_turn.is_some() && origin_turn != active_turn)
+                {
+                    return Ok(serde_json::Value::Null);
+                }
+                origin_turn = active_turn;
+                match action.status {
+                    PendingActionStatus::Pending if advertised_wait.is_none() => {
+                        let Some(action) = actions::update_question_wait(&state.store, id, None, Some(until))
+                            .await
+                            .map_err(internal)?
+                        else {
+                            return Ok(serde_json::Value::Null);
+                        };
+                        advertised_wait = Some(QuestionWait {
+                            state: state.clone(),
+                            id: id.to_owned(),
+                            until,
+                        });
+                        state.broadcast(ServerEvent::PendingActionUpserted { action });
+                    }
+                    PendingActionStatus::Pending => {}
+                    PendingActionStatus::Approved => {
+                        let reply = actions::lease_question_reply(&state.store, session_id, id)
+                            .await
+                            .map_err(internal)?;
+                        return Ok(reply.map_or(serde_json::Value::Null, |(lease, answer)| {
+                            json!({"lease": lease, "answer": answer})
+                        }));
+                    }
+                    _ => return Ok(serde_json::Value::Null),
+                }
+            }
+            // Keep answer and interrupt RPCs runnable while the tool waits.
+            loop {
+                match updates.recv().await {
+                    Ok(ServerEvent::PendingActionUpserted { action })
+                        if action.id == id && action.status != PendingActionStatus::Pending =>
+                    {
+                        break;
+                    }
+                    Ok(ServerEvent::SessionUpserted { session }) if session.id == session_id => {
+                        break;
+                    }
+                    Ok(ServerEvent::SessionEvent { event })
+                        if event.session_id == session_id
+                            && event
+                                .data
+                                .as_ref()
+                                .is_some_and(|data| data["stopRequested"] == true) =>
+                    {
+                        return Ok(serde_json::Value::Null);
+                    }
+                    Err(RecvError::Lagged(_)) => break,
+                    Err(RecvError::Closed) => return Ok(serde_json::Value::Null),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or(Ok(serde_json::Value::Null))
+}
+
+struct QuestionWait {
+    state: AppState,
+    id: String,
+    until: DateTime<Utc>,
+}
+
+impl Drop for QuestionWait {
+    fn drop(&mut self) {
+        let state = self.state.clone();
+        let id = self.id.clone();
+        let until = self.until;
+        // A disconnected bridge can drop the RPC future before it returns.
+        tokio::spawn(async move {
+            let _update = state.session_updates.lock().await;
+            match actions::update_question_wait(&state.store, &id, Some(until), None).await {
+                Ok(Some(action)) => state.broadcast(ServerEvent::PendingActionUpserted { action }),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, id, "could not clear question wait"),
+            }
+        });
+    }
+}
+
+pub(crate) async fn confirm_question_reply(
+    state: &AppState,
+    session_id: &str,
+    id: &str,
+    lease: &str,
+) -> Result<bool, RpcError> {
+    let todo_id = actions::confirm_question_reply(&state.store, session_id, id, lease)
+        .await
+        .map_err(internal)?;
+    let Some(todo_id) = todo_id else {
+        return Ok(false);
+    };
+    state.broadcast(ServerEvent::BackgroundChanged { todo_id });
+    Ok(true)
+}
+
 pub(crate) async fn schedule_followup(
     state: &AppState,
     params: ScheduleFollowupParams,
 ) -> Result<Routine, RpcError> {
-    let scope = load_scope(state, &params.session_id).await?;
+    let scope = handoff_scope(state, &params.session_id).await?;
     let todo = require_todo(&scope)?;
-    if !todo.status.is_open() {
-        return Err(conflict("Todo 已完成或归档，不再安排跟进"));
+    if todo.status == TodoStatus::Archived {
+        return Err(conflict("Todo 已归档，不再安排跟进"));
     }
     let now = Utc::now();
     let first_run_at = match (params.delay_seconds, params.at) {
@@ -924,7 +1057,14 @@ pub(crate) async fn delegate(
                 label: format!("委派自 · {}", parent.title),
                 url: None,
                 external_id: Some(parent.id.clone()),
-                detail: None,
+                detail: Some(
+                    json!({
+                        "sourceAgentId": scope.session.agent_id,
+                        "sourceSessionId": scope.session.id,
+                        "targetAgentId": member.id,
+                    })
+                    .to_string(),
+                ),
             }),
             ..Default::default()
         },

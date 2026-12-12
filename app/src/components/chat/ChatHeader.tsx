@@ -9,6 +9,8 @@ import {
 } from "react";
 import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
+import { usePreferences } from "../../lib/preferences";
+import { shortcutAria, shortcutLabel } from "../../lib/shortcuts";
 import { useConversationWorkspace } from "../ConversationArtifacts";
 import { Button } from "../t3-ui/button";
 import {
@@ -54,6 +56,7 @@ export function ChatHeader({
   standaloneHeading = false,
 }: ChatHeaderProps) {
   const workspace = useConversationWorkspace();
+  const { shortcuts: { find } } = usePreferences();
   const handleFindInThread = onFindInThread ?? workspace?.openFind;
   const [renamingValue, setRenamingValue] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -161,7 +164,7 @@ export function ChatHeader({
                   {handleFindInThread ? (
                     <MenuItem onClick={handleFindInThread}>
                       {t("在会话中查找")}
-                      <span className="ms-auto ps-4 text-xs text-muted-foreground">⌘F</span>
+                      {find ? <span className="ms-auto ps-4 text-xs text-muted-foreground">{shortcutLabel(find)}</span> : null}
                     </MenuItem>
                   ) : null}
                   {(canRename || handleFindInThread) && menuActions.length > 0 ? <MenuSeparator /> : null}
@@ -201,13 +204,16 @@ export function ChatHeader({
                     size="icon-xs"
                     variant="ghost-muted"
                     aria-label={t("在会话中查找")}
+                    aria-keyshortcuts={shortcutAria(find)}
                     onClick={handleFindInThread}
                   />
                 }
               >
                 <SearchIcon />
               </TooltipTrigger>
-              <TooltipPopup side="bottom">{t("在会话中查找 (⌘F)")}</TooltipPopup>
+              <TooltipPopup side="bottom">
+                {find ? t("在会话中查找 ({0})", shortcutLabel(find)) : t("在会话中查找")}
+              </TooltipPopup>
             </Tooltip>
           ) : null}
           {rightSlot}

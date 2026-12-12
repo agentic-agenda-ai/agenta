@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 import {
   attachmentPreviewType, canPreviewAttachment, decodeTranscriptAttachment,
@@ -16,16 +18,19 @@ const vite = await createServer({
   plugins: [{
     name: "transcript-test-language",
     enforce: "pre",
-    resolveId: (id) => id === "./preferences" ? "\0transcript-test-language" : undefined,
+    resolveId: (id) => id === "./preferences" || id === "../../lib/preferences" ? "\0transcript-test-language" : undefined,
     load: (id) => id === "\0transcript-test-language"
       ? 'export const interfaceLanguage = () => globalThis.__agentaTestLanguage ?? "zh-CN"'
       : undefined,
   }],
 });
-const {
+const [{
   buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, formatWorkSummary, groupTurnWork,
   messageTimeMarkers, sessionWorkProgress, summarizeActions, summarizeWorkEntries,
-} = await vite.ssrLoadModule("/src/lib/timeline.ts").finally(() => vite.close());
+}, { WorkLogToolOutput, WorkLogToolRow }] = await Promise.all([
+  vite.ssrLoadModule("/src/lib/timeline.ts"),
+  vite.ssrLoadModule("/src/components/chat/WorkLog.tsx"),
+]).finally(() => vite.close());
 
 const event = (seq, kind, fields = {}) => ({
   id: `event-${seq}`,
@@ -221,7 +226,108 @@ test("inline tool results keep one row for repeated completion reports", () => {
   assert.equal(duplicates.length, 0);
   assert.equal(tool.seq, 1);
   assert.equal(tool.status, "completed");
-  assert.deepEqual(JSON.parse(tool.output), result);
+  assert.equal(tool.output, "File contents");
+});
+
+test("tool outcomes distinguish declined, stopped, failed, and successful calls", () => {
+  const reports = [
+    { status: "declined", data: { exitCode: 0 } },
+    { status: "stopped", data: { exitCode: 130 } },
+    { status: "failed", data: { exitCode: 0 } },
+    { status: "completed", data: { exitCode: 0 }, text: "logs.txt: Error: command not found" },
+    { status: "completed", data: { result: { status: "failed", taskId: "child" } } },
+  ];
+  const events = reports.map((report, index) => event(index + 1, "tool_completed", report));
+  for (const view of ["conversation", "inline", "execution"]) {
+    assert.deepEqual(buildTimeline(events, view).map(({ status }) => status), [
+      "declined", "interrupted", "failed", "completed", "completed",
+    ]);
+  }
+});
+
+test("structured MCP errors display readable diagnostics and survive sparse completion updates", () => {
+  const [tool, structured] = buildTimeline([
+    event(1, "tool_started", { tool: "files/read", data: { itemId: "read", arguments: { path: "missing.ts" } } }),
+    event(2, "tool_completed", { tool: "files/read", status: "completed", data: {
+      itemId: "read", result: { isError: true, content: [
+        { type: "text", text: "Missing file" }, { type: "text", text: "missing.ts" },
+      ] },
+    } }),
+    event(3, "tool_completed", { status: "completed", data: { itemId: "read" } }),
+    event(4, "tool_completed", { data: { result: {
+      content: [{ type: "text", text: "Found" }], structuredContent: { count: 1 },
+    } } }),
+  ], "inline");
+  assert.equal(tool.status, "failed");
+  assert.equal(tool.output, "Missing file\nmissing.ts");
+  assert.deepEqual(tool.input, { path: "missing.ts" });
+  assert.deepEqual(JSON.parse(structured.output).structuredContent, { count: 1 });
+});
+
+test("a declined tool remains visible after a successful turn closes", () => {
+  const events = [
+    event(1, "turn_started"),
+    event(2, "tool_completed", { tool: "bash", title: "Publish", status: "declined" }),
+    event(3, "assistant_message", { text: "I skipped publishing." }),
+    event(4, "turn_completed", { status: "completed", createdAt: "2026-12-01T08:00:03Z" }),
+  ];
+  const rows = compactInlineActivity(buildTimeline(events, "inline"), events);
+  assert.deepEqual(rows.map(({ kind }) => kind), ["finishedWork", "actions", "assistant"]);
+  assert.deepEqual(rows[0].entries, []);
+  assert.equal(rows[1].entries[0].status, "declined");
+});
+
+test("tool duration prefers recorded milliseconds, including zero, over event spacing", () => {
+  const events = [
+    event(1, "tool_started", { tool: "bash", data: { itemId: "compile" } }),
+    event(2, "tool_completed", { createdAt: "2026-12-01T08:00:08Z", data: { itemId: "compile", durationMs: 480 } }),
+    event(3, "tool_completed", { data: { itemId: "instant", durationMs: 0 } }),
+    event(4, "tool_completed", { data: { itemId: "invalid", durationMs: -50 } }),
+  ];
+  for (const view of ["conversation", "inline", "execution"]) {
+    assert.deepEqual(buildTimeline(events, view).map(({ durationMs }) => durationMs), [480, 0, undefined]);
+  }
+});
+
+test("legacy command completions match a unique provider title when the command is absent", () => {
+  const events = [
+    event(1, "tool_started", { tool: "bash", title: "Run tests", data: { command: "npm test" } }),
+    event(2, "tool_completed", { tool: "bash", title: "Run tests", text: "Passed", data: { durationMs: 900, exitCode: 0 } }),
+  ];
+  for (const view of ["conversation", "inline", "execution"]) {
+    const rows = buildTimeline(events, view);
+    assert.deepEqual(rows.map(({ seq, title, status, output, durationMs }) => [seq, title, status, output, durationMs]), [
+      [1, "npm test", "completed", "Passed", 900],
+    ]);
+  }
+});
+
+test("duration fallback uses the matching start and first completion and skips unknown durations", () => {
+  const events = [
+    event(1, "tool_started", { data: { itemId: "first" } }),
+    event(2, "tool_started", { createdAt: "2026-12-01T08:00:01Z", data: { itemId: "second" } }),
+    event(3, "tool_completed", { createdAt: "2026-12-01T08:00:02Z", data: { itemId: "second" } }),
+    event(4, "tool_completed", { createdAt: "2026-12-01T08:00:03Z", data: { itemId: "first" } }),
+    event(5, "tool_completed", { createdAt: "2026-12-01T08:00:04Z", data: { itemId: "first" } }),
+    event(6, "tool_started", { createdAt: "invalid", data: { itemId: "unknown" } }),
+    event(7, "tool_completed", { data: { itemId: "unknown" } }),
+    event(8, "tool_started", { data: { itemId: "interrupted" } }),
+    event(9, "turn_completed", { status: "interrupted" }),
+  ];
+  const view = (list) => buildTimeline(list, "inline").filter(({ kind }) => kind === "tool");
+  assert.deepEqual(view(events).map(({ durationMs }) => durationMs), [3_000, 1_000, undefined, undefined]);
+  const laterReport = event(10, "tool_completed", { data: { itemId: "first", durationMs: 2_870 } });
+  assert.equal(view([...events, laterReport])[0].durationMs, 2_870);
+});
+
+test("output snapshots received before a tool row replace earlier progress and survive an empty final output", () => {
+  const [tool] = buildTimeline([
+    event(1, "tool_output_delta", { text: "first", data: { itemId: "test", outputSnapshot: true } }),
+    event(2, "tool_output_delta", { text: "first\nsecond", data: { itemId: "test", outputSnapshot: true } }),
+    event(3, "tool_started", { tool: "bash", data: { itemId: "test" } }),
+    event(4, "tool_completed", { data: { itemId: "test", rawOutput: { output: "", exitCode: 0 } } }),
+  ], "inline");
+  assert.equal(tool.output, "first\nsecond");
 });
 
 test("compact groups keep their first row through streaming and count distinct completed work", () => {
@@ -274,7 +380,83 @@ test("compact groups keep their first row through streaming and count distinct c
   assert.equal(summarizeActions([{ ...replay[2].entries[1], changes: [{ path: "actual-change.ts" }] }]).files, 1);
   assert.equal(replay[2].entries[0].status, "interrupted");
   assert.equal(replay[6].text, "已打断");
+  assert.equal(replay[6].turnInterrupted, true);
   assert.ok(buildTimeline(events, "conversation").some((row) => row.kind === "tool" && row.seq === 2));
+});
+
+test("work summaries count known read paths once and count a multi-file change as one action", () => {
+  const rows = buildTimeline([
+    event(1, "tool_completed", { tool: "files/read", data: { arguments: { path: "a.ts" } } }),
+    event(2, "tool_completed", { tool: "filesystem/read_file", data: { rawInput: { file_path: "a.ts" } } }),
+    event(3, "tool_completed", { tool: "read", data: { locations: [{ path: "b.ts" }, { path: "c.ts" }] } }),
+    event(4, "tool_completed", { tool: "read", title: "Older read" }),
+    event(5, "file_change", { data: { changes: [{ path: "a.ts" }, { path: "b.ts" }, { path: "c.ts" }] } }),
+  ], "inline");
+  const summary = summarizeWorkEntries(rows);
+  assert.equal(summary.reads, 4);
+  assert.equal(summary.files, 3);
+  assert.equal(summary.totalTools, 5);
+  assert.equal(summarizeWorkEntries(rows.slice(-1)).totalTools, 1);
+});
+
+test("rollups keep successful work counts separate from unfinished calls and proposed edits", () => {
+  const rows = buildTimeline([
+    event(1, "tool_completed", { tool: "exec", status: "completed" }),
+    event(2, "tool_started", { tool: "exec", title: "Still running" }),
+    event(3, "tool_completed", { tool: "read", status: "declined", data: { arguments: { path: "private.ts" } } }),
+    event(4, "file_change", { status: "failed", data: { changes: [{ path: "unapplied.ts" }] } }),
+  ], "inline");
+  const summary = summarizeWorkEntries(rows);
+  assert.equal(summary.reads, 0);
+  assert.equal(summary.files, 0);
+  assert.equal(summary.commands, 1);
+  assert.equal(summary.incompleteTools, 3);
+  assert.equal(formatWorkSummary(summary), "已运行 1 条命令 和 工具调用 3 次");
+  assert.equal(summarizeActions(rows).commands, 2);
+  assert.equal(summarizeActions(rows).files, 0);
+});
+
+test("the web search summary retains completed counts while a second search is running", () => {
+  const rows = buildTimeline([
+    event(1, "tool_completed", { tool: "web_search", data: { query: "Earlier query" } }),
+    event(2, "tool_started", { tool: "web_search", data: { query: "Current query" } }),
+  ], "inline");
+  const summary = summarizeWorkEntries(rows);
+  assert.equal(summary.webSearches, 1);
+  assert.equal(summary.activeSearch?.title, "Current query");
+  assert.equal(formatWorkSummary(summary), "联网搜索 1 次 和 正在联网搜索…");
+});
+
+test("work log exposes outcomes on static rows and offers native details for recorded tool input", () => {
+  const row = (entry) => renderToStaticMarkup(createElement(WorkLogToolRow, {
+    entry, label: "Tool", subject: entry.title, renderChanges: () => null,
+  }));
+  const [failure, input, locations] = buildTimeline([
+    event(1, "tool_completed", { tool: "bash", status: "failed", data: { exitCode: 2, durationMs: 480 }, text: " \n " }),
+    event(2, "tool_completed", { tool: "files/read", data: { arguments: { path: "src/file.ts" } } }),
+    event(3, "tool_completed", { tool: "read", data: { locations: [{ path: "src/file.ts" }] } }),
+  ], "inline");
+  assert.match(row(failure), /data-state="failed">失败 · exit 2 · 480\s*毫秒/);
+  assert.doesNotMatch(row(failure), /<details|<summary|<button/);
+  assert.match(row(input), /<details[^>]*><summary>/);
+  assert.match(row(input), /data-state="completed">已完成</);
+  assert.match(row(locations), /<details[^>]*><summary>/);
+});
+
+test("long tool output keeps a bounded readable head or tail and connects the full-output control", () => {
+  const output = (text, tail = false) => renderToStaticMarkup(createElement(WorkLogToolOutput, { text, tail }));
+  const text = ["BEGIN", ...Array.from({ length: 30 }, (_, i) => `Line ${i}`), "Failure: <END>"].join("\n");
+  const head = output(text);
+  assert.match(head, /BEGIN/);
+  assert.doesNotMatch(head, /Failure/);
+  const tail = output(text, true);
+  assert.match(tail, /Failure: &lt;END&gt;/);
+  assert.doesNotMatch(tail, /BEGIN/);
+  assert.match(tail, /<pre id="([^"]+)"[^>]+tabindex="0"[^>]*>[\s\S]*<button[^>]+aria-expanded="false" aria-controls="\1"[^>]*>查看完整输出/);
+  const split = output(`${"a".repeat(1_399)}🌿 keep`);
+  assert.doesNotMatch(split, /[\uD800-\uDFFF]/);
+  assert.match(output("Short output"), /完整工具输出[^>]*>Short output/);
+  assert.doesNotMatch(output("Short output"), /<button/);
 });
 
 test("web search shows its live and completed query in one group and counts older completion-only events", () => {
@@ -704,14 +886,15 @@ test("groupTurnWork collapses interleaved multi-step reasoning and tools into on
   assert.equal(grouped[1].entries.length, 31);
   assert.equal(grouped[1].summary.reads, 5);
   assert.equal(grouped[1].summary.commands, 5);
-  assert.equal(grouped[1].summary.other, 5);
+  assert.equal(grouped[1].summary.other, 4);
+  assert.equal(grouped[1].summary.incompleteTools, 1);
   assert.equal(grouped[1].summary.thoughts, 15);
   assert.equal(grouped[1].latest.plan?.steps[1].title, "Inspect container logs");
   assert.equal(grouped[1].latest.reasoning?.text, "Step 15 analysis");
   assert.equal(grouped[1].latest.action?.title, "step-14");
   assert.equal(
     formatWorkSummary(grouped[1].summary),
-    "已读取 5 个文件，已运行 5 条命令 和 已执行 5 项其他操作",
+    "已读取 5 个文件，已运行 5 条命令，已执行 4 项其他操作 和 工具调用 1 次",
   );
 
   // Streaming trailing reply stays outside turnWork; earlier intermediate commentary stays inside.

@@ -16,6 +16,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             name: "Codex".into(),
             available: true,
             logged_in: true,
+            auth_status: None,
             adapter_ready: true,
             path: None,
             version: None,
@@ -47,6 +48,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             name: "Antigravity".into(),
             available: true,
             logged_in: true,
+            auth_status: Some(agenta_protocol::RuntimeAuthStatus::Authenticated),
             adapter_ready: true,
             path: None,
             version: None,
@@ -78,6 +80,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             name: "Fake Agent".into(),
             available: true,
             logged_in: true,
+            auth_status: None,
             adapter_ready: true,
             path: None,
             version: None,
@@ -181,6 +184,7 @@ async fn cross_runtime_handoff_preserves_history_worktree_and_todo() {
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        last_turn_outcome: None,
         sidebar: None,
         default_approval_reviewer: Default::default(),
     };
@@ -230,6 +234,10 @@ async fn cross_runtime_handoff_preserves_history_worktree_and_todo() {
         .as_deref()
         .unwrap()
         .contains("Antigravity · Gemini 4 Neon"));
+    assert_eq!(
+        events[3].data.as_ref().unwrap()["modelHandoff"],
+        json!({"from": "Codex · GPT-6.2-Sol", "to": "Antigravity · Gemini 4 Neon"})
+    );
 
     let history = crate::conversation_history::history_context(&state.store, &switched)
         .await
@@ -299,6 +307,7 @@ async fn switching_agent_mid_conversation_updates_membership_and_passes_scope_ch
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        last_turn_outcome: None,
         sidebar: None,
         default_approval_reviewer: Default::default(),
     };
@@ -374,6 +383,7 @@ async fn same_runtime_codex_switch_keeps_native_id_and_resets_fast_for_non_fast_
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        last_turn_outcome: None,
         sidebar: None,
         default_approval_reviewer: Default::default(),
     };
@@ -403,6 +413,25 @@ async fn same_runtime_codex_switch_keeps_native_id_and_resets_fast_for_non_fast_
     assert_eq!(opts.permission_mode.as_deref(), Some("never"));
     assert_eq!(opts.fast, Some(false));
     assert_eq!(opts.reasoning_effort.as_deref(), Some("max"));
+
+    configure_target(
+        &state,
+        ConfigureSessionTargetParams {
+            session_id: session.id.clone(),
+            model: Some("ferry/ferry-deepseek-v4-1-flash".into()),
+            reasoning_effort: Some("medium".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let events = state.store.list_events(&session.id, None).await.unwrap();
+    assert_eq!(events.len(), 1, "an effort-only change adds no handoff");
+    assert_eq!(events[0].kind, SessionEventKind::Notice);
+    assert_eq!(
+        events[0].data.as_ref().unwrap()["modelHandoff"],
+        json!({"from": "GPT-6.2-Sol", "to": "Ferry DeepSeek-V4.1-Flash"})
+    );
 
     cleanup(state).await;
 }
@@ -448,6 +477,7 @@ async fn stopped_acp_switch_updates_model_effort_and_strips_stale_effort_options
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        last_turn_outcome: None,
         sidebar: None,
         default_approval_reviewer: Default::default(),
     };
@@ -478,6 +508,10 @@ async fn stopped_acp_switch_updates_model_effort_and_strips_stale_effort_options
     let events = state.store.list_events(&session.id, None).await.unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, SessionEventKind::Status);
+    assert_eq!(
+        events[0].data.as_ref().unwrap()["modelHandoff"],
+        json!({"from": "Gemini 4 Neon", "to": "Orchestrator (Neon)"})
+    );
     assert_eq!(
         events[0].data.as_ref().unwrap()["composer"],
         json!({
@@ -524,6 +558,7 @@ async fn busy_session_rejects_runtime_or_agent_switch() {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            last_turn_outcome: None,
             sidebar: None,
             default_approval_reviewer: Default::default(),
         };
@@ -621,6 +656,7 @@ async fn configure_target_preserves_agent_reasoning_effort_when_switching_agents
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        last_turn_outcome: None,
         sidebar: None,
         default_approval_reviewer: Default::default(),
     };

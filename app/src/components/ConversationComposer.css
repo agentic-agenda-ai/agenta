@@ -370,6 +370,52 @@ button.composer-setting-active:is(:hover, [aria-expanded="true"]):not(:disabled)
   color: var(--t3-error-foreground);
 }
 
+.composer-send-notice {
+  margin-bottom: 6px;
+}
+
+.composer-send-notice-row,
+.composer-send-notice-message {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.composer-send-notice-row {
+  flex-wrap: wrap;
+  padding: 0 4px;
+}
+
+.composer-send-notice-message {
+  flex: 1 1 160px;
+  color: var(--t3-contrast-foreground);
+  overflow-wrap: anywhere;
+}
+
+.composer-send-notice-message svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--t3-error-foreground);
+}
+
+.composer-send-notice .ghost-button {
+  padding: 2px 6px;
+  font-size: inherit;
+}
+
+.composer-send-notice pre {
+  max-height: 116px;
+  overflow: auto;
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  color: var(--t3-contrast-muted-foreground);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .composer-attachments {
   display: flex;
   flex-wrap: wrap;

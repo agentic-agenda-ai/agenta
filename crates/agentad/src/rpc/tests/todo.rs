@@ -553,6 +553,13 @@ async fn ask_user_reason_and_todo_complete_and_delete_cleanup() {
     )
     .unwrap();
     assert_eq!(completed.needs_me_reason, None);
+    assert!(completed.completion_unread);
+    dispatch(&state, "todo.markCompletionRead", Some(json!({
+        "id": todo.id, "completedAt": completed.completed_at.unwrap(),
+    })))
+    .await
+    .unwrap();
+    assert!(!state.store.get_todo(&todo.id).await.unwrap().unwrap().completion_unread);
     assert!(agenta_core::routines::find(&state.store, followup["id"].as_str().unwrap())
         .await
         .unwrap()

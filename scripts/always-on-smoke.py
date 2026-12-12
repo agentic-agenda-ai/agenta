@@ -114,6 +114,29 @@ def future(seconds):
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
 
 
+def assert_timer_continues(daemon, todo_id, session_id, prompt):
+    rpc = daemon.rpc
+    session_ids = {s["id"] for s in rpc("session.list", includeArchived=True)}
+    timer = rpc("routine.save", title="定时复查", prompt=prompt, todoId=todo_id,
+                firstRunAt=future(1), timezone="Asia/Shanghai", cadence="once")
+
+    def continued():
+        schedule = next(r for r in rpc("routine.list") if r["id"] == timer["id"])
+        assert schedule["lastError"] is None, schedule
+        history = daemon.transcript(session_id)
+        prompts = [e["text"] for e in history["events"] if e["kind"] == "user_message"]
+        if prompt not in prompts or history["session"]["status"] != "waiting_input":
+            return False
+        assert prompts.count(prompt) == 1, prompts
+        return True
+
+    eventually(continued)
+    todo = next(t for t in rpc("todo.list") if t["id"] == todo_id)
+    assert todo["status"] == "in_progress" and todo["needsMeReason"] is None, todo
+    current_ids = {s["id"] for s in rpc("session.list", includeArchived=True)}
+    assert current_ids == session_ids, (session_ids, current_ids)
+
+
 def scenario(daemon):
     rpc = daemon.rpc
     # A second port must not let another daemon take over leases or rotate the first one's token.
@@ -167,13 +190,7 @@ def scenario(daemon):
     daemon.stop()
     daemon.start()
     assert recovered()
-    limit = rpc("routine.save", title="检查上限", prompt="本次不应发送", todoId=todo["id"],
-                firstRunAt=future(1), timezone="Asia/Shanghai", cadence="once")
-    eventually(lambda: next(r for r in rpc("routine.list") if r["id"] == limit["id"])["lastError"])
-    snapshot = rpc("app.bootstrap")
-    attention = next(t for t in snapshot["todos"] if t["id"] == todo["id"])
-    assert attention["status"] == "needs_me" and "上限" in attention["needsMeReason"]
-    assert not any(e["text"] == "本次不应发送" for e in daemon.transcript(session_id)["events"])
+    assert_timer_continues(daemon, todo["id"], session_id, "再查第二次")
 
     # Fake streams six characters at a time, keeping the first slot occupied.
     rpc("routine.save", title="占用后台名额", prompt="例行检查" * 300, firstRunAt=future(1),
@@ -194,7 +211,57 @@ def scenario(daemon):
 
     queued = eventually(at_capacity)
     eventually(lambda: any(s["todoId"] == queued and s["status"] == "waiting_input" for s in rpc("session.list")))
-    print("PASS: single daemon, missed timer, cold follow-up, reminders, pause, restart dedupe, concurrency and run limits")
+    print("PASS: single daemon, missed timer, cold follow-up, reminders, pause, restart dedupe, second timer and concurrency")
+
+
+def daily_quota_scenario(daemon):
+    rpc = daemon.rpc
+    rpc("app.completeOnboarding", runtime="fake", model="fake-smart", effort="medium", agentName="Quota")
+    rpc("settings.update", weeklyReview=False)
+    todo = rpc("todo.create", title="先手动开始")
+    session_id = rpc("session.create", todoId=todo["id"], initialPrompt="记下初始结果")["id"]
+    eventually(lambda: daemon.transcript(session_id)["session"]["status"] == "waiting_input")
+    assert_timer_continues(daemon, todo["id"], session_id, "启动前复查")
+
+    # The first cold launch uses the only daily slot, even after the timer above.
+    routine = rpc("routine.save", title="首次后台启动", prompt="记录后台结果", firstRunAt=future(1),
+                  timezone="Asia/Shanghai", cadence="once")
+
+    def cold_launch():
+        schedule = next(r for r in rpc("routine.list") if r["id"] == routine["id"])
+        assert schedule["lastError"] is None, schedule
+        todo_id = schedule["lastTodoId"]
+        if todo_id is None:
+            return None
+        return next((s for s in rpc("session.list", todoId=todo_id) if s["status"] == "waiting_input"), None)
+
+    cold = eventually(cold_launch)
+    assert_timer_continues(daemon, cold["todoId"], cold["id"], "达到每日上限后复查")
+
+    second = rpc("routine.save", title="第二次后台启动", prompt="记录下一次后台结果", firstRunAt=future(1),
+                 timezone="Asia/Shanghai", cadence="once")
+
+    def queued_launch():
+        schedule = next(r for r in rpc("routine.list") if r["id"] == second["id"])
+        assert schedule["lastError"] is None, schedule
+        todo_id = schedule["lastTodoId"]
+        if todo_id is None:
+            return None
+        runs = rpc("background.inspect", todoId=todo_id)["runs"]
+        assert len(runs) == 1, runs
+        run = runs[0]
+        assert run["status"] == "queued", run
+        if run["reason"] is None:
+            return None
+        assert run["reason"] == "等待后台启动名额", run
+        return todo_id
+
+    queued_id = eventually(queued_launch)
+    sessions = rpc("session.list", todoId=queued_id, includeArchived=True)
+    assert sessions == [], sessions
+    queued_todo = next(t for t in rpc("todo.list") if t["id"] == queued_id)
+    assert queued_todo["status"] != "needs_me" and queued_todo["needsMeReason"] is None, queued_todo
+    print("PASS: daily quota defers new launches and allows timers before and after the cap")
 
 
 def agent_tools_scenario(daemon):
@@ -341,6 +408,13 @@ if __name__ == "__main__":
         try:
             daemon.start()
             scenario(daemon)
+        finally:
+            daemon.stop()
+    with tempfile.TemporaryDirectory(prefix="agenta-daily-quota-") as directory:
+        daemon = Daemon(Path(directory), env={"AGENTA_BACKGROUND_RUNS_PER_DAY": "1"})
+        try:
+            daemon.start()
+            daily_quota_scenario(daemon)
         finally:
             daemon.stop()
     with tempfile.TemporaryDirectory(prefix="agenta-agent-tools-") as directory:

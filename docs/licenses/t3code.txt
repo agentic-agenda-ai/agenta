@@ -1,4 +1,7 @@
 Source: https://github.com/pingdotgg/t3code/tree/6d1d29caf46f863d41a53a893686ad462f105859
+Additional source revisions:
+https://github.com/pingdotgg/t3code/tree/797fc4471c1cffa7e78329e5451d072d374ff737
+https://github.com/pingdotgg/t3code/tree/4b2f05abc3b7ba6f5d3e291af7f7707ff2dfe73a
 
 MIT License
 

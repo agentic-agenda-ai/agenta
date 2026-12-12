@@ -2,7 +2,7 @@ use agenta_protocol::{
     Agent, AgentPermissions, Bootstrap, CompleteOnboardingParams, CreateTodoParams, Effort, Group,
     InboxActionParams, InboxItem, InboxStatus, Machine, MatchKind, Membership, MembershipRole,
     PlanStep, Priority, Quadrant, ReportProgressParams, RouterRole, RouterRule, RuntimeInfo,
-    RuntimeKind, Session, SessionEvent, SessionEventKind, SessionStatus, SourceKind, SourceRef,
+    RuntimeKind, Session, SessionEvent, SessionEventKind, SessionStatus, SessionTurnOutcome, SourceKind, SourceRef,
     StepStatus, Todo, TodoProgressReport, TodoStatus, TriageAction, TriageSuggestion,
     UpdateTodoParams, Workspace, WorkspaceKind,
 };
@@ -551,6 +551,10 @@ async fn continuing_restart_turn_on(
 
 /// Reconcile snapshots left mid-flight and keep the original provider context.
 pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
+    // Only a live bridge in this daemon can receive a same-turn MCP reply.
+    sqlx::query("UPDATE pending_actions SET question_wait_until=NULL WHERE question_wait_until IS NOT NULL")
+        .execute(store.pool())
+        .await?;
     let sessions = store.list_sessions().await?;
     let mut recovered = 0usize;
     for mut session in sessions {
@@ -598,7 +602,8 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             None => ("unknown", SessionStatus::Interrupted),
         };
         session.status = status;
-        if matches!(outcome, "completed" | "ended" | "failed") {
+        session.last_turn_outcome = SessionTurnOutcome::from_turn_status(outcome);
+        if matches!(outcome, "completed" | "ended" | "failed" | "unknown") {
             session.unread = true;
         }
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
@@ -629,6 +634,9 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
                 if todo.status.is_open()
                     && todo.status != TodoStatus::Blocked
                     && (todo.status != TodoStatus::NeedsMe || lost_session_approval)
+                    // The queued answer is the continuation for this Todo. A
+                    // new restart hold would prevent the scheduler delivering it.
+                    && !crate::actions::has_queued_question_reply_on(&mut tx, todo_id, None).await?
                 {
                     todo.status = TodoStatus::NeedsMe;
                     todo.needs_me_reason = Some(RESTART_NEEDS_ME_REASON.to_string());
@@ -662,6 +670,12 @@ pub async fn restart_candidate_seq(store: &Store, session: &Session) -> Result<O
         if !todo.status.is_open()
             || todo.status == TodoStatus::Blocked
             || todo_dependency_block(store, &todo).await?.is_some()
+            || crate::actions::has_queued_question_reply_on(
+                &mut *store.pool().acquire().await?,
+                todo_id,
+                Some(&session.id),
+            )
+            .await?
         {
             return Ok(None);
         }
@@ -686,13 +700,65 @@ pub async fn restart_can_auto_continue(
     session: &Session,
     restart_seq: i64,
 ) -> Result<bool> {
-    if session.runtime != RuntimeKind::Codex || session.pending_approval.is_some() {
+    if session.runtime != RuntimeKind::Codex {
         return Ok(false);
     }
-    let restart = store.get_session_event(&session.id, restart_seq).await?;
+    let Some(restart) = store.get_session_event(&session.id, restart_seq).await? else {
+        return Ok(false);
+    };
+    restart_turn_is_unblocked(store, session, &restart).await
+}
+
+/// A committed timer can send its next message after a daemon restart, even
+/// if the runtime can only reattach the interrupted conversation.
+pub async fn restart_can_receive_followup(store: &Store, session: &Session) -> Result<bool> {
+    if session.status != SessionStatus::Interrupted || session.pending_approval.is_some() {
+        return Ok(false);
+    }
+    let data = sqlx::query_scalar::<_, String>(
+        "SELECT data FROM session_events WHERE session_id = ? AND (
+            json_extract(data, '$.kind') IN ('user_message', 'turn_started', 'turn_completed',
+                                            'approval_requested', 'question_requested')
+            OR json_extract(data, '$.data.interruption') = 'daemonRestart'
+            OR json_extract(data, '$.data.restartRecovery.phase') IS NOT NULL
+            OR json_extract(data, '$.data.stopRequested') = 1
+            OR json_extract(data, '$.data.interruptRequested') = 1
+        ) ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&session.id)
+    .fetch_optional(store.pool())
+    .await?;
+    let Some(data) = data else { return Ok(false) };
+    let latest: SessionEvent = serde_json::from_str(&data)?;
+    let recovery = latest.data.as_ref().map(|data| &data["restartRecovery"]);
+    let restart = if let Some(recovery) = recovery.filter(|value| value["phase"] == "restored") {
+        let Some(seq) = recovery["restartSeq"].as_i64() else { return Ok(false) };
+        store.get_session_event(&session.id, seq).await?
+    } else {
+        Some(latest)
+    };
+    let Some(restart) = restart else { return Ok(false) };
+    if !restart.data.as_ref().is_some_and(|data| {
+        data["interruption"] == "daemonRestart"
+            && data["previousTurnOutcome"].as_str().unwrap_or("unknown") == "unknown"
+            && data["wasWaitingApproval"] != true
+    }) {
+        return Ok(false);
+    }
+    restart_turn_is_unblocked(store, session, &restart).await
+}
+
+async fn restart_turn_is_unblocked(
+    store: &Store,
+    session: &Session,
+    restart: &SessionEvent,
+) -> Result<bool> {
+    if session.pending_approval.is_some() {
+        return Ok(false);
+    }
     let Some(turn_id) = restart
+        .data
         .as_ref()
-        .and_then(|event| event.data.as_ref())
         .and_then(|data| data["turnId"].as_str())
         .filter(|id| !id.trim().is_empty())
     else {
@@ -745,7 +811,7 @@ pub async fn restart_can_auto_continue(
                          OR (kind = 'turn_completed' AND superseded = 0)), 0)) < 3",
     )
     .bind(&session.id)
-    .bind(restart_seq)
+    .bind(restart.seq)
     .bind(turn_id)
     .fetch_one(store.pool())
     .await?;
@@ -970,12 +1036,17 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
         todo.done_when_revision = Some(crate::new_id());
     }
     if let Some(status) = params.status {
-        todo.status = status;
         if status == TodoStatus::Done {
-            todo.completed_at = Some(Utc::now());
+            if todo.status != TodoStatus::Done {
+                todo.completion_unread = true;
+                todo.completed_at = Some(Utc::now());
+            } else {
+                todo.completed_at.get_or_insert_with(Utc::now);
+            }
             todo.progress = 100;
             todo.needs_me_reason = None;
         } else {
+            todo.completion_unread = false;
             if status == TodoStatus::Archived {
                 todo.needs_me_reason = None;
             }
@@ -986,6 +1057,7 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
                 }
             }
         }
+        todo.status = status;
     }
     if let Some(priority) = params.priority {
         todo.priority = priority;
@@ -1458,6 +1530,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            last_turn_outcome: None,
             sidebar: None,
             default_approval_reviewer: Default::default(),
         };
@@ -1552,6 +1625,45 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    #[tokio::test]
+    async fn todo_completion_read_acknowledges_only_the_viewed_completion() {
+        let dir = temp_dir("todo-completion-read");
+        let path = dir.join("agenta.db");
+        let store = Store::open(&path).await.unwrap();
+        let todo = Todo::new("交付报告");
+        store.save_todo(&todo).await.unwrap();
+        let change_status = |status| UpdateTodoParams {
+            id: todo.id.clone(),
+            status: Some(status),
+            ..Default::default()
+        };
+
+        let completed = update_todo(&store, change_status(TodoStatus::Done)).await.unwrap();
+        assert!(completed.completion_unread);
+        let first_completion = completed.completed_at.unwrap();
+        store.pool().close().await;
+
+        let store = Store::open(&path).await.unwrap();
+        assert!(store.get_todo(&todo.id).await.unwrap().unwrap().completion_unread);
+        let read = store.mark_todo_completion_read(&todo.id, first_completion).await.unwrap().unwrap();
+        assert!(!read.completion_unread);
+        assert_eq!(read.updated_at, completed.updated_at);
+
+        let unchanged = update_todo(&store, change_status(TodoStatus::Done)).await.unwrap();
+        assert_eq!(unchanged.completed_at, Some(first_completion));
+        assert!(!unchanged.completion_unread);
+        let reopened = update_todo(&store, change_status(TodoStatus::Ready)).await.unwrap();
+        assert!(reopened.completed_at.is_none());
+        assert!(!reopened.completion_unread);
+        let completed_again = update_todo(&store, change_status(TodoStatus::Done)).await.unwrap();
+        assert_ne!(completed_again.completed_at, Some(first_completion));
+        assert!(store.mark_todo_completion_read(&todo.id, first_completion).await.unwrap().is_none());
+        assert!(store.get_todo(&todo.id).await.unwrap().unwrap().completion_unread);
+
+        store.pool().close().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     fn recovery_session(id: &str, todo_id: &str, status: SessionStatus) -> Session {
         let now = Utc::now();
         Session {
@@ -1580,6 +1692,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            last_turn_outcome: None,
             sidebar: None,
             default_approval_reviewer: Default::default(),
         }
@@ -1609,6 +1722,7 @@ mod tests {
 
         let active = store.get_session("active").await.unwrap().unwrap();
         assert_eq!(active.status, SessionStatus::Interrupted);
+        assert!(active.unread);
         assert_eq!(active.native_session_id.as_deref(), Some("native-active"));
         assert!(active.turn_id.is_none());
         assert_eq!(active.event_count, 3);
@@ -1639,6 +1753,7 @@ mod tests {
 
         let idle = store.get_session("idle").await.unwrap().unwrap();
         assert_eq!(idle.status, SessionStatus::WaitingInput);
+        assert!(!idle.unread);
         assert_eq!(idle.event_count, 2);
         assert!(store.list_events("idle", None).await.unwrap().is_empty());
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1859,18 +1974,19 @@ mod tests {
                 true,
             ),
             ("app-ask-user", vec![], false),
+            ("app-ask-user-answered", vec![], false),
         ];
         for (id, events, expected) in cases {
             let mut session = save_running_codex(&store, id).await;
             for (kind, data) in events {
                 append_recovery_event(&store, id, kind, data).await;
             }
-            if id == "app-ask-user" {
+            if id.starts_with("app-ask-user") {
                 let todo = Todo::new("Choose an option");
                 store.save_todo(&todo).await.unwrap();
                 session.todo_id = Some(todo.id.clone());
                 store.save_session(&session).await.unwrap();
-                crate::actions::request(
+                let (action, _) = crate::actions::request(
                     &store,
                     id,
                     Some(&todo.id),
@@ -1881,15 +1997,30 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                if id == "app-ask-user-answered" {
+                    crate::actions::resolve(
+                        &store,
+                        agenta_protocol::ResolveActionParams {
+                            id: action.id,
+                            decision: "answer".to_owned(),
+                            feedback: Some("Use the first option".to_owned()),
+                            review_version: None,
+                        },
+                        Utc::now(),
+                    )
+                    .await
+                    .unwrap();
+                }
             }
             assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
             let session = store.get_session(id).await.unwrap().unwrap();
-            let seq = restart_candidate_seq(&store, &session)
-                .await
-                .unwrap()
-                .unwrap();
+            let candidate = restart_candidate_seq(&store, &session).await.unwrap();
+            if id == "app-ask-user-answered" {
+                assert_eq!(candidate, None, "the scheduler owns the queued answer");
+                continue;
+            }
             assert_eq!(
-                restart_can_auto_continue(&store, &session, seq)
+                restart_can_auto_continue(&store, &session, candidate.unwrap())
                     .await
                     .unwrap(),
                 expected,

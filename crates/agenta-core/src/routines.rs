@@ -1,7 +1,8 @@
 use crate::{automation, new_id, Store};
 use agenta_protocol::{
     AppSettings, Cadence, CreateTodoParams, Group, InboxItem, InboxStatus, Routine,
-    SaveRoutineParams, SourceKind, SourceRef, Todo, Workspace,
+    SaveRoutineParams, Session, SessionEvent, SessionStatus, SourceKind, SourceRef, Todo,
+    TodoStatus, Workspace,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Days, TimeZone, Utc};
@@ -94,7 +95,10 @@ async fn validate_target(conn: &mut SqliteConnection, routine: &Routine) -> Resu
         let todo: Todo = Store::get_on(&mut *conn, "todo", id)
             .await?
             .context("目标 Todo 已删除")?;
-        ensure!(todo.status.is_open(), "目标 Todo 已完成或归档");
+        ensure!(
+            todo.status.is_open() || routine.continues_completed_todo(&todo),
+            "目标 Todo 已完成或归档"
+        );
     }
     if let Some(id) = &routine.workspace_id {
         Store::get_on::<Workspace>(&mut *conn, "workspace", id)
@@ -150,7 +154,8 @@ pub async fn save(store: &Store, params: SaveRoutineParams, now: DateTime<Utc>) 
         last_run_at: None,
         last_todo_id: None,
         last_error: None,
-        origin_session_id: None,
+        origin_session_id: old.as_ref().and_then(|entry| entry.origin_session_id.clone()),
+        scheduled_while_completed_at: old.as_ref().and_then(|entry| entry.scheduled_while_completed_at),
     };
     validate_target(&mut tx, &routine).await?;
     if let Some(old) = old {
@@ -158,7 +163,6 @@ pub async fn save(store: &Store, params: SaveRoutineParams, now: DateTime<Utc>) 
             old.origin_session_id.is_none() || routine.todo_id == old.todo_id,
             "Agent 安排的定时跟进不能更换目标 Todo"
         );
-        routine.origin_session_id = old.origin_session_id;
         // A completed one-shot can be scheduled again by choosing a new date.
         routine.enabled = old.enabled
             || (rescheduled && old.cadence == Cadence::Once && old.last_run_at.is_some());
@@ -266,8 +270,7 @@ pub async fn save_followup(
 ) -> Result<Routine> {
     let prompt = prompt.trim();
     ensure!(!prompt.is_empty(), "请填写跟进时要继续做的事");
-    // A tiny delay would let an Agent spin on its own wake-ups; the per-Todo
-    // daily run limit still bounds the damage if it tries.
+    // Keep self-scheduled wake-ups far enough apart to avoid a tight loop.
     ensure!(
         first_run_at > now + chrono::Duration::seconds(10),
         "跟进时间至少要在 10 秒之后"
@@ -277,6 +280,37 @@ pub async fn save_followup(
         "跟进时间不能超过 30 天"
     );
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let todo = Store::get_todo_on(&mut *tx, todo_id)
+        .await?
+        .context("目标 Todo 已删除")?;
+    let scheduled_while_completed_at = if todo.status == TodoStatus::Done {
+        let session = Store::get_on::<Session>(&mut *tx, "session", session_id)
+            .await?
+            .context("原会话已不可用")?;
+        ensure!(
+            session.todo_id.as_deref() == Some(todo_id)
+                && !matches!(session.status, SessionStatus::Archived | SessionStatus::Completed),
+            "原会话已不可用"
+        );
+        let message = sqlx::query_scalar::<_, String>(
+            "SELECT data FROM session_events WHERE session_id = ?
+             AND json_extract(data, '$.kind') = 'user_message' ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|data| serde_json::from_str::<SessionEvent>(&data))
+        .transpose()?;
+        // Acceptance closes the previous round. Only a later user message can
+        // give this conversation work to follow up on.
+        ensure!(
+            message.is_some_and(|event| event.created_at > todo.completed_at.unwrap_or(todo.updated_at)),
+            "Todo 已完成，请在原会话发送新消息后再安排跟进"
+        );
+        Some(now)
+    } else {
+        None
+    };
     let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM routines WHERE next_at IS NOT NULL")
         .fetch_all(&mut *tx)
         .await?;
@@ -309,6 +343,7 @@ pub async fn save_followup(
         last_todo_id: None,
         last_error: None,
         origin_session_id: Some(session_id.to_string()),
+        scheduled_while_completed_at,
     };
     validate_target(&mut tx, &routine).await?;
     cancel_pending(&mut tx, &routine.id).await?;

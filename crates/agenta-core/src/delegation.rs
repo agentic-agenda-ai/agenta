@@ -98,9 +98,12 @@ pub async fn accept(
         todo.parent_id.as_deref() == Some(parent_id),
         "这个 Todo 不是当前 Todo 委派出去的"
     );
+    if todo.status != TodoStatus::Done {
+        todo.completion_unread = true;
+        todo.completed_at = Some(now);
+    }
     todo.status = TodoStatus::Done;
     todo.progress = 100;
-    todo.completed_at = Some(now);
     todo.needs_me_reason = None;
     todo.updated_at = now;
     store.save_todo(&todo).await?;
@@ -200,6 +203,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             last_event_at: None,
+            last_turn_outcome: None,
             sidebar: None,
             default_approval_reviewer: Default::default(),
         };
@@ -267,6 +271,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(done.status, TodoStatus::Done);
+        assert!(done.completion_unread);
         assert_eq!(done.progress, 100);
         assert_eq!(memory.scope, MemoryScope::Todo);
         assert_eq!(memory.scope_id, parent.id);

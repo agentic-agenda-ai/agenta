@@ -10,10 +10,10 @@ export type ComposerInlineNode =
 
 export type ComposerBlockNode =
   | { type: "paragraph"; content?: ComposerInlineNode[] }
-  | { type: "codeBlock"; attrs?: { language?: string | null }; content?: Array<{ type: "text"; text: string }> }
+  | { type: "codeBlock"; attrs?: { language?: string; fence?: string; closingFence?: string }; content?: Array<{ type: "text"; text: string }> }
   | { type: "blockquote"; content: ComposerBlockNode[] }
-  | { type: "bulletList"; content: ComposerListItemNode[] }
-  | { type: "orderedList"; attrs?: { start?: number }; content: ComposerListItemNode[] };
+  | { type: "bulletList"; attrs?: { marker: string }; content: ComposerListItemNode[] }
+  | { type: "orderedList"; attrs?: { start?: number; marker?: string; width?: number }; content: ComposerListItemNode[] };
 
 export type ComposerListItemNode = {
   type: "listItem";
@@ -37,10 +37,9 @@ export interface PmLikeNode {
   forEach?(fn: (node: PmLikeNode, offset: number, index: number) => void): void;
 }
 
-const ORDERED_LINE = /^([ \t]*)(\d{1,9})[.)] (.*)$/;
-const BULLET_LINE = /^([ \t]*)([-+*]) (.*)$/;
-const FENCE_LINE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
+const LIST_LINE = /^([ \t]*)([-+*]|\d{1,9}[.)])[ \t](.*)$/;
 const BLOCKQUOTE_LINE = /^>(?: ?(.*))$/;
+const MAX_ORDERED_MARKER = 999_999_999;
 
 function expandIndent(raw: string): number {
   let width = 0;
@@ -50,16 +49,24 @@ function expandIndent(raw: string): number {
   return width;
 }
 
-function closingFenceIndex(lines: string[], startIndex: number, fence: string): number {
-  const ch = fence[0];
-  const minLen = fence.length;
-  for (let i = startIndex + 1; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
-    if (trimmed.length >= minLen && [...trimmed].every((c) => c === ch)) {
-      return i;
-    }
-  }
-  return -1;
+// Adapted from T3 Code composer-rich-text-doc.ts, 797fc4471c1c (MIT notice in markdown-editing.ts).
+export function parseOpeningFence(line: string): { fence: string; language: string } | null {
+  const match = /^(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+  if (!match || (match[1].startsWith("`") && match[2].includes("`"))) return null;
+  return { fence: match[1], language: match[2].trimEnd() };
+}
+
+function closingFenceRun(line: string): string | undefined {
+  return /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
+}
+
+export function isClosingFence(line: string, fence: string): boolean {
+  const run = closingFenceRun(line);
+  return Boolean(run && run[0] === fence[0] && run.length >= fence.length);
+}
+
+export function orderedListMarker(start: number, index: number, width: number): string {
+  return String(Math.min(Math.max(0, start + index), MAX_ORDERED_MARKER)).padStart(Math.min(9, width), "0");
 }
 
 function mergeMarks(existing: ComposerMark[], added: ComposerMark): ComposerMark[] {
@@ -188,29 +195,37 @@ function paragraphFromLine(line: string): ComposerBlockNode {
 type ListMatch = {
   kind: "orderedList" | "bulletList";
   indent: number;
+  marker: string;
   start?: number;
+  width?: number;
   rest: string;
 };
 
 function matchListLine(line: string): ListMatch | null {
-  const ordered = ORDERED_LINE.exec(line);
-  if (ordered) {
-    return {
-      kind: "orderedList",
-      indent: expandIndent(ordered[1]),
-      start: Number(ordered[2]),
-      rest: ordered[3],
-    };
+  const match = LIST_LINE.exec(line);
+  if (!match) return null;
+  const [, leading, prefix, rest] = match;
+  const indent = expandIndent(leading);
+  if (prefix.length === 1) return { kind: "bulletList", indent, marker: prefix, rest };
+  const digits = prefix.slice(0, -1);
+  return {
+    kind: "orderedList",
+    indent,
+    marker: prefix.slice(-1),
+    start: Number(digits),
+    width: digits.startsWith("0") ? digits.length : 0,
+    rest,
+  };
+}
+
+function stripIndent(line: string, width: number): string {
+  let removed = 0;
+  let offset = 0;
+  while (removed < width) {
+    removed += line[offset] === "\t" ? 4 : 1;
+    offset += 1;
   }
-  const bullet = BULLET_LINE.exec(line);
-  if (bullet) {
-    return {
-      kind: "bulletList",
-      indent: expandIndent(bullet[1]),
-      rest: bullet[3],
-    };
-  }
-  return null;
+  return " ".repeat(removed - width) + line.slice(offset);
 }
 
 function parseListBlock(lines: string[], startIndex: number): {
@@ -223,31 +238,24 @@ function parseListBlock(lines: string[], startIndex: number): {
 
   while (i < lines.length) {
     const match = matchListLine(lines[i]);
-    if (!match || match.kind !== first.kind || match.indent !== first.indent) break;
+    if (!match || match.marker !== first.marker || match.indent !== first.indent) break;
 
     const itemContent: ComposerBlockNode[] = [paragraphFromLine(match.rest)];
     i += 1;
 
+    const continuationStart = i;
+    // Older drafts used four spaces even after ordered markers wider than that.
+    const markerWidth = match.kind === "orderedList" ? Math.max(String(match.start).length, match.width ?? 0) + 2 : 2;
+    let continuationIndent = first.indent + Math.max(4, markerWidth);
     while (i < lines.length) {
-      const nestedMatch = matchListLine(lines[i]);
-      if (nestedMatch) {
-        if (nestedMatch.indent > first.indent) {
-          const child = parseListBlock(lines, i);
-          itemContent.push(child.node);
-          i = child.nextIndex;
-          continue;
-        }
-        break;
-      }
-
-      if (!lines[i].trim()) break;
-      const lineIndent = expandIndent(/^([ \t]*)/.exec(lines[i])?.[1] ?? "");
-      if (lineIndent >= first.indent + 2 && !FENCE_LINE.test(lines[i])) {
-        itemContent.push(paragraphFromLine(lines[i].slice(Math.min(lines[i].length, first.indent + 4))));
-        i += 1;
-        continue;
-      }
-      break;
+      const lineIndent = expandIndent(/^[ \t]*/.exec(lines[i])![0]);
+      if (lineIndent <= first.indent) break;
+      if (lineIndent < first.indent + Math.min(4, markerWidth) && !matchListLine(lines[i])) break;
+      continuationIndent = Math.min(continuationIndent, lineIndent);
+      i += 1;
+    }
+    if (i > continuationStart) {
+      itemContent.push(...parseBlocks(lines.slice(continuationStart, i).map((line) => stripIndent(line, continuationIndent))));
     }
 
     items.push({ type: "listItem", content: itemContent });
@@ -257,10 +265,10 @@ function parseListBlock(lines: string[], startIndex: number): {
     first.kind === "orderedList"
       ? {
           type: "orderedList",
-          ...(first.start !== undefined && first.start !== 1 ? { attrs: { start: first.start } } : { attrs: { start: 1 } }),
+          attrs: { start: first.start, marker: first.marker, width: first.width },
           content: items,
         }
-      : { type: "bulletList", content: items };
+      : { type: "bulletList", attrs: { marker: first.marker }, content: items };
 
   return { node, nextIndex: i };
 }
@@ -272,15 +280,15 @@ function parseBlocks(lines: string[]): ComposerBlockNode[] {
   while (i < lines.length) {
     const line = lines[i];
 
-    const fence = FENCE_LINE.exec(line);
-    if (fence && !fence[1]) {
-      const close = closingFenceIndex(lines, i, fence[2]);
-      if (close > i) {
-        const language = fence[3].trim();
+    const opening = parseOpeningFence(line);
+    if (opening) {
+      let close = i + 1;
+      while (close < lines.length && !isClosingFence(lines[close], opening.fence)) close += 1;
+      if (close < lines.length) {
         const body = lines.slice(i + 1, close).join("\n");
         blocks.push({
           type: "codeBlock",
-          ...(language ? { attrs: { language } } : {}),
+          attrs: { ...opening, closingFence: lines[close] },
           ...(body ? { content: [{ type: "text", text: body }] } : {}),
         });
         i = close + 1;
@@ -307,6 +315,16 @@ function parseBlocks(lines: string[]): ComposerBlockNode[] {
       continue;
     }
 
+    // The first blank line before prose terminates the wrapper in Markdown.
+    if (line === "" && lines[i - 1] !== "" && hasProseBoundary(blocks.at(-1)?.type)) {
+      let next = i + 1;
+      while (lines[next] === "") next += 1;
+      const prose = lines[next];
+      if (prose && !matchListLine(prose) && !BLOCKQUOTE_LINE.test(prose) && !parseOpeningFence(prose)) {
+        i += 1;
+        continue;
+      }
+    }
     blocks.push(paragraphFromLine(line));
     i += 1;
   }
@@ -314,15 +332,20 @@ function parseBlocks(lines: string[]): ComposerBlockNode[] {
   return blocks.length ? blocks : [{ type: "paragraph" }];
 }
 
-export function markdownToDoc(markdown: string): ComposerDoc {
+export function markdownToDoc(markdown: string, blocks = true, marks = true): ComposerDoc {
   if (!markdown) {
     return { type: "doc", content: [{ type: "paragraph" }] };
   }
   const normalized = markdown.replace(/\r\n?/g, "\n");
-  return {
-    type: "doc",
-    content: parseBlocks(normalized.split("\n")),
-  };
+  const lines = normalized.split("\n");
+  const content: ComposerBlockNode[] = blocks ? parseBlocks(lines) : lines.map((line) =>
+    marks ? paragraphFromLine(line) : { type: "paragraph", ...(line ? { content: [{ type: "text", text: line }] } : {}) },
+  );
+  return { type: "doc", content };
+}
+
+function hasProseBoundary(type: string | undefined): boolean {
+  return type === "bulletList" || type === "orderedList" || type === "blockquote";
 }
 
 function nodeChildren(node: PmLikeNode): PmLikeNode[] {
@@ -350,6 +373,15 @@ function wrapDelimiterForMark(typeName: string): string {
 
 type Anchor = { pm: number; md: number };
 
+function textAnchors(text: string, pm: number, md: number, anchors: Anchor[]) {
+  anchors.push({ pm, md });
+  for (let newline = text.indexOf("\n"); newline >= 0; newline = text.indexOf("\n", newline + 1)) {
+    anchors.push({ pm: pm + newline, md: md + newline });
+    anchors.push({ pm: pm + newline + 1, md: md + newline + 1 });
+  }
+  anchors.push({ pm: pm + text.length, md: md + text.length });
+}
+
 function serializeInlineWithOffsets(
   parent: PmLikeNode,
   contentStartPm: number,
@@ -374,10 +406,9 @@ function serializeInlineWithOffsets(
       const prefix = delimiters.join("");
       const suffix = [...delimiters].reverse().join("");
       out += prefix;
-      anchors.push({ pm: pmPos, md: mdStart + out.length });
+      textAnchors(text, pmPos, mdStart + out.length, anchors);
       out += text;
       pmPos += text.length;
-      anchors.push({ pm: pmPos, md: mdStart + out.length });
       out += suffix;
       continue;
     }
@@ -390,15 +421,48 @@ function serializeInlineWithOffsets(
   return out;
 }
 
+function codeFences(node: PmLikeNode, text: string) {
+  const stored = node.attrs?.fence;
+  const fence = typeof stored === "string" && /^(?:`{3,}|~{3,})$/.test(stored) ? stored : "```";
+  let safeLength = fence.length;
+  for (const line of text.split("\n")) {
+    const run = closingFenceRun(line);
+    if (run?.[0] === fence[0]) safeLength = Math.max(safeLength, run.length + 1);
+  }
+  // A fence-looking line pasted as code must stay inside when the draft is restored.
+  const open = fence[0].repeat(safeLength);
+  const closingFence = node.attrs?.closingFence;
+  const close = typeof closingFence === "string" && isClosingFence(closingFence, open) ? closingFence : open;
+  return { open, close };
+}
+
+function mapOffset(anchors: Anchor[], axis: keyof Anchor, target: keyof Anchor, offset: number): number {
+  if (!anchors.length) return target === "pm" ? 1 : 0;
+  let low = 0;
+  let high = anchors.length - 1;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (anchors[mid][axis] < offset) low = mid + 1;
+    else high = mid;
+  }
+  const next = anchors[low];
+  const prev = anchors[low - 1];
+  if (prev && offset < next[axis] && next[axis] - prev[axis] === next[target] - prev[target]) {
+    return prev[target] + offset - prev[axis];
+  }
+  // A generated prefix has no editable positions. Place the caret at the line's content.
+  return next[target];
+}
+
 export function serializeDocWithOffsets(doc: PmLikeNode): {
   markdown: string;
   pmToMd: (pmPos: number) => number;
   mdToPm: (mdOffset: number) => number;
 } {
   let md = "";
-  const anchors: Anchor[] = [{ pm: 0, md: 0 }];
+  const anchors: Anchor[] = [];
 
-  const appendBlock = (node: PmLikeNode, nodePmStart: number, listIndent = "") => {
+  const appendBlock = (node: PmLikeNode, nodePmStart: number) => {
     const typeName = node.type.name;
     const innerStart = nodePmStart + 1;
 
@@ -410,66 +474,43 @@ export function serializeDocWithOffsets(doc: PmLikeNode): {
     }
 
     if (typeName === "codeBlock") {
-      const lang = typeof node.attrs?.language === "string" ? node.attrs.language.trim() : "";
-      md += "```" + lang + "\n";
-      anchors.push({ pm: innerStart, md: md.length });
+      const lang = typeof node.attrs?.language === "string" ? node.attrs.language.trimEnd() : "";
       const text = nodeChildren(node).map((c) => c.text ?? "").join("");
+      const { open, close } = codeFences(node, text);
+      md += open + lang + "\n";
+      textAnchors(text, innerStart, md.length, anchors);
       md += text;
-      anchors.push({ pm: nodePmStart + node.nodeSize - 1, md: md.length });
-      if (text && !text.endsWith("\n")) md += "\n";
-      md += "```";
-      anchors.push({ pm: nodePmStart + node.nodeSize, md: md.length });
+      // The newline before the close belongs to the fence, including when the body ends in LF.
+      md += (text ? "\n" : "") + close;
       return;
     }
 
     if (typeName === "blockquote") {
-      const innerLines: string[] = [];
-      let childPm = innerStart;
-      const blocks = nodeChildren(node);
-      for (let i = 0; i < blocks.length; i += 1) {
-        const sub = serializeStandaloneBlock(blocks[i], childPm, "");
-        for (const a of sub.anchors) {
-          anchors.push({ pm: a.pm, md: md.length + 2 + a.md });
-        }
-        innerLines.push(
-          sub.text
-            .split("\n")
-            .map((line) => (line ? `> ${line}` : ">"))
-            .join("\n"),
-        );
-        childPm += blocks[i].nodeSize;
-      }
-      md += innerLines.join("\n");
+      appendPrefixed(() => appendBlocks(node, innerStart), "> ", "> ", true);
       return;
     }
 
     if (typeName === "bulletList" || typeName === "orderedList") {
-      const start = typeName === "orderedList" && typeof node.attrs?.start === "number" ? node.attrs.start : 1;
+      const ordered = typeName === "orderedList";
+      const start = typeof node.attrs?.start === "number" ? node.attrs.start : 1;
+      const width = typeof node.attrs?.width === "number" ? node.attrs.width : 0;
+      const delimiter = typeof node.attrs?.marker === "string" ? node.attrs.marker : ordered ? "." : "-";
       const items = nodeChildren(node);
       let itemPm = innerStart;
 
       for (let idx = 0; idx < items.length; idx += 1) {
         if (idx > 0) md += "\n";
         const item = items[idx];
-        const marker = typeName === "orderedList" ? `${start + idx}. ` : "- ";
+        const marker = ordered ? `${orderedListMarker(start, idx, width)}${delimiter} ` : `${delimiter} `;
+        const indent = " ".repeat(Math.max(4, marker.length));
         const itemInnerStart = itemPm + 1;
         const itemChildren = nodeChildren(item);
         let childPm = itemInnerStart;
 
         for (let c = 0; c < itemChildren.length; c += 1) {
           const child = itemChildren[c];
-          if (c === 0) {
-            md += `${listIndent}${marker}`;
-            appendBlock(child, childPm, listIndent);
-          } else {
-            md += "\n";
-            if (child.type.name === "bulletList" || child.type.name === "orderedList") {
-              appendBlock(child, childPm, `${listIndent}    `);
-            } else {
-              md += `${listIndent}    `;
-              appendBlock(child, childPm, `${listIndent}    `);
-            }
-          }
+          if (c > 0) md += "\n";
+          appendPrefixed(() => appendBlock(child, childPm), c === 0 ? marker : indent, indent);
           childPm += child.nodeSize;
         }
 
@@ -482,75 +523,66 @@ export function serializeDocWithOffsets(doc: PmLikeNode): {
     md += serializeInlineWithOffsets(node, innerStart, md.length, anchors);
   };
 
-  const serializeStandaloneBlock = (node: PmLikeNode, startPm: number, indent: string) => {
-    const localAnchors: Anchor[] = [];
-    const savedMd = md;
-    const savedAnchorsLen = anchors.length;
-    md = "";
-    appendBlock(node, startPm, indent);
-    const text = md;
-    localAnchors.push(...anchors.slice(savedAnchorsLen));
-    anchors.length = savedAnchorsLen;
-    md = savedMd;
-    return { text, anchors: localAnchors };
-  };
-
-  const topBlocks = nodeChildren(doc);
-  let blockPm = 0;
-  for (let i = 0; i < topBlocks.length; i += 1) {
-    if (i > 0) md += "\n";
-    appendBlock(topBlocks[i], blockPm, "");
-    blockPm += topBlocks[i].nodeSize;
+  function appendPrefixed(write: () => void, first: string, next: string, trimEmpty = false) {
+    const start = md.length;
+    let anchor = anchors.length;
+    write();
+    let lineEnd = start - 1;
+    let added = 0;
+    const lines = md.slice(start).split("\n").map((line, index) => {
+      const prefix = index === 0 ? first : next;
+      const actual = trimEmpty && !line ? prefix.trimEnd() : prefix;
+      added += actual.length;
+      lineEnd += line.length + 1;
+      while (anchor < anchors.length && anchors[anchor].md <= lineEnd) {
+        anchors[anchor].md += added;
+        anchor += 1;
+      }
+      return actual + line;
+    });
+    md = md.slice(0, start) + lines.join("\n");
   }
-  anchors.push({ pm: doc.nodeSize, md: md.length });
 
-  const sorted = [...anchors].sort((a, b) => a.pm - b.pm || a.md - b.md);
-
-  const pmToMd = (pmPos: number): number => {
-    if (pmPos <= 0) return 0;
-    for (let i = 1; i < sorted.length; i += 1) {
-      const prev = sorted[i - 1];
-      const curr = sorted[i];
-      if (pmPos <= curr.pm) {
-        const pmSpan = curr.pm - prev.pm;
-        const mdSpan = curr.md - prev.md;
-        if (pmSpan > 0 && pmSpan === mdSpan) {
-          return prev.md + (pmPos - prev.pm);
-        }
-        return pmPos === curr.pm ? curr.md : prev.md;
+  function appendBlocks(parent: PmLikeNode, startPm: number) {
+    let pm = startPm;
+    const blocks = nodeChildren(parent);
+    for (let i = 0; i < blocks.length; i += 1) {
+      if (i > 0) md += "\n";
+      if (hasProseBoundary(blocks[i - 1]?.type.name) && blocks[i].type.name === "paragraph") {
+        // Blank-looking trailing input should still serialize as a single line after the wrapper.
+        let next = i;
+        while (blocks[next]?.type.name === "paragraph" && blocks[next].childCount === 0) next += 1;
+        if (blocks[next]?.type.name === "paragraph") md += "\n";
       }
+      appendBlock(blocks[i], pm);
+      pm += blocks[i].nodeSize;
     }
-    return md.length;
+  }
+
+  appendBlocks(doc, 0);
+  return {
+    markdown: md,
+    pmToMd: (pos) => mapOffset(anchors, "pm", "md", pos),
+    mdToPm: (offset) => mapOffset(anchors, "md", "pm", offset),
   };
+}
 
-  const mdToPm = (mdOffset: number): number => {
-    if (mdOffset <= 0) return sorted[1]?.pm ?? 1;
-    if (mdOffset >= md.length) {
-      let endAnchor: Anchor | undefined;
-      for (let i = sorted.length - 1; i >= 0; i -= 1) {
-        if (sorted[i].md === md.length && sorted[i].pm < doc.nodeSize) {
-          endAnchor = sorted[i];
-          break;
-        }
-      }
-      return endAnchor ? endAnchor.pm : Math.max(1, doc.nodeSize - 1);
+// Adapted from T3 Code composer-rich-text-doc.ts: map offsets past inserted block separators.
+export function serializedMarkdownOffset(source: string, serialized: string, offset: number): number {
+  if (source === serialized) return offset;
+  const normalized = source.replace(/\r\n?/g, "\n");
+  const target = source.slice(0, offset).replace(/\r\n?/g, "\n").length;
+  let sourceIndex = 0;
+  let mapped = target;
+  for (let index = 0; index < serialized.length; index += 1) {
+    if (normalized[sourceIndex] === serialized[index]) {
+      if (sourceIndex === target) mapped = index;
+      sourceIndex += 1;
+    } else if (serialized[index] !== "\n") {
+      return target;
     }
-    for (let i = 1; i < sorted.length; i += 1) {
-      const prev = sorted[i - 1];
-      const curr = sorted[i];
-      if (mdOffset <= curr.md) {
-        const pmSpan = curr.pm - prev.pm;
-        const mdSpan = curr.md - prev.md;
-        if (mdSpan > 0 && pmSpan === mdSpan) {
-          return prev.pm + (mdOffset - prev.md);
-        }
-        return curr.pm;
-      }
-    }
-    return Math.max(1, doc.nodeSize - 1);
-  };
-
-  return { markdown: md, pmToMd, mdToPm };
+  }
+  return sourceIndex === normalized.length && target === normalized.length ? serialized.length : mapped;
 }
 
 function jsonToPmLike(node: ComposerDoc | ComposerBlockNode | ComposerListItemNode | ComposerInlineNode): PmLikeNode {

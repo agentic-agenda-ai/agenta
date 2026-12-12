@@ -1,4 +1,4 @@
-import { ArrowLeft, X } from "lucide-react";
+import { ArrowLeft, ClockIcon, X } from "lucide-react";
 import { projectName, todoProject } from "../lib/personalProjects";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { TodoCopyActions } from "./TodoCopyActions";
@@ -24,6 +24,7 @@ import { useApp } from "../state";
 import {
   clockTime,
   dateTime,
+  followupLabel,
   formatNeedsMeReason,
   groupAllowsWorkspace,
   priorityLabel,
@@ -37,8 +38,9 @@ import { localDateTimeInput } from "../lib/schedule";
 import { summarizeTodoTitle } from "../lib/todos";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { todoHandoffMarkdown } from "../lib/todoHandoff";
-import { todoDependentIds, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
-import { useAutoMarkSessionRead } from "../lib/notifications";
+import { isTurnOutcome, sessionTurnOutcome, todoDependentIds, todoSessionFollowups, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
+import { TodoTurnResult } from "./TodoList";
+import { useAutoMarkSessionRead, useAutoMarkTodoCompletionRead } from "../lib/notifications";
 import { conversationTabKey } from "../lib/conversation-tabs";
 import { latestRestartRecoveryPhase } from "../lib/conversationRecovery";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
@@ -69,7 +71,7 @@ import { TodoPullRequests, todoPullRequestUrl } from "./TodoPullRequests";
 import { externalConversationUrl } from "../lib/conversation-links";
 import "./todo-detail.css";
 
-type Tab = "overview" | "plan" | "sessions" | "diff" | "followups" | "memory";
+type Tab = "overview" | "relationships" | "plan" | "sessions" | "diff" | "followups" | "memory";
 type EvidenceLocation = { sessionId: string; tab: "overview" | "memory" | "followups"; focusId: string };
 
 const statusOptions: TodoStatus[] = [
@@ -95,8 +97,10 @@ function openingTab(
   nextStep: TodoNextStep | undefined,
   sessionId: string | null,
   hasActiveSession = false,
+  hasUnreadSession = false,
 ): Tab {
   if (sessionId) return "sessions";
+  if (todo.status === "done" && !todo.completionUnread && hasUnreadSession) return "sessions";
   if (todo.status === "done" || todo.status === "archived" || nextStep?.kind === "review" ||
       (nextStep?.kind === "approval" && nextStep.actionId)) return "overview";
   if (nextStep?.kind === "attention") {
@@ -127,6 +131,7 @@ function planIcon(status: string): { className: string; glyph: string } {
 
 export function TodoDetail({
   todo,
+  requestedTab,
   nextStep,
   selectedSessionId,
   setSelectedSessionId,
@@ -140,6 +145,7 @@ export function TodoDetail({
   onOpenSharedCopy,
 }: {
   todo: Todo;
+  requestedTab?: "overview" | "followups";
   nextStep?: TodoNextStep;
   selectedSessionId: string | null;
   setSelectedSessionId: Dispatch<SetStateAction<string | null>>;
@@ -154,11 +160,12 @@ export function TodoDetail({
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>(() =>
-    openingTab(
+    requestedTab ?? openingTab(
       todo,
       nextStep,
       selectedSessionId,
       (bootstrap?.sessions ?? []).some((entry) => entry.todoId === todo.id && entry.status !== "archived"),
+      (bootstrap?.sessions ?? []).some((entry) => entry.todoId === todo.id && entry.status !== "archived" && entry.unread),
     ));
   const [recentSessions, setRecentSessions] = useState<Session[]>([]);
   const [deletedSessionIds, setDeletedSessionIds] = useState<string[]>([]);
@@ -188,6 +195,7 @@ export function TodoDetail({
   const [actionInFlight, setActionInFlight] = useState(false);
   const [resumingSessionId, setResumingSessionId] = useState<string>();
   const editButton = useRef<HTMLButtonElement>(null);
+  const detailBody = useRef<HTMLDivElement>(null);
   const composeRef = useRef<ConversationPromptHandle>(null);
   const returnFromHistory = useRef<HTMLButtonElement>(null);
   const focusBackButtonRef = useRef(false);
@@ -211,6 +219,10 @@ export function TodoDetail({
     }
     return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }, [bootstrap?.sessions, deletedSessionIds, recentSessions, todo.id]);
+  const sessionFollowups = useMemo(
+    () => todoSessionFollowups(todo, sessions, bootstrap?.routines ?? []),
+    [todo, sessions, bootstrap?.routines],
+  );
   const progress = todo.progressReport;
   const progressAgent = progress && bootstrap?.agents.find((agent) => agent.id === progress.agentId);
   const progressSession = progress && sessions.find((session) => session.id === progress.sessionId);
@@ -253,6 +265,7 @@ export function TodoDetail({
     return ids;
   }, [pendingRequests]);
   const questionSession = currentSessions.find((session) => attentionSessionIds.has(session.id));
+  const unreadSessions = currentSessions.filter((session) => session.unread);
   const runningBlock = running ? t("当前回合结束后可用") : undefined;
   const approvalBlock = runtimeApproval || pendingRequests.some((action) => action.action.kind !== "todoComplete")
     ? t("处理审批后可用") : runningBlock;
@@ -261,7 +274,7 @@ export function TodoDetail({
   const activeSession = currentSessions.find((session) => session.id === selectedSessionId) ??
     runtimeApproval ??
     questionSession ??
-    currentSessions.find(canStopConversation) ?? sortedActiveSessions[0] ?? currentSessions[0];
+    currentSessions.find(canStopConversation) ?? unreadSessions[0] ?? sortedActiveSessions[0] ?? currentSessions[0];
   const activeSessionId = activeSession?.id;
   const historySession = sessions.find((session) =>
     session.status === "archived" && session.id === (historySessionId ?? selectedSessionId));
@@ -368,8 +381,13 @@ export function TodoDetail({
   const formattedNeedsMeReason = restartAttention
     ? t("Agenta 重启时，上轮执行中断")
     : formatNeedsMeReason(todo.needsMeReason, bootstrap?.pendingActions, todo.id);
-  const nextStepText = closed ? undefined
-    : nextStep?.kind === "followup" ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
+  const selectedOutcome = tab === "sessions" && displayedSession ? sessionTurnOutcome(displayedSession) : undefined;
+  const todoOutcome = isTurnOutcome(nextStep?.kind) ? nextStep.kind : undefined;
+  const headerOutcome = archived ? undefined :
+    selectedOutcome && (!nextStep || todoOutcome || nextStep.kind === "continue" || nextStep.kind === "unread")
+      ? selectedOutcome : todoOutcome;
+  const nextStepText = archived ? undefined
+    : nextStep?.kind === "followup" ? followupLabel(nextStep.at)
     : nextStep?.kind === "running" ? t(nextStep.label ?? todoStepLabel.running)
     : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
   const nextStepHint = nextStep?.kind === "followup" ? nextStep.prompt
@@ -387,7 +405,8 @@ export function TodoDetail({
     return () => { mounted.current = false; };
   }, []);
 
-  useAutoMarkSessionRead(displayedSession, online && tab === "sessions" && !evidenceSession && !historySession, rpc);
+  useAutoMarkSessionRead(displayedSession, online && tab === "sessions" && !evidenceSession && !historySession, rpc, detailBody);
+  useAutoMarkTodoCompletionRead(todo, online && tab === "overview", rpc, detailBody);
 
   useLayoutEffect(() => {
     if (evidenceSession || historySession) return;
@@ -438,7 +457,7 @@ export function TodoDetail({
     setDraftCheckouts({});
     setHistorySessionId(null);
     setEvidence(undefined);
-    setTab(openingTab(todo, nextStep, selectedSessionId, sortedActiveSessions.length > 0));
+    setTab(requestedTab ?? openingTab(todo, nextStep, selectedSessionId, sortedActiveSessions.length > 0, unreadSessions.length > 0));
     if (selectedSessionId) sessionTabs.open({ kind: "session", sessionId: selectedSessionId });
   });
   useEffect(() => {
@@ -531,7 +550,7 @@ export function TodoDetail({
   }
 
   function openNextStep() {
-    if (closed) {
+    if (closed && !showCompletedFollowupLink) {
       setTab("overview");
       return;
     }
@@ -546,8 +565,8 @@ export function TodoDetail({
     } else if ((nextStep.kind === "approval" || nextStep.kind === "review") && nextStep.actionId) {
       setTab("overview");
       focusEvidence(todoActionCardId(nextStep.actionId));
-    } else if (nextStep.kind === "running") {
-      showCurrentConversation(nextStep.sessionId);
+    } else if ("sessionId" in nextStep && nextStep.sessionId) {
+      showCurrentConversation(nextStep.sessionId, nextStep.kind === "interrupted" || nextStep.kind === "failed");
     } else if (nextStep.kind === "attention") {
       setTab("overview");
       if (nextStep.actionId) focusEvidence(todoActionCardId(nextStep.actionId));
@@ -621,7 +640,7 @@ export function TodoDetail({
           acpOptions: input.acpOptions,
           ...(input.checkoutMode ? { checkoutMode: input.checkoutMode } : {}),
           ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
-        });
+        }, { quiet: true });
         if (mounted.current) {
           setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== created.id), created]);
           if (submittingDraftId) {
@@ -645,7 +664,7 @@ export function TodoDetail({
       if (input.queue) {
         const queue = await rpc<import("../protocol").ConversationQueue>("session.queueAdd", {
           sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
-        });
+        }, { quiet: true });
         void refresh().catch(() => {});
         return { ok: true as const, queue };
       }
@@ -654,7 +673,7 @@ export function TodoDetail({
         input.expectedTurnId ? "session.steer" : "session.send",
         { sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
           ...(codexSteer ? { queueIfUnavailable: true } : {}) },
-        { quiet: codexSteer },
+        { quiet: true },
       );
       if (delivery?.queue) {
         void refresh().catch(() => {});
@@ -663,7 +682,6 @@ export function TodoDetail({
       void refresh().catch(() => {});
       return true;
     } catch (error) {
-      // handled by rpc
       return { ok: false as const, error: error instanceof Error ? error.message : undefined };
     } finally {
       if (!session) setSending(false);
@@ -951,18 +969,19 @@ export function TodoDetail({
     );
   }
   const stageSessionId = nextStep && "sessionId" in nextStep ? nextStep.sessionId : undefined;
-  const showStageLink = nextStep && (tab !== stageTab ||
-    (stageSessionId && (readOnly || stageSessionId !== displayedSessionId)));
+  const showCompletedFollowupLink = todo.status === "done" && tab === "overview" && nextStep?.kind === "followup";
+  const showStageLink = todo.status === "done" ? tab !== "overview" || showCompletedFollowupLink
+    : nextStep && (tab !== stageTab || (stageSessionId && (readOnly || stageSessionId !== displayedSessionId)));
   const startFromOverview = canStart && tab !== "sessions" &&
     (!nextStep || nextStep.kind === "attention" || nextStep.kind === "continue");
   const continueFromOverview = !closed && activeSession && tab !== "sessions" &&
     (!nextStep || (nextStep.kind === "attention" && tab === "overview"));
-  const stageLinkLabel = closed ? t("查看完成记录")
+  const stageLinkLabel = closed && !showCompletedFollowupLink ? t("查看完成记录")
     : nextStep?.kind === "review" ? t("查看交付")
     : nextStep?.kind === "approval" ? t("查看审批")
     : nextStep?.kind === "followup" ? t("查看跟进")
     : nextStep?.kind === "attention" ? t("查看处理原因")
-    : nextStep?.kind === "running" ? t("查看对话")
+    : nextStep?.kind === "running" || nextStep?.kind === "completed" ? t("查看对话")
     : t("继续这段对话");
 
   const tabChangesPanel = displayedSession?.worktreePath ? (
@@ -1021,6 +1040,7 @@ export function TodoDetail({
           ? {
               showOverviewInHeading: false,
               sessions: archived ? sortedAllSessions : sortedActiveSessions,
+              sessionFollowups,
               tabs: sessionTabs,
               changes: tabChangesPanel,
               onNewDraft: !archived && !startBlock && !readOnly ? handleNewDraft : undefined,
@@ -1057,7 +1077,7 @@ export function TodoDetail({
                   <button type="button" className="primary-button" onClick={() => showCurrentConversation(activeSession.id, true)}>
                     {t("继续这段对话")}
                   </button>
-                ) : (todo.status === "done" ? tab !== "overview" : showStageLink) && !(evidence && tab === "sessions") ? (
+                ) : showStageLink && !(evidence && tab === "sessions") ? (
                   <button type="button" className="primary-button" title={nextStepHint} onClick={openNextStep}>{stageLinkLabel}</button>
                 ) : null}
               </>
@@ -1070,10 +1090,12 @@ export function TodoDetail({
               {t(todoStatusLabel[todo.status])}
             </span>
           ) : null}
-          {nextStepText && nextStep ? (
+          {headerOutcome ? <TodoTurnResult outcome={headerOutcome} chip /> : nextStepText && nextStep ? (
             <span className={`chip ${["approval", "review", "attention"].includes(nextStep.kind) ? "orange" :
-              nextStep.kind === "running" ? "blue chip-running" : nextStep.kind === "unread" ? "blue" : "dim"}`} title={nextStepHint}>
+              nextStep.kind === "running" ? "blue chip-running" : nextStep.kind === "followup" ? "blue chip-followup" :
+              nextStep.kind === "unread" ? "blue" : "dim"}`} title={nextStepHint}>
               {nextStep.kind === "running" ? <span className="running-spinner" aria-hidden="true" /> : null}
+              {nextStep.kind === "followup" ? <ClockIcon className="followup-clock" aria-hidden="true" /> : null}
               {nextStepText}
             </span>
           ) : null}
@@ -1137,10 +1159,12 @@ export function TodoDetail({
 
       <div className="todo-detail-nav">
         <div className="tabs" role="group" aria-label={t("Todo 详情")}>
-          <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"} onClick={() => {
+          <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"}
+            aria-description={unreadSessions.length ? t("{0} 段会话有新结果", unreadSessions.length) : undefined} onClick={() => {
             if (tab === "sessions" && (evidence || historySession)) showCurrentConversation();
             else setTab("sessions");
           }}>
+            {unreadSessions.length > 0 ? <span className="conversation-tab-unread-dot" aria-hidden="true" /> : null}
             {t("对话")}
           </button>
           <button className={`tab${tab === "overview" ? " active" : ""}`} aria-pressed={tab === "overview"} onClick={() => {
@@ -1149,6 +1173,8 @@ export function TodoDetail({
           }}>
             {t("概览")}
           </button>
+          <button className={`tab${tab === "relationships" ? " active" : ""}`} aria-pressed={tab === "relationships"}
+            onClick={() => setTab("relationships")}>{t("协作关系")}</button>
           <button className={`tab${tab === "plan" ? " active" : ""}`} aria-pressed={tab === "plan"} onClick={() => setTab("plan")}>
             {t("计划") + " "} {todo.plan.length > 0 ? `· ${todo.plan.length}` : ""}
           </button>
@@ -1186,7 +1212,7 @@ export function TodoDetail({
         ) : null}
       </div>
     </div>}>
-      <div className={tab === "sessions" ? "detail-body todo-session-body todo-workflow-body" : "detail-body todo-workflow-body"}>
+      <div ref={detailBody} className={tab === "sessions" ? "detail-body todo-session-body todo-workflow-body" : "detail-body todo-workflow-body"}>
         <TodoApprovals
           todo={todo}
           visible={tab === "overview"}
@@ -1356,11 +1382,14 @@ export function TodoDetail({
           <TodoMemory todo={todo} onOpenSession={(session, focusId) => openEvidence(session, "memory", focusId)} />
         ) : null}
 
+        {tab === "relationships" ? (
+          <TodoDelegations todo={todo} sessions={sessions} onOpenTodo={onOpenTodo}
+            onOpenConversation={(session) => selectConversation(session, false)} />
+        ) : null}
+
         {tab === "overview" ? (
           <>
             {showAttentionBanner ? attentionBanner(activeSession, true) : null}
-            <TodoDelegations todo={todo} sessions={sessions} onOpenTodo={onOpenTodo}
-              onOpenConversation={(session) => selectConversation(session, false)} />
             <div className="card todo-overview-content">
               <section>
                 <h3>{t("描述")}</h3>
@@ -1631,6 +1660,7 @@ export function TodoDetail({
             }}
             onDraftTargetChange={updateDraftTarget}
             events={events} connected={online}
+            followupAt={displayedSession && sessionFollowups.get(displayedSession.id)}
             submitting={detailBusy} stopping={displayedSession !== undefined && stopping === displayedSession.id}
             draftKey={composerKey}
             draftPatch={actions.draftPatch} onDraftPatchApplied={actions.consumePatch}

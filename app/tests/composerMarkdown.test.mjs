@@ -66,6 +66,37 @@ test("inline marks support bold, star italic, code, strike without mangling snak
   );
 });
 
+test("round-trips fence characters, longer closers, and blank code lines", () => {
+  for (const source of [
+    "~~~~ python title=example\ncode\n~~~\n\n~~~~~",
+    "````ts\n```\n````",
+    "> ```js\n> code\n>\n> ```",
+    "1. item\n    ~~~\n    code\n    \n    ~~~",
+  ]) {
+    const doc = markdownToDoc(source);
+    assert.equal(docToMarkdown(doc), source);
+  }
+
+  const doc = markdownToDoc("```py\na\n```");
+  doc.content[0].content[0].text = "a\n  ```\n````\n";
+  const safe = "`````py\na\n  ```\n````\n\n`````";
+  assert.equal(docToMarkdown(doc), safe);
+  assert.equal(markdownToDoc(safe).content[0].content[0].text, "a\n  ```\n````\n");
+});
+
+test("round-trips adjacent list marker families, wide nesting and prose boundaries", () => {
+  for (const source of [
+    "- dash\n+ plus\n* star\n07) first\n08) second\n2. dot",
+    "12345. item\n       - child\n12346. next\n\n\noutside",
+    "> line\n\noutside",
+  ]) {
+    assert.equal(docToMarkdown(markdownToDoc(source)), source);
+  }
+  const legacy = markdownToDoc("12345. item\n    continuation\n    - nested");
+  assert.equal(legacy.content[0].content[0].content[1].content[0].text, "continuation");
+  assert.equal(legacy.content[0].content[0].content[2].type, "bulletList");
+});
+
 test("serializeDocWithOffsets maps ProseMirror cursor offsets accurately across lines", () => {
   const doc = markdownToDoc("1. first\n    1. sub $fix");
   const pmLike = {

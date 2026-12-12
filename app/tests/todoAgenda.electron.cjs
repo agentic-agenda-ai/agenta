@@ -10,6 +10,7 @@ app.setPath("userData", profile);
 function installFixture() {
   const now = new Date();
   const day = (offset, hour = 0) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, hour).toISOString();
+  const groupId = "agenda-group";
   const todo = (id, title, fields) => ({
     id, title, projectId: "personal", status: "ready", priority: "medium", quadrant: "urgent_important",
     description: "", doneWhen: "", progress: 0, temporaryWorkspace: true,
@@ -17,10 +18,10 @@ function installFixture() {
     ...fields,
   });
   const todos = [
-    todo("alpha", "发布 ＳＤＫ", { priority: "urgent", tags: ["移动端", "审核", "候选"],
+    todo("alpha", "发布 ＳＤＫ", { priority: "urgent", assigneeAgentId: "agenda-agent", tags: ["移动端", "审核", "候选"],
       plan: [{ id: "step", title: "收集签名回执", status: "pending" }], plannedStartAt: day(0) }),
-    todo("beta", "Beta", { tags: ["即将删除"], dueAt: day(0) }),
-    todo("follow", "Follow-up fixture", { status: "in_progress", dueAt: day(1, 19) }),
+    todo("beta", "Beta", { groupId, tags: ["即将删除"], dueAt: day(0) }),
+    todo("follow", "Follow-up fixture", { groupId, status: "in_progress", dueAt: day(1, 19) }),
     todo("tomorrow", "Midnight deadline", { dueAt: day(1) }),
     todo("paused", "Paused follow-up"),
     todo("completed", "Completed fixture", { projectId: "history", status: "done", dueAt: day(0) }),
@@ -31,11 +32,55 @@ function installFixture() {
     { id: "empty", name: "空项目", archived: false },
     { id: "history", name: "历史项目", archived: true },
   ];
-  const routines = ["follow", "paused", "completed", "archived"].map((todoId) => ({
+  const agent = {
+    id: "agenda-agent", name: "Fixture agent", title: "", description: "", avatar: "", color: "#6783ca",
+    runtime: "fake", model: "fake-smart", effort: "medium", approvalReviewer: "user", systemPrompt: "",
+    skills: [], skillIsolation: false, bot: null, createdAt: day(-2), updatedAt: day(-2),
+    permissions: { canWrite: false, canNetwork: false, canRunCommands: false, allowedMachines: [] },
+  };
+  const group = {
+    id: groupId, name: "Agenda group", leadAgentId: agent.id, emoji: "", color: agent.color, description: "",
+    grantedSkills: [], allowedWorkspaceIds: [], restrictWorkspaces: false, rules: [],
+    permissions: { canWrite: false, canNetwork: false, canRunCommands: false },
+    createdAt: day(-2), updatedAt: day(-2),
+  };
+  const session = (id, todoId, title, at) => ({
+    id, todoId, title, agentId: agent.id, runtime: agent.runtime, model: agent.model, effort: agent.effort,
+    groupId: null, membershipId: null, workspaceId: null, worktreePath: null, branch: null,
+    status: "waiting_input", nativeSessionId: null, turnId: null, pendingApproval: null,
+    unread: false, eventCount: 0, createdAt: at, updatedAt: at, lastEventAt: null, defaultApprovalReviewer: "user",
+  });
+  const origin = session("follow-origin", "follow", "Scheduled follow-up session", day(-2));
+  const attentionSession = session("paused-question", "paused", "Follow-up question", day(-1));
+  const sessions = [
+    origin, session("follow-other", "follow", "Other session", day(-1)),
+    { ...session("beta-unread", "beta", "Unread reply", day(-1)), unread: true },
+    attentionSession,
+    session("agenda-standalone", null, "Independent reply", day(-1)),
+  ];
+  const pendingActions = [{
+    id: "paused-question-action", todoId: attentionSession.todoId, sessionId: attentionSession.id,
+    title: "Agent 提问", detail: "确认跟进范围", status: "pending", action: { kind: "askUser" },
+    autoAuthorized: false, createdAt: day(-1),
+  }];
+  let routines = ["follow", "paused", "completed", "archived"].map((todoId) => ({
     id: todoId, todoId, enabled: todoId !== "paused", nextRunAt: day(1), timezone: "UTC",
+    title: "Check fixture", prompt: "Check progress", cadence: "once", firstRunAt: day(1),
+    groupId: null, workspaceId: null, lastRunAt: null, lastTodoId: null, lastError: null,
+    originSessionId: todoId === "follow" ? origin.id : null,
   }));
+  const followup = routines.find((routine) => routine.todoId === "follow");
   const calls = [];
-  window.agendaFixture = { calls, deadline: day(1, 19) };
+  const readCalls = [];
+  const runtime = {
+    kind: "antigravity", name: "Antigravity", available: true, adapterReady: true,
+    version: "1.5.27", detail: "Fixture ACP", authStatus: "authenticated", loggedIn: true,
+    models: [{ id: "gemini-pro", name: "Gemini Pro", efforts: [], isDefault: true }],
+  };
+  const quotaRequests = [];
+  const quotaReplies = new Map();
+  window.agendaFixture = { calls, readCalls, quotaRequests, deadline: day(1, 19), followup,
+    finishQuota: (runtime) => quotaReplies.get(runtime)?.() };
   window.WebSocket = class {
     static CONNECTING = 0;
     static OPEN = 1;
@@ -51,24 +96,133 @@ function installFixture() {
     close() { this.readyState = 3; }
 
     send(message) {
-      const { id, method } = JSON.parse(message);
+      const { id, method, params } = JSON.parse(message);
       calls.push(method);
       const emit = (value) => this.onmessage?.({ data: JSON.stringify(value) });
       const reply = (result) => emit({ jsonrpc: "2.0", id, result });
+      const invalidParams = (message) => emit({ jsonrpc: "2.0", id, error: { code: -32602, message } });
       switch (method) {
         case "app.bootstrap":
+          window.agendaFixture.setAntigravityAuth = (authStatus) => {
+            runtime.authStatus = authStatus;
+            runtime.loggedIn = authStatus === "authenticated";
+            emit({ type: "runtimes", runtimes: [runtime] });
+          };
           window.agendaFixture.removeTag = () => {
             const beta = todos.find((item) => item.id === "beta");
             beta.tags = [];
             emit({ type: "todoUpserted", todo: beta });
           };
+          window.agendaFixture.setSessionStatus = (sessionId, status, lastTurnOutcome = null, pendingApproval = null) => {
+            const entry = sessions.find((item) => item.id === sessionId);
+            Object.assign(entry, { status, lastTurnOutcome, pendingApproval,
+              turnId: status === "running" || pendingApproval ? "fixture-turn" : null, updatedAt: new Date().toISOString() });
+            emit({ type: "sessionUpserted", session: entry });
+          };
+          window.agendaFixture.setSessionUnread = (sessionId, unread) => {
+            const entry = sessions.find((item) => item.id === sessionId);
+            Object.assign(entry, { unread, updatedAt: new Date().toISOString() });
+            emit({ type: "sessionUpserted", session: entry });
+          };
+          window.agendaFixture.addUnreadConversations = (count) => {
+            for (let index = 0; index < count; index++) {
+              const entry = { ...session(`unread-${index}`, null, "Unread fixture", day(-1)), unread: true };
+              sessions.push(entry);
+              emit({ type: "sessionUpserted", session: entry });
+            }
+          };
+          window.agendaFixture.completeBeta = () => {
+            const beta = todos.find((item) => item.id === "beta");
+            const completedAt = new Date().toISOString();
+            Object.assign(beta, { status: "done", completedAt, completionUnread: true, progress: 100, updatedAt: completedAt });
+            emit({ type: "todoUpserted", todo: beta });
+            return completedAt;
+          };
+          window.agendaFixture.addBetaDelegation = () => {
+            const child = todo("beta-delegation", "Beta delegated work", { groupId, parentId: "beta", status: "in_progress" });
+            const reply = { ...session("beta-delegation-reply", child.id, "Delegated reply", day(-1)), unread: true };
+            todos.push(child);
+            sessions.push(reply);
+            emit({ type: "todoUpserted", todo: child });
+            emit({ type: "sessionUpserted", session: reply });
+          };
+          window.agendaFixture.addCompletedTodo = () => {
+            const completed = todo("continued", "Completed Todo to continue", {
+              status: "done", completedAt: day(-1), dueAt: day(0),
+            });
+            const previous = session("continued-session", completed.id, "Previous conversation", day(-2));
+            todos.push(completed);
+            sessions.push(previous);
+            emit({ type: "todoUpserted", todo: completed });
+            emit({ type: "sessionUpserted", session: previous });
+          };
+          window.agendaFixture.addContinuedFollowup = () => {
+            const routine = {
+              ...followup, id: "continued-followup", title: "Check completed delivery",
+              todoId: "continued", originSessionId: "continued-session", scheduledWhileCompletedAt: now.toISOString(),
+            };
+            routines = [...routines, routine];
+            emit({ type: "routineUpserted", routine });
+          };
+          window.agendaFixture.pauseContinuedFollowup = () => {
+            const routine = routines.find((entry) => entry.id === "continued-followup");
+            Object.assign(routine, { enabled: false, nextRunAt: null });
+            emit({ type: "routineUpserted", routine });
+          };
+          window.agendaFixture.removeFollowup = () => {
+            routines = routines.filter((routine) => routine.id !== followup.id);
+            emit({ type: "routineRemoved", id: followup.id });
+          };
+          window.agendaFixture.addFollowup = () => {
+            routines = [...routines, followup];
+            emit({ type: "routineUpserted", routine: followup });
+          };
           return reply({
             settings: { onboarded: true, theme: "dark", inputCommands: [] },
             appVersion: "test", home: "/fixture", projects, todos, routines,
-            groups: [], workspaces: [], agents: [], memberships: [], inbox: [], memories: [],
-            runtimes: [], machines: [], sources: [], sessions: [], pendingActions: [],
+            groups: [group], workspaces: [], agents: [agent], memberships: [], inbox: [], memories: [],
+            runtimes: [runtime], machines: [], sources: [], sessions, pendingActions,
           });
         case "project.list": return reply(projects);
+        case "runtime.subscriptionQuotas": {
+          const { runtime } = params ?? {};
+          if (runtime !== "codex" && runtime !== "antigravity") return invalidParams("Expected one quota provider");
+          quotaRequests.push(runtime);
+          const quota = runtime === "codex"
+            ? { runtime, status: "available", stale: false, updatedAt: day(0, 9), limits: [
+              { id: "codex:primary", label: "Codex · 5h", remainingPercent: 37.5, resetAt: window.agendaFixture.deadline },
+            ] }
+            : { runtime, status: "available", stale: false, updatedAt: day(0, 9), limits: [
+              { id: "Gemini Pro:five_hour", label: "Gemini Pro · Five Hour Limit Remaining", remainingPercent: 85,
+                resetAt: window.agendaFixture.deadline },
+              { id: "Gemini Pro:weekly", label: "Gemini Pro · Weekly Limit Remaining", remaining: 12, limit: 50, unit: "requests" },
+              { id: "Claude and GPT:five_hour", label: "Claude and GPT · Five Hour Limit Remaining", remainingPercent: 100 },
+              { id: "Claude and GPT:weekly", label: "Claude and GPT · Weekly Limit Remaining", remainingPercent: 47 },
+            ] };
+          quotaReplies.set(runtime, () => reply([quota]));
+          return;
+        }
+        case "todo.markCompletionRead": {
+          readCalls.push({ method, params });
+          const entry = todos.find((item) => item.id === params?.id);
+          if (entry?.status !== "done" || !entry.completionUnread || entry.completedAt !== params.completedAt) {
+            return invalidParams("Expected the unread completion and its timestamp");
+          }
+          entry.completionUnread = false;
+          emit({ type: "todoUpserted", todo: entry });
+          return reply({ ok: true });
+        }
+        case "session.markRead": {
+          readCalls.push({ method, params });
+          const entry = sessions.find((item) => item.id === params?.sessionId);
+          if (!entry) return invalidParams("Expected a fixture session");
+          entry.unread = false;
+          emit({ type: "sessionUpserted", session: entry });
+          return reply({ ok: true });
+        }
+        case "session.events": return reply({ session: sessions.find((item) => item.id === params.sessionId), events: [] });
+        case "session.queue": return reply({ messages: [], paused: false, sendingId: null, error: null });
+        case "background.inspect": return reply({ todoId: params.todoId, paused: false, runs: [] });
         default: return reply([]);
       }
     }
@@ -94,6 +248,22 @@ async function run() {
   });
   const page = (fn, ...args) => window.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
   const settled = () => page(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const textOf = (selector) => page((selector) => document.querySelector(selector)?.textContent.trim() ?? "", selector);
+  const exists = (selector) => page((selector) => document.querySelector(selector) !== null, selector);
+  const waitFor = (selector) => page((selector) => new Promise((resolve, reject) => {
+    if (document.querySelector(selector)) return resolve();
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector(selector)) return;
+      clearTimeout(timeout);
+      observer.disconnect();
+      resolve();
+    });
+    const timeout = setTimeout(() => {
+      observer.disconnect();
+      reject(new Error(`Missing ${selector}`));
+    }, 5000);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+  }), selector);
   const click = async (selector) => {
     await page((selector) => document.querySelector(selector).click(), selector);
     await settled();
@@ -127,26 +297,207 @@ async function run() {
   };
   const view = (icon) => click(`.side-item:has([data-icon="${icon}"])`);
   const layout = (label) => `.todo-layout-switch button[aria-label="${label}"]`;
+  const activityButton = (kind) => `button[data-activity-kind="${kind}"]`;
+  const activityItems = (kind) => `[data-activity-panel="${kind}"] [data-activity-item]`;
+  const activityCounts = () => page(() => ({
+    results: 0, running: 0, followup: 0,
+    ...Object.fromEntries([...document.querySelectorAll("button[data-activity-kind]")]
+      .map((button) => [button.dataset.activityKind, Number(button.dataset.activityCount)])),
+  }));
+  const sidebarSignals = (label) => page((label) => {
+    const row = [...document.querySelectorAll(".side-nav .side-item")]
+      .find((item) => item.getAttribute("aria-label") === label);
+    return [...(row?.querySelectorAll("[data-sidebar-signal]") ?? [])]
+      .filter((signal) => signal.checkVisibility())
+      .map((signal) => signal.dataset.sidebarSignal).sort();
+  }, label);
+  const expectResults = async (count, message) => assert.equal((await activityCounts()).results, count, message);
+  const assertStatusAlignment = async (container) => {
+    for (const [id, indicator] of [["beta", ".todo-unread-line"], ["paused", ".need-line"]]) {
+      const { source, status } = await page((selector, indicator) => {
+        const todoRow = document.querySelector(selector);
+        const measure = (statusSelector) => {
+          const status = todoRow?.querySelector(statusSelector);
+          if (!status?.textContent.trim()) throw new Error(`Missing ${statusSelector} text in ${selector}`);
+          const dot = getComputedStyle(status, "::before");
+          const dotWidth = parseFloat(dot.width);
+          if (dot.content === "none" || !(dotWidth > 0)) throw new Error(`Missing ${statusSelector} dot in ${selector}`);
+          const label = document.createRange();
+          label.selectNodeContents(status);
+          const contentLeft = status.getBoundingClientRect().left + status.clientLeft + parseFloat(getComputedStyle(status).paddingLeft);
+          const rowLeft = todoRow.getBoundingClientRect().left;
+          return {
+            dotCenter: contentLeft + dotWidth / 2 - rowLeft,
+            labelLeft: label.getBoundingClientRect().left - rowLeft,
+          };
+        };
+        return { source: measure(".source-chip.src-manual"), status: measure(indicator) };
+      }, `${container} button.todo-row[data-todo-id="${id}"]`, indicator);
+      assert.deepEqual(status, source, `${indicator} dot center and text start match the source chip in ${container}`);
+    }
+  };
+
+  const loadAgenda = async () => {
+    await window.loadFile(join(outDir, "index.html"), { query: { port: "1" } });
+    await waitFor('.side-item [data-icon="tasks"]');
+  };
+  const groupSection = '.side-nav section[aria-label="小组"]';
+  const agentSection = '.side-nav section[aria-label="Agent"]';
+  const sideLink = (label) => `.side-item[aria-label="${label}"]`;
+  const groupLink = sideLink("Agenda group");
+  const agentLink = sideLink("Fixture agent");
+  const allTodoLink = sideLink("全部 Todo");
+  const assigneeFilter = '.todo-filters select[aria-label="执行者"]';
+  const groupsSwitch = '#settings-show-sidebar-groups[role="switch"]';
+  const agentsSwitch = '#settings-show-sidebar-agents[role="switch"]';
+  const openAppearance = async () => {
+    await click(".side-settings");
+    await click('.settings-nav-item:has([data-icon="appearance"])');
+  };
 
   try {
-    await window.loadFile(join(outDir, "index.html"), { query: { port: "1" } });
+    await loadAgenda();
+    await settled();
+
+    const quotaTrigger = ".side-foot > .subscription-quota-trigger";
+    const quotaPopup = ".subscription-quota-popup";
+    const codexQuota = `${quotaPopup} section[aria-label="Codex"]`;
+    const antigravityQuota = `${quotaPopup} section[aria-label="Antigravity"]`;
+    const initialQuotaRequests = () => page(() => [...window.agendaFixture.quotaRequests].sort());
     await page(() => new Promise((resolve, reject) => {
-      const ready = () => document.querySelector('.side-item [data-icon="tasks"]');
-      if (ready()) return resolve();
-      const observer = new MutationObserver(() => {
-        if (!ready()) return;
-        clearTimeout(timeout);
-        observer.disconnect();
-        resolve();
-      });
-      const timeout = setTimeout(() => {
-        observer.disconnect();
-        reject(new Error("Agenda did not mount"));
-      }, 5000);
-      observer.observe(document.body, { childList: true, subtree: true });
+      const started = performance.now();
+      const poll = () => {
+        if (window.agendaFixture.quotaRequests.length === 2) return resolve();
+        if (performance.now() - started > 5000) return reject(new Error("Quota warm-up did not start"));
+        setTimeout(poll, 15);
+      };
+      poll();
     }));
+    assert.deepEqual(await initialQuotaRequests(), ["antigravity", "codex"]);
+    assert.equal(await exists(quotaPopup), false, "Background quota warm-up leaves the popup closed");
+    await page(() => window.agendaFixture.finishQuota("codex"));
+
+    const quotaCdp = window.webContents.debugger;
+    quotaCdp.attach("1.3");
+    const beforeHover = await page((selector) => document.querySelector(selector).getBoundingClientRect().toJSON(), quotaTrigger);
+    const point = { x: Math.floor(beforeHover.x + beforeHover.width / 2), y: Math.floor(beforeHover.y + beforeHover.height / 2) };
+    await quotaCdp.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await waitFor(`${codexQuota} progress[value="37.5"]`);
+    await settled();
+    assert.ok(await exists(`${quotaTrigger}:hover[aria-expanded="true"]`), "Mouse hover opens the quota popup");
+    assert.equal(await exists(`${antigravityQuota} progress`), false, "Antigravity can still be loading when Codex has rendered");
+    assert.match(await textOf(codexQuota), /37.5%/);
+    const resetAt = await page(() => window.agendaFixture.deadline);
+    assert.ok(await exists(`${codexQuota} time[datetime="${resetAt}"]`));
+
+    await page(() => window.agendaFixture.finishQuota("antigravity"));
+    await waitFor(`${antigravityQuota} progress[value="24"]`);
+    await settled();
+    assert.equal(await page((selector) => document.querySelectorAll(`${selector} progress`).length, antigravityQuota), 4);
+    assert.match(await textOf(antigravityQuota), /12\s*\/\s*50/);
+    assert.deepEqual(await initialQuotaRequests(), ["antigravity", "codex"], "Hover reuses each provider's warm-up");
+
+    const { footer, trigger, popup } = await page((triggerSelector, popupSelector) => {
+      const button = document.querySelector(triggerSelector);
+      return {
+        footer: button.parentElement.getBoundingClientRect().toJSON(),
+        trigger: button.getBoundingClientRect().toJSON(),
+        popup: document.querySelector(popupSelector).getBoundingClientRect().toJSON(),
+      };
+    }, quotaTrigger, quotaPopup);
+    assert.deepEqual(trigger, beforeHover, "The quota trigger stays in place while the popup is open");
+    assert.ok(footer.right - trigger.right >= 0 && footer.right - trigger.right < 8
+      && Math.abs(footer.bottom - trigger.bottom) < 1, "The quota trigger sits at the footer's bottom right");
+    assert.ok(popup.bottom <= trigger.top && popup.left <= point.x && point.x <= popup.right,
+      "The quota popup anchors above the footer trigger");
+    await quotaCdp.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x: 600, y: 400 });
+    await waitFor(`${quotaTrigger}[aria-expanded="false"]`);
+    await quotaCdp.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await waitFor(`${antigravityQuota} progress[value="24"]`);
+    assert.deepEqual(await initialQuotaRequests(), ["antigravity", "codex"], "Reopening shows the cached readings");
+    await quotaCdp.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x: 600, y: 400 });
+    await waitFor(`${quotaTrigger}[aria-expanded="false"]`);
+    quotaCdp.detach();
+
+    await click(".side-settings");
+    await click('.settings-nav-item:has([data-icon="runtime"])');
+    const authBadge = ".settings-entity-heading .settings-status";
+    assert.equal(await textOf(authBadge), "已登录");
+    await page(() => window.agendaFixture.setAntigravityAuth("authentication_required"));
+    await settled();
+    assert.equal(await textOf(authBadge), "未登录");
+    assert.equal(await exists(".runtime-model-row"), false);
+    await page(() => window.agendaFixture.setAntigravityAuth("unverified"));
+    await settled();
+    assert.equal(await textOf(authBadge), "登录状态未确认");
+    await page(() => window.agendaFixture.setAntigravityAuth("authenticated"));
+    await settled();
+    assert.equal(await textOf(authBadge), "已登录");
+    await waitFor(".runtime-model-row");
+    await click(".settings-back");
+
+    assert.equal(await exists(groupSection), false, "Groups are hidden by default");
+    assert.equal(await exists(agentSection), false, "Agents are hidden by default");
+    await view("tasks");
+    assert.equal(await textOf(`${assigneeFilter} .choice-summary`), "执行者");
+    await choose("执行者", "agenda-group");
+    assert.deepEqual(await ids(), ["beta", "follow"], "The executor filter lists groups while their shortcuts are hidden");
+    await choose("执行者", "");
+
+    await openAppearance();
+    assert.equal(await textOf('label[for="settings-show-sidebar-groups"]'), "显示小组");
+    assert.equal(await textOf('label[for="settings-show-sidebar-agents"]'), "显示 Agent");
+    assert.equal(await exists(`${agentsSwitch}:checked`), false);
+    const switchSpacing = await page((groupsSwitch, agentsSwitch) => [groupsSwitch, agentsSwitch].map((id) => {
+      const toggle = document.querySelector(id);
+      const panel = toggle.closest(".settings-panel");
+      return panel.getBoundingClientRect().right - toggle.getBoundingClientRect().right;
+    }), groupsSwitch, agentsSwitch);
+    assert.ok(switchSpacing.every((spacing) => spacing > 0 && spacing < 24), "Visibility switches align to the far right");
+    assert.equal(await exists(`${groupsSwitch}:checked`), false);
+    await click('.settings-nav-item:has([data-icon="team"])');
+    assert.equal(await textOf(".settings-entity-detail h2"), "Agenda group", "Group management is available in Settings");
+    await click('.settings-nav-item:has([data-icon="appearance"])');
+    await click(groupsSwitch);
+    await click(".settings-back");
+    assert.equal(await exists(groupLink), true, "Enabling the switch shows group shortcuts");
+    await loadAgenda();
+    assert.equal(await exists(groupLink), true, "The enabled preference survives a renderer reload");
+
+    await click(groupLink);
+    assert.deepEqual(await ids(), ["beta", "follow"]);
+    await openAppearance();
+    assert.equal(await exists(`${groupsSwitch}:checked`), true);
+    await click(groupsSwitch);
+    await click(".settings-back");
+    assert.equal(await exists(groupSection), false);
+    assert.equal(await exists(`${allTodoLink}[aria-current="page"]`), true);
+    assert.equal(await page((selector) => document.querySelector(selector)?.value, assigneeFilter), "agenda-group");
+    assert.deepEqual(await ids(), ["beta", "follow"], "Hiding an open group preserves it as an editable filter");
+    await click(".todo-filter-clear");
+    await loadAgenda();
+    assert.equal(await exists(groupSection), false, "The disabled preference survives a renderer reload");
+    await openAppearance();
+    await click(agentsSwitch);
+    await click(".settings-back");
+    assert.equal(await exists(groupSection), false, "Agent visibility is independent from groups");
+    await loadAgenda();
+    assert.equal(await exists(agentLink), true, "Agent visibility survives a renderer reload");
+    await click(agentLink);
+    assert.equal(await exists(`${agentLink}[aria-current="page"]`), true);
+    assert.deepEqual(await ids(), ["alpha"]);
+    await openAppearance();
+    await click(agentsSwitch);
+    await click(groupsSwitch);
+    await click(".settings-back");
+    assert.equal(await exists(agentSection), false);
+    assert.equal(await page((selector) => document.querySelector(selector)?.value, assigneeFilter), "agent:agenda-agent");
+    assert.deepEqual(await ids(), ["alpha"], "Hiding the active Agent shortcut preserves its filter");
+    await click(".todo-filter-clear");
+
     await view("tasks");
     assert.deepEqual(await ids(), ["alpha", "beta", "tomorrow", "paused", "follow", "completed"]);
+    await assertStatusAlignment(".todo-rows");
     await click(".todo-today");
     const clippedFilters = await page(() => {
       const group = document.querySelector(".todo-filters");
@@ -177,10 +528,13 @@ async function run() {
     await click(".agenda-list-search .search-clear");
     assert.equal(await page(() => document.activeElement.matches(".agenda-list-search input")), true);
 
+    await click(layout("四象限"));
+    await assertStatusAlignment(".agenda-quadrant");
     await focus(layout("列表"));
     await press("End");
     assert.equal(await page(() => document.activeElement.getAttribute("aria-label")), "看板", "PLAN-07");
     assert.equal(await page(() => document.activeElement.getAttribute("aria-pressed")), "true", "PLAN-07");
+    await assertStatusAlignment(".agenda-board-lanes");
     await focus(row("alpha"));
     await press("ArrowDown");
     assert.equal(await selected(), "beta", "PLAN-05");
@@ -252,9 +606,374 @@ async function run() {
     await find("、；，。");
     assert.equal(await page(() => document.querySelector(".list-scroll .empty-state").innerText.includes("还没有 Todo")),
       true, "PLAN-15");
+
+    await view("tasks");
+    await click(layout("列表"));
+    const followupLine = `${row("follow")} .todo-followup-line`;
+    const originTab = '.conversation-reader-tab[data-session-id="follow-origin"]';
+    const otherTab = '.conversation-reader-tab[data-session-id="follow-other"]';
+    const waitingFollowup = '[data-session-state="waiting_followup"]';
+    const composerStatus = ".todo-conversation-status";
+    const scheduledStatus = `${composerStatus}[data-tone="followup"]`;
+    assert.match(await textOf(followupLine), /等待定时跟进/);
+    await page(() => window.agendaFixture.setSessionUnread("beta-unread", false));
+    await settled();
+    assert.deepEqual(await activityCounts(), { results: 0, running: 0, followup: 1 },
+      "Only the eligible enabled follow-up counts");
+    assert.deepEqual(await sidebarSignals("全部 Todo"), [], "Scheduled work stays visible in the title bar");
+    await click(row("follow"));
+    await page(() => [...document.querySelectorAll(".todo-detail-nav button.tab")]
+      .find((button) => button.textContent.trim() === "对话").click());
+    await settled();
+    await click(`${originTab} [role="tab"]`);
+    assert.equal(await exists(`${originTab}[data-active]${waitingFollowup}`), true, "The scheduled origin tab is selected");
+    const scheduledTime = await page(() => {
+      const { nextRunAt } = window.agendaFixture.followup;
+      return new Date(nextRunAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+    });
+    const composerText = await textOf(scheduledStatus);
+    assert.match(composerText, /等待定时跟进/);
+    assert(composerText.includes(scheduledTime), `Expected the composer to show ${scheduledTime}, got ${composerText}`);
+    assert((await textOf(followupLine)).includes(scheduledTime), "The Todo and its conversation show the same local time");
+
+    await click(`${otherTab} [role="tab"]`);
+    assert.equal(await exists(`${otherTab}[data-active]:not(${waitingFollowup})`), true, "The other session has no scheduled state");
+    assert.equal(await exists(scheduledStatus), false);
+
+    await click(`${originTab} [role="tab"]`);
+    await page(() => window.agendaFixture.setSessionStatus("follow-origin", "running"));
+    await settled();
+    assert.equal(await exists(`${originTab}[data-active][data-session-state="running"]`), true);
+    assert.match(await textOf(`${composerStatus}[data-tone="active"]`), /Agent 正在运行/);
+    assert.equal(await exists(followupLine), false, "Actual execution takes precedence in the Todo list");
+    assert.deepEqual(await activityCounts(), { results: 0, running: 1, followup: 1 },
+      "The same Todo counts as running and scheduled while its turn is active");
+
+    await page(() => {
+      window.agendaFixture.removeFollowup();
+      window.agendaFixture.setSessionStatus("follow-origin", "waiting_input");
+    });
+    await settled();
+    assert.equal(await exists(`${originTab}[data-active]:not(${waitingFollowup})`), true, "The origin tab clears its scheduled state");
+    assert.equal(await exists(`${composerStatus}[data-tone="idle"]`), true, "The origin composer returns to idle");
+    for (const selector of [followupLine, scheduledStatus]) {
+      assert.equal(await exists(selector), false, `${selector} clears after routineRemoved`);
+    }
+    assert.deepEqual(await activityCounts(), { results: 0, running: 0, followup: 0 },
+      "Activity clears when the turn ends and the follow-up is removed");
+
+    await page(() => window.agendaFixture.setSessionStatus("follow-origin", "waiting_input", "completed"));
+    await settled();
+    assert.equal(await textOf(`${row("follow")} .todo-turn-result[data-outcome="completed"]`), "本轮已完成");
+    assert.equal(await textOf(".todo-detail-meta .todo-turn-result"), "本轮已完成");
+    await page(() => window.agendaFixture.setSessionStatus("follow-origin", "interrupted"));
+    await settled();
+    assert.equal(await textOf(`${row("follow")} .todo-turn-result[data-outcome="interrupted"]`), "已打断");
+    assert.equal(await textOf(".todo-detail-meta .todo-turn-result"), "已打断");
+    assert.equal(await exists(`${originTab}[data-session-state="interrupted"]`), true);
+    await page(() => window.agendaFixture.setSessionStatus("follow-origin", "waiting_input"));
+
+    await page(() => window.agendaFixture.addFollowup());
+    await settled();
+    assert.equal(await exists(`${originTab}[data-active]${waitingFollowup}`), true);
+    assert.equal(await textOf(scheduledStatus), composerText, "Scheduling a follow-up updates an already open conversation");
+    await page(() => window.agendaFixture.setSessionStatus("follow-origin", "interrupted"));
+    await settled();
+    assert.match(await textOf(composerStatus), /会话已中断/);
+    assert((await textOf(`${composerStatus} .chip-followup`)).includes(scheduledTime),
+      "A persisted timer remains visible when its originating session is interrupted");
+
+    await page(() => window.agendaFixture.addCompletedTodo());
+    await settled();
+    await click(row("continued"));
+    await page(() => [...document.querySelectorAll(".todo-detail-nav button.tab")]
+      .find((button) => button.textContent.trim() === "对话").click());
+    await settled();
+    const completedTodoActivity = async () => ({
+      ...await page((selector) => {
+        const todoRow = document.querySelector(selector);
+        const tab = document.querySelector('.conversation-reader-tab[data-session-id="continued-session"][data-active]');
+        return {
+          phase: todoRow?.parentElement.querySelector(".list-group-title")?.textContent.split(" · ")[0],
+          sessionState: tab?.getAttribute("data-session-state"),
+          rowRunning: Boolean(todoRow?.querySelector(".todo-running-line")),
+          rowFollowup: Boolean(todoRow?.querySelector(".todo-followup-line")),
+          detailRunning: Boolean(document.querySelector(".todo-detail-meta .chip-running")),
+          detailFollowup: Boolean(document.querySelector(".todo-detail-meta .chip-followup")),
+        };
+      }, row("continued")),
+      counts: await activityCounts(),
+    });
+    const idle = {
+      phase: "已完成", sessionState: null, rowRunning: false, rowFollowup: false,
+      detailRunning: false, detailFollowup: false, counts: { results: 0, running: 0, followup: 1 },
+    };
+    assert.deepEqual(await completedTodoActivity(), idle, "The completed Todo starts with an idle conversation");
+
+    const active = {
+      ...idle, sessionState: "running", rowRunning: true, detailRunning: true,
+      counts: { results: 0, running: 1, followup: 1 },
+    };
+    const scheduled = {
+      ...idle, sessionState: "waiting_followup", rowFollowup: true, detailFollowup: true,
+      counts: { results: 0, running: 0, followup: 2 },
+    };
+    const activity = {};
+    for (const status of ["starting", "running", "waiting_input"]) {
+      await page((status) => {
+        window.agendaFixture.setSessionStatus("continued-session", status);
+        if (status === "running") window.agendaFixture.addContinuedFollowup();
+      }, status);
+      await settled();
+      activity[status] = await completedTodoActivity();
+    }
+    assert.deepEqual(activity, {
+      starting: active,
+      running: { ...active, counts: { ...active.counts, followup: 2 } },
+      waiting_input: scheduled,
+    },
+      "A completed Todo shows its scheduled follow-up after the active turn ends");
+    assert.equal(await textOf(scheduledStatus), composerText);
+
+    const detailAction = ".todo-heading-actions .primary-button";
+    assert.equal(await textOf(detailAction), "查看完成记录");
+    await click(detailAction);
+    assert.match(await textOf(".todo-detail-meta .chip.green"), /已完成/);
+    assert.equal(await textOf(detailAction), "查看跟进");
+    await click(detailAction);
+    const followupsPanel = 'section[aria-label="定时跟进"]';
+    assert.equal(await textOf(`${followupsPanel} .settings-status`), "已启用");
+    assert.equal(await exists(`${followupsPanel} .routine-row-warning`), false);
+
+    await click('.side-item[title="接下来"]');
+    assert((await ids()).includes("continued"));
+    const continuedMeta = await textOf(`${row("continued")} .todo-meta`);
+    assert.match(continuedMeta, /下次跟进/);
+    assert.doesNotMatch(continuedMeta, /截止/);
+    await page(() => window.agendaFixture.pauseContinuedFollowup());
+    await settled();
+    assert.equal(await exists(row("continued")), false, "Pausing the completed Todo follow-up removes it from Upcoming");
+    assert.equal((await activityCounts()).followup, 1, "Pausing the completed Todo follow-up clears its activity");
+
+    const sidebarLabel = ".side-nav .side-item .side-label";
+    const clickText = async (selector, label) => {
+      await page((selector, label) => {
+        const target = [...document.querySelectorAll(selector)].find((node) => node.textContent.trim() === label);
+        if (!target) throw new Error(`Missing ${label} in ${selector}`);
+        target.click();
+      }, selector, label);
+      await settled();
+    };
+    const readCalls = () => page(() => window.agendaFixture.readCalls);
+    const activityRows = async (kind) => {
+      const selector = activityItems(kind);
+      await waitFor(selector);
+      return page((selector) => [...document.querySelectorAll(selector)].map((row) => row.textContent.trim()), selector);
+    };
+    const standaloneRow = '[data-conversation-session="agenda-standalone"]';
+
+    await clickText(sidebarLabel, "空项目");
+    // Exercise renderer focus independently of whichever desktop app is active.
+    await page(() => {
+      Object.defineProperties(document, {
+        hidden: { value: false },
+        hasFocus: { value: () => true },
+      });
+    });
+    await expectResults(0, "Historical completions have no unread result");
+
+    const completedAt = await page(() => window.agendaFixture.completeBeta());
+    await settled();
+    await expectResults(1, "A new completion appears globally from an unrelated project");
+    assert.deepEqual(await sidebarSignals("个人待办"), ["results"], "The result points to its project while another project is open");
+    assert.deepEqual(await sidebarSignals("空项目"), [], "The unrelated project has no marker");
+
+    await view("inbox");
+    await page(() => {
+      window.agendaFixture.setSessionUnread("beta-unread", true);
+      window.agendaFixture.addBetaDelegation();
+      window.agendaFixture.setSessionStatus("follow-origin", "running");
+      window.agendaFixture.setSessionStatus("follow-other", "running");
+      window.agendaFixture.setSessionStatus("agenda-standalone", "waiting_approval", null, {
+        id: "agenda-approval", sessionId: "agenda-standalone", kind: "other",
+        title: "Confirm agenda approval", detail: "", command: null, cwd: null,
+        options: [], createdAt: new Date().toISOString(),
+      });
+    });
+    await settled();
+    await expectResults(1, "Completion, reply, and delegation share one result for the Todo anchor");
+    await view("attention");
+    assert.ok(await exists(`.list-pane ${standaloneRow}`), "The active approval appears in Needs Me");
+    assert.equal((await activityCounts()).running, 1, "Two running sessions share one Todo anchor and the approval adds no run");
+
+    await view("inbox");
+    await page(() => {
+      window.agendaFixture.setSessionUnread("agenda-standalone", true);
+      window.agendaFixture.setSessionStatus("agenda-standalone", "running");
+    });
+    await settled();
+    assert.deepEqual(await activityCounts(), { results: 2, running: 2, followup: 1 },
+      "The title bar combines Todo anchors and independent conversations");
+    const visibleKinds = await page(() => [...document.querySelectorAll(".environment-bar button[data-activity-kind]")]
+      .filter((button) => button.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
+      .map((button) => button.dataset.activityKind).sort());
+    assert.deepEqual(visibleKinds, ["followup", "results", "running"], "All three activity buttons are visible together");
+    for (const label of ["全部 Todo", "个人待办", "Agenda group", "对话"]) {
+      assert.deepEqual(await sidebarSignals(label), ["results", "running"], `${label} shows both independent markers`);
+      assert.match(await page((selector) => document.querySelector(selector).getAttribute("aria-description"), sideLink(label)),
+        /有新结果.*执行中|执行中.*有新结果/, `${label} exposes both statuses to assistive technology`);
+    }
+
+    const cdp = window.webContents.debugger;
+    cdp.attach("1.3");
+    for (const [kind, todoTitle] of [["results", "Beta"], ["running", "Follow-up fixture"]]) {
+      await click(activityButton(kind));
+      const rows = await activityRows(kind);
+      assert.equal(rows.length, 2, `${kind} shows one row for each counted item`);
+      assert.ok(rows.some((text) => text.includes(todoTitle)), `${kind} includes ${todoTitle}`);
+      assert.ok(rows.some((text) => text.includes("Independent reply")), `${kind} includes the independent conversation`);
+      assert.ok(await exists(`${sideLink("收件箱")}[aria-current="page"]`), "Viewing the activity list keeps the current page open");
+      await click(activityButton(kind));
+    }
+
+    const enter = async () => {
+      const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+      await cdp.sendCommand("Input.dispatchKeyEvent", { ...key, type: "keyDown", text: "\r", unmodifiedText: "\r" });
+      await cdp.sendCommand("Input.dispatchKeyEvent", { ...key, type: "keyUp" });
+      await settled();
+    };
+    await focus(activityButton("followup"));
+    await enter();
+    const followupRows = await activityRows("followup");
+    assert.equal(followupRows.length, 1, "Enter opens the follow-up popup");
+    assert.match(followupRows[0], /Follow-up fixture/);
+    await waitFor(`${activityItems("followup")}:focus`);
+    await enter();
+    assert.equal(await textOf("h1.todo-heading"), "Follow-up fixture", "Activating the follow-up row opens its Todo");
+    assert.equal(await exists(followupsPanel), true, "The scheduled tab opens even while another turn is running");
+    await view("inbox");
+
+    for (const label of ["个人待办", "Agenda group"]) {
+      const entry = `.side-entry:has(> .side-item[aria-label="${label}"])`;
+      const button = `${entry} > .side-item`;
+      const child = `${button} .side-label`;
+      const menu = `${entry} > .side-context-menu[popover]:popover-open`;
+      const pin = `${menu} [role=menuitem]`;
+      const point = await page((selector) => {
+        const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+        return { x: Math.floor(x + width / 2), y: Math.floor(y + height / 2) };
+      }, child);
+      await cdp.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+      await settled();
+      assert.ok(await exists(`${button}:hover`), `${label} is hovered`);
+      assert.equal(await exists(`${entry} .side-more`), false, `${label} has no separate menu button`);
+
+      await page((selector, { x, y }) => {
+        document.querySelector(selector).dispatchEvent(new MouseEvent("contextmenu", {
+          bubbles: true, cancelable: true, button: 2, clientX: x, clientY: y,
+        }));
+      }, child, point);
+      await settled();
+      assert.equal(await textOf(pin), "置顶", `${label} opens its right-click menu`);
+      await click(pin);
+      assert.equal(await exists(menu), false, `${label} menu closes after pinning`);
+
+      await focus(button);
+      await press("F10", { shiftKey: true });
+      assert.equal(await textOf(`${pin}:focus`), "取消置顶", `${label} Shift+F10 opens and focuses the menu after pinning`);
+      await press("Escape");
+      assert.equal(await exists(menu), false, `${label} menu closes on Escape`);
+      assert.ok(await exists(`${button}:focus`), `${label} regains focus on Escape`);
+
+      await press("F10", { shiftKey: true });
+      await click(pin);
+      await press("F10", { shiftKey: true });
+      assert.equal(await textOf(pin), "置顶", `${label} can be unpinned from the menu`);
+      await press("Escape");
+    }
+
+    cdp.detach();
+
+    await page(() => {
+      window.agendaFixture.setSessionStatus("follow-origin", "waiting_input");
+      window.agendaFixture.setSessionStatus("follow-other", "waiting_input");
+      window.agendaFixture.setSessionStatus("agenda-standalone", "waiting_input");
+    });
+    await settled();
+    assert.deepEqual(await sidebarSignals("个人待办"), ["results"], "Completing a turn removes the running ring and preserves unread results");
+    for (const label of ["个人待办", "Agenda group", "全部 Todo", "对话"]) {
+      await clickText(sidebarLabel, label);
+      await expectResults(2, `Browsing ${label} preserves the global unread count`);
+    }
+    assert.deepEqual(await readCalls(), [], "Scope navigation does not acknowledge any result");
+
+    const detailTab = ".todo-detail-nav button.tab";
+    await click(activityButton("results"));
+    await click(`${activityItems("results")}[data-activity-item="todo:beta"]`);
+    assert.equal(await textOf(`${detailTab}[aria-pressed="true"]`), "概览", "A completion opens its delivery overview");
+    const completionRead = { method: "todo.markCompletionRead", params: { id: "beta", completedAt } };
+    assert.deepEqual(await readCalls(), [completionRead], "Overview acknowledges the exact completion");
+    await expectResults(2, "The Todo stays unread after viewing its completion");
+
+    await clickText(detailTab, "对话");
+    const linkedRead = { method: "session.markRead", params: { sessionId: "beta-unread" } };
+    assert.deepEqual(await readCalls(), [completionRead, linkedRead], "The Todo conversation acknowledges its own session");
+    await expectResults(2, "The delegated reply keeps its Todo anchor unread");
+    await page(() => window.agendaFixture.setSessionUnread("beta-delegation-reply", false));
+    await settled();
+    await expectResults(1, "Clearing the last unread reply leaves the independent result");
+    assert.deepEqual(await sidebarSignals("个人待办"), [], "The project clears its result marker once all its results are read");
+    assert.deepEqual(await sidebarSignals("对话"), ["results"], "The independent result remains visible in the sidebar");
+
+    await page(() => window.agendaFixture.setSessionStatus("agenda-standalone", "failed"));
+    await settled();
+    await click(activityButton("results"));
+    const [standaloneResult] = await activityRows("results");
+    assert.match(standaloneResult, /Independent reply/);
+    assert.match(standaloneResult, /执行失败/, "New results distinguish failed turns from replies");
+    await click(activityItems("results"));
+    assert.equal(await textOf("h1.todo-heading"), "Independent reply", "Clicking the result row opens its conversation");
+    const standaloneRead = { method: "session.markRead", params: { sessionId: "agenda-standalone" } };
+    assert.deepEqual(await readCalls(), [completionRead, linkedRead, standaloneRead], "The independent conversation acknowledges its own session");
+    await expectResults(0, "Reading the independent conversation clears its activity");
+    assert.deepEqual(await sidebarSignals("对话"), [], "Reading the independent result clears its marker");
+
+    window.setContentSize(500, 780);
+    await settled();
+    await click(".agenda-narrow-back button");
+    await page(() => window.agendaFixture.setSessionUnread("agenda-standalone", true));
+    await settled();
+    assert.deepEqual(await readCalls(), [completionRead, linkedRead, standaloneRead], "A conversation hidden behind the list stays unread");
+    await expectResults(1, "The title bar shows unread activity from a hidden conversation in a narrow window");
+    await click(standaloneRow);
+    await expectResults(0, "Reopening the now-visible conversation clears its activity");
+
+    window.setContentSize(500, 380);
+    await page(() => {
+      document.documentElement.dataset.font = "mono";
+      document.documentElement.dataset.textSize = "large";
+      window.agendaFixture.addUnreadConversations(100);
+    });
+    await settled();
+    const resultsButton = activityButton("results");
+    const displayedCount = await page((selector) => document.querySelector(selector).innerText.trim(), resultsButton);
+    assert.match(displayedCount, /\b99\+$/, "The title bar displays 99+ for a three-digit count");
+    assert.ok(await exists(`${resultsButton}[data-activity-count="100"]`), "The count attribute retains the exact total");
+    const clippedActivity = await page(() => [...document.querySelectorAll(".environment-bar button[data-activity-kind]")]
+      .filter((button) => {
+        const bar = button.closest(".environment-bar").getBoundingClientRect();
+        const box = button.getBoundingClientRect();
+        return box.width === 0 || box.height === 0 || box.left < bar.left || box.right > bar.right || box.bottom > bar.bottom;
+      }).map((button) => button.dataset.activityKind));
+    assert.deepEqual(clippedActivity, [], "The activity buttons fit in the title bar at 500px");
+    assert.equal(await page(() => {
+      const nav = document.querySelector(".side-nav");
+      return nav.scrollWidth - nav.clientWidth;
+    }), 0, "The compact sidebar does not scroll horizontally");
+
     assert.equal(await page(() => window.agendaFixture.calls.some((method) => /^(todo|session)\.(update|create|send)/.test(method))), false);
     assert.deepEqual(errors, []);
-    console.log("PASS: Todo agenda search, keyboard, filters, dates, archive and tags");
+    console.log("PASS: Todo agenda search, keyboard, filters, dates, archive, tags, status alignment, scheduled follow-ups, completed Todo continuations, sidebar preferences, title bar activity, context menus and subscription quota hover");
   } finally {
     window.destroy();
   }

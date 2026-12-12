@@ -146,6 +146,15 @@ impl Default for RuntimeCapabilities {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum RuntimeAuthStatus {
+    Authenticated,
+    AuthenticationRequired,
+    Unverified,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -154,12 +163,70 @@ pub struct RuntimeInfo {
     pub name: String,
     pub available: bool,
     pub logged_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auth_status: Option<RuntimeAuthStatus>,
     pub adapter_ready: bool,
     pub path: Option<String>,
     pub version: Option<String>,
     pub detail: String,
     pub models: Vec<ModelInfo>,
     pub capabilities: RuntimeCapabilities,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum SubscriptionQuotaStatus {
+    Available,
+    Unavailable,
+    Unsupported,
+    AuthRequired,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SubscriptionQuotaLimit {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remaining_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remaining: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+/// Account-level limits reported by the runtime on the daemon host.
+/// After a transient failure, a stale reading keeps its last successful timestamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeSubscriptionQuota {
+    pub runtime: RuntimeKind,
+    pub status: SubscriptionQuotaStatus,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub updated_at: Option<DateTime<Utc>>,
+    pub limits: Vec<SubscriptionQuotaLimit>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RuntimeSubscriptionQuotasParams {
+    #[ts(optional)]
+    pub runtime: Option<RuntimeKind>,
 }
 
 // ---------------------------------------------------------------------------
@@ -774,6 +841,8 @@ pub struct Todo {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completion_unread: bool,
 }
 
 impl Todo {
@@ -808,6 +877,7 @@ impl Todo {
             created_at: timestamp,
             updated_at: timestamp,
             completed_at: None,
+            completion_unread: false,
         }
     }
 }
@@ -828,6 +898,26 @@ pub enum SessionStatus {
     Failed,
     Interrupted,
     Archived,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum SessionTurnOutcome {
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+impl SessionTurnOutcome {
+    pub fn from_turn_status(status: &str) -> Option<Self> {
+        match status {
+            "completed" | "end_turn" => Some(Self::Completed),
+            "interrupted" | "cancelled" => Some(Self::Interrupted),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
 }
 
 impl SessionStatus {
@@ -936,6 +1026,9 @@ pub struct Session {
     /// override lives in the store, not here.
     #[serde(default)]
     pub default_approval_reviewer: ApprovalReviewer,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub last_turn_outcome: Option<SessionTurnOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1098,6 +1191,22 @@ pub struct Routine {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub origin_session_id: Option<Id>,
+    // When a session arranged a follow-up after the user continued a completed Todo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub scheduled_while_completed_at: Option<DateTime<Utc>>,
+}
+
+impl Routine {
+    pub fn continues_completed_todo(&self, todo: &Todo) -> bool {
+        todo.status == TodoStatus::Done
+            && self.todo_id.as_ref() == Some(&todo.id)
+            && self.cadence == Cadence::Once
+            && self.origin_session_id.is_some()
+            && self.scheduled_while_completed_at.is_some_and(|scheduled_at| {
+                todo.completed_at.is_none_or(|completed_at| scheduled_at >= completed_at)
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1459,6 +1568,10 @@ pub struct PendingAction {
     #[ts(optional = nullable)]
     pub chief_review: Option<ChiefReview>,
     pub status: PendingActionStatus,
+    // While present and in the future, the MCP bridge is waiting for an in-turn answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub question_wait_until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub auto_authorized: bool,
     #[serde(default)]
@@ -1764,6 +1877,25 @@ fn default_input_commands() -> Vec<InputCommand> {
     .collect()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct BackgroundLimits {
+    pub enabled: bool,
+    pub max_concurrent_sessions: Option<u32>,
+    pub max_concurrent_timers: Option<u32>,
+    pub launch_window: Option<BackgroundLaunchWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct BackgroundLaunchWindow {
+    pub hours: u16,
+    pub max_total: Option<u32>,
+    pub max_per_todo: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -1786,6 +1918,9 @@ pub struct AppSettings {
     /// Per-runtime environment overrides (e.g. `HTTPS_PROXY`, `NO_PROXY`), keyed by runtime kind (`antigravity`, `codex`, `dsh`).
     #[serde(default)]
     pub runtime_env: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub background_limits: Option<BackgroundLimits>,
     pub theme: String,
     pub capture_shortcut: String,
     pub agenta_home: String,
@@ -1805,6 +1940,7 @@ impl Default for AppSettings {
             weekly_review: false,
             chief_review: false,
             runtime_env: BTreeMap::new(),
+            background_limits: None,
             theme: "dark".to_string(),
             capture_shortcut: "Alt+Space".to_string(),
             agenta_home: String::new(),
@@ -2655,6 +2791,14 @@ pub struct SetTodoDoneParams {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct MarkTodoCompletionReadParams {
+    pub id: Id,
+    pub completed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct SessionIdParams {
     pub session_id: Id,
 }
@@ -2734,6 +2878,9 @@ pub struct UpdateSettingsParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub runtime_env: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub background_limits: Option<BackgroundLimits>,
     pub theme: Option<String>,
     pub capture_shortcut: Option<String>,
 }

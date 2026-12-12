@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  allDiffItemsFolded,
+  buildDiffFileEntries,
+  buildDiffFileTree,
+  diffHunks,
   filterChangeSources,
+  filterDiffFiles,
   isManagedBranch,
   parsePatch,
   partitionChangeBranches,
   sourceKey,
+  splitDiffRows,
   splitFilePath,
+  toggleDiffFolds,
 } from "../src/lib/conversation-changes.ts";
 
 test("isManagedBranch identifies agenta/* worktree branches", () => {
@@ -239,4 +246,122 @@ test("splitFilePath and sourceKey preserve path integrity and source keys", () =
   assert.equal(sourceKey({ kind: "base", branch: "main" }), "base:main");
   assert.equal(sourceKey({ kind: "commit", commit: "abc" }), "commit:abc");
   assert.equal(sourceKey({ kind: "turn", turnId: "t1" }), "turn:t1");
+});
+
+const patchBlock = (path, removed = "before", added = "after") => [
+  `diff --git a/${path} b/${path}`,
+  `--- a/${path}`,
+  `+++ b/${path}`,
+  "@@ -1 +1 @@",
+  `-${removed}`,
+  `+${added}`,
+].join("\n");
+
+// Adapted cases from T3 Code 797fc4471c1cffa7e78329e5451d072d374ff737,
+// apps/web/src/lib/{diffRendering,turnDiffTree}.test.ts and StyledDiffCodeView.browser.test.tsx.
+test("file identities survive another file being inserted before repeated blocks", () => {
+  const patch = [patchBlock("same.ts"), patchBlock("same.ts", "later", "second")].join("\n");
+  const before = buildDiffFileEntries(parsePatch(patch).files);
+  const after = buildDiffFileEntries(parsePatch(`${patchBlock("earlier.ts")}\n${patch}`).files);
+  assert.notEqual(before[0].key, before[1].key);
+  assert.deepEqual(after.slice(1).map(({ key }) => key), before.map(({ key }) => key));
+});
+
+test("add/delete pairs at one path have distinct, order-independent identities", () => {
+  const files = parsePatch([
+    "diff --git a/same.ts b/same.ts", "new file mode 100644",
+    "diff --git a/same.ts b/same.ts", "deleted file mode 100644",
+  ].join("\n")).files;
+  const keys = buildDiffFileEntries(files).map(({ key }) => key);
+  assert.notEqual(keys[0], keys[1]);
+  assert.deepEqual(buildDiffFileEntries(files.toReversed()).map(({ key }) => key), keys.toReversed());
+});
+
+test("file tree compacts unbranched directories and rolls up additions, deletions, and files", () => {
+  const entries = buildDiffFileEntries(parsePatch([
+    patchBlock("apps/server/src/two.ts"),
+    patchBlock("apps/server/src/one.ts"),
+    patchBlock("apps/server/index.ts"),
+    patchBlock("README.md"),
+  ].join("\n")).files);
+  const { nodes, directoryKeys } = buildDiffFileTree(entries);
+  const [server, readme] = nodes;
+  assert.equal(server.name, "apps/server");
+  assert.equal(server.path, "apps/server");
+  assert.deepEqual([server.fileCount, server.additions, server.deletions], [3, 3, 3]);
+  assert.deepEqual(server.children.map(({ name }) => name), ["src", "index.ts"]);
+  assert.deepEqual(server.children[0].children.map(({ name }) => name), ["one.ts", "two.ts"]);
+  assert.deepEqual(directoryKeys, ["dir:apps", "dir:apps/server/src"]);
+  assert.equal(readme.name, "README.md");
+});
+
+test("tree keeps a file/directory name collision and repeated file rows individually addressable", () => {
+  const entries = buildDiffFileEntries(parsePatch([
+    patchBlock("docs/old.md"), patchBlock("docs"), patchBlock("docs"),
+  ].join("\n")).files);
+  const { nodes } = buildDiffFileTree(entries);
+  assert.deepEqual(nodes.map(({ name, kind }) => [name, kind]), [
+    ["docs", "directory"], ["docs", "file"], ["docs", "file"],
+  ]);
+  assert.equal(new Set(nodes.map(({ key }) => key)).size, 3);
+  assert.equal(nodes[0].children[0].entry.index, 0);
+  assert.deepEqual(nodes.slice(1).map(({ entry }) => entry.index), [1, 2]);
+});
+
+test("file search matches both decoded paths of a rename and trims mixed-case input", () => {
+  const entries = buildDiffFileEntries(parsePatch([
+    'diff --git "a/docs/Old Name.txt" "b/manuals/New Name.txt"',
+    "similarity index 100%", "rename from docs/Old Name.txt", "rename to manuals/New Name.txt",
+    patchBlock("manuals/unrelated.ts"),
+  ].join("\n")).files);
+  assert.deepEqual(filterDiffFiles(entries, "  DOCS/OLD NAME ").map(({ path }) => path), ["manuals/New Name.txt"]);
+  assert.deepEqual(filterDiffFiles(entries, "new name").map(({ path }) => path), ["manuals/New Name.txt"]);
+  assert.deepEqual(filterDiffFiles(entries, " "), entries);
+  assert.deepEqual(filterDiffFiles(entries, "missing path"), []);
+});
+
+test("bulk folding affects just the current items and leaves future files expanded", () => {
+  const previous = new Set(["outside", "a"]);
+  const folded = toggleDiffFolds(["a", "b"], previous);
+  assert.deepEqual(folded, new Set(["outside", "a", "b"]));
+  assert.deepEqual(previous, new Set(["outside", "a"]));
+  assert.equal(allDiffItemsFolded(["a", "b", "arrived"], folded), false);
+  assert.deepEqual(toggleDiffFolds(["a", "b"], folded), new Set(["outside"]));
+});
+
+test("copied files carry their own status and notice and can be found by the old path", () => {
+  const { files } = parsePatch([
+    "diff --git a/samples/Example.md b/docs/example.md", "similarity index 100%",
+    "copy from samples/Example.md", "copy to docs/example.md",
+  ].join("\n"));
+  assert.equal(files[0].status, "copied");
+  assert.deepEqual(files[0].notices, ["Copied without textual changes"]);
+  assert.equal(filterDiffFiles(buildDiffFileEntries(files), "samples/example").length, 1);
+});
+
+const patchWithGaps = [
+  "diff --git a/code.ts b/code.ts", "old mode 100644", "new mode 100755",
+  "--- a/code.ts", "+++ b/code.ts", "@@ -1,3 +1,4 @@", " context", "-old", "+first", "+second", " ending",
+  "@@ -50 +51 @@", "-last old", "\\ No newline at end of file", "+last new", "\\ No newline at end of file",
+].join("\n");
+
+test("hunk counters use actual changed lines and preserve mode notices on text diffs", () => {
+  const { files: [file] } = parsePatch(patchWithGaps);
+  assert.deepEqual([...diffHunks(file.lines)], [
+    [0, { additions: 2, deletions: 1 }],
+    [6, { additions: 1, deletions: 1 }],
+  ]);
+  assert.deepEqual(file.notices, ["Mode 100644 → 100755"]);
+});
+
+test("split display pairs edits and context without reindexing original patch rows", () => {
+  const { files: [file] } = parsePatch(patchWithGaps);
+  const rows = splitDiffRows(file.lines);
+  assert.deepEqual(rows.slice(0, 5), [
+    { full: 0 }, { old: 1, new: 1 }, { old: 2, new: 3 }, { old: undefined, new: 4 }, { old: 5, new: 5 },
+  ]);
+  assert.deepEqual(rows.slice(5), [
+    { full: 6 }, { old: 7, new: undefined }, { full: 8 }, { old: undefined, new: 9 }, { full: 10 },
+  ]);
+  assert.deepEqual([file.lines[2].old, file.lines[3].new, file.lines[9].new], [2, 2, 51]);
 });

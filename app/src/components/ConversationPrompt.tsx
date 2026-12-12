@@ -1,4 +1,6 @@
 import {
+  createContext,
+  useContext,
   useId,
   useImperativeHandle,
   useLayoutEffect,
@@ -12,19 +14,43 @@ import {
   Extension,
   Mark,
   markInputRule,
-  markPasteRule,
   mergeAttributes,
+  Node as TiptapNode,
+  NodeViewContent,
+  NodeViewWrapper,
+  ReactNodeViewRenderer,
   useEditor,
   wrappingInputRule,
   type Editor,
+  type NodeViewProps,
 } from "@tiptap/react";
+import { Fragment, Slice } from "@tiptap/pm/model";
+import { Selection, TextSelection } from "@tiptap/pm/state";
+import type { EditorView } from "@tiptap/pm/view";
 import { StarterKit } from "@tiptap/starter-kit";
+import { composerCodeLanguage, composerCodeLanguages, withCodeLanguage } from "../lib/codeLanguage";
 import {
   docToMarkdown,
   markdownToDoc,
+  orderedListMarker,
   serializeDocWithOffsets,
-  type PmLikeNode,
+  serializedMarkdownOffset,
 } from "../lib/composerMarkdown";
+import {
+  codeBlockSelection,
+  COMPOSER_PASTE_META,
+  COMPOSER_UNDO_GROUP_DELAY,
+  continueComposerList,
+  convertCodeFenceOnEnter,
+  editCodeBlockOnEnter,
+  groupComposerUndo,
+  inComposerContainer,
+  indentCodeBlock,
+  indentComposerList,
+  joinComposerListBoundary,
+  unwrapCodeBlockAtStart,
+  type ComposerChangeKind,
+} from "../lib/markdown-editing";
 import { interfaceLanguage } from "../lib/preferences";
 import { Markdown } from "./Markdown";
 import "./conversation-prompt.css";
@@ -59,13 +85,15 @@ export type ConversationPromptProps = {
   readOnly?: boolean;
   editingDisabled?: boolean;
   placeholder?: string;
+  enterInsertsLine?: boolean;
+  keyboardHelp?: string;
   previewOpen?: boolean;
   onPreviewOpenChange?: (open: boolean) => void;
   onCycleMode?: () => void;
   /** Return false to allow the original paste when the attachment is declined. */
   onPasteFile?: (file: File) => boolean | void;
-  onValueChange: (value: string, cursor: number, anchor: HTMLElement | null) => void;
-  onCursorChange?: (cursor: number) => void;
+  onValueChange: (value: string, cursor: number, anchor: HTMLElement | null, inCode: boolean) => void;
+  onCursorChange?: (cursor: number, inCode: boolean) => void;
   onFocus?: () => void;
   onCompositionStart?: () => void;
   onCompositionEnd?: () => void;
@@ -79,8 +107,7 @@ export type ConversationPromptProps = {
 };
 
 const starInputRegex = /(?:^|\s)(\*(?!\s+\*)((?:[^*]+))\*(?!\s+\*))$/;
-const starPasteRegex = /(?:^|\s)(\*(?!\s+\*)((?:[^*]+))\*(?!\s+\*))/g;
-const structuredPasteLine = /^(?:[ \t]*(?:\d{1,9}[.)]|[-+*]) |[ \t]*```|> )/;
+const structuredPasteLine = /^(?:[ \t]*(?:\d{1,9}[.)]|[-+*])[ \t]|`{3,}|~{3,}|>)/m;
 
 // Avoid `_underscore_` italic rules so code identifiers like `foo_bar_baz` stay verbatim.
 const StarItalic = Mark.create({
@@ -105,27 +132,159 @@ const StarItalic = Mark.create({
   addInputRules() {
     return [markInputRule({ find: starInputRegex, type: this.type })];
   },
-  addPasteRules() {
-    return [markPasteRule({ find: starPasteRegex, type: this.type })];
+});
+
+const PromptSettings = createContext({ canEdit: true, english: false });
+
+function PromptCodeBlock({ node, editor, getPos }: NodeViewProps) {
+  const { canEdit, english } = useContext(PromptSettings);
+  const info = typeof node.attrs.language === "string" ? node.attrs.language : "";
+  const language = composerCodeLanguage(info);
+  const unknown = language && !composerCodeLanguages.some(([id]) => id === language);
+
+  return (
+    <NodeViewWrapper className="conversation-prompt-code">
+      <div className="conversation-prompt-code-header" contentEditable={false}>
+        <select
+          aria-label={english ? "Code language" : "代码语言"}
+          value={language}
+          disabled={!canEdit}
+          onChange={(event) => {
+            const position = getPos();
+            if (!canEdit || typeof position !== "number") return;
+            const next = withCodeLanguage(info, event.currentTarget.value);
+            const { view, state } = editor;
+            const tr = state.tr.setNodeAttribute(position, "language", next);
+            tr.setSelection(TextSelection.create(tr.doc, position + 1 + node.content.size));
+            view.dispatch(tr.scrollIntoView());
+            view.focus();
+          }}
+        >
+          <option value="">{english ? "Plain text" : "纯文本"}</option>
+          {unknown ? <option value={language}>{language}</option> : null}
+          {composerCodeLanguages.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+        </select>
+      </div>
+      <pre><NodeViewContent<"code"> as="code" /></pre>
+    </NodeViewWrapper>
+  );
+}
+
+const PromptStarterKit = StarterKit.extend({
+  addExtensions() {
+    return (this.parent?.() ?? []).map((extension) => {
+      if (!(extension instanceof TiptapNode)) return extension;
+      if (extension.name === "codeBlock") {
+        return extension.extend({
+          addAttributes() {
+            return {
+              ...this.parent?.(),
+              fence: { default: "```", rendered: false },
+              closingFence: { default: null, rendered: false },
+            };
+          },
+          // Enter lets authors finish a full info string before opening the fence.
+          addInputRules: () => [],
+          // Route the built-in VS Code clipboard format through the same paste transaction.
+          addProseMirrorPlugins: () => [],
+          addNodeView() {
+            return ReactNodeViewRenderer(PromptCodeBlock, {
+              contentDOMElementTag: "span",
+              stopEvent: ({ event }) => event.target instanceof Element &&
+                event.target.closest(".conversation-prompt-code-header") !== null,
+            });
+          },
+        });
+      }
+      const ordered = extension.name === "orderedList";
+      if (!ordered && extension.name !== "bulletList") return extension;
+      return extension.extend({
+        addAttributes() {
+          return {
+            ...this.parent?.(),
+            marker: {
+              default: ordered ? "." : "-",
+              parseHTML: (element) => {
+                const marker = element.getAttribute("data-marker") ?? "";
+                return (ordered ? /^[.)]$/ : /^[-+*]$/).test(marker) ? marker : null;
+              },
+              renderHTML: ({ marker }) => ({ "data-marker": marker }),
+            },
+            ...(ordered ? { width: { default: 0, rendered: false } } : {}),
+          };
+        },
+        addInputRules() {
+          return [wrappingInputRule({
+            type: this.type,
+            find: ordered ? /^(\d{1,9})([.)])[ \t]$/ : /^([-+*])[ \t]$/,
+            getAttributes: ([, first, delimiter]) => ordered
+              ? { start: Number(first), marker: delimiter, width: first.startsWith("0") ? first.length : 0 }
+              : { marker: first },
+            joinPredicate: ([, first, delimiter], node) => ordered
+              ? node.attrs.marker === delimiter && orderedListMarker(node.attrs.start, node.childCount, node.attrs.width) === first
+              : node.attrs.marker === first,
+          })];
+        },
+      });
+    });
   },
 });
 
-const OrderedListParenRule = Extension.create({
-  name: "orderedListParenRule",
-  addInputRules() {
-    const orderedListType = this.editor.schema.nodes.orderedList;
-    if (!orderedListType) return [];
-    return [
-      wrappingInputRule({
-        find: /^(\d+)\)\s$/,
-        type: orderedListType,
-        getAttributes: (match) => ({ start: +match[1] }),
-        joinPredicate: (match, node) =>
-          node.childCount + (typeof node.attrs.start === "number" ? node.attrs.start : 1) === +match[1],
-      }),
-    ];
+const ComposerUndo = Extension.create<Record<string, never>, { previous: ComposerChangeKind | null }>({
+  name: "composerUndo",
+  addStorage: () => ({ previous: null }),
+  dispatchTransaction({ transaction, next }) {
+    this.storage.previous = groupComposerUndo(transaction, this.storage.previous);
+    next(transaction);
   },
 });
+
+function pastedCodeLanguage(clipboard: DataTransfer | null): string | undefined {
+  const metadata = clipboard?.getData("vscode-editor-data");
+  if (!metadata) return;
+  try {
+    const mode: unknown = JSON.parse(metadata)?.mode;
+    if (typeof mode === "string" && /^[^\s`]+$/.test(mode)) return mode;
+  } catch {
+    // Some clipboard providers send malformed metadata. The text is still usable.
+  }
+}
+
+function pasteComposerText(view: EditorView, text: string, literal: boolean, clipboard: DataTransfer | null): boolean {
+  const { state } = view;
+  const { selection } = state;
+  const { $from } = selection;
+  const tr = state.tr.setMeta(COMPOSER_PASTE_META, true);
+  const normalized = text.replace(/\r\n?/g, "\n");
+  if (codeBlockSelection(state)) {
+    view.dispatch(tr.insertText(normalized).scrollIntoView());
+    return true;
+  }
+  const language = literal ? undefined : pastedCodeLanguage(clipboard);
+  if (!literal && !language && clipboard?.getData("text/html") && !structuredPasteLine.test(normalized)) return false;
+
+  const nested = inComposerContainer($from);
+  let afterContainer = nested && selection.empty && normalized.includes("\n") && $from.parentOffset === $from.parent.content.size;
+  for (let depth = 1; afterContainer && depth < $from.depth; depth += 1) {
+    afterContainer = $from.indexAfter(depth) === $from.node(depth).childCount;
+  }
+  const blocks = !literal && (!nested || afterContainer);
+  const nodes = language && blocks
+    ? [state.schema.nodes.codeBlock.create({ language }, state.schema.text(normalized))]
+    : markdownToDoc(normalized, blocks, !literal).content.map((node) => state.schema.nodeFromJSON(node));
+  const fragment = Fragment.fromArray(nodes);
+  if (afterContainer) {
+    // At the end of a wrapper, pasted lines start a fresh block outside it.
+    const after = $from.after(1);
+    tr.insert(after, fragment);
+    tr.setSelection(Selection.near(tr.doc.resolve(after + fragment.size), -1));
+  } else {
+    const open = (node: typeof nodes[number]) => node.type.name === "paragraph" ? 1 : 0;
+    tr.replaceSelection(new Slice(fragment, open(nodes[0]), open(nodes[nodes.length - 1])));
+  }
+  view.dispatch(tr.scrollIntoView());
+  return true;
+}
 
 export function ConversationPrompt({
   ref,
@@ -134,6 +293,8 @@ export function ConversationPrompt({
   readOnly,
   editingDisabled,
   placeholder,
+  enterInsertsLine = true,
+  keyboardHelp,
   previewOpen: controlledPreviewOpen,
   onPreviewOpenChange,
   onCycleMode,
@@ -153,7 +314,7 @@ export function ConversationPrompt({
 }: ConversationPromptProps) {
   const composing = useRef(false);
   const leaveWithTab = useRef(false);
-  const plainPaste = useRef(false);
+  const plainPasteUntil = useRef(0);
   const lastEmittedRef = useRef<string | null>(null);
   const editorRef = useRef<Editor | null>(null);
 
@@ -165,6 +326,7 @@ export function ConversationPrompt({
   shortcutsDisabledRef.current = shortcutsDisabled;
 
   const callbacksRef = useRef({
+    enterInsertsLine,
     onValueChange,
     onCursorChange,
     onFocus,
@@ -176,6 +338,7 @@ export function ConversationPrompt({
     onCycleMode,
   });
   callbacksRef.current = {
+    enterInsertsLine,
     onValueChange,
     onCursorChange,
     onFocus,
@@ -231,41 +394,24 @@ export function ConversationPrompt({
         return {
           Backspace: ({ editor }) => {
             if (composing.current || shortcutsDisabledRef.current) return false;
-            return clearSelectedStructuredDoc(editor);
+            return clearSelectedStructuredDoc(editor) || unwrapCodeBlockAtStart(editor.view);
           },
           Delete: ({ editor }) => {
             if (composing.current || shortcutsDisabledRef.current) return false;
-            return clearSelectedStructuredDoc(editor);
-          },
-          "Shift-Enter": ({ editor }) => {
-            if (composing.current || shortcutsDisabledRef.current) return false;
-            if (editor.isActive("codeBlock")) {
-              return editor.commands.insertContent("\n");
-            }
-            if (editor.isActive("listItem")) {
-              const { $from } = editor.state.selection;
-              if ($from.parent.type.name === "paragraph" && $from.parent.content.size === 0) {
-                return editor.commands.liftListItem("listItem");
-              }
-              return editor.commands.splitListItem("listItem");
-            }
-            return editor.commands.splitBlock();
+            return clearSelectedStructuredDoc(editor) || joinComposerListBoundary(editor.view, false);
           },
           Tab: ({ editor }) => {
-            if (composing.current || shortcutsDisabledRef.current || leaveWithTab.current) {
-              return false;
-            }
+            if (composing.current || shortcutsDisabledRef.current) return false;
+            if (indentCodeBlock(editor.view, false)) return true;
             if (editor.isActive("listItem")) {
-              editor.commands.sinkListItem("listItem");
+              indentComposerList(editor);
               return true;
-            }
-            if (editor.isActive("codeBlock")) {
-              return editor.commands.insertContent("    ");
             }
             return false;
           },
           "Shift-Tab": ({ editor }) => {
             if (composing.current || shortcutsDisabledRef.current) return false;
+            if (indentCodeBlock(editor.view, true)) return true;
             if (editor.isActive("listItem")) {
               return editor.commands.liftListItem("listItem");
             }
@@ -296,16 +442,18 @@ export function ConversationPrompt({
     });
 
     return [
-      StarterKit.configure({
+      PromptStarterKit.configure({
+        codeBlock: { exitOnTripleEnter: false },
         heading: false,
         horizontalRule: false,
         link: false,
         underline: false,
         italic: false,
         trailingNode: false,
+        undoRedo: { newGroupDelay: COMPOSER_UNDO_GROUP_DELAY },
       }),
       StarItalic,
-      OrderedListParenRule,
+      ComposerUndo,
       ComposerKeymap,
     ];
   }, []);
@@ -313,6 +461,8 @@ export function ConversationPrompt({
   const editor = useEditor({
     immediatelyRender: true,
     editable: canEdit,
+    // Clipboard Markdown goes through one parser. Rich HTML still uses the schema's DOM parser.
+    enablePasteRules: false,
     extensions,
     content: markdownToDoc(value),
     editorProps: {
@@ -339,25 +489,24 @@ export function ConversationPrompt({
           callbacksRef.current.onCompositionEnd?.();
           return false;
         },
-        keydown: (_view, event) => {
-          if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "v") {
-            plainPaste.current = true;
-            window.setTimeout(() => { plainPaste.current = false; }, 750);
+        keydown: (view, event) => {
+          if (composing.current || view.composing || event.isComposing || event.keyCode === 229) {
+            if (event.key === "Enter" || event.key === "Escape") event.stopPropagation();
+            // Let the input method commit while bypassing composer and editor shortcuts.
+            return true;
           }
-          callbacksRef.current.onKeyDown?.(event);
-          if (event.key === "Escape") {
-            leaveWithTab.current = !event.defaultPrevented;
-          } else if (event.key !== "Tab") {
+          if (leaveWithTab.current && event.key === "Tab") {
             leaveWithTab.current = false;
+            return true;
           }
-          if (event.defaultPrevented) return true;
+          leaveWithTab.current = false;
           return false;
         },
-        paste: (_view, event) => {
+        paste: (view, event) => {
           callbacksRef.current.onPaste?.(event);
-          const pasteInline = plainPaste.current;
-          plainPaste.current = false;
-          if (event.defaultPrevented || !canEditRef.current || composing.current) return event.defaultPrevented;
+          const pasteInline = performance.now() < plainPasteUntil.current;
+          plainPasteUntil.current = 0;
+          if (event.defaultPrevented || !canEditRef.current || composing.current || view.composing) return event.defaultPrevented;
           const text = event.clipboardData?.getData("text/plain") ?? "";
           if (!pasteInline && callbacksRef.current.onPasteFile && text.trim() && new Blob([text]).size >= 32 * 1024) {
             const file = new File([text], "pasted-text.txt", { type: "text/plain" });
@@ -366,20 +515,44 @@ export function ConversationPrompt({
               return true;
             }
           }
-          if (!pasteInline && text.includes("\n") && structuredPasteLine.test(text)) {
-            const parsed = markdownToDoc(text);
-            if (editorRef.current?.commands.insertContent(parsed.content)) {
-              event.preventDefault();
-              return true;
-            }
-          }
-          return false;
+          if (!text || !pasteComposerText(view, text, pasteInline, event.clipboardData)) return false;
+          event.preventDefault();
+          return true;
         },
+      },
+      handleKeyDown: (view, event) => {
+        if (event.isComposing || event.keyCode === 229 || composing.current) return false;
+        const activeEditor = editorRef.current;
+        const canEditLocally = !shortcutsDisabledRef.current && activeEditor;
+        const newline = event.key === "Enter" && !event.metaKey && !event.ctrlKey && !event.altKey &&
+          (event.shiftKey || callbacksRef.current.enterInsertsLine);
+        if (newline && canEditLocally) {
+          if (editCodeBlockOnEnter(view) || convertCodeFenceOnEnter(view) || continueComposerList(activeEditor)) return true;
+          const { $from, empty } = view.state.selection;
+          if ($from.depth > 1 && $from.node(-1).type.name === "blockquote") {
+            if (empty && $from.parent.content.size === 0 && activeEditor.commands.lift("blockquote")) return true;
+            return activeEditor.commands.splitBlock();
+          }
+        }
+
+        callbacksRef.current.onKeyDown?.(event);
+        if (event.defaultPrevented) return true;
+        if (event.key === "Escape") leaveWithTab.current = true;
+        if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "v") {
+          plainPasteUntil.current = event.shiftKey ? performance.now() + 750 : 0;
+        }
+        if (!canEditLocally) return false;
+        if (newline && event.shiftKey) return activeEditor.commands.splitBlock();
+        if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) {
+          if (event.key === "Backspace") return joinComposerListBoundary(view, true);
+          if (event.key === "Delete") return joinComposerListBoundary(view, false);
+        }
+        return false;
       },
     },
     onUpdate: ({ editor: activeEditor }) => {
-      const { markdown, pmToMd } = serializeDocWithOffsets(activeEditor.state.doc as unknown as PmLikeNode);
-      const mdCursor = pmToMd(activeEditor.state.selection.from);
+      const { markdown, pmToMd } = serializeDocWithOffsets(activeEditor.state.doc);
+      const mdCursor = pmToMd(activeEditor.state.selection.head);
       lastEmittedRef.current = markdown;
       const dom = activeEditor.view.dom as HTMLElement;
       dom.setAttribute("data-markdown-value", markdown);
@@ -390,11 +563,13 @@ export function ConversationPrompt({
         !activeEditor.isActive("codeBlock") &&
         !activeEditor.isActive("blockquote");
       dom.classList.toggle("is-empty", isEmpty);
-      callbacksRef.current.onValueChange(markdown, mdCursor, dom);
+      callbacksRef.current.onValueChange(markdown, mdCursor, dom,
+        activeEditor.isActive("codeBlock") || activeEditor.isActive("code"));
     },
     onSelectionUpdate: ({ editor: activeEditor }) => {
-      const { pmToMd } = serializeDocWithOffsets(activeEditor.state.doc as unknown as PmLikeNode);
-      callbacksRef.current.onCursorChange?.(pmToMd(activeEditor.state.selection.from));
+      const { pmToMd } = serializeDocWithOffsets(activeEditor.state.doc);
+      callbacksRef.current.onCursorChange?.(pmToMd(activeEditor.state.selection.head),
+        activeEditor.isActive("codeBlock") || activeEditor.isActive("code"));
     },
   });
 
@@ -407,7 +582,7 @@ export function ConversationPrompt({
       editor.setEditable(canEdit);
     }
     if (value !== lastEmittedRef.current) {
-      const currentMarkdown = docToMarkdown(editor.state.doc as unknown as PmLikeNode);
+      const currentMarkdown = docToMarkdown(editor.state.doc);
       if (value !== currentMarkdown) {
         lastEmittedRef.current = value;
         editor.commands.setContent(markdownToDoc(value), { emitUpdate: false });
@@ -465,11 +640,18 @@ export function ConversationPrompt({
       setSelectionRange: (start: number, end: number) => {
         const activeEditor = editorRef.current;
         if (!activeEditor) return;
-        const { mdToPm } = serializeDocWithOffsets(activeEditor.state.doc as unknown as PmLikeNode);
-        const from = mdToPm(start);
-        const to = mdToPm(end);
+        const { markdown, mdToPm } = serializeDocWithOffsets(activeEditor.state.doc);
+        const source = lastEmittedRef.current ?? markdown;
+        const from = mdToPm(serializedMarkdownOffset(source, markdown, start));
+        const to = mdToPm(serializedMarkdownOffset(source, markdown, end));
         activeEditor.commands.setTextSelection({ from, to });
-        (activeEditor.view.dom as HTMLElement).focus();
+        const { view } = activeEditor;
+        view.focus();
+        // Reveal the selection without moving the conversation timeline.
+        const caret = view.coordsAtPos(view.state.selection.head);
+        const box = view.dom.getBoundingClientRect();
+        if (caret.bottom > box.bottom) view.dom.scrollTop += caret.bottom - box.bottom;
+        else if (caret.top < box.top) view.dom.scrollTop += caret.top - box.top;
       },
       getElement: () => (editorRef.current?.view.dom as HTMLElement | undefined) ?? null,
     }),
@@ -478,11 +660,13 @@ export function ConversationPrompt({
 
   return (
     <div className="conversation-prompt">
-      <EditorContent editor={editor} />
+      <PromptSettings.Provider value={{ canEdit: !shortcutsDisabled, english }}>
+        <EditorContent editor={editor} />
+      </PromptSettings.Provider>
       <span id={shortcutsId} className="conversation-prompt-shortcuts">
-        {english
-          ? "Shift+Enter inserts a new line. Tab indents lists and code. Press Escape then Tab to move focus."
-          : "Shift+Enter 换行，Tab 缩进列表与代码。先按 Esc 再按 Tab 可移动焦点。"}
+        {keyboardHelp ?? (english
+          ? "Shift+Enter inserts a new line. Enter continues lists, quotes, and code. Tab indents and Shift+Tab outdents. Press Escape then Tab to move focus."
+          : "Shift+Enter 换行。列表、引用和代码中按 Enter 继续，Tab 缩进，Shift+Tab 减少缩进。先按 Esc 再按 Tab 可移动焦点。")}
       </span>
       {value.trim() ? (
         <>

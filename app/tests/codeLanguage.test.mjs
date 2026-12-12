@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { detectCodeLanguage, splitHastIntoLines } from "../src/lib/codeLanguage.ts";
+import { composerCodeLanguage, detectCodeLanguage, splitHastIntoLines, withCodeLanguage } from "../src/lib/codeLanguage.ts";
 
 test("detectCodeLanguage resolves source extensions and special filenames", () => {
   assert.deepEqual(detectCodeLanguage("mixinfer/mixinfer_server_config.py"), {
@@ -48,4 +48,19 @@ test("splitHastIntoLines preserves token classes across multi-line comments and 
     [{ text: "import", classes: ["hljs-keyword"] }, { text: " os" }],
     [],
   ]);
+});
+
+test("composer fence language aliases use the first token and preserve an unknown identifier", () => {
+  assert.equal(composerCodeLanguage(" TS title=demo"), "typescript");
+  assert.equal(composerCodeLanguage(" yml"), "yaml");
+  assert.equal(composerCodeLanguage("TXT"), "");
+  assert.equal(composerCodeLanguage("CustomLang flags"), "CustomLang");
+  assert.equal(composerCodeLanguage("constructor"), "constructor");
+});
+
+test("changing or clearing the fence language preserves the rest of its info string", () => {
+  assert.equal(withCodeLanguage("  ts\ttitle=demo", "python"), "  python\ttitle=demo");
+  assert.equal(withCodeLanguage("  ts\ttitle=demo", ""), "  text\ttitle=demo");
+  assert.equal(withCodeLanguage("ts", ""), "");
+  assert.equal(withCodeLanguage("", "rust"), "rust");
 });

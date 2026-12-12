@@ -1,18 +1,19 @@
 use agenta_protocol::{
     AcpOptionSelection, Agent, AntigravityPermissionMode, ApprovalReviewer, CodexTurnOptions,
-    RuntimeKind, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
+    RuntimeKind, RuntimeSubscriptionQuota, SessionEvent, SessionEventKind, SessionStatus, Todo,
+    Workspace,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
 
-use crate::{acp, codex, fake, RuntimeEvent, RuntimeEvents};
+use crate::{acp, codex, fake, subscription_quotas::SubscriptionQuotas, RuntimeEvent, RuntimeEvents};
 
 /// Everything a runtime needs to start one session.
 #[derive(Debug, Clone)]
@@ -237,6 +238,7 @@ impl SendReservation {
 #[derive(Clone)]
 pub struct RuntimeManager {
     sessions: Arc<RwLock<HashMap<String, SessionHandle>>>,
+    subscription_quotas: Arc<SubscriptionQuotas>,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     codex_home_root: PathBuf,
     /// Tests inject a fixture ACP launch so process-exit paths never touch the
@@ -249,6 +251,7 @@ impl RuntimeManager {
     pub fn new(event_tx: mpsc::UnboundedSender<RuntimeEvent>, codex_home_root: PathBuf) -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            subscription_quotas: Default::default(),
             event_tx,
             codex_home_root,
             #[cfg(test)]
@@ -264,6 +267,18 @@ impl RuntimeManager {
 
     pub fn codex_home_root(&self) -> &PathBuf {
         &self.codex_home_root
+    }
+
+    pub async fn subscription_quotas(
+        &self,
+        runtime: Option<RuntimeKind>,
+        cwd: &Path,
+        codex_source_home: &Path,
+        runtime_env: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Vec<RuntimeSubscriptionQuota> {
+        self.subscription_quotas
+            .read(runtime, cwd, codex_source_home, runtime_env)
+            .await
     }
 
     pub async fn start(&self, ctx: RuntimeContext) -> Result<()> {
@@ -388,13 +403,32 @@ impl RuntimeManager {
             };
             if let Err(error) = result {
                 event_tx.reject_send();
-                let failed_before_ready = event_tx.confirm_resume(Err(format!("{error:#}")));
+                let auth_required = ctx.agent.runtime == RuntimeKind::Antigravity
+                    && acp::is_authentication_required(&error);
+                let detail = format!("{error:#}");
+                let failed_before_ready = event_tx.confirm_resume(Err(if auth_required {
+                    "Antigravity 需要登录，消息尚未发送。".into()
+                } else {
+                    detail.clone()
+                }));
                 if restart_only && failed_before_ready {
                     // The daemon records the failed restart phase without opening input.
                     return;
                 }
                 let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
-                event.text = Some(format!("运行时出错：{error:#}"));
+                event.text = Some(if auth_required {
+                    "Antigravity 需要登录。".into()
+                } else {
+                    format!("运行时出错：{detail}")
+                });
+                if failed_before_ready {
+                    event.data = Some(serde_json::json!({
+                        "phase": "before_send",
+                        "reason": if auth_required { "authentication_required" } else { "runtime_error" },
+                    }));
+                } else if auth_required {
+                    event.data = Some(serde_json::json!({"reason": "authentication_required"}));
+                }
                 event_tx.send(event);
                 if !failed_before_ready {
                     let mut status =
@@ -1071,8 +1105,8 @@ pub fn agent_tools_hint(is_lead: bool) -> String {
     let mut hint = String::from(
         "Agenta 工具（MCP，服务名 agenta）：\n\
          - get_todo_context：每次接手或续跑时，读取当前 Todo 的最新目标、完成标准和状态，用户编辑后以工具返回的新值为准。\n\
-         - ask_user：后台/定时/无人值守会话（或无原生提问工具的运行时）需要用户决定时，把明确问题持久保存到「需要我」；用户作答后答案回到原会话。前台在线互动且运行时支持原生提问工具（如 Codex 的 request_user_input）时，优先用原生提问原地等回答，不要随意结束当前回合。\n\
-         - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前 Todo 安排一次自动跟进；到点会唤醒这段对话。同一 Todo 只保留一个跟进，再次调用会替换。\n\
+         - ask_user：把问题持久保存到「需要我」。后台或还有独立工作可做时用 mode=continue（默认），继续做不依赖答复的工作。前台在线且支持原生提问（如 Codex 的 request_user_input）时，用原生工具在当前回合等回答。没有原生工具且下一步依赖答复时，用 mode=await；收到答复后直接继续，若收到保存回执，Agenta 会将后续答复送回原会话。等待时把依赖用户决定的部分留待答复后执行。\n\
+         - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前会话安排一次自动跟进；到点会唤醒这段对话。再次调用会替换该会话的待执行跟进。收到包含时间的成功回执后才能告诉用户已安排。调用失败时向用户说明原因。\n\
          - cancel_followup：不再需要跟进时取消。\n\
          - recall：只读检索用户记下的记忆（本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用；记忆由用户手动维护，阶段进展请用 report_progress。\n\
          - report_progress：达成阶段结果或遇到阻塞时，更新当前 Todo 的进度百分比和简短说明，供用户在列表和详情查看。\n\
@@ -1868,25 +1902,32 @@ done
         let (tx, mut rx) = mpsc::unbounded_channel();
         let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch);
         let mut ctx = acp_context("session-wake-auth-fail", None);
+        ctx.agent.runtime = RuntimeKind::Antigravity;
         ctx.resume_session_id = Some("native-1".into());
         manager.start_with_resume(ctx, false).await.unwrap();
         let reservation = manager.reserve_send("session-wake-auth-fail").await.unwrap();
 
         let err = reservation.wait_ready().await.unwrap_err();
-        assert!(format!("{err:#}").contains("Authentication required"), "{err:#}");
+        assert_eq!(err.to_string(), "Antigravity 需要登录，消息尚未发送。");
 
-        let mut saw_error = false;
+        let mut errors = 0;
         while let Ok(delivery) = rx.try_recv() {
             delivery.applied();
             let event = delivery.event;
+            assert_ne!(event.kind, SessionEventKind::UserMessage);
+            assert_ne!(event.kind, SessionEventKind::TurnStarted);
             if event.kind == SessionEventKind::Status {
                 assert_ne!(event.status.as_deref(), Some("failed"));
             }
             if event.kind == SessionEventKind::Error {
-                saw_error = true;
+                errors += 1;
+                assert_eq!(
+                    event.data,
+                    Some(serde_json::json!({"phase": "before_send", "reason": "authentication_required"})),
+                );
             }
         }
-        assert!(saw_error);
+        assert_eq!(errors, 1);
         let _ = manager.stop("session-wake-auth-fail").await;
     }
 }

@@ -1,9 +1,12 @@
 import { HelpCircleIcon } from "lucide-react";
 import { useId, useRef, useState } from "react";
-import type { PendingAction } from "../protocol";
-import { useConversationDraft } from "../lib/conversation-drafts";
+import type { PendingAction, SessionEvent } from "../protocol";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { useConversationWorkspace } from "./ConversationArtifacts";
+import { Markdown } from "./Markdown";
+import { QuestionAnswer } from "./QuestionAnswer";
+import { isBlockingQuestion } from "./conversation-composer-state";
 import { ComposerBanner } from "./chat/ComposerBanner";
 import { Button } from "./t3-ui/button";
 import "./conversation-interaction.css";
@@ -46,45 +49,52 @@ function readQuestionRequest(data: unknown) {
 
 type QuestionRequest = NonNullable<ReturnType<typeof readQuestionRequest>>;
 type Choice = { option: number } | { custom: string };
+type QuestionAction = "answer" | "cancel";
 type Actions = {
   onAnswer: (requestId: string, answers: Record<string, string[]>) => Promise<unknown>;
   onCancel: () => Promise<unknown>;
-  disabled?: boolean;
+  disabledReason?: string;
 };
 
-export function ConversationInteraction({ data, ...actions }: Actions & { data: unknown }) {
-  const request = readQuestionRequest(data);
-  return request ? <QuestionForm key={request.requestId} request={request} {...actions} /> : null;
+export function ConversationInteraction({ event, ...actions }: Actions & { event: SessionEvent }) {
+  const request = readQuestionRequest(event.data);
+  return request ? <QuestionForm key={request.requestId} request={request} blocking={isBlockingQuestion(event)} {...actions} /> : null;
 }
 
 function QuestionForm({
   request,
+  blocking,
   onAnswer,
   onCancel,
-  disabled,
-}: Actions & { request: QuestionRequest }) {
+  disabledReason,
+}: Actions & { request: QuestionRequest; blocking: boolean }) {
+  const { openFile } = useConversationWorkspace();
   const radioId = useId();
   const lock = useRef(false);
   const [choices, setChoices] = useState<ReadonlyMap<string, Choice>>(new Map());
-  const [busy, setBusy] = useState(false);
-  const [finished, setFinished] = useState<"answer" | "cancel">();
-  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState<QuestionAction>();
+  const [finished, setFinished] = useState<QuestionAction>();
+  const [failed, setFailed] = useState<QuestionAction>();
   const values = request.questions.map((question) => {
     const choice = choices.get(question.id);
     return choice && ("custom" in choice ? choice.custom : question.options[choice.option]?.label);
   });
   const complete = values.every((value) => value?.trim());
-  const locked = disabled || busy || Boolean(finished);
+  const locked = Boolean(disabledReason || submitting || finished);
+  const status = finished === "cancel" || submitting === "cancel" ? "正在停止…"
+    : finished === "answer" ? "答案已提交"
+    : submitting === "answer" ? "正在提交答复…"
+    : disabledReason || (blocking ? "等待你的回答" : "你可以在回合运行时回答");
 
   function select(questionId: string, choice: Choice) {
     setChoices((previous) => new Map(previous).set(questionId, choice));
   }
 
-  async function act(action: "answer" | "cancel") {
+  async function act(action: QuestionAction) {
     if (locked || lock.current || (action === "answer" && !complete)) return;
     lock.current = true;
-    setBusy(true);
-    setError("");
+    setSubmitting(action);
+    setFailed(undefined);
     try {
       if (action === "answer") {
         const answers = Object.fromEntries(
@@ -97,55 +107,66 @@ function QuestionForm({
       setFinished(action);
       setChoices(new Map());
     } catch {
-      setError(t(action === "answer" ? "无法提交回答" : "无法停止当前回合"));
+      setFailed(action);
     } finally {
       lock.current = false;
-      setBusy(false);
+      setSubmitting(undefined);
     }
   }
 
   return (
     <ComposerBanner.Attachment>
       <ComposerBanner.Root variant="info" density="spacious">
-        <section className="conversation-interaction" aria-label={t("回答问题")} aria-busy={busy}>
-          {request.questions.map((question, index) => {
-            const name = `${radioId}-${index}`;
-            const choice = choices.get(question.id);
-            const custom = choice && "custom" in choice ? choice.custom : undefined;
-            return (
-              <fieldset key={question.id} disabled={locked} className="space-y-1.5 border-0 p-0">
-                <legend className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-                  <HelpCircleIcon className="size-3.5 text-info-foreground" aria-hidden="true" />
-                  <span>{question.header || question.prompt}</span>
-                </legend>
-                {question.header && question.prompt !== question.header ? (
-                  <p className="text-xs text-muted-foreground">{question.prompt}</p>
-                ) : null}
-                <div className="space-y-1">
-                  {question.options.map((option, optionIndex) => (
-                    <label
-                      className="conversation-interaction-option flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2.5 py-1.5 hover:bg-accent"
-                      key={optionIndex}
-                    >
-                      <input
-                        type="radio"
-                        name={name}
-                        checked={!!choice && "option" in choice && choice.option === optionIndex}
-                        onChange={() => select(question.id, { option: optionIndex })}
-                      />
-                      <span className="text-xs text-foreground">
-                        {option.label}
-                        {option.description ? (
-                          <small className="block text-muted-foreground">{option.description}</small>
+        <form className="conversation-interaction" aria-label={t("回答问题")} onSubmit={(event) => {
+          event.preventDefault();
+          void act("answer");
+        }}>
+          <div className="conversation-interaction-body" aria-busy={Boolean(submitting)}>
+            {request.questions.map((question, index) => {
+              const name = `${radioId}-${index}`;
+              const promptId = `${name}-prompt`;
+              const header = question.header.trim();
+              const showHeader = header !== "" && header !== question.prompt.trim();
+              const choice = choices.get(question.id);
+              const custom = choice && "custom" in choice ? choice.custom : undefined;
+              return (
+                <fieldset key={question.id} className="space-y-1.5"
+                  aria-labelledby={showHeader ? undefined : promptId} aria-describedby={showHeader ? promptId : undefined}>
+                  {showHeader ? <legend className="text-sm text-foreground" dir="auto">{header}</legend> : null}
+                  <div id={promptId} className="question-markdown text-foreground" dir="auto">
+                    <Markdown text={question.prompt} onOpenFile={openFile} />
+                  </div>
+                  {question.options.map((option, optionIndex) => {
+                    const description = option.description.trim();
+                    const descriptionId = description && description !== option.label.trim()
+                      ? `${name}-${optionIndex}-description` : undefined;
+                    return (
+                      <div key={optionIndex}>
+                        <label className="conversation-interaction-option flex items-start gap-2 rounded-lg px-2.5 py-1.5 hover:bg-accent">
+                          <input
+                            type="radio"
+                            name={name}
+                            aria-describedby={descriptionId}
+                            disabled={locked}
+                            checked={!!choice && "option" in choice && choice.option === optionIndex}
+                            onChange={() => select(question.id, { option: optionIndex })}
+                          />
+                          <span className="text-xs text-foreground">{option.label}</span>
+                        </label>
+                        {descriptionId ? (
+                          <div id={descriptionId} className="question-markdown conversation-option-description text-muted-foreground" dir="auto">
+                            <Markdown text={option.description} onOpenFile={openFile} />
+                          </div>
                         ) : null}
-                      </span>
-                    </label>
-                  ))}
+                      </div>
+                    );
+                  })}
                   {question.allowCustom && question.options.length > 0 ? (
-                    <label className="conversation-interaction-option flex cursor-pointer items-center gap-2 rounded-lg border border-transparent px-2.5 py-1.5 hover:bg-accent">
+                    <label className="conversation-interaction-option flex items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-accent">
                       <input
                         type="radio"
                         name={name}
+                        disabled={locked}
                         checked={custom !== undefined}
                         onChange={() => select(question.id, { custom: "" })}
                       />
@@ -157,47 +178,44 @@ function QuestionForm({
                       className="conversation-interaction-custom mt-1 h-8 w-full rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
                       type={question.secret ? "password" : "text"}
                       aria-label={t("自定义答案")}
+                      aria-describedby={promptId}
                       autoComplete="off"
                       autoFocus={custom !== undefined}
+                      readOnly={locked}
                       value={custom ?? ""}
                       onChange={(event) => select(question.id, { custom: event.currentTarget.value })}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          void act("answer");
-                        }
+                        if (event.key !== "Enter") return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (!event.nativeEvent.isComposing) void act("answer");
                       }}
                     />
                   ) : null}
-                </div>
-              </fieldset>
-            );
-          })}
-          <div className="conversation-interaction-actions mt-2.5 flex flex-wrap items-center justify-end gap-2">
-            {error ? (
-              <p className="me-auto text-xs text-error-foreground" role="alert">
-                {error}
-              </p>
-            ) : null}
-            {finished ? (
-              <p className="me-auto text-xs text-muted-foreground" role="status">
-                {t(finished === "cancel" ? "正在停止…" : "答案已提交")}
-              </p>
-            ) : null}
+                </fieldset>
+              );
+            })}
+          </div>
+          {failed ? (
+            <p className="conversation-question-error" role="alert">
+              {t(failed === "answer" ? "无法提交回答" : "无法停止当前回合")}
+            </p>
+          ) : null}
+          <div className="conversation-interaction-actions">
+            <p className="conversation-question-status" role="status">{t(status)}</p>
             <Button size="sm" variant="outline" disabled={locked} onClick={() => void act("cancel")}>
               {t("停止当前回合")}
             </Button>
             <Button
               size="sm"
               variant="default"
+              type="submit"
               disabled={locked || !complete}
-              onClick={() => void act("answer")}
             >
-              {t("提交答案")}
+              {t(failed === "answer" ? "重试提交" : "提交答案")}
             </Button>
           </div>
-        </section>
+        </form>
       </ComposerBanner.Root>
     </ComposerBanner.Attachment>
   );
@@ -212,6 +230,7 @@ export function PendingQuestionBanner({
   disabled?: boolean;
   onAnswer: (action: PendingAction, answer: string) => Promise<boolean>;
 }) {
+  const { openFile } = useConversationWorkspace();
   if (!questions.length) return null;
   return (
     <ComposerBanner.Attachment>
@@ -222,6 +241,7 @@ export function PendingQuestionBanner({
               key={action.id}
               action={action}
               disabled={disabled}
+              onOpenFile={openFile}
               onAnswer={onAnswer}
             />
           ))}
@@ -234,90 +254,30 @@ export function PendingQuestionBanner({
 function PendingQuestionItem({
   action,
   disabled,
+  onOpenFile,
   onAnswer,
 }: {
   action: PendingAction;
   disabled?: boolean;
+  onOpenFile?: (path: string) => void;
   onAnswer: (action: PendingAction, answer: string) => Promise<boolean>;
 }) {
-  const { draft, setDraft, clearDraft, ready, error: draftError } = useConversationDraft(
-    `todo-answer:${action.id}`,
-  );
-  const lock = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const trimmed = draft.text.trim();
-  const locked = Boolean(disabled) || busy || !ready;
-
-  async function submit() {
-    if (locked || lock.current || !trimmed) return;
-    lock.current = true;
-    setBusy(true);
-    setError("");
-    try {
-      const ok = await onAnswer(action, trimmed);
-      if (ok) {
-        clearDraft(draft);
-      } else {
-        setError(t("无法提交回答"));
-      }
-    } catch (caught) {
-      setError(caught instanceof Error ? t(caught.message) : t("无法提交回答"));
-    } finally {
-      lock.current = false;
-      setBusy(false);
-    }
-  }
+  const promptId = useId();
 
   return (
     <div className="pending-question-item space-y-2" data-action-id={action.id}>
-      <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+      <div className="flex flex-wrap items-center gap-1.5 text-sm font-medium text-foreground">
         <HelpCircleIcon className="size-3.5 shrink-0 text-info-foreground" aria-hidden="true" />
         <span>{t("Agent 提问")}</span>
         <span className="ms-auto text-[11px] font-normal text-muted-foreground">
           {dateTime(action.createdAt)}
         </span>
       </div>
-      <p className="pending-question-text text-xs leading-relaxed text-foreground whitespace-pre-wrap">
-        {action.detail}
-      </p>
-      <textarea
-        className="pending-question-input w-full rounded-lg border border-input bg-background px-2.5 py-2 text-xs text-foreground outline-none focus:border-ring"
-        aria-label={t("你的答复")}
-        placeholder={t("输入答复…（⌘↵ 提交）")}
-        rows={2}
-        maxLength={4000}
-        disabled={locked}
-        value={draft.text}
-        onChange={(event) => setDraft({ text: event.currentTarget.value })}
-        onKeyDown={(event) => {
-          if (
-            event.key === "Enter" &&
-            (event.metaKey || event.ctrlKey) &&
-            !event.nativeEvent.isComposing &&
-            trimmed
-          ) {
-            event.preventDefault();
-            event.stopPropagation();
-            void submit();
-          }
-        }}
-      />
-      <div className="conversation-interaction-actions flex flex-wrap items-center justify-end gap-2">
-        {error || draftError ? (
-          <p className="me-auto text-xs text-error-foreground" role="alert">
-            {error || draftError?.message}
-          </p>
-        ) : null}
-        <Button
-          size="sm"
-          variant="default"
-          disabled={locked || !trimmed}
-          onClick={() => void submit()}
-        >
-          {t(busy ? "处理中…" : "回答并继续")}
-        </Button>
+      <div id={promptId} className="question-markdown text-foreground" dir="auto">
+        <Markdown text={action.detail} onOpenFile={onOpenFile} />
       </div>
+      <QuestionAnswer id={action.id} promptId={promptId} disabled={disabled} waitUntil={action.questionWaitUntil}
+        onAnswer={(answer) => onAnswer(action, answer)} />
     </div>
   );
 }

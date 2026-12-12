@@ -1,0 +1,274 @@
+const assert = require("node:assert/strict");
+const { mkdtempSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join, resolve } = require("node:path");
+const { setTimeout: delay } = require("node:timers/promises");
+const { app, BrowserWindow } = require("electron");
+
+const profile = mkdtempSync(join(tmpdir(), "agenta-rendered-markdown-"));
+app.setPath("userData", profile);
+
+const lines = (...source) => source.join("\n");
+
+async function run() {
+  app.dock?.hide();
+  const { build } = await import("vite");
+  const outDir = join(profile, "renderer");
+  await build({
+    root: resolve(__dirname, ".."), logLevel: "error", build: { outDir },
+    plugins: [{
+      name: "rendered-markdown-fixture",
+      transformIndexHtml: {
+        order: "pre",
+        handler: (html) => html.replace("/src/main.tsx", "/tests/renderedMarkdown.fixture.tsx"),
+      },
+    }],
+  });
+  const win = new BrowserWindow({ show: false, width: 580, height: 460,
+    webPreferences: { backgroundThrottling: false } });
+  const errors = [];
+  const requests = [];
+  win.webContents.on("console-message", ({ level, message }) => {
+    if (level === "error") errors.push(message);
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.session.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*"] }, ({ url }, reply) => {
+    requests.push(url);
+    reply({ cancel: true });
+  });
+
+  const page = async (fn, ...args) => {
+    const result = await win.webContents.executeJavaScript(`(async () => {
+      try { return { value: await (${fn})(...${JSON.stringify(args)}) }; }
+      catch (error) { return { error: error.stack }; }
+    })()`);
+    if (result.error) assert.fail(result.error);
+    return result.value;
+  };
+  const until = async (fn, ...args) => {
+    for (let tries = 0; tries < 100; tries++) {
+      if (await page(fn, ...args)) return;
+      await delay(15);
+    }
+    assert.fail(`Expected ${fn} ${JSON.stringify(args)}\n${errors.join("\n")}`);
+  };
+  const render = (source, options = {}) => page((text, value) => window.markdownFixture.render(text, value), source, options);
+  const click = (selector, label) => page((selector, label) => {
+    const target = [...document.querySelectorAll(selector)].find((node) => label == null ||
+      node.textContent === label || node.getAttribute("aria-label") === label);
+    if (!target) throw new Error(`Missing ${selector} ${label}`);
+    target.click();
+  }, selector, label);
+  const text = (selector) => page((sel) => document.querySelector(sel)?.textContent, selector);
+  const find = (query) => page((q) => window.markdownFixture.find(q), query);
+  const check = async (name, verify) => {
+    await verify();
+    console.log(`PASS ${name}`);
+  };
+
+  try {
+    await win.loadFile(join(outDir, "index.html"), { hash: "/conversation/fixture" });
+    await until(() => !!window.markdownFixture);
+
+    await check("fragments target the right Unicode or duplicate heading in the current message", async () => {
+      const source = lines("# 概要", "", "# 概要", "", "[Jump](#%E6%A6%82%E8%A6%81-1) · [Missing](#missing)");
+      await render(source, { second: source });
+      const ids = await page(() => [...document.querySelectorAll("article h1")].map((node) => node.id));
+      assert.equal(new Set(ids).size, 4);
+      assert.match(ids[1], /概要-1$/);
+      await click("#second a", "Jump");
+      assert.equal(await page(() => document.activeElement.id), ids[3]);
+      assert.equal(await page(() => location.hash), "#/conversation/fixture");
+      assert.deepEqual(await page(() => Array.from(document.querySelectorAll("#first a"), (a) => a.textContent)), ["Jump"]);
+    });
+
+    await check("footnotes have paragraphs, document references and repeatable local backlinks", async () => {
+      const source = lines(
+        "First[^B], repeated[^b], then second[^a].", "",
+        "[^a]: Later footnote.", "[^b]: Read [the guide][doc].", "", "    Another **paragraph**.", "",
+        "[doc]: docs/guide.md",
+      );
+      await render(source, { second: source });
+      assert.deepEqual(await page(() => [...document.querySelectorAll("#first sup")].map((el) => el.textContent)), ["1", "1", "2"]);
+      assert.equal(await text("#first .md-footnotes li:first-child p + p"), "Another paragraph.");
+      assert.equal(await text("#first .md-footnotes strong"), "paragraph");
+      await click("#first .md-footnotes .conversation-file-link", "the guide");
+      assert.equal(await page(() => window.markdownFixture.opened.at(-1)), "docs/guide.md");
+      const noteId = await page(() => document.querySelector("#first .md-footnotes li").id);
+      await page(() => document.querySelectorAll("#first .md-note-ref a")[1].click());
+      assert.equal(await page(() => document.activeElement.id), noteId);
+      await click("#first .md-footnotes a", "Back to reference 2");
+      assert.equal(await page(() => document.activeElement.id), `${noteId}-ref-2`);
+      assert.equal(await page(() => location.hash), "#/conversation/fixture");
+    });
+
+    await check("semantic markup keeps search within paragraphs, lists and cells and excludes chrome", async () => {
+      await render(lines(
+        "> [!CAUTION]", "> Be **very careful**.", "", "> [!OTHER]", "> Keep the marker.", "",
+        "- [x] finished task", "- [ ] pending task", "", "Read **the result**.", "",
+        "| Cell one | Cell two |", "| :--- | ---: |", "| a \\| b | `c\\|d` |", "",
+        "```ts", "const phrase = 'result';", "```",
+      ));
+      await until(() => !!document.querySelector("#first code .hljs-keyword"));
+      assert.equal(await text("[role='note'] p"), "Be very careful.");
+      assert.equal(await text("blockquote p"), "[!OTHER]");
+      assert.deepEqual(await find("the result"), ["the result"]);
+      assert.deepEqual(await find("const phrase"), ["const phrase"]);
+      assert.deepEqual(await find("cell one cell two"), []);
+      for (const chrome of ["Caution", "Markdown", "Copy", "ts"]) assert.deepEqual(await find(chrome), []);
+      assert.deepEqual(await page(() => Array.from(document.querySelectorAll(".md-task"),
+        (input) => [input.checked, input.disabled, getComputedStyle(input.closest("li")).listStyleType])),
+      [[true, true, "none"], [false, true, "none"]]);
+      assert.equal(await page(() => document.querySelector("th").scope), "col");
+      await click("button", "Copy table as Markdown");
+      await until(() => window.markdownFixture.clipboard.at(-1)?.startsWith("| Cell one"));
+      assert.equal(await page(() => window.markdownFixture.clipboard.at(-1)),
+        lines("| Cell one | Cell two |", "| :--- | ---: |", "| a \\| b | `c\\|d` |"));
+    });
+
+    await check("code titles, exact copy, wrap and text direction work inside the question form", async () => {
+      const code = lines("\tconst source = " + JSON.stringify("x".repeat(175)) + ";  ", "", "  ");
+      await render(lines("`LTR_code` جملة عربية", "", "```ts\tfile=\"src/my file.ts\"",
+        code, "```", "", "~~~gitignore", "# ignore this", "~~~"));
+      const pre = "#first .md-code:first-of-type pre";
+      await until(() => !!document.querySelectorAll("#first .md-code pre code")[1]?.querySelector(".hljs-comment"));
+      const block = "#first .md-code[data-language='ts']";
+      assert.equal(await text(`${block} pre code`), code);
+      assert.equal(await page(() => getComputedStyle(document.querySelector("#first p")).direction), "rtl");
+      assert.equal(await page(() => getComputedStyle(document.querySelector("#first p code")).direction), "ltr");
+      assert.equal(await page((s) => getComputedStyle(document.querySelector(s)).unicodeBidi, `${block} pre code`), "plaintext");
+      await click(`${block} .conversation-file-link`, "src/my file.ts");
+      assert.equal(await page(() => window.markdownFixture.opened.at(-1)), "src/my file.ts");
+      await click(`${block} button`, "Copy code");
+      await until(() => document.querySelector("[role=status]")?.textContent === "Copied");
+      assert.equal(await page(() => window.markdownFixture.clipboard.at(-1)), code);
+      assert.equal(await page((s) => document.querySelector(s).scrollWidth > document.querySelector(s).clientWidth, pre), true);
+      await click(`${block} button`, "Wrap lines");
+      assert.equal(await page((s) => getComputedStyle(document.querySelector(s)).whiteSpace, `${block} pre code`), "pre-wrap");
+      assert.equal(await page((s) => document.querySelector(s).scrollWidth === document.querySelector(s).clientWidth, pre), true);
+      assert.equal(await page(() => window.markdownFixture.submissions()), 0);
+    });
+
+    await check("blocked clipboard fallback preserves selection and reports both outcomes", async () => {
+      await render(lines("Copy this selection.", "", "```text", "  exact  ", "```"));
+      await page(() => {
+        window.savedClipboard = navigator.clipboard;
+        window.savedExecCommand = document.execCommand;
+        Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+        document.execCommand = (command) => {
+          const active = document.activeElement;
+          const event = new ClipboardEvent("copy", { clipboardData: new DataTransfer() });
+          active.dispatchEvent(event);
+          window.markdownFixture.clipboard.push(event.clipboardData.getData("text/plain"));
+          return command === "copy" && active.classList.contains("md-clipboard-fallback");
+        };
+        const button = document.querySelector("button[aria-label='Copy code']");
+        button.focus();
+        getSelection().setBaseAndExtent(document.querySelector("#first p").firstChild, 5,
+          document.querySelector("#first p").firstChild, 9);
+      });
+      try {
+        await click("button", "Copy code");
+        await until(() => document.querySelector("[role=status]")?.textContent === "Copied");
+        assert.equal(await page(() => window.markdownFixture.clipboard.at(-1)), "  exact  ");
+        assert.equal(await page(() => getSelection().toString()), "this");
+        assert.equal(await page(() => document.activeElement.getAttribute("aria-label")), "Copy code");
+        await page(() => { document.execCommand = () => false; });
+        await click("button", "Copy code");
+        await until(() => document.querySelector("[role=status]")?.textContent === "Couldn’t copy");
+      } finally {
+        await page(() => {
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: window.savedClipboard });
+          document.execCommand = window.savedExecCommand;
+        });
+      }
+    });
+
+    await check("streamed code waits for a valid closer and keeps the existing frame", async () => {
+      const open = lines("Prior paragraph.", "", "````ts", "const amount = 5;", "```", "~~~");
+      await render(open, { streaming: true });
+      assert.equal(await text("[data-code-streaming] pre code"), lines("const amount = 5;", "```", "~~~"));
+      assert.equal(await page(() => !!document.querySelector("[data-code-streaming] .hljs-keyword")), false);
+      await page(() => { window.previousCodeFrame = document.querySelector(".md-code"); });
+      await render(`${open}\n` + "````", { streaming: true });
+      await until(() => !!document.querySelector(".md-code .hljs-keyword"));
+      assert.equal(await page(() => document.querySelector(".md-code") === window.previousCodeFrame), true);
+      assert.equal(await page(() => !!document.querySelector("[data-code-streaming]")), false);
+      for (const closed of [
+        "> ~~~ts\r\n> const x = 1;\r\n> ~~~\r",
+        "- ```ts\n  const x = 1;\n  ```",
+        "  ```ts\n  const x = 1;\n  ```",
+      ]) {
+        await render(closed, { streaming: true });
+        assert.equal(await page(() => !!document.querySelector("[data-code-streaming]")), false, closed);
+      }
+    });
+
+    await check("late reference definitions resolve across fences and blank lines without stale links", async () => {
+      const source = lines("See [the result][reference][^note].", "", "1. ~~~ts", "   const x = 1;", "   ~~~", "");
+      await render(source, { streaming: true });
+      assert.equal(await page(() => document.querySelectorAll("#first .md a, #first .conversation-file-link").length), 0);
+      await page(() => { window.priorParagraph = document.querySelector("#first .md > p"); });
+      await render(`${source}\n> [reference]: docs/result.md#L9\n\n[^note]: A late note.`, { streaming: true });
+      assert.equal(await page(() => document.querySelector("#first .md > p") === window.priorParagraph), true);
+      await click(".conversation-file-link", "the result");
+      assert.equal(await page(() => window.markdownFixture.opened.at(-1)), "docs/result.md:9");
+      assert.equal(await text(".md-footnotes p"), "A late note.");
+      const partial = "Literal fallback `src/main.ts:";
+      await render(partial, { streaming: true });
+      assert.equal(await text("#first p"), "Literal fallback ");
+      await render(partial);
+      assert.equal(await text("#first p"), partial);
+      await render("See /tmp/report.rs:1", { streaming: true });
+      assert.equal(await page(() => !!document.querySelector(".conversation-file-link")), false);
+      await render("See /tmp/report.rs:12, done.", { streaming: true });
+      await click(".conversation-file-link", "/tmp/report.rs:12");
+      assert.equal(await page(() => window.markdownFixture.opened.at(-1)), "/tmp/report.rs:12");
+    });
+
+    await check("links and images route to the file callback only when appropriate", async () => {
+      const source = lines(
+        "`Makefile:7-9` · [Local](file://localhost/tmp/notes%20here.md?x=1#L2C3) · ![Plot](sandbox:/mnt/data/one%23two.png)",
+        "", "A (/tmp/a(b).rs:12), /workspaces/app/[id].tsx。然后 /api/v1/status.json",
+        "", "[`src/inside.ts` ![icon](local.png)](https://example.org/guide) ![Remote](https://example.org/pixel.png)",
+        "", "[Bad](javascript:alert%281%29) [Bad share](file://remote/file.md) [No host](//other.test/a.ts)",
+        "", "<img src='https://example.org/raw.png' onerror='window.unsafe=true'>",
+      );
+      await render(source);
+      const selectors = ".conversation-file-link";
+      await click(selectors, "Makefile:7-9");
+      await click(selectors, "Local");
+      await click(selectors, "Plot");
+      await click(selectors, "/tmp/a(b).rs:12");
+      await click(selectors, "/workspaces/app/[id].tsx");
+      assert.deepEqual(await page(() => window.markdownFixture.opened.slice(-5)), [
+        "Makefile:7", "file:///tmp/notes%20here.md:2:3", "/mnt/data/one#two.png",
+        "/tmp/a(b).rs:12", "/workspaces/app/[id].tsx",
+      ]);
+      assert.deepEqual(await page(() => {
+        const link = document.querySelector("#first a[href='https://example.org/guide']");
+        return [link.target, link.rel, link.querySelectorAll("button").length];
+      }), ["_blank", "noreferrer noopener", 0]);
+      assert.equal(await page(() => [...document.querySelectorAll("#first a")]
+        .some((link) => ["Bad", "Bad share", "No host"].includes(link.textContent))), false);
+      assert.equal(await page(() => document.querySelectorAll("#first img").length), 0);
+      assert.equal(await page(() => window.unsafe), undefined);
+      await render(source, { plain: true });
+      assert.equal(await page(() => document.querySelectorAll(".conversation-file-link").length), 0);
+      assert.match(await text("#first p"), /Plot/);
+      assert.deepEqual(requests, []);
+    });
+    assert.deepEqual(errors, []);
+  } finally {
+    win.destroy();
+  }
+}
+
+app.whenReady().then(run).then(() => {
+  rmSync(profile, { recursive: true, force: true });
+  app.exit(0);
+}).catch((error) => {
+  console.error(error);
+  rmSync(profile, { recursive: true, force: true });
+  app.exit(1);
+});

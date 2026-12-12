@@ -23,10 +23,17 @@ use tokio::sync::{mpsc, oneshot};
 
 mod interaction;
 pub use interaction::permission_preset_allowed;
+pub(crate) use interaction::rate_limit_buckets;
 use interaction::{
-    context_usage, permission_modes, permission_presets, permission_profile, rate_limit_bucket,
-    runtime_limit, UserInputRequest, DEFAULT_PERMISSION_MODE, PERMISSION_MODES,
+    context_usage, permission_modes, permission_presets, permission_profile, runtime_limit,
+    UserInputRequest, DEFAULT_PERMISSION_MODE, PERMISSION_MODES,
 };
+
+pub(crate) const ACCOUNT_RATE_LIMITS_READ: &str = "account/rateLimits/read";
+pub const MCP_QUESTION_WAIT: Duration = Duration::from_secs(120);
+// Codex defaults to a 60-second MCP tool timeout. Leave time for the bridge
+// to save the question and return its result on either side of the wait.
+const AGENTA_MCP_TOOL_TIMEOUT_SECS: u64 = MCP_QUESTION_WAIT.as_secs() + 30;
 
 pub fn parse_permission_preset(mode: &str) -> Option<CodexPermissionPreset> {
     serde_json::from_value(json!(mode)).ok()
@@ -45,6 +52,28 @@ fn simple_event(
     let mut event = SessionEvent::new(session_id, 0, kind);
     event.text = Some(text.into());
     emit(tx, event);
+}
+
+fn is_resume_model_mismatch_warning(message: &str) -> bool {
+    let Some((recorded_model, rest)) = message
+        .strip_prefix("This session was recorded with model `")
+        .and_then(|rest| rest.split_once('`'))
+    else {
+        return false;
+    };
+    let Some((resuming_model, recommendation)) = rest
+        .strip_prefix(" but is resuming with `")
+        .and_then(|rest| rest.split_once('`'))
+    else {
+        return false;
+    };
+    !recorded_model.is_empty()
+        && !resuming_model.is_empty()
+        && recorded_model != resuming_model
+        && recommendation
+            .strip_prefix(". Consider switching back to `")
+            .and_then(|rest| rest.strip_prefix(recorded_model))
+            == Some("` as it may affect Codex performance.")
 }
 
 struct PendingApproval {
@@ -323,19 +352,7 @@ impl CodexClient {
         data: &Value,
         initial_read: bool,
     ) {
-        let mut buckets: Vec<_> = data
-            .get("rateLimitsByLimitId")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter_map(|(id, value)| rate_limit_bucket(value, Some(id)))
-            .collect();
-        if buckets.is_empty() {
-            buckets.extend(
-                data.get("rateLimits")
-                    .and_then(|value| rate_limit_bucket(value, None)),
-            );
-        }
+        let buckets = rate_limit_buckets(data);
         if !buckets.is_empty() {
             for bucket in buckets {
                 let id = bucket
@@ -967,7 +984,10 @@ impl CodexClient {
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("警告");
-                simple_event(tx, session_id, SessionEventKind::Notice, text);
+                // Agenta records model handoffs as session events.
+                if !is_resume_model_mismatch_warning(text) {
+                    simple_event(tx, session_id, SessionEventKind::Notice, text);
+                }
             }
             // Thread activity includes wait states and can precede turn/started.
             // Turn and approval events own the session status.
@@ -2203,7 +2223,7 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
     .collect::<Vec<_>>()
     .join(", ");
     format!(
-        "mcp_servers.agenta={{ command = {command}, args = [], env = {{ {env} }}, tools = {{ {tools} }} }}"
+        "mcp_servers.agenta={{ command = {command}, args = [], tool_timeout_sec = {AGENTA_MCP_TOOL_TIMEOUT_SECS}, env = {{ {env} }}, tools = {{ {tools} }} }}"
     )
 }
 
@@ -2531,7 +2551,7 @@ pub async fn run(
         .await
         .ok();
     client.rate_limit_read = client
-        .send("account/rateLimits/read", Value::Null)
+        .send(ACCOUNT_RATE_LIMITS_READ, Value::Null)
         .await
         .ok();
     if resumed {
@@ -2784,6 +2804,7 @@ mod composer_tests {
         let config = mcp_config(&bridge, &ctx);
         assert!(config.starts_with("mcp_servers.agenta={"));
         assert!(config.contains(r#"AGENTA_SESSION_ID = "session""#));
+        assert!(config.contains("tool_timeout_sec = 150"));
         let registrations = config
             .split_once(", tools = { ")
             .unwrap()
@@ -2972,6 +2993,7 @@ mod composer_tests {
         assert!(events.try_recv().is_err());
         assert!(!client.has_blocking_question());
         assert!(client.pending.contains_key("approval"));
+        assert_eq!(client.turn_id.as_deref(), Some("active"));
         assert!(client
             .answer_question(request_id, answers("Blue"), &tx, &ctx.session_id)
             .await
@@ -2990,6 +3012,19 @@ mod composer_tests {
             events.try_recv().unwrap().kind,
             SessionEventKind::ApprovalResolved
         );
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
+        client
+            .handle_notification(
+                "turn/completed",
+                json!({"threadId": "thread", "turn": {"id": "active", "status": "completed"}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let completed = events.try_recv().unwrap();
+        assert_eq!(completed.kind, SessionEventKind::TurnCompleted);
+        assert_eq!(completed.data.unwrap()["turn"]["id"], "active");
     }
 
     #[tokio::test]
@@ -3328,6 +3363,48 @@ mod composer_tests {
         ctx.effort_override = None;
         let start = thread_start_params(&ctx);
         assert_eq!(start["config"]["model_reasoning_effort"], "xhigh");
+    }
+
+    #[tokio::test]
+    async fn suppresses_only_the_resume_model_mismatch_warning() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, _, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        let mismatch = concat!(
+            "This session was recorded with model `old-model` but is resuming with `new-model`. ",
+            "Consider switching back to `old-model` as it may affect Codex performance.",
+        );
+
+        client
+            .handle_notification("warning", json!({"message": mismatch}), &tx, &ctx)
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err(), "unexpected model mismatch notice");
+
+        let extended_warning = format!("{mismatch} The new model is unavailable.");
+        for message in ["The MCP server is unavailable.", extended_warning.as_str()] {
+            client
+                .handle_notification("warning", json!({"message": message}), &tx, &ctx)
+                .await
+                .unwrap();
+            let notice = events.try_recv().unwrap();
+            assert_eq!(notice.kind, SessionEventKind::Notice);
+            assert_eq!(notice.text.as_deref(), Some(message));
+        }
+
+        client
+            .handle_notification(
+                "error",
+                json!({"error": {"message": mismatch}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let error = events.try_recv().unwrap();
+        assert_eq!(error.kind, SessionEventKind::Error);
+        assert_eq!(error.text.as_deref(), Some(mismatch));
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

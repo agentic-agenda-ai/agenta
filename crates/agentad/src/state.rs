@@ -1,7 +1,10 @@
 use agenta_core::service;
 use agenta_core::Store;
 use agenta_node::WorktreeManager;
-use agenta_protocol::{Bootstrap, Machine, RuntimeInfo, RuntimeKind, ServerEvent, SourceInfo};
+use agenta_protocol::{
+    Bootstrap, Machine, RuntimeAuthStatus, RuntimeInfo, RuntimeKind, RuntimeSubscriptionQuota,
+    ServerEvent, SourceInfo,
+};
 use agenta_runtime::{detect_runtimes, RuntimeManager};
 use agenta_source::{github, LarkBotConfig, PendingSourceEvent, SourceConfig, SourceManager};
 use anyhow::{Context, Result};
@@ -60,11 +63,14 @@ impl AppState {
         let (source_event_tx, source_event_rx) = mpsc::unbounded_channel();
         let (source_status_tx, source_status_rx) = mpsc::unbounded_channel();
 
-        let runtime_env = store
-            .settings(&home.to_string_lossy())
-            .await
-            .map(|settings| settings.runtime_env)
-            .unwrap_or_default();
+        let mut settings = store.settings(&home.to_string_lossy()).await?;
+        if settings.background_limits.is_none() {
+            if let Some(limits) = crate::scheduler::legacy_background_limits() {
+                settings.background_limits = Some(limits);
+                store.save_settings(&settings).await?;
+            }
+        }
+        let runtime_env = settings.runtime_env;
         let runtimes = detect_runtimes(&home, &runtime_env).await;
         for runtime in &runtimes {
             tracing::info!(
@@ -253,6 +259,26 @@ impl AppState {
         runtimes
     }
 
+    pub async fn observe_antigravity_auth(&self, auth_status: RuntimeAuthStatus) {
+        let mut runtimes = self.runtimes.write().await;
+        let Some(runtime) = runtimes.iter_mut().find(|info| info.kind == RuntimeKind::Antigravity)
+        else {
+            return;
+        };
+        if runtime.auth_status == Some(auth_status) {
+            return;
+        }
+        runtime.auth_status = Some(auth_status);
+        runtime.logged_in = auth_status == RuntimeAuthStatus::Authenticated;
+        runtime.adapter_ready = true;
+        runtime.detail = if runtime.logged_in {
+            "Antigravity 会话通过了登录验证。".into()
+        } else {
+            "Antigravity 需要登录。登录后可重新检测。".into()
+        };
+        self.broadcast(ServerEvent::Runtimes { runtimes: runtimes.clone() });
+    }
+
     pub async fn runtime_env_for(&self, runtime: RuntimeKind) -> BTreeMap<String, String> {
         let Ok(settings) = self.store.settings(&self.home.to_string_lossy()).await else {
             return BTreeMap::new();
@@ -262,6 +288,17 @@ impl AppState {
             .get(runtime.as_str())
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub async fn subscription_quotas(
+        &self,
+        runtime: Option<RuntimeKind>,
+    ) -> Result<Vec<RuntimeSubscriptionQuota>> {
+        let settings = self.store.settings(&self.home.to_string_lossy()).await?;
+        Ok(self
+            .runtime_manager
+            .subscription_quotas(runtime, &self.home, &self.codex_source_home, &settings.runtime_env)
+            .await)
     }
 
     pub fn broadcast(&self, event: ServerEvent) {

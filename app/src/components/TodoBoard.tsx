@@ -1,12 +1,13 @@
+import { ClockIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { t } from "../lib/i18n";
 import type { Quadrant, Todo, TodoStatus } from "../protocol";
-import { dateTime, dueLabel, priorityLabel, quadrantLabel, sourceClass, sourceLabel, todoStatusLabel } from "../lib/format";
-import { todoAttention, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
+import { dateTime, dueLabel, followupLabel, priorityLabel, quadrantLabel, sourceClass, sourceLabel, todoStatusLabel } from "../lib/format";
+import { isTurnOutcome, todoAttention, todoStepLabel, type TodoNextStep, type TodoUnreadResult } from "../lib/todoLifecycle";
 import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
-import { navigateRows, TodoTagChips } from "./TodoList";
+import { navigateRows, TodoNewResult, TodoTagChips, TodoTurnResult } from "./TodoList";
 import { EmptyState } from "./ui";
 
 const quadrantOrder: Quadrant[] = [
@@ -24,6 +25,7 @@ function Card({
   todo,
   layout,
   nextStep,
+  result,
   closureBlock,
   selected,
   onSelect,
@@ -32,6 +34,7 @@ function Card({
   todo: Todo;
   layout: "quadrant" | "board";
   nextStep?: TodoNextStep;
+  result?: TodoUnreadResult;
   closureBlock?: string;
   selected: boolean;
   onSelect: (todo: Todo) => void;
@@ -40,9 +43,10 @@ function Card({
   const [saving, setSaving] = useState(false);
   const title = summarizeTodoTitle(todo.title);
   const decision = todoAttention(nextStep);
+  const running = nextStep?.kind === "running";
   const nextLabel = nextStep?.kind === "followup"
-    ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
-    : nextStep?.kind === "running" ? t(nextStep.label ?? todoStepLabel.running)
+    ? followupLabel(nextStep.at)
+    : running ? t(nextStep.label ?? todoStepLabel.running)
     : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
   const closeHint = layout === "board" && closureBlock ? t(closureBlock) : undefined;
 
@@ -58,7 +62,7 @@ function Card({
 
   return (
     <div className="board-card">
-      <button className={`todo-row${selected ? " selected" : ""}${nextStep?.kind === "unread" ? " is-unread" : ""}`} type="button" data-todo-id={todo.id}
+      <button className={`todo-row${selected ? " selected" : ""}${running ? " is-running" : ""}${nextStep?.kind === "unread" || result ? " is-unread" : ""}`} type="button" data-todo-id={todo.id}
         aria-current={selected || undefined} onClick={() => onSelect(todo)}>
         <span className="todo-title" title={title}>{title}</span>
         <div className="todo-meta">
@@ -68,11 +72,15 @@ function Card({
           <span className={`chip ${todo.priority === "urgent" || todo.priority === "high" ? "orange" : "dim"}`}>
             {t(priorityLabel[todo.priority])}
           </span>
+          {result && (result !== "reply" || nextStep?.kind !== "unread") ? <TodoNewResult kind={result} /> : null}
           <TodoTagChips tags={todo.tags} limit={1} />
           {todo.dueAt ? <span title={dateTime(todo.dueAt)}>{dueLabel(todo.dueAt)}</span> : null}
         </div>
-        {nextLabel ? (
-          <span className={decision ? "need-line" : nextStep?.kind === "unread" ? "todo-unread-line" : "todo-next-line"}>
+        {isTurnOutcome(nextStep?.kind) ? <TodoTurnResult outcome={nextStep.kind} /> : nextLabel ? (
+          <span className={decision ? "need-line" : running ? "todo-running-line" : nextStep?.kind === "followup" ? "todo-followup-line" :
+            nextStep?.kind === "unread" ? "todo-unread-line" : "todo-next-line"}>
+            {running ? <span className="running-spinner" aria-hidden="true" /> : null}
+            {nextStep?.kind === "followup" ? <ClockIcon className="followup-clock" aria-hidden="true" /> : null}
             {nextLabel}
           </span>
         ) : null}
@@ -107,6 +115,7 @@ export function TodoBoard({
   todos,
   layout,
   nextSteps,
+  unreadTodoResults,
   closureBlocks,
   selectedTodoId,
   empty,
@@ -115,6 +124,7 @@ export function TodoBoard({
   todos: Todo[];
   layout: "quadrant" | "board";
   nextSteps: ReadonlyMap<string, TodoNextStep>;
+  unreadTodoResults: ReadonlyMap<string, TodoUnreadResult>;
   closureBlocks: ReadonlyMap<string, string>;
   selectedTodoId: string | null;
   empty?: ReactNode;
@@ -132,7 +142,7 @@ export function TodoBoard({
 
   function card(todo: Todo) {
     return <Card key={todo.id} todo={todo} layout={layout} nextStep={nextSteps.get(todo.id)} closureBlock={closureBlocks.get(todo.id)}
-      selected={selectedTodoId === todo.id} onSelect={onSelect} onUpdate={update} />;
+      result={unreadTodoResults.get(todo.id)} selected={selectedTodoId === todo.id} onSelect={onSelect} onUpdate={update} />;
   }
 
   if (todos.length === 0) {

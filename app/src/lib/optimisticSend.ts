@@ -36,6 +36,46 @@ const listenersBySession = new Map<string, Set<() => void>>();
 const retryHandlersBySession = new Map<string, (entry: OptimisticMessage) => void>();
 let nextLocalId = 0;
 
+function eventRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+const legacyAcpRestoreFailure = /^(?:运行时出错[：:]\s*)?无法恢复原 ACP 会话，消息尚未发送(?:[：:]|$)/;
+
+export function isAuthenticationRequired(message: string | undefined) {
+  return Boolean(message && /\b(?:authentication[ _-]required|not logged in|login required)\b|需要登录|尚未登录|请(?:先|重新)?登录/i.test(message));
+}
+
+export function preSendFailure(event: SessionEvent) {
+  if (event.kind !== "error") return;
+  const data = eventRecord(event.data);
+  const detail = event.text?.trim();
+  if (data?.phase === "before_send") {
+    return { detail, authenticationRequired: data.reason === "authentication_required" };
+  }
+  if (data?.phase == null && !data?.turnId && !eventRecord(data?.turn)?.id &&
+      detail && legacyAcpRestoreFailure.test(detail)) {
+    return { detail, authenticationRequired: isAuthenticationRequired(detail) };
+  }
+}
+
+export function latestSendOutcome(events: readonly SessionEvent[] = []) {
+  let latestFailure: (NonNullable<ReturnType<typeof preSendFailure>> & { seq: number }) | undefined;
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.kind === "user_message") {
+      const data = eventRecord(event.data);
+      if (!data?.autoResume && !data?.questionAnswer) return { latestFailure, deliveredSeq: event.seq };
+    }
+    if (!latestFailure) {
+      const failure = preSendFailure(event);
+      if (failure) latestFailure = { ...failure, seq: event.seq };
+    }
+  }
+  return { latestFailure, deliveredSeq: 0 };
+}
+
 function emit(sessionId: string) {
   const listeners = listenersBySession.get(sessionId);
   if (!listeners) return;
@@ -191,7 +231,7 @@ export function findAsyncFailedOptimisticMessages(
   optimistic: readonly OptimisticMessage[],
   events: readonly SessionEvent[],
   sessionStatus: string | undefined,
-): Array<{ entry: OptimisticMessage; error?: string }> {
+): Array<{ entry: OptimisticMessage; error?: string; beforeSend?: boolean }> {
   const sending = optimistic.filter((entry) => entry.status === "sending");
   if (!sending.length) return [];
   const matched = matchedOptimisticIds(sending, events);
@@ -200,11 +240,16 @@ export function findAsyncFailedOptimisticMessages(
     sessionStatus === "interrupted" ||
     sessionStatus === "waiting_input" ||
     sessionStatus === "completed";
-  const failed: Array<{ entry: OptimisticMessage; error?: string }> = [];
+  const failed: Array<{ entry: OptimisticMessage; error?: string; beforeSend?: boolean }> = [];
   for (const entry of sending) {
     if (matched.has(entry.id)) continue;
     const later = events.filter((event) => event.seq > entry.afterSeq);
     if (later.some((event) => event.kind === "turn_started")) continue;
+    const readinessFailure = later.find((event) => preSendFailure(event));
+    if (readinessFailure) {
+      failed.push({ entry, beforeSend: true, error: readinessFailure.text ?? undefined });
+      continue;
+    }
     let laterError: string | undefined;
     let hasFailedStatus = sessionStatus === "failed";
     for (const event of later) {

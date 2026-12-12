@@ -53,9 +53,26 @@
   padding-left: 1.5em;
 }
 
+@counter-style prompt-decimal-paren {
+  system: extends decimal;
+  suffix: ") ";
+}
+
+.conversation-prompt .ProseMirror ol[data-marker=")"] {
+  list-style-type: prompt-decimal-paren;
+}
+
 .conversation-prompt .ProseMirror ul ul {
   list-style-type: circle;
   padding-left: 1.5em;
+}
+
+.conversation-prompt .ProseMirror ul[data-marker="+"] {
+  list-style-type: "+ ";
+}
+
+.conversation-prompt .ProseMirror ul[data-marker="*"] {
+  list-style-type: "* ";
 }
 
 .conversation-prompt .ProseMirror li > p {
@@ -86,6 +103,38 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.9em;
   white-space: pre-wrap;
+}
+
+.conversation-prompt-code {
+  margin: 4px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+
+.conversation-prompt .ProseMirror .conversation-prompt-code pre {
+  margin: 0;
+  padding-top: 2px;
+  border: 0;
+}
+
+.conversation-prompt-code-header {
+  display: flex;
+  padding: 2px 6px 0;
+}
+
+.conversation-prompt-code-header select {
+  max-width: 100%;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.82em;
+}
+
+.conversation-prompt-code-header select:focus-visible {
+  outline: 2px solid var(--text-accent);
 }
 
 .conversation-prompt .ProseMirror pre code {

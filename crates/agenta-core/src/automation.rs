@@ -1,14 +1,40 @@
 //! Durable daemon work. A claim may be replayed. A runtime dispatch may not:
 //! provider processes do not participate in SQLite transactions.
 use crate::Store;
+use agenta_protocol::{BackgroundLaunchWindow, BackgroundLimits};
 use anyhow::{ensure, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
 pub mod background;
+
+pub const WAITING_FOR_SESSION_SLOT: &str = "等待其他后台运行释放名额";
+pub const WAITING_FOR_TIMER_SLOT: &str = "等待定时任务释放名额";
+pub const WAITING_FOR_LAUNCH_SLOT: &str = "等待后台启动名额";
+
+pub fn validate_background_limits(limits: &BackgroundLimits) -> Result<()> {
+    ensure!(
+        limits.max_concurrent_sessions != Some(0) && limits.max_concurrent_timers != Some(0),
+        "并发上限必须是正整数"
+    );
+    if let Some(window) = &limits.launch_window {
+        ensure!(window.hours > 0, "统计周期至少为 1 小时");
+        ensure!(
+            window.max_total != Some(0) && window.max_per_todo != Some(0)
+                && (window.max_total.is_some() || window.max_per_todo.is_some()),
+            "请填写至少一个大于 0 的启动次数上限"
+        );
+    }
+    ensure!(
+        !limits.enabled || limits.max_concurrent_sessions.is_some()
+            || limits.max_concurrent_timers.is_some() || limits.launch_window.is_some(),
+        "请设置至少一项限流规则"
+    );
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -282,33 +308,69 @@ pub async fn finish_on(
     Ok(result.rows_affected() == 1)
 }
 
-pub struct RunCounts {
-    pub active: i64,
-    pub day: i64,
-    pub target_day: i64,
+pub async fn recheck_limit_waits(conn: &mut SqliteConnection) -> Result<()> {
+    sqlx::query("UPDATE event_queue SET available_at=0 WHERE kind='start' AND state='ready' AND wait_reason IN (?,?,?)")
+        .bind(WAITING_FOR_SESSION_SLOT)
+        .bind(WAITING_FOR_TIMER_SLOT)
+        .bind(WAITING_FOR_LAUNCH_SLOT)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
-pub async fn run_counts(store: &Store, target: &str, now: DateTime<Utc>) -> Result<RunCounts> {
+pub struct ActiveRuns {
+    pub sessions: u32,
+    pub timers: u32,
+}
+
+pub async fn active_runs(store: &Store) -> Result<ActiveRuns> {
     let row = sqlx::query(
-        "SELECT COUNT(*) AS total, COUNT(CASE WHEN target=? THEN 1 END) AS per_target
-         FROM event_queue WHERE dispatched_at>=?",
+        "SELECT COUNT(DISTINCT q.session_id) AS sessions,
+                COUNT(DISTINCT CASE WHEN json_extract(q.payload,'$.routineId') IS NOT NULL
+                  OR q.key GLOB 'weekly:*' OR q.key GLOB 'retry:*weekly:*' THEN q.session_id END) AS timers
+         FROM event_queue q JOIN entities e ON e.kind='session' AND e.id=q.session_id
+         WHERE q.outcome='running'
+           AND json_extract(e.data,'$.status') IN ('starting','running','waiting_approval')",
     )
+    .fetch_one(store.pool())
+    .await?;
+    Ok(ActiveRuns { sessions: row.try_get("sessions")?, timers: row.try_get("timers")? })
+}
+
+pub async fn launch_blocked_until(
+    store: &Store,
+    target: &str,
+    now: DateTime<Utc>,
+    limit: &BackgroundLaunchWindow,
+) -> Result<Option<DateTime<Utc>>> {
+    // A recorded origin is a continuation. The payload checks cover old
+    // callbacks from before the queue stored the selected origin separately.
+    // The Nth newest launch is the one that must expire to open a slot.
+    let window = Duration::hours(i64::from(limit.hours));
+    let global_offset = limit.max_total.map(|count| i64::from(count) - 1);
+    let todo_offset = limit.max_per_todo.map(|count| i64::from(count) - 1);
+    let latest: Option<i64> = sqlx::query_scalar(
+        "WITH launches AS (
+            SELECT target, dispatched_at FROM event_queue
+            WHERE kind='start' AND dispatched_at>?1 AND dispatched_at<=?2
+              AND origin_session_id IS NULL
+              AND json_extract(payload,'$.sessionId') IS NULL
+              AND json_extract(payload,'$.retrySessionId') IS NULL
+         ),
+         global_slot AS (SELECT dispatched_at FROM launches WHERE ?3 IS NOT NULL
+                         ORDER BY dispatched_at DESC LIMIT 1 OFFSET COALESCE(?3,0)),
+         todo_slot AS (SELECT dispatched_at FROM launches WHERE target=?4 AND ?5 IS NOT NULL
+                       ORDER BY dispatched_at DESC LIMIT 1 OFFSET COALESCE(?5,0))
+         SELECT MAX(dispatched_at) FROM (SELECT * FROM global_slot UNION ALL SELECT * FROM todo_slot)",
+    )
+    .bind((now - window).timestamp_millis())
+    .bind(now.timestamp_millis())
+    .bind(global_offset)
     .bind(target)
-    .bind((now - chrono::Duration::days(1)).timestamp_millis())
+    .bind(todo_offset)
     .fetch_one(store.pool())
     .await?;
-    let active = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM entities e WHERE kind='session'
-         AND id IN (SELECT session_id FROM event_queue WHERE outcome='running')
-         AND json_extract(e.data,'$.status') IN ('starting','running','waiting_approval')",
-    )
-    .fetch_one(store.pool())
-    .await?;
-    Ok(RunCounts {
-        active,
-        day: row.try_get("total")?,
-        target_day: row.try_get("per_target")?,
-    })
+    Ok(latest.and_then(DateTime::from_timestamp_millis).map(|at| at + window))
 }
 
 #[cfg(test)]
@@ -316,7 +378,6 @@ mod tests {
     use super::*;
     use crate::routines;
     use agenta_protocol::{Todo, TodoStatus};
-    use chrono::Duration;
     use serde_json::json;
 
     #[tokio::test]
@@ -377,15 +438,53 @@ mod tests {
             .unwrap();
         assert_eq!(changes.todos[0].status, TodoStatus::NeedsMe);
         assert!(recover(&store).await.unwrap().is_empty());
-        let counts = run_counts(&store, &target, now).await.unwrap();
-        assert_eq!((counts.day, counts.target_day), (1, 1));
+        let limit = BackgroundLaunchWindow { hours: 24, max_total: Some(1), max_per_todo: None };
+        assert!(launch_blocked_until(&store, &target, now, &limit).await.unwrap().is_some());
         assert_eq!(
-            run_counts(&store, &target, now + Duration::days(2))
+            launch_blocked_until(&store, &target, now + Duration::days(2), &limit)
                 .await
-                .unwrap()
-                .day,
-            0
+                .unwrap(),
+            None
         );
+        reopened.pool().close().await;
+        store.pool().close().await;
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_launch_window_counts_only_new_sessions() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let store = Store::open(&dir.join("db")).await.unwrap();
+        let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+        let a = "todo:a";
+        let b = "todo:b";
+        for (key, target, age, origin, payload) in [
+            ("start:1", b, 60, None, json!({})),
+            ("start:2", a, 50, None, json!({})),
+            ("start:3", b, 40, None, json!({})),
+            ("routine:4", a, 5, Some("s"), json!({"followup":true})),
+            ("question:5", a, 2, None, json!({"sessionId":"s"})),
+        ] {
+            let at = now - Duration::minutes(age);
+            enqueue(&store, key, target, "start", &payload).await.unwrap();
+            let event = claim(&store, now).await.unwrap().unwrap();
+            if let Some(session) = origin {
+                record_origin(&store, &event, session).await.unwrap();
+            }
+            reserve_dispatch(&store, &event, "s", at).await.unwrap();
+            let mut conn = store.pool().acquire().await.unwrap();
+            finish_on(&mut conn, &event, None).await.unwrap();
+        }
+
+        let limit = |max_total, max_per_todo| BackgroundLaunchWindow { hours: 2, max_total, max_per_todo };
+        let global_ready = now + Duration::hours(1);
+        let a_ready = now + Duration::minutes(70);
+        assert_eq!(launch_blocked_until(&store, a, now, &limit(Some(3), Some(1))).await.unwrap(), Some(a_ready));
+        assert_eq!(launch_blocked_until(&store, a, now, &limit(Some(3), None)).await.unwrap(), Some(global_ready));
+        assert_eq!(launch_blocked_until(&store, a, now, &limit(None, Some(1))).await.unwrap(), Some(a_ready));
+        assert_eq!(launch_blocked_until(&store, a, now, &limit(Some(4), Some(2))).await.unwrap(), None);
+        assert_eq!(launch_blocked_until(&store, a, a_ready, &limit(Some(3), Some(1))).await.unwrap(), None);
+        store.pool().close().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,4 +1,4 @@
-import { createContext, use, useId, type ComponentProps, type ReactNode } from "react";
+import { createContext, use, useId, useState, type ComponentProps, type ReactNode } from "react";
 import {
   BrainIcon,
   CheckIcon,
@@ -14,6 +14,9 @@ import {
   ListTodoIcon,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { t } from "../../lib/i18n";
+import { interfaceLanguage } from "../../lib/preferences";
+import { formatWorkElapsed, isCommandTool, isReadTool, type FileChange, type ToolEntry } from "../../lib/timeline";
 
 const GroupedRows = createContext(false);
 
@@ -56,10 +59,10 @@ export function workToolIcon(name: string, status?: string, tone?: "error" | "no
   if (name === "rollup") {
     return <HammerIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />;
   }
-  if (name === "read" || name === "files/read" || /^(?:read|view)_?file$/i.test(name)) {
+  if (isReadTool(name)) {
     return <FileTextIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />;
   }
-  if (name === "bash" || name === "command" || name === "exec") {
+  if (isCommandTool(name)) {
     return <TerminalIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />;
   }
   if (name === "web_search" || name === "search" || name === "grep" || name === "glob") {
@@ -153,6 +156,135 @@ export function WorkLogRow({
       <WorkLogLine icon={icon} label={label} trailing={trailing} wrapLabel={wrapLabel} />
       {children ? <div id={detailsId}>{children}</div> : null}
     </div>
+  );
+}
+
+const toolStatusLabels: Record<ToolEntry["status"], string> = {
+  running: "运行中",
+  completed: "已完成",
+  failed: "失败",
+  declined: "已拒绝",
+  interrupted: "已打断",
+};
+
+function formatToolDuration(durationMs: number) {
+  const roundedMs = durationMs < 1_000 ? Math.round(durationMs) : Math.round(durationMs / 10) * 10;
+  if (roundedMs >= 60_000) return formatWorkElapsed(0, roundedMs);
+  const millis = roundedMs < 1_000;
+  return new Intl.NumberFormat(interfaceLanguage(), {
+    style: "unit",
+    unit: millis ? "millisecond" : "second",
+    unitDisplay: "short",
+    maximumFractionDigits: millis ? 0 : 2,
+  }).format(millis ? roundedMs : roundedMs / 1_000);
+}
+
+export function WorkLogToolOutcome({ entry, liveStrip }: { entry: ToolEntry; liveStrip?: boolean }) {
+  const status = liveStrip && entry.status === "completed" ? undefined : t(toolStatusLabels[entry.status]);
+  const exitCode = entry.exitCode !== undefined && (!liveStrip || entry.exitCode !== 0)
+    ? `exit ${entry.exitCode}` : undefined;
+  const duration = entry.durationMs === undefined ? undefined : formatToolDuration(entry.durationMs);
+  const label = [status, exitCode, duration].filter(Boolean).join(" · ");
+  return label ? <span className="transcript-milestone-state tabular-nums" data-state={entry.status}>{label}</span> : null;
+}
+
+function toolOutputPreview(text: string, tail: boolean) {
+  const maxChars = 1_400;
+  let boundary = tail ? Math.max(0, text.length - maxChars) : maxChars;
+  // Keep an astral character whole when the output limit falls inside it.
+  if (/[\uD800-\uDBFF]/.test(text.charAt(boundary - 1)) && /[\uDC00-\uDFFF]/.test(text.charAt(boundary))) {
+    boundary += tail ? 1 : -1;
+  }
+  const lines = (tail ? text.slice(boundary) : text.slice(0, boundary)).split("\n");
+  const preview = (tail ? lines.slice(-12) : lines.slice(0, 12)).join("\n");
+  return preview.length === text.length ? text : tail ? `…\n${preview}` : `${preview}\n…`;
+}
+
+export function WorkLogToolOutput({ text, tail = false }: { text: string; tail?: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const id = useId();
+  const preview = toolOutputPreview(text, tail);
+  const canExpand = preview !== text;
+  const showingFull = expanded || !canExpand;
+  if (!text.trim()) return null;
+  return (
+    <>
+      <pre
+        id={id}
+        className="transcript-tool-output"
+        tabIndex={0}
+        aria-label={showingFull ? t("完整工具输出") : interfaceLanguage() === "en" ? "Tool output preview" : "工具输出预览"}
+      >
+        {showingFull ? text : preview}
+      </pre>
+      {canExpand ? (
+        <button type="button" className="ghost-button" aria-expanded={expanded} aria-controls={id}
+          onClick={() => setExpanded((value) => !value)}>
+          {t(expanded ? "收起工具输出" : "查看完整输出")}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+export function WorkLogToolRow({
+  entry, label, subject, iconName = entry.name, liveStrip = false, renderChanges,
+}: {
+  entry: ToolEntry;
+  label: string;
+  subject?: string;
+  iconName?: string;
+  liveStrip?: boolean;
+  renderChanges: (changes: FileChange[]) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const changes = entry.changes ?? [];
+  const fullTitle = entry.command?.trim()
+    ? entry.command
+    : subject && (subject.length > 90 || subject.includes("\n")) ? subject : undefined;
+  const input = !entry.command && entry.input != null
+    ? typeof entry.input === "string" ? entry.input.trim() : JSON.stringify(entry.input, null, 2)
+    : undefined;
+  const readPaths = input ? undefined : entry.readPaths?.filter((path) => path !== subject).join("\n");
+  const output = entry.output.trim() === changes.map(({ path }) => path).join("\n") ? "" : entry.output;
+  const hasDetails = Boolean(fullTitle || entry.cwd?.trim() || input || readPaths || changes.length || output.trim());
+  const compactSubject = subject?.replace(/\s+/g, " ").trim();
+  const tone = entry.status === "failed" ? "error" : entry.status === "declined" ? "notice" : undefined;
+  const heading = (
+    <>
+      <span className="transcript-milestone-icon">{workToolIcon(iconName, entry.status, tone)}</span>
+      <span className={cn("transcript-milestone-label", entry.status === "running" && "live-tool-shine")} title={label}>
+        {label}
+      </span>
+      {compactSubject ? <span className="transcript-milestone-subject" title={compactSubject}>{compactSubject}</span> : null}
+      <WorkLogToolOutcome entry={entry} liveStrip={liveStrip} />
+    </>
+  );
+
+  if (!hasDetails) {
+    return <div className="transcript-milestone transcript-milestone-static" data-inline="" data-tone={tone}>{heading}</div>;
+  }
+  return (
+    <details className="transcript-milestone" data-inline="" data-tone={tone} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>
+        {heading}
+        <ChevronRightIcon className="transcript-milestone-chevron size-3.5" aria-hidden="true" />
+      </summary>
+      {open ? (
+        <div className="transcript-activity-content">
+          {fullTitle ? <pre className="transcript-tool-output" tabIndex={0} aria-label={entry.command ? t("命令执行") : undefined}>{fullTitle}</pre> : null}
+          {entry.cwd?.trim() ? <div className="transcript-tool-cwd">{t("工作目录")} {entry.cwd}</div> : null}
+          {input ? (
+            <pre className="transcript-tool-output" tabIndex={0} aria-label={interfaceLanguage() === "en" ? "Tool input" : "工具输入"}>
+              {input}
+            </pre>
+          ) : null}
+          {readPaths ? <pre className="transcript-tool-output" tabIndex={0} aria-label={t("读取文件")}>{readPaths}</pre> : null}
+          {changes.length ? renderChanges(changes) : null}
+          <WorkLogToolOutput text={output} tail={isCommandTool(entry.name) || entry.status === "failed"} />
+        </div>
+      ) : null}
+    </details>
   );
 }
 

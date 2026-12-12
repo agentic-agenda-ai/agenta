@@ -30,7 +30,7 @@ function installFixture() {
   const event = { kind: "user_message", text: "Seeded independent prompt", seq: 1, createdAt: at };
   const activity = [];
   const artifact = { source: "workspace", path: "report.md", title: "Fixture report", format: "markdown", updatedAt: at, sizeBytes: 22 };
-  const fixture = window.fixture = { calls: [], unexpected: [] };
+  const fixture = window.fixture = { calls: [], unexpected: [], fileReplies: [] };
   fixture.clipboardWrites = [];
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
@@ -113,6 +113,7 @@ function installFixture() {
         case "space.list":
         case "spaceWorker.list":
         case "delivery.due":
+        case "runtime.subscriptionQuotas":
         case "approval.listForTodo":
         case "todo.listCopies": return reply([]);
         case "session.events": {
@@ -126,7 +127,14 @@ function installFixture() {
           search.pending.push({ query: params.query, reply });
           return;
         case "session.artifacts": return reply([artifact]);
-        case "session.resolveFile": return reply(params.path === "report.md:2:3" ? { ...artifact, line: 2, column: 3 } : artifact);
+        case "session.resolveFile":
+          if (params.path === "/tmp/fixture-report.md" || params.path === "missing.md") {
+            fixture.fileReplies.push((message) => message
+              ? emit({ error: { message } })
+              : reply({ ...artifact, path: "missing.md", title: "Recovered report" }));
+            return;
+          }
+          return reply(params.path === "report.md:2:3" ? { ...artifact, line: 2, column: 3 } : artifact);
         case "session.artifactPreview": return reply({ content: "Fixture report preview\nSecond line of fixture report", truncated: false });
         case "session.changeSources": return reply({ git: true, baseBranch: "main", branches: ["main"], commits: [], turns: [] });
         case "session.diff":
@@ -183,6 +191,7 @@ function installFixture() {
             reply(created);
           };
           return;
+        case "session.send": return reply({});
         default:
           fixture.unexpected.push(method);
           return emit({ error: { message: `Unexpected fixture RPC: ${method}` } });
@@ -193,24 +202,27 @@ function installFixture() {
 
 async function run() {
   app.dock?.hide();
-  const { build } = await import("vite");
-  const root = resolve(__dirname, "..");
-  const outDir = join(profile, "renderer");
-  await build({ root, logLevel: "error", build: { outDir } });
+  // Preserve production React's mount behavior for the fixture's RPC counts.
+  process.env.NODE_ENV = "production";
+  const { createServer } = await import("vite");
+  const vite = await createServer({ root: resolve(__dirname, ".."), logLevel: "error", cacheDir: join(profile, "vite"),
+    server: { host: "127.0.0.1", port: 0, hmr: false, ws: false, watch: null } });
   const preload = join(profile, "fixture.cjs");
   writeFileSync(preload, `(${installFixture})()`);
   const win = new BrowserWindow({ show: false, width: 1280, height: 850,
     webPreferences: { preload, contextIsolation: false, backgroundThrottling: false } });
-  win.webContents.session.webRequest.onBeforeRequest(({ url }, respond) => {
-    respond({ cancel: /^(https?|wss?):/.test(url) });
-  });
   const errors = [];
   win.webContents.on("console-message", ({ level, message }) => {
     if (level === "error") errors.push(message);
   });
 
   try {
-    await win.loadFile(join(outDir, "index.html"), { query: { port: "1" } });
+    await vite.listen();
+    const origin = vite.resolvedUrls.local[0];
+    win.webContents.session.webRequest.onBeforeRequest(({ url }, respond) => {
+      respond({ cancel: /^(https?|wss?):/.test(url) && !url.startsWith(origin) });
+    });
+    await win.loadURL(`${origin}?port=1`);
     const page = (fn, ...args) => win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
     async function until(fn, ...args) {
       for (let attempt = 0; attempt < 160; attempt++) {
@@ -271,6 +283,8 @@ async function run() {
     };
     const calls = (method) => page((method) => window.fixture.calls.filter((entry) => entry.method === method)
       .map((entry) => entry.params), method);
+    const key = (key, options = {}) => page((key, options) => document.activeElement.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })), key, options);
     const row = (title) => `.list-pane .todo-row:has(.todo-title[title="${title}"])`;
     const chatTitle = "Independent fixture chat";
     const chatRow = row(chatTitle);
@@ -421,7 +435,8 @@ async function run() {
     await shows(`${pane} .transcript-rows`, "任务 1/2");
     await shows(`${pane} .transcript-rows`, "Verify result");
     const rollup = `${pane} .transcript-turn-rollup`;
-    await shows(`${rollup} > summary`, "已运行 1 条命令");
+    await shows(`${rollup} > summary`, "工具调用 1 次");
+    assert.equal(await page((rollup) => document.querySelector(`${rollup} > summary`).textContent.includes("已运行"), rollup), false);
     await shows(`${pane} .transcript-live-status`, "fixture read");
     assert.equal(await page((pane) => document.querySelector(`${pane} .transcript-rows`).innerText.includes("Hidden raw provider text"), pane), false);
     await click(`${rollup} > summary`);
@@ -437,6 +452,7 @@ async function run() {
       window.fixture.pushActivity({ kind: "tool_started", tool: "bash", title: "fixture verify", data: { itemId: "second" } });
     });
     await shows(`${work}[open] > summary`, "fixture verify");
+    await shows(`${rollup} > summary`, "已运行 1 条命令");
     await shows(`${pane} .transcript-live-status`, "fixture verify");
     assert.equal(await page((work) => document.querySelectorAll(work).length, work), 1);
     await shows(`${work}[open] .transcript-approval-receipt`, "已批准本次会话");
@@ -460,7 +476,8 @@ async function run() {
     assert.equal(await page((rollup) => document.querySelector(`${rollup} > summary`).textContent.includes("工具调用"), rollup), false);
     await page(() => {
       window.fixture.pushActivity({ kind: "assistant_message", createdAt: window.fixture.turnTime(52),
-        text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3)" });
+        text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3) · " +
+          "[Temporary report](/tmp/fixture-report.md) · [Missing report](missing.md)" });
       window.fixture.pushActivity({ kind: "turn_completed", status: "completed", createdAt: window.fixture.turnTime(55),
         data: { turnId: "live" } },
         { status: "waiting_input", turnId: null });
@@ -518,20 +535,20 @@ async function run() {
     await click(`${pane} .conversation-navigator-trigger`);
     await shows(overview, chatTitle);
     await click(`${overview} button`, "Fixture report");
-    await shows(`${tabs}[aria-pressed="true"]`, "Fixture report");
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
     await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
     await click(`${pane} .conversation-navigator-trigger`);
     await click(`${overview} button`, "查看全部产物");
     await shows(`${pane} .conversation-artifact-index`, "Fixture report");
     await click(`${pane} .conversation-artifact-index li button`, "Fixture report");
-    await shows(`${tabs}[aria-pressed="true"]`, "Fixture report");
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
     await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
     assert.equal(await page((tabs) => document.querySelectorAll(`${tabs}[title="Fixture report"]`).length, tabs), 1);
     assert.equal(await samePane(), true);
     assert.deepEqual(await calls("session.artifactPreview"), [{ sessionId: "standalone", source: "workspace", path: "report.md" }]);
     await click(`${pane} .conversation-navigator-trigger`);
     await click(`${overview} button`, "变更");
-    await shows(`${tabs}[aria-pressed="true"]`, "变更");
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "变更");
     await shows(`${pane} .conversation-workspace-changes .diff-file`, "report.md");
     await shows(`${pane} .conversation-workspace-changes .diff-file`, "Fixture changed line");
     assert.deepEqual((await calls("session.changes")).at(-1), { sessionId: "standalone", source: { kind: "base", branch: "main" } });
@@ -543,6 +560,41 @@ async function run() {
     await until((field, draft) => document.querySelector(field)?.getAttribute("data-markdown-value") === draft &&
       document.querySelector(field).checkVisibility({ visibilityProperty: true }), field, draft);
     console.log("Overview opens in-pane artifact and changes tabs, deduplicates them, and preserves the draft");
+
+    const fileLink = `${pane} .transcript-message .conversation-file-link`;
+    const fileToast = ".toast.error";
+    const outsideScope = "链接指向会话目录外的文件。请让 Agent 把文件保存到当前会话目录，再发送链接。";
+    const unavailable = "无法打开文件。请确认文件在当前会话目录中，连接正常后重试。";
+    const fileToasts = () => page((selector) => [...document.querySelectorAll(selector)].map((toast) => toast.textContent), fileToast);
+    const replyFile = (index, message) => page((index, message) => window.fixture.fileReplies[index](message), index, message);
+    await click(fileLink, "Temporary report");
+    await click(fileLink, "Missing report");
+    await click(fileLink, "Temporary report");
+    assert.deepEqual((await calls("session.resolveFile")).slice(2).map(({ path }) => path), ["/tmp/fixture-report.md", "missing.md"]);
+    await replyFile(1, "文件不可用");
+    await replyFile(0, outsideScope);
+    await shows(fileToast, outsideScope);
+    assert.deepEqual(await fileToasts(), [outsideScope]);
+
+    await click(fileLink, "Temporary report");
+    await replyFile(2, outsideScope);
+    await click(fileLink, "Missing report");
+    await replyFile(3, "文件不可用");
+    await shows(fileToast, unavailable);
+    assert.deepEqual(await fileToasts(), [outsideScope, unavailable]);
+
+    await click(fileLink, "Missing report");
+    await click(tabs, "Fixture report");
+    await replyFile(4);
+    await click(tabs, "会话");
+    await absent(`${tabs}[title="Recovered report"]`);
+    await click(fileLink, "Missing report");
+    await replyFile(5);
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Recovered report");
+    await shows(`${pane} .conversation-artifact-content`, "Fixture report preview");
+    await click(`${tabs}[aria-label="关闭标签 Recovered report"]`);
+    await click(tabs, "会话");
+    console.log("Repeated Markdown file clicks share a lookup, suppress duplicate errors, and can retry successfully");
 
     await openMenu(chatRow, true);
     assert.deepEqual(await menuLabels(), conversationMenuLabels);
@@ -603,20 +655,36 @@ async function run() {
       select.value = "repo";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     }, directory);
-    const prompt = "Start one independent chat";
-    await fill(field, prompt);
+    const title = "Start one independent chat";
+    await fill(field, title);
     await click(".composer-agent-trigger", "Primary fixture agent");
     await click('.composer-agent-picker [role="option"]', "Alternate fixture agent");
     await shows(".composer-agent-trigger", "Alternate fixture agent");
     assert.deepEqual(await page((field, directory) => [document.querySelector(field).getAttribute("data-markdown-value"),
-      document.querySelector(directory).value], field, directory), [prompt, "repo"]);
+      document.querySelector(directory).value], field, directory), [title, "repo"]);
+
+    const prompt = `${title}\n\n- First step`;
+    await page((field, prompt) => {
+      const editor = document.querySelector(field);
+      editor.focus();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", prompt);
+      editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+    }, field, prompt);
+    await until((field, prompt) => document.querySelector(field)?.getAttribute("data-markdown-value") === prompt &&
+      Boolean(document.querySelector(`${field} li`)), field, prompt);
 
     const send = `${pane} .send-button`;
     await until((send) => document.querySelector(send)?.matches(":enabled"), send);
-    await page((send, field) => {
-      document.querySelector(send).click();
-      document.querySelector(field).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-    }, send, field);
+    await key("Enter", { isComposing: true });
+    assert.deepEqual(await calls("session.create"), []);
+    await key("Enter");
+    await key("Enter", { repeat: true });
     await until(() => Boolean(window.fixture.finishCreate));
     const [create] = await calls("session.create");
     assert.deepEqual({ agentId: create.agentId, workspaceId: create.workspaceId, temporaryWorkspace: create.temporaryWorkspace,
@@ -625,11 +693,57 @@ async function run() {
     });
     assert.ok(create.requestId);
     await page(() => window.fixture.finishCreate());
-    await shows(`${row(prompt)}[aria-current="true"]`, prompt);
+    await shows(`${row(title)}[aria-current="true"]`, title);
     assert.equal((await calls("session.create")).length, 1);
     assert.deepEqual(await calls("session.send"), []);
     assert.deepEqual(await page(() => window.fixture.unexpected), []);
     console.log("New draft directory placement, preserved Agent switch, and single create request passed");
+
+    const chooseShortcut = (id, value) => page((id, value) => {
+      const control = document.getElementById(id);
+      control.value = value;
+      control.dispatchEvent(new Event("change", { bubbles: true }));
+    }, id, value);
+    await click(".side-settings");
+    await click(".settings-nav-item", "快捷键");
+    await shows(".settings-heading h1", "快捷键");
+    await chooseShortcut("settings-send-shortcut", "modEnter");
+    await chooseShortcut("settings-shortcut-search", "Mod+Shift+J");
+    await click(".settings-back");
+    await page(() => document.querySelector(".list-create-action").focus());
+    await key("k", { metaKey: true });
+    assert.ok(await page(() => document.activeElement.matches(".list-create-action")));
+    await key("J", { metaKey: true, shiftKey: true });
+    await until(() => document.activeElement.matches(".conversation-list-search input"));
+    await fill(field, "First line");
+    await key("J", { metaKey: true, shiftKey: true });
+    await until(() => document.activeElement.matches(".conversation-list-search input"));
+    await page((field) => {
+      const editor = document.querySelector(field);
+      editor.focus();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      range.collapse(false);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+    }, field);
+    await key("Enter");
+    await until((field) => document.querySelector(field)?.querySelectorAll(":scope > p").length === 2, field);
+    assert.deepEqual(await calls("session.send"), []);
+    await page(() => document.execCommand("insertText", false, "Second line"));
+    await until((field) => document.querySelector(field)?.textContent.includes("Second line"), field);
+    await key("Enter", { metaKey: true });
+    await until(() => window.fixture.calls.some(({ method }) => method === "session.send"));
+    const [followUp] = await calls("session.send");
+    assert.match(followUp.text, /^First line\n+Second line$/);
+    await click(".side-settings");
+    await click(".settings-nav-item", "快捷键");
+    await chooseShortcut("settings-send-shortcut", "enter");
+    await chooseShortcut("settings-shortcut-search", "Mod+K");
+    await click(".settings-back");
+    console.log("Shortcut settings change live sending, newlines, and search bindings");
 
     // Deferred replies exercise changes to the query and the active list.
     const searchField = ".conversation-list-search input[type=search]";
@@ -638,8 +752,6 @@ async function run() {
     const searchable = row("Searchable fixture chat");
     const archived = row("Archived fixture chat");
     const question = row("Question fixture chat");
-    const key = (key, options = {}) => page((key, options) => document.activeElement.dispatchEvent(
-      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })), key, options);
     const focusIs = (selector) => until((selector) => document.activeElement.matches(selector), selector);
     async function searchReply(query, index = 0) {
       await until((query, index) => window.fixture.search.pending.filter((request) => request.query === query).length > index,
@@ -776,6 +888,7 @@ async function run() {
     console.log("Inline title and message search, stale replies, scope, keyboard navigation, and independent row statuses passed");
   } finally {
     win.destroy();
+    await vite.close();
   }
 }
 

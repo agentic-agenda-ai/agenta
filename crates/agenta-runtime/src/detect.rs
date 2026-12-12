@@ -1,6 +1,6 @@
 use crate::acp;
 use crate::runtime_env::{resolve_runtime_env, ResolvedRuntimeEnv};
-use agenta_protocol::{ModelInfo, RuntimeCapabilities, RuntimeInfo, RuntimeKind};
+use agenta_protocol::{ModelInfo, RuntimeAuthStatus, RuntimeCapabilities, RuntimeInfo, RuntimeKind};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -24,6 +24,7 @@ pub async fn detect_runtimes(
         name: "Fake Agent".to_string(),
         available: true,
         logged_in: true,
+        auth_status: None,
         adapter_ready: true,
         path: None,
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -56,7 +57,7 @@ pub async fn detect_runtimes(
     vec![codex, dsh, antigravity, fake]
 }
 
-fn find_binary(name: &str, known: &[&str]) -> Option<PathBuf> {
+pub(crate) fn find_binary(name: &str, known: &[&str]) -> Option<PathBuf> {
     if let Ok(path) = std::env::var(format!("AGENTA_{}_BIN", name.to_uppercase())) {
         let path = PathBuf::from(path);
         if path.exists() {
@@ -75,6 +76,10 @@ fn find_binary(name: &str, known: &[&str]) -> Option<PathBuf> {
         .iter()
         .map(PathBuf::from)
         .find(|candidate| candidate.exists())
+}
+
+pub(crate) fn codex_binary() -> Option<PathBuf> {
+    find_binary("codex", &["/opt/homebrew/bin/codex", "/usr/local/bin/codex"])
 }
 
 fn append_proxy_detail(detail: String, resolved: &ResolvedRuntimeEnv) -> String {
@@ -110,15 +115,13 @@ async fn command_version(bin: &PathBuf, args: &[&str]) -> Option<String> {
 }
 
 async fn detect_codex(configured: &BTreeMap<String, String>) -> RuntimeInfo {
-    let Some(path) = find_binary(
-        "codex",
-        &["/opt/homebrew/bin/codex", "/usr/local/bin/codex"],
-    ) else {
+    let Some(path) = codex_binary() else {
         return RuntimeInfo {
             kind: RuntimeKind::Codex,
             name: "Codex".to_string(),
             available: false,
             logged_in: false,
+            auth_status: None,
             adapter_ready: true,
             path: None,
             version: None,
@@ -147,6 +150,7 @@ async fn detect_codex(configured: &BTreeMap<String, String>) -> RuntimeInfo {
         name: "Codex".to_string(),
         available: true,
         logged_in,
+        auth_status: None,
         adapter_ready: true,
         path: Some(path.to_string_lossy().to_string()),
         version,
@@ -365,6 +369,7 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
             name: "DeepSeek Harness".to_string(),
             available: false,
             logged_in: false,
+            auth_status: None,
             adapter_ready: false,
             path: None,
             version: None,
@@ -420,6 +425,7 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
         name: "DeepSeek Harness".to_string(),
         available: true,
         logged_in,
+        auth_status: None,
         adapter_ready,
         path: Some(path.to_string_lossy().to_string()),
         version,
@@ -440,50 +446,32 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
         default_effort: None,
         codex_fast: false,
     }];
-    let descriptor = acp::antigravity_descriptor(home, configured).await;
     let resolved = resolve_runtime_env(RuntimeKind::Antigravity, configured);
-    let Ok(Some(launch)) = descriptor else {
-        let detail = match descriptor {
-            Err(error) => append_proxy_detail(
-                format!("找到 Antigravity ACP，但无法准备运行环境：{error:#}"),
-                &resolved,
-            ),
-            _ if path.is_some() => "找到 Antigravity App，但它没有暴露 ACP 入口。设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge 后即可接入。".to_string(),
-            _ => "没有找到 Antigravity CLI / ACP 入口。".to_string(),
-        };
-        return RuntimeInfo {
-            kind: RuntimeKind::Antigravity,
-            name: "Antigravity".to_string(),
-            available: path.is_some(),
-            logged_in: false,
-            adapter_ready: false,
-            path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
-            version: None,
-            detail,
-            models: fallback,
-            capabilities: RuntimeCapabilities::default(),
-        };
+    let mut info = RuntimeInfo {
+        kind: RuntimeKind::Antigravity,
+        name: "Antigravity".into(),
+        available: path.is_some(),
+        logged_in: false,
+        auth_status: Some(RuntimeAuthStatus::Unverified),
+        adapter_ready: false,
+        path: path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+        version: None,
+        detail: String::new(),
+        models: fallback,
+        capabilities: RuntimeCapabilities::default(),
     };
 
-    match acp::probe(&launch, home, Duration::from_secs(18)).await {
-        Ok(probe) => RuntimeInfo {
-            kind: RuntimeKind::Antigravity,
-            name: "Antigravity".to_string(),
-            available: true,
-            logged_in: true,
-            adapter_ready: true,
-            path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
-            version: Some(probe.agent_version.clone()).filter(|version| !version.is_empty()),
-            detail: append_proxy_detail(
-                format!("已通过 ACP 验证（{}）。", probe.agent_name),
-                &resolved,
-            ),
-            models: if probe.models.is_empty() {
-                fallback
-            } else {
-                probe.models
-            },
-            capabilities: RuntimeCapabilities {
+    let detail = match acp::probe_antigravity(home, configured, Duration::from_secs(18)).await {
+        Ok(Some(probe)) => {
+            info.available = true;
+            info.adapter_ready = true;
+            info.auth_status = probe.auth_status;
+            info.logged_in = probe.auth_status == Some(RuntimeAuthStatus::Authenticated);
+            info.version = Some(probe.agent_version).filter(|version| !version.is_empty());
+            if !probe.models.is_empty() {
+                info.models = probe.models;
+            }
+            info.capabilities = RuntimeCapabilities {
                 streaming: true,
                 approvals: true,
                 interrupt: true,
@@ -491,22 +479,32 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
                 plan: false,
                 mcp: probe.mcp,
                 images: probe.images,
-            },
-        },
-        Err(error) => RuntimeInfo {
-            kind: RuntimeKind::Antigravity,
-            name: "Antigravity".to_string(),
-            available: true,
-            logged_in: false,
-            adapter_ready: false,
-            path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
-            version: None,
-            detail: append_proxy_detail(
-                format!("找到 ACP 入口，但探测失败：{error:#}"),
-                &resolved,
-            ),
-            models: fallback,
-            capabilities: RuntimeCapabilities::default(),
-        },
-    }
+            };
+            if info.logged_in {
+                format!("ACP 已就绪（{}），登录状态已验证。", probe.agent_name)
+            } else {
+                format!("ACP 已就绪（{}），登录状态未验证。", probe.agent_name)
+            }
+        }
+        Ok(None) if path.is_some() => {
+            "找到 Antigravity App，但没有 ACP 入口。可通过 AGENTA_ANTIGRAVITY_ACP_CMD 指定本地 ACP bridge。".into()
+        }
+        Ok(None) => "没有找到 Antigravity CLI / ACP 入口。".into(),
+        Err(error) if acp::is_authentication_required(&error) => {
+            info.available = true;
+            info.adapter_ready = true;
+            info.auth_status = Some(RuntimeAuthStatus::AuthenticationRequired);
+            "Antigravity 需要登录。".into()
+        }
+        Err(error) => {
+            info.available = true;
+            if error.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+                "Antigravity ACP 探测超时，暂时无法验证登录状态。".into()
+            } else {
+                "Antigravity ACP 探测未完成，暂时无法验证登录状态。".into()
+            }
+        }
+    };
+    info.detail = append_proxy_detail(detail, &resolved);
+    info
 }

@@ -162,8 +162,8 @@
   background: color-mix(in srgb, var(--t3-contrast-foreground) 10%, transparent);
 }
 
-.picker-model-row[data-disabled] {
-  opacity: 0.45;
+.picker-model-row[data-disabled] :is(.picker-model-name, .picker-model-icon) {
+  opacity: 0.55;
 }
 
 .picker-model-main {
@@ -188,22 +188,39 @@
   flex: none;
 }
 
-.picker-model-name {
+.picker-model-label {
+  display: grid;
   min-width: 0;
+}
+
+.picker-model-name,
+.picker-model-reason {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.picker-model-name {
   font-weight: 500;
 }
 
+.picker-model-reason {
+  color: var(--t3-contrast-muted-foreground);
+  font-size: 11px;
+}
+
 .picker-model-runtime-tag {
-  flex: none;
+  flex: 0 1 auto;
+  max-inline-size: 40%;
+  overflow: hidden;
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--t3-secondary);
   border: 1px solid var(--t3-contrast-border);
   color: var(--t3-contrast-muted-foreground);
   font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .picker-model-check {

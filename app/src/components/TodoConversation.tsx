@@ -1,6 +1,7 @@
 import {
   ArchiveIcon,
   ChevronDownIcon,
+  ClockIcon,
   EyeIcon,
   FolderIcon,
   GitBranchIcon,
@@ -15,18 +16,22 @@ import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef
 import { t } from "../lib/i18n";
 import { usePreferences } from "../lib/preferences";
 import { conversationRecovery, latestRestartRecoveryPhase } from "../lib/conversationRecovery";
+import { sessionTurnOutcome } from "../lib/todoLifecycle";
 import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, ConversationQueue, RuntimeKind, Session, SessionCheckoutMode, SessionEvent, UploadAttachment, WorkspaceBranchesResult } from "../protocol";
 import {
   addOptimisticMessage,
   findAsyncFailedOptimisticMessages,
   hasUnmatchedOptimisticMessages,
+  isAuthenticationRequired,
+  latestSendOutcome,
   markOptimisticMessageFailed,
+  preSendFailure,
   registerOptimisticRetryHandler,
   removeOptimisticMessage,
   updateOptimisticMessageText,
   useOptimisticMessages,
 } from "../lib/optimisticSend";
-import { approvalReviewerLabel, dateTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
+import { approvalReviewerLabel, dateTime, followupLabel, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import { useApp } from "../state";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
 import { ConversationFilesDialog } from "./ConversationFiles";
@@ -39,6 +44,7 @@ import { codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodex
 import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
 import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels } from "../lib/model-favorites";
 import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
+import { composerShortcuts, matchesShortcut, shortcutLabel } from "../lib/shortcuts";
 import { ConversationContextStrip } from "./ConversationContextStrip";
 import {
   getConversationDraft,
@@ -48,14 +54,22 @@ import {
   type ConversationDraft,
 } from "../lib/conversation-drafts";
 import { appendConversationContext, conversationContextKey, type ConversationContextRef } from "../lib/conversation-context";
+import {
+  clearSendFailure,
+  deferUnsentDraft,
+  removeDeferredDraft,
+  reportSendFailure,
+  useSendFailure,
+} from "../lib/conversation-send-failure";
 import { externalConversationUrl } from "../lib/conversation-links";
 import { openMessage } from "./ConversationSearch";
 import { ConversationQueuePanel, useConversationQueue } from "./ConversationQueuePanel";
 import { ConversationInteraction } from "./ConversationInteraction";
-import { findPendingQuestion, shouldQueueFollowup, steerableTurnId } from "./conversation-composer-state";
+import { findPendingQuestion, isBlockingQuestion, shouldQueueFollowup, steerableTurnId } from "./conversation-composer-state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { ApprovalBanner } from "./chat/ApprovalBanner";
 import { ComposerBanner } from "./chat/ComposerBanner";
+import { ConversationSendNotice } from "./chat/ConversationSendNotice";
 import { ComposerCheckoutMenu, type DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { ComposerPermissionsMenu, iconForPermissionMode, type PermissionOptionItem } from "./chat/ComposerPermissions";
 import { ComposerSendButton, type ComposerSendAction } from "./chat/ComposerSendButton";
@@ -67,7 +81,7 @@ export function canStopConversation(session: Session | undefined) {
   return session?.status === "starting" || session?.status === "running" || session?.status === "waiting_approval";
 }
 
-function TodoConversationStatus({ session, events, connected, submitting, stopping, resuming, recovery, standalone }: {
+function TodoConversationStatus({ session, events, connected, submitting, stopping, resuming, recovery, standalone, followupAt }: {
   session: Session | undefined;
   events: SessionEvent[] | undefined;
   connected: boolean;
@@ -76,15 +90,18 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   resuming: boolean;
   recovery: ReturnType<typeof conversationRecovery>;
   standalone?: boolean;
+  followupAt?: string;
 }) {
   const status = session?.pendingApproval ? "waiting_approval" : session?.status;
+  const outcome = session && sessionTurnOutcome(session);
   const question = activeQuestion(events, session);
   const restartPhase = status === "starting" || status === "interrupted" ? latestRestartRecoveryPhase(events) : undefined;
-  const lastTurn = status === "waiting_input"
+  const lastTurn = status === "waiting_input" && !outcome
     ? events?.reduce<SessionEvent | undefined>((last, event) => {
       if (event.kind === "turn_started" || event.kind === "user_message") return undefined;
       const retry = (event.data as { willRetry?: boolean } | null)?.willRetry;
-      return event.kind === "turn_completed" || (event.kind === "error" && !retry) ? event : last;
+      return event.kind === "turn_completed" || (event.kind === "error" && !retry && !preSendFailure(event))
+        ? event : last;
     }, undefined)
     : undefined;
   let label: string | undefined;
@@ -98,7 +115,7 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   } else if (status === "waiting_approval") {
     label = "等待你的审批";
     tone = "attention";
-  } else if (question) {
+  } else if (question && isBlockingQuestion(question)) {
     label = "等待你的回答";
     tone = "attention";
   } else if (recovery?.kind === "reconnecting" || recovery?.kind === "retrying") {
@@ -114,23 +131,36 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
       : restartPhase === "continuing" ? "正在自动续跑原会话…"
       : status === "starting" || (!standalone && !session) ? "正在启动 Agent…" : "发送中";
     tone = "active";
-  } else if (status === "failed" || lastTurn?.kind === "error" || lastTurn?.status === "failed") {
+  } else if (outcome === "failed" || lastTurn?.kind === "error" || lastTurn?.status === "failed") {
     label = "执行失败";
     tone = "error";
-  } else if (status === "interrupted" || lastTurn?.status === "interrupted") {
+  } else if (outcome === "interrupted" || lastTurn?.status === "interrupted" || lastTurn?.status === "cancelled") {
     label = restartPhase === "restored" ? "原会话已接回，等待继续"
       : restartPhase === "continuationFailed" ? "自动续跑失败，可以手动继续。"
       : restartPhase === "failed" ? "恢复原会话失败。"
       : recovery?.kind === "restart" ? "后台服务已重启，会话已中断"
       : recovery?.kind === "stopped" ? "已停止" : "会话已中断";
-  } else if (status === "completed" || lastTurn?.status === "completed" || lastTurn?.status === "end_turn") {
-    if (!standalone) label = "本轮已完成";
+    tone = "interrupted";
+  } else if (followupAt && status === "waiting_input") {
+    tone = "followup";
+  } else if (outcome === "completed" || lastTurn?.status === "completed" || lastTurn?.status === "end_turn") {
+    if (!standalone) {
+      label = "本轮已完成";
+      tone = "completed";
+    }
   } else if (status && !(standalone && status === "waiting_input")) {
     label = sessionStatusLabel[status];
   }
   return (
     <div className="todo-conversation-status" data-tone={tone} role="status" title={connected ? recovery?.detail : undefined}>
-      {label ? <><span className="todo-status-dot" aria-hidden="true" />{t(label)}</> : null}
+      {tone === "followup" && followupAt ? (
+        <><ClockIcon className="followup-clock" aria-hidden="true" />{followupLabel(followupAt)}</>
+      ) : label ? <><span className="todo-status-dot" aria-hidden="true" />{t(label)}</> : null}
+      {tone === "interrupted" && followupAt ? (
+        <span className="chip blue chip-followup">
+          <ClockIcon className="followup-clock" aria-hidden="true" />{t("下次跟进 · {0}", dateTime(followupAt))}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -458,6 +488,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
   onUseTemporary?: () => void;
   onOpenChanges?: () => void;
   bannerSlot?: ReactNode;
+  followupAt?: string;
 };
 
 type PalettePanel = "commands" | "composerTools" | "context" | "review" | "branches" | "status"
@@ -465,6 +496,18 @@ type PalettePanel = "commands" | "composerTools" | "context" | "review" | "branc
 
 export function ConversationComposer(props: ConversationComposerProps) {
   return <SessionComposer key={props.draftKey} {...props} />;
+}
+
+function restoreUnsentDraft(key: string, draft: ConversationDraft, stashReady: boolean) {
+  if (!hasConversationDraft(draft)) return true;
+  if (!hasConversationDraft(getConversationDraft(key))) {
+    setConversationDraft(key, draft);
+    return true;
+  }
+  const stashKey = `${key}:stash`;
+  if (!stashReady || hasConversationDraft(getConversationDraft(stashKey))) return false;
+  setConversationDraft(stashKey, draft);
+  return true;
 }
 
 function SessionComposer(props: ConversationComposerProps) {
@@ -541,6 +584,24 @@ function SessionComposer(props: ConversationComposerProps) {
   const effectiveRuntime = session
     ? session.runtime
     : activeDraftTarget?.runtime ?? draftAgent?.runtime;
+  const sendFailure = useSendFailure(draftKey);
+  const { latestFailure, deliveredSeq } = useMemo(() => latestSendOutcome(events), [events]);
+  const localFailure = sendFailure.localFailure && sendFailure.localFailure.afterSeq >= deliveredSeq
+    ? sendFailure.localFailure : undefined;
+  const persistedFailure = latestFailure && latestFailure.seq > sendFailure.clearedThrough &&
+    latestFailure.seq > (localFailure?.afterSeq ?? 0) ? latestFailure : undefined;
+  const currentFailure = persistedFailure ?? localFailure;
+  const deferredDraft = sendFailure.deferredDrafts[0];
+  const failureRuntime = (persistedFailure ? undefined : localFailure?.runtime) ?? effectiveRuntime;
+  const authRequired = persistedFailure?.authenticationRequired ?? isAuthenticationRequired(currentFailure?.detail);
+  const failureMessage = currentFailure && (authRequired
+    ? (failureRuntime ? t("请登录 {0} 后重试。", runtimeLabel[failureRuntime]) : t("请登录运行时后重试。"))
+    : (persistedFailure ? undefined : localFailure?.summary) ?? t("消息发送失败，请重试。"));
+  const rawFailureDetail = currentFailure?.detail?.trim();
+  const failureDetail = rawFailureDetail && ![
+    "Antigravity 需要登录。",
+    "Antigravity 需要登录，消息尚未发送。",
+  ].includes(rawFailureDetail) ? t(rawFailureDetail) : undefined;
   const codex = effectiveRuntime === "codex";
   const acp = effectiveRuntime === "dsh" || effectiveRuntime === "antigravity";
   const codexCatalogModels = bootstrap?.runtimes.find((entry) => entry.kind === "codex")?.models ?? [];
@@ -888,7 +949,8 @@ function SessionComposer(props: ConversationComposerProps) {
     const timer = window.setTimeout(() => setQuotaClock(Date.now()), Math.min(Math.max(resetAt - Date.now(), 0) + 20, 2_147_483_647));
     return () => window.clearTimeout(timer);
   }, [metadata.runtimeLimit?.kind, resetAt, quotaClock]);
-  const { runningSendBehavior } = usePreferences();
+  const { runningSendBehavior, composerSendKey, shortcuts } = usePreferences();
+  const sendKeys = composerShortcuts[composerSendKey];
   const steerTurnId = useMemo(() => steerableTurnId(session, events, stopping), [session, events, stopping]);
   const canSteerCodex = Boolean(steerTurnId && codex);
   const canSteerAcp = Boolean(steerTurnId && acp);
@@ -1217,19 +1279,21 @@ function SessionComposer(props: ConversationComposerProps) {
     queue: t(queue?.paused ? "加入消息队列" : "发送到下一轮"),
     steer: t(codex ? "追加到当前回合" : "打断当前回合，立即发送"),
   };
-  const runningPlaceholder = canSteerCodex
-    ? (runningSendBehavior === "immediate" ? "运行中：Enter 追加当前轮，⌘↵ 排队下一轮…" : "运行中：Enter 排队下一轮，⌘↵ 追加当前轮…")
-    : canSteerAcp
-      ? (runningSendBehavior === "immediate" ? "运行中：Enter 打断并立即发送，⌘↵ 排队下一轮…" : "运行中：Enter 排队下一轮，⌘↵ 打断并立即发送…")
-      : "运行中：发消息将排到下一轮…";
-  const messagePlaceholder = !connected ? "连接恢复后可发消息"
-    : stopping ? "正在停止…"
-    : resuming ? "正在恢复原会话…"
-    : recovery?.kind === "reconnecting" ? "模型正在重连，发消息将排到下一轮…"
-    : recovery?.kind === "retrying" ? "模型正在重试，发消息将排到下一轮…"
+  const queueHint = t("排队下一轮");
+  const steerHint = t(canSteerCodex ? "追加当前轮" : "打断并立即发送");
+  const runningPlaceholder = canSteerCodex || canSteerAcp
+    ? t("运行中：{0} {1}，{2} {3}…", shortcutLabel(sendKeys.send),
+      runningSendBehavior === "immediate" ? steerHint : queueHint, shortcutLabel(sendKeys.alternate),
+      runningSendBehavior === "immediate" ? queueHint : steerHint)
+    : t("运行中：发消息将排到下一轮…");
+  const messagePlaceholder = !connected ? t("连接恢复后可发消息")
+    : stopping ? t("正在停止…")
+    : resuming ? t("正在恢复原会话…")
+    : recovery?.kind === "reconnecting" ? t("模型正在重连，发消息将排到下一轮…")
+    : recovery?.kind === "retrying" ? t("模型正在重试，发消息将排到下一轮…")
     : displayBusy ? runningPlaceholder
-    : session?.status === "interrupted" ? "在此会话发新消息继续…"
-    : queueNext ? "消息可排到下一轮…" : "发消息…（@ 引用文件或对话，/ 命令，$ 技能）";
+    : session?.status === "interrupted" ? t("在此会话发新消息继续…")
+    : queueNext ? t("消息可排到下一轮…") : t("发消息…（@ 引用文件或对话，/ 命令，$ 技能）");
   const footerWorkspace = bootstrap?.workspaces.find((entry) => entry.id === allowedWorkspaceId);
   const footerWorkspaceLabel = workspaceName ?? footerWorkspace?.name ?? t("临时工作区");
   const footerWorkspacePath = session?.worktreePath ?? footerWorkspace?.path;
@@ -1337,6 +1401,7 @@ function SessionComposer(props: ConversationComposerProps) {
     value: string,
     mode: "message" | "command" | "steer" | "queue" | "startTodo" = "message",
     overrideDraft?: ConversationDraft,
+    retryMessageId?: string,
   ) {
     const direct = mode === "command";
     const steer = mode === "steer";
@@ -1357,18 +1422,23 @@ function SessionComposer(props: ConversationComposerProps) {
     setSending(true);
     setPanel(null);
     setAttachmentError("");
+    if (session && retryMessageId) removeOptimisticMessage(session.id, retryMessageId);
 
     const snapshotDraft: ConversationDraft = {
       text: sourceDraft.text,
       context: [...sourceDraft.context],
       files: [...sourceDraft.files],
     };
+    const afterSeq = Math.max(events?.at(-1)?.seq ?? 0, session?.eventCount ?? 0);
+    const recordFailure = (detail?: string, summary?: string) => {
+      reportSendFailure(draftKey, { afterSeq, detail, summary, runtime: effectiveRuntime });
+    };
     const optimisticSessionId = session && !direct && (!steer || acp) && !startFromTodo ? session.id : undefined;
     let optimisticMessageId: string | undefined;
     let optimisticQueueId: string | undefined;
     let clearedOptimistically = false;
 
-    const cleanupOptimistic = () => {
+    const handleSyncFailure = () => {
       if (optimisticSessionId && optimisticMessageId) {
         removeOptimisticMessage(optimisticSessionId, optimisticMessageId);
         optimisticMessageId = undefined;
@@ -1377,31 +1447,9 @@ function SessionComposer(props: ConversationComposerProps) {
         removeOptimisticQueueEntry(optimisticQueueId);
         optimisticQueueId = undefined;
       }
-    };
-    const restoreFailedDraft = () => {
       if (!clearedOptimistically && !overrideDraft) return;
-      let needsStash = false;
-      setConversationDraft(draftKey, (current) => {
-        if (!hasConversationDraft(current)) return snapshotDraft;
-        needsStash = true;
-        return current;
-      });
-      if (needsStash) {
-        setConversationDraft(`${draftKey}:stash`, (current) =>
-          hasConversationDraft(current) ? current : snapshotDraft,
-        );
-      }
-    };
-    const handleSyncFailure = (errorMessage?: string) => {
-      if (overrideDraft && optimisticSessionId && optimisticMessageId) {
-        markOptimisticMessageFailed(optimisticSessionId, optimisticMessageId, errorMessage);
-        if (optimisticQueueId) {
-          removeOptimisticQueueEntry(optimisticQueueId);
-          optimisticQueueId = undefined;
-        }
-      } else {
-        cleanupOptimistic();
-        restoreFailedDraft();
+      if (!restoreUnsentDraft(draftKey, snapshotDraft, stash.ready)) {
+        deferUnsentDraft(draftKey, snapshotDraft);
       }
     };
 
@@ -1435,7 +1483,7 @@ function SessionComposer(props: ConversationComposerProps) {
                 ? URL.createObjectURL(file)
                 : undefined,
           })),
-          afterSeq: Math.max(events?.at(-1)?.seq ?? 0, session?.eventCount ?? 0),
+          afterSeq,
           draftKey,
           draftSnapshot: snapshotDraft,
         });
@@ -1462,7 +1510,7 @@ function SessionComposer(props: ConversationComposerProps) {
       for (const reference of direct ? [] : snapshotDraft.context) {
         if (reference.kind !== "thread") continue;
         const excerpt = await rpc<{ title: string; messages: Array<{ role: string; text: string }> }>(
-          "session.contextExcerpt", { sessionId: reference.sessionId },
+          "session.contextExcerpt", { sessionId: reference.sessionId }, { quiet: true },
         );
         payload += "\n\nReferenced conversation excerpt\n" + JSON.stringify(excerpt);
       }
@@ -1479,15 +1527,13 @@ function SessionComposer(props: ConversationComposerProps) {
       }
       const latest = liveSendState.current;
       if (steer && (!steerTurnId || (!codex && latest.steerTurnId !== steerTurnId))) {
-        const err = t("当前回合已变更，消息仍在输入框。");
-        handleSyncFailure(err);
-        setAttachmentError(err);
+        handleSyncFailure();
+        recordFailure(undefined, t("当前回合已变更，消息仍在输入框。"));
         return;
       }
       if (latest.stopping) {
-        const err = t("正在停止…");
-        handleSyncFailure(err);
-        setAttachmentError(err);
+        handleSyncFailure();
+        recordFailure(undefined, t("正在停止…"));
         return;
       }
       const willQueue = !direct && !steer && Boolean(session &&
@@ -1518,7 +1564,7 @@ function SessionComposer(props: ConversationComposerProps) {
                   ? URL.createObjectURL(file)
                   : undefined,
             })),
-            afterSeq: Math.max(events?.at(-1)?.seq ?? 0, session?.eventCount ?? 0),
+            afterSeq,
             draftKey,
             draftSnapshot: snapshotDraft,
           });
@@ -1547,16 +1593,13 @@ function SessionComposer(props: ConversationComposerProps) {
       const sentOk = typeof result === "boolean" ? result : Boolean(result?.ok);
       if (!sentOk) {
         const sendError = typeof result === "object" && result?.error ? result.error : undefined;
-        handleSyncFailure(sendError);
-        if (mounted.current) {
-          const retry = t("消息发送失败，请重试。");
-          const error = sendError && steer && codex
-            ? `${t("消息仍在输入框。")} ${t(sendError)}`
-            : sendError ? `${retry} ${sendError}` : retry;
-          setAttachmentError(error);
-        }
+        handleSyncFailure();
+        recordFailure(sendError, steer && codex ? t("消息仍在输入框。") : undefined);
         return;
       }
+      const queued = willQueue || (typeof result === "object" && Boolean(result.queue));
+      // A queue acknowledgement stores the draft. Delivery clears the persisted failure.
+      clearSendFailure(draftKey, queued ? undefined : afterSeq);
       if (optimisticQueueId) {
         removeOptimisticQueueEntry(optimisticQueueId);
         optimisticQueueId = undefined;
@@ -1583,15 +1626,8 @@ function SessionComposer(props: ConversationComposerProps) {
       }
     } catch (error) {
       const errorText = error instanceof Error ? error.message : undefined;
-      handleSyncFailure(errorText);
-      if (mounted.current) {
-        const message = reading && errorText
-          ? errorText
-          : errorText
-            ? `${t("消息发送失败，请重试。")} ${errorText}`
-            : t("消息发送失败，请重试。");
-        setAttachmentError(message);
-      }
+      handleSyncFailure();
+      recordFailure(errorText, reading ? errorText : undefined);
     } finally {
       sendingNow.current = false;
       if (mounted.current) setSending(false);
@@ -1604,17 +1640,8 @@ function SessionComposer(props: ConversationComposerProps) {
   useEffect(() => {
     if (!sessionId) return;
     return registerOptimisticRetryHandler(sessionId, (entry) => {
-      const snapshot = entry.draftSnapshot;
-      removeOptimisticMessage(sessionId, entry.id);
-      if (snapshot) {
-        void latestTransmitRef.current(snapshot.text, "message", snapshot);
-      } else {
-        void latestTransmitRef.current(entry.text, "message", {
-          text: entry.text,
-          context: [],
-          files: [],
-        });
-      }
+      const snapshot = entry.draftSnapshot ?? { text: entry.text, context: [], files: [] };
+      void latestTransmitRef.current(snapshot.text, "message", snapshot, entry.id);
     });
   }, [sessionId]);
 
@@ -1626,21 +1653,23 @@ function SessionComposer(props: ConversationComposerProps) {
       session?.status,
     );
     if (!failed.length) return;
-    for (const { entry, error } of failed) {
+    for (const { entry, error, beforeSend } of failed) {
+      if (beforeSend && entry.draftSnapshot) {
+        if (!restoreUnsentDraft(draftKey, entry.draftSnapshot, stash.ready)) {
+          deferUnsentDraft(draftKey, entry.draftSnapshot);
+        }
+        removeOptimisticMessage(sessionId, entry.id);
+        continue;
+      }
       if (entry.draftSnapshot && !hasConversationDraft(getConversationDraft(draftKey))) {
         setConversationDraft(draftKey, entry.draftSnapshot);
         removeOptimisticMessage(sessionId, entry.id);
-        setAttachmentError(
-          error
-            ? `${t("消息未发送，已恢复到输入框：")}${error}`
-            : t("消息未发送，已恢复到输入框。"),
-        );
         requestAnimationFrame(() => textarea.current?.focus());
       } else {
         markOptimisticMessageFailed(sessionId, entry.id, error);
       }
     }
-  }, [sending, sessionId, draftReady, optimisticMessages, events, session?.status, draftKey]);
+  }, [sending, sessionId, draftReady, optimisticMessages, events, session?.status, draftKey, stash.ready]);
 
   function openPanel(next: PalettePanel, parent?: PalettePanel, anchor = popoverAnchor.current) {
     popoverAnchor.current = anchor ?? promptElement();
@@ -1975,19 +2004,23 @@ function SessionComposer(props: ConversationComposerProps) {
     sendingNow.current = true;
     setResuming(true);
     setAttachmentError("");
+    const afterSeq = Math.max(events?.at(-1)?.seq ?? 0, session.eventCount);
     try {
       await rpc("session.resume", { sessionId: session.id }, { quiet: true });
+      clearSendFailure(draftKey, afterSeq);
       void refresh().catch(() => {});
     } catch (error) {
-      if (mounted.current) setAttachmentError(error instanceof Error
-        ? t("恢复原会话失败：{0}", t(error.message)) : t("恢复原会话失败"));
+      reportSendFailure(draftKey, {
+        afterSeq, runtime: session.runtime, summary: t("恢复原会话失败"),
+        detail: error instanceof Error ? error.message : undefined,
+      });
     } finally {
       sendingNow.current = false;
       if (mounted.current) setResuming(false);
     }
   }
 
-  function onKeyDown(event: ComposerKeyDownEvent) {
+  function onKeyDown(event: ComposerKeyDownEvent, fromPrompt = false) {
     const isComposing = event.nativeEvent
       ? Boolean(event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)
       : Boolean(event.isComposing || event.keyCode === 229);
@@ -2020,10 +2053,7 @@ function SessionComposer(props: ConversationComposerProps) {
         return;
       }
     }
-    const promptEl = promptElement();
-    const isPromptEvent = event.currentTarget !== paletteSearch.current &&
-      Boolean(promptEl && (event.currentTarget === promptEl || (event.target instanceof Node && promptEl.contains(event.target))));
-    if (!panel && isPromptEvent &&
+    if (!panel && fromPrompt &&
         (event.key === "ArrowUp" || event.key === "ArrowDown") &&
         (historyIndex !== undefined || (!text && event.key === "ArrowUp")) &&
         unmodified) {
@@ -2040,11 +2070,12 @@ function SessionComposer(props: ConversationComposerProps) {
         return;
       }
     }
-    if (event.key === "Enter" && !event.shiftKey && !event.altKey && isPromptEvent) {
+    const alternateKey = matchesShortcut(event, sendKeys.alternate);
+    if (fromPrompt && (matchesShortcut(event, sendKeys.send) || alternateKey)) {
       event.preventDefault();
       if (!event.repeat) {
         if (showResume) void resumeConversation();
-        else send(event.metaKey || event.ctrlKey ? alternateSendAction : undefined);
+        else send(alternateKey ? alternateSendAction : undefined);
       }
     }
   }
@@ -2073,7 +2104,7 @@ function SessionComposer(props: ConversationComposerProps) {
           closePicker();
           return;
         }
-        if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "m") {
+        if (matchesShortcut(event, shortcuts.model)) {
           if (canChooseModel) {
             event.preventDefault();
             if (pickerOpen === "model") closePicker();
@@ -2090,9 +2121,10 @@ function SessionComposer(props: ConversationComposerProps) {
         <ComposerBanner.Column>
           {bannerSlot}
           {session && question ? (
-            <ConversationInteraction data={question.data} disabled={!connected || stopping}
-              onAnswer={(requestId, answers) => rpc("session.answerQuestion", { sessionId: session.id, requestId, answers })}
-              onCancel={() => rpc("session.interrupt", { sessionId: session.id })} />
+            <ConversationInteraction event={question}
+              disabledReason={!connected ? "连接恢复后可用" : stopping ? "正在停止…" : undefined}
+              onAnswer={(requestId, answers) => rpc("session.answerQuestion", { sessionId: session.id, requestId, answers }, { quiet: true })}
+              onCancel={() => rpc("session.interrupt", { sessionId: session.id }, { quiet: true })} />
           ) : null}
           {session && metadata.runtimeLimit ? (
             <ComposerBanner.Attachment>
@@ -2111,7 +2143,20 @@ function SessionComposer(props: ConversationComposerProps) {
             </ComposerBanner.Attachment>
           ) : null}
           {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest}
-            online={connected} steerTurnId={steerTurnId} stopping={stopping} /> : null}
+            online={connected} steerTurnId={steerTurnId} stopping={stopping || Boolean(question && isBlockingQuestion(question))}
+            recoverEdit={(edit) => {
+              if (draftReady && !hasConversationDraft(getConversationDraft(draftKey))) {
+                setDraft({ text: edit });
+                toast(t("排队消息已开始发送，编辑内容已放回草稿。"), "success");
+                return true;
+              }
+              if (stash.ready && !hasConversationDraft(getConversationDraft(draftKey + ":stash"))) {
+                stash.setDraft({ text: edit });
+                toast(t("排队消息已开始发送，编辑内容已暂存。"), "success");
+                return true;
+              }
+              return false;
+            }} /> : null}
           {draftPatch && !draftPatch.reference && hasStash && hasConversationDraft(draft) ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root variant="info" density="comfortable" role="status">
@@ -2140,6 +2185,20 @@ function SessionComposer(props: ConversationComposerProps) {
             </ComposerBanner.Attachment>
           ) : null}
         </ComposerBanner.Column>
+        {failureMessage || deferredDraft ? (
+          <ConversationSendNotice
+            key={`${persistedFailure?.seq ?? localFailure?.afterSeq ?? ""}:${failureDetail ?? ""}`}
+            message={failureMessage}
+            detail={failureDetail !== failureMessage ? failureDetail : undefined}
+            recoveryDisabled={!draftReady || (hasConversationDraft(draft) && (!stash.ready || hasStash))}
+            recover={deferredDraft ? () => {
+              if (restoreUnsentDraft(draftKey, deferredDraft, stash.ready)) {
+                removeDeferredDraft(draftKey);
+                textarea.current?.focus({ preventScroll: true });
+              }
+            } : undefined}
+          />
+        ) : null}
         <ComposerSurface.Host>
           <div
             className={composerMainSurfaceClassName("compose todo-composer")}
@@ -2272,8 +2331,11 @@ function SessionComposer(props: ConversationComposerProps) {
         onPreviewOpenChange={setPreviewOpen}
         onPasteFile={(file) => addFiles([file])}
         onFocus={() => { if (pickerOpen) setPickerOpen(null); }}
-        onCursorChange={setCursor}
-        onValueChange={(value, cursor, anchor) => {
+        onCursorChange={(nextCursor, inCode) => {
+          setCursor(nextCursor);
+          if (inCode && filterFromInput) setPanel(null);
+        }}
+        onValueChange={(value, cursor, anchor, inCode) => {
           if (pickerOpen) setPickerOpen(null);
           popoverAnchor.current = anchor;
           setCursor(cursor);
@@ -2282,15 +2344,18 @@ function SessionComposer(props: ConversationComposerProps) {
           setActiveCommand(0);
           setFilter("");
           setParentPanel(undefined);
-          const slash = commandPrefix.test(value);
-          const inline = inlineTrigger.exec(value.slice(0, cursor))?.[1];
+          const slash = !inCode && commandPrefix.test(value);
+          const inline = inCode ? undefined : inlineTrigger.exec(value.slice(0, cursor))?.[1];
           setFilterFromInput(true);
           setPanel(slash ? "commands" : inline === "@" ? "mentions" : inline === "#" && allowedWorkspaceId
             ? "prs" : inline === "$" ? "skills" : null);
         }}
         onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; }}
-        onKeyDown={onKeyDown}
+        enterInsertsLine={composerSendKey === "modEnter"}
+        keyboardHelp={t("{0} 发送，{1} 换行。Tab 缩进，Shift+Tab 减少缩进。先按 Esc 再按 Tab 可移出输入框。",
+          shortcutLabel(sendKeys.send), shortcutLabel(sendKeys.newline))}
+        onKeyDown={(event) => onKeyDown(event, true)}
         onPaste={(event) => {
           const isImage = (file: File) =>
             file.type.startsWith("image/") || (!file.type && /\.(png|jpe?g|gif|webp)$/i.test(file.name));
@@ -2300,7 +2365,7 @@ function SessionComposer(props: ConversationComposerProps) {
           if (!pasted.length || editingLocked) return;
           if (addFiles(pasted)) event.preventDefault();
         }}
-        placeholder={t(messagePlaceholder)}
+        placeholder={messagePlaceholder}
         aria-label={t("发送消息")}
         aria-autocomplete="list"
         aria-controls={menu && !searchablePanel ? commandsId : undefined}
@@ -2367,7 +2432,8 @@ function SessionComposer(props: ConversationComposerProps) {
               disabled={submitting || sending || !connected}
               title={offline}
               data-tooltip={offline ? undefined : t("切换模型、思考强度与速度")}
-              data-tooltip-detail={offline ? undefined : t("仅应用于此会话 · ⌘⇧M")}
+              data-tooltip-detail={offline ? undefined : shortcuts.model
+                ? t("仅应用于此会话 · {0}", shortcutLabel(shortcuts.model)) : t("仅应用于此会话")}
               onClick={() => pickerOpen === "model" ? closePicker() : openPicker("model")}
               aria-haspopup="dialog" aria-expanded={pickerOpen === "model"}
               aria-label={t("模型") + " " + (activeModelName || t("选择模型"))}>
@@ -2457,7 +2523,7 @@ function SessionComposer(props: ConversationComposerProps) {
                 : <PlayIcon className="size-4 fill-current" aria-hidden="true" />}
             </button>
           ) : (
-            <ComposerSendButton action={primarySendAction} alternate={alternateSendAction} labels={sendLabels}
+            <ComposerSendButton action={primarySendAction} alternate={alternateSendAction} labels={sendLabels} keys={sendKeys}
               disabled={!canSend} onSend={send} />
           )}
         </div>
@@ -2532,13 +2598,14 @@ function SessionComposer(props: ConversationComposerProps) {
           </div>
           {!standalone ? (
             <div className="composer-footer-right">
-              <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery }} submitting={submitting || sending || optimisticBusy} />
+              <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery }}
+                submitting={submitting || sending || optimisticBusy} followupAt={props.followupAt} />
               <button type="button" className="composer-footer-pill composer-footer-search"
-                data-tooltip={t("搜索对话与消息")} data-tooltip-detail="⌘K"
+                data-tooltip={t("搜索对话与消息")} data-tooltip-detail={shortcuts.search ? shortcutLabel(shortcuts.search) : undefined}
                 aria-label={t("搜索对话与消息")}
                 onClick={() => window.dispatchEvent(new Event("agenta:open-search"))}>
                 <SearchIcon className="size-3" aria-hidden="true" />
-                <span>⌘K</span>
+                {shortcuts.search ? <span>{shortcutLabel(shortcuts.search)}</span> : null}
               </button>
             </div>
           ) : null}

@@ -1,6 +1,9 @@
-import { ArrowUpIcon, Clock3Icon, ImageIcon, PaperclipIcon, PencilIcon, PlayIcon, XIcon } from "lucide-react";
+import { ArrowUpIcon, Clock3Icon, CopyIcon, ImageIcon, PaperclipIcon, PencilIcon, PlayIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
+import { usePreferences } from "../lib/preferences";
+import { matchesShortcut } from "../lib/shortcuts";
 import type { ConversationQueue, QueuedConversationMessage, Session } from "../protocol";
 import { useApp } from "../state";
 import { ComposerBanner } from "./chat/ComposerBanner";
@@ -109,6 +112,7 @@ export function ConversationQueuePanel({
   online,
   steerTurnId,
   stopping,
+  recoverEdit,
 }: {
   session: Session;
   queue: ConversationQueue;
@@ -116,15 +120,23 @@ export function ConversationQueuePanel({
   online: boolean;
   steerTurnId?: string;
   stopping: boolean;
+  recoverEdit: (text: string) => boolean;
 }) {
-  const [editing, setEditing] = useState<{ id: string; text: string }>();
+  const { toast } = useApp();
+  const { shortcuts: { editQueued, sendQueued } } = usePreferences();
+  const [editing, setEditing] = useState<{ id: string; text: string; original: string }>();
+  const [recovered, setRecovered] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [sendError, setSendError] = useState<string>();
+  const queueRoot = useRef<HTMLDivElement>(null);
+  const requestInFlight = useRef(false);
   const busy = ["starting", "running", "waiting_approval"].includes(session.status);
   const canSendNow = !stopping && !session.pendingApproval && (!busy || Boolean(steerTurnId));
   const error = sendError || queue.error;
 
-  async function apply(method: string, params?: Record<string, unknown>) {
+  const apply = useCallback(async (method: string, params?: Record<string, unknown>) => {
+    if (!online || requestInFlight.current) return;
+    requestInFlight.current = true;
     setSaving(true);
     setSendError(undefined);
     try {
@@ -135,21 +147,70 @@ export function ConversationQueuePanel({
         setSendError(error.message);
       }
     } finally {
+      requestInFlight.current = false;
       setSaving(false);
     }
-  }
+  }, [online, request, session.runtime]);
 
-  if (!queue.messages.length) return null;
+  const sendNow = useCallback((entry: QueuedConversationMessage) => {
+    if (!canSendNow || queue.sendingId || isOptimistic(entry)) return;
+    void apply("session.queueSendNow", {
+      id: entry.id,
+      ...(session.runtime === "codex" ? { expectedTurnId: steerTurnId ?? null } : {}),
+    });
+  }, [apply, canSendNow, queue.sendingId, session.runtime, steerTurnId]);
+
+  // Preserve a dirty text edit if the queue advances while it is open.
+  // T3 Code: packages/client-runtime/src/queuedRunEdit.ts (MIT, docs/licenses/t3code.txt).
+  useEffect(() => {
+    if (!editing || saving || queue.messages.some(({ id }) => id === editing.id)) return;
+    setEditing(undefined);
+    if (editing.text.trim() && editing.text !== editing.original && !recoverEdit(editing.text)) {
+      setRecovered(editing.text);
+    }
+  }, [editing, queue.messages, recoverEdit, saving]);
+
+  useEffect(() => {
+    if (!queue.messages.length || !online || saving || editing) return;
+    const workspace = queueRoot.current?.closest(".conversation-workspace");
+    if (!workspace) return;
+    function onKeyDown(event: Event) {
+      if (!(event instanceof KeyboardEvent) || event.defaultPrevented || event.repeat ||
+          event.isComposing || event.keyCode === 229) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || target.closest("[role=dialog], [role=menu], .conversation-reader-page")) return;
+      if (matchesShortcut(event, sendQueued)) {
+        if (!canSendNow || queue.sendingId || target.closest("input, textarea, select")) return;
+        const first = queue.messages.find((entry) => !isOptimistic(entry));
+        if (!first) return;
+        event.preventDefault();
+        event.stopPropagation();
+        sendNow(first);
+      } else if (matchesShortcut(event, editQueued)) {
+        if (!isAtComposerStart(target) || workspace?.querySelector(".composer-palette:popover-open")) return;
+        const latest = [...queue.messages].reverse().find((entry) => entry.id !== queue.sendingId && !isOptimistic(entry));
+        if (!latest) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setEditing({ id: latest.id, text: latest.text, original: latest.text });
+      }
+    }
+    workspace.addEventListener("keydown", onKeyDown, true);
+    return () => workspace.removeEventListener("keydown", onKeyDown, true);
+  }, [canSendNow, editing, editQueued, online, queue.messages, queue.sendingId, saving, sendNow, sendQueued]);
+
+  if (!queue.messages.length && !recovered) return null;
 
   return (
     <ComposerBanner.Attachment>
       <ComposerBanner.Root
+        ref={queueRoot}
         density="comfortable"
         className="conversation-queue"
         role="region"
         aria-label={t("消息队列")}
       >
-        <ComposerBanner.Row>
+        {queue.messages.length ? <ComposerBanner.Row>
           <ComposerBanner.Icon>
             <Clock3Icon className="size-3.5 text-muted-foreground" aria-hidden="true" />
           </ComposerBanner.Icon>
@@ -174,15 +235,27 @@ export function ConversationQueuePanel({
               </Button>
             </ComposerBanner.Actions>
           ) : null}
-        </ComposerBanner.Row>
+        </ComposerBanner.Row> : null}
         {error ? (
           <p className="conversation-queue-error mt-1 ps-7 text-xs text-error-foreground" role="status">
             {t(error)}
           </p>
         ) : null}
+        {recovered ? (
+          <div className="conversation-queue-recovered">
+            <span role="status">{t("排队消息已开始发送，编辑内容已保留。")}</span>
+            <pre>{recovered}</pre>
+            <ComposerBanner.Actions>
+              <Button size="xs" variant="ghost" onClick={() => void copyTextWithFeedback(recovered, toast)}>
+                <CopyIcon className="size-3" />{t("复制")}
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setRecovered(undefined)}>{t("关闭")}</Button>
+            </ComposerBanner.Actions>
+          </div>
+        ) : null}
         <ul className="mt-1.5 space-y-1 ps-7">
           {queue.messages.map((entry) => {
-            const sending = entry.id === queue.sendingId || entry.id.startsWith("opt-queue-");
+            const sending = entry.id === queue.sendingId || isOptimistic(entry);
             return (
               <li key={entry.id}>
                 {editing?.id === entry.id ? (
@@ -193,10 +266,20 @@ export function ConversationQueuePanel({
                       autoFocus
                       rows={3}
                       value={editing.text}
-                      onChange={(event) => setEditing({ id: entry.id, text: event.target.value })}
+                      disabled={saving || sending}
+                      onChange={(event) => setEditing({ ...editing, text: event.target.value })}
                       onKeyDown={(event) => {
-                        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                        if (event.nativeEvent.isComposing || event.keyCode === 229 || saving) return;
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
                           setEditing(undefined);
+                        } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !sending &&
+                            editing.text !== editing.original &&
+                            (editing.text.trim() || entry.attachmentNames.length)) {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          void apply("session.queueEdit", { id: entry.id, text: editing.text });
                         }
                       }}
                     />
@@ -206,7 +289,7 @@ export function ConversationQueuePanel({
                       </span>
                     ) : null}
                     <div className="conversation-feature-actions flex justify-end gap-1.5">
-                      <Button size="xs" variant="ghost" onClick={() => setEditing(undefined)}>
+                      <Button size="xs" variant="ghost" disabled={saving} onClick={() => setEditing(undefined)}>
                         {t("取消")}
                       </Button>
                       <Button
@@ -216,6 +299,7 @@ export function ConversationQueuePanel({
                           !online ||
                           saving ||
                           sending ||
+                          editing.text === editing.original ||
                           (!editing.text.trim() && !entry.attachmentNames.length)
                         }
                         onClick={() =>
@@ -265,10 +349,7 @@ export function ConversationQueuePanel({
                             size="xs"
                             variant="ghost"
                             disabled={!online || saving || Boolean(queue.sendingId)}
-                            onClick={() => void apply("session.queueSendNow", {
-                              id: entry.id,
-                              ...(session.runtime === "codex" ? { expectedTurnId: steerTurnId ?? null } : {}),
-                            })}
+                            onClick={() => sendNow(entry)}
                           >
                             <ArrowUpIcon className="size-3" />
                             <span>{t("立即发送")}</span>
@@ -278,7 +359,7 @@ export function ConversationQueuePanel({
                           size="xs"
                           variant="ghost"
                           disabled={!online || saving}
-                          onClick={() => setEditing({ id: entry.id, text: entry.text })}
+                          onClick={() => setEditing({ id: entry.id, text: entry.text, original: entry.text })}
                         >
                           <PencilIcon className="size-3" />
                           <span>{t("编辑")}</span>
@@ -303,4 +384,18 @@ export function ConversationQueuePanel({
       </ComposerBanner.Root>
     </ComposerBanner.Attachment>
   );
+}
+
+function isOptimistic(entry: QueuedConversationMessage) {
+  return entry.id.startsWith("opt-queue-");
+}
+
+function isAtComposerStart(target: Element) {
+  const composer = target.closest("[data-composer-input]");
+  const selection = target.ownerDocument.getSelection();
+  if (!composer || !selection?.isCollapsed || !selection.anchorNode || !composer.contains(selection.anchorNode)) return false;
+  const beforeCaret = target.ownerDocument.createRange();
+  beforeCaret.selectNodeContents(composer);
+  beforeCaret.setEnd(selection.anchorNode, selection.anchorOffset);
+  return !beforeCaret.toString() && !beforeCaret.cloneContents().querySelector("br, img, [contenteditable=false]");
 }

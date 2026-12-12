@@ -6,10 +6,11 @@ use agenta_core::{
     service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON},
 };
 use agenta_protocol::{
-    CreateSessionParams, RuntimeKind, SendMessageParams, ServerEvent, SessionStatus, TodoStatus,
+    BackgroundLaunchWindow, BackgroundLimits, CreateSessionParams, RuntimeKind, SendMessageParams,
+    ServerEvent, SessionStatus, TodoStatus,
 };
 use anyhow::{anyhow, Context, Result};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use std::time::Duration as StdDuration;
 use tokio::sync::watch;
 
@@ -17,27 +18,25 @@ const MAX_DELIVERY_ATTEMPTS: u32 = 3;
 const INTERRUPTED_DISPATCH_REASON: &str = "后台任务提交时守护进程中断，请核对会话后继续";
 const UNCONFIRMED_DISPATCH_REASON: &str = "后台运行的交付结果未能确认，请核对会话";
 
-struct Limits {
-    concurrent: i64,
-    daily: i64,
-    per_todo: i64,
-}
-
-impl Limits {
-    fn from_env() -> Self {
-        fn read(name: &str, default: i64) -> i64 {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(default)
-        }
-        Self {
-            concurrent: read("AGENTA_BACKGROUND_CONCURRENCY", 3),
-            daily: read("AGENTA_BACKGROUND_RUNS_PER_DAY", 48),
-            per_todo: read("AGENTA_TODO_RUNS_PER_DAY", 6),
-        }
+pub(crate) fn legacy_background_limits() -> Option<BackgroundLimits> {
+    fn read(name: &str) -> Option<u32> {
+        std::env::var(name).ok()?.parse().ok().filter(|count| *count > 0)
     }
+    let sessions = read("AGENTA_BACKGROUND_CONCURRENCY");
+    let total = read("AGENTA_BACKGROUND_RUNS_PER_DAY");
+    let per_todo = read("AGENTA_TODO_RUNS_PER_DAY");
+    // Only import an administrator's explicit overrides. A stored preference
+    // takes precedence, including one that explicitly disables all limits.
+    (sessions.is_some() || total.is_some() || per_todo.is_some()).then_some(BackgroundLimits {
+        enabled: true,
+        max_concurrent_sessions: Some(sessions.unwrap_or(3)),
+        max_concurrent_timers: None,
+        launch_window: Some(BackgroundLaunchWindow {
+            hours: 24,
+            max_total: Some(total.unwrap_or(48)),
+            max_per_todo: Some(per_todo.unwrap_or(6)),
+        }),
+    })
 }
 
 fn broadcast(state: &AppState, changes: Changes) {
@@ -74,11 +73,12 @@ pub(crate) async fn recover(state: &AppState) -> Result<()> {
     for event in automation::recover(&state.store).await? {
         finish(state, &event, Some(INTERRUPTED_DISPATCH_REASON), true).await?;
     }
+    automation::background::recover_quota_blocked_followups(&state.store).await?;
+    automation::recheck_limit_waits(&mut *state.store.pool().acquire().await?).await?;
     Ok(())
 }
 
 pub(crate) async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
-    let limits = Limits::from_env();
     let mut interval = tokio::time::interval(StdDuration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut watchdog_timer = tokio::time::interval(StdDuration::from_secs(30));
@@ -106,7 +106,7 @@ pub(crate) async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
                 }
                 for _ in 0..32 {
                     if *stop.borrow() { return; }
-                    match next_event(&state, &limits).await {
+                    match next_event_inner(&state, true).await {
                         Ok(true) => {}
                         Ok(false) => break,
                         Err(error) => {
@@ -138,13 +138,8 @@ async fn tick(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-async fn next_event(state: &AppState, limits: &Limits) -> Result<bool> {
-    next_event_inner(state, limits, true).await
-}
-
 async fn next_event_inner(
     state: &AppState,
-    limits: &Limits,
     spawn_chief_review: bool,
 ) -> Result<bool> {
     // Todo pause/resume uses this same lock. Check the persisted pause on
@@ -181,7 +176,7 @@ async fn next_event_inner(
             }
             .await
         }
-        "start" => start(state, &event, limits).await,
+        "start" => start(state, &event).await,
         agenta_core::spaces::FOLLOWUP_EVENT => {
             // The Hub commits the queue lease, shared run and plan together.
             // A storage error leaves the lease recoverable without a runtime handoff.
@@ -206,32 +201,20 @@ async fn next_event_inner(
 
 #[cfg(test)]
 pub(crate) async fn deliver_next_for_test(state: &AppState) -> Result<bool> {
-    next_event_inner(
-        state,
-        &Limits {
-            concurrent: i64::MAX,
-            daily: i64::MAX,
-            per_todo: i64::MAX,
-        },
-        false,
-    )
-    .await
+    next_event_inner(state, false).await
 }
 
 async fn defer(state: &AppState, event: &Event, reason: &str) -> Result<()> {
-    automation::defer_with_reason(
-        &state.store,
-        event,
-        Utc::now() + Duration::seconds(5),
-        None,
-        Some(reason),
-    )
-    .await?;
+    defer_until(state, event, Utc::now() + Duration::seconds(5), reason).await
+}
+
+async fn defer_until(state: &AppState, event: &Event, until: DateTime<Utc>, reason: &str) -> Result<()> {
+    automation::defer_with_reason(&state.store, event, until, None, Some(reason)).await?;
     notify_background_changed(state, event);
     Ok(())
 }
 
-async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
+async fn start(state: &AppState, event: &Event) -> Result<()> {
     let request: automation::Start = serde_json::from_value(event.payload.clone())?;
     let Some(todo) = state.store.get_todo(&request.todo_id).await? else {
         return finish(state, event, None, false).await;
@@ -240,7 +223,15 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     let approval_outcome = event.trigger_key().starts_with("approval:");
     let question_outcome = event.trigger_key().starts_with("question:");
     let user_response = approval_outcome || question_outcome;
-    if !todo.status.is_open() && !user_response {
+    let routine = match &request.routine_id {
+        Some(id) => routines::find(&state.store, id).await?,
+        None => None,
+    };
+    let scheduled_origin = routine.as_ref().and_then(|entry| entry.origin_session_id.as_ref());
+    let session_timer = request.followup && event.trigger_key().starts_with("routine:");
+    let continues_completed = session_timer
+        && routine.as_ref().is_some_and(|entry| entry.continues_completed_todo(&todo));
+    if !todo.status.is_open() && !user_response && !continues_completed {
         return finish(state, event, None, false).await;
     }
     if actions::is_successful_completion_callback(state.store.pool(), &event.key, &todo.id).await? {
@@ -258,23 +249,18 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     {
         anyhow::bail!("缺少后台跟进内容");
     }
-    let addressed_session = match (
-        request
-            .retry_session_id
+    let addressed_session = if continues_completed {
+        scheduled_origin
+    } else {
+        request.retry_session_id
             .as_ref()
-            .or(request.session_id.as_ref()),
-        &request.routine_id,
-    ) {
-        (Some(id), _) => Some(id.clone()),
-        (None, Some(id)) => {
+            .or(request.session_id.as_ref())
             // Older queued occurrences stored only the routine ID.
-            let Some(routine) = routines::find(&state.store, id).await? else {
-                return finish(state, event, Some("定时任务已不可用，跟进未送达"), false).await;
-            };
-            routine.origin_session_id
-        }
-        (None, None) => None,
+            .or(scheduled_origin)
     };
+    if addressed_session.is_none() && request.routine_id.is_some() && routine.is_none() {
+        return finish(state, event, Some("定时任务已不可用，跟进未送达"), false).await;
+    }
     let callback = if approval_outcome {
         "审批结果"
     } else if question_outcome {
@@ -287,7 +273,7 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     let sessions = state.store.sessions_for_todo(&todo.id).await?;
     let previous = sessions.iter().find(|s| {
         !matches!(s.status, SessionStatus::Archived | SessionStatus::Completed)
-            && addressed_session.as_ref().is_none_or(|id| s.id == *id)
+            && addressed_session.is_none_or(|id| s.id == *id)
     });
     if (addressed_session.is_some() && previous.is_none())
         || (user_response && addressed_session.is_none())
@@ -317,30 +303,32 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
     {
         return defer(state, event, "等待 Todo 解除阻塞或会话空闲").await;
     }
+    let restart_followup = match previous {
+        Some(session) if session_timer && scheduled_origin == Some(&session.id) => {
+            agenta_core::service::restart_can_receive_followup(&state.store, session).await?
+        }
+        _ => false,
+    };
     if todo.status == TodoStatus::NeedsMe {
         let reason = todo.needs_me_reason.as_deref();
-        let recovery_hold = matches!(
-            reason,
-            Some(
-                INTERRUPTED_DISPATCH_REASON
-                    | UNCONFIRMED_DISPATCH_REASON
-                    | RESTART_NEEDS_ME_REASON
-                    | LEGACY_RESTART_NEEDS_ME_REASON
-            )
-        );
-        let Some(session) = previous.filter(|_| approval_outcome && recovery_hold) else {
-            return defer(state, event, "等待处理 Todo 的「需要我」事项").await;
-        };
-        // Session recovery may have replaced an unrelated hold. Only a
-        // recorded handoff failure for this exact session and Todo state
-        // proves that the current hold came from its interrupted dispatch.
-        if reason != Some(INTERRUPTED_DISPATCH_REASON)
-            || !routines::dispatch_set_needs_me(&state.store, &todo, &session.id).await?
-        {
-            let problem = "无法确认「需要我」来自原会话的中断，审批结果未送达，请手动继续";
-            tracing::warn!(key = %event.key, %problem);
-            return finish(state, event, Some(problem), false).await;
+        let restart_hold = matches!(reason, Some(RESTART_NEEDS_ME_REASON | LEGACY_RESTART_NEEDS_ME_REASON));
+        if !(restart_followup && restart_hold) {
+            let recovery_hold = restart_hold
+                || matches!(reason, Some(INTERRUPTED_DISPATCH_REASON | UNCONFIRMED_DISPATCH_REASON));
+            let Some(session) = previous.filter(|_| approval_outcome && recovery_hold) else {
+                return defer(state, event, "等待处理 Todo 的「需要我」事项").await;
+            };
+            // A handoff record binds this failure hold to the same session and Todo revision.
+            if reason != Some(INTERRUPTED_DISPATCH_REASON)
+                || !routines::dispatch_set_needs_me(&state.store, &todo, &session.id).await?
+            {
+                let problem = "无法确认「需要我」来自原会话的中断，审批结果未送达，请手动继续";
+                tracing::warn!(key = %event.key, %problem);
+                return finish(state, event, Some(problem), false).await;
+            }
         }
+    }
+    if todo.status == TodoStatus::NeedsMe || restart_followup {
         if !actions::pending_for_todo(&state.store, &todo.id)
             .await?
             .is_empty()
@@ -362,11 +350,8 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
         if live && !state.runtime_manager.events_settled(&s.id).await {
             return defer(state, event, "等待原会话完成当前回合").await;
         }
-        // An approval outcome is a new message, so an interrupted session can
-        // still receive it (the runtime resumes or restarts). A scheduled
-        // follow-up needs the original turn to be intact.
         let deliverable = s.status == SessionStatus::WaitingInput
-            || (user_response && s.status == SessionStatus::Interrupted);
+            || ((user_response || restart_followup) && s.status == SessionStatus::Interrupted);
         if !deliverable {
             return finish(
                 state,
@@ -426,20 +411,6 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
             .await;
         }
     }
-    let now = Utc::now();
-    let counts = automation::run_counts(&state.store, &event.target, now).await?;
-    if counts.day >= limits.daily || counts.target_day >= limits.per_todo {
-        return finish(
-            state,
-            event,
-            Some("已达到过去 24 小时的后台运行次数上限，请核对后继续"),
-            true,
-        )
-        .await;
-    }
-    if counts.active >= limits.concurrent {
-        return defer(state, event, "等待其他后台运行释放名额").await;
-    }
     if event.payload.get("larkProjectBinding").is_some()
         && !crate::sources::lark_topics::Binding::permits_start(&state.store, &todo, &event.payload)
             .await?
@@ -451,6 +422,26 @@ async fn start(state: &AppState, event: &Event, limits: &Limits) -> Result<()> {
             true,
         )
         .await;
+    }
+    let settings = state.store.settings(&state.home.to_string_lossy()).await?;
+    let now = Utc::now();
+    if let Some(limits) = settings.background_limits.filter(|limits| limits.enabled) {
+        if let Some(limit) = limits.launch_window.as_ref().filter(|_| previous.is_none()) {
+            if let Some(until) = automation::launch_blocked_until(&state.store, &event.target, now, limit).await? {
+                return defer_until(state, event, until, automation::WAITING_FOR_LAUNCH_SLOT).await;
+            }
+        }
+        let is_timer = request.routine_id.is_some() || event.trigger_key().starts_with("weekly:");
+        let timer_limit = limits.max_concurrent_timers.filter(|_| is_timer);
+        if limits.max_concurrent_sessions.is_some() || timer_limit.is_some() {
+            let active = automation::active_runs(&state.store).await?;
+            if limits.max_concurrent_sessions.is_some_and(|cap| active.sessions >= cap) {
+                return defer(state, event, automation::WAITING_FOR_SESSION_SLOT).await;
+            }
+            if timer_limit.is_some_and(|cap| active.timers >= cap) {
+                return defer(state, event, automation::WAITING_FOR_TIMER_SLOT).await;
+            }
+        }
     }
     let session_id = previous
         .map(|s| s.id.clone())

@@ -20,6 +20,7 @@ const http = require("http");
 const { fileURLToPath } = require("url");
 const { execFile, spawn } = require("child_process");
 const english = require("../src/lib/messages.en.json");
+const captureShortcuts = require("./capture-shortcuts.json");
 const { authenticatedHealth, createEnvironment, sshTarget } = require("./ssh-environment.cjs");
 const { resolveShellEnv } = require("./shell-env.cjs");
 
@@ -47,6 +48,7 @@ let openViewReady = false;
 let pendingOpenTarget = null;
 let lastBadges = { needsMe: 0, inbox: 0, running: 0, approvals: [] };
 let interfaceLanguage = "zh-CN";
+let captureShortcut = captureShortcuts[0];
 
 function fromWindow(event, window) {
   return window && event.sender === window.webContents && event.senderFrame === event.sender.mainFrame;
@@ -315,7 +317,7 @@ function openTarget(target) {
 function trayMenu() {
   return Menu.buildFromTemplate([
     { label: text("打开 Agenta"), click: showMain },
-    { label: text("快速录入"), accelerator: "Alt+Space", click: toggleCapture },
+    { label: text("快速录入"), accelerator: captureShortcut || undefined, click: toggleCapture },
     { type: "separator" },
     {
       label: `${text("需要我")} · ${lastBadges.needsMe}`,
@@ -470,7 +472,7 @@ function buildMenu() {
         { type: "separator" },
         {
           label: text("快速录入"),
-          accelerator: "Alt+Space",
+          accelerator: captureShortcut || undefined,
           click: toggleCapture,
         },
         { role: "front" },
@@ -479,6 +481,57 @@ function buildMenu() {
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
+
+function captureShortcutPath() {
+  return path.join(app.getPath("userData"), "capture-shortcut.json");
+}
+
+function registerCaptureShortcut(shortcut) {
+  try {
+    return globalShortcut.register(shortcut, toggleCapture);
+  } catch (error) {
+    console.warn("Unable to register quick capture shortcut:", error.message);
+    return false;
+  }
+}
+
+function loadCaptureShortcut() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(captureShortcutPath(), "utf8"));
+    if (captureShortcuts.includes(saved)) captureShortcut = saved;
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("Unable to read quick capture shortcut:", error.message);
+  }
+  if (captureShortcut && !registerCaptureShortcut(captureShortcut)) {
+    console.warn(`Quick capture shortcut is unavailable: ${captureShortcut}`);
+  }
+}
+
+ipcMain.handle("agenta:get-capture-shortcut", (event) => {
+  if (!fromWindow(event, mainWindow)) return null;
+  return { shortcut: captureShortcut, registered: Boolean(captureShortcut && globalShortcut.isRegistered(captureShortcut)) };
+});
+ipcMain.handle("agenta:set-capture-shortcut", (event, next) => {
+  if (!fromWindow(event, mainWindow) || !captureShortcuts.includes(next)) return "unavailable";
+  if (next === captureShortcut) {
+    return !next || globalShortcut.isRegistered(next) || registerCaptureShortcut(next) ? null : "unavailable";
+  }
+  // Keep the current shortcut until the new binding is registered and saved.
+  if (next && !registerCaptureShortcut(next)) return "unavailable";
+  const file = captureShortcutPath();
+  try {
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(next), { mode: 0o600 });
+    fs.renameSync(`${file}.tmp`, file);
+  } catch (error) {
+    if (next) globalShortcut.unregister(next);
+    console.warn("Unable to save quick capture shortcut:", error.message);
+    return "saveFailed";
+  }
+  if (captureShortcut) globalShortcut.unregister(captureShortcut);
+  captureShortcut = next;
+  buildMenu();
+  return null;
+});
 
 function currentEnvironmentWindow(event) {
   return fromAppWindow(event) && event.sender.session === (environment.remote?.session ?? session.defaultSession);
@@ -895,14 +948,11 @@ app.whenReady().then(async () => {
     mainWindow?.setBackgroundColor(backgroundColor());
     captureWindow?.setBackgroundColor(backgroundColor());
   });
+  loadCaptureShortcut();
   buildMenu();
   await startAgentad();
   createMainWindow();
   createTray();
-  const registered = globalShortcut.register("Alt+Space", toggleCapture);
-  if (!registered) {
-    console.warn("Alt+Space 已被其他应用占用");
-  }
   app.on("activate", showMain);
 });
 

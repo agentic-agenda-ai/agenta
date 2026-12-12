@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createCaptureDraftStore, sharedCaptureRejection, submitCapture } from "../src/lib/quickCaptureDraft.ts";
 import {
-  captureCommandToken, captureDueAt, capturePlannedStartAt, completeCaptureCommand, firstCaptureLine, hasCaptureContent,
+  captureCommandToken, captureDueAt, capturePlannedStartAt, captureTodoTitle, captureTodoTitleLimit,
+  completeCaptureCommand, firstCaptureLine, hasCaptureContent,
   suggestedCaptureDate, suggestedCaptureStart,
 } from "../src/lib/quickCaptureInput.ts";
 
@@ -35,6 +36,16 @@ test("invisible-only input is empty and the title comes from the first visible l
   assert.equal(hasCaptureContent("👩‍💻"), true);
   assert.equal(firstCaptureLine("\u200b\r\n  \rFirst real line\nFull details"), "First real line");
   assert.equal(firstCaptureLine("\u200b\n"), "");
+});
+
+test("a Todo title counts Unicode code points and flags input that needs a short title", () => {
+  const title = "🧪".repeat(captureTodoTitleLimit);
+  assert.equal(captureTodoTitleLimit, 80);
+  assert.deepEqual(captureTodoTitle(title), { title, length: 80, needsShortening: false });
+  assert.deepEqual(captureTodoTitle(`${title}字`), { title: `${"🧪".repeat(79)}…`, length: 81, needsShortening: true });
+  assert.deepEqual(captureTodoTitle("短标题\n保留详细要求"), { title: "短标题", length: 3, needsShortening: true });
+  assert.equal(captureTodoTitle("短标题\u2028另一行").needsShortening, true);
+  assert.equal(captureTodoTitle("\u200b").title, "");
 });
 
 test("a deadline cue supplies a local date while incidental date words remain text", () => {
@@ -92,14 +103,16 @@ test("vague, invalid, conflicting, and deadline times yield no planned start", (
   ]) assert.equal(suggestedCaptureStart(text, now), "", text);
 });
 
-test("draft scope, custom blank criteria, and an explicit no-date survive reopening", () => {
+test("a Todo draft keeps its title, initial prompt, and explicit blank fields on reopening", () => {
   const storage = memoryStorage();
   const store = createCaptureDraftStore("new-project", "project", "team", storage);
-  store.edit({ text: "Original draft", doneWhen: "", dueDate: "", groupChoice: "", workspaceChoice: "other" });
+  store.edit({ text: "Original draft", initialPrompt: "First step\nSecond step", doneWhen: "", dueDate: "",
+    groupChoice: "", workspaceChoice: "other" });
   const reopened = createCaptureDraftStore("new-project", "project", "team", storage);
   assert.deepEqual(reopened.getSnapshot().draft, store.getSnapshot().draft);
   const another = createCaptureDraftStore("new-support", "support", undefined, storage);
   assert.equal(another.getSnapshot().draft.text, "");
+  assert.equal(another.getSnapshot().draft.initialPrompt, "");
   assert.equal(another.getSnapshot().draft.workspaceChoice, "support");
   reopened.clear();
   assert.equal(storage.getItem("new-project"), null);
@@ -113,6 +126,7 @@ test("a legacy unconfirmed draft still requires a manual check", () => {
   const reloaded = createCaptureDraftStore("capture", "", undefined, storage);
   assert.equal(reloaded.getSnapshot().operation, null);
   assert.equal(reloaded.getSnapshot().draft.text, "Submit once");
+  assert.equal(reloaded.getSnapshot().draft.initialPrompt, null);
   assert.equal(reloaded.beginSubmission(submission), null);
   reloaded.edit({ unconfirmed: false });
   assert.deepEqual(reloaded.beginSubmission(submission), submission);
@@ -148,10 +162,11 @@ test("CAP an in-flight shared create persists its review destination before the 
 test("lost Todo and session responses keep the same submission until a confirmed result", async () => {
   const storage = memoryStorage();
   const store = createCaptureDraftStore("capture", "", undefined, storage);
-  store.edit({ text: "/do Submit once" });
+  store.edit({ text: "/do Submit once", initialPrompt: "Run the regression\nReport the result" });
   const submission = {
     method: "todo.create",
-    params: { requestId: "capture", title: "Submit once", plannedStartAt: "2026-12-05T08:00:00Z", workspaceIds: ["original-workspace"] },
+    params: { requestId: "capture", title: "Submit once", description: "Run the regression\nReport the result",
+      plannedStartAt: "2026-12-05T08:00:00Z", workspaceIds: ["original-workspace"] },
     start: true,
   };
   const calls = [];
@@ -169,6 +184,7 @@ test("lost Todo and session responses keep the same submission until a confirmed
 
   const reloaded = createCaptureDraftStore("capture", "", undefined, storage);
   assert.equal(reloaded.getSnapshot().draft.text, "/do Submit once");
+  assert.equal(reloaded.getSnapshot().draft.initialPrompt, submission.params.description);
   await assert.rejects(submitCapture(reloaded.beginSubmission(), rpc), /Reply lost/);
   reloaded.release();
   assert.deepEqual(await submitCapture(reloaded.beginSubmission(), rpc), {

@@ -1,8 +1,8 @@
 use crate::state::AppState;
 use agenta_core::service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON};
 use agenta_protocol::{
-    ApprovalRequest, PlanStep, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
-    StepStatus, TodoStatus,
+    ApprovalRequest, PlanStep, RuntimeAuthStatus, RuntimeKind, ServerEvent, Session, SessionEvent,
+    SessionEventKind, SessionStatus, SessionTurnOutcome, StepStatus, TodoStatus,
 };
 use chrono::Utc;
 use tokio::sync::mpsc;
@@ -109,6 +109,9 @@ pub(crate) async fn record_locked(
                             && session.turn_id.is_none())
                         {
                             session.status = status;
+                            if status == SessionStatus::Failed && previous_status != SessionStatus::Failed {
+                                session.unread = true;
+                            }
                             if !matches!(status, SessionStatus::WaitingApproval) {
                                 session.pending_approval = None;
                             }
@@ -139,7 +142,11 @@ pub(crate) async fn record_locked(
                 }
             }
             SessionEventKind::UserMessage if current => {
-                session.unread = false;
+                // A background follow-up can start before the previous result is read.
+                session.last_turn_outcome = None;
+            }
+            SessionEventKind::TurnStarted if current => {
+                session.last_turn_outcome = None;
             }
             SessionEventKind::TurnCompleted if current_turn => {
                 let superseded = event
@@ -150,20 +157,23 @@ pub(crate) async fn record_locked(
                     .unwrap_or(false);
                 if superseded {
                     session.status = SessionStatus::Starting;
+                    session.last_turn_outcome = None;
                 } else {
-                    match event.status.as_deref() {
-                        Some("failed") => {
+                    session.last_turn_outcome =
+                        event.status.as_deref().and_then(SessionTurnOutcome::from_turn_status);
+                    match session.last_turn_outcome {
+                        Some(SessionTurnOutcome::Failed) => {
                             session.status = SessionStatus::Failed;
                             session.unread = true;
                         }
-                        Some("interrupted" | "cancelled") => {
+                        Some(SessionTurnOutcome::Interrupted) => {
                             session.status = SessionStatus::Interrupted
                         }
-                        Some("completed" | "end_turn") => {
+                        Some(SessionTurnOutcome::Completed) => {
                             session.status = SessionStatus::WaitingInput;
                             session.unread = true;
                         }
-                        _ => {}
+                        None => {}
                     }
                 }
                 session.pending_approval = None;
@@ -185,6 +195,30 @@ pub(crate) async fn record_locked(
         session.last_event_at = Some(event.created_at);
         session.updated_at = Utc::now();
         state.store.save_session(&session).await?;
+        if session.runtime == RuntimeKind::Antigravity {
+            let data = event.data.as_ref();
+            let auth_status = match event.kind {
+                SessionEventKind::Error
+                    if data.and_then(|data| data["reason"].as_str())
+                        == Some("authentication_required") =>
+                {
+                    Some(RuntimeAuthStatus::AuthenticationRequired)
+                }
+                SessionEventKind::TurnCompleted
+                    if current_turn
+                        && event.status.as_deref().and_then(SessionTurnOutcome::from_turn_status)
+                            == Some(SessionTurnOutcome::Completed) =>
+                {
+                    Some(RuntimeAuthStatus::Authenticated)
+                }
+                _ => None,
+            };
+            if let Some(auth_status) = auth_status {
+                // An auth rejection can arrive before the subprocess has
+                // begun projecting turn status.
+                state.observe_antigravity_auth(auth_status).await;
+            }
+        }
         let terminal_status = event.kind == SessionEventKind::Status
             && matches!(
                 session.status,

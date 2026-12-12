@@ -199,7 +199,8 @@
   line-height: 1.25;
 }
 
-.conversation-nav-session-row[data-session-state="running"] .conversation-nav-session-meta {
+.conversation-nav-session-row[data-session-state="running"] .conversation-nav-session-meta,
+.conversation-nav-session-row[data-session-state="waiting_followup"] .conversation-nav-session-meta {
   color: var(--accent);
   font-weight: 500;
 }
@@ -361,6 +362,10 @@
   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
+.conversation-reader-tab[data-session-state="waiting_followup"] {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
 .conversation-reader-tab[data-session-state="waiting_approval"],
 .conversation-reader-tab[data-session-state="waiting_question"] {
   border-color: color-mix(in srgb, var(--t3-warning) 48%, transparent);
@@ -483,6 +488,25 @@
   flex: none;
   margin-inline-end: 5px;
   opacity: 0.72;
+}
+
+.conversation-turn-outcome-icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  opacity: 1;
+}
+
+[data-session-state="completed"] .conversation-turn-outcome-icon {
+  color: var(--t3-success-foreground);
+}
+
+[data-session-state="interrupted"] .conversation-turn-outcome-icon {
+  color: var(--t3-warning-foreground);
+}
+
+[data-session-state="failed"] .conversation-turn-outcome-icon {
+  color: var(--t3-error-foreground);
 }
 
 .conversation-tab-label {

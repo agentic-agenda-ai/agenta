@@ -6,8 +6,10 @@ import {
   loadFavoriteModels,
   normalizeEffort,
   pickEffortForModel,
+  resolveModelChoice,
   resolveRuntimeModels,
   saveFavoriteModels,
+  searchModelChoices,
   toggleFavoriteModel,
 } from "../src/lib/model-favorites.ts";
 
@@ -122,7 +124,7 @@ test("ACP's live effort choices apply only to its reported model", () => {
   assert.deepEqual(models.find((model) => model.id === "gemini-4-neon")?.efforts, ["low", "medium", "high", "xhigh"]);
 });
 
-test("favorite models seed, toggle, filter unavailable entries, and persist in storage", () => {
+test("favorite models seed, toggle, and persist in storage", () => {
   const models = resolveRuntimeModels(sampleRuntimes);
   const store = new Map();
   const storage = {
@@ -141,4 +143,49 @@ test("favorite models seed, toggle, filter unavailable entries, and persist in s
   saveFavoriteModels(toggledOn, storage);
   const reloaded = loadFavoriteModels(models, storage);
   assert.deepEqual(reloaded, toggledOn);
+});
+
+test("token search combines runtime, provider, raw name, and display name across fields", () => {
+  const models = resolveRuntimeModels(sampleRuntimes);
+  const [dsh] = models.filter((model) => model.runtime === "dsh");
+  for (const query of ["FLASH Aicolate dsh", "4.1 maas flash", "deepseek ai 1017", "ＤＳＨ  flash"]) {
+    assert.deepEqual(searchModelChoices(models, query), [dsh]);
+  }
+  assert.deepEqual(searchModelChoices(models, "codex aicolate flash"), []);
+});
+
+test("exact IDs and names rank first while equal matches retain catalog order", () => {
+  const [model] = resolveRuntimeModels(sampleRuntimes);
+  const prefix = { ...model, id: "cafe-pro", name: "Café Pro Plus", rawName: "Café Pro Plus" };
+  const exactName = { ...model, id: "exact", name: "Café Pro", rawName: "Café Pro" };
+  const sameRank = { ...prefix, id: "plus-also" };
+  const asciiName = { ...exactName, name: "Cafe Pro", rawName: "Cafe Pro" };
+  assert.deepEqual(searchModelChoices([sameRank, exactName, prefix], "Cafe\u0301 Pro"), [exactName, sameRank, prefix]);
+  assert.deepEqual(searchModelChoices([asciiName, prefix], "cafe-pro"), [prefix, asciiName]);
+});
+
+test("active DSH aliases require an unambiguous model within the requested provider", () => {
+  const [aicolate] = resolveRuntimeModels(sampleRuntimes).filter((model) => model.runtime === "dsh");
+  const { model } = decodeModelIdentity(aicolate.runtime, aicolate.id);
+  const other = { ...aicolate, id: JSON.stringify(["other", model]), provider: "other" };
+  assert.equal(resolveModelChoice([other, aicolate], "dsh", aicolate.id), aicolate);
+  assert.equal(resolveModelChoice([aicolate], "dsh", model), aicolate);
+  assert.equal(resolveModelChoice([other, aicolate], "dsh", model), undefined);
+  assert.equal(resolveModelChoice([other], "dsh", aicolate.id), undefined);
+  assert.equal(resolveModelChoice([aicolate], "antigravity", model), undefined);
+});
+
+test("stored favorites are validated and deduplicated independently of catalog availability", () => {
+  const key = "agenta.composer.favoriteModels.v1";
+  const absent = { runtime: "dsh", modelId: '["provider","a:missing model"]' };
+  const sameId = { ...absent, runtime: "codex" };
+  const extras = Array.from({ length: 20 }, (_, index) => ({ runtime: "codex", modelId: `model-${index}` }));
+  const store = new Map([[key, JSON.stringify([
+    null, { runtime: "other", modelId: "unknown" }, { runtime: "dsh", modelId: "  " },
+    absent, absent, sameId, ...extras,
+  ])]]);
+  const storage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) };
+  assert.deepEqual(loadFavoriteModels([], storage), [absent, sameId, ...extras.slice(0, 16)]);
+  saveFavoriteModels([], storage);
+  assert.deepEqual(loadFavoriteModels(resolveRuntimeModels(sampleRuntimes), storage), []);
 });

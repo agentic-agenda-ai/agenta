@@ -221,8 +221,13 @@ function SessionChanges({
         </p>
       ) : null}
 
-      {diff?.diff.trim() ? (
-        <DiffView key={key} diff={diff.diff} onFeedback={onFeedback} />
+      {source ? (
+        <DiffView
+          key={key}
+          scope={JSON.stringify([sessionId, key])}
+          diff={diff?.diff}
+          onFeedback={onFeedback}
+        />
       ) : null}
     </section>
   );

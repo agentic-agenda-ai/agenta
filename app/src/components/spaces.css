@@ -66,6 +66,20 @@
 }
 .space-detail, .space-management { overflow: auto; padding: 0 22px 18px; }
 .space-detail > form, .space-detail > p { padding-top: 15px; }
+.space-detail {
+  --space-detail-tabs-height: 39px;
+}
+.space-detail-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  min-height: var(--space-detail-tabs-height);
+  padding-inline: 0;
+  background: var(--bg);
+}
+.space-detail-overview[hidden] { display: none; }
+.space-detail-overview .space-todo-heading { top: var(--space-detail-tabs-height); }
+.space-relationship-view { padding-block-start: 12px; }
 .space-todo-heading {
   position: sticky;
   z-index: 1;

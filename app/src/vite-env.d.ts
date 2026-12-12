@@ -44,6 +44,8 @@ interface AgentaBridge {
   openStandaloneSessions(sessionId?: string): void;
   toggleCapture(): void;
   isCaptureVisible(): Promise<boolean>;
+  getCaptureShortcut?(): Promise<import("./lib/shortcuts").CaptureShortcutState | null>;
+  setCaptureShortcut?(shortcut: string): Promise<"unavailable" | "saveFailed" | null>;
   notifyCreated(todoId: string): void;
   openSharedTodo(target: AgentaSharedTodoTarget): void;
   onTodoCreated(callback: (todoId: string) => void): () => void;

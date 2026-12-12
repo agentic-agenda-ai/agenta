@@ -89,4 +89,34 @@ describe("conversation tabs", () => {
     ]);
     assert.equal(synced.activeKey, conversationTabKey({ kind: "session", sessionId: "s2" }));
   });
+
+  it("uses the next surviving tab when a session and its active utility tab disappear", () => {
+    const first = { kind: "session", sessionId: "s1" };
+    const removed = { kind: "session", sessionId: "s2" };
+    const changes = { kind: "changes", sessionId: "s2" };
+    const next = { kind: "session", sessionId: "s3" };
+    const state = { tabs: [first, removed, changes, next], activeKey: conversationTabKey(changes) };
+
+    assert.deepEqual(syncSessionTabs(state, ["s1", "s3"]), {
+      tabs: [first, next], activeKey: conversationTabKey(next),
+    });
+  });
+
+  it("falls back to the closest surviving tab on the left before a newly added tab", () => {
+    const first = { kind: "session", sessionId: "s1" };
+    const left = { kind: "session", sessionId: "s2" };
+    const removed = { kind: "session", sessionId: "s3" };
+    const state = { tabs: [first, left, removed], activeKey: conversationTabKey(removed) };
+
+    assert.equal(syncSessionTabs(state, ["s1", "s2", "s4"]).activeKey, conversationTabKey(left));
+  });
+
+  it("adds one tab per session from a repeated snapshot identity", () => {
+    const state = syncSessionTabs({ tabs: [] }, ["s2", "s1", "s2"]);
+    assert.deepEqual(state.tabs, [
+      { kind: "session", sessionId: "s2" },
+      { kind: "session", sessionId: "s1" },
+    ]);
+    assert.equal(syncSessionTabs(state, ["s2", "s1", "s2"]), state);
+  });
 });

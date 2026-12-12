@@ -94,6 +94,46 @@
 
 .todo-approvals .todo-action-source { margin-block-start: 8px; }
 
+.todo-approvals .chief-review-box {
+  margin-block: 6px 0;
+  padding: 6px 8px;
+  gap: 4px;
+}
+
+.todo-approvals .chief-review-head .settings-row-meta { font-size: 0.82rem; }
+
+.todo-approvals .chief-review-summary {
+  line-height: 1.45;
+  white-space: pre-line;
+}
+
+.todo-approvals :is(.approval-card, .todo-action-record):has(> .todo-review-details:not([open])) .chief-review-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.todo-review-details {
+  margin-block-start: 8px;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--hairline);
+}
+
+.todo-review-details > summary {
+  width: fit-content;
+  max-width: 100%;
+  color: var(--text-accent-strong);
+  cursor: pointer;
+  font-size: 0.86rem;
+}
+
+.todo-review-details > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
 .todo-action-record { padding-block: 6px; }
 .todo-action-record .approval-resolved { padding-block: 6px 0; }
 .todo-action-record > button { margin-block-start: 6px; }

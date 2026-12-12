@@ -21,6 +21,7 @@ import {
   ArchiveIcon,
   CheckIcon,
   ChevronDownIcon,
+  ClockIcon,
   Code2Icon,
   CopyIcon,
   ExternalLinkIcon,
@@ -32,6 +33,8 @@ import {
   Trash2Icon,
 } from "lucide-react";
 import { detectCodeLanguage } from "../lib/codeLanguage";
+import { interfaceLanguage, usePreferences } from "../lib/preferences";
+import { matchesShortcut, shortcutAria, shortcutLabel } from "../lib/shortcuts";
 import { workspaceArtifactReferences } from "../lib/conversation-artifacts";
 import {
   closeConversationTab,
@@ -42,7 +45,7 @@ import {
   type ConversationTab,
   type ConversationTabsState,
 } from "../lib/conversation-tabs";
-import { relativeTime, runtimeLabel, sessionStatusLabel } from "../lib/format";
+import { relativeTime, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import type {
   ConversationArtifact,
@@ -54,7 +57,7 @@ import type {
 } from "../protocol";
 import { useApp } from "../state";
 import { Button } from "./t3-ui/button";
-import { ChatTabStrip } from "./chat/ChatTabStrip";
+import { ChatTabStrip, sessionNavigationIndicator } from "./chat/ChatTabStrip";
 import { ThreadFindBar } from "./chat/ThreadFindBar";
 import { Markdown } from "./Markdown";
 import { ConversationFilesDialog } from "./ConversationFiles";
@@ -151,6 +154,7 @@ type ConversationWorkspace = {
   openArtifact: (artifact: ConversationArtifact) => void;
   openFile?: (path: string) => void;
   openFind?: () => void;
+  finding?: boolean;
   inlineActivity: boolean;
   showExecution: boolean;
   showMessages: () => void;
@@ -171,23 +175,49 @@ export function useOpenConversationFile(
   openArtifact: (artifact: ConversationArtifact) => void,
 ) {
   const { rpc, toast } = useApp();
-  const request = useRef(0);
+  const requests = useRef<{ latestPath?: string; pending: Set<string> }>({ pending: new Set() });
+  const failureToastUntil = useRef(new Map<string, number>());
   const sessionId = session?.id;
   useLayoutEffect(() => () => {
-    request.current += 1;
+    requests.current = { pending: new Set() };
   }, [activeTab, sessionId]);
   const openFile = useCallback(
     async (path: string) => {
       if (!sessionId) return;
-      const current = ++request.current;
+      const scope = requests.current;
+      scope.latestPath = path;
+      if (scope.pending.has(path)) return;
+      scope.pending.add(path);
       const params: ResolveSessionFileParams = { sessionId, path };
       try {
         const artifact = await rpc<ConversationArtifact>("session.resolveFile", params, {
           quiet: true,
         });
-        if (request.current === current) openArtifact(artifact);
-      } catch {
-        if (request.current === current) toast(t("文件不可用"), "error");
+        if (requests.current === scope && scope.latestPath === path) openArtifact(artifact);
+      } catch (error) {
+        if (requests.current !== scope || scope.latestPath !== path) return;
+        const file = JSON.stringify([sessionId, path]);
+        const now = performance.now();
+        for (const [key, expires] of failureToastUntil.current) {
+          if (expires <= now) failureToastUntil.current.delete(key);
+        }
+        if (failureToastUntil.current.has(file)) return;
+        // Match the app's error toast lifetime.
+        failureToastUntil.current.set(file, now + 7000);
+
+        const outsideScope = "链接指向会话目录外的文件。请让 Agent 把文件保存到当前会话目录，再发送链接。";
+        const message = error instanceof Error && error.message === outsideScope
+          ? {
+              "zh-CN": outsideScope,
+              en: "This file is outside the conversation directory. Ask the agent to save it there and resend the link.",
+            }
+          : {
+              "zh-CN": "无法打开文件。请确认文件在当前会话目录中，连接正常后重试。",
+              en: "Couldn't open the file. Check the conversation directory and your connection, then try again.",
+            };
+        toast(message[interfaceLanguage()], "error");
+      } finally {
+        scope.pending.delete(path);
       }
     },
     [openArtifact, rpc, sessionId, toast],
@@ -296,6 +326,7 @@ export interface ConversationSessionManagement {
 
 export type WorkspaceNavigation = {
   sessions: readonly Session[];
+  sessionFollowups?: ReadonlyMap<string, string>;
   tabs: ReturnType<typeof useConversationTabs>;
   changes?: ReactNode;
   onNewDraft?: () => void;
@@ -313,25 +344,6 @@ type SessionTabMenuAnchor = {
   top: number;
   origin: HTMLElement;
 };
-
-function sessionVisualState(entry: Session, attentionSessionIds?: ReadonlySet<string>) {
-  if (entry.pendingApproval || entry.status === "waiting_approval") return "waiting_approval" as const;
-  if (attentionSessionIds?.has(entry.id)) return "waiting_question" as const;
-  if (entry.status === "starting" || entry.status === "running") return "running" as const;
-  if (entry.status === "archived") return "archived" as const;
-  if (entry.unread) return "unread" as const;
-  return undefined;
-}
-
-function sessionStatusText(entry: Session, attentionSessionIds?: ReadonlySet<string>) {
-  if (entry.pendingApproval || entry.status === "waiting_approval") return t(sessionStatusLabel.waiting_approval);
-  if (attentionSessionIds?.has(entry.id)) return t("待回答");
-  const status = entry.status;
-  if (status === "starting" || status === "running" || status === "archived") {
-    return t(sessionStatusLabel[status]);
-  }
-  return entry.unread ? t("有新回复") : undefined;
-}
 
 function placeFloatingMenu(menu: HTMLElement, left: number, top: number) {
   const { width, height } = menu.getBoundingClientRect();
@@ -556,6 +568,7 @@ function TabbedConversationWorkspace({
 }: WorkspaceProps & { navigation: WorkspaceNavigation }) {
   const {
     sessions,
+    sessionFollowups,
     tabs,
     changes,
     onNewDraft,
@@ -566,7 +579,7 @@ function TabbedConversationWorkspace({
     onOpenTab,
     sessionManagement,
   } = navigation;
-  const { eventsBySession } = useApp();
+  const { shortcuts } = usePreferences();
   const rootRef = useRef<HTMLDivElement>(null);
   const overview = useRef<HTMLDivElement>(null);
   const strip = useRef<HTMLDivElement>(null);
@@ -617,9 +630,11 @@ function TabbedConversationWorkspace({
   }, [openTab, ownerId, session?.id]);
 
   const openFind = useCallback(() => {
+    showMessages();
+    setExecutionSession(undefined);
     setFindOpen(true);
     setFindFocusId((value) => value + 1);
-  }, []);
+  }, [showMessages]);
 
   useLayoutEffect(() => {
     const bar = strip.current;
@@ -644,11 +659,9 @@ function TabbedConversationWorkspace({
   );
   const openFile = useOpenConversationFile(owner, tabs.activeKey, openArtifact);
 
-  const ownerEvents = ownerId ? eventsBySession[ownerId] : undefined;
-  const findRevision = `${ownerId ?? "draft"}:${ownerEvents?.length ?? 0}:${tabs.activeKey ?? ""}`;
-
   const handleWorkspaceKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+    if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
+        matchesShortcut(event, shortcuts.find)) {
       event.preventDefault();
       event.stopPropagation();
       openFind();
@@ -686,17 +699,22 @@ function TabbedConversationWorkspace({
     setTabMenu({ sessionId: entry.id, left, top, origin });
   };
 
-  const renderStatusIcon = (entry: Session) => {
-    const state = sessionVisualState(entry, sessionManagement?.attentionSessionIds);
+  const renderStatusIcon = (indicator: ReturnType<typeof sessionNavigationIndicator>) => {
+    const state = indicator?.state;
     if (state === "running") {
       return <span className="running-spinner conversation-nav-spinner" aria-hidden="true" />;
     }
     if (state === "waiting_approval" || state === "waiting_question") {
       return <span className="conversation-tab-attention-dot conversation-nav-dot" aria-hidden="true" />;
     }
+    if (state === "waiting_followup") {
+      return <ClockIcon className="followup-clock" aria-hidden="true" />;
+    }
     if (state === "unread") {
       return <span className="conversation-tab-unread-dot conversation-nav-dot" aria-hidden="true" />;
     }
+    const OutcomeIcon = indicator?.outcomeIcon;
+    if (OutcomeIcon) return <OutcomeIcon className="conversation-turn-outcome-icon" aria-hidden="true" />;
     return <span className="side-icon" data-icon="conversation" aria-hidden="true" />;
   };
 
@@ -708,7 +726,8 @@ function TabbedConversationWorkspace({
           variant="ghost-muted"
           className="hidden sm:inline-flex"
           aria-label={t("在会话中查找")}
-          title={t("在会话中查找 (⌘F)")}
+          aria-keyshortcuts={shortcutAria(shortcuts.find)}
+          title={shortcuts.find ? t("在会话中查找 ({0})", shortcutLabel(shortcuts.find)) : t("在会话中查找")}
           onClick={openFind}
         >
           <SearchIcon />
@@ -749,25 +768,32 @@ function TabbedConversationWorkspace({
             <p className="conversation-nav-empty">{t("暂无进行中的会话")}</p>
           ) : null}
           {sessions.map((entry) => {
-            const visualState = sessionVisualState(entry, sessionManagement?.attentionSessionIds);
-            const statusText = sessionStatusText(entry, sessionManagement?.attentionSessionIds);
+            const indicator = sessionNavigationIndicator(
+              entry,
+              sessionFollowups?.get(entry.id),
+              sessionManagement?.attentionSessionIds?.has(entry.id),
+            );
+            const label = entry.title || t("未命名会话");
+            const title = indicator ? `${label} · ${indicator.label}` : label;
             if (!sessionManagement) {
               return (
                 <button
                   type="button"
                   key={entry.id}
-                  title={entry.title}
+                  title={title}
+                  aria-label={indicator ? title : undefined}
                   aria-current={entry.id === owner?.id ? "true" : undefined}
+                  data-session-state={indicator?.state}
                   onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
                 >
-                  {renderStatusIcon(entry)}
-                  <span>{entry.title || t("未命名会话")}</span>
+                  {renderStatusIcon(indicator)}
+                  <span>{label}</span>
                 </button>
               );
             }
             const editingRow = popoverRenamingId === entry.id;
             const agentLabel = sessionManagement.agentName?.(entry) ?? runtimeLabel[entry.runtime];
-            const metaText = [agentLabel, statusText ?? relativeTime(entry.updatedAt)]
+            const metaText = [agentLabel, indicator?.label ?? relativeTime(entry.updatedAt)]
               .filter(Boolean)
               .join(" · ");
             return (
@@ -776,7 +802,7 @@ function TabbedConversationWorkspace({
                 className="conversation-nav-session-row"
                 data-session-id={entry.id}
                 data-active={entry.id === owner?.id ? "" : undefined}
-                data-session-state={visualState}
+                data-session-state={indicator?.state}
               >
                 {editingRow ? (
                   <div className="conversation-nav-rename-wrap">
@@ -813,15 +839,13 @@ function TabbedConversationWorkspace({
                     <button
                       type="button"
                       className="conversation-nav-session-main"
-                      title={entry.title}
+                      title={title}
                       aria-current={entry.id === owner?.id ? "true" : undefined}
                       onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
                     >
-                      {renderStatusIcon(entry)}
+                      {renderStatusIcon(indicator)}
                       <span className="conversation-nav-session-info">
-                        <span className="conversation-nav-session-title">
-                          {entry.title || t("未命名会话")}
-                        </span>
+                        <span className="conversation-nav-session-title">{label}</span>
                         <span className="conversation-nav-session-meta">{metaText}</span>
                       </span>
                     </button>
@@ -1054,6 +1078,7 @@ function TabbedConversationWorkspace({
           openArtifact,
           openFile,
           openFind,
+          finding: findOpen && !reading,
           showMessages,
           inlineActivity: true,
           activeArtifact: active?.kind === "artifact" ? artifactKey(active.artifact) : undefined,
@@ -1079,6 +1104,7 @@ function TabbedConversationWorkspace({
           activeKey={tabs.activeKey}
           initialSessionId={tabs.initialSessionId}
           sessions={sessions}
+          sessionFollowups={sessionFollowups}
           defaultSessionTitle={sessionManagement?.defaultTitle}
           attentionSessionIds={sessionManagement?.attentionSessionIds}
           renamingSessionId={sessionManagement?.onRename ? renamingTabSessionId : undefined}
@@ -1156,10 +1182,10 @@ function TabbedConversationWorkspace({
         </section>
       ) : null}
       <ThreadFindBar
-        open={findOpen}
+        open={findOpen && !reading}
         containerRef={rootRef}
         focusRequestId={findFocusId}
-        revision={findRevision}
+        scopeKey={ownerId}
         onClose={() => setFindOpen(false)}
       />
       {tabMenu && menuSession && sessionManagement ? (
@@ -1180,7 +1206,7 @@ function TabbedConversationWorkspace({
 }
 
 function LegacyConversationWorkspace({ session, heading, children }: WorkspaceProps) {
-  const { eventsBySession } = useApp();
+  const { shortcuts } = usePreferences();
   const rootRef = useRef<HTMLDivElement>(null);
   const sessionId = session?.id;
   const [overviewSession, setOverviewSession] = useState<string>();
@@ -1246,11 +1272,11 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
   }
 
   const openFind = useCallback(() => {
+    showMessages();
+    setExecutionSession(undefined);
     setFindOpen(true);
     setFindFocusId((value) => value + 1);
-  }, []);
-
-  const ownerEvents = sessionId ? eventsBySession[sessionId] : undefined;
+  }, [showMessages]);
 
   return (
     <div
@@ -1258,7 +1284,8 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
       className="detail-pane conversation-workspace t3-chat-scope relative"
       data-reading={reading ? "" : undefined}
       onKeyDown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+        if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
+            matchesShortcut(event, shortcuts.find)) {
           event.preventDefault();
           event.stopPropagation();
           openFind();
@@ -1272,6 +1299,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
           openArtifact,
           openFile,
           openFind,
+          finding: findOpen && !reading,
           activeArtifact,
           showMessages,
           inlineActivity: false,
@@ -1356,10 +1384,10 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
         </section>
       ) : null}
       <ThreadFindBar
-        open={findOpen}
+        open={findOpen && !reading}
         containerRef={rootRef}
         focusRequestId={findFocusId}
-        revision={`${sessionId ?? "none"}:${ownerEvents?.length ?? 0}`}
+        scopeKey={sessionId}
         onClose={() => setFindOpen(false)}
       />
     </div>

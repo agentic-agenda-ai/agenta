@@ -81,6 +81,93 @@ async fn team(state: &AppState, name: &str, allowed: Vec<Id>) -> (Group, Members
 }
 
 #[tokio::test]
+async fn subscription_quotas_accept_a_provider_filter() {
+    let state = fixture().await;
+    let response = dispatch(
+        &state,
+        "runtime.subscriptionQuotas",
+        Some(json!({"runtime": "fake"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response,
+        json!([{"runtime": "fake", "status": "unsupported", "stale": false, "limits": []}])
+    );
+    let error = dispatch(
+        &state,
+        "runtime.subscriptionQuotas",
+        Some(json!({"runtime": "unknown"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, -32602);
+}
+
+#[tokio::test]
+async fn antigravity_auth_rejection_updates_runtime_and_keeps_retryable_session() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "test", Vec::new()).await;
+    let mut session = launch(
+        &state,
+        json!({"agentId": group.lead_agent_id, "groupId": group.id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap();
+    session.runtime = RuntimeKind::Antigravity;
+    session.status = SessionStatus::Starting;
+    session.native_session_id = Some("original".into());
+    state.store.save_session(&session).await.unwrap();
+    state.runtimes.write().await.push(RuntimeInfo {
+        kind: RuntimeKind::Antigravity,
+        name: "Antigravity".into(),
+        available: true,
+        logged_in: true,
+        auth_status: Some(RuntimeAuthStatus::Authenticated),
+        adapter_ready: true,
+        path: None,
+        version: None,
+        detail: String::new(),
+        models: Vec::new(),
+        capabilities: RuntimeCapabilities::default(),
+    });
+    let mut changes = state.broadcast_tx.subscribe();
+    let mut failure = SessionEvent::new(&session.id, 0, SessionEventKind::Error);
+    failure.text = Some("Antigravity 需要登录。".into());
+    failure.data = Some(json!({"phase": "before_send", "reason": "authentication_required"}));
+    crate::events::record_locked(&state, &mut failure, true).await.unwrap();
+    let ServerEvent::Runtimes { runtimes } = changes.try_recv().unwrap() else {
+        panic!("authentication updates should reach connected settings");
+    };
+    assert_eq!(runtimes[0].auth_status, Some(RuntimeAuthStatus::AuthenticationRequired));
+    assert!(!runtimes[0].logged_in);
+    assert!(runtimes[0].adapter_ready);
+
+    let history: SessionEventsResult = serde_json::from_value(dispatch(
+        &state, "session.events", Some(json!({"sessionId": session.id})),
+    ).await.unwrap()).unwrap();
+    assert_eq!(history.session.status, SessionStatus::WaitingInput);
+    assert_eq!(history.session.native_session_id, session.native_session_id);
+    assert!(history.events.iter().any(|event| event.id == failure.id && event.data == failure.data));
+    assert!(!history.events.iter().any(|event| event.kind == SessionEventKind::UserMessage));
+
+    let mut ready = agenta_runtime::manager::native_session_event(&session.id, "original");
+    crate::events::record_locked(&state, &mut ready, false).await.unwrap();
+    assert_eq!(
+        state.runtimes.read().await[0].auth_status,
+        Some(RuntimeAuthStatus::AuthenticationRequired)
+    );
+    let mut completed = SessionEvent::new(&session.id, 0, SessionEventKind::TurnCompleted);
+    completed.status = Some("end_turn".into());
+    crate::events::record_locked(&state, &mut completed, true).await.unwrap();
+    let runtimes = state.runtimes.read().await;
+    assert_eq!(runtimes[0].auth_status, Some(RuntimeAuthStatus::Authenticated));
+    assert!(runtimes[0].logged_in);
+    drop(runtimes);
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn group_add_member_preserves_existing_memberships_and_broadcasts_bootstrap() {
     let state = fixture().await;
     let (group, mut lead) = team(&state, "Lead", Vec::new()).await;
@@ -1883,6 +1970,7 @@ async fn turn_completed_sets_unread_and_mark_read_clears_without_touching_update
     let after_turn = state.store.get_session(&session.id).await.unwrap().unwrap();
     assert!(after_turn.unread);
     assert_eq!(after_turn.status, SessionStatus::WaitingInput);
+    assert_eq!(after_turn.last_turn_outcome, Some(agenta_protocol::SessionTurnOutcome::Completed));
 
     dispatch(
         &state,
@@ -1894,6 +1982,30 @@ async fn turn_completed_sets_unread_and_mark_read_clears_without_touching_update
     let after_read = state.store.get_session(&session.id).await.unwrap().unwrap();
     assert!(!after_read.unread);
     assert_eq!(after_read.updated_at, after_turn.updated_at);
+    assert_eq!(after_read.last_turn_outcome, after_turn.last_turn_outcome);
+
+    // Simulate a session saved before turn outcomes became part of the snapshot.
+    sqlx::query("UPDATE entities SET data=json_remove(data,'$.lastTurnOutcome') WHERE kind='session' AND id=?")
+        .bind(&session.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let reopened = Store::open(&state.home.join("agenta.db")).await.unwrap();
+    let backfilled = reopened.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(backfilled.last_turn_outcome, after_turn.last_turn_outcome);
+    assert!(!backfilled.unread);
+    reopened.pool().close().await;
+
+    let mut failed = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+    failed.status = Some("failed".into());
+    crate::events::record_locked(&state, &mut failed, true).await.unwrap();
+    let after_failure = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(after_failure.status, SessionStatus::Failed);
+    assert!(after_failure.unread);
+    let mut followup = SessionEvent::new(&session.id, 0, SessionEventKind::UserMessage);
+    followup.text = Some("Check again".into());
+    crate::events::record_locked(&state, &mut followup, true).await.unwrap();
+    assert!(state.store.get_session(&session.id).await.unwrap().unwrap().unread);
 
     cleanup(state).await;
 }

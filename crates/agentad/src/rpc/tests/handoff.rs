@@ -124,6 +124,15 @@ async fn question_survives_restart_and_answer_transaction_delivers_once_to_origi
     .unwrap();
     wait_for_input(&mut updates, &other.id).await;
     let question = ask(&state, &origin, "Which release should we use?").await;
+    actions::update_question_wait(
+        &state.store,
+        &question.id,
+        None,
+        Some(Utc::now() + chrono::Duration::minutes(2)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let context = dispatch(
         &state,
         "session.getTodoContext",
@@ -165,7 +174,9 @@ async fn question_survives_restart_and_answer_transaction_delivers_once_to_origi
         .unwrap()
         .pending_actions
         .iter()
-        .any(|item| item.id == question.id && item.status == PendingActionStatus::Pending));
+        .any(|item| item.id == question.id
+            && item.status == PendingActionStatus::Pending
+            && item.question_wait_until.is_none()));
     let answer = json!({"id": question.id, "decision": "answer", "feedback": "Use release 7"});
     for invalid in [
         json!({"id": question.id, "decision": "approve"}),
@@ -224,8 +235,27 @@ async fn question_survives_restart_and_answer_transaction_delivers_once_to_origi
         serde_json::from_str::<Value>(&payload).unwrap()["sessionId"],
         origin.id
     );
+    // Crash after the answer commits and the live bridge takes the reply,
+    // but before it confirms it wrote the answer to the provider.
+    let (old_lease, _) = actions::lease_question_reply(&state.store, &origin.id, &question.id)
+        .await
+        .unwrap()
+        .unwrap();
+    origin.status = SessionStatus::Running;
+    state.store.save_session(&origin).await.unwrap();
     reopen(&mut state).await;
+    service::recover_active_sessions(&state.store).await.unwrap();
     crate::scheduler::recover(&state).await.unwrap();
+    assert_eq!(
+        state.store.get_todo(&todo.id).await.unwrap().unwrap().status,
+        TodoStatus::InProgress,
+    );
+    assert!(
+        actions::confirm_question_reply(&state.store, &origin.id, &question.id, &old_lease)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let (events, incoming) = mpsc::unbounded_channel();
     state.runtime_manager = RuntimeManager::new(events, state.home.join("restarted-runtime"));
     let consumer = tokio::spawn(crate::events::consume(state.clone(), incoming));
@@ -285,6 +315,115 @@ async fn question_survives_restart_and_answer_transaction_delivers_once_to_origi
         .unwrap()
         .iter()
         .any(|item| item["id"] == question.id && item["result"] == "Use release 7"));
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn portable_await_returns_answer_in_the_live_turn_and_confirms_only_its_reply() {
+    use std::time::Duration;
+
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "Live question", Vec::new()).await;
+    let mut todo = Todo::new("Task");
+    todo.group_id = Some(group.id);
+    state.store.save_todo(&todo).await.unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    // The fake kickoff waits indefinitely at a scripted approval, giving the
+    // test a live turn without relying on a prompt finishing slowly.
+    let origin = launch(&state, json!({"todoId": todo.id})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ServerEvent::SessionUpserted { session } = updates.recv().await.unwrap() {
+                if session.id == origin.id && session.status == SessionStatus::WaitingApproval {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let anchor = state.runtime_manager.interruptible_turn(&origin.id).await.unwrap();
+    let question = ask(&state, &origin, "Which release?").await;
+    assert!(question.question_wait_until.is_none());
+    let timeout = crate::agent_tools::await_question(
+        &state,
+        &origin.id,
+        &question.id,
+        Duration::from_millis(25),
+    )
+    .await
+    .unwrap();
+    assert!(timeout.is_null());
+    let saved = actions::get(&state.store, &question.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, PendingActionStatus::Pending);
+    assert!(saved.question_wait_until.is_none());
+
+    let (reply, resolved) = {
+        let mut updates = state.broadcast_tx.subscribe();
+        let wait = dispatch(
+            &state,
+            "session.awaitQuestion",
+            Some(json!({"sessionId": origin.id, "id": question.id})),
+        );
+        tokio::pin!(wait);
+        let deadline = tokio::select! {
+            _ = &mut wait => panic!("the question should wait for an answer"),
+            deadline = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let ServerEvent::PendingActionUpserted { action } = updates.recv().await.unwrap() {
+                        if action.id == question.id {
+                            if let Some(deadline) = action.question_wait_until {
+                                break deadline;
+                            }
+                        }
+                    }
+                }
+            }) => deadline.expect("listen for the live wait deadline"),
+        };
+        assert!(deadline > Utc::now());
+        assert!(state.bootstrap().await.unwrap().pending_actions.iter().any(|action| {
+            action.id == question.id && action.question_wait_until == Some(deadline)
+        }));
+        let listed = dispatch(&state, "approval.listForTodo", Some(json!({"todoId": todo.id})))
+            .await.unwrap();
+        assert_eq!(listed[0]["questionWaitUntil"], json!(deadline));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(&mut wait, dispatch(
+                &state, "approval.resolve",
+                Some(json!({"id": question.id, "decision": "answer", "feedback": "Release 7"})),
+            ))
+        })
+        .await
+        .unwrap()
+    };
+    let resolved = resolved.unwrap();
+    assert_eq!(resolved["result"], "Release 7");
+    assert!(resolved.get("questionWaitUntil").is_none());
+    let reply = reply.unwrap();
+    assert_eq!(reply["answer"], "Release 7");
+    assert_eq!(
+        state.runtime_manager.interruptible_turn(&origin.id).await,
+        Some(anchor)
+    );
+    assert!(!crate::scheduler::deliver_next_for_test(&state).await.unwrap());
+
+    let confirm = |session_id: &str, lease: Value| dispatch(
+        &state, "session.confirmQuestionReply",
+        Some(json!({"sessionId": session_id, "id": question.id, "lease": lease})),
+    );
+    assert_eq!(confirm("other", reply["lease"].clone()).await.unwrap()["confirmed"], false);
+    assert_eq!(confirm(&origin.id, json!("wrong-lease")).await.unwrap()["confirmed"], false);
+    assert_eq!(confirm(&origin.id, reply["lease"].clone()).await.unwrap()["confirmed"], true);
+    assert_eq!(confirm(&origin.id, reply["lease"].clone()).await.unwrap()["confirmed"], false);
+    assert!(!crate::scheduler::deliver_next_for_test(&state).await.unwrap());
+    let events = state.store.list_events(&origin.id, None).await.unwrap();
+    assert!(!events.iter().any(|event| {
+        event.kind == SessionEventKind::TurnCompleted
+            || event.data.as_ref().is_some_and(|data| data.get("questionAnswer").is_some())
+    }));
     consumer.abort();
     let _ = consumer.await;
     cleanup(state).await;

@@ -181,17 +181,40 @@
 }
 
 .todo-create > .capture-content > .capture-input {
-  padding: 8px var(--todo-create-gutter) 0;
+  padding: 6px var(--todo-create-gutter) 0;
   border-bottom: 0;
 }
 
+.todo-create .capture-title-header,
+.todo-create .capture-title-validation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.todo-create .capture-title-header {
+  margin-bottom: 4px;
+}
+
+.todo-create .capture-title-header .field-label {
+  margin: 0;
+}
+
+.todo-create .capture-title-count {
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .todo-create .capture-input .capture-command-field > textarea {
-  min-height: 94px;
-  padding: 12px 14px;
+  min-height: 36px;
+  padding: 7px 10px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--panel-2);
-  font-size: 1.3rem;
+  font-size: 1.1rem;
 }
 
 .todo-create .capture-input .capture-command-field > textarea:focus {
@@ -204,27 +227,49 @@
   color: var(--muted);
 }
 
+.todo-create .capture-title-validation {
+  margin-top: 4px;
+  font-size: 0.9rem;
+}
+
 .todo-create > .capture-content > .capture-body {
-  gap: 14px;
-  padding: 14px var(--todo-create-gutter) 12px;
+  gap: 10px;
+  padding: 10px var(--todo-create-gutter);
 }
 
 .todo-create .capture-context {
-  gap: 7px 12px;
+  gap: 7px 8px;
 }
 
 .todo-create .capture-context .capture-project {
+  display: block;
+  min-inline-size: 0;
   grid-column: 1 / -1;
-  flex-wrap: wrap;
-  gap: 2px 8px;
-  font-size: 0.88rem;
 }
 
-.todo-create .capture-project strong {
+.todo-create .capture-context .capture-project strong {
+  display: block;
+  min-block-size: 32px;
+  padding: 5px 9px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
   font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.todo-create .capture-content :is(.choice-select, .text-input, .capture-criteria > .textarea) {
+@container capture (min-width: 500px) {
+  .todo-create .capture-context:has(> .capture-project) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .todo-create .capture-context .capture-project {
+    grid-column: auto;
+  }
+}
+
+.todo-create .capture-content :is(.choice-select, .text-input, .textarea) {
   background: var(--panel);
 }
 
@@ -233,8 +278,13 @@
   padding: 4px 9px;
 }
 
-.todo-create .capture-content :is(.text-input, .capture-criteria > .textarea):focus {
+.todo-create .capture-content :is(.text-input, .textarea):focus {
   border-color: var(--accent);
+}
+
+.todo-create .capture-initial-prompt > .textarea {
+  display: block;
+  min-height: 56px;
 }
 
 .todo-create .capture-criteria-header {

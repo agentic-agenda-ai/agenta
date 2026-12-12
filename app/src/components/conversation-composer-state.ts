@@ -36,3 +36,7 @@ export function findPendingQuestion(events: readonly SessionEvent[], session: Pi
     }
   }
 }
+
+export function isBlockingQuestion(event: SessionEvent): boolean {
+  return (event.data as { blocking?: boolean } | null)?.blocking !== false;
+}

@@ -96,6 +96,48 @@ export function detectCodeLanguage(filePath: string): CodeLanguageInfo | undefin
   return extensionLanguages.get(base.slice(dot + 1));
 }
 
+// Adapted from T3 Code composer-code-languages.ts, 797fc4471c1c (MIT notice in markdown-editing.ts).
+// These are Markdown fence identifiers. Artifact highlighting can use a different grammar.
+export const composerCodeLanguages = [
+  ["asm", "Assembly"], ["bash", "Bash"], ["c", "C"], ["cpp", "C++"], ["csharp", "C#"],
+  ["css", "CSS"], ["dart", "Dart"], ["diff", "Diff"], ["dockerfile", "Dockerfile"],
+  ["elixir", "Elixir"], ["go", "Go"], ["graphql", "GraphQL"], ["haskell", "Haskell"],
+  ["html", "HTML"], ["java", "Java"], ["javascript", "JavaScript"], ["json", "JSON"],
+  ["jsx", "JSX"], ["kotlin", "Kotlin"], ["lua", "Lua"], ["markdown", "Markdown"],
+  ["php", "PHP"], ["powershell", "PowerShell"], ["python", "Python"], ["r", "R"],
+  ["ruby", "Ruby"], ["rust", "Rust"], ["scala", "Scala"], ["scss", "SCSS"], ["sql", "SQL"],
+  ["svelte", "Svelte"], ["swift", "Swift"], ["systemverilog", "SystemVerilog"], ["toml", "TOML"],
+  ["tsx", "TSX"], ["typescript", "TypeScript"], ["verilog", "Verilog"], ["vhdl", "VHDL"],
+  ["vue", "Vue"], ["xml", "XML"], ["yaml", "YAML"], ["zig", "Zig"],
+] as const;
+
+const fenceLanguageAliases = new Map([
+  ["assembly", "asm"], ["c++", "cpp"], ["cs", "csharp"], ["js", "javascript"],
+  ["md", "markdown"], ["py", "python"], ["rb", "ruby"], ["rs", "rust"],
+  ["s", "asm"], ["sh", "bash"], ["shell", "bash"], ["sv", "systemverilog"],
+  ["system-verilog", "systemverilog"], ["ts", "typescript"], ["yml", "yaml"],
+  ["plaintext", ""], ["text", ""], ["txt", ""],
+]);
+
+function languageOfInfoString(info: string): string {
+  return info.trim().split(/\s+/, 1)[0] ?? "";
+}
+
+export function composerCodeLanguage(info: string): string {
+  const language = languageOfInfoString(info);
+  const key = language.toLowerCase();
+  return fenceLanguageAliases.get(key) ??
+    (composerCodeLanguages.some(([id]) => id === key) ? key : language);
+}
+
+export function withCodeLanguage(info: string, language: string): string {
+  const leading = /^[ \t]*/.exec(info)![0];
+  const rest = info.slice(leading.length + languageOfInfoString(info).length);
+  if (language) return `${leading}${language}${rest}`;
+  // Keep metadata from becoming the new language token.
+  return rest.trim() ? `${leading}text${rest}` : "";
+}
+
 export function splitHastIntoLines(children: readonly HastNode[]): HighlightSpan[][] {
   const lines: HighlightSpan[][] = [[]];
 

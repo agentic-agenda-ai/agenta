@@ -36,7 +36,9 @@ export function TodoFilters({
     ? [...todoStages, "archived" as const] : todoStages;
   const projectNavigation = bootstrap?.projects !== undefined;
   const showWorkspaceFilter = scope?.kind !== "workspace" && (bootstrap.workspaces.length > 0 || Boolean(filters.workspaceId));
-  const showAssigneeFilter = scope?.kind !== "group" && (bootstrap.groups.length > 0 || bootstrap.agents.length > 0);
+  const showAssigneeFilter = scope?.kind !== "group" && scope?.kind !== "agent" &&
+    (bootstrap.groups.length > 0 || bootstrap.agents.length > 0);
+  const assigneeLabel = t(bootstrap.agents.length > 0 ? "执行者" : "小组");
   const splitAssigneeSections = bootstrap.groups.length > 0 && bootstrap.agents.length > 0;
   const hasActiveFilters = Object.values(filters).some(Boolean);
 
@@ -74,8 +76,8 @@ export function TodoFilters({
       {showAssigneeFilter ? (
         <ChoiceSelect
           className="todo-filter-choice"
-          emptyLabel={bootstrap.agents.length > 0 ? t("执行者") : t("小组")}
-          aria-label={t("小组")}
+          emptyLabel={assigneeLabel}
+          aria-label={assigneeLabel}
           value={filters.groupId}
           options={[
             {

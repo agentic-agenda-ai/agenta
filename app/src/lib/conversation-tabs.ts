@@ -52,7 +52,7 @@ export function syncSessionTabs(
   const presentSessionTabs = new Set(
     kept.filter((tab): tab is SessionTab => tab.kind === "session").map((tab) => tab.sessionId),
   );
-  const missingSessions: ConversationTab[] = sessionIds
+  const missingSessions: ConversationTab[] = [...validSessionIds]
     .filter((id) => !presentSessionTabs.has(id))
     .map((sessionId) => ({ kind: "session", sessionId }));
 
@@ -84,8 +84,8 @@ export function syncSessionTabs(
     }];
   }
 
-  if (sessionIds.length > 1) {
-    const order = new Map(sessionIds.map((id, idx) => [id, idx]));
+  if (validSessionIds.size > 1) {
+    const order = new Map([...validSessionIds].map((id, idx) => [id, idx]));
     const sortedSessions = nextTabs
       .filter((tab): tab is SessionTab => tab.kind === "session")
       .sort((a, b) => (order.get(a.sessionId) ?? 0) - (order.get(b.sessionId) ?? 0));
@@ -95,9 +95,16 @@ export function syncSessionTabs(
     );
   }
 
-  const nextKeys = nextTabs.map(conversationTabKey);
-  const activeValid = state.activeKey != null && nextKeys.includes(state.activeKey);
-  const nextActiveKey = activeValid ? state.activeKey : nextKeys[0];
+  const nextKeys = new Set(nextTabs.map(conversationTabKey));
+  let nextActiveKey = state.activeKey;
+  if (!nextActiveKey || !nextKeys.has(nextActiveKey)) {
+    const previousKeys = state.tabs.map(conversationTabKey);
+    const activeIndex = previousKeys.findIndex((key) => key === state.activeKey);
+    nextActiveKey = activeIndex < 0 ? undefined :
+      previousKeys.slice(activeIndex + 1).find((key) => nextKeys.has(key)) ??
+      previousKeys.slice(0, activeIndex).reverse().find((key) => nextKeys.has(key));
+    nextActiveKey ??= nextTabs[0] ? conversationTabKey(nextTabs[0]) : undefined;
+  }
 
   const unchanged =
     nextTabs.length === state.tabs.length &&

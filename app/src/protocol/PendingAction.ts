@@ -4,4 +4,4 @@ import type { ChiefReview } from "./ChiefReview";
 import type { PendingActionStatus } from "./PendingActionStatus";
 import type { TodoCompletionSnapshot } from "./TodoCompletionSnapshot";
 
-export type PendingAction = { id: string, sessionId: string, todoId: string | null, title: string, detail: string, action: ApprovalAction, completionSnapshot?: TodoCompletionSnapshot | null, chiefReview?: ChiefReview | null, status: PendingActionStatus, autoAuthorized: boolean, result?: string | null, createdAt: string, resolvedAt?: string | null, };
+export type PendingAction = { id: string, sessionId: string, todoId: string | null, title: string, detail: string, action: ApprovalAction, completionSnapshot?: TodoCompletionSnapshot | null, chiefReview?: ChiefReview | null, status: PendingActionStatus, questionWaitUntil?: string | null, autoAuthorized: boolean, result?: string | null, createdAt: string, resolvedAt?: string | null, };

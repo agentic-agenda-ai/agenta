@@ -1,3 +1,29 @@
+/*
+ * File identity, directory rollups, and bulk folding adapted from T3 Code at
+ * 797fc4471c1cffa7e78329e5451d072d374ff737 (https://github.com/pingdotgg/t3code),
+ * apps/web/src/lib/{diffRendering,turnDiffTree,diffCollapse}.ts.
+ *
+ * MIT License
+ * Copyright (c) 2026 T3 Tools Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
 export type ConversationChangeSource =
   | { kind: "turn"; turnId: string }
   | { kind: "uncommitted" }
@@ -212,7 +238,7 @@ export type DiffLine = {
   new?: number;
 };
 
-export type DiffFileStatus = "added" | "deleted" | "renamed" | "modified";
+export type DiffFileStatus = "added" | "deleted" | "renamed" | "copied" | "modified";
 
 export type DiffFile = {
   header: string;
@@ -320,7 +346,9 @@ function finalizeFile(raw: RawDiffFile): DiffFile {
   }
 
   let status: DiffFileStatus = "modified";
-  if (raw.isRename || (raw.oldPath && raw.newPath && raw.oldPath !== raw.newPath)) {
+  if (raw.isCopy) {
+    status = "copied";
+  } else if (raw.isRename || (raw.oldPath && raw.newPath && raw.oldPath !== raw.newPath)) {
     status = "renamed";
   } else if (raw.isNew || (!raw.oldPath && raw.newPath)) {
     status = "added";
@@ -337,7 +365,7 @@ function finalizeFile(raw: RawDiffFile): DiffFile {
       if (notices.length === 0) notices.push("Binary file differs");
     } else if (status === "renamed") {
       notices.push(raw.similarity ? `Renamed (${raw.similarity})` : "Renamed without textual changes");
-    } else if (raw.isCopy) {
+    } else if (status === "copied") {
       notices.push("Copied without textual changes");
     } else if (status === "added") {
       notices.push("Empty file added");
@@ -518,4 +546,150 @@ export function splitFilePath(path: string): { dir: string; name: string } {
   const slash = path.lastIndexOf("/");
   if (slash === -1) return { dir: "", name: path };
   return { dir: path.slice(0, slash + 1), name: path.slice(slash + 1) };
+}
+
+export type DiffFileEntry = { key: string; path: string; file: DiffFile; index: number };
+
+// Repeated blocks and add/delete pairs keep their own folds. Inserting an unrelated file
+// before a block does not change its identity.
+export function buildDiffFileEntries(files: readonly DiffFile[]): DiffFileEntry[] {
+  const occurrences = new Map<string, number>();
+  return files.map((file, index) => {
+    const path = file.newPath ?? file.oldPath ?? file.header;
+    const identity = JSON.stringify([file.oldPath ?? path, path, file.status]);
+    const occurrence = occurrences.get(identity) ?? 0;
+    occurrences.set(identity, occurrence + 1);
+    return { key: `${identity}:${occurrence}`, path, file, index };
+  });
+}
+
+export function filterDiffFiles(entries: readonly DiffFileEntry[], query: string): DiffFileEntry[] {
+  const needle = query.trim().toLowerCase();
+  return entries.filter(({ path, file }) =>
+    path.toLowerCase().includes(needle) || file.oldPath?.toLowerCase().includes(needle));
+}
+
+export type DiffFileTreeNode =
+  | { kind: "file"; key: string; name: string; entry: DiffFileEntry }
+  | {
+      kind: "directory";
+      key: string;
+      name: string;
+      path: string;
+      fileCount: number;
+      additions: number;
+      deletions: number;
+      children: DiffFileTreeNode[];
+    };
+
+type TreeDirectory = {
+  name: string;
+  path: string;
+  fileCount: number;
+  additions: number;
+  deletions: number;
+  directories: Map<string, TreeDirectory>;
+  files: DiffFileEntry[];
+};
+
+export function buildDiffFileTree(entries: readonly DiffFileEntry[]) {
+  const directory = (name: string, path: string): TreeDirectory => ({
+    name, path, fileCount: 0, additions: 0, deletions: 0, directories: new Map(), files: [],
+  });
+  const root = directory("", "");
+  for (const entry of entries) {
+    let parent = root;
+    for (const segment of entry.path.split("/").slice(0, -1).filter(Boolean)) {
+      let child = parent.directories.get(segment);
+      if (!child) {
+        child = directory(segment, parent.path ? `${parent.path}/${segment}` : segment);
+        parent.directories.set(segment, child);
+      }
+      child.fileCount += 1;
+      child.additions += entry.file.additions;
+      child.deletions += entry.file.deletions;
+      parent = child;
+    }
+    parent.files.push(entry);
+  }
+
+  const directoryKeys: string[] = [];
+  const compare = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
+  function toNodes(parent: TreeDirectory): DiffFileTreeNode[] {
+    const folders = [...parent.directories.values()].sort((a, b) => compare(a.name, b.name));
+    const nodes = folders.map((folder): DiffFileTreeNode => {
+      let tail = folder;
+      let name = folder.name;
+      // Keep the first directory's identity if a refresh adds a new branch to the chain.
+      while (tail.files.length === 0 && tail.directories.size === 1) {
+        tail = tail.directories.values().next().value!;
+        name += `/${tail.name}`;
+      }
+      const key = `dir:${folder.path}`;
+      directoryKeys.push(key);
+      return {
+        kind: "directory", key, name, path: tail.path,
+        fileCount: folder.fileCount, additions: folder.additions, deletions: folder.deletions,
+        children: toNodes(tail),
+      };
+    });
+    const files = parent.files.map((entry) => ({ kind: "file" as const, key: entry.key, name: splitFilePath(entry.path).name, entry }));
+    return [...nodes, ...files.sort((a, b) => compare(a.name, b.name))];
+  }
+  return { nodes: toNodes(root), directoryKeys };
+}
+
+export function allDiffItemsFolded(keys: readonly string[], folded: ReadonlySet<string>): boolean {
+  return keys.length > 0 && keys.every((key) => folded.has(key));
+}
+
+export function toggleDiffFolds(keys: readonly string[], folded: ReadonlySet<string>): ReadonlySet<string> {
+  const collapse = !allDiffItemsFolded(keys, folded);
+  const next = new Set(folded);
+  for (const key of keys) {
+    if (collapse) next.add(key);
+    else next.delete(key);
+  }
+  return next;
+}
+
+export function diffHunks(lines: readonly DiffLine[]) {
+  const hunks = new Map<number, { additions: number; deletions: number }>();
+  for (const [index, line] of lines.entries()) {
+    if (line.kind === "hunk") {
+      hunks.set(index, { additions: 0, deletions: 0 });
+    } else if (line.hunk !== undefined) {
+      const hunk = hunks.get(line.hunk);
+      if (line.kind === "add" && hunk) hunk.additions += 1;
+      if (line.kind === "del" && hunk) hunk.deletions += 1;
+    }
+  }
+  return hunks;
+}
+
+type SplitDiffRow = { full: number } | { old?: number; new?: number };
+
+// Pair display rows only. Review ranges and snippets still index the original patch rows.
+export function splitDiffRows(lines: readonly DiffLine[]): SplitDiffRow[] {
+  const rows: SplitDiffRow[] = [];
+  let before: number[] = [];
+  let after: number[] = [];
+  function flush() {
+    for (let index = 0; index < Math.max(before.length, after.length); index += 1) {
+      rows.push({ old: before[index], new: after[index] });
+    }
+    before = [];
+    after = [];
+  }
+  for (const [index, line] of lines.entries()) {
+    if (line.kind === "del") before.push(index);
+    else if (line.kind === "add") after.push(index);
+    else {
+      flush();
+      if (line.old === undefined && line.new === undefined) rows.push({ full: index });
+      else rows.push({ old: index, new: index });
+    }
+  }
+  flush();
+  return rows;
 }

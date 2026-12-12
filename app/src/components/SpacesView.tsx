@@ -186,6 +186,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   const [hasDraft, setHasDraft] = useState(false);
   const [draftTodo, setDraftTodo] = useState<SpaceTodo>();
   const [editorReset, setEditorReset] = useState(0);
+  const [relationshipTodoId, setRelationshipTodoId] = useState<string>();
   const dirty = useRef(false);
   const operation = useRef(false);
   const revision = useRef(0);
@@ -223,6 +224,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     ? localBookmarks.current.get(activeProjectId) ?? todoId : todoId;
   const selectedTodo = projectTodos.find((item) => item.id === selectedTodoId);
   const todo = (draftInProject ? draftTodo : undefined) ?? selectedTodo;
+  const showRelationships = Boolean(todo && relationshipTodoId === todo.id);
   const parent = todo ? projectTodos.find((item) => item.id === parentOf(todo)) : undefined;
   const children = todo ? projectTodos.filter((item) => parentOf(item) === todo.id) : [];
   const creationParent = projectTodos.find((item) => item.id === parentId);
@@ -275,8 +277,15 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   }
 
   function openExecutionRecord(todoId: string, runId: string) {
-    if (todoId === todo?.id) document.getElementById(`space-run-${runId}`)?.focus();
-    else openRelatedTodo(todoId, runId);
+    if (todoId !== todo?.id) {
+      openRelatedTodo(todoId, runId);
+    } else if (showRelationships) {
+      focusTodo.current = true;
+      focusRun.current = runId;
+      setRelationshipTodoId(undefined);
+    } else {
+      document.getElementById(`space-run-${runId}`)?.focus();
+    }
   }
 
   function startCreating(parentId?: string) {
@@ -286,6 +295,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   }
 
   function selectTodo(id: string) {
+    setRelationshipTodoId(undefined);
     if (activeProjectId && !onSelectProject) localBookmarks.current.set(activeProjectId, id);
     onSelectTodo(spaceId, id);
   }
@@ -303,6 +313,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     setStaleDraft(false);
     setHasDraft(false);
     setDraftTodo(undefined);
+    setRelationshipTodoId(undefined);
     dirty.current = false;
   }, [projectRoute]);
 
@@ -328,7 +339,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
     const record = focusRun.current ? document.getElementById(`space-run-${focusRun.current}`) : undefined;
     focusRun.current = undefined;
     (record ?? panel?.querySelector<HTMLElement>(".space-todo-heading h2"))?.focus();
-  }, [todo?.id, creating]);
+  }, [todo?.id, creating, showRelationships]);
 
   const clearDraftOnLeave = useEffectEvent(() => onDraftChange(false));
   useLayoutEffect(() => () => clearDraftOnLeave(), []);
@@ -461,6 +472,15 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
       await copyTextWithFeedback(url, toast, "邀请链接已复制");
     });
   }
+
+  const relatedTodoActions = todo && project && (parent || !archived) ? (
+    <div className="space-actions">
+      {parent ? <button className="ghost-button" disabled={busy} type="button"
+        onClick={() => openRelatedTodo(parent.id)}>{t("上级 Todo")} · {parent.title}</button> : null}
+      {!archived ? <button className="ghost-button" disabled={locked || needsRefresh || staleDraft} type="button"
+        onClick={() => startCreating(todo.id)}>{t("新建子 Todo")}</button> : null}
+    </div>
+  ) : undefined;
 
   return (
     <>
@@ -610,50 +630,57 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                 </div>
               </form>
             ) : todo ? (
-              <div className="space-fields">
-                <SpaceTodoDetail key={`${todo.id}:${todo.version}:${editorReset}`} todo={todo} space={space} project={project} latestRun={activeRun ?? latestRun}
-                  archived={archived} running={running} disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
-                  onDiscard={() => { if (discardCurrentDraft()) setEditorReset((current) => current + 1); }}
-                  onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate}>
-                  <div className="space-todo-links">
+              <>
+                <div className="tabs space-detail-tabs" role="group" aria-label={t("Todo 详情")}>
+                  <button type="button" className={`tab${showRelationships ? "" : " active"}`} aria-pressed={!showRelationships}
+                    onClick={() => setRelationshipTodoId(undefined)}>{t("概览")}</button>
+                  <button type="button" className={`tab${showRelationships ? " active" : ""}`} aria-pressed={showRelationships}
+                    onClick={() => setRelationshipTodoId(todo.id)}>{t("协作关系")}</button>
+                </div>
+                <div className="space-fields space-detail-overview" hidden={showRelationships}>
+                  <SpaceTodoDetail key={`${todo.id}:${todo.version}:${editorReset}`} todo={todo} space={space} project={project} latestRun={activeRun ?? latestRun}
+                    archived={archived} running={running} disabled={locked || needsRefresh || staleDraft} hasDraft={hasDraft}
+                    onDiscard={() => { if (discardCurrentDraft()) setEditorReset((current) => current + 1); }}
+                    onDraft={() => markDraft(true)} onManage={setManagement} mutate={mutate}>
+                    {!showRelationships ? relatedTodoActions : null}
+                  </SpaceTodoDetail>
+                  {project && "followups" in space && Array.isArray(space.followups) ? (
+                    <SpaceTodoFollowups key={todo.id} todo={todo} entries={space.followups}
+                      agents={projectAgents} readOnly={archived} disabled={locked || needsRefresh || staleDraft || hasDraft} mutate={mutate} />
+                  ) : null}
+                  {latestRun ? (
+                    <section className="space-fields" aria-label={t("执行记录")}>
+                      <h3>{t("执行记录")}</h3>
+                      {runs.map((run) => (
+                        <div key={run.id} id={`space-run-${run.id}`} className="space-group" tabIndex={-1}>
+                          <SpaceRow title={space.agents.find((agent) => agent.id === run.agentId)?.name ?? t("Agent")}
+                            meta={[
+                              t(run.awaitingStart && run.status === "running" ? "待接单" : runStages[run.status]),
+                              space.members.find((member) => member.id === space.agents.find((agent) => agent.id === run.agentId)?.memberId)?.name,
+                              dateTime(run.updatedAt),
+                            ].filter(Boolean).join(" · ")} />
+                          {run.result ? <p className="space-text">{run.result}</p> : null}
+                          {run.id === latestRun.id ? (
+                            <SpaceLocalRun key={run.id} spaceId={spaceId} runId={run.id}
+                              disabled={locked || needsRefresh || staleDraft || archived}
+                              onOpenSession={(id) => onOpenSession(id, { spaceId, todoId: run.todoId, projectId: activeProjectId })}
+                              resultDraft={resultDraftForRun(spaceId, run.id)}
+                              onUpdated={runRefresh} />
+                          ) : null}
+                        </div>
+                      ))}
+                    </section>
+                  ) : null}
+                </div>
+                {showRelationships ? (
+                  <div className="space-fields space-relationship-view">
+                    <h2>{todo.title}</h2>
                     <SpaceCollaboration space={space} todo={selectedTodo ?? todo} children={project ? children : []}
                       onOpenTodo={busy ? undefined : openRelatedTodo} onOpenRun={busy ? undefined : openExecutionRecord}
-                      tools={project && (parent || !archived) ? <div className="space-actions">
-                        {parent ? <button className="ghost-button" disabled={busy} type="button"
-                          onClick={() => openRelatedTodo(parent.id)}>{t("上级 Todo")} · {parent.title}</button> : null}
-                        {!archived ? <button className="ghost-button" disabled={locked || needsRefresh || staleDraft} type="button"
-                          onClick={() => startCreating(todo.id)}>{t("新建子 Todo")}</button> : null}
-                      </div> : undefined} />
+                      tools={relatedTodoActions} />
                   </div>
-                </SpaceTodoDetail>
-                {project && "followups" in space && Array.isArray(space.followups) ? (
-                  <SpaceTodoFollowups key={todo.id} todo={todo} entries={space.followups}
-                    agents={projectAgents} readOnly={archived} disabled={locked || needsRefresh || staleDraft || hasDraft} mutate={mutate} />
                 ) : null}
-                {latestRun ? (
-                  <section className="space-fields" aria-label={t("执行记录")}>
-                    <h3>{t("执行记录")}</h3>
-                    {runs.map((run) => (
-                      <div key={run.id} id={`space-run-${run.id}`} className="space-group" tabIndex={-1}>
-                        <SpaceRow title={space.agents.find((agent) => agent.id === run.agentId)?.name ?? t("Agent")}
-                          meta={[
-                            t(run.awaitingStart && run.status === "running" ? "待接单" : runStages[run.status]),
-                            space.members.find((member) => member.id === space.agents.find((agent) => agent.id === run.agentId)?.memberId)?.name,
-                            dateTime(run.updatedAt),
-                          ].filter(Boolean).join(" · ")} />
-                        {run.result ? <p className="space-text">{run.result}</p> : null}
-                        {run.id === latestRun.id ? (
-                          <SpaceLocalRun key={run.id} spaceId={spaceId} runId={run.id}
-                            disabled={locked || needsRefresh || staleDraft || archived}
-                            onOpenSession={(id) => onOpenSession(id, { spaceId, todoId: run.todoId, projectId: activeProjectId })}
-                            resultDraft={resultDraftForRun(spaceId, run.id)}
-                            onUpdated={runRefresh} />
-                        ) : null}
-                      </div>
-                    ))}
-                  </section>
-                ) : null}
-              </div>
+              </>
             ) : <EmptyState icon="tasks" title={t(visibleTodos.length ? "选择一条空间 Todo"
               : archived ? "还没有 Todo" : project ? "在此项目新建共享 Todo" : "在此空间新建共享 Todo")} />}
           </section>

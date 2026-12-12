@@ -58,6 +58,7 @@ export function sharedCaptureRejection(error: unknown): string | null {
 
 type CaptureDraft = {
   text: string;
+  initialPrompt: string | null;
   doneWhen: string | null;
   dueDate: string | null;
   plannedStart: string;
@@ -84,7 +85,7 @@ export function createCaptureDraftStore(
   storage?: DraftStorage,
 ) {
   const initial: CaptureDraft = {
-    text: "", doneWhen: null, dueDate: null, plannedStart: "",
+    text: "", initialPrompt: "", doneWhen: null, dueDate: null, plannedStart: "",
     priority: null, quadrant: null, tagsText: "",
     workspaceChoice: workspaceId || null,
     groupChoice: groupId ?? null, unconfirmed: false, sharedReview: null,
@@ -98,6 +99,8 @@ export function createCaptureDraftStore(
         operation: null,
         draft: {
           text: saved.text,
+          // Older Todo drafts hold both the title and description in text.
+          initialPrompt: typeof saved.initialPrompt === "string" ? saved.initialPrompt : null,
           doneWhen: typeof saved.doneWhen === "string" ? saved.doneWhen : null,
           dueDate: typeof saved.dueDate === "string" ? saved.dueDate : null,
           plannedStart: typeof saved.plannedStart === "string" ? saved.plannedStart : "",

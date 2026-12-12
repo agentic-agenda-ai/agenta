@@ -7,6 +7,7 @@ import type { Effort } from "./Effort";
 import type { RuntimeKind } from "./RuntimeKind";
 import type { SessionSidebar } from "./SessionSidebar";
 import type { SessionStatus } from "./SessionStatus";
+import type { SessionTurnOutcome } from "./SessionTurnOutcome";
 
 export type Session = { id: string, todoId: string | null, agentId: string, groupId: string | null, membershipId: string | null, workspaceId: string | null, worktreePath: string | null, branch: string | null, baseBranch?: string | null, runtime: RuntimeKind, model: string, effort: Effort, reasoningEffort?: string | null, codexOptions?: CodexTurnOptions | null, acpOptions?: Array<AcpOptionSelection> | null, status: SessionStatus, title: string, sidebar?: SessionSidebar | null, 
 /**
@@ -18,4 +19,4 @@ nativeSessionId: string | null, turnId: string | null, pendingApproval: Approval
  * Copied from the Agent when the session starts. A later per-session
  * override lives in the store, not here.
  */
-defaultApprovalReviewer: ApprovalReviewer, };
+defaultApprovalReviewer: ApprovalReviewer, lastTurnOutcome?: SessionTurnOutcome | null, };

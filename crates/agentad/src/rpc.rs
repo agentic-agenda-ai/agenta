@@ -70,6 +70,7 @@ async fn dispatch_inner(
         | "project.update"
         | "todo.createFromSession"
         | "todo.update"
+        | "settings.update"
         | "background.setPaused"
         | "background.retry"
         | "routine.save"
@@ -92,6 +93,7 @@ async fn dispatch_inner(
         | "router.saveRule"
         | "router.deleteRule"
         | "todo.complete"
+        | "todo.markCompletionRead"
         | "todo.delete"
         | "session.promote"
         | "session.finish"
@@ -232,6 +234,52 @@ async fn dispatch_inner(
             to_value(crate::agent_tools::get_todo_context(state, parse(params)?).await?)
         }
         "session.askUser" => to_value(crate::agent_tools::ask_user(state, parse(params)?).await?),
+        "session.awaitQuestion" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct AwaitQuestion {
+                session_id: String,
+                id: String,
+            }
+            let params: AwaitQuestion = parse(params)?;
+            let session = state
+                .store
+                .get_session(&params.session_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| not_found("会话不存在"))?;
+            let wait = match session.runtime {
+                RuntimeKind::Codex => agenta_runtime::codex::MCP_QUESTION_WAIT,
+                // ACP's stdio server descriptor cannot set a tool timeout.
+                // Leave margin below the DSH client's 60-second default.
+                _ => std::time::Duration::from_secs(45),
+            };
+            crate::agent_tools::await_question(
+                state,
+                &params.session_id,
+                &params.id,
+                wait,
+            )
+            .await
+        }
+        "session.confirmQuestionReply" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct ConfirmQuestionReply {
+                session_id: String,
+                id: String,
+                lease: String,
+            }
+            let params: ConfirmQuestionReply = parse(params)?;
+            let confirmed = crate::agent_tools::confirm_question_reply(
+                state,
+                &params.session_id,
+                &params.id,
+                &params.lease,
+            )
+            .await?;
+            Ok(json!({"confirmed": confirmed}))
+        }
         "session.followup" => {
             let routine =
                 crate::agent_tools::schedule_followup(state, parse(params)?).await?;
@@ -409,6 +457,15 @@ async fn dispatch_inner(
         }
         "todo.update" => Box::pin(handle_todo_update(state, params)).await,
         "todo.complete" => Box::pin(handle_todo_complete(state, params)).await,
+        "todo.markCompletionRead" => {
+            let params: MarkTodoCompletionReadParams = parse(params)?;
+            if let Some(todo) = state.store.mark_todo_completion_read(&params.id, params.completed_at)
+                .await.map_err(internal)?
+            {
+                state.broadcast(ServerEvent::TodoUpserted { todo });
+            }
+            Ok(json!({"ok": true}))
+        }
         "todo.delete" => Box::pin(handle_todo_delete(state, params)).await,
         "session.list" => {
             let params: ListSessionsParams = parse_or_default(params)?;
@@ -451,6 +508,7 @@ async fn dispatch_inner(
                 }
             }
             validate_codex_options(state, session.runtime, &session.model, &params.options).await?;
+            let previous_model = session.model.clone();
             if let Some(model) = params
                 .options
                 .model
@@ -468,11 +526,7 @@ async fn dispatch_inner(
                     crate::conversation_target::effort_bucket(&effort, session.effort);
             }
             session.codex_options = Some(params.options);
-            session.updated_at = Utc::now();
-            state.store.save_session(&session).await.map_err(internal)?;
-            state.broadcast(ServerEvent::SessionUpserted {
-                session: session.clone(),
-            });
+            crate::conversation_target::save_model_selection(state, &mut session, &previous_model, None).await?;
             to_value(session)
         }
         "session.configureAcpModel" => {
@@ -1699,15 +1753,21 @@ async fn dispatch_inner(
                     }
                 }
             }
-            state
-                .store
-                .save_settings(&settings)
-                .await
-                .map_err(internal)?;
+            if let Some(limits) = params.background_limits.filter(|limits| settings.background_limits.as_ref() != Some(limits)) {
+                agenta_core::automation::validate_background_limits(&limits).map_err(invalid_params)?;
+                settings.background_limits = Some(limits);
+                state.store.save_settings_with_limit_change(&settings).await.map_err(internal)?;
+            } else {
+                state.store.save_settings(&settings).await.map_err(internal)?;
+            }
             state.broadcast(ServerEvent::SettingsUpdated {
                 settings: settings.clone(),
             });
             to_value(settings)
+        }
+        "runtime.subscriptionQuotas" => {
+            let params: RuntimeSubscriptionQuotasParams = parse_or_default(params)?;
+            to_value(state.subscription_quotas(params.runtime).await.map_err(internal)?)
         }
         "runtime.models" => {
             let params: RuntimeModelsParams = parse(params)?;
@@ -1820,10 +1880,9 @@ pub(crate) async fn interrupt_session_locked(
                 return Ok(());
             }
             if let Some(turn_id) = session.turn_id.as_deref().filter(|_| {
-                session.runtime == RuntimeKind::Codex
-                    && matches!(session.status, SessionStatus::Running | SessionStatus::WaitingApproval)
+                matches!(session.status, SessionStatus::Running | SessionStatus::WaitingApproval)
             }) {
-                // The stop intent must survive even if the daemon dies before Codex sees it.
+                // Keep the stop intent if the daemon exits before the runtime acknowledges it.
                 let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
                 event.text = Some("已提交停止请求。".to_owned());
                 event.data = Some(json!({ "turnId": turn_id, "stopRequested": true }));
@@ -2541,12 +2600,8 @@ async fn configure_acp_model(
     {
         return Err(conflict("ACP 会话已变更"));
     }
-    session.model = params.model_id;
-    session.updated_at = Utc::now();
-    state.store.save_session(&session).await.map_err(internal)?;
-    state.broadcast(ServerEvent::SessionUpserted {
-        session: session.clone(),
-    });
+    let previous_model = std::mem::replace(&mut session.model, params.model_id);
+    crate::conversation_target::save_model_selection(state, &mut session, &previous_model, None).await?;
     Ok(session)
 }
 
@@ -2790,6 +2845,7 @@ pub(crate) async fn create_session_locked(
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        last_turn_outcome: None,
         sidebar: None,
         default_approval_reviewer: agent.approval_reviewer,
     };
@@ -3059,6 +3115,9 @@ async fn build_session_context_notes(
     if todo.is_some() && state.mcp_bin.is_some() && agent.runtime != RuntimeKind::Fake {
         notes.push(agenta_runtime::agent_tools_hint(is_lead));
     }
+    if agent.runtime != RuntimeKind::Fake && session.worktree_path.is_some() {
+        notes.push("在 Agenta 聊天里交付截图或文件时，把文件保存到当前会话工作目录内，确认文件存在，再用相对路径发送 Markdown 链接。".into());
+    }
     let memory_group_id = if inherited_project_group {
         session.group_id.as_deref()
     } else {
@@ -3135,6 +3194,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
                     SessionStatus::WaitingInput
                         | SessionStatus::Interrupted
                         | SessionStatus::Failed
+                        | SessionStatus::Completed
                 ) && session.runtime != RuntimeKind::Fake
                     && has_native_session),
         )

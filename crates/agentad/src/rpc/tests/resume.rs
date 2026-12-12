@@ -12,10 +12,14 @@ while IFS= read -r frame; do
         *'"method":"thread/resume"'*)
             native_id=original-thread
             if [ -f "$fixture_dir/wrong-thread" ]; then native_id=other-thread; fi
+            if [ -f "$fixture_dir/model-resume-warning" ]; then
+                printf '%s\n' '{"method":"warning","params":{"threadId":"original-thread","message":"This session was recorded with model `test-codex` but is resuming with `next-model`. Consider switching back to `test-codex` as it may affect Codex performance."}}'
+            fi
             printf '{"id":%s,"result":{"thread":{"id":"%s","status":{"type":"idle"}}}}\n' "$id" "$native_id"
             ;;
         *'"method":"thread/start"'*)
-            exit 1
+            if [ ! -f "$fixture_dir/allow-thread-start" ]; then exit 1; fi
+            printf '{"id":%s,"result":{"thread":{"id":"original-thread","status":{"type":"idle"}}}}\n' "$id"
             ;;
         *'"method":"turn/start"'*)
             if [ -f "$fixture_dir/reject-turn" ]; then
@@ -106,6 +110,34 @@ async fn codex_worktree_before_turn(state: &AppState) -> Session {
     session.turn_id = None;
     session.status = SessionStatus::Starting;
     state.store.save_session(&session).await.unwrap();
+    {
+        let mut runtimes = state.runtimes.write().await;
+        runtimes.retain(|runtime| runtime.kind != RuntimeKind::Codex);
+        runtimes.push(agenta_protocol::RuntimeInfo {
+            kind: RuntimeKind::Codex,
+            name: "Test Codex".into(),
+            available: true,
+            logged_in: true,
+            auth_status: None,
+            adapter_ready: true,
+            path: None,
+            version: None,
+            detail: String::new(),
+            models: ["test-codex", "next-model"]
+                .into_iter()
+                .map(|id| agenta_protocol::ModelInfo {
+                    id: id.into(),
+                    name: id.into(),
+                    description: String::new(),
+                    is_default: id == "test-codex",
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    codex_fast: false,
+                })
+                .collect(),
+            capabilities: Default::default(),
+        });
+    }
     state
         .store
         .save_conversation_queue(
@@ -204,6 +236,164 @@ async fn assert_conversation_preserved(
             "paused": true, "sendingId": null, "error": null,
         })
     );
+}
+
+#[tokio::test]
+async fn model_switch_resumes_the_original_codex_thread_with_the_new_model() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    session.status = SessionStatus::WaitingInput;
+    state.store.save_session(&session).await.unwrap();
+    let bin = state.home.join("bin");
+    fs::write(bin.join("model-resume-warning"), "")
+        .await
+        .unwrap();
+
+    dispatch(
+        &state,
+        "session.configureTarget",
+        Some(json!({
+            "sessionId": session.id, "runtime": "codex", "model": "next-model",
+        })),
+    )
+    .await
+    .unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({
+            "sessionId": session.id, "text": "Continue the original request",
+        })),
+    )
+    .await
+    .unwrap();
+    let pending = wait_for_approval(&mut updates, &session.id).await;
+    dispatch(
+        &state,
+        "session.approve",
+        Some(json!({
+            "sessionId": session.id, "approvalId": pending.id, "decision": "accept",
+        })),
+    )
+    .await
+    .unwrap();
+    let completed = wait_for_input(&mut updates, &session.id).await;
+    assert_eq!(completed.native_session_id, session.native_session_id);
+    assert_eq!(completed.worktree_path, session.worktree_path);
+
+    let frames = wire(&bin).await;
+    assert!(!frames.iter().any(|frame| frame["method"] == "thread/start"));
+    let resume = frames
+        .iter()
+        .find(|frame| frame["method"] == "thread/resume")
+        .unwrap();
+    let turn = frames
+        .iter()
+        .find(|frame| frame["method"] == "turn/start")
+        .unwrap();
+    for frame in [resume, turn] {
+        assert_eq!(frame["params"]["threadId"], "original-thread");
+        assert_eq!(frame["params"]["model"], "next-model");
+    }
+    assert_eq!(
+        turn["params"]["input"][0]["text"],
+        "Continue the original request"
+    );
+    assert_eq!(turn["params"]["input"].as_array().unwrap().len(), 1);
+
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    let handoffs: Vec<_> = history
+        .iter()
+        .filter_map(|event| event.data.as_ref()?.get("modelHandoff"))
+        .collect();
+    assert_eq!(
+        handoffs,
+        [&json!({"from": "test-codex", "to": "next-model"})]
+    );
+    assert!(history
+        .iter()
+        .any(|event| event.kind == SessionEventKind::TurnCompleted));
+    assert!(history.iter().all(|event| event
+        .text
+        .as_deref()
+        .is_none_or(|text| !text.starts_with("This session was recorded with model"))));
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn switching_runtime_delivers_saved_context_to_the_new_codex_thread() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    session.runtime = RuntimeKind::Antigravity;
+    session.model = "previous-model".into();
+    session.native_session_id = Some("original-acp-thread".into());
+    session.status = SessionStatus::WaitingInput;
+    state.store.save_session(&session).await.unwrap();
+    let mut prior_reply = SessionEvent::new(&session.id, 0, SessionEventKind::AssistantMessage)
+        .text("Earlier work found the project build step.");
+    state
+        .store
+        .save_session_with_event(&mut session, &mut prior_reply)
+        .await
+        .unwrap();
+    let bin = state.home.join("bin");
+    fs::write(bin.join("allow-thread-start"), "").await.unwrap();
+
+    dispatch(
+        &state,
+        "session.configureTarget",
+        Some(json!({
+            "sessionId": session.id, "runtime": "codex", "model": "next-model",
+        })),
+    )
+    .await
+    .unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({
+            "sessionId": session.id, "text": "Use the earlier build result",
+        })),
+    )
+    .await
+    .unwrap();
+    wait_for_approval(&mut updates, &session.id).await;
+
+    let frames = wire(&bin).await;
+    assert!(!frames
+        .iter()
+        .any(|frame| frame["method"] == "thread/resume"));
+    let start = frames
+        .iter()
+        .find(|frame| frame["method"] == "thread/start")
+        .unwrap();
+    assert_eq!(
+        start["params"]["cwd"],
+        session.worktree_path.as_deref().unwrap()
+    );
+    assert_eq!(start["params"]["model"], "next-model");
+    let instructions = start["params"]["developerInstructions"].as_str().unwrap();
+    assert!(instructions.contains("original user request"));
+    assert!(instructions.contains("Earlier work found the project build step."));
+    let turn = frames
+        .iter()
+        .find(|frame| frame["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(
+        turn["params"]["input"][0]["text"],
+        "Use the earlier build result"
+    );
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
 }
 
 #[tokio::test]

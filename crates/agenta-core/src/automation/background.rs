@@ -2,13 +2,16 @@
 use super::{enqueue_on, Start};
 use crate::{actions, Store};
 use agenta_protocol::{
-    BackgroundRun, BackgroundRunStatus, BackgroundTrigger, SourceKind, Todo, TodoBackground,
+    BackgroundRun, BackgroundRunStatus, BackgroundTrigger, Routine, SourceKind, Todo,
+    TodoBackground, TodoStatus,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
+
+const LEGACY_QUOTA_HOLD: &str = "已达到过去 24 小时的后台运行次数上限，请核对后继续";
 
 fn target(todo_id: &str) -> String {
     format!("todo:{todo_id}")
@@ -26,7 +29,7 @@ pub async fn set_paused(store: &Store, todo_id: &str, paused: bool) -> Result<()
 }
 
 const RUNS: &str = "
-    SELECT q.*, json_extract(r.data,'$.originSessionId') AS legacy_origin,
+    SELECT q.*, r.data AS routine_data, json_extract(r.data,'$.originSessionId') AS legacy_origin,
            EXISTS(SELECT 1 FROM event_queue WHERE key='retry:' || q.key) AS retried
     FROM event_queue q LEFT JOIN routines r ON r.id=json_extract(q.payload,'$.routineId')
     WHERE q.target=? AND q.kind='start'";
@@ -82,12 +85,20 @@ async fn read_run(
         ("cancelled", _, _) => (Status::Cancelled, Some("关联日程已变更或取消")),
         _ => (Status::Unconfirmed, None),
     };
+    let completed_followup = if todo.status == TodoStatus::Done && matches!(source, Trigger::AgentFollowup) {
+        row.try_get::<Option<&str>, _>("routine_data")?
+            .map(serde_json::from_str::<Routine>)
+            .transpose()?
+            .is_some_and(|routine| routine.continues_completed_todo(todo))
+    } else {
+        false
+    };
     // Legacy failed rows have the same pre-handoff invariant. Require a
     // coherent trigger and payload before giving them a retry entry point.
     let can_retry = state == "failed"
         && dispatched_at.is_none()
         && !row.try_get::<bool, _>("retried")?
-        && (todo.status.is_open() || response)
+        && (todo.status.is_open() || response || completed_followup)
         && Start::deserialize(&payload).is_ok_and(|start| {
             start.todo_id == todo.id
                 && (!start.followup || start.prompt.is_some_and(|prompt| !prompt.trim().is_empty()))
@@ -143,6 +154,80 @@ pub async fn inspect(store: &Store, todo_id: &str) -> Result<TodoBackground> {
     Ok(TodoBackground { paused, runs })
 }
 
+pub async fn recover_quota_blocked_followups(store: &Store) -> Result<()> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let rows = sqlx::query(
+        "SELECT q.key, t.id AS todo_id, r.id AS routine_id,
+            json_extract(t.data,'$.updatedAt') AS todo_revision,
+            json_extract(q.payload,'$.previousTodoStatus') AS previous_status,
+            (json_extract(q.payload,'$.needsMeAt')=json_extract(t.data,'$.updatedAt')) AS same_revision,
+            EXISTS(SELECT 1 FROM session_events e WHERE e.session_id=q.origin_session_id
+               AND json_extract(e.data,'$.kind')='user_message'
+               AND julianday(e.created_at)>=julianday(json_extract(q.payload,'$.needsMeAt'))) AS continued,
+            (s.id IS NULL OR r.id IS NULL
+             OR EXISTS(SELECT 1 FROM event_queue newer WHERE newer.target=q.target AND newer.rowid>q.rowid
+               AND (newer.state IN ('ready','leased','dispatching') OR newer.dispatched_at IS NOT NULL))
+             OR EXISTS(SELECT 1 FROM routines newer WHERE newer.next_at IS NOT NULL
+               AND json_extract(newer.data,'$.todoId')=t.id
+               AND json_extract(newer.data,'$.originSessionId') IS q.origin_session_id)) AS superseded
+         FROM event_queue q
+         JOIN entities t ON t.kind='todo' AND q.target='todo:' || t.id
+         LEFT JOIN routines r ON r.id=json_extract(q.payload,'$.routineId') AND r.next_at IS NULL
+            AND json_extract(r.data,'$.lastError')=q.error
+            AND json_extract(r.data,'$.todoId')=t.id
+            AND json_extract(r.data,'$.prompt')=json_extract(q.payload,'$.prompt')
+         LEFT JOIN entities s ON s.kind='session' AND s.id=q.origin_session_id
+            AND json_extract(s.data,'$.todoId')=t.id
+            AND json_extract(s.data,'$.status') NOT IN ('archived','completed')
+         WHERE q.kind='start' AND q.state='failed' AND q.dispatched_at IS NULL AND q.error=?
+            AND (q.key GLOB 'routine:*' OR q.key GLOB 'retry:routine:*')
+            AND json_extract(q.payload,'$.followup')=1
+            AND q.origin_session_id IS NOT NULL
+            AND json_extract(q.payload,'$.needsMeAt') IS NOT NULL
+            AND json_extract(q.payload,'$.previousTodoStatus') IN ('unscheduled','ready','in_progress')
+            AND json_extract(t.data,'$.status')='needs_me' AND json_extract(t.data,'$.needsMeReason')=q.error",
+    )
+    .bind(LEGACY_QUOTA_HOLD)
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in rows {
+        let todo_id: &str = row.try_get("todo_id")?;
+        let continued: bool = row.try_get("continued")?;
+        if !continued && !row.try_get::<bool, _>("same_revision")? {
+            continue;
+        }
+        let status = if continued { "in_progress" } else { row.try_get("previous_status")? };
+        let restored = restore_failure_hold_on(
+            &mut tx, todo_id, Some(LEGACY_QUOTA_HOLD), status, row.try_get("todo_revision")?,
+        ).await?;
+        if restored.is_none() {
+            continue;
+        }
+
+        // This row stopped before handoff. A newer turn or schedule already
+        // covers the continuation, so only restore the Todo in that case.
+        let superseded = continued || row.try_get::<bool, _>("superseded")?;
+        sqlx::query(
+            "UPDATE event_queue SET state=?,error=NULL,available_at=0,
+                payload=json_remove(payload,'$.needsMeAt','$.previousTodoStatus'),
+                finished_at=CASE WHEN ? THEN finished_at ELSE NULL END WHERE key=?",
+        )
+        .bind(if superseded { "cancelled" } else { "ready" })
+        .bind(superseded)
+        .bind(row.try_get::<&str, _>("key")?)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(routine_id) = row.try_get::<Option<&str>, _>("routine_id")? {
+            sqlx::query("UPDATE routines SET data=json_set(data,'$.lastError',NULL) WHERE id=?")
+                .bind(routine_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn retry(store: &Store, todo_id: &str, key: &str) -> Result<Option<Todo>> {
     let target = target(todo_id);
     let retry_key = format!("retry:{key}");
@@ -163,7 +248,7 @@ pub async fn retry(store: &Store, todo_id: &str, key: &str) -> Result<Option<Tod
         mut payload,
     } = read_run(&mut tx, row, &todo, false).await?;
     ensure!(record.can_retry, "这条后台执行记录当前无法重试");
-    let changed = release_failure_hold(&mut tx, &todo, &record, &mut payload).await?;
+    let changed = release_failure_hold(&mut tx, &todo.id, record.reason.as_deref(), &mut payload).await?;
     if payload["followup"].as_bool() == Some(true) {
         if let Some(id) = record.session_id {
             payload["retrySessionId"] = Value::String(id);
@@ -176,8 +261,8 @@ pub async fn retry(store: &Store, todo_id: &str, key: &str) -> Result<Option<Tod
 
 async fn release_failure_hold(
     conn: &mut SqliteConnection,
-    todo: &Todo,
-    record: &BackgroundRun,
+    todo_id: &str,
+    reason: Option<&str>,
     payload: &mut Value,
 ) -> Result<Option<Todo>> {
     let marked_at = payload
@@ -193,6 +278,16 @@ async fn release_failure_hold(
         return Ok(None);
     };
     // Clear only the exact NeedsMe revision written by this failed attempt.
+    restore_failure_hold_on(conn, todo_id, reason, previous_status, marked_at).await
+}
+
+async fn restore_failure_hold_on(
+    conn: &mut SqliteConnection,
+    todo_id: &str,
+    reason: Option<&str>,
+    previous_status: &str,
+    revision: &str,
+) -> Result<Option<Todo>> {
     let now = Utc::now().to_rfc3339();
     let updated: Option<String> = sqlx::query_scalar(
         "UPDATE entities SET data=json_set(data,'$.status',?,'$.needsMeReason',NULL,'$.updatedAt',?), updated_at=?
@@ -204,10 +299,10 @@ async fn release_failure_hold(
     .bind(previous_status)
     .bind(&now)
     .bind(&now)
-    .bind(&todo.id)
-    .bind(marked_at)
-    .bind(&record.reason)
-    .bind(&todo.id)
+    .bind(todo_id)
+    .bind(revision)
+    .bind(reason)
+    .bind(todo_id)
     .fetch_optional(conn)
     .await?;
     updated

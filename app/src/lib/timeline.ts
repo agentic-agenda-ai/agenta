@@ -33,22 +33,31 @@ export type TimelineMessage =
     })
   | (TimelineSource & { kind: "proposedPlan"; text: string });
 
-type ToolEntry = TimelineSource & {
+export type ToolEntry = TimelineSource & {
   kind: "tool";
   name: string;
   title: string;
   output: string;
   command?: string;
   cwd?: string;
-  status: "running" | "completed" | "failed" | "interrupted";
+  status: "running" | "completed" | "failed" | "declined" | "interrupted";
   exitCode?: number;
+  durationMs?: number;
+  input?: unknown;
+  readPaths?: string[];
   changes?: FileChange[];
 };
 
 type FileEntry = TimelineSource & { kind: "file"; changes: FileChange[]; output?: string; status?: ToolEntry["status"] };
 type PlanStep = { title: string; status: string };
 type PlanEntry = TimelineSource & { kind: "plan"; steps: PlanStep[]; inactive?: boolean };
-type FeedbackEntry = TimelineSource & { kind: "notice" | "error" | "status"; text: string; kickoff?: boolean };
+type FeedbackEntry = TimelineSource & {
+  kind: "notice" | "error" | "status";
+  text: string;
+  kickoff?: boolean;
+  turnInterrupted?: boolean;
+};
+type ModelHandoff = { from: string; to: string };
 type ApprovalReceipt = TimelineSource & { kind: "approvalReceipt"; text: string; title?: string };
 
 export type TimelineView = "conversation" | "inline" | "execution";
@@ -68,6 +77,7 @@ export type TurnWorkSummary = {
   other: number;
   thoughts: number;
   totalTools: number;
+  incompleteTools: number;
   states: Set<ToolEntry["status"]>;
   activeSearch?: ToolEntry;
   lastSearch?: ToolEntry;
@@ -89,6 +99,8 @@ export type DisplayEntry = CompactEntry | TurnWork;
 const acpThoughtSource = "agent_thought_chunk";
 const acceptedApprovalDecisions = new Set(["accept", "approved", "acceptForSession", "approved_for_session"]);
 const legacyResumeNoticePattern = /^已恢复 .+ 会话，发消息继续。?$/;
+const legacyModelHandoffPattern =
+  /^This session was recorded with model `([^`\r\n]+)` but is resuming with `([^`\r\n]+)`\.(?: Consider switching back to `\1` as it may affect Codex performance\.)?$/;
 const legacyDaemonRestartNotices = new Set([
   "agentad 已重启，这个会话被中断；发送新消息会恢复原生会话，不会重放之前的任务。",
   "Agenta 后台服务已重启，本轮任务已中断；直接发消息即可接着原上下文继续，不会重复执行之前的任务。",
@@ -108,6 +120,7 @@ export type TimelineEntry =
   | FileEntry
   | PlanEntry
   | (TimelineSource & { kind: "approval"; request: ApprovalRequest })
+  | (TimelineSource & { kind: "modelHandoff" } & ModelHandoff)
   | ApprovalReceipt
   | FeedbackEntry;
 
@@ -253,10 +266,10 @@ export function summarizeActions(entries: readonly ActionEntry[]) {
       continue;
     }
     if (entry.status) states.add(entry.status);
-    const changes = entry.changes?.filter(({ path }) => path) ?? [];
+    const changes = confirmedChanges(entry);
     for (const { path } of changes) paths.add(path);
     if (entry.kind === "tool" && entry.status === "running") currentTool = entry;
-    if (entry.kind === "tool" && entry.name === "bash") commands++;
+    if (entry.kind === "tool" && isCommandTool(entry.name)) commands++;
     else if (entry.kind === "tool" && entry.name === "web_search") {
       searches++;
       lastSearch = entry;
@@ -265,26 +278,33 @@ export function summarizeActions(entries: readonly ActionEntry[]) {
   return { commands, files: paths.size, searches, approvals, other, states, currentTool, lastSearch };
 }
 
-function isCommandTool(name: string) {
+export function isCommandTool(name: string) {
   return name === "bash" || name === "command" || name === "exec";
 }
 
-function isReadTool(name: string) {
-  return name === "read" || name === "files/read" || /^(?:read|view)_?file$/i.test(name);
+export function isReadTool(name: string) {
+  return name === "read" || name === "files/read" || /(?:^|\/)(?:read|view)_?file$/i.test(name);
 }
 
 function isSearchTool(name: string) {
   return name === "search" || name === "grep" || name === "glob";
 }
 
+function confirmedChanges(entry: ToolEntry | FileEntry) {
+  return !entry.status || entry.status === "completed" ? entry.changes?.filter(({ path }) => path) ?? [] : [];
+}
+
 export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkSummary {
-  let reads = 0;
+  let readsWithoutPaths = 0;
   let commands = 0;
   let searches = 0;
   let webSearches = 0;
   let approvals = 0;
   let other = 0;
   let thoughts = 0;
+  let totalTools = 0;
+  let incompleteTools = 0;
+  const readPaths = new Set<string>();
   const changedPaths = new Set<string>();
   const states = new Set<ToolEntry["status"]>();
   let activeSearch: ToolEntry | undefined;
@@ -295,19 +315,29 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
       approvals++;
       return;
     }
+    totalTools++;
     if (entry.status) states.add(entry.status);
-    const changes = entry.changes?.filter(({ path }) => path) ?? [];
+    const webSearch = entry.kind === "tool" && entry.name === "web_search";
+    if (webSearch) {
+      lastSearch = entry;
+      if (entry.status === "running") activeSearch = entry;
+    }
+    if (entry.status && entry.status !== "completed") {
+      incompleteTools++;
+      return;
+    }
+    const changes = confirmedChanges(entry);
     for (const { path } of changes) changedPaths.add(path);
     if (entry.kind === "tool") {
       if (isCommandTool(entry.name)) commands++;
-      else if (entry.name === "web_search") {
-        webSearches++;
-        lastSearch = entry;
-        if (entry.status === "running") activeSearch = entry;
-      } else if (isSearchTool(entry.name)) {
-        searches++;
-      } else if (!changes.length && isReadTool(entry.name)) {
-        reads++;
+      else if (webSearch) webSearches++;
+      else if (isSearchTool(entry.name)) searches++;
+      else if (isReadTool(entry.name)) {
+        if (entry.readPaths?.length) {
+          for (const path of entry.readPaths) readPaths.add(path);
+        } else {
+          readsWithoutPaths++;
+        }
       } else if (!changes.length) {
         other++;
       }
@@ -326,11 +356,9 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
     }
   }
 
-  const files = changedPaths.size;
-  const totalTools = reads + files + commands + searches + webSearches + other;
   return {
-    reads,
-    files,
+    reads: readPaths.size + readsWithoutPaths,
+    files: changedPaths.size,
     commands,
     searches,
     webSearches,
@@ -338,6 +366,7 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
     other,
     thoughts,
     totalTools,
+    incompleteTools,
     states,
     activeSearch,
     lastSearch,
@@ -349,11 +378,12 @@ export function formatWorkSummary(summary: TurnWorkSummary, english = false): st
   if (summary.reads) parts.push(t("已读取 {0} 个文件", summary.reads));
   if (summary.files) parts.push(t("变更 {0} 个文件", summary.files));
   if (summary.commands) parts.push(t("已运行 {0} 条命令", summary.commands));
-  if (summary.webSearches) {
-    parts.push(summary.activeSearch ? t("正在联网搜索…") : t("联网搜索 {0} 次", summary.webSearches));
-  }
+  if (summary.webSearches) parts.push(t("联网搜索 {0} 次", summary.webSearches));
+  if (summary.activeSearch) parts.push(t("正在联网搜索…"));
   if (summary.searches) parts.push(t("已搜索 {0} 次", summary.searches));
   if (summary.other) parts.push(t("已执行 {0} 项其他操作", summary.other));
+  const otherCalls = summary.incompleteTools - (summary.activeSearch ? 1 : 0);
+  if (otherCalls) parts.push(t("工具调用 {0} 次", otherCalls));
 
   if (!parts.length) {
     if (summary.approvals) return t("已批准 {0} 项操作", summary.approvals);
@@ -488,7 +518,7 @@ export function messageTimeMarkers(timeline: readonly TimelineEntry[]) {
 function canFoldWork(row: CompactEntry): row is InlineEntry {
   return row.kind === "assistant" || row.kind === "reasoning" || row.kind === "plan" ||
     (row.kind === "actions" && !row.entries.some((entry) => entry.kind !== "approvalReceipt" &&
-      (entry.status === "failed" || entry.status === "interrupted")));
+      (entry.status === "failed" || entry.status === "declined" || entry.status === "interrupted")));
 }
 
 export function compactInlineActivity(
@@ -627,22 +657,22 @@ export function compactInlineActivity(
       continue;
     }
 
-    const row = timeline[rowIndex];
-    if (row?.seq !== event.seq) continue;
-    rowIndex++;
-    if (row.kind === "tool" || row.kind === "file" || row.kind === "approvalReceipt") {
-      finishThought();
-      if (summary) summary.row.status = "completed";
-      if (!actions) {
-        actions = { kind: "actions", seq: row.seq, at: row.at, entries: [] };
-        rows.push(actions);
+    while (timeline[rowIndex]?.seq === event.seq) {
+      const row = timeline[rowIndex++];
+      if (row.kind === "tool" || row.kind === "file" || row.kind === "approvalReceipt") {
+        finishThought();
+        if (summary) summary.row.status = "completed";
+        if (!actions) {
+          actions = { kind: "actions", seq: row.seq, at: row.at, entries: [] };
+          rows.push(actions);
+        }
+        actions.entries.push(row);
+      } else {
+        if (row.kind === "plan" || isTimelineMessage(row)) finishThought();
+        actions = undefined;
+        if (row.kind !== "plan") finishSummary();
+        rows.push(row);
       }
-      actions.entries.push(row);
-    } else {
-      if (row.kind === "plan" || isTimelineMessage(row)) finishThought();
-      actions = undefined;
-      if (row.kind !== "plan") finishSummary();
-      rows.push(row);
     }
   }
   if (isIdleStatus(sessionStatus) || sessionStatus === "waiting_approval") {
@@ -652,12 +682,45 @@ export function compactInlineActivity(
   return rows.filter((row) => row.kind !== "reasoning" || row.text.trim());
 }
 
-function toolResult(event: SessionEvent, exitCode: unknown): ToolEntry["status"] {
-  if (event.status === "interrupted" || event.status === "cancelled") return "interrupted";
-  if (event.status === "failed" || event.status === "declined" || (typeof exitCode === "number" && exitCode !== 0)) {
+function toolResult(
+  event: SessionEvent, exitCode: unknown, result?: unknown, previous?: ToolEntry["status"],
+): ToolEntry["status"] {
+  if (event.status === "declined") return "declined";
+  if (["interrupted", "cancelled", "canceled", "stopped"].includes(event.status ?? "")) return "interrupted";
+  const { isError, is_error } = asRecord(result);
+  if (event.status === "failed" || (Number.isInteger(exitCode) && exitCode !== 0) || isError === true || is_error === true) {
     return "failed";
   }
-  return "completed";
+  return previous ?? "completed";
+}
+
+function toolOutputText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value == null) return "";
+  const record = asRecord(value);
+  const keys = Object.keys(record).filter((key) => key !== "isError" && key !== "is_error" && key !== "_meta");
+  const blocks = Array.isArray(value) ? value : keys.length === 1 && keys[0] === "content" ? record.content : undefined;
+  if (Array.isArray(blocks)) {
+    const text = blocks.map((block) => {
+      const item = asRecord(block);
+      const content = item.type === "content" ? asRecord(item.content) : item;
+      return content.type === "text" && typeof content.text === "string" ? content.text : undefined;
+    });
+    if (text.every((part) => part !== undefined)) return text.join("\n");
+  }
+  if (typeof value === "object" && keys.every((key) => ["exitCode", "exit_code", "durationMs", "duration_ms"].includes(key))) return "";
+  return JSON.stringify(value, null, 2) ?? "";
+}
+
+function toolReadPaths(input: unknown, locations: unknown): string[] {
+  const paths = (values: unknown[]) => [...new Set(values.filter((value): value is string =>
+    typeof value === "string" && Boolean(value.trim()),
+  ))];
+  const reported = Array.isArray(locations) ? paths(locations.map((location) => asRecord(location).path)) : [];
+  if (reported.length) return reported;
+  const args = asRecord(input);
+  if (Array.isArray(args.paths)) return paths(args.paths);
+  return paths([args.path ?? args.filePath ?? args.file_path ?? args.relativePath ?? args.fileName ?? args.filename]);
 }
 
 function approvalResult(decision: string, optionLabel?: string): string {
@@ -702,6 +765,8 @@ export function buildTimeline(
   const assistantItems = new Map<string | undefined, AssistantItem>();
   const activeTools = new Map<string, ToolEntry>();
   const toolsById = new Map<string, ToolEntry>();
+  const legacyToolTitles = new WeakMap<ToolEntry, string>();
+  const reportedToolResults = new WeakSet<ToolEntry>();
   const pendingOutput = new Map<string, string>();
   const failureRows = new Map<string, FeedbackEntry>();
   const approvals = new Map<string, ApprovalRequest>();
@@ -710,6 +775,7 @@ export function buildTimeline(
   let lastDelta: AssistantItem | undefined;
   let lastAcpThoughtSeq = 0;
   let earlierAssistantText = "";
+  let lastModelHandoff: ModelHandoff | undefined;
 
   function finishUnreportedTools() {
     for (const tool of activeTools.values()) tool.status = "interrupted";
@@ -835,6 +901,23 @@ function parseQuestionAnswer(
   };
 }
 
+    if (event.kind === "notice" || event.kind === "status") {
+      const { from, to } = asRecord(data.modelHandoff);
+      const marker = typeof from === "string" && from.trim() && typeof to === "string" && to.trim()
+        ? { from, to }
+        : undefined;
+      const legacy = !marker && event.kind === "notice" ? legacyModelHandoffPattern.exec(event.text?.trim() ?? "") : null;
+      const handoff = marker ?? (legacy && { from: legacy[1], to: legacy[2] });
+      if (handoff) {
+        // Codex can repeat an old resume warning until another switch is recorded.
+        if (marker || handoff.from !== lastModelHandoff?.from || handoff.to !== lastModelHandoff?.to) {
+          entries.push({ kind: "modelHandoff", ...handoff, ...source });
+          lastModelHandoff = handoff;
+        }
+        if (event.kind === "notice") continue;
+      }
+    }
+
     switch (event.kind) {
       case "user_message": {
         const text = event.text ?? "";
@@ -867,29 +950,45 @@ function parseQuestionAnswer(
         const command = data.command ?? item.command ?? input.CommandLine ?? input.command_line ?? input.commandLine ?? input.command;
         const cwd = data.cwd ?? item.cwd ?? input.Cwd ?? input.WorkingDirectory ?? input.working_dir ?? input.workingDir ?? input.cwd;
         const exitCode = data.exitCode ?? item.exitCode ?? raw.exitCode ?? raw.exit_code;
-        const name = event.tool === "tool" && typeof command === "string" ? "bash" : event.tool ?? "tool";
+        const durationMs = data.durationMs ?? item.durationMs ?? raw.durationMs ?? raw.duration_ms;
+        const name = (!event.tool || event.tool === "tool") && typeof command === "string" && command.trim()
+          ? "bash" : event.tool ?? "tool";
         const query = inline && name === "web_search" && typeof data.query === "string" ? data.query.trim() : "";
         const title = query || (typeof command === "string" ? command : event.title ?? "");
-        const key = itemId ? `id:${itemId}` : JSON.stringify([name, title]);
+        let key = itemId ? `id:${itemId}` : JSON.stringify([name, title]);
+        if (!itemId && event.kind === "tool_completed" && event.title && !activeTools.has(key)) {
+          // Older runtimes can repeat the provider title but omit the command from the result.
+          const matches = [...activeTools].filter(([, tool]) =>
+            tool.name === name && legacyToolTitles.get(tool) === event.title,
+          );
+          if (matches.length === 1) key = matches[0][0];
+        }
         if (event.kind === "tool_output_delta") {
           const tool = activeTools.get(key) ?? (!itemId && activeTools.size === 1 ? activeTools.values().next().value : undefined);
           if (tool) {
-            if (typeof command === "string") { tool.command = command; tool.title = command; }
+            if (typeof command === "string" && command.trim()) { tool.command = command; tool.title = command; }
             if (typeof cwd === "string") tool.cwd = cwd;
             if (event.text != null) tool.output = data.outputSnapshot ? event.text : tool.output + event.text;
           }
-          else if (inline && itemId && !toolsById.has(itemId) && event.text) {
+          else if (inline && itemId && !toolsById.has(itemId) && event.text != null) {
             // Codex can send file change output before reporting the changed files.
-            pendingOutput.set(itemId, (pendingOutput.get(itemId) ?? "") + event.text);
+            pendingOutput.set(itemId, data.outputSnapshot ? event.text : (pendingOutput.get(itemId) ?? "") + event.text);
           }
           break;
         }
 
         const existing = activeTools.get(key) ?? (inline && itemId ? toolsById.get(itemId) : undefined);
         const tool: ToolEntry = existing ?? { kind: "tool", name, title, output: "", status: "running", ...source };
-        if (typeof command === "string") { tool.command = command; tool.title = command; tool.name = name; }
+        if (tool.name === "tool" && name !== "tool") tool.name = name;
+        if (typeof command === "string" && command.trim()) { tool.command = command; tool.title = command; }
         if (typeof cwd === "string") tool.cwd = cwd;
-        if (typeof exitCode === "number") tool.exitCode = exitCode;
+        if (typeof exitCode === "number" && Number.isInteger(exitCode)) tool.exitCode = exitCode;
+        const toolInput = data.arguments ?? item.arguments ?? data.rawInput;
+        if (toolInput != null && (typeof toolInput !== "object" || Object.keys(toolInput).length)) tool.input = toolInput;
+        if (isReadTool(tool.name)) {
+          const paths = toolReadPaths(toolInput, data.locations);
+          if (paths.length) tool.readPaths = paths;
+        }
         if (existing && event.kind === "tool_started") break;
         if (!existing) {
           entries.push(tool);
@@ -900,19 +999,27 @@ function parseQuestionAnswer(
           }
         }
         if (!tool.title || query) tool.title = title;
-        if (event.text) tool.output = event.text;
+        if (event.text?.trim()) tool.output = event.text;
         if (event.kind === "tool_started") {
           activeTools.set(key, tool);
+          if (!itemId && event.title) legacyToolTitles.set(tool, event.title);
         } else {
-          tool.status = toolResult(event, exitCode);
+          const reported = reportedToolResults.has(tool);
+          const result = data.result ?? item.result ?? data.rawOutput;
+          tool.status = toolResult(event, tool.exitCode, result, reported ? tool.status : undefined);
+          if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0) {
+            tool.durationMs = durationMs;
+          } else if (existing && !reported) {
+            const elapsed = Date.parse(event.createdAt) - Date.parse(existing.at);
+            if (elapsed > 0) tool.durationMs = elapsed;
+          }
+          reportedToolResults.add(tool);
           activeTools.delete(key);
-          const output = raw.combinedOutput ?? raw.combined_output ?? raw.output;
-          if (typeof output === "string" && !event.text) tool.output = output;
-          if (inline) {
-            const rawOutput = data.result ?? data.rawOutput;
-            if (!tool.output && rawOutput != null) {
-              tool.output = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput, null, 2);
-            }
+          if (!event.text?.trim()) {
+            const output = [raw.combinedOutput, raw.combined_output, raw.output, raw.text, raw.error]
+              .find((part): part is string => typeof part === "string" && Boolean(part.trim()));
+            if (output) tool.output = output;
+            else if (!tool.output.trim() && inline) tool.output = toolOutputText(result ?? data.content);
           }
         }
         break;
@@ -994,7 +1101,7 @@ function parseQuestionAnswer(
           showInlineFailure(source, typeof message === "string" ? message : event.text);
         }
         if (inline && (event.status === "interrupted" || event.status === "cancelled")) {
-          entries.push({ kind: "notice", text: t("已打断"), ...source });
+          entries.push({ kind: "notice", text: t("已打断"), turnInterrupted: true, ...source });
         }
         if (view === "execution") entries.push({
           kind: "status",

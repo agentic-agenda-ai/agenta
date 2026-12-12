@@ -4,41 +4,58 @@ import { temporaryWorkspaceId } from "../lib/todos";
 import type { Bootstrap, Project } from "../protocol";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import type { TodoShortcut, View } from "../types";
+import { SubscriptionQuotaButton } from "./SubscriptionQuotaButton";
 import "./conversation-navigation.css";
 
-type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "conversation" | "schedule" | "today" | "upcoming" | "archive";
+type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "agent" | "conversation" | "schedule" | "today" | "upcoming" | "archive";
+
+export type SidebarRowActivity = { results?: boolean; running?: boolean };
 
 function SideLink({
-  label, icon, active, count, runningCount, description, onClick,
+  label, icon, active, count = 0, activity, description, contextMenu, onClick,
 }: {
   label: string;
   icon: NavIcon;
   active: boolean;
   count?: number;
-  runningCount?: number;
+  activity?: SidebarRowActivity;
   description?: string;
+  contextMenu?: { id: string; expanded: boolean; open: (origin: HTMLButtonElement, x: number, y: number) => void };
   onClick: () => void;
 }) {
+  const { results, running } = activity ?? {};
+  const activityDescription = [results && t("有新结果"), running && t("执行中")].filter(Boolean).join(", ");
   return (
     <button
       className={active ? "side-item active" : "side-item"}
       type="button"
-      aria-label={count ? `${label} · ${count}` : label}
+      aria-label={count > 0 ? `${label} · ${count}` : label}
+      aria-description={activityDescription || undefined}
       aria-current={active ? "page" : undefined}
+      aria-haspopup={contextMenu ? "menu" : undefined}
+      aria-controls={contextMenu?.id}
+      aria-expanded={contextMenu?.expanded}
+      aria-keyshortcuts={contextMenu ? "Shift+F10 ContextMenu" : undefined}
       title={description ? `${label} · ${description}` : label}
       onClick={onClick}
+      onContextMenu={contextMenu && ((event) => {
+        event.preventDefault();
+        contextMenu.open(event.currentTarget, event.clientX, event.clientY);
+      })}
+      onKeyDown={contextMenu && ((event) => {
+        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+        event.preventDefault();
+        const { left, bottom } = event.currentTarget.getBoundingClientRect();
+        contextMenu.open(event.currentTarget, left, bottom + 4);
+      })}
     >
       <span className="side-icon" data-icon={icon} aria-hidden="true" />
       <span className="side-label">{label}</span>
-      {runningCount || count ? (
-        <span className="side-badges">
-          {runningCount ? (
-            <span className="side-running-badge" title={t("{0} 项正在执行", String(runningCount))}>
-              <span className="running-dot" aria-hidden="true" />
-              {runningCount}
-            </span>
-          ) : null}
-          {count ? <span className="side-count">{count}</span> : null}
+      {count > 0 ? <span className="side-count" aria-hidden="true">{count}</span> : null}
+      {results || running ? (
+        <span className="side-signals" aria-hidden="true">
+          {results ? <span data-sidebar-signal="results" /> : null}
+          {running ? <span className="running-spinner" data-sidebar-signal="running" /> : null}
         </span>
       ) : null}
     </button>
@@ -46,23 +63,23 @@ function SideLink({
 }
 
 function SidebarEntry({
-  name, icon, active, pinned, runningCount, workspacePath, onSelect, onPin,
+  name, icon, active, pinned, activity, workspacePath, onSelect, onPin,
 }: {
   name: string;
-  icon: "folder" | "team";
+  icon: "folder" | "team" | "agent";
   active: boolean;
   pinned: boolean;
-  runningCount?: number;
+  activity?: SidebarRowActivity;
   workspacePath?: string;
   onSelect: () => void;
   onPin: () => void;
 }) {
   const menuId = useId();
   const menu = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const [isOpen, setIsOpen] = useState(false);
 
-  function openMenu(origin: HTMLElement, left: number, top: number) {
+  function openMenu(origin: HTMLButtonElement, left: number, top: number) {
     const popup = menu.current;
     if (!popup) return;
     trigger.current = origin;
@@ -72,11 +89,6 @@ function SidebarEntry({
     popup.style.left = Math.max(gap, Math.min(left, innerWidth - width - gap)) + "px";
     popup.style.top = Math.max(gap, Math.min(top, innerHeight - height - gap)) + "px";
     popup.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
-  }
-
-  function openAtButton(button: HTMLElement) {
-    const { right, bottom } = button.getBoundingClientRect();
-    openMenu(button, right - 22, bottom + 4);
   }
 
   function closeMenu() {
@@ -102,40 +114,9 @@ function SidebarEntry({
 
   const label = name + t("的更多操作");
   return (
-    <div
-      className="side-entry"
-      onContextMenu={(event) => {
-        event.preventDefault();
-        const target = (event.target as HTMLElement).closest("button");
-        if (target && !menu.current?.contains(target)) {
-          openMenu(target, event.clientX, event.clientY);
-        }
-      }}
-      onKeyDown={(event) => {
-        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
-        const target = event.target as HTMLElement;
-        if (menu.current?.contains(target)) return;
-        event.preventDefault();
-        openAtButton(target);
-      }}
-    >
-      <SideLink label={name} icon={icon} active={active} runningCount={runningCount} description={workspacePath} onClick={onSelect} />
-      <button
-        className="side-more"
-        popoverTarget={menuId}
-        aria-label={label}
-        aria-haspopup="menu"
-        aria-controls={menuId}
-        aria-expanded={isOpen}
-        data-tooltip={t("更多操作")}
-        onClick={(event) => {
-          event.preventDefault();
-          if (menu.current?.matches(":popover-open")) closeMenu();
-          else openAtButton(event.currentTarget);
-        }}
-      >
-        ⋯
-      </button>
+    <div className="side-entry">
+      <SideLink label={name} icon={icon} active={active} activity={activity}
+        description={workspacePath} contextMenu={{ id: menuId, expanded: isOpen, open: openMenu }} onClick={onSelect} />
       <div
         ref={menu}
         id={menuId}
@@ -166,23 +147,20 @@ function SidebarEntry({
 }
 
 export function Sidebar({
-  bootstrap, view, scope, pins, inboxCount, needsMeCount, todayCount,
-  runningTodoCount, runningStandaloneCount, runningByProject, runningByGroup,
+  bootstrap, view, scope, pins, showSidebarGroups, showSidebarAgents, inboxCount, needsMeCount, todayCount,
   connected, projects, projectLabels, onNewProject, spaces, spaceProjects, activeSpaceId, activeSpaceProjectId, managingSpaceId,
   spaceListStatus, onManageSpace, onSpaceProject, onNewSpace, onJoinSpace, onRefreshSpaces,
-  settingsMenu, onView, onShortcut, onPin, onManage, onOpenSettings,
+  getActivity, settingsMenu, onView, onShortcut, onPin, onManage, onOpenSettings,
 }: {
   bootstrap: Bootstrap;
   view: View;
   scope: TodoShortcut | null;
   pins: TodoShortcut[];
+  showSidebarGroups: boolean;
+  showSidebarAgents: boolean;
   inboxCount: number;
   needsMeCount: number;
   todayCount: number;
-  runningTodoCount?: number;
-  runningStandaloneCount?: number;
-  runningByProject?: ReadonlyMap<string, number>;
-  runningByGroup?: ReadonlyMap<string, number>;
   connected: boolean;
   projects?: Project[];
   projectLabels: ReadonlyMap<string, string>;
@@ -198,6 +176,7 @@ export function Sidebar({
   onNewSpace: (trigger: HTMLButtonElement) => void;
   onJoinSpace: (trigger: HTMLButtonElement) => void;
   onRefreshSpaces: () => void;
+  getActivity: (target: TodoShortcut | "all" | "sessions") => SidebarRowActivity | undefined;
   settingsMenu?: ReactNode;
   onView: (view: View) => void;
   onShortcut: (shortcut: TodoShortcut) => void;
@@ -226,10 +205,11 @@ export function Sidebar({
     });
   }
 
-  const sections = [
+  const sections = ([
     { kind: "workspace", label: t("工作区"), icon: "folder", entries: bootstrap.workspaces },
     { kind: "group", label: t("小组"), icon: "team", entries: bootstrap.groups },
-  ] as const;
+    { kind: "agent", label: "Agent", icon: "agent", entries: bootstrap.agents },
+  ] as const).filter(({ kind }) => kind === "workspace" ? !projects : kind === "group" ? showSidebarGroups : showSidebarAgents);
   const showMachines = !connected || bootstrap.machines.some((machine) => !machine.isLocal);
   const archivedProjects = projects?.filter((project) => project.archived) ?? [];
   const selectedArchivedId = view === "all" && scope?.kind === "project" &&
@@ -240,7 +220,7 @@ export function Sidebar({
       {settingsMenu ?? <nav className="side-nav" aria-label={t("主导航")}>
         <div className="side-links">
           <SideLink label={t("对话")} icon="conversation" active={view === "sessions"}
-            runningCount={runningStandaloneCount} onClick={() => onView("sessions")} />
+            activity={getActivity("sessions")} onClick={() => onView("sessions")} />
           <SideLink label={t("收件箱")} icon="inbox" active={view === "inbox"} count={inboxCount}
             onClick={() => onView("inbox")} />
           <SideLink label={t("需要我")} icon="attention" active={view === "needs_me"} count={needsMeCount}
@@ -250,12 +230,11 @@ export function Sidebar({
           <SideLink label={t("接下来")} icon="upcoming" active={view === "upcoming"}
             onClick={() => onView("upcoming")} />
           <SideLink label={t("全部 Todo")} icon="tasks" active={view === "all" && !scope}
-            runningCount={runningTodoCount} onClick={() => onView("all")} />
+            activity={getActivity("all")} onClick={() => onView("all")} />
           <SideLink label={t("已归档 Todo")} icon="archive" active={view === "archive"}
             onClick={() => onView("archive")} />
         </div>
         {projects ? (
-          <>
             <section className="side-collection" aria-label={t("个人空间")}>
               <header className="side-section">
                 <span>{t("个人空间")}</span>
@@ -272,7 +251,7 @@ export function Sidebar({
                   <SidebarEntry key={project.id} name={projectLabels.get(project.id) ?? project.name} icon="folder"
                     active={view === "all" && scope?.kind === "project" && scope.id === project.id}
                     pinned={pins.some((pin) => pin.kind === "project" && pin.id === project.id)}
-                    runningCount={runningByProject?.get(project.id)}
+                    activity={getActivity({ kind: "project", id: project.id })}
                     workspacePath={bootstrap.workspaces.find((entry) => entry.id === project.workspaceId)?.path}
                     onSelect={() => onShortcut({ kind: "project", id: project.id })}
                     onPin={() => onPin({ kind: "project", id: project.id })} />
@@ -290,32 +269,9 @@ export function Sidebar({
                 ) : null}
               </div>
             </section>
-            {sections.filter(({ kind }) => kind === "group").map(({ kind, label, icon, entries }) => {
-              const fixed = new Set(pins.filter((pin) => pin.kind === kind).map((pin) => pin.id));
-              const ordered = [...entries].sort((a, b) => Number(fixed.has(b.id)) - Number(fixed.has(a.id)));
-              return (
-                <section key={kind} className="side-collection" aria-label={label}>
-                  <header className="side-section">
-                    <span>{label}</span>
-                    <button className="side-manage" aria-label={t("管理{0}", label)} onClick={() => onManage(kind)}>
-                      {t("管理")}
-                    </button>
-                  </header>
-                  <div className="side-links">
-                    {ordered.map((entry) => (
-                      <SidebarEntry key={entry.id} name={entry.name} icon={icon}
-                        active={view === "all" && scope?.kind === kind && scope.id === entry.id}
-                        pinned={fixed.has(entry.id)}
-                        runningCount={runningByGroup?.get(entry.id)}
-                        onSelect={() => onShortcut({ kind, id: entry.id })}
-                        onPin={() => onPin({ kind, id: entry.id })} />
-                    ))}
-                  </div>
-                </section>
-              );
-            })}
-          </>
-        ) : sections.map(({ kind, label, icon, entries }) => {
+        ) : null}
+        {sections.map((section) => {
+          const { kind, label, icon, entries } = section;
           const fixed = new Set(pins.filter((pin) => pin.kind === kind).map((pin) => pin.id));
           const ordered = [...entries].sort((a, b) => Number(fixed.has(b.id)) - Number(fixed.has(a.id)));
           return (
@@ -330,12 +286,14 @@ export function Sidebar({
                 {kind === "workspace" ? (
                   <SideLink label={t("临时工作区")} icon={icon}
                     active={view === "all" && scope?.kind === kind && scope.id === temporaryWorkspaceId}
+                    activity={getActivity({ kind, id: temporaryWorkspaceId })}
                     onClick={() => onShortcut({ kind, id: temporaryWorkspaceId })} />
                 ) : null}
                 {ordered.map((entry) => (
                   <SidebarEntry key={entry.id} name={entry.name} icon={icon}
                     active={view === "all" && scope?.kind === kind && scope.id === entry.id}
                     pinned={fixed.has(entry.id)}
+                    activity={getActivity({ kind, id: entry.id })}
                     workspacePath={"path" in entry ? entry.path : undefined}
                     onSelect={() => onShortcut({ kind, id: entry.id })}
                     onPin={() => onPin({ kind, id: entry.id })} />
@@ -430,6 +388,7 @@ export function Sidebar({
               })}
             </div>
           ) : null}
+          {!settingsMenu ? <SubscriptionQuotaButton /> : null}
         </div>
       ) : null}
     </aside>
