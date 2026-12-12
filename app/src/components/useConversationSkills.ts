@@ -1,10 +1,9 @@
-import { useEffect, useState } from "react";
-import type { Agent, RuntimeKind, Session } from "../protocol";
+import { useEffect, useMemo, useState } from "react";
+import type { Agent, ConversationSkill, ConversationSkillsParams, RuntimeKind, Session } from "../protocol";
 import { useApp } from "../state";
 
-type Skill = { name: string; description?: string };
-type Result = { scope: string; skills: Skill[]; failed?: boolean };
-const empty: Skill[] = [];
+type Result = { scope: string; skills: ConversationSkill[]; failed?: boolean };
+const empty: ConversationSkill[] = [];
 
 // Resolve against the actual agent, pinned account and workspace. Never show
 // another agent's suggestions while a lookup is still in flight.
@@ -29,23 +28,25 @@ export function useConversationSkills({
   const [revision, setRevision] = useState(0);
   const current = response?.scope === scope ? response : undefined;
   const online = connection === "online";
+  const params = useMemo<ConversationSkillsParams | undefined>(() => agentId ? {
+    sessionId, agentId, todoId, groupId, workspaceId, temporaryWorkspace: !workspaceId,
+    runtimeOverride: sessionId ? undefined : runtime,
+  } : undefined, [sessionId, agentId, todoId, groupId, workspaceId, runtime]);
 
   useEffect(() => {
-    if (!enabled || !online || !agentId) return;
+    if (!enabled || !online || !params) return;
     let active = true;
     setResponse((prev) => prev?.failed ? undefined : prev);
-    void rpc<Skill[]>("runtime.conversationSkills", {
-      sessionId, agentId, todoId, groupId, workspaceId, temporaryWorkspace: !workspaceId,
-      runtimeOverride: sessionId ? undefined : runtime,
-    }, { quiet: true }).then((skills) => {
+    void rpc<ConversationSkill[]>("runtime.conversationSkills", params, { quiet: true }).then((skills) => {
       if (active) setResponse({ scope, skills });
     }).catch(() => {
       if (active) setResponse({ scope, skills: empty, failed: true });
     });
     return () => { active = false; };
-  }, [enabled, online, agentId, sessionId, todoId, groupId, workspaceId, runtime, rpc, scope, revision]);
+  }, [enabled, online, params, rpc, scope, revision]);
 
   return {
+    scope, params,
     skills: current?.skills ?? empty,
     loading: enabled && online && Boolean(agentId) && !current,
     failed: current?.failed,

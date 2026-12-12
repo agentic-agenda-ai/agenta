@@ -56,12 +56,13 @@ export function appendDiffFeedback(draft: string, feedback: DiffFeedback): strin
   return draft ? `${draft}\n\n${text}` : text;
 }
 
-type Selection = {
+type FeedbackDraft = {
   patch: string;
   file: string;
   anchor: number;
   end: number;
   side: DiffSide;
+  comment: string;
 };
 
 function lineClass(line: DiffLine) {
@@ -367,7 +368,7 @@ function DiffFileLines({ file, lines, hunks, id, split, selection, onSelect, fee
   hunks: ReturnType<typeof diffHunks>;
   id: string;
   split?: boolean;
-  selection?: Selection;
+  selection?: FeedbackDraft;
   onSelect?: (index: number, side: DiffSide, extend: boolean, anchor?: number) => void;
   feedback?: ReactNode;
 }) {
@@ -509,8 +510,8 @@ export function DiffView({ diff, scope, onFeedback }: {
 }) {
   const id = useId();
   const navigatorId = `${id}-files`;
-  const [selection, setSelection] = useState<Selection>();
-  const [comment, setComment] = useState("");
+  // The first draft owns the editor. Keep unfinished drafts on the same patch until resolved.
+  const [drafts, setDrafts] = useState<FeedbackDraft[]>([]);
   const [settings, setSettings] = useState(() => rememberedViews.get(scope)?.settings ?? defaultSettings);
   const [query, setQuery] = useState("");
   const viewRef = useRef<HTMLDivElement>(null);
@@ -521,7 +522,7 @@ export function DiffView({ diff, scope, onFeedback }: {
   const reveal = useRef<string | undefined>(undefined);
 
   // A new patch can arrive while the draft still refers to the original lines.
-  const activeSelection = onFeedback ? selection : undefined;
+  const activeSelection = onFeedback ? drafts[0] : undefined;
   const patch = activeSelection?.patch ?? diff ?? "";
   const showPatch = Boolean(diff?.trim());
   const { files, preamble, totalAdditions, totalDeletions } = useMemo(() => parsePatch(patch), [patch]);
@@ -630,8 +631,7 @@ export function DiffView({ diff, scope, onFeedback }: {
   }
 
   function cancel() {
-    setSelection(undefined);
-    setComment("");
+    setDrafts(drafts.slice(1));
   }
 
   function select(entry: DiffFileEntry, index: number, side: DiffSide, extend: boolean, anchor = index) {
@@ -639,10 +639,15 @@ export function DiffView({ diff, scope, onFeedback }: {
       extend && activeSelection?.file === entry.key && activeSelection.side === side &&
       entry.file.lines[activeSelection.anchor].hunk === entry.file.lines[index].hunk
     ) {
-      setSelection({ ...activeSelection, end: index });
-    } else {
-      setSelection({ patch, file: entry.key, anchor, end: index, side });
+      setDrafts([{ ...activeSelection, end: index }, ...drafts.slice(1)]);
+      return;
     }
+    // Shift changes the end of a range. Returning to its anchor restores the whole range.
+    const pending = drafts.filter((draft) => draft.comment.trim());
+    const saved = pending.find((draft) =>
+      draft.file === entry.key && draft.side === side && draft.anchor === anchor);
+    const next = saved ?? { patch, file: entry.key, anchor, end: index, side, comment: "" };
+    setDrafts([next, ...pending.filter((draft) => draft !== saved)]);
   }
 
   if (!showPatch) return null;
@@ -753,7 +758,7 @@ export function DiffView({ diff, scope, onFeedback }: {
           const range = activeSelection?.file === key ? activeSelection : undefined;
           let feedback: ReactNode;
           if (range && onFeedback) {
-            const { side } = range;
+            const { side, comment } = range;
             const path = (side === "old" ? file.oldPath : file.newPath)!;
             const first = Math.min(range.anchor, range.end);
             const last = Math.max(range.anchor, range.end);
@@ -762,6 +767,7 @@ export function DiffView({ diff, scope, onFeedback }: {
             const location = lineLocation(path, side, startLine, endLine);
             feedback = (
               <form
+                key={`${side}:${range.anchor}`}
                 className="diff-review-feedback"
                 onSubmit={(event) => {
                   event.preventDefault();
@@ -788,7 +794,7 @@ export function DiffView({ diff, scope, onFeedback }: {
                   <textarea
                     rows={2}
                     value={comment}
-                    onChange={(event) => setComment(event.target.value)}
+                    onChange={(event) => setDrafts([{ ...range, comment: event.target.value }, ...drafts.slice(1)])}
                     placeholder={reviewLabel("对此处的反馈…", "Feedback on these lines…")}
                     aria-label={reviewLabel("行反馈", "Line feedback")}
                   />

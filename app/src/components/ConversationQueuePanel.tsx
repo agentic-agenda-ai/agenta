@@ -1,5 +1,5 @@
-import { ArrowUpIcon, Clock3Icon, CopyIcon, ImageIcon, PaperclipIcon, PencilIcon, PlayIcon, XIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowUpIcon, ChevronRightIcon, Clock3Icon, CopyIcon, ImageIcon, PaperclipIcon, PencilIcon, PlayIcon, XIcon } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
 import { usePreferences } from "../lib/preferences";
@@ -9,6 +9,7 @@ import { useApp } from "../state";
 import { ComposerBanner } from "./chat/ComposerBanner";
 import { Button } from "./t3-ui/button";
 import "./ConversationFeatures.css";
+import "./ConversationQueuePanel.css";
 
 const EMPTY_QUEUE: ConversationQueue = { messages: [], paused: false, sendingId: null, error: null };
 
@@ -129,6 +130,7 @@ export function ConversationQueuePanel({
   const [saving, setSaving] = useState(false);
   const [sendError, setSendError] = useState<string>();
   const queueRoot = useRef<HTMLDivElement>(null);
+  const editInput = useRef<HTMLTextAreaElement>(null);
   const requestInFlight = useRef(false);
   const busy = ["starting", "running", "waiting_approval"].includes(session.status);
   const canSendNow = !stopping && !session.pendingApproval && (!busy || Boolean(steerTurnId));
@@ -140,8 +142,8 @@ export function ConversationQueuePanel({
     setSaving(true);
     setSendError(undefined);
     try {
-      await request(method, params);
-      if (method === "session.queueEdit") setEditing(undefined);
+      const result = await request(method, params);
+      if (method === "session.queueEdit" && result) setEditing(undefined);
     } catch (error) {
       if (method === "session.queueSendNow" && session.runtime === "codex" && error instanceof Error) {
         setSendError(error.message);
@@ -159,6 +161,15 @@ export function ConversationQueuePanel({
       ...(session.runtime === "codex" ? { expectedTurnId: steerTurnId ?? null } : {}),
     });
   }, [apply, canSendNow, queue.sendingId, session.runtime, steerTurnId]);
+
+  const beginEdit = useCallback((entry: QueuedConversationMessage) => {
+    if (editing && editing.text !== editing.original) {
+      editInput.current?.focus();
+      toast(t("请先保存或取消当前编辑。"), "info");
+      return;
+    }
+    setEditing({ id: entry.id, text: entry.text, original: entry.text });
+  }, [editing, toast]);
 
   // Preserve a dirty text edit if the queue advances while it is open.
   // T3 Code: packages/client-runtime/src/queuedRunEdit.ts (MIT, docs/licenses/t3code.txt).
@@ -192,12 +203,12 @@ export function ConversationQueuePanel({
         if (!latest) return;
         event.preventDefault();
         event.stopPropagation();
-        setEditing({ id: latest.id, text: latest.text, original: latest.text });
+        beginEdit(latest);
       }
     }
     workspace.addEventListener("keydown", onKeyDown, true);
     return () => workspace.removeEventListener("keydown", onKeyDown, true);
-  }, [canSendNow, editing, editQueued, online, queue.messages, queue.sendingId, saving, sendNow, sendQueued]);
+  }, [beginEdit, canSendNow, editing, editQueued, online, queue.messages, queue.sendingId, saving, sendNow, sendQueued]);
 
   if (!queue.messages.length && !recovered) return null;
 
@@ -261,6 +272,7 @@ export function ConversationQueuePanel({
                 {editing?.id === entry.id ? (
                   <div className="conversation-queue-edit space-y-2 rounded-lg border border-border bg-background/70 p-2">
                     <textarea
+                      ref={editInput}
                       className="textarea w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none focus:border-ring"
                       aria-label={t("编辑排队消息")}
                       autoFocus
@@ -311,35 +323,7 @@ export function ConversationQueuePanel({
                     </div>
                   </div>
                 ) : (
-                  <div className="conversation-queue-row flex items-center justify-between gap-2 rounded-md px-1.5 py-1 hover:bg-accent/50">
-                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      {entry.text ? (
-                        <span
-                          className="conversation-queue-preview min-w-0 truncate text-xs text-foreground"
-                          title={entry.attachmentNames.length ? `${entry.text}\n(${entry.attachmentNames.join(", ")})` : entry.text}
-                        >
-                          {entry.text}
-                        </span>
-                      ) : null}
-                      {entry.attachmentNames.length ? (
-                        <span className="conversation-queue-attachments" aria-label={t("附件")}>
-                          {entry.attachmentNames.map((fileName, fileIndex) => (
-                            <span
-                              className="conversation-queue-attachment"
-                              key={`${fileIndex}-${fileName}`}
-                              title={fileName}
-                            >
-                              {/\.(png|jpe?g|gif|webp)$/i.test(fileName) ? (
-                                <ImageIcon className="size-3 shrink-0" aria-hidden="true" />
-                              ) : (
-                                <PaperclipIcon className="size-3 shrink-0" aria-hidden="true" />
-                              )}
-                              <span className="conversation-queue-attachment-name">{fileName}</span>
-                            </span>
-                          ))}
-                        </span>
-                      ) : null}
-                    </div>
+                  <QueueMessageRow entry={entry}>
                     {sending ? (
                       <small className="text-xs text-muted-foreground">{t("发送中")}</small>
                     ) : (
@@ -359,7 +343,7 @@ export function ConversationQueuePanel({
                           size="xs"
                           variant="ghost"
                           disabled={!online || saving}
-                          onClick={() => setEditing({ id: entry.id, text: entry.text, original: entry.text })}
+                          onClick={() => beginEdit(entry)}
                         >
                           <PencilIcon className="size-3" />
                           <span>{t("编辑")}</span>
@@ -375,7 +359,7 @@ export function ConversationQueuePanel({
                         </Button>
                       </div>
                     )}
-                  </div>
+                  </QueueMessageRow>
                 )}
               </li>
             );
@@ -383,6 +367,78 @@ export function ConversationQueuePanel({
         </ul>
       </ComposerBanner.Root>
     </ComposerBanner.Attachment>
+  );
+}
+
+function QueueMessageRow({ entry, children }: { entry: QueuedConversationMessage; children: ReactNode }) {
+  const { toast } = useApp();
+  const [expanded, setExpanded] = useState(false);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const detailsId = useId();
+  const { text, attachmentNames } = entry;
+  const copyLabel = text ? t("复制消息全文") : t("复制附件名");
+  const content = (
+    <>
+      {text ? (
+        <span
+          className="conversation-queue-preview min-w-0 text-xs text-foreground"
+          title={expanded ? undefined : attachmentNames.length ? `${text}\n(${attachmentNames.join(", ")})` : text}
+        >
+          {text}
+        </span>
+      ) : null}
+      {attachmentNames.length ? (
+        <span className="conversation-queue-attachments" aria-label={t("附件")}>
+          {attachmentNames.map((name, index) => {
+            const Icon = /\.(png|jpe?g|gif|webp)$/i.test(name) ? ImageIcon : PaperclipIcon;
+            return (
+              <span className="conversation-queue-attachment" key={`${index}-${name}`} title={expanded ? undefined : name}>
+                <Icon className="size-3 shrink-0" aria-hidden="true" />
+                <span className="conversation-queue-attachment-name">{name}</span>
+              </span>
+            );
+          })}
+        </span>
+      ) : null}
+    </>
+  );
+
+  return (
+    <div
+      className="conversation-queue-row flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-md px-1.5 py-1 hover:bg-accent/50"
+      onKeyDown={(event) => {
+        if (!expanded || event.key !== "Escape" || event.defaultPrevented ||
+            event.nativeEvent.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setExpanded(false);
+        toggle.current?.focus();
+      }}
+    >
+      <div className="conversation-queue-summary flex items-center gap-1.5">
+        <button
+          ref={toggle}
+          type="button"
+          className="flex min-h-6 min-w-0 items-center gap-1.5 rounded p-0 text-start text-xs focus-visible:outline-2 focus-visible:outline-ring"
+          aria-expanded={expanded}
+          aria-controls={detailsId}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <ChevronRightIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+          {expanded ? t("收起详情") : content}
+        </button>
+        {expanded ? (
+          <Button size="xs" variant="ghost" aria-label={copyLabel} data-tooltip={copyLabel}
+            onClick={() => void copyTextWithFeedback(text || attachmentNames.join("\n"), toast)}>
+            <CopyIcon className="size-3" />{t("复制")}
+          </Button>
+        ) : null}
+      </div>
+      {children}
+      <div className="conversation-queue-details" id={detailsId} hidden={!expanded}>
+        {expanded ? content : null}
+      </div>
+    </div>
   );
 }
 

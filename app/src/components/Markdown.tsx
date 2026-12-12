@@ -7,6 +7,8 @@ import { Fragment, lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useS
 import { conversationFileTarget, externalConversationUrl, proseConversationFiles } from "../lib/conversation-links";
 import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
+import { skillMentionRanges } from "../lib/skillMentions";
+import { ConversationSkillLink, type SkillLinks } from "./ConversationSkillLink";
 import "./markdown.css";
 
 const HighlightedCode = lazy(() => import("./MarkdownCodeTokens"));
@@ -243,7 +245,16 @@ function unfinishedCode(ast: readonly MarkdownNode[], text: string) {
   return tail.node;
 }
 
-function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile | undefined, stream?: string) {
+function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile | undefined, stream?: string, skillLinks?: SkillLinks) {
+  function linkedFile(target: string | undefined, label: ReactNode) {
+    if (!target) return label;
+    // conversationFileTarget keeps file URLs encoded for the desktop bridge.
+    // The skill catalog indexes native paths, without optional source positions.
+    const file = target.replace(/:\d+(?::\d+)?$/, "");
+    const name = skillLinks?.byPath.get(file.startsWith("file://") ? decodeURIComponent(file.slice(7)) : file);
+    if (name && skillLinks) return <ConversationSkillLink links={skillLinks} name={name}>{label}</ConversationSkillLink>;
+    return onOpenFile ? <FileLink target={target} open={onOpenFile}>{label}</FileLink> : label;
+  }
   const english = interfaceLanguage() === "en";
   const headings = new Set<string>();
   collectHeadings(ast, headings);
@@ -291,10 +302,9 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
           return <CodeBlock key={key} code={node.text} {...fenceInfo(node)} pending={node === pendingCode}
             onOpenFile={onOpenFile} english={english} />;
         case RuleType.codeInline: {
-          const file = onOpenFile && !state.inAnchor ? conversationFileTarget(node.text) : undefined;
+          const file = (onOpenFile || skillLinks) && !state.inAnchor ? conversationFileTarget(node.text) : undefined;
           const code = <code dir="ltr">{node.text}</code>;
-          return <Fragment key={key}>{file && onOpenFile
-            ? <FileLink target={file} open={onOpenFile}>{code}</FileLink> : code}</Fragment>;
+          return <Fragment key={key}>{linkedFile(file, code)}</Fragment>;
         }
         case RuleType.link: {
           const children = renderChildren(node.children, { ...state, inAnchor: true });
@@ -308,9 +318,9 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
           if (slug && headings.has(slug)) {
             return <FragmentLink key={key} target={headingId(slug)}>{children}</FragmentLink>;
           }
-          const file = onOpenFile && conversationFileTarget(target, true);
-          return file && onOpenFile
-            ? <FileLink key={key} target={file} open={onOpenFile}>{children}</FileLink>
+          const file = (onOpenFile || skillLinks) && conversationFileTarget(target, true);
+          return file
+            ? <Fragment key={key}>{linkedFile(file, children)}</Fragment>
             : <span key={key}>{children}</span>;
         }
         case RuleType.image: {
@@ -320,16 +330,24 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
             : <span key={key}>{node.alt}</span>;
         }
         case RuleType.text: {
-          if (!onOpenFile || state.inAnchor) return next();
-          const files = proseConversationFiles(node.text);
-          if (!files.length) return next();
+          if ((!onOpenFile && !skillLinks) || state.inAnchor) return next();
+          const files = onOpenFile || (skillLinks?.byPath.size && node.text.includes("SKILL.md"))
+            ? proseConversationFiles(node.text) : [];
+          const skills = skillLinks ? skillMentionRanges(node.text, skillLinks.names) : [];
+          if (!files.length && !skills.length) return next();
+          const tokens = [...files, ...skills.map(({ name, from, to }) => ({
+            index: from, label: node.text.slice(from, to), name,
+          }))].sort((a, b) => a.index - b.index);
           let offset = 0;
           const parts: ReactNode[] = [];
-          for (const { index, label, target } of files) {
+          for (const token of tokens) {
+            const { index, label } = token;
+            if (index < offset) continue;
             // A streamed word can still grow into a different path or line number.
             if (index + label.length === node.text.length && stream?.endsWith(label)) continue;
             parts.push(node.text.slice(offset, index),
-              <FileLink key={index} target={target} open={onOpenFile}>{label}</FileLink>);
+              "target" in token ? <Fragment key={index}>{linkedFile(token.target, label)}</Fragment>
+                : <ConversationSkillLink key={index} name={token.name} links={skillLinks!} />);
             offset = index + label.length;
           }
           return <Fragment key={key}>{parts}{node.text.slice(offset)}</Fragment>;
@@ -414,18 +432,20 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
 export const Markdown = memo(function Markdown({
   text,
   onOpenFile,
+  skillLinks,
   streaming,
 }: {
   text: string;
   onOpenFile?: OpenFile;
+  skillLinks?: SkillLinks;
   streaming?: boolean;
 }) {
   const scope = useId();
   // Keep the full AST so a definition streamed later can resolve earlier references.
   const ast = useMemo(() => parser(text, { ...parserOptions, optimizeForStreaming: streaming }), [text, streaming]);
   const rendered = useMemo(
-    () => renderMarkdown(ast, scope, onOpenFile, streaming ? text : undefined),
-    [ast, onOpenFile, scope, streaming, text],
+    () => renderMarkdown(ast, scope, onOpenFile, streaming ? text : undefined, skillLinks),
+    [ast, onOpenFile, scope, streaming, text, skillLinks],
   );
 
   return (

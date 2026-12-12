@@ -35,6 +35,25 @@
   font-weight: 600;
 }
 
+.composer-palette__inspect {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  margin-inline-start: auto;
+  padding: 4px 6px;
+  border-radius: 6px;
+  color: var(--t3-contrast-muted-foreground);
+  font-size: 12px;
+}
+
+.composer-palette__inspect:hover {
+  background: var(--t3-contrast-accent);
+  color: var(--t3-contrast-foreground);
+}
+
+.composer-palette__inspect kbd { font-family: inherit; }
+
 .composer-palette__search {
   inline-size: min(192px, 50%);
   min-inline-size: 0;

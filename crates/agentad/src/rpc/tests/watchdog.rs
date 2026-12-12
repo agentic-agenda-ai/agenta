@@ -176,14 +176,17 @@ async fn delayed_idle_event_cannot_reopen_admission_or_cross_processes() {
 
 #[test]
 fn stalled_turn_reminds_once_and_preserves_approval_and_manual_reasons() {
-    let runtime = || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    };
-    let provider = runtime();
-    let daemon = runtime();
+    let provider = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // SQLx spawns connection returns on the runtime that drops each handle.
+    // Keep the daemon driving them while the provider resumes and closes the pool.
+    let daemon = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
     let (state, mut rx, id, mut sibling, todo, initial) = provider.block_on(async {
         let (state, mut rx) = fixture_with_events().await;
         let (group, _) = team(&state, "lead", Vec::new()).await;
@@ -318,7 +321,9 @@ fn stalled_turn_reminds_once_and_preserves_approval_and_manual_reasons() {
         assert!(!history
             .iter()
             .any(|e| e.kind == SessionEventKind::UserMessage));
-        cleanup(state).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), cleanup(state))
+            .await
+            .expect("watchdog fixture cleanup timed out while both runtimes were active");
     });
 }
 

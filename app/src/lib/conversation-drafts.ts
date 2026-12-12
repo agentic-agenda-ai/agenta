@@ -237,6 +237,24 @@ export function setConversationDraft(key: string, update: DraftUpdate): void {
   getEntry(key).setDraft(update);
 }
 
+// A manual restore puts the failed message in the editor. Background recovery
+// leaves the active draft in place. Neither operation may overwrite the stash.
+export function restoreUnsentDraft(key: string, incoming: ConversationDraft, mode: "preserve" | "replace" = "preserve") {
+  if (!hasConversationDraft(incoming)) return true;
+  const editor = getEntry(key);
+  const current = editor.getSnapshot();
+  if (!current.ready || current.error) return false;
+  if (hasConversationDraft(current.draft)) {
+    const stash = getEntry(`${key}:stash`);
+    const saved = stash.getSnapshot();
+    if (!saved.ready || saved.error || hasConversationDraft(saved.draft)) return false;
+    stash.setDraft(mode === "replace" ? current.draft : incoming);
+    if (mode === "preserve") return true;
+  }
+  editor.setDraft(incoming);
+  return true;
+}
+
 export function useConversationDraft(key: string) {
   const entry = getEntry(key);
   const snapshot = useSyncExternalStore(entry.subscribe, entry.getSnapshot, () => initialSnapshot);

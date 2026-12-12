@@ -26,6 +26,8 @@ import {
 import type { Session, SessionEvent } from "../protocol";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { conversationRecovery } from "../lib/conversationRecovery";
+import { ConversationSkillLink, type SkillLinks } from "./ConversationSkillLink";
+import { useSkillInspector } from "./ConversationSkillDialog";
 import { skillMentionRanges } from "../lib/skillMentions";
 import { useConversationSkills } from "./useConversationSkills";
 import {
@@ -34,11 +36,7 @@ import {
 import { clockTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
-import {
-  getConversationDraft,
-  hasConversationDraft,
-  setConversationDraft,
-} from "../lib/conversation-drafts";
+import { restoreUnsentDraft } from "../lib/conversation-drafts";
 import {
   matchedOptimisticIds,
   preSendFailure,
@@ -255,15 +253,16 @@ const ConversationLog = memo(function ConversationLog({
     [timeline, view],
   );
   const optimisticMessages = useOptimisticMessages(sessionId);
-  const { skills } = useConversationSkills({
+  const catalog = useConversationSkills({
     session,
     agent: bootstrap?.agents.find((agent) => agent.id === session?.agentId),
     enabled: Boolean(session && session.status !== "archived") && (
-      timeline.some((entry) => entry.kind === "user" && entry.text.includes("$"))
+      rows.some((entry) => (entry.kind === "user" || entry.kind === "assistant" || entry.kind === "reasoning")
+        && (entry.text.includes("$") || entry.text.includes("SKILL.md")))
       || optimisticMessages.some((entry) => entry.text.includes("$"))
     ),
   });
-  const skillNames = useMemo(() => new Set(skills.map((skill) => skill.name)), [skills]);
+  const { links: skillLinks, dialog: skillDialog } = useSkillInspector(catalog);
   const unmatchedOptimistic = useMemo(() => {
     if (!optimisticMessages.length) return [];
     const matched = matchedOptimisticIds(optimisticMessages, events ?? emptyEvents);
@@ -310,7 +309,8 @@ const ConversationLog = memo(function ConversationLog({
       if (previous) restoreConversationScroll(log, previous);
     }
     if (followLatest.current) log.scrollTop = log.scrollHeight;
-    setShowJump(!isNearLatest(log));
+    followLatest.current = isNearLatest(log);
+    setShowJump(!followLatest.current);
   }, [hydrated, scrollKey]);
 
   useLayoutEffect(syncLatest, [syncLatest, displayRows, unmatchedOptimistic, work]);
@@ -410,7 +410,7 @@ const ConversationLog = memo(function ConversationLog({
             subject={headline}
             view="inline"
             live={live}
-            renderBody={() => <Markdown text={entry.text} streaming={live} />}
+            renderBody={() => <Markdown skillLinks={skillLinks} text={entry.text} streaming={live} />}
           />
         );
       }
@@ -418,7 +418,7 @@ const ConversationLog = memo(function ConversationLog({
         <MessageRow
           key={entry.seq}
           entry={entry}
-          skillNames={skillNames}
+          skillLinks={skillLinks}
           streaming={entry.kind === "assistant" && entry.finalSeq === undefined && workActive}
           sessionId={sessionId}
           isTarget={entry.seq === anchorSeq}
@@ -432,7 +432,7 @@ const ConversationLog = memo(function ConversationLog({
         <TimelineRow key={entry.seq} entry={entry} view={view} onOpenFile={openFile} />
       );
     },
-    [anchorSeq, finding, language, onEditMessage, onForkMessage, onQuote, openFile, sessionId, skillNames, view, visibleTimes, workActive],
+    [anchorSeq, finding, language, onEditMessage, onForkMessage, onQuote, openFile, sessionId, skillLinks, view, visibleTimes, workActive],
   );
 
   const renderDisplayRow = useCallback(
@@ -463,7 +463,7 @@ const ConversationLog = memo(function ConversationLog({
   const renderedRows = [...renderedDisplayRows];
   const hasUnmatchedOptimistic = unmatchedOptimistic.length > 0;
   for (const pendingMessage of unmatchedOptimistic) {
-    renderedRows.push(<OptimisticMessageRow key={pendingMessage.id} entry={pendingMessage} skillNames={skillNames} />);
+    renderedRows.push(<OptimisticMessageRow key={pendingMessage.id} entry={pendingMessage} skillLinks={skillLinks} />);
   }
   if (work) {
     const beforeSeq = work.beforeSeq ?? Infinity;
@@ -482,6 +482,13 @@ const ConversationLog = memo(function ConversationLog({
     <div className="session-conversation" data-inline={view === "inline" ? "" : undefined}>
       <div
         className="event-log"
+        onClickCapture={(event) => {
+          // Expanding work can add several screens. Keep the summary in view
+          // until the reader scrolls back to the end or collapses it.
+          if (!(event.target instanceof Element)) return;
+          const details = event.target.closest<HTMLDetailsElement>(".transcript-finished-work > summary")?.parentElement;
+          if (details instanceof HTMLDetailsElement && !details.open) followLatest.current = false;
+        }}
         ref={scrollRef}
         role="region"
         aria-label={t("会话时间线")}
@@ -509,6 +516,7 @@ const ConversationLog = memo(function ConversationLog({
           ) : null}
         </div>
       </div>
+      {skillDialog}
       {showJump ? (
         <button type="button" className="transcript-jump" onClick={jumpToLatest}>
           <ArrowDownIcon className="size-3.5" aria-hidden="true" />
@@ -519,14 +527,14 @@ const ConversationLog = memo(function ConversationLog({
   );
 });
 
-function UserMessageText({ text, names }: { text: string; names: ReadonlySet<string> }) {
-  const ranges = skillMentionRanges(text, names);
+function UserMessageText({ text, links }: { text: string; links: SkillLinks }) {
+  const ranges = skillMentionRanges(text, links.names);
   if (!ranges.length) return text;
   const parts: ReactNode[] = [];
   let offset = 0;
-  for (const { from, to } of ranges) {
+  for (const { from, to, name } of ranges) {
     parts.push(text.slice(offset, from),
-      <span key={from} className="conversation-skill-token">{text.slice(from, to)}</span>);
+      <ConversationSkillLink key={from} name={name} links={links} />);
     offset = to;
   }
   return <>{parts}{text.slice(offset)}</>;
@@ -534,7 +542,7 @@ function UserMessageText({ text, names }: { text: string; names: ReadonlySet<str
 
 const MessageRow = memo(function MessageRow({
   entry,
-  skillNames,
+  skillLinks,
   sessionId,
   isTarget,
   showTime,
@@ -545,7 +553,7 @@ const MessageRow = memo(function MessageRow({
   onQuote,
 }: MessageActions & {
   entry: TimelineMessage;
-  skillNames: ReadonlySet<string>;
+  skillLinks: SkillLinks;
   sessionId: string;
   isTarget: boolean;
   showTime: boolean;
@@ -601,7 +609,7 @@ const MessageRow = memo(function MessageRow({
                   <ChevronRightIcon className="qa-question-toggle size-3.5" aria-hidden="true" />
                 </summary>
                 <div className="qa-question-full question-markdown" dir="auto">
-                  <Markdown text={qa.question} onOpenFile={onOpenFile} />
+                  <Markdown skillLinks={skillLinks} text={qa.question} onOpenFile={onOpenFile} />
                 </div>
               </details>
               <div className="qa-answer-body" ref={body} data-thread-find-text="true">
@@ -610,7 +618,7 @@ const MessageRow = memo(function MessageRow({
             </div>
           ) : entry.text ? (
             <div className="user-message" ref={body} data-thread-find-text="true">
-              <UserMessageText text={entry.text} names={skillNames} />
+              <UserMessageText text={entry.text} links={skillLinks} />
             </div>
           ) : null}
           {entry.attachments.length ? (
@@ -631,7 +639,7 @@ const MessageRow = memo(function MessageRow({
           {entry.kind === "proposedPlan" ? (
             <ProposedPlanCard text={entry.text} onOpenFile={onOpenFile} />
           ) : (
-            <Markdown text={entry.text} onOpenFile={onOpenFile} streaming={streaming} />
+            <Markdown skillLinks={skillLinks} text={entry.text} onOpenFile={onOpenFile} streaming={streaming} />
           )}
         </div>
       )}
@@ -689,15 +697,16 @@ const MessageRow = memo(function MessageRow({
 });
 
 const OptimisticMessageRow = memo(function OptimisticMessageRow({
-  entry, skillNames,
-}: { entry: OptimisticMessage; skillNames: ReadonlySet<string> }) {
+  entry, skillLinks,
+}: { entry: OptimisticMessage; skillLinks: SkillLinks }) {
+  const { toast } = useApp();
   const failed = entry.status === "failed";
   return (
     <article
       className={`event user transcript-message user is-optimistic${failed ? " is-failed" : ""}`}
       aria-label={t(failed ? "发送失败" : "发送中…")}
     >
-      {entry.text ? <div className="user-message"><UserMessageText text={entry.text} names={skillNames} /></div> : null}
+      {entry.text ? <div className="user-message"><UserMessageText text={entry.text} links={skillLinks} /></div> : null}
       {entry.attachments.length ? (
         <div className="transcript-attachments" role="group" aria-label={t("附件")}>
           {entry.attachments.map((attachment, index) => (
@@ -745,15 +754,10 @@ const OptimisticMessageRow = memo(function OptimisticMessageRow({
                 type="button"
                 className="ghost-button transcript-optimistic-btn"
                 onClick={() => {
-                  const key = entry.draftKey!;
-                  const snapshot = entry.draftSnapshot!;
-                  const existing = getConversationDraft(key);
-                  if (hasConversationDraft(existing)) {
-                    setConversationDraft(`${key}:stash`, (current) =>
-                      hasConversationDraft(current) ? current : existing,
-                    );
+                  if (!restoreUnsentDraft(entry.draftKey!, entry.draftSnapshot!, "replace")) {
+                    toast(t("请先腾出草稿或暂存位置，再恢复旧消息。"), "error");
+                    return;
                   }
-                  setConversationDraft(key, snapshot);
                   removeOptimisticMessage(entry.sessionId, entry.id);
                 }}
               >

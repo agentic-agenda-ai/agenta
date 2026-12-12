@@ -1,15 +1,13 @@
-use agenta_protocol::RuntimeKind;
-use serde::{Deserialize, Serialize};
+pub use agenta_protocol::ConversationSkill as InstalledSkill;
+use agenta_protocol::{Agent, ConversationSkillDetail, RuntimeKind};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-#[derive(Serialize)]
-pub struct InstalledSkill {
-    pub name: String,
-    description: Option<String>,
-}
+const MAX_SKILL_BYTES: u64 = 512 * 1024;
+const FRONTMATTER_BYTES: usize = 32 * 1024;
 
 #[derive(Deserialize)]
 struct SkillFrontmatter {
@@ -66,83 +64,206 @@ pub(crate) fn roots(runtime: Option<RuntimeKind>, source_codex: &Path) -> Vec<Pa
 }
 
 pub fn list(runtime: Option<RuntimeKind>, source_codex: &Path) -> io::Result<Vec<InstalledSkill>> {
-    scan(&roots(runtime, source_codex))
+    Catalog::new(roots(runtime, source_codex), None, None)?.summaries(false)
 }
 
 pub fn for_conversation(
-    agent: &agenta_protocol::Agent,
+    agent: &Agent,
     source_codex: &Path,
     workspace: Option<&Path>,
 ) -> io::Result<Vec<InstalledSkill>> {
-    let paths = conversation_roots(
-        agent.runtime,
-        agent.skill_isolation,
-        source_codex,
-        workspace,
-    );
-    let mut results = scan(&paths)?;
-    if agent.skill_isolation {
-        results.retain(|skill| agent.skills.contains(&skill.name));
-    }
-    Ok(results)
+    Catalog::conversation(agent, source_codex, workspace)?.summaries(true)
 }
 
-fn conversation_roots(
-    runtime: RuntimeKind,
-    isolated: bool,
+pub fn detail_for_conversation(
+    agent: &Agent,
     source_codex: &Path,
     workspace: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut paths = workspace.map_or_else(Vec::new, |root| vec![root.join(".agents/skills")]);
+    name: &str,
+) -> io::Result<Option<ConversationSkillDetail>> {
+    if !valid_name(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "技能名称无效"));
+    }
+    Catalog::conversation(agent, source_codex, workspace)?.detail(name)
+}
+
+fn conversation_roots(runtime: RuntimeKind, isolated: bool, source_codex: &Path) -> Vec<PathBuf> {
     if runtime == RuntimeKind::Codex && !isolated {
         // prepare_codex_home links skills from other runtimes only for explicit grants.
-        paths.push(source_codex.join("skills"));
+        let mut paths = vec![source_codex.join("skills")];
         if let Some(home) = dirs::home_dir() {
             paths.push(home.join(".agents/skills"));
         }
+        paths
     } else {
-        paths.extend(roots(Some(runtime), source_codex));
+        roots(Some(runtime), source_codex)
     }
-    paths
 }
 
-fn scan(roots: &[PathBuf]) -> io::Result<Vec<InstalledSkill>> {
-    let mut installed = BTreeMap::new();
-    for root in roots {
-        let entries = match fs::read_dir(root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
-                continue;
-            }
-            let skill = entry.path().join("SKILL.md");
-            if skill.is_file() {
-                installed
-                    .entry(name.clone())
-                    .or_insert_with(|| InstalledSkill {
-                        name,
-                        description: description(&skill),
-                    });
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+struct Catalog<'a> {
+    roots: Vec<PathBuf>,
+    grants: Option<&'a [String]>,
+}
+
+impl<'a> Catalog<'a> {
+    fn conversation(agent: &'a Agent, source: &Path, workspace: Option<&Path>) -> io::Result<Self> {
+        Self::new(
+            conversation_roots(agent.runtime, agent.skill_isolation, source),
+            workspace,
+            agent.skill_isolation.then_some(agent.skills.as_slice()),
+        )
+    }
+
+    fn new(
+        paths: Vec<PathBuf>,
+        workspace: Option<&Path>,
+        grants: Option<&'a [String]>,
+    ) -> io::Result<Self> {
+        let mut roots = Vec::new();
+        for path in paths {
+            match path.canonicalize() {
+                Ok(root) if !roots.contains(&root) => roots.push(root),
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
             }
         }
+        // A checkout must not add an arbitrary external catalog through .agents or skills.
+        if let Some(workspace) = workspace {
+            let path = workspace.join(".agents/skills");
+            match path.canonicalize() {
+                Ok(root) => {
+                    if root == workspace.canonicalize()?.join(".agents/skills")
+                        || roots.contains(&root)
+                    {
+                        roots.insert(0, root);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Self { roots, grants })
     }
-    Ok(installed.into_values().collect())
+
+    fn summaries(&self, include_path: bool) -> io::Result<Vec<InstalledSkill>> {
+        self.scan(None, |name, path, file, directory| {
+            let mut prefix = Vec::new();
+            file.take(FRONTMATTER_BYTES as u64)
+                .read_to_end(&mut prefix)?;
+            // Codex can cite the same authorized file via its installed symlink.
+            // Keep the spelling for link matching only. Details always resolve by name.
+            let alias = directory.join("SKILL.md");
+            let alias_path = if include_path && alias != Path::new(&path) {
+                alias.into_os_string().into_string().ok()
+            } else {
+                None
+            };
+            Ok(InstalledSkill {
+                name,
+                description: description(&prefix),
+                path: include_path.then_some(path),
+                alias_path,
+            })
+        })
+    }
+
+    fn detail(&self, name: &str) -> io::Result<Option<ConversationSkillDetail>> {
+        let mut matches = self.scan(Some(name), |name, path, file, _| {
+            let mut content = String::new();
+            file.take(MAX_SKILL_BYTES + 1)
+                .read_to_string(&mut content)?;
+            if content.len() as u64 > MAX_SKILL_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "技能文件过大"));
+            }
+            Ok(ConversationSkillDetail {
+                name,
+                description: description(content.as_bytes()),
+                path,
+                content,
+            })
+        })?;
+        Ok(matches.pop())
+    }
+
+    fn scan<T>(
+        &self,
+        requested: Option<&str>,
+        read: impl Fn(String, String, File, &Path) -> io::Result<T>,
+    ) -> io::Result<Vec<T>> {
+        let mut installed = BTreeMap::new();
+        for root in &self.roots {
+            for entry in fs::read_dir(root)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if requested.is_some_and(|wanted| wanted != name)
+                    || !valid_name(&name)
+                    || self.grants.is_some_and(|grants| !grants.contains(&name))
+                    || installed.contains_key(&name)
+                {
+                    continue;
+                }
+                let directory = entry.path();
+                let Some((path, file)) = self.open_skill(&directory, &name) else {
+                    continue;
+                };
+                let result = read(name.clone(), path, file, &directory)?;
+                if requested.is_some() {
+                    return Ok(vec![result]);
+                }
+                installed.insert(name, result);
+            }
+        }
+        Ok(installed.into_values().collect())
+    }
+
+    fn open_skill(&self, directory: &Path, name: &str) -> Option<(String, File)> {
+        // A shared directory may be linked between catalogs, but an alias must
+        // never turn a grant for one skill into access to a different one.
+        let directory = directory.canonicalize().ok()?;
+        if directory.file_name()? != name
+            || !self
+                .roots
+                .iter()
+                .any(|root| directory.parent() == Some(root))
+        {
+            return None;
+        }
+        let path = directory.join("SKILL.md");
+        let before = path.symlink_metadata().ok()?;
+        if !before.is_file() || before.len() > MAX_SKILL_BYTES || path.canonicalize().ok()? != path
+        {
+            return None;
+        }
+        let file = File::open(&path).ok()?;
+        let opened = file.metadata().ok()?;
+        if !opened.is_file() || opened.len() > MAX_SKILL_BYTES || path.canonicalize().ok()? != path
+        {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) || opened.nlink() != 1 {
+                return None;
+            }
+        }
+        Some((path.into_os_string().into_string().ok()?, file))
+    }
 }
 
-fn description(path: &Path) -> Option<String> {
-    let mut prefix = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(32 * 1024)
-        .read_to_end(&mut prefix)
-        .ok()?;
+fn description(bytes: &[u8]) -> Option<String> {
+    let prefix = &bytes[..bytes.len().min(FRONTMATTER_BYTES)];
     let mut lines = prefix.split(|byte| *byte == b'\n');
     let opening = lines.next()?;
     if opening.strip_suffix(b"\r").unwrap_or(opening) != b"---" {
@@ -166,45 +287,43 @@ fn description(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn fixture() -> PathBuf {
+        std::env::temp_dir().join(format!("agenta-skill-catalog-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn write_skill(directory: &Path, content: impl AsRef<[u8]>) -> io::Result<PathBuf> {
+        fs::create_dir_all(directory)?;
+        let path = directory.join("SKILL.md");
+        fs::write(&path, content)?;
+        path.canonicalize()
+    }
+
     #[test]
     fn codex_conversation_only_includes_other_runtimes_for_explicit_grants() {
         let account = Path::new("/fixture/account");
-        let project = Path::new("/fixture/project");
-        let paths = conversation_roots(RuntimeKind::Codex, false, account, Some(project));
-        assert_eq!(paths[0], project.join(".agents/skills"));
-        assert_eq!(paths[1], account.join("skills"));
-        assert!(paths[2..]
+        let paths = conversation_roots(RuntimeKind::Codex, false, account);
+        assert_eq!(paths[0], account.join("skills"));
+        assert!(paths[1..]
             .iter()
             .all(|path| path.ends_with(".agents/skills")));
 
-        let granted = conversation_roots(RuntimeKind::Codex, true, account, None);
+        let granted = conversation_roots(RuntimeKind::Codex, true, account);
         assert_eq!(granted, roots(Some(RuntimeKind::Codex), account));
     }
 
     #[test]
     fn installed_catalog_deduplicates_roots_and_reads_frontmatter() -> io::Result<()> {
-        let root =
-            std::env::temp_dir().join(format!("agenta-skill-catalog-{}", uuid::Uuid::new_v4()));
+        let root = fixture();
         let first = root.join("first");
         let second = root.join("second");
-        for folder in [
-            first.join("aa"),
-            second.join("aa"),
-            second.join("bb"),
-            second.join("empty"),
-        ] {
-            fs::create_dir_all(folder)?;
-        }
-        fs::write(
-            first.join("aa/SKILL.md"),
+        fs::create_dir_all(second.join("empty"))?;
+        write_skill(
+            &first.join("aa"),
             "---\ndescription: >\n  Multi-line\n  description\n---\nBody",
         )?;
-        fs::write(
-            second.join("aa/SKILL.md"),
-            "---\ndescription: alternate\n---",
-        )?;
-        fs::write(second.join("bb/SKILL.md"), "description: plain body")?;
-        let result = scan(&[first, second])?;
+        write_skill(&second.join("aa"), "---\ndescription: alternate\n---")?;
+        write_skill(&second.join("bb"), "description: plain body")?;
+        let result = Catalog::new(vec![first, second], None, None)?.summaries(false)?;
         assert_eq!(
             result
                 .iter()
@@ -212,6 +331,107 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("aa", Some("Multi-line description")), ("bb", None)]
         );
+        assert!(serde_json::to_value(result)?[0].get("path").is_none());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_uses_the_first_granted_skill_and_preserves_its_bytes() -> io::Result<()> {
+        let root = fixture();
+        let workspace = root.join("project");
+        let installed = root.join("account/skills");
+        let content = "---\r\ndescription: 例子\r\n---\r\n# 测试\r\n  \r\n";
+        let path = write_skill(&workspace.join(".agents/skills/fixture-skill"), content)?;
+        write_skill(&installed.join("fixture-skill"), "shadowed")?;
+        write_skill(&installed.join("denied"), "secret")?;
+        let grants = ["fixture-skill".to_owned()];
+        let catalog = Catalog::new(vec![installed], Some(&workspace), Some(&grants))?;
+        let list = catalog.summaries(true)?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path.as_deref(), path.to_str());
+        assert!(list[0].alias_path.is_none());
+        let detail = catalog.detail("fixture-skill")?.unwrap();
+        assert_eq!(detail.name, list[0].name);
+        assert_eq!(detail.description, list[0].description);
+        assert_eq!(detail.description.as_deref(), Some("例子"));
+        assert_eq!(Path::new(&detail.path), path);
+        assert_eq!(detail.content, content);
+        assert!(catalog.detail("denied")?.is_none());
+        assert!(catalog.detail("missing")?.is_none());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn skill_files_are_regular_bounded_and_strictly_utf8() -> io::Result<()> {
+        let root = fixture();
+        fs::create_dir_all(root.join("directory/SKILL.md"))?;
+        let path = write_skill(&root.join("large"), "")?;
+        let file = File::create(path)?;
+        file.set_len(MAX_SKILL_BYTES + 1)?;
+        let catalog = Catalog::new(vec![root.clone()], None, None)?;
+        assert!(catalog.summaries(true)?.is_empty());
+        for name in ["directory", "large"] {
+            assert!(catalog.detail(name)?.is_none());
+        }
+        file.set_len(MAX_SKILL_BYTES)?;
+        assert_eq!(
+            catalog.detail("large")?.unwrap().content.len() as u64,
+            MAX_SKILL_BYTES
+        );
+        write_skill(&root.join("invalid"), [0xff])?;
+        assert_eq!(
+            catalog.detail("invalid").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_directory_links_cannot_escape_the_catalog_or_disguise_another_skill() -> io::Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        let root = fixture();
+        let account = root.join("account/skills");
+        let shared = root.join("home/.agents/skills");
+        let workspace = root.join("project");
+        let project = workspace.join(".agents/skills");
+        fs::create_dir_all(&project)?;
+        let path = write_skill(&shared.join("demo"), "shared")?;
+        write_skill(&account.join("demo"), "lower priority")?;
+        symlink(shared.join("demo"), project.join("demo"))?;
+        let denied = write_skill(&shared.join("denied"), "secret")?;
+        symlink(shared.join("denied"), project.join("alias"))?;
+        fs::create_dir_all(project.join("linked-file"))?;
+        symlink(&denied, project.join("linked-file/SKILL.md"))?;
+        let outside = root.join("unrelated/skills");
+        let external = write_skill(&outside.join("escape"), "outside")?;
+        symlink(outside.join("escape"), project.join("escape"))?;
+        fs::create_dir_all(project.join("hard-link"))?;
+        fs::hard_link(external, project.join("hard-link/SKILL.md"))?;
+
+        let grants = ["demo", "alias", "linked-file", "escape", "hard-link"].map(String::from);
+        let catalog = Catalog::new(vec![account, shared], Some(&workspace), Some(&grants))?;
+        let list = catalog.summaries(true)?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path.as_deref(), path.to_str());
+        let alias = project.canonicalize()?.join("demo/SKILL.md");
+        assert_eq!(list[0].alias_path.as_deref(), alias.to_str());
+        let detail = catalog.detail("demo")?.unwrap();
+        assert_eq!(detail.content, "shared");
+        assert_eq!(Path::new(&detail.path), path);
+        for name in ["alias", "linked-file", "escape", "hard-link", "denied"] {
+            assert!(catalog.detail(name)?.is_none(), "{name}");
+        }
+        let redirected = root.join("redirected");
+        fs::create_dir_all(redirected.join(".agents"))?;
+        symlink(outside, redirected.join(".agents/skills"))?;
+        let catalog = Catalog::new(Vec::new(), Some(&redirected), None)?;
+        assert!(catalog.summaries(true)?.is_empty());
+        assert!(catalog.detail("escape")?.is_none());
         fs::remove_dir_all(root)?;
         Ok(())
     }

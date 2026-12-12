@@ -2379,6 +2379,60 @@ pub struct ConversationCatalogParams {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct ConversationSkillsParams {
+    pub agent_id: Id,
+    #[ts(optional = nullable)]
+    pub session_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub todo_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub workspace_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub group_id: Option<Id>,
+    #[ts(optional = nullable)]
+    pub temporary_workspace: Option<bool>,
+    #[ts(optional = nullable)]
+    pub runtime_override: Option<RuntimeKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, rename_all = "camelCase")]
+pub struct ConversationSkillParams {
+    #[serde(flatten)]
+    pub scope: ConversationSkillsParams,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ConversationSkill {
+    pub name: String,
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub alias_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ConversationSkillDetail {
+    pub name: String,
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct ConfigureAcpOptionParams {
     pub session_id: Id,
     pub config_id: String,

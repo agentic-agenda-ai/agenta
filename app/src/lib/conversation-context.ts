@@ -1,5 +1,5 @@
 export type ConversationContextRef =
-  | { kind: "path"; path: string; label?: string; sessionId?: string }
+  | { kind: "path"; path: string; label?: string; sessionId?: string; workspaceId?: string }
   | { kind: "quote"; text: string; sessionId: string; eventId?: string; label?: string }
   | { kind: "project"; workspaceId: string; label: string; path?: string }
   | { kind: "thread"; sessionId: string; label: string }
@@ -8,7 +8,7 @@ export type ConversationContextRef =
 
 export function conversationContextKey(ref: ConversationContextRef): string {
   switch (ref.kind) {
-    case "path": return JSON.stringify([ref.kind, ref.sessionId, ref.path]);
+    case "path": return JSON.stringify([ref.kind, ref.sessionId, ref.workspaceId, ref.path]);
     case "quote": return JSON.stringify([ref.kind, ref.sessionId, ref.eventId, ref.text]);
     case "project": return JSON.stringify([ref.kind, ref.workspaceId]);
     case "thread": return JSON.stringify([ref.kind, ref.sessionId]);

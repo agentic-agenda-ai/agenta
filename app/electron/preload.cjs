@@ -55,6 +55,8 @@ contextBridge.exposeInMainWorld("agenta", {
   openExternal: (url) => ipcRenderer.invoke("agenta:open-external", url),
   listSessionFiles: (sessionId, directory) => ipcRenderer.invoke("agenta:list-session-files", sessionId, directory),
   openSessionFile: (sessionId, target) => ipcRenderer.invoke("agenta:open-session-file", sessionId, target),
+  openWorkspaceFile: (workspaceId, target) => ipcRenderer.invoke("agenta:open-workspace-file", workspaceId, target),
+  openSkill: (params, action) => ipcRenderer.invoke("agenta:open-skill", params, action),
   ...(!remoteId && {
     listOpenApps: () => ipcRenderer.invoke("agenta:list-open-apps"),
     openSessionArtifact: (sessionId, source, path, action, appPath) =>

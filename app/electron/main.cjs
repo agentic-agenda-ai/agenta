@@ -775,6 +775,10 @@ async function resolveSessionFile(sessionId, requestedPath) {
   }
   const sessions = await localFileRpc("session.list", { includeArchived: true });
   const workspace = sessions?.find((session) => session.id === sessionId)?.worktreePath;
+  return resolveWorkspaceFile(workspace, requestedPath);
+}
+
+async function resolveWorkspaceFile(workspace, requestedPath) {
   if (!workspace) throw new Error(text("文件不可用"));
 
   const root = await fs.promises.realpath(workspace);
@@ -807,18 +811,49 @@ ipcMain.handle("agenta:list-session-files", async (event, sessionId, directory) 
     .map((entry) => ({ name: entry.name, directory: entry.isDirectory() }));
 });
 
-ipcMain.handle("agenta:open-session-file", async (event, sessionId, requestedPath) => {
-  if (!fromAppWindow(event) || environment.remote) throw new Error(text("文件不可用"));
-  const target = await resolveSessionFile(sessionId, requestedPath);
+ipcMain.handle("agenta:open-skill", async (event, params, action) => {
+  if (!currentEnvironmentWindow(event) || environment.remote || !["open", "reveal"].includes(action)) {
+    throw new Error(text("文件不可用"));
+  }
+  // Skill files can live outside the worktree. Resolve the name in the agent's
+  // current catalog again instead of opening a path supplied by chat content.
+  const detail = await localFileRpc("runtime.conversationSkill", params);
+  const target = await fs.promises.realpath(detail.path);
   const stat = await fs.promises.stat(target);
-  if (environment.remote) throw new Error(text("文件不可用"));
+  if (!currentEnvironmentWindow(event) || environment.remote || !stat.isFile() ||
+      path.basename(target) !== "SKILL.md" || target !== detail.path) {
+    throw new Error(text("文件不可用"));
+  }
+  if (action === "reveal" || requiresReveal(target, stat)) {
+    shell.showItemInFolder(target);
+    return;
+  }
+  if (await shell.openPath(target)) throw new Error(text("文件不可用"));
+});
+
+ipcMain.handle("agenta:open-workspace-file", async (event, workspaceId, requestedPath) => {
+  if (!currentEnvironmentWindow(event) || environment.remote || typeof workspaceId !== "string" ||
+      typeof requestedPath !== "string") throw new Error(text("文件不可用"));
+  const workspaces = await localFileRpc("workspace.list", {});
+  const root = workspaces?.find((workspace) => workspace.id === workspaceId)?.path;
+  return openWorkspaceFile(event, await resolveWorkspaceFile(root, requestedPath));
+});
+
+ipcMain.handle("agenta:open-session-file", async (event, sessionId, requestedPath) => {
+  if (!currentEnvironmentWindow(event) || environment.remote) throw new Error(text("文件不可用"));
+  return openWorkspaceFile(event, await resolveSessionFile(sessionId, requestedPath));
+});
+
+async function openWorkspaceFile(event, target) {
+  const stat = await fs.promises.stat(target);
+  if (!currentEnvironmentWindow(event) || environment.remote) throw new Error(text("文件不可用"));
   if (!stat.isDirectory() && !stat.isFile()) throw new Error(text("文件不可用"));
   if (requiresReveal(target, stat)) {
     shell.showItemInFolder(target);
     return;
   }
   if (await shell.openPath(target)) throw new Error(text("文件不可用"));
-});
+}
 
 const OPEN_APP_CANDIDATES = [
   { id: "cursor", name: "Cursor", bundle: "Cursor.app" },

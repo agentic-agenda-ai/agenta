@@ -54,6 +54,7 @@ import {
 import { interfaceLanguage } from "../lib/preferences";
 import { finishSkillComposition, promptSkillTokens, updatePromptSkills } from "./conversation-prompt-skills";
 import { Markdown } from "./Markdown";
+import type { SkillLinks } from "./ConversationSkillLink";
 import "./conversation-prompt.css";
 
 export type ComposerKeyDownEvent = {
@@ -83,6 +84,7 @@ export type ConversationPromptProps = {
   ref?: Ref<ConversationPromptHandle>;
   value: string;
   skillNames?: readonly string[];
+  skillLinks?: SkillLinks;
   disabled?: boolean;
   readOnly?: boolean;
   editingDisabled?: boolean;
@@ -292,6 +294,7 @@ export function ConversationPrompt({
   ref,
   value,
   skillNames,
+  skillLinks,
   disabled,
   readOnly,
   editingDisabled,
@@ -669,8 +672,31 @@ export function ConversationPrompt({
     [],
   );
 
+  function promptSkill(target: EventTarget) {
+    if (!skillLinks || composing.current || !(target instanceof Element)) return;
+    const name = target.closest<HTMLElement>(".ProseMirror [data-skill-name]")?.dataset.skillName;
+    return name && skillLinks.names.has(name) ? name : undefined;
+  }
+
   return (
-    <div className="conversation-prompt">
+    <div className="conversation-prompt"
+      onMouseDownCapture={(event) => {
+        // Leave the insertion point alone when inspecting a skill. Option-click
+        // still places the caret inside its editable text.
+        if (!event.altKey && event.button === 0 && promptSkill(event.target)) event.preventDefault();
+      }}
+      onClick={(event) => {
+        const skill = !event.altKey && promptSkill(event.target);
+        if (skill && editor) skillLinks?.open(skill, editor.view.dom);
+      }}
+      onKeyDownCapture={(event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        const skill = promptSkill(event.target);
+        if (!skill || !editor || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        skillLinks?.open(skill, editor.view.dom);
+      }}>
       <PromptSettings.Provider value={{ canEdit: !shortcutsDisabled, english }}>
         <EditorContent editor={editor} />
       </PromptSettings.Provider>
@@ -700,7 +726,7 @@ export function ConversationPrompt({
           ) : null}
           {previewOpen ? (
             <div id={previewId} className="conversation-prompt-preview">
-              <Markdown text={value} />
+              <Markdown text={value} skillLinks={skillLinks} />
             </div>
           ) : null}
         </>

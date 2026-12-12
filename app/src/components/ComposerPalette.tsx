@@ -3,6 +3,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CpuIcon,
+  EyeIcon,
   GitPullRequestIcon,
   InfoIcon,
   ListTodoIcon,
@@ -79,6 +80,7 @@ export function ComposerPalette({
   items,
   activeIndex,
   onSelect,
+  onInspectSkill,
   onBack,
   search,
   emptyLabel,
@@ -91,6 +93,7 @@ export function ComposerPalette({
   promptWidth?: boolean;
   items: ComposerPaletteItem[];
   activeIndex: number;
+  onInspectSkill?: () => void;
   onSelect: (item: ComposerPaletteItem) => void;
   onBack?: () => void;
   search?: ReactNode;
@@ -101,6 +104,7 @@ export function ComposerPalette({
   const popover = useComposerPopover(anchor);
   const activeOption = useRef<HTMLButtonElement>(null);
   const activeItemId = items[activeIndex]?.id;
+  const activeSkill = items[activeIndex]?.icon === "skill" ? items[activeIndex].title.slice(1) : undefined;
   const titleId = `${id}-title`;
   const emptyId = `${id}-empty`;
   const models = variant === "models";
@@ -141,6 +145,15 @@ export function ComposerPalette({
           {title}
         </h2>
         {search}
+        {activeSkill && onInspectSkill && (
+          <button type="button" className="composer-palette__inspect" aria-haspopup="dialog"
+            title={t("查看技能 {0}", activeSkill)} aria-label={t("查看技能 {0}", activeSkill)}
+            aria-keyshortcuts="Alt+Enter" onMouseDown={(event) => event.preventDefault()} onClick={onInspectSkill}>
+            <EyeIcon size={14} aria-hidden="true" />
+            <span>{t("预览")}</span>
+            <kbd>⌥↵</kbd>
+          </button>
+        )}
       </div>
       <div
         key={title}

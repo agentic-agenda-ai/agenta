@@ -1,0 +1,50 @@
+.conversation-queue-summary {
+  flex: 1 1 6rem;
+  min-width: 0;
+}
+
+.conversation-queue-summary > [aria-expanded="false"] {
+  flex: 1;
+}
+
+.conversation-queue-summary:has([aria-expanded="true"]) {
+  flex-basis: max-content;
+}
+
+.conversation-queue-summary > [aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
+
+.conversation-queue-row .conversation-queue-attachments {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.conversation-queue-summary .conversation-queue-preview + .conversation-queue-attachments {
+  flex-shrink: 0;
+  max-width: 52%;
+}
+
+.conversation-queue-summary .conversation-queue-attachment {
+  max-width: min(148px, 100%);
+}
+
+.conversation-queue-details:not([hidden]) {
+  display: grid;
+  flex-basis: 100%;
+  min-width: 0;
+  gap: 4px;
+  padding-inline-start: 1.125rem;
+  user-select: text;
+}
+
+.conversation-queue-details .conversation-queue-attachment {
+  max-width: 100%;
+}
+
+.conversation-queue-details .conversation-queue-preview,
+.conversation-queue-details .conversation-queue-attachment-name,
+.conversation-queue-edit .dim {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

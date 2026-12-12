@@ -36,7 +36,15 @@
   margin-top: 2px;
 }
 
-:is(.conversation-prompt .ProseMirror, .user-message) .conversation-skill-token {
+:is(.conversation-prompt .ProseMirror, .user-message, .chat-markdown) .conversation-skill-token {
+  display: inline;
+  border: 0;
+  cursor: pointer;
+  user-select: text;
+  font: inherit;
+  text-align: inherit;
+  white-space: normal;
+  max-width: 100%;
   padding: 0.06em 0.32em;
   border-radius: 0.38em;
   color: var(--text-accent);
@@ -47,7 +55,7 @@
   overflow-wrap: anywhere;
 }
 
-:is(.conversation-prompt .ProseMirror, .user-message) .conversation-skill-token::before {
+:is(.conversation-prompt .ProseMirror, .user-message, .chat-markdown) .conversation-skill-token::before {
   content: "";
   display: inline-block;
   width: 0.94em;
@@ -57,6 +65,12 @@
   background: currentColor;
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='2' stroke-linejoin='round' stroke-linecap='round' fill='none'%3E%3Cpath d='M10 3Q11 12 19 13Q11 14 10 22Q9 14 1 13Q9 12 10 3ZM19 2v6m-3-3h6'/%3E%3C/svg%3E") center / contain no-repeat;
   pointer-events: none;
+}
+
+:is(.conversation-prompt .ProseMirror, .user-message, .chat-markdown) .conversation-skill-token:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--accent) 21%, transparent);
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
 }
 
 .conversation-prompt .ProseMirror ol {

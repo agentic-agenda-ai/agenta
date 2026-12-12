@@ -94,6 +94,12 @@ function installFixture() {
       fixture.opens.push({ sessionId, path });
       if (path !== "report.md") throw new Error("Outside session");
     },
+    async openWorkspaceFile(workspaceId, path) {
+      fixture.opens.push({ workspaceId, path });
+    },
+    async openSkill(params, action) {
+      fixture.opens.push({ params: JSON.parse(JSON.stringify(params)), action });
+    },
     getPathForFile: (file) => file.name,
     inspectLocalPath: (path) => new Promise((resolve) => { fixture.inspections[path] = resolve; }),
   };
@@ -160,7 +166,8 @@ function installFixture() {
         case "session.changes": return respond(params.source.kind === "uncommitted" ? { diff: "", stat: "" } : diff);
         case "session.artifacts": return respond([report]);
         case "session.artifactPreview": return respond({ content: "Report contents", truncated: false });
-        case "conversation.searchFiles": return respond([]);
+        case "conversation.searchFiles": return respond(params.query === "draftfile"
+          ? [{ name: "draftfile.md", dir: "notes", path: "notes/draftfile.md" }] : []);
         case "runtime.codexCommands": return respond([{ name: "compact", description: "Compact the current context" }]);
         case "runtime.codexPermissionPresets": return respond(params.sessionId === other.id ? [] : fixture.permissionPresets);
         case "runtime.conversationCatalog": return respond({
@@ -199,9 +206,16 @@ function installFixture() {
           ],
         });
         case "runtime.conversationSkills": return respond([
-          { name: "fixture-skill", description: "An installed skill" },
-          { name: "maas-mixinfer-diagnosis", description: "推理服务日志诊断" },
+          { name: "fixture-skill", description: "An installed skill", path: "/skills/fixture-skill/SKILL.md",
+            aliasPath: "/home/demo/.codex/skills/fixture-skill/SKILL.md" },
+          { name: "maas-mixinfer-diagnosis", description: "推理服务日志诊断", path: "/skills/maas-mixinfer-diagnosis/SKILL.md" },
         ]);
+        case "runtime.conversationSkill": return respond({
+          name: params.name, path: "/skills/" + params.name + "/SKILL.md",
+          content: "---\nname: " + params.name + "\n---\n# 日志诊断\n\n按时间范围查找相关日志。\n\n"
+            + "## 使用步骤\n\n1. 确认区域和服务名称。\n2. 选择需要检查的时间范围。\n3. 对照请求 ID 检查日志。\n\n"
+            + "## 输出\n\n汇总关键时间点，附上对应的日志链接。",
+        });
         case "session.getApprovalReviewer": return respond("user");
         case "session.configurePermissions": {
           const policy = params.mode === "full-access" ? "never" : params.mode === "ask-for-approval" ? "untrusted" : "on-request";
@@ -1111,8 +1125,19 @@ async function run() {
       window.fixture.update({ status: "failed", turnId: null });
     });
     await shows(".transcript-message.is-optimistic.is-failed", "发送失败");
+    await click('button[aria-label="暂存草稿"]');
+    await shows(".composer-stash-preview", "Keep my new draft");
+    await fill(field, "A third draft");
+    await click(".transcript-message.is-optimistic.is-failed .transcript-optimistic-btn", "放回输入框");
+    await until(() => [...document.querySelectorAll("[data-toast]")].some((toast) => toast.innerText.includes("请先腾出草稿")));
+    await value(field, "A third draft");
+    await shows(".composer-stash-preview", "Keep my new draft");
+    await shows(".transcript-message.is-optimistic.is-failed", "First message failing later");
+    await click(".composer-stash-actions button", "清空");
+    await until(() => !document.querySelector(".composer-stash-banner"));
     await click(".transcript-message.is-optimistic.is-failed .transcript-optimistic-btn", "放回输入框");
     await value(field, "First message failing later");
+    await shows(".composer-stash-preview", "A third draft");
     await until(() => !document.querySelector(".transcript-message.is-optimistic"));
     await click(".composer-stash-actions button", "清空");
     await until(() => !document.querySelector(".composer-stash-banner"));
@@ -1275,6 +1300,62 @@ async function run() {
     await value(field, "再试一下，优化 $maas-mixinfer-diagnosis 这个技能里面查日志的体验");
     await until(() => !document.querySelector(".composer-palette:popover-open"));
     await shows(field + " .conversation-skill-token", "$maas-mixinfer-diagnosis");
+    const sendsBeforeSkill = await count("session.create");
+    const skillDialog = ".conversation-skill-dialog";
+    const dismissSkill = async () => {
+      await press("Escape");
+      await until(() => !document.querySelector(".conversation-skill-dialog"));
+    };
+    const skillPoint = await page((selector) => {
+      const rect = document.querySelector(selector).getBoundingClientRect();
+      return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+    }, field + " .conversation-skill-token");
+    for (const type of ["mouseDown", "mouseUp"]) {
+      win.webContents.sendInputEvent({ type, ...skillPoint, button: "left", clickCount: 1 });
+    }
+    await shows(skillDialog + " h2", "maas-mixinfer-diagnosis");
+    await shows(skillDialog + " .md h1", "日志诊断");
+    const detailParams = await lastCall("runtime.conversationSkill");
+    assert.equal(detailParams.workspaceId, "repo");
+    assert.equal(detailParams.name, "maas-mixinfer-diagnosis");
+    assert.equal(detailParams.sessionId, undefined);
+    assert.equal("path" in detailParams, false);
+    await click(skillDialog + " button", "源文件");
+    await shows(skillDialog + " pre", "---\nname: maas-mixinfer-diagnosis");
+    await click(skillDialog + ' button[aria-label="复制路径"]');
+    assert.equal(await page(() => window.fixture.clipboard), "/skills/maas-mixinfer-diagnosis/SKILL.md");
+    await click(skillDialog + ' button[aria-label="在 Finder 中显示"]');
+    assert.deepEqual(await page(() => window.fixture.opens.at(-1)), { params: detailParams, action: "reveal" });
+    await click(skillDialog + " button", "打开 SKILL.md");
+    assert.deepEqual(await page(() => window.fixture.opens.at(-1)), { params: detailParams, action: "open" });
+    await dismissSkill();
+    await until(() => document.activeElement?.matches('[data-composer-input="true"]'));
+    await page(() => document.execCommand("insertText", false, "。"));
+    await value(field, "再试一下，优化 $maas-mixinfer-diagnosis 这个技能里面查日志的体验。");
+    await fill(field, "/maas-mix");
+    await shows(".composer-palette:popover-open", "$maas-mixinfer-diagnosis");
+    await page(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", altKey: true, bubbles: true, cancelable: true,
+    })));
+    await shows(skillDialog + " h2", "maas-mixinfer-diagnosis");
+    await dismissSkill();
+    await shows(".composer-palette:popover-open", "$maas-mixinfer-diagnosis");
+    await value(field, "/maas-mix");
+    await press("Tab");
+    await value(field, "$maas-mixinfer-diagnosis ");
+    await click('button[aria-label="Markdown 预览"]');
+    await click(".conversation-prompt-preview .conversation-skill-token");
+    await shows(skillDialog + " h2", "maas-mixinfer-diagnosis");
+    await dismissSkill();
+    await click('button[aria-label="Markdown 预览"]');
+    assert.equal(await count("session.create"), sendsBeforeSkill);
+    await fill(field, "@draftfile");
+    await shows(".composer-palette:popover-open", "draftfile.md");
+    await press("Enter");
+    await click(".conversation-context-source[title='notes/draftfile.md']");
+    assert.deepEqual(await page(() => window.fixture.opens.at(-1)), { workspaceId: "repo", path: "notes/draftfile.md" });
+    await click(".conversation-context-remove");
+    log("COMPOSER-SKILL-INSPECT");
     await fill(field, "Use $fixture-skill ");
     log("COMPOSER-02");
 
@@ -1644,6 +1725,25 @@ async function run() {
     await shows(".user-message .conversation-skill-token", "$maas-mixinfer-diagnosis");
     assert.equal(await page(() => document.querySelector(".user-message .conversation-skill-token")
       .closest(".user-message").textContent), skillText);
+    await page(() => { window.fixture.fail["runtime.conversationSkill"] = 1; });
+    await click(".user-message .conversation-skill-token");
+    await shows(skillDialog, "无法读取技能文件");
+    await click(skillDialog + " button", "重试");
+    await shows(skillDialog + " .md h1", "日志诊断");
+    assert.equal((await lastCall("runtime.conversationSkill")).sessionId, "project");
+    await dismissSkill();
+    await page(() => window.fixture.event("assistant_message", {}, {
+      text: "使用 $maas-mixinfer-diagnosis 或 [技能说明](file:///skills/fixture-skill/SKILL.md#L2)。"
+        + "也可查看 [同一技能](/home/demo/.codex/skills/fixture-skill/SKILL.md)。"
+        + "保留 `$fixture-skill` 和 $UNKNOWN。\n\n```sh\n$fixture-skill\n```",
+    }));
+    await until(() => document.querySelectorAll(".transcript-rows .md .conversation-skill-token").length === 3);
+    await click(".transcript-rows .md .conversation-skill-token", "同一技能");
+    await shows(skillDialog + " h2", "fixture-skill");
+    await dismissSkill();
+    await click(".transcript-rows .md .conversation-skill-token", "技能说明");
+    await shows(skillDialog + " h2", "fixture-skill");
+    await dismissSkill();
     log("CONV-SKILL-TRANSCRIPT");
     const legacyHandoff = "This session was recorded with model `gpt-before` but is resuming with `gpt-after`. "
       + "Consider switching back to `gpt-before` as it may affect Codex performance.";
@@ -1699,6 +1799,37 @@ async function run() {
         getComputedStyle(longLabel).whiteSpace === "nowrap";
     }));
     log("CONV-MODEL-HANDOFF");
+    await page(() => {
+      const turn = { turnId: "long-work" };
+      const send = (kind, extra) => window.fixture.event(kind, turn, extra, false);
+      send("user_message", { text: "Review a long run" });
+      send("turn_started", { createdAt: "2026-12-04T09:00:00Z" });
+      for (let i = 0; i < 24; i++) {
+        send("assistant_message", { text: "Progress update " + i, createdAt: "2026-12-04T09:00:01Z" });
+        window.fixture.event("tool_completed", { ...turn, itemId: "progress-" + i }, {
+          tool: "bash", title: "Check " + i, status: "completed", createdAt: "2026-12-04T09:00:02Z",
+        }, false);
+      }
+      send("assistant_message", { text: "Long work done", createdAt: "2026-12-04T09:00:03Z" });
+      send("turn_completed", { status: "completed", createdAt: "2026-12-04T09:00:04Z" });
+      window.fixture.resyncHistory();
+    });
+    await shows(".transcript-rows", "Long work done");
+    await page(() => document.querySelector(".transcript-jump")?.click());
+    await until(() => !document.querySelector(".transcript-jump"));
+    const topBefore = await page(() => {
+      const summary = [...document.querySelectorAll("details.transcript-finished-work > summary")].at(-1);
+      const top = summary.getBoundingClientRect().top;
+      summary.click();
+      return top;
+    });
+    await shows("details.transcript-finished-work[open]", "Progress update 0");
+    await exists(".transcript-jump");
+    await until((top) => Math.abs(document.querySelector("details.transcript-finished-work[open] > summary")
+      .getBoundingClientRect().top - top) < 2, topBefore);
+    await click(".transcript-jump");
+    await until(() => !document.querySelector(".transcript-jump"));
+    log("CONV-LONG-WORK-READING-POSITION");
   } finally {
     win.destroy();
   }

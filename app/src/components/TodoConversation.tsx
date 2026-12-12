@@ -47,10 +47,12 @@ import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffor
 import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
 import { inlineComposerTrigger, insertSkill } from "../lib/skillMentions";
 import { useConversationSkills } from "./useConversationSkills";
+import { useSkillInspector } from "./ConversationSkillDialog";
 import { composerShortcuts, matchesShortcut, shortcutLabel } from "../lib/shortcuts";
 import { ConversationContextStrip } from "./ConversationContextStrip";
 import {
   getConversationDraft,
+  restoreUnsentDraft,
   hasConversationDraft,
   setConversationDraft,
   useConversationDraft,
@@ -524,18 +526,6 @@ export function ConversationComposer(props: ConversationComposerProps) {
   return <SessionComposer key={props.draftKey} {...props} />;
 }
 
-function restoreUnsentDraft(key: string, draft: ConversationDraft, stashReady: boolean) {
-  if (!hasConversationDraft(draft)) return true;
-  if (!hasConversationDraft(getConversationDraft(key))) {
-    setConversationDraft(key, draft);
-    return true;
-  }
-  const stashKey = `${key}:stash`;
-  if (!stashReady || hasConversationDraft(getConversationDraft(stashKey))) return false;
-  setConversationDraft(stashKey, draft);
-  return true;
-}
-
 function SessionComposer(props: ConversationComposerProps) {
   const { session: rawSession, draftAgent, onSelectDraftAgent, onDraftTargetChange, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
     onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, workspaceDefaultBranch, defaultCheckoutMode, checkoutChoice, onCheckoutChoiceChange, reviewWorkspaceId, onUseTemporary, onOpenChanges, bannerSlot,
@@ -821,7 +811,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const skillCatalog = useConversationSkills({
     session, agent: effectiveAgent, runtime: standalone ? effectiveRuntime : undefined,
     todoId, groupId, workspaceId: allowedWorkspaceId,
-    enabled: connected && (panel === "skills" || text.includes("$")),
+    enabled: connected && (panel === "skills" || panel === "commands" || text.includes("$") || text.includes("SKILL.md")),
   });
   useLayoutEffect(() => {
     if (panel === "skills" && filterFromInput && triggerPanel !== "skills") setPanel(null);
@@ -1015,13 +1005,17 @@ function SessionComposer(props: ConversationComposerProps) {
       })),
   ];
   const skillSeen = useMemo(() => {
-    const map = new Map(skillCatalog.skills.map((skill) => [skill.name, skill.description]));
+    const map = new Map(skillCatalog.skills.map((skill) => [skill.name, skill.description ?? undefined]));
     for (const command of nativeCommands) {
       if (command.name.startsWith("$")) map.set(command.name.slice(1), command.description);
     }
     return map;
   }, [skillCatalog.skills, nativeCommands]);
   const skillNames = useMemo(() => [...skillSeen.keys()], [skillSeen]);
+  const { links: skillLinks, dialog: skillDialog } = useSkillInspector(skillCatalog, skillSeen);
+  const skillItems = useMemo<ComposerPaletteItem[]>(() => [...skillSeen].map(([name, description]) => ({
+    id: name, title: `$${name}`, description, icon: "skill",
+  })), [skillSeen]);
   const nativeOptions = acpSetup.nativeOptions.filter(
     (option) => option.category !== "model" && option.category !== "thought_level" && option.choices.length > 0,
   );
@@ -1183,6 +1177,9 @@ function SessionComposer(props: ConversationComposerProps) {
       checked: selectedFast, disabled: busy || !connected, disabledReason: offline,
     }] : []),
     ...nativeItems,
+    ...(panel === "commands" ? skillItems.map((item) => ({
+      ...item, id: `skill:${item.id}`, section: t("技能"),
+    })) : []),
   ];
   const panels: Record<PalettePanel, { title: string; items: ComposerPaletteItem[] }> = {
     commands: { title: t(standalone ? "命令" : "对话操作"), items: rootItems },
@@ -1247,9 +1244,7 @@ function SessionComposer(props: ConversationComposerProps) {
     prs: { title: t("引用 Pull Request"), items: pullRequests.map((pr) => ({
       id: String(pr.number), title: `#${pr.number} ${pr.title}`, description: pr.url, icon: "review",
     })) },
-    skills: { title: t("查找技能"), items: [...skillSeen].map(([name, description]) => ({
-      id: name, title: `$${name}`, description, icon: "skill",
-    })) },
+    skills: { title: t("查找技能"), items: skillItems },
     nativeOptions: { title: t("运行时选项"), items: nativeOptions.filter((option) => option !== acpMode).map((option) => ({
       id: option.id, title: t(option.name), description: option.description, icon: "plan", submenu: true,
       detail: option.choices.find((choice) => choice.value === selectOptionValue(option.id, option.currentValue))?.name,
@@ -1269,14 +1264,14 @@ function SessionComposer(props: ConversationComposerProps) {
   const exactCommand = standalone && panel === "commands" && filterFromInput && needle
     ? options.findIndex((item) => (item.command ?? item.title).toLowerCase() === `/${needle}`) : -1;
   if (exactCommand > 0) options.unshift(...options.splice(exactCommand, 1));
-  if (panel === "skills" && needle) {
+  if ((panel === "skills" || panel === "commands") && needle) {
     const rank = (item: ComposerPaletteItem) => {
-      const id = item.id.toLowerCase();
+      const id = (item.icon === "skill" ? item.title.slice(1) : item.command?.slice(1) ?? item.title.replace(/^\//, "")).toLowerCase();
       return id === needle ? 0 : id.startsWith(needle) ? 1 : id.includes(needle) ? 2 : 3;
     };
     options.sort((a, b) => rank(a) - rank(b));
   }
-  if (panel === "skills" && connected && skillCatalog.failed && !options.length) {
+  if ((panel === "skills" || panel === "commands") && connected && skillCatalog.failed && !options.length) {
     options.push({ id: "skills:retry", title: t("重新加载技能"), description: t("技能列表加载失败"), icon: "status" });
   }
   const optionIndex = Math.min(activeCommand, options.length - 1);
@@ -1432,6 +1427,13 @@ function SessionComposer(props: ConversationComposerProps) {
       const path = reference.kind === "review" && (reference.label === reference.path ||
         reference.label.startsWith(`${reference.path}–`)) ? reference.path.replace(/:\d+$/, "") : reference.path;
       void bridge.openSessionFile(reference.sessionId, path).catch(() => toast(t("文件不可用"), "error"));
+    } else if (reference.kind === "path") {
+      const workspaceId = reference.workspaceId ?? allowedWorkspaceId;
+      if (!workspaceId || !window.agenta?.openWorkspaceFile || window.agenta.remoteId) {
+        toast(t("文件不可用"), "error");
+        return;
+      }
+      void window.agenta.openWorkspaceFile(workspaceId, reference.path).catch(() => toast(t("文件不可用"), "error"));
     } else if (reference.kind === "project" && reference.path) {
       void window.agenta?.openPath?.(reference.path).catch(() => toast(t("文件不可用"), "error"));
     } else if (reference.kind === "pr") {
@@ -1492,7 +1494,7 @@ function SessionComposer(props: ConversationComposerProps) {
         optimisticQueueId = undefined;
       }
       if (!clearedOptimistically && !overrideDraft) return;
-      if (!restoreUnsentDraft(draftKey, snapshotDraft, stash.ready)) {
+      if (!restoreUnsentDraft(draftKey, snapshotDraft)) {
         deferUnsentDraft(draftKey, snapshotDraft);
       }
     };
@@ -1699,7 +1701,7 @@ function SessionComposer(props: ConversationComposerProps) {
     if (!failed.length) return;
     for (const { entry, error, beforeSend } of failed) {
       if (beforeSend && entry.draftSnapshot) {
-        if (!restoreUnsentDraft(draftKey, entry.draftSnapshot, stash.ready)) {
+        if (!restoreUnsentDraft(draftKey, entry.draftSnapshot)) {
           deferUnsentDraft(draftKey, entry.draftSnapshot);
         }
         removeOptimisticMessage(sessionId, entry.id);
@@ -1754,6 +1756,14 @@ function SessionComposer(props: ConversationComposerProps) {
   function closePanel() {
     textarea.current?.focus({ preventScroll: true });
     setPanel(null);
+  }
+
+  function inspectSkill() {
+    const option = options[optionIndex];
+    const input = promptElement();
+    if (!input || option?.icon !== "skill") return;
+    setPanel(null);
+    skillLinks.open(option.title.slice(1), input, () => setPanel(panel));
   }
 
   function swapStashedDraft() {
@@ -1904,8 +1914,17 @@ function SessionComposer(props: ConversationComposerProps) {
 
   function chooseItem(item: ComposerPaletteItem, from: PalettePanel = panel ?? "commands") {
     if (item.disabled) return;
-    if (from === "skills" && item.id === "skills:retry") {
+    if ((from === "skills" || from === "commands") && item.id === "skills:retry") {
       skillCatalog.retry();
+      return;
+    }
+    if (from === "commands" && item.id.startsWith("skill:")) {
+      const slash = filterFromInput && commandPrefix.test(text);
+      const next = insertSkill(text, slash ? text.indexOf("/") : cursor, slash ? text.length : cursor, item.id.slice(6));
+      skillSelection.current = next;
+      onText(next.text);
+      setCursor(next.cursor);
+      closePanel();
       return;
     }
     if (from === "context") {
@@ -1928,7 +1947,8 @@ function SessionComposer(props: ConversationComposerProps) {
       const after = text.slice(cursor);
       if (from === "mentions") {
         if (item.id.startsWith("file:")) {
-          addReference({ kind: "path", path: item.id.slice(5), label: item.title, sessionId: session?.id });
+          addReference({ kind: "path", path: item.id.slice(5), label: item.title, sessionId: session?.id,
+            workspaceId: session ? undefined : allowedWorkspaceId });
         } else {
           const workspace = bootstrap?.workspaces.find((entry) => item.id === `project:${entry.id}`);
           const thread = contextSessions.find((entry) => item.id === `thread:${entry.id}`);
@@ -2076,13 +2096,20 @@ function SessionComposer(props: ConversationComposerProps) {
     }
     const unmodified = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
     if (panel) {
+      if (event.key === "Enter" && event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey
+          && options[optionIndex]?.icon === "skill") {
+        event.preventDefault();
+        if (!event.repeat) inspectSkill();
+        return;
+      }
       if (event.key === "Escape" || (parentPanel && !filter && unmodified && event.key === "ArrowLeft")) {
         event.preventDefault();
         event.stopPropagation();
         goBack();
         return;
       }
-      if (event.key === "Tab" && unmodified && panel === "skills" && filterFromInput && options[optionIndex]) {
+      if (event.key === "Tab" && unmodified && filterFromInput && options[optionIndex] &&
+          (panel === "skills" || (panel === "commands" && options[optionIndex].icon === "skill"))) {
         event.preventDefault();
         chooseItem(options[optionIndex]);
         return;
@@ -2164,6 +2191,7 @@ function SessionComposer(props: ConversationComposerProps) {
         }
       }}
     >
+    {skillDialog}
     {standalone ? (
       <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery, standalone }} submitting={submitting || sending} />
     ) : null}
@@ -2243,7 +2271,7 @@ function SessionComposer(props: ConversationComposerProps) {
             detail={failureDetail !== failureMessage ? failureDetail : undefined}
             recoveryDisabled={!draftReady || (hasConversationDraft(draft) && (!stash.ready || hasStash))}
             recover={deferredDraft ? () => {
-              if (restoreUnsentDraft(draftKey, deferredDraft, stash.ready)) {
+              if (restoreUnsentDraft(draftKey, deferredDraft)) {
                 removeDeferredDraft(draftKey);
                 textarea.current?.focus({ preventScroll: true });
               }
@@ -2335,6 +2363,7 @@ function SessionComposer(props: ConversationComposerProps) {
           promptWidth={promptWidth}
           variant={panel === "permissions" && popoverAnchor.current?.matches(".composer-footer-permission") ? "footer" : undefined}
           items={options} activeIndex={optionIndex} onSelect={chooseItem}
+          onInspectSkill={inspectSkill}
           onBack={parentPanel ? goBack : undefined}
           search={searchablePanel ? (
             <input ref={paletteSearch} className="composer-palette__search" value={filter}
@@ -2349,7 +2378,7 @@ function SessionComposer(props: ConversationComposerProps) {
           ) : undefined}
           emptyLabel={panel === "branches" && !branches ? t("正在读取分支…")
             : panel === "mentions" ? (mentionFilesLoading ? t("正在搜索文件…") : t("没有匹配的文件或对话"))
-            : panel === "commands" ? t("没有匹配的操作")
+            : panel === "commands" ? skillCatalog.loading ? t("正在加载技能…") : t("没有匹配的操作")
             : panel === "skills" ? !connected ? t("连接恢复后可查看技能")
               : skillCatalog.loading ? t("正在加载技能…")
               : !skillSeen.size ? t("此 Agent 暂无可用技能")
@@ -2386,6 +2415,7 @@ function SessionComposer(props: ConversationComposerProps) {
         ref={textarea}
         value={text}
         skillNames={skillNames}
+        skillLinks={skillLinks}
         disabled={!draftReady}
         editingDisabled={Boolean(panel) || editingLocked}
         previewOpen={previewOpen}

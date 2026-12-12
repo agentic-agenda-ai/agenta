@@ -20,6 +20,7 @@ use std::path::Path;
 
 mod background;
 pub(crate) mod codex_accounts;
+mod conversation_skills;
 pub(crate) mod network_recovery;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -551,41 +552,11 @@ async fn dispatch_inner(
             crate::conversation_provider::conversation_catalog(state, parse(params)?).await
         }
         "runtime.conversationSkills" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct SkillScope {
-                session_id: Option<String>,
-                runtime_override: Option<RuntimeKind>,
-                #[serde(flatten)]
-                catalog: ConversationCatalogParams,
-            }
-            let params: SkillScope = parse(params)?;
-            let (agent, cwd) = if let Some(id) = params.session_id.as_deref() {
-                let session = state.store.get_session(id).await.map_err(internal)?
-                    .filter(|session| session.status != SessionStatus::Archived)
-                    .ok_or_else(|| not_found("会话不存在"))?;
-                let mut agent = recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
-                agent.runtime = session.runtime;
-                agent.codex_account_id.clone_from(&session.codex_account_id);
-                (agent, session.worktree_path)
-            } else {
-                let catalog = &params.catalog;
-                let scope = resolve_session_scope(state, crate::conversation_provider::SessionScopeParams {
-                    agent_id: Some(&catalog.agent_id), todo_id: catalog.todo_id.as_deref(),
-                    workspace_id: catalog.workspace_id.as_deref(), group_id: catalog.group_id.as_deref(),
-                    temporary_workspace: catalog.temporary_workspace, cwd: None,
-                }).await?;
-                let mut agent = scope.agent;
-                if let Some(runtime) = params.runtime_override {
-                    agent.runtime = runtime;
-                }
-                (agent, scope.workspace.map(|workspace| workspace.path))
-            };
-            let source = codex_accounts::source_home(state, agent.codex_account_id.as_deref()
-                .filter(|_| agent.runtime == RuntimeKind::Codex)).await?;
-            to_value(tokio::task::spawn_blocking(move || {
-                agenta_runtime::skill_catalog::for_conversation(&agent, &source, cwd.as_deref().map(Path::new))
-            }).await.map_err(internal)?.map_err(internal)?)
+            conversation_skills::lookup(state, parse(params)?, None).await
+        }
+        "runtime.conversationSkill" => {
+            let params: ConversationSkillParams = parse(params)?;
+            conversation_skills::lookup(state, params.scope, Some(params.name)).await
         }
         "session.configureAcpOption" => {
             to_value(crate::conversation_provider::configure_acp_option(state, parse(params)?).await?)

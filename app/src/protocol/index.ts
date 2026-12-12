@@ -75,6 +75,10 @@ export type { ConfigureSessionTargetParams } from "./ConfigureSessionTargetParam
 export type { ConfigureAcpOptionParams } from "./ConfigureAcpOptionParams";
 export type { AcpOptionSelection } from "./AcpOptionSelection";
 export type { ConversationCatalogParams } from "./ConversationCatalogParams";
+export type { ConversationSkillsParams } from "./ConversationSkillsParams";
+export type { ConversationSkillParams } from "./ConversationSkillParams";
+export type { ConversationSkill } from "./ConversationSkill";
+export type { ConversationSkillDetail } from "./ConversationSkillDetail";
 export type { ConversationQueue } from "./ConversationQueue";
 export type { QueuedConversationMessage } from "./QueuedConversationMessage";
 export type { ConversationSearchHit } from "./ConversationSearchHit";

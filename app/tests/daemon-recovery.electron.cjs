@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
-const { app, BrowserWindow, dialog } = require("electron");
+const { app, BrowserWindow, dialog, shell } = require("electron");
 
 // Run the real supervisor, preload, renderer and daemon in a private profile.
 // A random port also verifies that a reconnect reads the endpoint again.
@@ -62,13 +62,32 @@ async function scenario() {
   };
   assert.equal(children.length, 1);
   const initial = token();
-  const { agents } = await rpc("app.completeOnboarding", {
-    runtime: "fake", model: "fake-smart", effort: "medium", agentName: "Restart fixture",
+  const workspace = join(root, "workspace");
+  const skillDir = join(workspace, ".agents", "skills", "restart-skill");
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(join(skillDir, "SKILL.md"), "# Fixture skill");
+  fs.writeFileSync(join(workspace, "notes.md"), "Test");
+  fs.writeFileSync(join(root, "outside.md"), "Outside workspace");
+  const { agents, workspaces } = await rpc("app.completeOnboarding", {
+    runtime: "fake", model: "fake-smart", effort: "medium", agentName: "Restart fixture", workingDir: workspace,
   });
   const loaded = once(win.webContents, "did-finish-load");
   win.webContents.reload();
   await loaded;
   await until("initial connection", online);
+  const scope = { workspaceId: workspaces[0].id, agentId: agents[0].id };
+  const skill = { ...scope, name: "restart-skill" };
+  const opens = [];
+  shell.openPath = async (file) => { opens.push(["open", file]); return ""; };
+  shell.showItemInFolder = (file) => { opens.push(["reveal", file]); };
+  const inspect = (params, action) => page(`window.agenta.openSkill(${JSON.stringify(params)}, ${JSON.stringify(action)})`);
+  const workspaceFile = (path) => page(`window.agenta.openWorkspaceFile(${JSON.stringify(scope.workspaceId)}, ${JSON.stringify(path)})`);
+  assert.equal((await rpc("runtime.conversationSkill", skill)).content, "# Fixture skill");
+  await inspect(skill, "open");
+  await workspaceFile("notes.md");
+  await assert.rejects(workspaceFile("../outside.md"));
+  await assert.rejects(inspect({ ...skill, path: "/tmp/untrusted/SKILL.md" }, "open"));
+  await assert.rejects(inspect({ ...scope, name: "../untrusted" }, "reveal"));
   await page('window.fixtureDraft = "keep this text"');
   const exited = once(children[0], "exit");
   children[0].kill("SIGTERM");
@@ -79,6 +98,14 @@ async function scenario() {
   const snapshot = await rpc("app.bootstrap");
   assert.ok(snapshot.agents.some((agent) => agent.id === agents[0].id));
   assert.equal(children.length, 2);
+  await inspect(skill, "reveal");
+  const skillPath = fs.realpathSync(join(skillDir, "SKILL.md"));
+  fs.renameSync(skillPath, join(skillDir, "removed.md"));
+  await assert.rejects(inspect(skill, "open"));
+  assert.deepEqual(opens, [
+    ["open", skillPath], ["open", fs.realpathSync(join(workspace, "notes.md"))], ["reveal", skillPath],
+  ]);
+  console.log("CONVERSATION-FILE-AND-SKILL-IPC passed");
   console.log("DAEMON-RESTART-REAUTH passed");
 }
 

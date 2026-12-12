@@ -109,6 +109,12 @@ async function run() {
     const attr = (selector, name) => page((selector, name) => document.querySelector(selector)?.getAttribute(name), selector, name);
     const focusTitle = () => page(() => document.activeElement.title);
     const file = (path) => `.diff-file:has(.diff-file-header[title="${path}"])`;
+    const gutter = (path, side, line) => `${file(path)} [data-side="${side}"][aria-label^="${path}:${line} ·"]`;
+    const feedbackInput = ".diff-review-feedback textarea";
+    const waitFeedback = (location, comment) => until((location, comment) => {
+      const form = document.querySelector(".diff-review-feedback");
+      return form?.querySelector("code").textContent === location && form.querySelector("textarea").value === comment;
+    }, location, comment);
     const treeItem = (title) => `[role=treeitem][title="${title}"]`;
     const search = ".diff-file-search input";
     const featureFile = file(featurePath);
@@ -300,10 +306,10 @@ async function run() {
     });
 
     await check("same-source refresh keeps the immutable draft and original side range", async () => {
-      const gutter = (line) => `${featureFile} [data-side="old"][aria-label^="${featurePath}:${line} ·"]`;
-      await click(gutter(4));
-      await key("ArrowDown", { target: gutter(4), shiftKey: true });
-      await key("ArrowDown", { target: gutter(4), shiftKey: true });
+      const start = gutter(featurePath, "old", 4);
+      await click(start);
+      await key("ArrowDown", { target: start, shiftKey: true });
+      await key("ArrowDown", { target: start, shiftKey: true });
       await fill(".diff-review-feedback textarea", "  Keep this explanation  ");
       assert.equal(await key("/", { target: ".diff-review-feedback textarea" }), false);
       assert.match(await text(".diff-review-feedback label code"), /:4–6 · Before/);
@@ -328,6 +334,56 @@ async function run() {
       });
       await waitText(featureFile, "Latest old line");
       await click(split);
+    });
+
+    await check("switching files keeps each feedback draft with its original range and snippet", async () => {
+      const helperPath = "app/src/lib/helpers.ts";
+      const featureLine = gutter(featurePath, "new", 5);
+      const helperLine = gutter(helperPath, "new", 5);
+      const before = await page(() => window.diffFixture.fixture.reviews.length);
+      await click(featureLine);
+      await fill(feedbackInput, "Explain both additions");
+      await key("ArrowDown", { target: featureLine, shiftKey: true });
+      await waitFeedback(`${featurePath}:5–6 · After`, "Explain both additions");
+      await click(helperLine);
+      await waitFeedback(`${helperPath}:5 · After`, "");
+      assert.equal(await page(() => document.querySelector('.diff-review-feedback [type="submit"]').disabled), true);
+      await fill(feedbackInput, "Check the helper");
+      await click(featureLine);
+      await waitFeedback(`${featurePath}:5–6 · After`, "Explain both additions");
+      await click(helperLine);
+      await waitFeedback(`${helperPath}:5 · After`, "Check the helper");
+      await key("Enter", { target: feedbackInput, metaKey: true });
+      await waitFeedback(`${featurePath}:5–6 · After`, "Explain both additions");
+      await click('.diff-review-feedback [type="submit"]');
+      await until(() => !document.querySelector(".diff-review-feedback"));
+      assert.deepEqual(await page((before) => window.diffFixture.fixture.reviews.slice(before), before), [
+        { path: helperPath, side: "new", startLine: 5, endLine: 5, snippet: "+Added line 5", comment: "Check the helper" },
+        { path: featurePath, side: "new", startLine: 5, endLine: 6,
+          snippet: lines("+Replacement", "+Extra addition"), comment: "Explain both additions" },
+      ]);
+    });
+
+    await check("line and side switches isolate drafts and Escape discards only the active one", async () => {
+      const old = gutter(featurePath, "old", 4);
+      const current = gutter(featurePath, "new", 4);
+      await click(old);
+      await fill(feedbackInput, "Before only");
+      await click(current);
+      await waitFeedback(`${featurePath}:4 · After`, "");
+      await fill(feedbackInput, "After only");
+      await click(gutter(featurePath, "new", 5));
+      await waitFeedback(`${featurePath}:5 · After`, "");
+      await click(current);
+      await waitFeedback(`${featurePath}:4 · After`, "After only");
+      await key("Escape", { target: feedbackInput });
+      await waitFeedback(`${featurePath}:4 · Before`, "Before only");
+      await click(current);
+      await waitFeedback(`${featurePath}:4 · After`, "");
+      await click(old);
+      await waitFeedback(`${featurePath}:4 · Before`, "Before only");
+      await click('.diff-review-feedback [type="button"]');
+      await until(() => !document.querySelector(".diff-review-feedback"));
     });
 
     await check("sources have independent file choices, layout, and navigator state", async () => {

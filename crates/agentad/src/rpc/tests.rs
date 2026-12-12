@@ -9,6 +9,7 @@ mod always_on;
 mod chief_review;
 #[cfg(unix)]
 mod codex_accounts;
+mod conversation_skills;
 mod handoff;
 mod delegation;
 mod delivery;

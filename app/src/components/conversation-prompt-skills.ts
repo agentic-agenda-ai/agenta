@@ -3,6 +3,7 @@ import type { Node } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
 import { skillMentionRanges } from "../lib/skillMentions";
+import { t } from "../lib/i18n";
 
 type SkillTokens = {
   names: ReadonlySet<string>;
@@ -22,8 +23,11 @@ function decorate(doc: Node, names: ReadonlySet<string>) {
     if (!node.text || node.marks.some((mark) => mark.type.spec.code)) return;
     text += "\n".repeat(pos - text.length) + node.text;
   });
-  const decorations = skillMentionRanges(text, names).map(({ from, to }) =>
-    Decoration.inline(from, to, { class: "conversation-skill-token" }));
+  const decorations = skillMentionRanges(text, names).map(({ from, to, name }) =>
+    Decoration.inline(from, to, {
+      class: "conversation-skill-token", "data-skill-name": name,
+      title: t("查看技能 {0}", name), role: "button", tabindex: "0", "aria-haspopup": "dialog",
+    }));
   return DecorationSet.create(doc, decorations);
 }
 
