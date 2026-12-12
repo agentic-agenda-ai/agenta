@@ -902,7 +902,18 @@ async fn scratch_promotion_preserves_staged_and_unstaged_git_work() {
 async fn cleanup(state: AppState) {
     state.runtime_manager.stop_all().await;
     state.store.pool().close().await;
-    tokio::fs::remove_dir_all(state.home).await.unwrap();
+    // A closing SQLite worker can still create a WAL sidecar while the
+    // test directory is being enumerated. Retry teardown only, never the test.
+    for delay in [10, 30, 90] {
+        match tokio::fs::remove_dir_all(&state.home).await {
+            Ok(()) => return,
+            Err(_) if state.home.is_dir() => {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            Err(error) => panic!("could not clean up {:?}: {error}", state.home),
+        }
+    }
+    tokio::fs::remove_dir_all(&state.home).await.unwrap();
 }
 
 #[tokio::test]
