@@ -6,6 +6,7 @@ import {
   configuredEffort,
   formatModelTitle,
   loadFavoriteModels,
+  matchesModel,
   normalizeEffort,
   pickEffortForModel,
   RUNTIME_ORDER,
@@ -15,7 +16,8 @@ import {
   type FavoriteModelRef,
   type UnifiedModelChoice,
 } from "../lib/model-favorites";
-import type { Agent, RuntimeInfo, RuntimeKind } from "../protocol";
+import { RefreshCodexButton } from "./ModelControls";
+import type { Agent, CodexAccount, RuntimeInfo, RuntimeKind } from "../protocol";
 import { cn } from "../lib/cn";
 import { reasoningName } from "./useCodexComposer";
 import { RuntimeIcon } from "./RuntimeIcon";
@@ -36,6 +38,8 @@ export function ComposerModelPicker({
   anchor,
   models,
   runtimes,
+  accountId,
+  accountName,
   activeRuntime,
   activeModelId,
   activeEffort,
@@ -66,6 +70,8 @@ export function ComposerModelPicker({
   anchor: HTMLElement | null;
   models: UnifiedModelChoice[];
   runtimes: RuntimeInfo[];
+  accountId?: string | null;
+  accountName?: string;
   activeRuntime?: RuntimeKind;
   activeModelId?: string;
   activeEffort?: string;
@@ -135,12 +141,8 @@ export function ComposerModelPicker({
   const effectiveEffort = normalizeEffort(optimisticTarget ? optimisticTarget.effort : activeEffort);
   const effectiveFast = optimisticTarget?.fast ?? codexFast;
 
-  const [favorites, setFavorites] = useState<FavoriteModelRef[]>(() => loadFavoriteModels(models));
-  const [railTab, setRailTab] = useState<RailTab>(() => {
-    const activeKey = effectiveRuntime && effectiveModelId ? modelKey(effectiveRuntime, effectiveModelId) : undefined;
-    const isFav = activeKey && favorites.some((fav) => modelKey(fav.runtime, fav.modelId) === activeKey);
-    return isFav ? "favorites" : effectiveRuntime ?? "favorites";
-  });
+  const [favorites, setFavorites] = useState<FavoriteModelRef[]>(() => loadFavoriteModels(models, undefined, accountId));
+  const [railTab, setRailTab] = useState<RailTab>(effectiveRuntime ?? "favorites");
   const [search, setSearch] = useState("");
   const [highlightedIndex, setHighlightedIndex] = useState(0);
 
@@ -161,8 +163,7 @@ export function ComposerModelPicker({
   const visibleModels = useMemo(() => {
     if (query) {
       return models.filter((entry) =>
-        [entry.name, entry.rawName, entry.id, entry.provider, entry.runtimeName, runtimeLabel[entry.runtime]]
-          .some((part) => part?.toLowerCase().includes(query)),
+        matchesModel(query, entry.name, entry.rawName, entry.id, entry.provider, entry.runtimeName, runtimeLabel[entry.runtime]),
       );
     }
     if (railTab === "favorites") {
@@ -193,7 +194,7 @@ export function ComposerModelPicker({
     setHighlightedIndex(index);
     if (modelList.current) modelList.current.scrollTop = 0;
     revealModel(index);
-  }, [railTab, query]);
+  }, [railTab, query, visibleModels.length]);
 
   function revealModel(index: number) {
     const list = modelList.current;
@@ -290,7 +291,7 @@ export function ComposerModelPicker({
   function handleToggleFavorite(ref: FavoriteModelRef) {
     setFavorites((current) => {
       const next = toggleFavoriteModel(current, ref);
-      saveFavoriteModels(next);
+      saveFavoriteModels(next, undefined, accountId);
       return next;
     });
   }
@@ -476,8 +477,16 @@ export function ComposerModelPicker({
                 <XIcon className="size-3.5" aria-hidden="true" />
               </button>
             ) : null}
+            {runtimeByKind.has("codex") && (query || railTab === "codex" || railTab === "favorites") ? (
+              <RefreshCodexButton accountId={accountId} disabled={!connected} />
+            ) : null}
           </div>
-
+          {railTab === "codex" && (accountName || runtimeByKind.get("codex")?.modelSource === "cache") ? (
+            <div className="picker-catalog-note">
+              {accountName ?? t("默认账号")}
+              {runtimeByKind.get("codex")?.modelSource === "cache" ? ` · ${t("本地缓存")}` : ""}
+            </div>
+          ) : null}
           <div ref={modelList} className="picker-model-list" role="listbox" aria-label={t("模型列表")}>
             {visibleModels.length === 0 ? (
               <div className="picker-model-empty">
@@ -696,7 +705,9 @@ export function ComposerModelPicker({
 export function ComposerAgentPicker({
   anchor,
   agents,
-  models,
+  accounts,
+  activeAccountId,
+  runtimes,
   activeAgentId,
   disabled = false,
   disabledReason,
@@ -705,7 +716,9 @@ export function ComposerAgentPicker({
 }: {
   anchor: HTMLElement | null;
   agents: Agent[];
-  models?: UnifiedModelChoice[];
+  accounts?: CodexAccount[];
+  activeAccountId?: string | null;
+  runtimes?: RuntimeInfo[];
   activeAgentId?: string;
   disabled?: boolean;
   disabledReason?: string;
@@ -741,11 +754,12 @@ export function ComposerAgentPicker({
       <div className="composer-agent-picker__list" role="listbox" aria-label={t("承担 Agent")}>
         {agents.map((agent) => {
           const active = agent.id === activeAgentId;
-          const catalogEntry = models?.find(
-            (entry) => entry.runtime === agent.runtime && entry.id === agent.model,
-          );
-          const modelTitle =
-            catalogEntry?.name ?? formatModelTitle(agent.runtime, agent.model, agent.model).title;
+          const accountId = active ? activeAccountId : agent.codexAccountId;
+          const account = accounts?.find((entry) => entry.id === accountId);
+          const runtime = agent.runtime === "codex" && accountId
+            ? account?.runtime : runtimes?.find((entry) => entry.kind === agent.runtime);
+          const catalogEntry = runtime?.models.find((model) => model.id === agent.model);
+          const modelTitle = formatModelTitle(agent.runtime, agent.model, catalogEntry?.name ?? agent.model).title;
           const preferred = configuredEffort(agent);
           const effort = catalogEntry ? pickEffortForModel(catalogEntry, preferred) : preferred;
           return (
@@ -769,7 +783,7 @@ export function ComposerAgentPicker({
                 <span className="composer-agent-picker__meta">
                   <RuntimeIcon runtime={agent.runtime} size={12} />
                   <span>
-                    {runtimeLabel[agent.runtime]} · {modelTitle}
+                    {account?.name ?? runtimeLabel[agent.runtime]} · {modelTitle}
                     {effort ? ` · ${reasoningName(effort)}` : ""}
                   </span>
                 </span>

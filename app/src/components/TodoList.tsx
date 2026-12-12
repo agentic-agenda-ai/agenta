@@ -1,19 +1,58 @@
-import { t } from "../lib/i18n";
-import type { KeyboardEvent, ReactNode } from "react";
-import type { Bootstrap, Todo } from "../protocol";
 import {
-  clockTime,
-  dueLabel,
-  dateTime,
-  priorityLabel,
-  sourceClass,
-  sourceLabel,
-  todoStatusLabel,
+  AlarmClock, Archive, CalendarCheck, CalendarClock, CalendarDays, CalendarX2, Circle,
+  CircleAlert, CircleCheck, CircleDashed, CirclePause, CirclePlay, ClipboardCheck,
+  Clock3, Flag, Link2, MailOpen, MessageCircleQuestion, OctagonPause,
+  ShieldCheck, type LucideIcon,
+} from "lucide-react";
+import { useMemo, type KeyboardEvent, type ReactNode } from "react";
+import { t } from "../lib/i18n";
+import type { Bootstrap, Todo, TodoStatus } from "../protocol";
+import {
+  clockTime, dueLabel, dateTime, priorityLabel, relativeTime, sourceClass, sourceLabel, todoStatusLabel,
 } from "../lib/format";
 import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { todoAttention, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
+import { todoRowContext } from "../lib/todoPresentation";
 import type { TodayBucket, TodayEntry } from "../lib/todoAgenda";
 import { Avatar, EmptyState } from "./ui";
+import "./todo-list.css";
+
+const statusIcons: Record<TodoStatus, LucideIcon> = {
+  unscheduled: CircleDashed, ready: Circle, in_progress: CirclePlay, needs_me: CircleAlert,
+  blocked: OctagonPause, done: CircleCheck, archived: Archive,
+};
+
+const groupIcons: Record<string, LucideIcon> = {
+  ...statusIcons,
+  approval: ShieldCheck, review: ClipboardCheck, attention: CircleAlert,
+  today: CalendarDays, overdue: AlarmClock, planned: CalendarCheck,
+  missed_start: CalendarX2, followup: CalendarClock, upcoming: CalendarDays,
+};
+
+export function TodoStageIcon({ status }: { status: TodoStatus }) {
+  const Icon = statusIcons[status];
+  return <Icon className="todo-stage-icon" data-stage={status} size={14} aria-hidden="true" />;
+}
+
+export function TodoGroupTitle({ id, label, count }: { id: string; label: string; count: number }) {
+  const Icon = groupIcons[id];
+  return (
+    <div className="list-group-title todo-group-title" data-stage={id} role="heading" aria-level={2}>
+      {Icon ? <Icon size={14} aria-hidden="true" /> : null}
+      {label}<span className="todo-group-count"> · {count}</span>
+    </div>
+  );
+}
+
+export function TodoStepIcon({ step }: { step: TodoNextStep }) {
+  if (step.kind === "running") return <span className="running-spinner" aria-hidden="true" />;
+  const Icon = step.kind === "attention" && step.actionId ? MessageCircleQuestion
+    : step.kind === "prerequisite" ? Link2
+    : step.kind === "unread" ? MailOpen
+    : step.kind === "continue" ? CirclePause
+    : groupIcons[step.kind];
+  return <Icon size={14} aria-hidden="true" />;
+}
 
 const todayTitles: Record<TodayBucket, string> = {
   overdue: "已逾期",
@@ -24,18 +63,20 @@ const todayTitles: Record<TodayBucket, string> = {
 };
 
 export function navigateRows(event: KeyboardEvent<HTMLDivElement>) {
-  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const row = (event.target as HTMLElement).closest<HTMLButtonElement>("button.todo-row");
   if (!row) return;
   const lane = row.closest(".agenda-board-lane");
   const rows = Array.from((lane ?? event.currentTarget).querySelectorAll<HTMLButtonElement>("button.todo-row"));
   const index = rows.indexOf(row);
   if (index === -1) return;
-  let target: HTMLButtonElement | undefined;
+  let target: HTMLElement | undefined;
   switch (event.key) {
     case "Home": target = rows[0]; break;
     case "End": target = rows.at(-1); break;
-    case "ArrowUp": target = rows[index - 1]; break;
+    case "ArrowUp":
+      target = rows[index - 1] ?? row.closest(".list-pane")?.querySelector<HTMLElement>(".agenda-list-search input") ?? undefined;
+      break;
     case "ArrowDown": target = rows[index + 1]; break;
     case "ArrowLeft":
     case "ArrowRight": {
@@ -54,7 +95,7 @@ export function navigateRows(event: KeyboardEvent<HTMLDivElement>) {
   }
 }
 
-export function TodoTagChips({ tags, limit }: { tags: string[]; limit: number }) {
+function TodoTagChips({ tags, limit }: { tags: string[]; limit: number }) {
   const hidden = tags.slice(limit);
   return <>
     {tags.slice(0, limit).map((tag) => <span className="chip" key={tag} title={tag}>{tag}</span>)}
@@ -62,6 +103,116 @@ export function TodoTagChips({ tags, limit }: { tags: string[]; limit: number })
       +{hidden.length}
     </span> : null}
   </>;
+}
+
+export function TodoRow({
+  todo, step, context, selected, onSelect, entry, upcoming, needsMe, layout = "list",
+}: {
+  todo: Todo;
+  step?: TodoNextStep;
+  context: ReturnType<typeof todoRowContext>;
+  selected: boolean;
+  onSelect: (todo: Todo) => void;
+  entry?: TodayEntry;
+  upcoming?: boolean;
+  needsMe?: boolean;
+  layout?: "list" | "board" | "quadrant";
+}) {
+  const title = summarizeTodoTitle(todo.title);
+  const { info, name, color, group, requestedAt } = context(todo, step);
+  const time = entry ? new Date(entry.at).toISOString() : undefined;
+  const upcomingLabel = entry?.bucket === "planned" ? "计划开始"
+    : entry?.bucket === "followup" ? "下次跟进" : "截止";
+  const decision = todoAttention(step);
+  const closed = todo.status === "done" || todo.status === "archived";
+  const progress = !closed && todo.progressReport;
+  const showStage = entry || layout === "quadrant" || needsMe;
+  const priority = todo.priority === "high" || todo.priority === "urgent";
+  const showStep = step && info && !(step.kind === "followup" && entry?.bucket === "followup" && Date.parse(step.at) === entry.at);
+  const showHint = decision || step?.kind === "prerequisite";
+  const hint = showHint && info?.hint?.trim();
+  const grouped = needsMe && (decision === "approval" || decision === "review");
+  const showLabel = !hint || !(grouped || step?.kind === "prerequisite" ||
+    (step?.kind === "attention" && !step.actionId));
+  const stepClass = decision ? "need-line" : step?.kind === "running" ? "todo-running-line"
+    : step?.kind === "unread" ? "todo-unread-line" : "todo-next-line";
+  const due = todo.dueAt && dateTime(todo.dueAt);
+  const overdue = !closed && todo.dueAt && Date.parse(todo.dueAt) < Date.now();
+
+  return (
+    <button
+      type="button"
+      data-todo-id={todo.id}
+      className={`todo-row todo-item${selected ? " selected" : ""}${step?.kind === "running" ? " is-running" : ""}${step?.kind === "unread" ? " is-unread" : ""}`}
+      aria-current={selected || undefined}
+      onClick={(event) => {
+        event.currentTarget.focus({ preventScroll: true });
+        onSelect(todo);
+      }}
+    >
+      <span className="todo-item-heading">
+        <span className="todo-title" title={title}>{title}</span>
+        {priority ? (
+          <span className="todo-item-priority" data-priority={todo.priority}>
+            <Flag size={12} aria-hidden="true" />{t(priorityLabel[todo.priority])}
+          </span>
+        ) : null}
+      </span>
+      {showStep ? (
+        <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
+          title={[info.label, info.hint].filter(Boolean).join(" · ")}>
+          <TodoStepIcon step={step} />
+          {showLabel ? <span className="todo-item-label">{info.label}</span> : null}
+          {hint ? <span className="todo-item-hint">{showLabel ? "· " : ""}{hint}</span> : null}
+          {needsMe && requestedAt ? <time dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time> : null}
+        </span>
+      ) : null}
+      <span className="todo-meta">
+        {showStage ? (
+          <span className="todo-item-stage"><TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}</span>
+        ) : null}
+        {name ? (
+          <span className="todo-item-owner" title={[group?.name, name].filter(Boolean).join(" · ")}>
+            <span aria-hidden="true"><Avatar name={name} color={color} /></span>
+            <span>{name}</span>
+          </span>
+        ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
+        {todo.source && todo.source.kind !== "manual" ? (
+          <span className={`source-chip ${sourceClass(todo.source)}`} title={sourceLabel(todo.source)}>
+            {sourceLabel(todo.source).split(" · ")[0]}
+          </span>
+        ) : null}
+        <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
+        {upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
+          : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
+          : time && entry?.bucket !== "overdue" ? (
+            <span>{entry?.bucket === "followup" && entry.at <= Date.now() ? t("已到期") + " " : ""}{clockTime(time)}</span>
+          )
+          : todo.dueAt && due ? (
+            <time dateTime={todo.dueAt} className="todo-item-due" data-overdue={!!overdue} title={due}>
+              <Clock3 size={12} aria-hidden="true" />
+              {overdue && entry?.bucket !== "overdue" ? t("已逾期") + " " : ""}{dueLabel(todo.dueAt)}
+            </time>
+          ) : null}
+        {upcoming && entry && todo.dueAt && Date.parse(todo.dueAt) > entry.at
+          ? <span>{t("截止")} {due}</span> : null}
+        {!closed && todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
+          ? <time dateTime={todo.plannedStartAt} className={entry?.missedStart ? "chip orange" : undefined} title={dateTime(todo.plannedStartAt)}>
+              {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
+            </time>
+          : null}
+      </span>
+      {progress ? (
+        <span className="todo-next-line todo-progress-line" title={progress.summary}>
+          {t("最近进展 {0}% · {1}", String(progress.percent), progress.summary)}
+        </span>
+      ) : !closed && todo.progress > 0 && todo.progress < 100 ? (
+        <span className="progress" role="progressbar" aria-label={t("最近进展")} aria-valuenow={todo.progress}>
+          <i style={{ width: `${todo.progress}%` }} />
+        </span>
+      ) : null}
+    </button>
+  );
 }
 
 export function TodoList({
@@ -87,6 +238,7 @@ export function TodoList({
   selectedTodoId: string | null;
   onSelect: (todo: Todo) => void;
 }) {
+  const context = useMemo(() => todoRowContext(bootstrap), [bootstrap]);
   const attentionKinds = ["approval", "review", "attention"] as const;
   let groups: { id: string; label: string; items: Todo[] }[];
   if (upcomingView) {
@@ -112,100 +264,19 @@ export function TodoList({
   groups = groups.filter((group) => group.items.length > 0);
 
   if (groups.length === 0) {
-    return <div className="list-scroll">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>;
+    return <div className="list-scroll todo-list-empty">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>;
   }
 
   return (
     <div className="list-scroll todo-rows" onKeyDown={navigateRows}>
       {groups.map((group) => (
-        <div key={group.id}>
-          <div className="list-group-title">{group.label} · {group.items.length}</div>
-          {group.items.map((todo) => {
-            const title = summarizeTodoTitle(todo.title);
-            const step = nextSteps.get(todo.id);
-            const entry = agendaBuckets?.get(todo.id);
-            const time = entry ? new Date(entry.at).toISOString() : undefined;
-            const upcomingLabel = entry?.bucket === "planned" ? "计划开始"
-              : entry?.bucket === "followup" ? "下次跟进" : "截止";
-            const decision = todoAttention(step);
-            const nextLine = step?.kind === "approval" || step?.kind === "review"
-              ? needsMeView ? step.title : t("{0} · {1}", t(todoStepLabel[step.kind]), step.title)
-              : step?.kind === "attention" ? step.reason ?? t(todoStepLabel.attention)
-              : step?.kind === "followup" && entry?.bucket !== "followup" ? t("下次跟进 · {0}", dateTime(step.at, step.timezone))
-              : step?.kind === "running" ? t(step.label ?? todoStepLabel.running)
-              : step?.kind === "unread" ? t(todoStepLabel.unread)
-              : step?.kind === "continue" ? t(todoStepLabel.continue)
-              : undefined;
-            const groupInfo = bootstrap.groups.find((entry) => entry.id === todo.groupId);
-            const lead = bootstrap.agents.find((agent) => agent.id === groupInfo?.leadAgentId);
-            const assignee = bootstrap.agents.find(
-              (agent) => agent.id === todo.assigneeAgentId,
-            );
-            const running = step?.kind === "running";
-            const unread = step?.kind === "unread";
-            return (
-              <button
-                key={todo.id}
-                data-todo-id={todo.id}
-                type="button"
-                className={`todo-row${selectedTodoId === todo.id ? " selected" : ""}${running ? " is-running" : ""}${unread ? " is-unread" : ""}`}
-                aria-current={selectedTodoId === todo.id || undefined}
-                onClick={() => onSelect(todo)}
-              >
-                <span className="todo-title" title={title}>{title}</span>
-                <div className="todo-meta">
-                  <span
-                    className={`source-chip ${sourceClass(todo.source)}`}
-                    title={sourceLabel(todo.source)}
-                  >
-                    {sourceLabel(todo.source).split(" · ")[0]}
-                  </span>
-                  {groupInfo ? (
-                    <span className="chip dim">
-                      {groupInfo.name}
-                    </span>
-                  ) : null}
-                  {todo.priority === "high" || todo.priority === "urgent" ? (
-                    <span className="chip orange">{t(priorityLabel[todo.priority])}</span>
-                  ) : null}
-                  <TodoTagChips tags={todo.tags} limit={2} />
-                  {upcomingView && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
-                    : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
-                    : time && entry?.bucket !== "overdue" ? <span>{clockTime(time)}</span>
-                    : todo.dueAt ? <span title={dateTime(todo.dueAt)}>{dueLabel(todo.dueAt)}</span> : null}
-                  {upcomingView && entry && todo.dueAt && Date.parse(todo.dueAt) > entry.at
-                    ? <span>{t("截止")} {dateTime(todo.dueAt)}</span> : null}
-                  {todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
-                    ? <span className={entry?.missedStart ? "chip orange" : undefined} title={dateTime(todo.plannedStartAt)}>
-                        {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
-                      </span>
-                    : null}
-                  <span className="avatar-stack" style={{ marginLeft: "auto" }}>
-                    {lead ? <Avatar name={lead.name} color={lead.color} /> : null}
-                    {assignee && assignee.id !== lead?.id ? (
-                      <Avatar name={assignee.name} color={assignee.color} />
-                    ) : null}
-                  </span>
-                </div>
-                {nextLine ? (
-                  <span className={decision ? "need-line" : running ? "todo-running-line" : unread ? "todo-unread-line" : "todo-next-line"}>
-                    {running ? <span className="running-spinner" aria-hidden="true" /> : null}
-                    {nextLine}
-                  </span>
-                ) : null}
-                {todo.progressReport ? (
-                  <span className="todo-next-line todo-progress-line" title={todo.progressReport.summary}>
-                    {t("最近进展 {0}% · {1}", String(todo.progressReport.percent), todo.progressReport.summary)}
-                  </span>
-                ) : null}
-                {!todo.progressReport && todo.progress > 0 && todo.progress < 100 ? (
-                  <div className="progress">
-                    <i style={{ width: `${todo.progress}%` }} />
-                  </div>
-                ) : null}
-              </button>
-            );
-          })}
+        <div key={group.id} role="group" aria-label={group.label}>
+          <TodoGroupTitle id={group.id} label={group.label} count={group.items.length} />
+          {group.items.map((todo) => (
+            <TodoRow key={todo.id} todo={todo} step={nextSteps.get(todo.id)} context={context}
+              selected={selectedTodoId === todo.id} onSelect={onSelect}
+              entry={agendaBuckets?.get(todo.id)} upcoming={upcomingView} needsMe={needsMeView} />
+          ))}
         </div>
       ))}
     </div>

@@ -1,12 +1,13 @@
 import { t } from "../lib/i18n";
 import { useEffect, useMemo, useState } from "react";
-import type { Effort, RuntimeInfo, RuntimeKind } from "../protocol";
-import { formatEffortLabel, runtimeLabel } from "../lib/format";
+import type { RuntimeInfo, RuntimeKind } from "../protocol";
+import { effortBucket, formatEffortLabel, runtimeLabel } from "../lib/format";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { AgentaWordmark } from "./Brand";
 
-const effortOptions: Effort[] = ["low", "medium", "high"];
+import { ModelSelect } from "./ModelControls";
+import { pickEffortForModel } from "../lib/model-favorites";
 
 export function Onboarding() {
   const { bootstrap, rpc, refresh } = useApp();
@@ -17,7 +18,7 @@ export function Onboarding() {
   );
   const [kind, setKind] = useState<RuntimeKind>("codex");
   const [model, setModel] = useState("");
-  const [effort, setEffort] = useState<Effort>("medium");
+  const [effort, setEffort] = useState("medium");
   const [workingDir, setWorkingDir] = useState("");
   const [agentName, setAgentName] = useState(t("助手"));
   const [submitting, setSubmitting] = useState(false);
@@ -36,10 +37,13 @@ export function Onboarding() {
     if (!selected) return;
     const preferred =
       selected.models.find((entry) => entry.isDefault) ?? selected.models[0];
-    setModel(preferred?.id ?? "");
+    setModel((previous) => selected.models.some((m) => m.id === previous) ? previous : preferred?.id ?? "");
   }, [selected]);
 
-  const canSubmit = Boolean(selected?.available && selected?.adapterReady && model);
+  const selectedModel = selected?.models.find((m) => m.id === model);
+  const effortOptions = selectedModel?.efforts.length ? selectedModel.efforts : ["low", "medium", "high"];
+  const activeEffort = pickEffortForModel(selectedModel, effort) ?? (effortOptions.includes(effort) ? effort : "medium");
+  const canSubmit = Boolean(selected?.available && selected?.adapterReady && model.trim());
 
   async function submit() {
     if (!canSubmit || submitting) return;
@@ -48,8 +52,9 @@ export function Onboarding() {
     try {
       await rpc("app.completeOnboarding", {
         runtime: kind,
-        model,
-        effort,
+        model: model.trim(),
+        effort: effortBucket(activeEffort),
+        reasoningEffort: activeEffort,
         workingDir: workingDir.trim() || null,
         agentName: agentName.trim() || t("助手"),
       });
@@ -108,28 +113,14 @@ export function Onboarding() {
           <div className="form-row-2">
             <div>
               <div className="field-label" id="onboarding-model-label">{t("模型")}</div>
-              {selected && selected.models.length > 0 ? (
-                <ChoiceSelect
-                  aria-labelledby="onboarding-model-label"
-                  value={model}
-                  options={selected.models.map((entry) => ({ value: entry.id, label: entry.name }))}
-                  onChange={setModel}
-                />
-              ) : (
-                <input
-                  aria-labelledby="onboarding-model-label"
-                  className="text-input"
-                  value={model}
-                  onChange={(event) => setModel(event.target.value)}
-                  placeholder={t("模型 ID")}
-                />
-              )}
+              <ModelSelect labelId="onboarding-model-label" runtime={selected} value={model}
+                onChange={setModel} disabled={submitting} />
             </div>
             <div>
               <div className="field-label" id="onboarding-effort-label">{t("思考强度")}</div>
               <ChoiceSelect
                 aria-labelledby="onboarding-effort-label"
-                value={effort}
+                value={activeEffort}
                 options={effortOptions.map((value) => ({ value, label: formatEffortLabel(value) }))}
                 onChange={setEffort}
               />

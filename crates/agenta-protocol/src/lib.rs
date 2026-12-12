@@ -150,6 +150,9 @@ impl Default for RuntimeCapabilities {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct RuntimeInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub model_source: Option<ModelCatalogSource>,
     pub kind: RuntimeKind,
     pub name: String,
     pub available: bool,
@@ -160,6 +163,43 @@ pub struct RuntimeInfo {
     pub detail: String,
     pub models: Vec<ModelInfo>,
     pub capabilities: RuntimeCapabilities,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum ModelCatalogSource {
+    Live,
+    Cache,
+    Unavailable,
+}
+
+/// A reference to a signed-in CLI profile. Never serialize credentials.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CodexAccount {
+    pub id: Id,
+    pub name: String,
+    pub home: String,
+    pub runtime: RuntimeInfo,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AddCodexAccountParams {
+    pub name: String,
+    pub home: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CodexAccountParams {
+    #[ts(optional = nullable)]
+    pub account_id: Option<Id>,
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +422,9 @@ pub struct Agent {
     pub description: String,
     pub avatar: String,
     pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub codex_account_id: Option<Id>,
     pub runtime: RuntimeKind,
     pub model: String,
     pub effort: Effort,
@@ -936,6 +979,9 @@ pub struct Session {
     /// override lives in the store, not here.
     #[serde(default)]
     pub default_approval_reviewer: ApprovalReviewer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub codex_account_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1829,6 +1875,9 @@ pub struct Machine {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct Bootstrap {
+    #[serde(default)]
+    #[ts(as = "Option<Vec<CodexAccount>>", optional)]
+    pub codex_accounts: Vec<CodexAccount>,
     pub settings: AppSettings,
     pub agents: Vec<Agent>,
     pub groups: Vec<Group>,
@@ -2038,6 +2087,9 @@ pub struct SpaceWorkerConnectionParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct CompleteOnboardingParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
     pub runtime: RuntimeKind,
     pub model: String,
     pub effort: Effort,
@@ -2383,6 +2435,9 @@ pub struct CreateAgentParams {
     pub name: String,
     pub title: Option<String>,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub codex_account_id: Option<Id>,
     pub runtime: RuntimeKind,
     pub model: String,
     pub effort: Option<Effort>,
@@ -2412,6 +2467,9 @@ pub struct UpdateAgentParams {
     pub name: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub codex_account_id: Option<Id>,
     pub runtime: Option<RuntimeKind>,
     pub model: Option<String>,
     pub effort: Option<Effort>,

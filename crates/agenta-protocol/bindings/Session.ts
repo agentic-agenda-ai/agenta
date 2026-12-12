@@ -18,4 +18,4 @@ nativeSessionId: string | null, turnId: string | null, pendingApproval: Approval
  * Copied from the Agent when the session starts. A later per-session
  * override lives in the store, not here.
  */
-defaultApprovalReviewer: ApprovalReviewer, };
+defaultApprovalReviewer: ApprovalReviewer, codexAccountId?: string | null, };

@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, mpsc};
 fn runtime_catalog() -> Vec<RuntimeInfo> {
     vec![
         RuntimeInfo {
+            model_source: None,
             kind: RuntimeKind::Codex,
             name: "Codex".into(),
             available: true,
@@ -43,6 +44,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             capabilities: RuntimeCapabilities::default(),
         },
         RuntimeInfo {
+            model_source: None,
             kind: RuntimeKind::Antigravity,
             name: "Antigravity".into(),
             available: true,
@@ -74,6 +76,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             capabilities: RuntimeCapabilities::default(),
         },
         RuntimeInfo {
+            model_source: None,
             kind: RuntimeKind::Fake,
             name: "Fake Agent".into(),
             available: true,
@@ -182,6 +185,7 @@ async fn cross_runtime_handoff_preserves_history_worktree_and_todo() {
         updated_at: now,
         last_event_at: None,
         sidebar: None,
+        codex_account_id: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
@@ -300,6 +304,7 @@ async fn switching_agent_mid_conversation_updates_membership_and_passes_scope_ch
         updated_at: now,
         last_event_at: None,
         sidebar: None,
+        codex_account_id: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
@@ -375,6 +380,7 @@ async fn same_runtime_codex_switch_keeps_native_id_and_resets_fast_for_non_fast_
         updated_at: now,
         last_event_at: None,
         sidebar: None,
+        codex_account_id: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
@@ -449,6 +455,7 @@ async fn stopped_acp_switch_updates_model_effort_and_strips_stale_effort_options
         updated_at: now,
         last_event_at: None,
         sidebar: None,
+        codex_account_id: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
@@ -525,6 +532,7 @@ async fn busy_session_rejects_runtime_or_agent_switch() {
             updated_at: now,
             last_event_at: None,
             sidebar: None,
+            codex_account_id: None,
             default_approval_reviewer: Default::default(),
         };
         state.store.save_session(&session).await.unwrap();
@@ -622,6 +630,7 @@ async fn configure_target_preserves_agent_reasoning_effort_when_switching_agents
         updated_at: now,
         last_event_at: None,
         sidebar: None,
+        codex_account_id: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();

@@ -469,7 +469,7 @@ pub async fn prepare_codex_home(
     tokio::fs::create_dir_all(&target_skills).await?;
 
     for name in ["auth.json", "config.toml", "opencodex-catalog.json"] {
-        link_or_copy(&source_home.join(name), &target_home.join(name)).await?;
+        link_codex_file(&source_home.join(name), &target_home.join(name)).await?;
     }
     // Old per-Agent rollouts remain reachable by native thread ID. Each
     // app-server keeps its own SQLite cache and other writable metadata.
@@ -544,22 +544,21 @@ async fn remove_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn link_or_copy(source: &Path, target: &Path) -> Result<()> {
-    if !source.exists() || target.exists() {
+async fn link_codex_file(source: &Path, target: &Path) -> Result<()> {
+    if !source.exists() {
         return Ok(());
     }
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    #[cfg(unix)]
-    {
-        if std::os::unix::fs::symlink(source, target).is_ok() {
+    // Never fall back to copying credentials into an Agenta session.
+    if target.symlink_metadata().is_ok() {
+        if target.is_symlink() && target.canonicalize()? == source.canonicalize()? {
             return Ok(());
         }
+        anyhow::bail!("Codex 会话配置与账号目录不一致，请检查 {}", target.display());
     }
-    tokio::fs::copy(source, target)
-        .await
-        .with_context(|| format!("copy {} -> {}", source.display(), target.display()))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(source, target)?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(source, target)?;
     Ok(())
 }
 
@@ -970,6 +969,7 @@ mod tests {
             tokio::fs::write(skill.join("SKILL.md"), "---\nname: test\n---").await?;
         }
         tokio::fs::create_dir_all(rollouts.join("sessions")).await?;
+        tokio::fs::write(native.join("auth.json"), "fixture").await?;
         tokio::fs::write(rollouts.join("sessions/existing.jsonl"), "legacy").await?;
 
         let roots = [native.join("skills"), shared];
@@ -979,6 +979,8 @@ mod tests {
             prepare_codex_home(&native, &first, &rollouts, &roots, Some(&alpha)),
             prepare_codex_home(&native, &second, &rollouts, &roots, Some(&beta)),
         )?;
+        assert!(first.join("auth.json").is_symlink());
+        assert_eq!(second.join("auth.json").canonicalize()?, native.join("auth.json").canonicalize()?);
         assert!(first.join("skills/alpha/SKILL.md").is_file());
         assert!(second.join("skills/beta/SKILL.md").is_file());
         assert!(!first.join("skills/beta").exists());
@@ -1160,6 +1162,7 @@ mod tests {
             updated_at: now,
             last_event_at: None,
             sidebar: None,
+            codex_account_id: None,
             default_approval_reviewer: Default::default(),
         };
 
@@ -1319,6 +1322,7 @@ mod tests {
             updated_at: now,
             last_event_at: None,
             sidebar: None,
+            codex_account_id: None,
             default_approval_reviewer: Default::default(),
         };
 
@@ -1502,6 +1506,7 @@ mod tests {
             updated_at: now,
             last_event_at: None,
             sidebar: None,
+            codex_account_id: None,
             default_approval_reviewer: Default::default(),
         };
 

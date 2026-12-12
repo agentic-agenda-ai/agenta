@@ -84,16 +84,30 @@ pub async fn remember(
     source_session_id: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Memory> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let memory = remember_on(&mut tx, scope, scope_id, content, source_session_id, now).await?;
+    tx.commit().await?;
+    Ok(memory)
+}
+
+/// Also used inside delegation acceptance so a failed handoff leaves the child open.
+pub(crate) async fn remember_on(
+    conn: &mut SqliteConnection,
+    scope: MemoryScope,
+    scope_id: &str,
+    content: &str,
+    source_session_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Memory> {
     let content = clamp(content);
     ensure!(!content.is_empty(), "记忆内容不能为空");
-    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
     let existing: Option<String> = sqlx::query_scalar(
         "SELECT id FROM memories WHERE scope=? AND scope_id=? AND content=?",
     )
     .bind(scope.as_str())
     .bind(scope_id)
     .bind(&content)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
     let id = match existing {
         Some(id) => {
@@ -103,7 +117,7 @@ pub async fn remember(
             .bind(now.timestamp_millis())
             .bind(source_session_id)
             .bind(&id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             id
         }
@@ -120,7 +134,7 @@ pub async fn remember(
             .bind(source_session_id)
             .bind(now.timestamp_millis())
             .bind(now.timestamp_millis())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             sqlx::query(
                 "DELETE FROM memories WHERE scope=? AND scope_id=? AND id NOT IN (
@@ -132,17 +146,16 @@ pub async fn remember(
             .bind(scope.as_str())
             .bind(scope_id)
             .bind(MAX_PER_SCOPE)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             id
         }
     };
-    let memory = list_on(&mut tx, scope, scope_id, MAX_PER_SCOPE)
+    let memory = list_on(conn, scope, scope_id, MAX_PER_SCOPE)
         .await?
         .into_iter()
         .find(|memory| memory.id == id)
-        .expect("memory was just written");
-    tx.commit().await?;
+        .ok_or_else(|| anyhow::anyhow!("未找到刚写入的记忆"))?;
     Ok(memory)
 }
 

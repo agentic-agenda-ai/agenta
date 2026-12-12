@@ -388,21 +388,25 @@ async fn todo_on(conn: &mut SqliteConnection, id: &str) -> Result<Todo> {
     Store::get_todo_on(conn, id).await?.context("Todo 已删除")
 }
 
-async fn next_pending_reason_on(
-    conn: &mut SqliteConnection,
+/// A review still running in the background has not been handed to the user.
+pub async fn next_pending_reason_on<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
     todo_id: &str,
 ) -> Result<Option<String>> {
-    let id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM pending_actions WHERE todo_id=? AND status='pending'
+    let row = sqlx::query(
+        "SELECT * FROM pending_actions WHERE todo_id=? AND status='pending'
+         AND COALESCE(json_extract(chief_review,'$.status'), '') NOT IN ('pending','running')
          ORDER BY created_at DESC, rowid DESC LIMIT 1",
     )
     .bind(todo_id)
-    .fetch_optional(&mut *conn)
+    .fetch_optional(executor)
     .await?;
-    match id {
-        Some(id) => Ok(get_on(conn, &id).await?.as_ref().map(pending_reason)),
-        None => Ok(None),
-    }
+    Ok(row
+        .as_ref()
+        .map(from_row)
+        .transpose()?
+        .as_ref()
+        .map(pending_reason))
 }
 
 async fn resolve_question_on(
@@ -435,7 +439,7 @@ async fn resolve_question_on(
     let mut todo = todo_on(conn, todo_id).await?;
     ensure!(todo.status.is_open(), "Todo 已完成或归档");
     let updated = if todo.needs_me_reason.as_deref() == Some(pending_reason(&action).as_str()) {
-        let reason = next_pending_reason_on(conn, todo_id).await?;
+        let reason = next_pending_reason_on(&mut *conn, todo_id).await?;
         service::apply_todo_update(
             &mut todo,
             UpdateTodoParams {
@@ -528,7 +532,7 @@ async fn resolve_todo_completion_on(
         let reason = format!("{APPROVAL_REASON}{}", action.title);
         let update = if todo.needs_me_reason.as_deref() == Some(reason.as_str()) {
             // The rejected card may have replaced another still-pending reason.
-            let reason = next_pending_reason_on(conn, todo_id).await?;
+            let reason = next_pending_reason_on(&mut *conn, todo_id).await?;
             Some(UpdateTodoParams {
                 id: todo_id.to_string(),
                 clear_needs_me: Some(reason.is_none()),
@@ -629,7 +633,7 @@ pub async fn expire_for_todo(store: &Store, todo_id: &str, reason: &str) -> Resu
     Ok(expired)
 }
 
-async fn expire_for_todo_on(
+pub(crate) async fn expire_for_todo_on(
     conn: &mut SqliteConnection,
     todo_id: &str,
     reason: &str,
@@ -818,7 +822,7 @@ pub async fn reject_by_chief(
         .context("Todo 已删除")?;
     let reason = format!("{APPROVAL_REASON}{}", action.title);
     let updated_todo = if todo.needs_me_reason.as_deref() == Some(reason.as_str()) {
-        let next_reason = next_pending_reason_on(&mut tx, todo_id).await?;
+        let next_reason = next_pending_reason_on(&mut *tx, todo_id).await?;
         service::apply_todo_update(
             &mut todo,
             UpdateTodoParams {

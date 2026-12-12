@@ -1,12 +1,13 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { t } from "../lib/i18n";
 import type { Quadrant, Todo, TodoStatus } from "../protocol";
-import { dateTime, dueLabel, priorityLabel, quadrantLabel, sourceClass, sourceLabel, todoStatusLabel } from "../lib/format";
-import { todoAttention, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
+import { quadrantLabel, todoStatusLabel } from "../lib/format";
+import type { TodoNextStep } from "../lib/todoLifecycle";
+import { todoRowContext } from "../lib/todoPresentation";
 import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
-import { navigateRows, TodoTagChips } from "./TodoList";
+import { navigateRows, TodoGroupTitle, TodoRow, TodoStageIcon } from "./TodoList";
 import { EmptyState } from "./ui";
 
 const quadrantOrder: Quadrant[] = [
@@ -24,6 +25,7 @@ function Card({
   todo,
   layout,
   nextStep,
+  context,
   closureBlock,
   selected,
   onSelect,
@@ -32,6 +34,7 @@ function Card({
   todo: Todo;
   layout: "quadrant" | "board";
   nextStep?: TodoNextStep;
+  context: ReturnType<typeof todoRowContext>;
   closureBlock?: string;
   selected: boolean;
   onSelect: (todo: Todo) => void;
@@ -39,11 +42,6 @@ function Card({
 }) {
   const [saving, setSaving] = useState(false);
   const title = summarizeTodoTitle(todo.title);
-  const decision = todoAttention(nextStep);
-  const nextLabel = nextStep?.kind === "followup"
-    ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
-    : nextStep?.kind === "running" ? t(nextStep.label ?? todoStepLabel.running)
-    : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
   const closeHint = layout === "board" && closureBlock ? t(closureBlock) : undefined;
 
   async function update(patch: BoardPatch) {
@@ -58,32 +56,14 @@ function Card({
 
   return (
     <div className="board-card">
-      <button className={`todo-row${selected ? " selected" : ""}${nextStep?.kind === "unread" ? " is-unread" : ""}`} type="button" data-todo-id={todo.id}
-        aria-current={selected || undefined} onClick={() => onSelect(todo)}>
-        <span className="todo-title" title={title}>{title}</span>
-        <div className="todo-meta">
-          <span className={`source-chip ${sourceClass(todo.source)}`}>
-            {sourceLabel(todo.source).split(" · ")[0]}
-          </span>
-          <span className={`chip ${todo.priority === "urgent" || todo.priority === "high" ? "orange" : "dim"}`}>
-            {t(priorityLabel[todo.priority])}
-          </span>
-          <TodoTagChips tags={todo.tags} limit={1} />
-          {todo.dueAt ? <span title={dateTime(todo.dueAt)}>{dueLabel(todo.dueAt)}</span> : null}
-        </div>
-        {nextLabel ? (
-          <span className={decision ? "need-line" : nextStep?.kind === "unread" ? "todo-unread-line" : "todo-next-line"}>
-            {nextLabel}
-          </span>
-        ) : null}
-      </button>
+      <TodoRow todo={todo} step={nextStep} context={context} layout={layout} selected={selected} onSelect={onSelect} />
       <div className="board-edit" title={closeHint}>
         {layout === "board" ? (
           <ChoiceSelect
             aria-label={t("{0}的阶段", title)}
             value={todo.status}
             options={boardStatuses.map((value) => ({
-              value, label: t(todoStatusLabel[value]),
+              value, label: t(todoStatusLabel[value]), icon: <TodoStageIcon status={value} />,
               disabled: Boolean(closureBlock && (value === "done" || value === "archived") && todo.status !== value),
             }))}
             disabled={saving}
@@ -120,7 +100,8 @@ export function TodoBoard({
   empty?: ReactNode;
   onSelect: (todo: Todo) => void;
 }) {
-  const { rpc } = useApp();
+  const { rpc, bootstrap } = useApp();
+  const context = useMemo(() => bootstrap && todoRowContext(bootstrap), [bootstrap]);
 
   async function update(todo: Todo, patch: BoardPatch) {
     try {
@@ -131,12 +112,13 @@ export function TodoBoard({
   }
 
   function card(todo: Todo) {
-    return <Card key={todo.id} todo={todo} layout={layout} nextStep={nextSteps.get(todo.id)} closureBlock={closureBlocks.get(todo.id)}
+    return context && <Card key={todo.id} todo={todo} layout={layout} context={context} nextStep={nextSteps.get(todo.id)}
+      closureBlock={closureBlocks.get(todo.id)}
       selected={selectedTodoId === todo.id} onSelect={onSelect} onUpdate={update} />;
   }
 
   if (todos.length === 0) {
-    return <div className="list-scroll">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>;
+    return <div className="list-scroll todo-list-empty">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>;
   }
 
   if (layout === "quadrant") {
@@ -146,9 +128,7 @@ export function TodoBoard({
           const items = todos.filter((todo) => todo.quadrant === quadrant);
           return (
             <div key={quadrant} className="agenda-quadrant">
-              <div className="list-group-title">
-                {t(quadrantLabel[quadrant])} · {items.length}
-              </div>
+              <TodoGroupTitle id={quadrant} label={t(quadrantLabel[quadrant])} count={items.length} />
               <div className="agenda-stage-cards">
                 {items.map(card)}
                 {items.length === 0 ? (
@@ -170,9 +150,7 @@ export function TodoBoard({
           if (items.length === 0) return null;
           return (
             <div key={status} className="agenda-board-lane">
-              <div className="list-group-title">
-                {t(todoStatusLabel[status])} · {items.length}
-              </div>
+              <TodoGroupTitle id={status} label={t(todoStatusLabel[status])} count={items.length} />
               <div className="agenda-stage-cards">
                 {items.map(card)}
               </div>

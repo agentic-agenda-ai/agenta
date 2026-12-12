@@ -577,9 +577,40 @@ async function run() {
 
     await click(".todo-row", "Review fixture");
     await shows(".todo-detail-nav [aria-pressed=true]", "概览");
+    await shows(".todo-detail-stage", "需要我");
+    await shows(".todo-detail-step", "待验收");
+    await shows(".todo-detail-owner", "Actual executor");
+    assert.equal(await page(() => document.querySelector(".todo-heading-actions .primary-button")), null);
     await shows(action, "Verify the checks");
     await shows(action, "完成标准已变更");
     await disabled(`${action} button`, "验收完成");
+    await shows(`${action} .approval-actions .primary-button`, "退回修改");
+    const reviewLayout = () => page(() => {
+      const evidence = document.querySelector("#todo-action-submission .todo-review-evidence");
+      const [first, second] = [...evidence.children].map((node) => node.getBoundingClientRect());
+      const overflow = [...document.querySelectorAll(".todo-workflow-body, .todo-detail-header, .todo-detail-nav, .todo-review-evidence, .todo-overview-footer")]
+        .filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className);
+      return { overflow, sideBySide: first.top === second.top && second.left > first.left };
+    });
+    assert.deepEqual(await reviewLayout(), { overflow: [], sideBySide: true });
+    window.setContentSize(410, 770);
+    await until(() => window.innerWidth === 410 && document.querySelector(".todo-detail-header").clientWidth > 0);
+    await page(() => {
+      document.documentElement.dataset.colorScheme = "light";
+      document.documentElement.dataset.textSize = "large";
+    });
+    assert.deepEqual(await reviewLayout(), { overflow: [], sideBySide: false });
+    await page(() => {
+      document.documentElement.dataset.colorScheme = "dark";
+      document.documentElement.dataset.textSize = "default";
+      const tab = document.querySelector(".todo-detail-nav [aria-pressed=true]");
+      tab.focus();
+      tab.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+    });
+    await until(() => document.activeElement.textContent.includes("记忆") &&
+      document.querySelector(".todo-detail-nav [aria-pressed=true]").textContent.includes("概览"));
+    window.setContentSize(1200, 780);
+    await until(() => window.innerWidth === 1200);
     await shows(`${action} .todo-review-markdown h2`, "Delivered the test evidence");
     await shows(`${action} .todo-review-markdown li code`, "cargo test");
     await click(`${action} .todo-review-markdown button`, "验收报告");
@@ -641,6 +672,9 @@ async function run() {
     await click(".todo-row", "Editable fixture");
     // TASK-006, TASK-007: show the local deadline including time and default to the Todo overview.
     await shows(".todo-detail-nav [aria-pressed=true]", "概览");
+    await shows(".todo-prerequisites", "前置 Todo 不可用");
+    await shows(".todo-heading-actions .primary-button", "编辑");
+    assert.equal(await page(() => document.querySelector(".todo-heading-actions").innerText.includes("开始处理")), false);
     const editableDueAt = await page(() => window.todoDetailFixture.editableDueAt);
     const deadline = new Date(editableDueAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
     await shows(".todo-detail-due", deadline);
@@ -701,6 +735,7 @@ async function run() {
     await click(".modal-foot button", "保存");
     await shows(".todo-overview-content", "Keep this edited description");
     await until(() => !document.querySelector(".modal"));
+    await shows(".todo-heading-actions .primary-button", "开始处理");
     const editAttempts = await page(() => window.todoDetailFixture.calls.filter(
       (entry) => entry.method === "todo.update" && entry.params.id === "edit",
     ));
@@ -768,6 +803,15 @@ async function run() {
     await shows(".todo-detail-meta", "待开始");
     await click(".todo-workflow-actions button", "标记完成");
     await shows(".todo-detail-meta", "已完成");
+    assert.equal(await page(() => document.querySelector(".todo-more-actions").getClientRects().length), 0);
+    await click(".todo-workflow-actions .todo-more", "");
+    await until(() => document.activeElement?.matches(".todo-more-actions:popover-open"));
+    await page(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    await until(() => document.activeElement?.matches(".todo-more") && !document.querySelector(".todo-more-actions:popover-open"));
+    await click(".todo-workflow-actions .todo-more", "");
+    await until(() => document.activeElement?.matches(".todo-more-actions:popover-open"));
+    await page(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    await until(() => document.activeElement.textContent === "归档");
     await click(".todo-workflow-actions button", "归档");
     await click(".side-item", "已归档 Todo");
     await click(".todo-row", "Completed fixture");
@@ -787,7 +831,7 @@ async function run() {
     assert.equal(followupCopy, [
       "# Today follow-up fixture",
       "- **状态** — 进行中",
-      `## 下一步\n\n下次跟进 · ${followupTime}`,
+      `## 下一步\n\n定时跟进 · 已到期 · ${followupTime} · UTC`,
       "## 完成标准\n\nVerify the checks",
     ].join("\n\n"));
     await tab("定时跟进");
@@ -860,6 +904,11 @@ async function run() {
     await shows(".detail-pane h1", "Delegation fixture");
     await click(".side-item", "需要我");
     await shows(".list-pane [data-todo-id='question']", "Question for owner");
+    await shows("[data-todo-id='question'] .need-line", "待回答");
+    await shows("[data-todo-id='question'] .need-line", "Should this be shipped?");
+    await click(".todo-row", "Question for owner");
+    await shows("#todo-action-waiting-question[open]", "回答并继续");
+    assert.equal(await page(() => !!document.querySelector(".todo-heading-actions .primary-button")), false);
     await click(".todo-row", "Submitted review");
     await click("#todo-action-child-submission button", "验收完成");
     await shows(".todo-detail-meta", "已完成");
@@ -1057,6 +1106,8 @@ async function run() {
     });
     await click(".side-item", "全部 Todo");
     await click(".todo-row", "Chief Review E2E");
+    await shows(".todo-detail-nav [aria-pressed=true]", "概览");
+    await shows(".todo-detail-step", "总管初审中");
     await tab("概览");
     await shows("#todo-action-chief-action-e2e", "总管初审中");
     await page(() => {
@@ -1223,6 +1274,8 @@ async function run() {
     });
     await click(".side-item", "全部 Todo");
     await click(".todo-row", "Inline QA & Overview E2E");
+    await shows(".todo-detail-step", "待回答");
+    assert.equal(await page(() => document.querySelector(".todo-heading-actions").innerText.includes("继续这段对话")), false);
     await shows("#todo-action-qa-action-e2e", "来源会话 · 补充实时采样");
     await shows(".todo-overview-content", "第一行摘要\n第二行详情");
     assert.deepEqual(
@@ -1476,6 +1529,60 @@ async function run() {
     await shows(".todo-attention-banner", "正在恢复原会话");
     await page(() => window.todoDetailFixture.finishResume());
     await until(() => !document.querySelector(".todo-attention-banner"));
+
+    // The latest unread conversation may be neither first by creation time nor most recently updated.
+    await page(() => {
+      const send = window.todoDetailFixture.pushEvent;
+      const at = "2026-12-04T08:00:00Z";
+      const todo = {
+        id: "updates", title: "Check unread", status: "in_progress", description: "", doneWhen: "",
+        priority: "medium", progress: 0, temporaryWorkspace: true, tags: [], workspaceIds: [], plan: [],
+        pullRequests: [], prerequisiteIds: [], createdAt: at, updatedAt: at,
+      };
+      send({ type: "todoUpserted", todo });
+      for (const [id, hour] of [["first", "08"], ["unread", "09"], ["latest", "10"]]) {
+        const timestamp = `2026-12-04T${hour}:00:00Z`;
+        send({ type: "sessionUpserted", session: {
+          id, todoId: todo.id, title: `Thread ${id}`, status: "waiting_input", runtime: "fake",
+          model: "fake-smart", effort: "medium", createdAt: timestamp, updatedAt: timestamp,
+          unread: id === "unread", eventCount: 1, defaultApprovalReviewer: "user",
+        } });
+      }
+    });
+    await shows('[data-todo-id="updates"] .todo-item-next', "有新回复");
+    await click(".todo-row", "Check unread");
+    await shows(".conversation-reader-tab[data-active]", "Thread unread");
+    await tab("概览");
+    await click(".todo-heading-actions button", "查看对话");
+    await shows(".conversation-reader-tab[data-active]", "Thread unread");
+    await page(() => {
+      const send = window.todoDetailFixture.pushEvent;
+      for (const kind of ["askUser", "larkReply"]) {
+        send({ type: "pendingActionUpserted", action: {
+          id: kind, sessionId: "latest", todoId: "updates", title: `Check ${kind}`, detail: "Fixture request",
+          action: kind === "larkReply" ? { kind, text: "Fixture only" } : { kind }, status: "pending",
+          createdAt: kind === "askUser" ? "2026-12-04T08:00:00Z" : "2026-12-04T09:00:00Z",
+        } });
+      }
+    });
+    await shows('[data-todo-id="updates"] .todo-item-next', "Check larkReply");
+    await shows(".conversation-reader-tab[data-active]", "Thread unread");
+    // A live request must not take over the current tab. Selecting its row again is explicit.
+    await click(".todo-row", "Check unread");
+    await shows(".todo-detail-nav [aria-pressed=true]", "概览");
+    await shows(".todo-approvals .approval-card[open]", "Check larkReply");
+    assert.equal(await page(() => document.querySelectorAll(".todo-approvals .approval-card[open]").length), 1);
+    await click("#todo-action-askUser summary", "Check askUser");
+    await shows("#todo-action-askUser[open]", "你的答复");
+
+    await tab("对话");
+    await shows(".conversation-reader-tab[data-active]", "Thread unread");
+    window.setContentSize(410, 770);
+    await click(".agenda-narrow-back button", "返回列表");
+    await until(() => document.activeElement?.dataset.todoId === "updates");
+    await click(".todo-row", "Check unread");
+    await shows(".todo-detail-nav [aria-pressed=true]", "概览");
+    await shows("#todo-action-larkReply[open]", "Check larkReply");
 
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");

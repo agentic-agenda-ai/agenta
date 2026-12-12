@@ -404,7 +404,9 @@ export function ConversationPrompt({
   useLayoutEffect(() => {
     if (!editor) return;
     if (editor.isEditable !== canEdit) {
-      editor.setEditable(canEdit);
+      // Enabling the editor and restoring a draft can share this render.
+      // Emitting an update here would save the old, empty document over it.
+      editor.setEditable(canEdit, false);
     }
     if (value !== lastEmittedRef.current) {
       const currentMarkdown = docToMarkdown(editor.state.doc as unknown as PmLikeNode);

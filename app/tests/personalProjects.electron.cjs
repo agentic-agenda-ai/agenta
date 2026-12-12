@@ -310,12 +310,17 @@ async function run() {
   const project = (label) => click(".side-item", label);
   const teamToggle = 'button.side-space-toggle[title="客户端团队"]';
   const teamProjects = `.side-space:has(${teamToggle}) .side-space-projects .side-item`;
+  const spaceActions = ".space-sidebar-actions button[aria-haspopup=menu]";
+  const spaceAction = ".space-sidebar-actions [role=menuitem]";
   const listTitle = (label) => find(".list-title-line h2", label);
   const listText = () => page(() => [...document.querySelectorAll(".todo-row")].map((row) => row.innerText).join("\n"));
   const dialog = "[role=dialog]";
   const key = (selector, init) => page((selector, init) => {
     document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
   }, selector, init);
+  const press = (key) => page((key) => {
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  }, key);
   const projectSettings = () => click(".list-context-link", "项目设置");
   const submitProject = (label = "保存") => click(`${dialog} button[type=submit]`, label);
   const modalClosed = () => find(".app-main:not([inert])");
@@ -367,6 +372,41 @@ async function run() {
     await find(`${teamToggle}[aria-expanded=true]:not([aria-current])`, "客户端团队");
     await find(teamProjects, "共享待办");
     await find(teamProjects, "飞书接入");
+    await key(".side-primary [aria-current=page]", { key: "ArrowDown" });
+    await focused('.side-item[title="今日"]:not([aria-current])');
+    await press("End");
+    await focused(`${teamProjects}:last-child`);
+    await press("Home");
+    await focused('.side-item[title="对话"]');
+    const personal = '.side-entry .side-item[aria-label="个人待办"]';
+    await key(personal, { key: "F10", shiftKey: true });
+    await click(".side-entry [role=menuitem]", "置顶");
+    await focused(personal);
+    await find(`${personal} .side-pin`);
+    await key(personal, { key: "F10", shiftKey: true });
+    await click(".side-entry [role=menuitem]", "取消置顶");
+    await key(spaceActions, { key: "ArrowDown" });
+    await focused(`${spaceAction}:first-child`);
+    await press("End");
+    await focused(`${spaceAction}:last-child`);
+    await press("Escape");
+    await focused(spaceActions);
+    await click(spaceActions);
+    await click(spaceAction, "加入空间");
+    await focused("#join-space-invite");
+    await click(`${dialog} button`, "取消");
+    await focused(spaceActions);
+    await page(() => { window.projectFixture.noSpaces = true; });
+    await click(spaceActions);
+    await click(spaceAction, "刷新空间列表");
+    await find(".sidebar [role=status]", "还没有协作空间");
+    await page(() => { window.projectFixture.spaceListFails = true; });
+    await click(spaceActions);
+    await click(spaceAction, "刷新空间列表");
+    await find(".sidebar [role=status]", "加载失败，重试");
+    await page(() => { window.projectFixture.noSpaces = window.projectFixture.spaceListFails = false; });
+    await click(".sidebar [role=status] button", "加载失败，重试");
+    await find(teamProjects, "飞书接入");
     await find(".space-attention .todo-row", "负责人验收");
     await find(".space-attention .todo-row", "确认项目运行");
     const attention = await page(() => [...document.querySelectorAll(".space-attention .todo-title")].map((entry) => entry.textContent));
@@ -383,6 +423,12 @@ async function run() {
     assert.doesNotMatch(await listText(), /个人待处理事项/);
     await find(".space-attention .todo-row", "确认项目运行");
     await click(".space-attention .todo-row", "确认项目运行");
+    await find(`${teamProjects}[aria-current=page]`, "飞书接入");
+    await click(teamToggle);
+    await find(`${teamToggle}[aria-expanded=false][aria-description="飞书接入"]`);
+    await key(teamToggle, { key: "End" });
+    await focused(teamToggle);
+    await click(teamToggle);
     await find(`${teamProjects}[aria-current=page]`, "飞书接入");
     if (process.env.AGENTA_TEST_PROJECT_SPACES === "1") {
       await find(".space-list .todo-row[aria-current=true]", "接入消息来源");
@@ -440,7 +486,8 @@ async function run() {
 
     const invitePath = "/spaces/12345678-1234-1234-1234-123456789abc";
     const invalid = `http://example.test${invitePath}#demo-secret`;
-    await click(".side-manage", "加入空间");
+    await click(spaceActions);
+    await click(spaceAction, "加入空间");
     await input("#join-space-invite", invalid);
     await click(`${dialog} button[type=submit]`, "加入");
     await find(`${dialog} [role=alert]`, "请输入有效的协作空间成员邀请链接");
@@ -461,6 +508,12 @@ async function run() {
     await click(".todo-main .todo-row", "补 SSH 断线测试");
     await find(".todo-heading", "补 SSH 断线测试");
     window.setContentSize(640, 380);
+    await click(".side-entry .side-item[aria-current=page]");
+    await focused(".list-pane .todo-row[aria-current=true]");
+    await click(".todo-row", "补 SSH 断线测试");
+    await key(".agenda-narrow-back button", { key: "f", metaKey: true });
+    await focused(".agenda-list-search input");
+    await click(".todo-row", "补 SSH 断线测试");
     await click(".agenda-narrow-back button", "返回列表");
     await click(".list-create-action", "新建 Todo");
     await focused(".capture-input textarea");
@@ -1061,11 +1114,25 @@ async function run() {
     await click(".agenda-narrow-back button", "返回列表");
     await focused(".conversation-list-search input");
     verified("16", "returning from an empty conversation draft focuses conversation search");
+    window.setContentSize(500, 720);
+    await find('.side-entry .side-item[data-tooltip="个人待办"]');
+    await page((selector) => document.querySelector(selector).focus(), spaceActions);
+    await click(spaceActions);
+    await click(spaceAction, "新建空间");
+    await focused('input[aria-label="空间名称"]');
+    await press("Escape");
+    await focused(spaceActions);
+    assert.equal(await page(() => {
+      const nav = document.querySelector(".side-scopes");
+      return nav.scrollWidth <= nav.clientWidth;
+    }), true, "The compact navigation fits without horizontal scrolling");
     window.setSize(1280, 850);
     await project("Agenta 发版二组");
     await projectSettings();
     await input("#personal-project-name", "断线时的草稿");
     await page(() => window.projectFixture.goOffline());
+    await find(".side-foot [role=status]", "未连接");
+    assert.equal(await page((selector) => !!document.querySelector(selector), spaceActions), false);
     await find(`${dialog} [role=status]`, "连接恢复后可保存项目设置。");
     await input("#personal-project-name", "离线仍可编辑");
     assert.equal(await field("#personal-project-name"), "离线仍可编辑");
@@ -1084,6 +1151,7 @@ async function run() {
     await click(".capture-footer button", "取消");
 
     await click(".side-settings");
+    await find(".settings-nav-item", "运行时与账号");
     await click(".settings-nav-item", "执行目录");
     await find("[role=status]", "连接恢复后可修改执行目录。");
     assert.equal(await disabled(".settings-heading button"), true);

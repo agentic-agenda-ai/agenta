@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 mod background;
+pub(crate) mod codex_accounts;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -104,6 +105,7 @@ async fn dispatch_inner(
         | "session.updateSidebar"
         | "session.promoteProject"
         | "session.markRead"
+        | "session.setApprovalReviewer"
         | "session.interrupt"
         | "session.queueAdd"
         | "session.queueEdit"
@@ -155,6 +157,9 @@ async fn dispatch_inner(
             });
             to_value(bootstrap)
         }
+        "codexAccount.add" => Box::pin(codex_accounts::add(state, parse(params)?)).await,
+        "codexAccount.remove" => Box::pin(codex_accounts::remove(state, parse(params)?)).await,
+        "runtime.refreshCodex" => Box::pin(codex_accounts::refresh(state, parse(params)?)).await,
         "app.detectRuntimes" => {
             let runtimes = state.refresh_runtimes().await;
             to_value(runtimes)
@@ -450,7 +455,7 @@ async fn dispatch_inner(
                     params.options.permission_mode.clone_from(&saved.permission_mode);
                 }
             }
-            validate_codex_options(state, session.runtime, &session.model, &params.options).await?;
+            validate_codex_options(state, session.runtime, session.codex_account_id.as_deref(), &session.model, &params.options).await?;
             if let Some(model) = params
                 .options
                 .model
@@ -506,6 +511,7 @@ async fn dispatch_inner(
                     .ok_or_else(|| not_found("会话不存在"))?;
                 let mut agent = recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
                 agent.runtime = session.runtime;
+                agent.codex_account_id.clone_from(&session.codex_account_id);
                 (agent, session.worktree_path)
             } else {
                 let catalog = &params.catalog;
@@ -520,7 +526,8 @@ async fn dispatch_inner(
                 }
                 (agent, scope.workspace.map(|workspace| workspace.path))
             };
-            let source = state.codex_source_home.clone();
+            let source = codex_accounts::source_home(state, agent.codex_account_id.as_deref()
+                .filter(|_| agent.runtime == RuntimeKind::Codex)).await?;
             to_value(tokio::task::spawn_blocking(move || {
                 agenta_runtime::skill_catalog::for_conversation(&agent, &source, cwd.as_deref().map(Path::new))
             }).await.map_err(internal)?.map_err(internal)?)
@@ -1359,7 +1366,9 @@ async fn dispatch_inner(
                 .map(serde_json::from_value::<RuntimeKind>)
                 .transpose()
                 .map_err(|error| invalid_params(error.to_string()))?;
-            let source = state.codex_source_home.clone();
+            let account_id = params.as_ref().and_then(|v| v["codexAccountId"].as_str())
+                .filter(|_| runtime == Some(RuntimeKind::Codex));
+            let source = codex_accounts::source_home(state, account_id).await?;
             let skills = tokio::task::spawn_blocking(move || {
                 agenta_runtime::skill_catalog::list(runtime, &source)
             })
@@ -2194,6 +2203,7 @@ pub(crate) async fn send_session_with_metadata_unlocked(
 }
 
 /// Caller holds `session_updates` from admission through the handoff to the runtime.
+#[cfg(test)]
 pub(crate) async fn send_session_locked(
     state: &AppState,
     params: SendMessageParams,
@@ -2457,6 +2467,7 @@ pub(crate) async fn auto_resume_restarted_sessions(state: AppState) {
 pub(crate) async fn validate_codex_options(
     state: &AppState,
     runtime: RuntimeKind,
+    account_id: Option<&str>,
     current_model: &str,
     options: &CodexTurnOptions,
 ) -> Result<(), RpcError> {
@@ -2464,10 +2475,8 @@ pub(crate) async fn validate_codex_options(
         return Err(invalid_params("这些会话设置需要 Codex 运行时"));
     }
     let requested_model = options.model.as_deref().unwrap_or(current_model);
-    let runtimes = state.runtimes.read().await;
-    let catalog_entry = runtimes
-        .iter()
-        .find(|runtime| runtime.kind == RuntimeKind::Codex)
+    let info = codex_accounts::catalog(state, runtime, account_id).await?;
+    let catalog_entry = info.as_ref()
         .and_then(|runtime| {
             runtime
                 .models
@@ -2478,7 +2487,7 @@ pub(crate) async fn validate_codex_options(
         return Err(invalid_params("当前运行时没有这个模型"));
     }
     if let Some(effort) = options.reasoning_effort.as_deref() {
-        if !catalog_entry.is_some_and(|model| model.efforts.iter().any(|level| level == effort)) {
+        if catalog_entry.is_some_and(|model| !model.efforts.iter().any(|level| level == effort)) {
             return Err(invalid_params("这个模型不支持所选思考强度"));
         }
     }
@@ -2597,15 +2606,14 @@ pub(crate) async fn create_session_locked(
     let runtime_changed = params
         .runtime_override
         .is_some_and(|runtime| runtime != agent.runtime);
-    if let Some(target_runtime) = params.runtime_override {
-        let runtimes = state.runtimes.read().await;
-        if let Some(info) = runtimes.iter().find(|entry| entry.kind == target_runtime) {
-            if !crate::conversation_target::runtime_usable(info) {
-                return Err(invalid_params("目标运行时当前不可用"));
-            }
-        }
-        agent.runtime = target_runtime;
+    let target_runtime = params.runtime_override.unwrap_or(agent.runtime);
+    let runtime_info = codex_accounts::catalog(state, target_runtime, agent.codex_account_id.as_deref()).await?;
+    if params.runtime_override.is_some() && runtime_info.as_ref().is_some_and(|info| !crate::conversation_target::runtime_usable(info)) {
+        return Err(invalid_params("目标运行时当前不可用"));
     }
+    agent.runtime = target_runtime;
+    let codex_source_home = codex_accounts::source_home(state, agent.codex_account_id.as_deref()
+        .filter(|_| agent.runtime == RuntimeKind::Codex)).await?;
     let is_acp = matches!(agent.runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
     let requested_model = params
         .model_override
@@ -2622,10 +2630,7 @@ pub(crate) async fn create_session_locked(
             if is_acp {
                 agent.model = model;
             } else {
-                let runtimes = state.runtimes.read().await;
-                let model = runtimes
-                    .iter()
-                    .find(|runtime| runtime.kind == agent.runtime)
+                let model = runtime_info.as_ref()
                     .and_then(|runtime| runtime.models.iter().find(|entry| entry.id == model))
                     .ok_or_else(|| invalid_params("当前运行时没有这个模型"))?;
                 agent.model.clone_from(&model.id);
@@ -2642,10 +2647,7 @@ pub(crate) async fn create_session_locked(
             }
         }
     } else if runtime_changed {
-        let runtimes = state.runtimes.read().await;
-        agent.model = runtimes
-            .iter()
-            .find(|runtime| runtime.kind == agent.runtime)
+        agent.model = runtime_info.as_ref()
             .and_then(|runtime| {
                 runtime
                     .models
@@ -2654,9 +2656,8 @@ pub(crate) async fn create_session_locked(
                     .or_else(|| runtime.models.first())
                     .map(|entry| entry.id.clone())
             })
-            .unwrap_or_else(|| {
-                crate::conversation_target::fallback_default_model(agent.runtime).to_owned()
-            });
+            .or_else(|| crate::conversation_target::fallback_default_model(agent.runtime).map(str::to_owned))
+            .ok_or_else(|| invalid_params("没有可选的 Codex 模型，请刷新模型目录"))?;
     }
     let mut session_codex_options = params.codex_options.clone();
     if let Some(options) = session_codex_options.as_mut() {
@@ -2666,19 +2667,13 @@ pub(crate) async fn create_session_locked(
             }
             options.permission_mode = Some(preset.approval_policy().into());
         }
-        validate_codex_options(state, agent.runtime, &agent.model, options).await?;
+        validate_codex_options(state, agent.runtime, agent.codex_account_id.as_deref(), &agent.model, options).await?;
         if let Some(model) = options.model.as_ref() {
             agent.model.clone_from(model);
         }
     }
-    let catalog_model = {
-        let runtimes = state.runtimes.read().await;
-        runtimes
-            .iter()
-            .find(|runtime| runtime.kind == agent.runtime)
-            .and_then(|runtime| runtime.models.iter().find(|entry| entry.id == agent.model))
-            .cloned()
-    };
+    let catalog_model = runtime_info.as_ref()
+        .and_then(|runtime| runtime.models.iter().find(|entry| entry.id == agent.model));
     let explicit_effort = crate::conversation_target::normalize_effort(
         params.effort_override.as_deref(),
     )
@@ -2791,6 +2786,7 @@ pub(crate) async fn create_session_locked(
         updated_at: now,
         last_event_at: None,
         sidebar: None,
+        codex_account_id: agent.codex_account_id.clone(),
         default_approval_reviewer: agent.approval_reviewer,
     };
     let has_custom_initial_prompt = params
@@ -2870,7 +2866,7 @@ pub(crate) async fn create_session_locked(
         workspace,
         cwd,
         approval_reviewer,
-        codex_source_home: state.codex_source_home.clone(),
+        codex_source_home,
         agenta_home: state.home.clone(),
         mcp: if shared { None } else { state.mcp_bridge() },
         resume_session_id: None,
@@ -3149,6 +3145,9 @@ async fn runtime_recovery_context(
     let mut agent =
         recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
     agent.runtime = session.runtime;
+    agent.codex_account_id.clone_from(&session.codex_account_id);
+    let codex_source_home = codex_accounts::source_home(state, agent.codex_account_id.as_deref()
+        .filter(|_| agent.runtime == RuntimeKind::Codex)).await?;
     agent.model.clone_from(&session.model);
     agent.effort = session.effort;
     agent.reasoning_effort = session.reasoning_effort.clone();
@@ -3233,7 +3232,7 @@ async fn runtime_recovery_context(
             .session_approval_reviewer(session)
             .await
             .map_err(internal)?,
-        codex_source_home: state.codex_source_home.clone(),
+        codex_source_home,
         agenta_home: state.home.clone(),
         mcp: if shared { None } else { state.mcp_bridge() },
         resume_session_id: session.native_session_id.clone(),
@@ -3485,6 +3484,7 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
         effort,
         reasoning_effort,
         approval_reviewer: reviewer,
+        codex_account_id: codex_accounts::binding(state, params.runtime, params.codex_account_id).await?,
         antigravity_permission_mode: params.antigravity_permission_mode,
         system_prompt: params.system_prompt.unwrap_or_default(),
         skill_isolation: params.skill_isolation.unwrap_or_else(|| {
@@ -3536,6 +3536,9 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
     }
     if let Some(runtime) = params.runtime {
         agent.runtime = runtime;
+    }
+    if params.codex_account_id.is_some() || agent.runtime != RuntimeKind::Codex {
+        agent.codex_account_id = codex_accounts::binding(state, agent.runtime, params.codex_account_id).await?;
     }
     if let Some(model) = params.model {
         let model = model.trim().to_string();

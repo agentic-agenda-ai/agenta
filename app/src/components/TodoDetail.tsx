@@ -1,9 +1,14 @@
-import { ArrowLeft, X } from "lucide-react";
+import {
+  Archive, ArchiveRestore, ArrowLeft, CalendarClock, CalendarDays, Check, ChevronDown, CircleAlert,
+  CircleCheck, CircleDashed, CirclePlay, ClipboardCheck, ClipboardList, Clock3, Copy, Ellipsis,
+  FileText, Flag, GitCompare, History, Layers, Link2, ListChecks, MessageCircle, MessageCircleQuestion,
+  NotebookText, Pencil, Play, RotateCcw, ShieldCheck, Square, Trash2, X,
+} from "lucide-react";
 import { projectName, todoProject } from "../lib/personalProjects";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { TodoCopyActions } from "./TodoCopyActions";
 import { t } from "../lib/i18n";
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type KeyboardEvent, type SetStateAction } from "react";
 import type {
   Priority,
   PendingAction,
@@ -37,7 +42,9 @@ import { localDateTimeInput } from "../lib/schedule";
 import { summarizeTodoTitle } from "../lib/todos";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { todoHandoffMarkdown } from "../lib/todoHandoff";
-import { todoDependentIds, todoStepLabel, type TodoNextStep } from "../lib/todoLifecycle";
+import { compareTodoRequests, isChiefReviewActive, isRestartAttention, todoDependentIds, type TodoNextStep } from "../lib/todoLifecycle";
+import { todoStepInfo } from "../lib/todoPresentation";
+import { TodoStageIcon, TodoStepIcon } from "./TodoList";
 import { useAutoMarkSessionRead } from "../lib/notifications";
 import { conversationTabKey } from "../lib/conversation-tabs";
 import { latestRestartRecoveryPhase } from "../lib/conversationRecovery";
@@ -97,12 +104,11 @@ function openingTab(
   hasActiveSession = false,
 ): Tab {
   if (sessionId) return "sessions";
-  if (todo.status === "done" || todo.status === "archived" || nextStep?.kind === "review" ||
-      (nextStep?.kind === "approval" && nextStep.actionId)) return "overview";
-  if (nextStep?.kind === "attention") {
-    return nextStep.actionId || !hasActiveSession ? "overview" : "sessions";
-  }
+  if (nextStep?.kind === "approval" && nextStep.sessionId) return "sessions";
+  if (todo.status === "done" || todo.status === "archived" || nextStep?.kind === "prerequisite" ||
+      (nextStep && "actionId" in nextStep && nextStep.actionId)) return "overview";
   if (nextStep?.kind === "followup") return "followups";
+  if (!hasActiveSession || (todo.status === "blocked" && nextStep?.kind === "attention")) return "overview";
   if (!nextStep && (todo.status === "unscheduled" || todo.status === "ready")) return "overview";
   return "sessions";
 }
@@ -118,11 +124,28 @@ function focusEvidence(id: string) {
   });
 }
 
-function planIcon(status: string): { className: string; glyph: string } {
-  if (status === "done") return { className: "done", glyph: "✓" };
-  if (status === "running") return { className: "running", glyph: "●" };
-  if (status === "blocked" || status === "failed") return { className: "waiting", glyph: "!" };
-  return { className: "", glyph: "○" };
+function navigateButtons(event: KeyboardEvent<HTMLDivElement>, vertical = false) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+  const index = buttons.indexOf(event.target as HTMLButtonElement);
+  if (!buttons.length) return;
+  let next: number;
+  switch (event.key) {
+    case "Home": next = 0; break;
+    case "End": next = buttons.length - 1; break;
+    case vertical ? "ArrowUp" : "ArrowLeft": next = index <= 0 ? buttons.length - 1 : index - 1; break;
+    case vertical ? "ArrowDown" : "ArrowRight": next = (index + 1) % buttons.length; break;
+    default: return;
+  }
+  event.preventDefault();
+  buttons[next].focus();
+}
+
+function planIcon(status: string) {
+  if (status === "done") return { className: "done", Icon: Check };
+  if (status === "running") return { className: "running", Icon: CirclePlay };
+  if (status === "blocked" || status === "failed") return { className: "waiting", Icon: CircleAlert };
+  return { className: "", Icon: CircleDashed };
 }
 
 export function TodoDetail({
@@ -131,6 +154,7 @@ export function TodoDetail({
   selectedSessionId,
   setSelectedSessionId,
   conversationRequest,
+  followNextStep,
   onApprove,
   onResolveAction,
   onSessionProject,
@@ -144,6 +168,7 @@ export function TodoDetail({
   selectedSessionId: string | null;
   setSelectedSessionId: Dispatch<SetStateAction<string | null>>;
   conversationRequest: number;
+  followNextStep: boolean;
   onApprove: (session: Session, approvalId: string, decision: string) => void;
   onResolveAction: (action: PendingAction, params: ResolveActionParams) => Promise<PendingAction>;
   onSessionProject?: (workspace: Workspace, sessionId: string) => void;
@@ -188,6 +213,8 @@ export function TodoDetail({
   const [actionInFlight, setActionInFlight] = useState(false);
   const [resumingSessionId, setResumingSessionId] = useState<string>();
   const editButton = useRef<HTMLButtonElement>(null);
+  const moreId = useId();
+  const moreButton = useRef<HTMLButtonElement>(null);
   const composeRef = useRef<ConversationPromptHandle>(null);
   const returnFromHistory = useRef<HTMLButtonElement>(null);
   const focusBackButtonRef = useRef(false);
@@ -241,10 +268,16 @@ export function TodoDetail({
     ? t("等待前置 Todo 完成：{0}", summarizeTodoTitle(blocker.task.title))
     : blocker ? t("前置 Todo 不可用，无法确认已完成") : undefined;
   const todoRequests = (bootstrap?.pendingActions ?? []).filter((action) => action.todoId === todo.id);
-  const pendingRequests = todoRequests.filter((action) => action.status === "pending");
+  const pendingRequests = todoRequests.filter((action) => action.status === "pending").sort(compareTodoRequests);
   const showingReview = !closed && pendingRequests.some((action) => action.action.kind === "todoComplete");
   const running = currentSessions.some(canStopConversation);
   const runtimeApproval = currentSessions.find((session) => session.pendingApproval);
+  const restartAttention = isRestartAttention(todo.needsMeReason);
+  const stageAction = nextStep && "actionId" in nextStep
+    ? pendingRequests.find((action) => action.id === nextStep.actionId) : undefined;
+  const stageSessionId = stageAction?.sessionId ?? (nextStep && "sessionId" in nextStep ? nextStep.sessionId : undefined);
+  const stageSession = sessions.find((session) => session.id === stageSessionId);
+  const attentionSession = nextStep?.kind === "attention" && stageSession?.status !== "archived" ? stageSession : undefined;
   const attentionSessionIds = useMemo(() => {
     const ids = new Set<string>();
     for (const action of pendingRequests) {
@@ -260,8 +293,10 @@ export function TodoDetail({
     ? t("请先处理待审批或待验收的请求。") : runningBlock;
   const activeSession = currentSessions.find((session) => session.id === selectedSessionId) ??
     runtimeApproval ??
+    attentionSession ??
     questionSession ??
-    currentSessions.find(canStopConversation) ?? sortedActiveSessions[0] ?? currentSessions[0];
+    currentSessions.find(canStopConversation) ??
+    (stageSession?.status !== "archived" ? stageSession : undefined) ?? currentSessions[0];
   const activeSessionId = activeSession?.id;
   const historySession = sessions.find((session) =>
     session.status === "archived" && session.id === (historySessionId ?? selectedSessionId));
@@ -288,9 +323,9 @@ export function TodoDetail({
     [displayedSession, pendingRequests],
   );
   const otherPendingRequests = useMemo(() => {
-    if (!displayedSession) return pendingRequests;
     return pendingRequests.filter(
-      (action) => !(action.action.kind === "askUser" && action.sessionId === displayedSession.id),
+      (action) => !isChiefReviewActive(action) &&
+        !(action.action.kind === "askUser" && action.sessionId === displayedSession?.id),
     );
   }, [displayedSession, pendingRequests]);
   const otherQuestionSession = useMemo(() => {
@@ -363,21 +398,14 @@ export function TodoDetail({
     (memory) => memory.scope === "todo" && memory.scopeId === todo.id,
   ).length;
   const pending = readOnly ? undefined : displayedSession?.pendingApproval;
-  const restartAttention = todo.needsMeReason === "后台服务已重启，会话已中断，发消息可继续" ||
-    todo.needsMeReason === "agentad 重启，会话已中断，需要继续";
   const formattedNeedsMeReason = restartAttention
     ? t("Agenta 重启时，上轮执行中断")
     : formatNeedsMeReason(todo.needsMeReason, bootstrap?.pendingActions, todo.id);
-  const nextStepText = closed ? undefined
-    : nextStep?.kind === "followup" ? t("下次跟进 · {0}", dateTime(nextStep.at, nextStep.timezone))
-    : nextStep?.kind === "running" ? t(nextStep.label ?? todoStepLabel.running)
-    : nextStep ? t(todoStepLabel[nextStep.kind]) : undefined;
-  const nextStepHint = nextStep?.kind === "followup" ? nextStep.prompt
-    : nextStep?.kind === "attention" ? (restartAttention ? formattedNeedsMeReason :
-      formatNeedsMeReason(nextStep.reason, bootstrap?.pendingActions, todo.id)) || undefined
-    : nextStep?.kind === "approval" || nextStep?.kind === "review" ? nextStep.title
-    : undefined;
-  const canStart = !closed && !activeSession && !closureBlock;
+  const stepInfo = nextStep && todoStepInfo(nextStep, todo.id, bootstrap?.pendingActions);
+  const reviewer = nextStep?.kind === "running" ? stageAction?.chiefReview : undefined;
+  const executor = bootstrap?.agents.find((agent) => agent.id === (reviewer?.agentId ?? stageSession?.agentId));
+  const owner = executor ?? assignee ?? lead;
+  const canStart = !closed && todo.status !== "blocked" && !activeSession && !closureBlock && !startBlock;
   const changesBusy = Boolean(finishing || cleaning || sending || canStopConversation(displayedSession) ||
     displayedSession?.pendingApproval);
   const canChangeWorktree = online && !readOnly && !changesBusy && !diffLoading;
@@ -438,6 +466,12 @@ export function TodoDetail({
     setDraftCheckouts({});
     setHistorySessionId(null);
     setEvidence(undefined);
+    // The same request counter also opens explicit session links. Only a Todo row
+    // re-selection should follow a new decision instead of the remembered session.
+    if (followNextStep && nextStep && nextStep.kind !== "continue") {
+      openNextStep();
+      return;
+    }
     setTab(openingTab(todo, nextStep, selectedSessionId, sortedActiveSessions.length > 0));
     if (selectedSessionId) sessionTabs.open({ kind: "session", sessionId: selectedSessionId });
   });
@@ -531,28 +565,11 @@ export function TodoDetail({
   }
 
   function openNextStep() {
-    if (closed) {
-      setTab("overview");
-      return;
-    }
-    if (!nextStep) {
-      showCurrentConversation();
-      return;
-    }
-    if (nextStep.kind === "followup") {
-      setTab("followups");
-    } else if (nextStep.kind === "approval" && nextStep.sessionId) {
-      showCurrentConversation(nextStep.sessionId);
-    } else if ((nextStep.kind === "approval" || nextStep.kind === "review") && nextStep.actionId) {
-      setTab("overview");
-      focusEvidence(todoActionCardId(nextStep.actionId));
-    } else if (nextStep.kind === "running") {
-      showCurrentConversation(nextStep.sessionId);
-    } else if (nextStep.kind === "attention") {
-      setTab("overview");
-      if (nextStep.actionId) focusEvidence(todoActionCardId(nextStep.actionId));
+    if (stageTab === "sessions") {
+      showCurrentConversation(targetSessionId, nextStep?.kind === "continue");
     } else {
-      showCurrentConversation(undefined, nextStep.kind === "continue");
+      setTab(stageTab);
+      if (stageAction) focusEvidence(todoActionCardId(stageAction.id));
     }
   }
 
@@ -881,15 +898,12 @@ export function TodoDetail({
   }
 
   function copyHandoff() {
-    const request = nextStep && "actionId" in nextStep
-      ? pendingRequests.find((action) => action.id === nextStep.actionId) : undefined;
-    const executorId = nextStep && "sessionId" in nextStep ? nextStep.sessionId : request?.sessionId;
-    const executor = sessions.find((session) => session.id === executorId)
-      ?? currentSessions[0] ?? sessions[0];
-    const owner = bootstrap?.agents.find((agent) => agent.id === executor?.agentId) ?? progressAgent ?? assignee;
+    const lastSession = stageSession ?? currentSessions[0] ?? sessions[0];
+    const handoffOwner = executor ?? bootstrap?.agents.find((agent) => agent.id === lastSession?.agentId)
+      ?? progressAgent ?? assignee ?? lead;
     const pullRequests = todo.pullRequests?.filter((link) => todoPullRequestUrl(link.url, link));
     return copyTextWithFeedback(todoHandoffMarkdown({ ...todo, pullRequests }, {
-      owner: owner?.name,
+      owner: reviewer?.agentName || handoffOwner?.name,
       group: group?.name,
       nextStep,
       prerequisite: startBlock,
@@ -908,7 +922,7 @@ export function TodoDetail({
 
   const detailBusy = updating || actionInFlight || creating || sending;
   const stageTab = openingTab(todo, nextStep, null, sortedActiveSessions.length > 0);
-  const showAttentionBanner = !closed && todo.status === "needs_me" && !pending && !pendingRequests.length;
+  const showAttentionBanner = !closed && todo.status === "needs_me" && !runtimeApproval && !pendingRequests.length;
   function attentionBanner(session: Session | undefined, overview: boolean) {
     const resuming = session && (resumingSessionId === session.id ||
       (restartAttention && session.status === "starting"));
@@ -922,48 +936,59 @@ export function TodoDetail({
     return (
       <div className="todo-attention-banner" role="status">
         <div className="todo-attention-banner-main">
-          <span className="todo-attention-dot" aria-hidden="true" />
+          <CircleAlert size={16} aria-hidden="true" />
           <span>{reason}</span>
         </div>
         <div className="todo-attention-banner-actions">
           {session?.nativeSessionId && (session.status === "interrupted" || session.status === "failed") ? (
-            <button type="button" className="ghost-button" disabled={!online || detailBusy}
-              onClick={() => void resumeInterruptedSession(session)}>
-              {t(phase === "restored" ? "继续执行上轮" : "恢复原会话")}
+            <button type="button" className="primary-button" disabled={!online || detailBusy || !!startBlock}
+              title={startBlock} onClick={() => void resumeInterruptedSession(session)}>
+              <Play size={13} aria-hidden="true" />{t(phase === "restored" ? "继续执行上轮" : "恢复原会话")}
             </button>
           ) : null}
           {session && overview ? (
             <button type="button" className="ghost-button" onClick={() => showCurrentConversation(session.id, true)}>
-              {t("进入对话")}
+              <MessageCircle size={14} aria-hidden="true" />{t("进入对话")}
             </button>
           ) : session && canStopConversation(session) ? (
             <button type="button" className="ghost-button" disabled={!online || stopping === session.id}
               onClick={() => void interrupt(session)}>
-              {t(stopping === session.id ? "正在停止…" : "停止当前回合")}
+              <Square size={12} aria-hidden="true" />{t(stopping === session.id ? "正在停止…" : "停止当前回合")}
             </button>
           ) : null}
-          <button type="button" className="ghost-button" disabled={!online || detailBusy || Boolean(resuming)}
+          <button type="button" className="ghost-button todo-quiet" disabled={!online || detailBusy || Boolean(resuming)}
             onClick={() => void dismissAttention()}>
-            {t(restartAttention ? "清除提醒" : "恢复进行中")}
+            <Check size={14} aria-hidden="true" />{t(restartAttention ? "清除提醒" : "恢复进行中")}
           </button>
         </div>
       </div>
     );
   }
-  const stageSessionId = nextStep && "sessionId" in nextStep ? nextStep.sessionId : undefined;
-  const showStageLink = nextStep && (tab !== stageTab ||
-    (stageSessionId && (readOnly || stageSessionId !== displayedSessionId)));
-  const startFromOverview = canStart && tab !== "sessions" &&
+  const targetSessionId = stageTab !== "sessions" ? undefined
+    : nextStep?.kind === "continue" ? activeSessionId : stageSessionId ?? activeSessionId;
+  const stageVisible = tab === stageTab && (!targetSessionId || (!readOnly && displayedSessionId === targetSessionId));
+  const decisionInSession = tab === "sessions" && !readOnly && stageAction && !isChiefReviewActive(stageAction);
+  const showStageLink = (nextStep || todo.status === "done") && !stageVisible && !decisionInSession &&
+    !(evidence && tab === "sessions") && !(nextStep?.kind === "continue" && (!targetSessionId || tab === "sessions")) &&
+    !(showAttentionBanner && tab === "overview");
+  const startFromOverview = canStart && tab === "overview" &&
     (!nextStep || nextStep.kind === "attention" || nextStep.kind === "continue");
-  const continueFromOverview = !closed && activeSession && tab !== "sessions" &&
-    (!nextStep || (nextStep.kind === "attention" && tab === "overview"));
-  const stageLinkLabel = closed ? t("查看完成记录")
-    : nextStep?.kind === "review" ? t("查看交付")
-    : nextStep?.kind === "approval" ? t("查看审批")
-    : nextStep?.kind === "followup" ? t("查看跟进")
-    : nextStep?.kind === "attention" ? t("查看处理原因")
-    : nextStep?.kind === "running" ? t("查看对话")
-    : t("继续这段对话");
+  const continueFromOverview = !closed && activeSession && !startBlock && tab === "overview" && !nextStep;
+  const editPrimary = tab === "overview" && !stageAction && !runtimeApproval &&
+    (nextStep?.kind === "prerequisite" && (!blocker?.task || !onOpenTodo) || todo.status === "blocked");
+  function stageLink() {
+    if (nextStep?.kind === "approval") return { label: "查看审批", Icon: ShieldCheck };
+    if (closed) return { label: "查看完成记录", Icon: History };
+    if (nextStep?.kind === "review" || reviewer) return { label: "查看交付", Icon: ClipboardCheck };
+    if (nextStep?.kind === "followup") return { label: "查看跟进", Icon: CalendarClock };
+    if (nextStep?.kind === "attention" && nextStep.actionId) return { label: "回答问题", Icon: MessageCircleQuestion };
+    if (nextStep?.kind === "attention" || nextStep?.kind === "prerequisite") return { label: "查看处理原因", Icon: CircleAlert };
+    if (nextStep?.kind === "running" || nextStep?.kind === "unread") return { label: "查看对话", Icon: MessageCircle };
+    return { label: "继续这段对话", Icon: MessageCircle };
+  }
+  const { label: stageLinkLabel, Icon: StageLinkIcon } = stageLink();
+  const ownerName = reviewer?.agentName || owner?.name;
+  const startHint = !online ? t("连接恢复后可用") : !draftAgent ? t("没有可用的 Agent") : undefined;
 
   const tabChangesPanel = displayedSession?.worktreePath ? (
     <SessionChangesPanel
@@ -1042,76 +1067,72 @@ export function TodoDetail({
             {archived ? (
               <button type="button" className="primary-button" disabled={!online || detailBusy}
                 aria-describedby="todo-restore-hint" onClick={() => void updateStatus("ready")}>
-                {t(updating ? "处理中…" : "恢复 Todo")}
+                <ArchiveRestore size={15} aria-hidden="true" />{t(updating ? "处理中…" : "恢复 Todo")}
               </button>
             ) : (
               <>
-                <button type="button" className="ghost-button todo-detail-edit" ref={editButton} onClick={() => setEditing(true)}>
-                  {t("编辑")}
+                <button type="button" className={`todo-detail-edit ${editPrimary ? "primary-button" : "ghost-button"}`}
+                  ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
+                  <Pencil size={14} aria-hidden="true" /><span>{t("编辑")}</span>
                 </button>
                 {startFromOverview ? (
-                  <button type="button" className="primary-button" disabled={!online || detailBusy || !draftAgent || Boolean(startBlock)}
-                    title={startBlock ?? (!online ? t("连接恢复后可用") : !draftAgent ? t("没有可用的 Agent") : undefined)}
-                    onClick={() => void startTodo()}>{t(creating ? "处理中…" : "开始处理")}</button>
-                ) : continueFromOverview ? (
-                  <button type="button" className="primary-button" onClick={() => showCurrentConversation(activeSession.id, true)}>
-                    {t("继续这段对话")}
+                  <button type="button" className="primary-button" disabled={detailBusy || !!startHint}
+                    aria-describedby={startHint ? "todo-start-hint" : undefined}
+                    onClick={() => void startTodo()}>
+                    <Play size={14} aria-hidden="true" />{t(creating ? "处理中…" : "开始处理")}
                   </button>
-                ) : (todo.status === "done" ? tab !== "overview" : showStageLink) && !(evidence && tab === "sessions") ? (
-                  <button type="button" className="primary-button" title={nextStepHint} onClick={openNextStep}>{stageLinkLabel}</button>
+                ) : continueFromOverview || showStageLink ? (
+                  <button type="button" className={tab === "overview" ? "primary-button" : "ghost-button todo-stage-link"}
+                    title={stepInfo?.hint} onClick={continueFromOverview ? () => showCurrentConversation(activeSession.id, true) : openNextStep}>
+                    <StageLinkIcon size={15} aria-hidden="true" />{t(stageLinkLabel)}
+                  </button>
                 ) : null}
               </>
             )}
           </div>
         </div>
         <div className="detail-meta todo-detail-meta">
-          {!(todo.status === "needs_me" && nextStepText && nextStep) ? (
-            <span className={`chip ${todo.status === "done" ? "green" : archived ? "dim" : "blue"}`}>
-              {t(todoStatusLabel[todo.status])}
+          <span className="todo-detail-stage" data-stage={todo.status}>
+            <TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}
+          </span>
+          {nextStep && stepInfo && nextStep.kind !== "prerequisite" &&
+          !(nextStep.kind === "attention" && !nextStep.actionId) ? (
+            <span className="todo-detail-step" data-step={nextStep.kind} data-due={stepInfo.due} title={stepInfo.hint}>
+              <TodoStepIcon step={nextStep} />{stepInfo.label}
             </span>
           ) : null}
-          {nextStepText && nextStep ? (
-            <span className={`chip ${["approval", "review", "attention"].includes(nextStep.kind) ? "orange" :
-              nextStep.kind === "running" ? "blue chip-running" : nextStep.kind === "unread" ? "blue" : "dim"}`} title={nextStepHint}>
-              {nextStep.kind === "running" ? <span className="running-spinner" aria-hidden="true" /> : null}
-              {nextStepText}
+          {ownerName ? (
+            <span className="todo-detail-fact todo-detail-owner"
+              title={executor || reviewer ? ownerName : t("默认 · {0}", ownerName)}>
+              <span aria-hidden="true"><Avatar name={ownerName} color={owner?.color} /></span>
+              <span>{ownerName}</span>
             </span>
           ) : null}
-          <span className="todo-detail-fact">{t("{0}优先级", t(priorityLabel[todo.priority]))}</span>
           {group ? (
-            <span className="todo-detail-fact">
-              {group.emoji} {group.name}
+            <span className="todo-detail-fact todo-detail-group" title={group.name}>
+              <span>{group.emoji} {group.name}</span>
             </span>
           ) : null}
-          {assignee ? (
-            <span className="todo-detail-fact" title={t("Todo 默认 Agent")}>
-              <Avatar name={assignee.name} color={assignee.color} /> {t("默认 · {0}", assignee.name)}
+          <span className="todo-detail-fact todo-detail-priority" data-priority={todo.priority}>
+            <Flag size={12} aria-hidden="true" />{t("{0}优先级", t(priorityLabel[todo.priority]))}
+          </span>
+          {todo.plannedStartAt && !closed ? (
+            <span className="todo-detail-fact"><CalendarDays size={13} aria-hidden="true" />{t("计划开始")} {dateTime(todo.plannedStartAt)}</span>
+          ) : null}
+          {todo.dueAt && !closed ? (
+            <span className="todo-detail-fact todo-detail-due" data-overdue={Date.parse(todo.dueAt) < Date.now()}>
+              <Clock3 size={13} aria-hidden="true" />{t("截止")} {dateTime(todo.dueAt)}
             </span>
           ) : null}
-          {todo.plannedStartAt ? <span className="todo-detail-fact">{t("计划开始")} {dateTime(todo.plannedStartAt)}</span> : null}
-          {todo.dueAt ? <span className="todo-detail-fact todo-detail-due">{t("截止")} {dateTime(todo.dueAt)}</span> : null}
+          {closed && todo.completedAt ? <span className="todo-detail-fact">{t("完成时间")} {dateTime(todo.completedAt)}</span> : null}
         </div>
         {delegationParent && onOpenTodo ? (
-          <button type="button" className="ghost-button todo-parent-link" onClick={() => onOpenTodo(delegationParent)}>
-            {t("上级 Todo")} · {summarizeTodoTitle(delegationParent.title)}
+          <button type="button" className="ghost-button todo-parent-link todo-quiet" onClick={() => onOpenTodo(delegationParent)}>
+            <ArrowLeft size={14} aria-hidden="true" /><span>{t("上级 Todo")} · {summarizeTodoTitle(delegationParent.title)}</span>
           </button>
         ) : null}
-        {prerequisites.length > 0 ? (
-          <div className="todo-prerequisites">
-            <span className="field-label">{t("前置 Todo")}</span>
-            {prerequisites.map(({ id, task }) => task ? (
-              <button type="button" className="ghost-button" key={id} onClick={() => onOpenTodo?.(task)}
-                title={task.title}>
-                {summarizeTodoTitle(task.title)} · {t(todoStatusLabel[task.status])}
-              </button>
-            ) : (
-              <span className="chip orange" key={id} title={id}>{t("前置 Todo 不可用")}</span>
-            ))}
-            {startBlock && tab !== "sessions" && !closed
-              ? <p className="todo-action-hint" role="status">{startBlock}</p> : null}
-          </div>
-        ) : null}
-        {progress ? (() => {
+        {startFromOverview && startHint ? <p id="todo-start-hint" className="todo-action-hint">{startHint}</p> : null}
+        {progress && !closed ? (() => {
           const progressLine = t("最近进展 {0}% · {1}", String(progress.percent), progress.summary);
           const compactProgressLine = progressLine.replace(/\s+/g, " ").trim();
           return (
@@ -1119,8 +1140,9 @@ export function TodoDetail({
               <p className="todo-reported-progress-summary" title={progressLine}>{compactProgressLine}</p>
               <span className="settings-row-meta">{progressAgent?.name ?? t("Agent")} · {dateTime(progress.reportedAt)}</span>
               {progressSession ? (
-                <button className="ghost-button" type="button" onClick={() => selectConversation(progressSession)}>
-                  {t("查看汇报会话")}
+                <button className="ghost-button todo-quiet" type="button" onClick={() => selectConversation(progressSession)}
+                  aria-label={t("查看汇报会话")} data-tooltip={t("查看汇报会话")}>
+                  <MessageCircle size={14} aria-hidden="true" /><span>{t("查看汇报会话")}</span>
                 </button>
               ) : null}
             </div>
@@ -1136,37 +1158,26 @@ export function TodoDetail({
       </div>
 
       <div className="todo-detail-nav">
-        <div className="tabs" role="group" aria-label={t("Todo 详情")}>
-          <button className={`tab${tab === "sessions" ? " active" : ""}`} aria-pressed={tab === "sessions"} onClick={() => {
-            if (tab === "sessions" && (evidence || historySession)) showCurrentConversation();
-            else setTab("sessions");
-          }}>
-            {t("对话")}
-          </button>
-          <button className={`tab${tab === "overview" ? " active" : ""}`} aria-pressed={tab === "overview"} onClick={() => {
-            if (evidence?.tab === "overview") backFromEvidence();
-            else setTab("overview");
-          }}>
-            {t("概览")}
-          </button>
-          <button className={`tab${tab === "plan" ? " active" : ""}`} aria-pressed={tab === "plan"} onClick={() => setTab("plan")}>
-            {t("计划") + " "} {todo.plan.length > 0 ? `· ${todo.plan.length}` : ""}
-          </button>
-          <button className={`tab${tab === "diff" ? " active" : ""}`} aria-pressed={tab === "diff"} onClick={() => setTab("diff")}>
-            {t("变更") + " "} {diff?.hasChanges ? "·" : ""}
-          </button>
-          <button className={`tab${tab === "followups" ? " active" : ""}`} aria-pressed={tab === "followups"} onClick={() => {
-            if (evidence?.tab === "followups") backFromEvidence();
-            else setTab("followups");
-          }}>
-            {t("定时跟进")}
-          </button>
-          <button className={`tab${tab === "memory" ? " active" : ""}`} aria-pressed={tab === "memory"} onClick={() => {
-            if (evidence?.tab === "memory") backFromEvidence();
-            else setTab("memory");
-          }}>
-            {t("记忆") + " "} {memoryCount > 0 ? `· ${memoryCount}` : ""}
-          </button>
+        <div className="tabs" role="group" aria-label={t("Todo 详情")} onKeyDown={(event) => navigateButtons(event)}>
+          {([
+            ["sessions", "对话", MessageCircle, ""],
+            ["overview", "概览", FileText, ""],
+            ["plan", "计划", ListChecks, todo.plan.length || ""],
+            ["diff", "变更", GitCompare, diff?.hasChanges ? "·" : ""],
+            ["followups", "定时跟进", CalendarClock, ""],
+            ["memory", "记忆", NotebookText, memoryCount || ""],
+          ] as const).map(([key, label, Icon, count]) => (
+            <button key={key} type="button" className={`tab${tab === key ? " active" : ""}`}
+              aria-pressed={tab === key} tabIndex={tab === key ? 0 : -1}
+              onClick={() => {
+                if (key === "sessions" && tab === key && (evidence || historySession)) showCurrentConversation();
+                else if (evidence?.tab === key) backFromEvidence();
+                else setTab(key);
+              }}>
+              <Icon size={14} aria-hidden="true" />{t(label)}
+              {count ? <span className="todo-tab-count">{count}</span> : null}
+            </button>
+          ))}
         </div>
         {tab === "sessions" && (evidenceSession || historySession) ? (
           <div className="todo-session-toolbar todo-evidence-toolbar">
@@ -1201,7 +1212,8 @@ export function TodoDetail({
         />
         {tab === "sessions" ? (
           <>
-            {!readOnly && showAttentionBanner ? attentionBanner(displayedSession, false) : null}
+            {!readOnly && showAttentionBanner && (!attentionSession || attentionSession.id === displayedSessionId)
+              ? attentionBanner(displayedSession, false) : null}
             {!readOnly && otherPendingRequests.length > 0 ? (
               <div className="todo-sessions-pending-banner" role="status">
                 <span>
@@ -1358,37 +1370,72 @@ export function TodoDetail({
 
         {tab === "overview" ? (
           <>
-            {showAttentionBanner ? attentionBanner(activeSession, true) : null}
-            <TodoDelegations todo={todo} sessions={sessions} onOpenTodo={onOpenTodo}
-              onOpenConversation={(session) => selectConversation(session, false)} />
-            <div className="card todo-overview-content">
-              <section>
-                <h3>{t("描述")}</h3>
-                <div className="todo-field-content">
-                  {todo.description || t("还没有描述。点右上角「编辑」补上背景和约束。")}
+            {showAttentionBanner ? attentionBanner(attentionSession ?? activeSession, true) : null}
+            {todo.status === "blocked" && !stageAction && formattedNeedsMeReason ? (
+              <div className="todo-attention-banner" role="status">
+                <div className="todo-attention-banner-main">
+                  <CircleAlert size={16} aria-hidden="true" />{formattedNeedsMeReason}
+                </div>
+              </div>
+            ) : null}
+            {prerequisites.length > 0 ? (
+              <section className="todo-prerequisites">
+                <h3><Link2 size={14} aria-hidden="true" />{t("前置 Todo")}</h3>
+                {startBlock && !closed ? <p className="todo-action-hint" role="status">{startBlock}</p> : null}
+                <div>
+                  {prerequisites.map(({ id, task }) => task ? (
+                    <button type="button" key={id} disabled={!onOpenTodo}
+                      className={nextStep?.kind === "prerequisite" && id === nextStep.id && onOpenTodo ? "primary-button" : "ghost-button"}
+                      onClick={() => onOpenTodo?.(task)} title={task.title}>
+                      <TodoStageIcon status={task.status} />
+                      <span>{summarizeTodoTitle(task.title)} · {t(todoStatusLabel[task.status])}</span>
+                    </button>
+                  ) : !closed && blocker?.id === id ? null : (
+                    <span className="chip orange" key={id} title={id}>{t("前置 Todo 不可用")}</span>
+                  ))}
                 </div>
               </section>
+            ) : null}
+            <div className="card todo-overview-content">
               {todo.doneWhen && !showingReview ? (
                 <section>
-                  <h3>{t("完成标准")}</h3>
+                  <h3><ListChecks size={15} aria-hidden="true" />{t("完成标准")}</h3>
                   <div className="todo-field-content">{todo.doneWhen}</div>
                 </section>
               ) : null}
+              <section>
+                <h3><FileText size={14} aria-hidden="true" />{t("描述")}</h3>
+                <div className={`todo-field-content${todo.description ? "" : " todo-field-empty"}`}>
+                  {todo.description || t(archived ? "还没有描述。" : "还没有描述。点右上角「编辑」补上背景和约束。")}
+                </div>
+              </section>
               {showFullTitle ? (
                 <details className="todo-full-title">
                   <summary>{t("完整标题")}</summary>
                   <div className="todo-field-content">{todo.title}</div>
                 </details>
               ) : null}
-              {progress && (progress.summary.includes("\n") || progress.summary.length > 90) ? (
+              {progress && (closed || progress.summary.includes("\n") || progress.summary.length > 90) ? (
                 <section>
                   <h3>{t("最近进展")} · {progress.percent}%</h3>
                   <div className="todo-field-content">{progress.summary}</div>
+                  {closed && progressSession ? (
+                    <button type="button" className="ghost-button todo-quiet" onClick={() => selectConversation(progressSession)}>
+                      <MessageCircle size={14} aria-hidden="true" />{t("查看汇报会话")}
+                    </button>
+                  ) : null}
                 </section>
               ) : null}
             </div>
-            <div className="card">
-              <h3>{t("属性")}</h3>
+            <TodoDelegations todo={todo} sessions={sessions} onOpenTodo={onOpenTodo}
+              onOpenConversation={(session) => selectConversation(session, false)} />
+            <TodoPullRequests todo={todo} onOpenLink={openLink} />
+            <details className="todo-properties">
+              <summary>
+                <Layers size={14} aria-hidden="true" />{t("属性")}
+                <span>{workspaces.length ? workspaces.map((workspace) => workspace.name).join("、") : t("临时工作区")}</span>
+                <ChevronDown size={14} aria-hidden="true" />
+              </summary>
               <div className="kv">
                 <span className="k">{t("状态")}</span>
                 <span>{t(todoStatusLabel[todo.status])}
@@ -1400,6 +1447,8 @@ export function TodoDetail({
                     <span>{dateTime(todo.completedAt)}</span>
                   </>
                 ) : null}
+                {closed && todo.plannedStartAt ? <><span className="k">{t("计划开始")}</span><span>{dateTime(todo.plannedStartAt)}</span></> : null}
+                {closed && todo.dueAt ? <><span className="k">{t("截止")}</span><span>{dateTime(todo.dueAt)}</span></> : null}
                 <span className="k">{t("优先级")}</span>
                 <span>{t(priorityLabel[todo.priority])}</span>
                 <span className="k">{t("象限")}</span>
@@ -1425,35 +1474,59 @@ export function TodoDetail({
                 <span className="k">{t("创建时间")}</span>
                 <span>{dateTime(todo.createdAt)}</span>
               </div>
-            </div>
-            <TodoPullRequests todo={todo} onOpenLink={openLink} />
+            </details>
             <footer className="todo-overview-footer">
               <div className="todo-overview-tools">
-                <button type="button" className="ghost-button" onClick={() => void copyHandoff()}>{t("复制交接摘要")}</button>
+                <button type="button" className="ghost-button todo-quiet" onClick={() => void copyHandoff()}>
+                  <Copy size={14} aria-hidden="true" />{t("复制交接摘要")}
+                </button>
                 {onOpenSharedCopy ? <TodoCopyActions todo={todo} onOpen={onOpenSharedCopy} /> : null}
               </div>
               <div className="todo-overview-lifecycle">
                 <div className="todo-workflow-actions">
                   {!archived ? (
-                    <>
-                      <button type="button" className="ghost-button" disabled={!online || detailBusy || (!closed && Boolean(closureBlock))}
-                        aria-describedby={!online || (!closed && closureBlock) ? "todo-close-hint" : undefined}
-                        onClick={() => void updateStatus(closed ? "ready" : "done")}>
-                        {t(closed ? "重新打开" : "标记完成")}
-                      </button>
-                      <button type="button" className="ghost-button" disabled={!online || detailBusy || Boolean(closureBlock)}
-                        aria-describedby={!online || closureBlock ? "todo-close-hint" : undefined}
-                        onClick={() => void updateStatus("archived")}>{t("归档")}</button>
-                    </>
+                    <button type="button" className="ghost-button" disabled={!online || detailBusy || (!closed && Boolean(closureBlock))}
+                      aria-describedby={!online || (!closed && closureBlock) ? "todo-close-hint" : undefined}
+                      onClick={() => void updateStatus(closed ? "ready" : "done")}>
+                      {closed ? <RotateCcw size={14} aria-hidden="true" /> : <CircleCheck size={14} aria-hidden="true" />}
+                      {t(closed ? "重新打开" : "标记完成")}
+                    </button>
                   ) : null}
-                  <button
-                    type="button"
-                    className="settings-entity-delete"
-                    disabled={!online || detailBusy || running}
-                    onClick={() => void deleteTodo()}
-                  >
-                    {t("删除 Todo")}
+                  <button type="button" className="ghost-button todo-quiet todo-more" ref={moreButton}
+                    popoverTarget={moreId} aria-label={t("更多操作")} data-tooltip={t("更多操作")}>
+                    <Ellipsis size={17} aria-hidden="true" />
                   </button>
+                  <div id={moreId} role="group" aria-label={t("更多操作")} popover="auto" tabIndex={-1}
+                    className="choice-popover todo-more-actions"
+                    onToggle={(event) => {
+                      if (event.newState === "open") event.currentTarget.focus({ preventScroll: true });
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        event.currentTarget.hidePopover();
+                        moreButton.current?.focus({ preventScroll: true });
+                      } else navigateButtons(event, true);
+                    }}
+                    onClick={(event) => {
+                      if ((event.target as Element).closest("button")) {
+                        event.currentTarget.hidePopover();
+                        moreButton.current?.focus({ preventScroll: true });
+                      }
+                    }}>
+                    {!archived ? (
+                      <button type="button" disabled={!online || detailBusy || Boolean(closureBlock)}
+                        aria-describedby={!online || closureBlock ? "todo-close-hint" : undefined}
+                        onClick={() => void updateStatus("archived")}>
+                        <Archive size={14} aria-hidden="true" />{t("归档")}
+                      </button>
+                    ) : null}
+                    <button type="button" className="todo-delete" disabled={!online || detailBusy || running}
+                      onClick={() => void deleteTodo()}>
+                      <Trash2 size={14} aria-hidden="true" />{t("删除 Todo")}
+                    </button>
+                  </div>
                 </div>
                 {!online || (!archived && closureBlock) || runningBlock ? (
                   <p id="todo-close-hint" className="todo-action-hint">
@@ -1471,7 +1544,7 @@ export function TodoDetail({
               <EmptyState
                 icon="tasks"
                 title={t("还没有计划")}
-                action={!archived ? (
+                action={!closed && !startBlock ? (
                   <button
                     className="primary-button"
                     onClick={() => {
@@ -1480,11 +1553,11 @@ export function TodoDetail({
                       showCurrentConversation(undefined, true);
                     }}
                   >
-                    {t("让 Agent 拆计划")}
+                    <ClipboardList size={15} aria-hidden="true" />{t("让 Agent 拆计划")}
                   </button>
                 ) : undefined}
               >
-                {t("开一个会话，让 Agent 先只读分析、拆出可验证的步骤。")}
+                {closed ? null : startBlock ?? t("开一个会话，让 Agent 先只读分析、拆出可验证的步骤。")}
               </EmptyState>
             ) : (
               todo.plan.map((step) => {
@@ -1494,7 +1567,7 @@ export function TodoDetail({
                     className={`plan-step${step.status === "blocked" || step.status === "failed" ? " attention" : ""}`}
                     key={step.id}
                   >
-                    <span className={`step-icon ${icon.className}`}>{icon.glyph}</span>
+                    <span className={`step-icon ${icon.className}`}><icon.Icon size={14} aria-hidden="true" /></span>
                     <div className="step-main">
                       <b>{step.title}</b>
                       {step.detail ? <div className="step-sub">{step.detail}</div> : null}

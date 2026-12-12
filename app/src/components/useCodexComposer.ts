@@ -4,19 +4,7 @@ import { configuredEffort } from "../lib/model-favorites";
 import { useApp } from "../state";
 import { readChoicePreferences, removeChoicePreferences, writeChoicePreferences } from "./useAcpConversation";
 
-export function reasoningName(value: string) {
-  const labels: Record<string, string> = {
-    none: "None",
-    minimal: "Minimal",
-    low: "Low",
-    medium: "Medium",
-    high: "High",
-    xhigh: "Extra High",
-    max: "Max",
-    ultra: "Ultra",
-  };
-  return labels[value] ?? value;
-}
+export { formatEffortLabel as reasoningName } from "../lib/format";
 
 export const codexPermissionLabels: Record<CodexPermissionPreset, string> = {
   "ask-for-approval": "需审批",
@@ -40,14 +28,17 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const { rpc } = useApp();
   const scope = session?.workspaceId ?? workspaceId;
   const agentId = session?.agentId ?? agent?.id;
-  const recentKey = `agenta.codex.recent:${agentId}`;
-  const projectKey = `agenta.codex.default:${agentId}:${scope}`;
-  const draftKey = `${agentId}:${scope}`;
+  const accountId = (session ?? agent)?.codexAccountId;
+  const agentKey = accountId ? `${agentId}:${accountId}` : agentId;
+  const recentKey = `agenta.codex.recent:${agentKey}`;
+  const projectKey = `agenta.codex.default:${agentKey}:${scope}`;
+  const draftKey = `${agentKey}:${scope}`;
   const [draft, setDraft] = useState<{ key: string; options: CodexTurnOptions }>();
   const [saved, setSaved] = useState<Session>();
   const [saving, setSaving] = useState(false);
   const lock = useRef(false);
-  const current = saved && session && saved.id === session.id && saved.updatedAt >= session.updatedAt ? saved : session;
+  const current = saved && session && saved.id === session.id && saved.agentId === session.agentId
+    && saved.codexAccountId === session.codexAccountId && saved.updatedAt >= session.updatedAt ? saved : session;
   const remembered = !preferAgentPreset && scope ? readChoicePreferences<CodexTurnOptions>(projectKey) : undefined;
   const defaultModel = models.find((model) => model.id === remembered?.model);
   const permissionPreference = !permissions.standalone
@@ -65,7 +56,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const sessionId = session?.id;
   const groupId = session?.groupId ?? permissions.groupId;
   const needsProbe = permissions.discover && !permissions.reported;
-  const probeKey = JSON.stringify([sessionId, agentId, scope, groupId, session?.worktreePath, agent?.updatedAt]);
+  const probeKey = JSON.stringify([sessionId, agentKey, scope, groupId, session?.worktreePath, agent?.updatedAt]);
   const [catalog, setCatalog] = useState<{ key: string; presets: CodexPermissionPreset[] }>();
   // An empty response is a resolved catalog. Until then the composer can show the current mode.
   const permissionPresets = permissions.reported ?? (catalog?.key === probeKey ? catalog.presets : undefined);

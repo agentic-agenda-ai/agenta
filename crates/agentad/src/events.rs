@@ -8,7 +8,7 @@ use chrono::Utc;
 use tokio::sync::mpsc;
 
 const WAITING_APPROVAL_REASON: &str = "等待审批";
-pub(crate) const FAILED_REASON: &str = "会话失败，需要处理";
+pub(crate) const FAILED_REASON: &str = agenta_core::service::SESSION_FAILED_REASON;
 
 pub async fn consume(
     state: AppState,
@@ -209,7 +209,7 @@ pub(crate) async fn record_locked(
                 Ok(None) => {}
             }
         }
-        if current {
+        if current_turn {
             if let Err(error) = sync_todo(
                 state,
                 &session,
@@ -260,6 +260,11 @@ async fn sync_todo(
         return Ok(());
     }
 
+    let status = if event.kind == SessionEventKind::Status {
+        event.status.as_deref().and_then(parse_status)
+    } else {
+        None
+    };
     let stalled = todo.status == TodoStatus::NeedsMe
         && todo.needs_me_reason.as_deref() == Some(crate::watchdog::STALLED_REASON);
     let resolving_approval = previous_approval_title
@@ -282,133 +287,75 @@ async fn sync_todo(
             | SessionEventKind::Plan
     ) || (event.kind == SessionEventKind::TurnCompleted
         && event.status.as_deref() != Some("failed"))
-        || (event.kind == SessionEventKind::Status
-            && matches!(
-                event.status.as_deref().and_then(parse_status),
-                Some(
-                    SessionStatus::Starting
-                        | SessionStatus::Running
-                        | SessionStatus::WaitingInput
-                        | SessionStatus::Interrupted
-                        | SessionStatus::Completed
-                )
-            ));
-    if stalled && clears_stalled {
-        if let Some(other) = other_pending_reason(state, todo_id, &session.id).await? {
-            if todo.needs_me_reason.as_deref() != Some(other.as_str()) {
-                todo.needs_me_reason = Some(other);
-                changed = true;
-            }
-        } else {
-            todo.status = TodoStatus::InProgress;
-            todo.needs_me_reason = None;
+        || matches!(
+            status,
+            Some(
+                SessionStatus::Starting
+                    | SessionStatus::Running
+                    | SessionStatus::WaitingInput
+                    | SessionStatus::Interrupted
+                    | SessionStatus::Completed
+            )
+        );
+    let running = status == Some(SessionStatus::Running);
+    let failed = status == Some(SessionStatus::Failed)
+        || (event.kind == SessionEventKind::TurnCompleted
+            && session.status == SessionStatus::Failed);
+    // A provider may finish or interrupt a turn without a separate ApprovalResolved.
+    let released = todo.status == TodoStatus::NeedsMe
+        && ((resolving_approval
+            && session.pending_approval.is_none()
+            && session.status != SessionStatus::WaitingApproval)
+            || (stalled && clears_stalled)
+            || (running
+                && matches!(
+                    todo.needs_me_reason.as_deref(),
+                    Some(FAILED_REASON | RESTART_NEEDS_ME_REASON | LEGACY_RESTART_NEEDS_ME_REASON)
+                )));
+    let reason = if status == Some(SessionStatus::WaitingApproval) {
+        Some(
+            session
+                .pending_approval
+                .as_ref()
+                .map(|a| a.title.clone())
+                .or_else(|| event.title.clone())
+                .unwrap_or_else(|| WAITING_APPROVAL_REASON.to_string()),
+        )
+    } else if event.kind == SessionEventKind::ApprovalRequested {
+        session.pending_approval.as_ref().map(|a| a.title.clone())
+    } else if released || failed || running {
+        remaining_reason(state, todo_id, session, released || failed).await?
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        if todo.status != TodoStatus::NeedsMe
+            || todo.needs_me_reason.as_deref() != Some(reason.as_str())
+        {
+            todo.status = TodoStatus::NeedsMe;
+            todo.needs_me_reason = Some(reason);
             changed = true;
         }
+    } else if released {
+        todo.status = TodoStatus::InProgress;
+        todo.needs_me_reason = None;
+        changed = true;
+    } else if running && matches!(todo.status, TodoStatus::Ready | TodoStatus::Unscheduled) {
+        if let Some(todo) = state.store.mark_todo_started(todo_id).await? {
+            state.broadcast(ServerEvent::TodoUpserted { todo });
+        }
     }
-    let reason = todo.needs_me_reason.as_deref();
-    match event.kind {
-        SessionEventKind::Status => {
-            if let Some(status) = event.status.as_deref().and_then(parse_status) {
-                match status {
-                    SessionStatus::Running => {
-                        if let Some(reason) =
-                            other_pending_reason(state, todo_id, &session.id).await?
-                        {
-                            if todo.status != TodoStatus::NeedsMe
-                                || todo.needs_me_reason.as_deref() != Some(reason.as_str())
-                            {
-                                todo.status = TodoStatus::NeedsMe;
-                                todo.needs_me_reason = Some(reason);
-                                changed = true;
-                            }
-                        } else if matches!(todo.status, TodoStatus::Ready | TodoStatus::Unscheduled)
-                        {
-                            if let Some(todo) = state.store.mark_todo_started(todo_id).await? {
-                                state.broadcast(ServerEvent::TodoUpserted { todo });
-                            }
-                        } else if todo.status == TodoStatus::NeedsMe
-                            && (resolving_approval
-                                || matches!(
-                                    reason,
-                                    Some(
-                                        FAILED_REASON
-                                            | RESTART_NEEDS_ME_REASON
-                                            | LEGACY_RESTART_NEEDS_ME_REASON
-                                            | crate::watchdog::STALLED_REASON
-                                    )
-                                ))
-                        {
-                            // Only clear reasons created by runtime reconciliation.
-                            todo.status = TodoStatus::InProgress;
-                            todo.needs_me_reason = None;
-                            changed = true;
-                        }
-                    }
-                    SessionStatus::Failed => {
-                        if todo.status != TodoStatus::NeedsMe || reason != Some(FAILED_REASON) {
-                            todo.status = TodoStatus::NeedsMe;
-                            todo.needs_me_reason = Some(FAILED_REASON.to_string());
-                            changed = true;
-                        }
-                    }
-                    SessionStatus::WaitingApproval => {
-                        let reason = session
-                            .pending_approval
-                            .as_ref()
-                            .map(|approval| approval.title.clone())
-                            .or_else(|| event.title.clone())
-                            .unwrap_or_else(|| WAITING_APPROVAL_REASON.to_string());
-                        if todo.status != TodoStatus::NeedsMe
-                            || todo.needs_me_reason.as_deref() != Some(reason.as_str())
-                        {
-                            todo.status = TodoStatus::NeedsMe;
-                            todo.needs_me_reason = Some(reason);
-                            changed = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+    if event.kind == SessionEventKind::Plan {
+        let steps = parse_plan(event);
+        if !steps.is_empty() {
+            let done = steps
+                .iter()
+                .filter(|step| step.status == StepStatus::Done)
+                .count();
+            todo.progress = ((done * 100) / steps.len()) as i32;
+            todo.plan = steps;
+            changed = true;
         }
-        SessionEventKind::ApprovalRequested => {
-            if let Some(approval) = session.pending_approval.as_ref() {
-                if todo.status != TodoStatus::NeedsMe
-                    || todo.needs_me_reason.as_deref() != Some(approval.title.as_str())
-                {
-                    todo.status = TodoStatus::NeedsMe;
-                    todo.needs_me_reason = Some(approval.title.clone());
-                    changed = true;
-                }
-            }
-        }
-        SessionEventKind::ApprovalResolved => {
-            if let Some(reason) = other_pending_reason(state, todo_id, &session.id).await? {
-                if todo.status != TodoStatus::NeedsMe
-                    || todo.needs_me_reason.as_deref() != Some(reason.as_str())
-                {
-                    todo.status = TodoStatus::NeedsMe;
-                    todo.needs_me_reason = Some(reason);
-                    changed = true;
-                }
-            } else if todo.status == TodoStatus::NeedsMe && resolving_approval {
-                todo.status = TodoStatus::InProgress;
-                todo.needs_me_reason = None;
-                changed = true;
-            }
-        }
-        SessionEventKind::Plan => {
-            let steps = parse_plan(event);
-            if !steps.is_empty() {
-                let done = steps
-                    .iter()
-                    .filter(|step| step.status == StepStatus::Done)
-                    .count();
-                todo.progress = ((done * 100) / steps.len()) as i32;
-                todo.plan = steps;
-                changed = true;
-            }
-        }
-        _ => {}
     }
 
     if changed {
@@ -419,17 +366,19 @@ async fn sync_todo(
     Ok(())
 }
 
-async fn other_pending_reason(
+async fn remaining_reason(
     state: &AppState,
     todo_id: &str,
-    current_session_id: &str,
+    current: &Session,
+    restore_holds: bool,
 ) -> anyhow::Result<Option<String>> {
-    for session in state.store.sessions_for_todo(todo_id).await? {
-        if session.id == current_session_id || session.status == SessionStatus::Archived {
+    let sessions = state.store.sessions_for_todo(todo_id).await?;
+    for session in &sessions {
+        if session.id == current.id || session.status == SessionStatus::Archived {
             continue;
         }
-        if let Some(approval) = session.pending_approval {
-            return Ok(Some(approval.title));
+        if let Some(approval) = &session.pending_approval {
+            return Ok(Some(approval.title.clone()));
         }
         if session.status == SessionStatus::WaitingApproval
             || state
@@ -438,6 +387,57 @@ async fn other_pending_reason(
                 .await
         {
             return Ok(Some(WAITING_APPROVAL_REASON.to_string()));
+        }
+    }
+    // An ordinary start shouldn't resurrect historical failures after dismissal.
+    if !restore_holds {
+        return Ok(None);
+    }
+    if let Some(reason) =
+        agenta_core::actions::next_pending_reason_on(state.store.pool(), todo_id).await?
+    {
+        return Ok(Some(reason));
+    }
+    if sessions.iter().any(|s| s.status == SessionStatus::Failed) {
+        return Ok(Some(FAILED_REASON.to_string()));
+    }
+    for sibling in sessions {
+        if sibling.id == current.id
+            || !matches!(
+                sibling.status,
+                SessionStatus::Starting | SessionStatus::Running | SessionStatus::Interrupted
+            )
+        {
+            continue;
+        }
+        // A crash between append_event and save_session can leave event_count
+        // behind the log. Use the actual tail to identify the outstanding hold.
+        let last: Option<String> = sqlx::query_scalar(
+            "SELECT data FROM session_events WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(&sibling.id)
+        .fetch_optional(state.store.pool())
+        .await?;
+        let Some(last) = last else { continue };
+        let Some(data) = serde_json::from_str::<SessionEvent>(&last)?.data else {
+            continue;
+        };
+        if sibling.status == SessionStatus::Running
+            && data["watchdog"] == crate::watchdog::STALLED_MARKER
+        {
+            return Ok(Some(crate::watchdog::STALLED_REASON.to_string()));
+        }
+        if matches!(
+            sibling.status,
+            SessionStatus::Interrupted | SessionStatus::Starting
+        ) && ((data["interruption"] == "daemonRestart"
+            && data["previousTurnOutcome"] == "unknown")
+            || matches!(
+                data["restartRecovery"]["phase"].as_str(),
+                Some("restoring" | "restored" | "continuing" | "continuationFailed" | "failed")
+            ))
+        {
+            return Ok(Some(RESTART_NEEDS_ME_REASON.to_string()));
         }
     }
     Ok(None)

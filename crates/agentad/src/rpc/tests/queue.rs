@@ -12,6 +12,89 @@ async fn wait_for_empty_queue(state: &AppState, session_id: &str) {
 }
 
 #[tokio::test]
+async fn retry_and_late_error_keep_followups_in_order_until_the_current_turn_finishes() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = launch(&state, json!({
+        "agentId": group.lead_agent_id, "groupId": group.id, "temporaryWorkspace": true,
+    })).await.unwrap();
+    let id = &session.id;
+    wait_for_input(&mut updates, id).await;
+    {
+        let _update = state.session_updates.lock().await;
+        let mut running = agenta_runtime::status_event(id, SessionStatus::Running);
+        running.data = Some(json!({"turnId": "current"}));
+        crate::events::record_locked(&state, &mut running, true).await.unwrap();
+    }
+    let mut ids = Vec::new();
+    for text in ["first", "second"] {
+        let queue = dispatch(&state, "session.queueAdd", Some(json!({
+            "sessionId": id, "text": text,
+        }))).await.unwrap();
+        ids.push(queue["messages"][ids.len()]["id"].as_str().unwrap().to_owned());
+    }
+    {
+        let _update = state.session_updates.lock().await;
+        for (turn, retry) in [("current", true), ("previous", false)] {
+            let mut error = SessionEvent::new(id, 0, SessionEventKind::Error).text("disconnected");
+            error.data = Some(json!({"turnId": turn, "willRetry": retry, "modelConnectionLost": true}));
+            crate::events::record_locked(&state, &mut error, true).await.unwrap();
+            let queue = conversation_queue::list(&state, id).await.unwrap();
+            assert!(!queue.paused, "turn={turn}, retry={retry}");
+            assert_eq!(queue.error, None);
+            assert_eq!(queue.sending_id, None);
+            assert_eq!(queue.messages.len(), 2);
+        }
+        let mut done = SessionEvent::new(id, 0, SessionEventKind::TurnCompleted);
+        done.status = Some("completed".into());
+        done.data = Some(json!({"turn": {"id": "current"}}));
+        crate::events::record_locked(&state, &mut done, true).await.unwrap();
+        let mut idle = agenta_runtime::status_event(id, SessionStatus::WaitingInput);
+        crate::events::record_locked(&state, &mut idle, true).await.unwrap();
+    }
+    wait_for_empty_queue(&state, id).await;
+    let history = state.store.list_events(id, None).await.unwrap();
+    let accepted: Vec<_> = history.iter()
+        .filter(|event| event.kind == SessionEventKind::UserMessage)
+        .map(|event| event.data.as_ref().unwrap()["queueId"].as_str().unwrap())
+        .collect();
+    assert_eq!(accepted, ids);
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn stop_before_the_first_followup_survives_a_normal_turn_completion() {
+    // Hold the event pump so that the stop request, the queued input and
+    // the provider's final success are observed in this exact order.
+    let (state, _events) = fixture_with_events().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let mut session = launch(&state, json!({
+        "agentId": group.lead_agent_id, "groupId": group.id, "temporaryWorkspace": true,
+    })).await.unwrap();
+    session.status = SessionStatus::Running;
+    state.store.save_session(&session).await.unwrap();
+    let id = &session.id;
+    dispatch(&state, "session.interrupt", Some(json!({"sessionId": id}))).await.unwrap();
+    let added = dispatch(&state, "session.queueAdd", Some(json!({
+        "sessionId": id, "text": "wait for explicit resume",
+    }))).await.unwrap();
+    assert_eq!(added["paused"], true);
+    {
+        let _update = state.session_updates.lock().await;
+        let mut done = SessionEvent::new(id, 0, SessionEventKind::TurnCompleted).status("completed");
+        crate::events::record_locked(&state, &mut done, true).await.unwrap();
+        let mut idle = agenta_runtime::status_event(id, SessionStatus::WaitingInput);
+        crate::events::record_locked(&state, &mut idle, true).await.unwrap();
+    }
+    let held = dispatch(&state, "session.queue", Some(json!({"sessionId": id}))).await.unwrap();
+    assert_eq!(held, added);
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn queue_send_now_keeps_the_item_when_the_visible_codex_turn_changes() {
     let state = fixture().await;
     let (group, _) = team(&state, "personal", Vec::new()).await;
@@ -89,6 +172,41 @@ async fn codex_steer_opt_in_queues_an_expired_message_with_its_attachment() {
     }))).await.unwrap();
     assert_eq!(attachment["dataBase64"], "bm90ZQ==");
     consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn restart_reconciles_only_the_persisted_queue_receipt_and_holds_the_rest() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let session = launch(&state, json!({
+        "agentId": group.lead_agent_id, "groupId": group.id, "temporaryWorkspace": true,
+    })).await.unwrap();
+    let id = &session.id;
+    state.runtime_manager.stop_for_history(id).await.unwrap();
+    state.store.save_conversation_queue(id, &json!({
+        "entries": [
+            {"id": "pending", "text": "same text", "attachments": []},
+            {"id": "accepted", "text": "same text", "attachments": []},
+        ],
+        "paused": false, "sending_id": "accepted", "steering": true,
+    })).await.unwrap();
+    // Crash between append_event and after_event. Matching by text would
+    // drop the other message, which is still awaiting explicit delivery.
+    let mut receipt = agenta_runtime::manager::queued_user_message_event(
+        id, "same text", &[], Some("accepted"),
+    );
+    state.store.append_event(&mut receipt).await.unwrap();
+    for _ in 0..2 {
+        conversation_queue::recover(&state).await.unwrap();
+        let queue = conversation_queue::list(&state, id).await.unwrap();
+        assert!(queue.paused);
+        assert_eq!(queue.sending_id, None);
+        assert_eq!(queue.error, None);
+        assert_eq!(queue.messages.len(), 1);
+        assert_eq!(queue.messages[0].id, "pending");
+        assert!(!state.runtime_manager.is_running(id).await);
+    }
     cleanup(state).await;
 }
 
@@ -247,6 +365,7 @@ async fn terminal_failure_pauses_the_queue_and_resumes_the_same_message() {
         .await
         .unwrap();
     assert!(paused.paused);
+    assert_eq!(paused.error, error.text);
     assert_eq!(paused.messages.len(), 1);
     assert_eq!(paused.messages[0].id, queued_id);
     assert_eq!(paused.sending_id, None);

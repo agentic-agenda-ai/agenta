@@ -112,6 +112,12 @@ pub(crate) async fn deliver(state: &AppState, event: &automation::Event) -> Resu
         evidence.as_deref(),
     );
     let runtime_env = state.runtime_env_for(prepared.chief_agent.runtime).await;
+    let codex_source_home = match crate::rpc::codex_accounts::source_home(
+        state, prepared.chief_agent.codex_account_id.as_deref(),
+    ).await {
+        Ok(home) => home,
+        Err(error) => return finish_locked(state, &payload, prepared.review, Err(error.message), event).await,
+    };
     let ctx = RuntimeContext {
         session_id: format!("chief-review-{}", agenta_core::new_id()),
         agent: prepared.chief_agent.clone(),
@@ -119,7 +125,7 @@ pub(crate) async fn deliver(state: &AppState, event: &automation::Event) -> Resu
         workspace: None,
         cwd: prepared.cwd,
         approval_reviewer: ApprovalReviewer::User,
-        codex_source_home: state.codex_source_home.clone(),
+        codex_source_home,
         agenta_home: state.home.clone(),
         mcp: None,
         resume_session_id: None,

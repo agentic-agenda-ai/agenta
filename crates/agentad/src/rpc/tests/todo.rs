@@ -569,3 +569,115 @@ async fn ask_user_reason_and_todo_complete_and_delete_cleanup() {
     assert_eq!(detached_child.parent_id, None);
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn parallel_runtime_approval_restores_the_unanswered_question() {
+    let state = fixture().await;
+    let (todo, origin) = todo_for_acceptance(&state).await;
+    let other = launch(&state, json!({"todoId": todo.id})).await.unwrap();
+    state.runtime_manager.stop_all().await;
+    let question = dispatch(
+        &state,
+        "session.askUser",
+        Some(json!({"sessionId": origin.id, "question": "Which release?"})),
+    )
+    .await
+    .unwrap();
+    let mut waiting = agenta_runtime::status_event(&other.id, SessionStatus::WaitingApproval);
+    crate::events::record_locked(&state, &mut waiting, true)
+        .await
+        .unwrap();
+    let mut resolved = SessionEvent::new(&other.id, 0, SessionEventKind::ApprovalResolved);
+    crate::events::record_locked(&state, &mut resolved, true)
+        .await
+        .unwrap();
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::NeedsMe);
+    assert_eq!(
+        saved.needs_me_reason.as_deref(),
+        Some("等待回答：Which release?")
+    );
+
+    dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": question["id"], "decision": "answer", "feedback": "v2"})),
+    )
+    .await
+    .unwrap();
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::InProgress);
+    let event = agenta_core::automation::claim(&state.store, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.payload["sessionId"], origin.id);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn parallel_failure_survives_sibling_approval_and_progress_until_retry() {
+    let state = fixture().await;
+    let (todo, first) = todo_for_acceptance(&state).await;
+    let second = launch(&state, json!({"todoId": todo.id})).await.unwrap();
+    state.runtime_manager.stop_all().await;
+    let mut failure = SessionEvent::new(&first.id, 0, SessionEventKind::TurnCompleted);
+    failure.status = Some("failed".into());
+    for (mut event, expected) in [
+        (failure, Some(crate::events::FAILED_REASON)),
+        (
+            agenta_runtime::status_event(&second.id, SessionStatus::WaitingApproval),
+            Some("等待审批"),
+        ),
+        (
+            agenta_runtime::status_event(&second.id, SessionStatus::WaitingInput),
+            Some(crate::events::FAILED_REASON),
+        ),
+        (
+            agenta_runtime::status_event(&second.id, SessionStatus::Running),
+            Some(crate::events::FAILED_REASON),
+        ),
+        (
+            agenta_runtime::status_event(&first.id, SessionStatus::Running),
+            None,
+        ),
+    ] {
+        crate::events::record_locked(&state, &mut event, true)
+            .await
+            .unwrap();
+        let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+        assert_eq!(saved.needs_me_reason.as_deref(), expected);
+        assert_eq!(saved.status == TodoStatus::NeedsMe, expected.is_some());
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn parallel_restart_keeps_the_interrupted_sibling_until_both_resume() {
+    let state = fixture().await;
+    let (todo, first) = todo_for_acceptance(&state).await;
+    let second = launch(&state, json!({"todoId": todo.id})).await.unwrap();
+    state.runtime_manager.stop_all().await;
+    // The provider event committed, but its session snapshot didn't.
+    let mut partial = SessionEvent::new(&first.id, 0, SessionEventKind::ToolStarted);
+    state.store.append_event(&mut partial).await.unwrap();
+    assert_eq!(
+        service::recover_active_sessions(&state.store)
+            .await
+            .unwrap(),
+        2
+    );
+    for (id, expected) in [
+        (&second.id, Some(service::RESTART_NEEDS_ME_REASON)),
+        (&first.id, None),
+    ] {
+        let mut resumed = agenta_runtime::status_event(id, SessionStatus::Running);
+        crate::events::record_locked(&state, &mut resumed, true)
+            .await
+            .unwrap();
+        let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+        assert_eq!(saved.needs_me_reason.as_deref(), expected);
+        assert!(saved.assignee_is_explicit);
+    }
+    cleanup(state).await;
+}

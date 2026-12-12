@@ -1,5 +1,6 @@
 import { t } from "../lib/i18n";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft } from "lucide-react";
 import type { ArchiveSessionParams, PendingAction, Project, ResolveActionParams, Session, SessionEvent,
   Todo, UpdateSessionSidebarParams, Workspace } from "../protocol";
 import { useApp } from "../state";
@@ -52,7 +53,7 @@ import "./agenda.css";
 const settingsTabs = [
   { id: "general", label: "通用", icon: "settings" },
   { id: "appearance", label: "外观", icon: "appearance" },
-  { id: "runtimes", label: "运行时", icon: "runtime" },
+  { id: "runtimes", label: "运行时与账号", icon: "runtime" },
   { id: "agents", label: "Agent 库", icon: "agent" },
   { id: "groups", label: "小组", icon: "team" },
   { id: "workspaces", label: "执行目录", icon: "folder" },
@@ -336,13 +337,17 @@ export function MainWindow() {
   const bookmarks = useRef(new Map<string, ListBookmark>());
   const [agendaNow, setAgendaNow] = useState(() => new Date());
   const [showNarrowDetail, setShowNarrowDetail] = useState(savedView?.narrowDetail ?? false);
+  const narrowBack = useRef<HTMLButtonElement>(null);
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(savedView?.todoId ?? null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(savedView?.sessionId ?? null);
   const [selectedLinkedSessionId, setSelectedLinkedSessionId] = useState<string | null>(savedView?.linkedSessionId ?? null);
   const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(savedView?.approvalId ?? null);
   const [conversationSelection, setConversationSelection] = useState<ConversationSelection>(savedView?.conversation ?? null);
   const draftRequest = useRef(0);
-  const [conversationRequest, setConversationRequest] = useState(0);
+  const [conversationRequest, setConversationRequest] = useState<{ id: number; reselectedTodoId?: string }>({ id: 0 });
+  function requestConversation(reselectedTodoId?: string) {
+    setConversationRequest(({ id }) => ({ id: id + 1, reselectedTodoId }));
+  }
   const [retainedApprovalTodo, setRetainedApprovalTodo] = useState<{ id: string } | null>(null);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>(savedView?.workspaceTab ?? "todo");
   const [sessionMode, setSessionMode] = useState<ConversationMode>(savedView?.sessionMode ?? "standalone");
@@ -668,23 +673,10 @@ export function MainWindow() {
       navigate(target.view);
     }
   });
-  const focusTodoSearch = useEffectEvent((event: KeyboardEvent) => {
-    if (!todoView || captureMode || conversationSearch || !searchField.current) return;
-    event.preventDefault();
-    searchField.current.focus();
-    searchField.current.select();
-  });
-  const openConversationSearch = useEffectEvent(() => {
-    if (captureMode || creatingSpace || joiningSpace || projectDialog || sessionPrompt) return;
-    if (!conversationView) {
-      setConversationSearch(true);
-      return;
-    }
-    const input = conversationSearchField.current;
-    if (!input) return;
-    setSessionMenu(undefined);
+  const dialogOpen = Boolean(captureMode || creatingSpace || joiningSpace || projectDialog);
+  function focusListSearch(input: HTMLInputElement) {
     const focus = () => {
-      if (conversationSearchField.current !== input) return;
+      if (!input.isConnected) return;
       input.focus();
       input.select();
     };
@@ -695,9 +687,24 @@ export function MainWindow() {
     } else {
       focus();
     }
+  }
+  const focusTodoSearch = useEffectEvent((event: KeyboardEvent) => {
+    if (!todoView || dialogOpen || conversationSearch || sessionPrompt || !searchField.current) return;
+    event.preventDefault();
+    focusListSearch(searchField.current);
+  });
+  const openConversationSearch = useEffectEvent(() => {
+    if (dialogOpen || sessionPrompt) return;
+    if (!conversationView) {
+      setConversationSearch(true);
+      return;
+    }
+    if (!conversationSearchField.current) return;
+    setSessionMenu(undefined);
+    focusListSearch(conversationSearchField.current);
   });
   const openCaptureShortcut = useEffectEvent((event: KeyboardEvent) => {
-    if (window.agenta?.toggleCapture || captureMode || creatingSpace || joiningSpace || projectDialog || view === "settings") return;
+    if (window.agenta?.toggleCapture || dialogOpen || view === "settings") return;
     event.preventDefault();
     openCapture();
   });
@@ -834,7 +841,14 @@ export function MainWindow() {
 
   function browse(next: View, destination: TodoShortcut | null = null) {
     const key = listKey(next, destination);
-    if (todoScopeView && key === listKey(view, scope)) return;
+    if (key === listKey(view, scope)) {
+      // A second click on the current destination also works as Back in a narrow window.
+      if (narrowBack.current?.getClientRects().length) {
+        backToList();
+        return;
+      }
+      if (todoScopeView) return;
+    }
     if (!navigate(next)) return;
     setSelectedScope(destination);
     const bookmarked = bookmarks.current.get(key);
@@ -845,7 +859,6 @@ export function MainWindow() {
   }
 
   function openScope(shortcut: TodoShortcut) {
-    if (view === "all" && scope?.kind === shortcut.kind && scope.id === shortcut.id) return;
     const result = browse("all", shortcut);
     if (!result || result.bookmarked) return;
     const includeArchived = shortcut.kind === "project" && projects?.some((project) =>
@@ -954,7 +967,7 @@ export function MainWindow() {
     }
     setShowNarrowDetail(true);
     if (selectedTodoId === todo.id) {
-      setConversationRequest((current) => current + 1);
+      requestConversation(todo.id);
     } else {
       setSelectedTodoId(todo.id);
       setSelectedSessionId(null);
@@ -965,7 +978,7 @@ export function MainWindow() {
     setShowNarrowDetail(true);
     setSelectedTodoId(todoId);
     setSelectedSessionId(sessionId);
-    setConversationRequest((current) => current + 1);
+    requestConversation();
   }
 
   function openTodoLocation(todoId: string, sessionId: string | null, todo?: Todo) {
@@ -1009,7 +1022,7 @@ export function MainWindow() {
     setSessionMode(mode);
     setConversationSelection(sessionId ? { sessionId, standalone: true } : null);
     setSelectedLinkedSessionId(sessionId ?? null);
-    setConversationRequest((current) => current + 1);
+    requestConversation();
     return true;
   }
 
@@ -1050,7 +1063,7 @@ export function MainWindow() {
     setShowNarrowDetail(true);
     setConversationSelection({ sessionId: session.id, scopeId: workspaceScopeId, standalone: !session.todoId });
     setSelectedLinkedSessionId(session.id);
-    setConversationRequest((current) => current + 1);
+    requestConversation();
   }
 
   async function runSessionAction(session: Session, action: SessionRowAction, name?: string, stopActive = false) {
@@ -1148,7 +1161,7 @@ export function MainWindow() {
     const session = activeSessions.find((entry) => entry.id === sessionId);
     setConversationSelection({ sessionId, scopeId: workspace.id, standalone: !session?.todoId });
     setSelectedLinkedSessionId(sessionId);
-    setConversationRequest((current) => current + 1);
+    requestConversation();
   }
 
   function retainTodoForDecision(todoId: string | null) {
@@ -1237,10 +1250,11 @@ export function MainWindow() {
       empty={empty} onSelect={selectTodo} />
   );
   const listTitle = conversationView ? conversationTitle : todoTitle;
-  const dialogOpen = Boolean(captureMode || creatingSpace || joiningSpace || projectDialog);
+  const online = connection === "online";
+  const listCount = conversationView ? conversationResultCount : todos.length + pendingStandalone.length;
   const quickCapture = view !== "settings" ? (
-    <button className="titlebar-capture" type="button" aria-keyshortcuts="Alt+Space" onClick={(event) => openCapture(event.currentTarget)}>
-      {t(view === "spaces" ? "个人快速录入" : "快速录入")} <kbd>⌥ Space</kbd>
+    <button className="titlebar-capture main-capture" type="button" aria-keyshortcuts="Alt+Space" onClick={(event) => openCapture(event.currentTarget)}>
+      {t(view === "spaces" ? "个人快速录入" : "快速录入")} <kbd aria-hidden="true">⌥ Space</kbd>
     </button>
   ) : null;
 
@@ -1284,11 +1298,11 @@ export function MainWindow() {
           inboxCount={inboxCount}
           needsMeCount={needsMeCount}
           todayCount={todayBuckets.size}
-          runningTodoCount={runningTodoCount}
-          runningStandaloneCount={runningStandaloneCount}
-          runningByProject={runningByProject}
-          runningByGroup={runningByGroup}
-          connected={connection === "online"}
+          runningTodoCount={online ? runningTodoCount : undefined}
+          runningStandaloneCount={online ? runningStandaloneCount : undefined}
+          runningByProject={online ? runningByProject : undefined}
+          runningByGroup={online ? runningByGroup : undefined}
+          connected={online}
           onView={browse}
           onShortcut={openScope}
           onPin={togglePin}
@@ -1362,8 +1376,7 @@ export function MainWindow() {
                             onChange={(mode) => openStandaloneSessions(undefined, mode)} />
                         </h2>
                       ) : <h2 title={listTitle}>{listTitle}</h2>}
-                      <span className="list-count">{t("{0} 项", conversationView ? conversationResultCount
-                        : todos.length + pendingStandalone.length)}</span>
+                      <span className="list-count">{t("{0} 项", listCount)}</span>
                     </div>
                     {projectScope ? (
                       <div className="list-context project-list-context">
@@ -1414,7 +1427,7 @@ export function MainWindow() {
                       </button>
                       <button type="button" aria-pressed={workspaceTab === "sessions"} onClick={() => {
                         setWorkspaceTab("sessions");
-                        setConversationRequest((current) => current + 1);
+                        requestConversation();
                       }}>
                         {t("对话")}
                       </button>
@@ -1551,7 +1564,10 @@ export function MainWindow() {
             </section>
 
             {detailOpen ? <div className="agenda-narrow-back">
-              <button type="button" className="ghost-button" onClick={backToList}>{t("返回列表")}</button>
+              <button type="button" className="navigation-back" ref={narrowBack} onClick={backToList}>
+                <ChevronLeft size={15} aria-hidden="true" />{t("返回列表")}
+              </button>
+              <span title={listTitle}>{listTitle}</span>
             </div> : null}
             {detailTodo ? (
               <TodoDetail
@@ -1560,7 +1576,8 @@ export function MainWindow() {
                 nextStep={nextSteps.get(detailTodo.id)}
                 selectedSessionId={linkedTodo ? selectedLinkedSessionId : selectedSessionId}
                 setSelectedSessionId={linkedTodo ? setSelectedLinkedSessionId : setSelectedSessionId}
-                conversationRequest={conversationRequest}
+                conversationRequest={conversationRequest.id}
+                followNextStep={!linkedTodo && conversationRequest.reselectedTodoId === detailTodo.id}
                 onApprove={approve}
                 onResolveAction={resolveAction}
                 onSessionProject={openSessionProject}
@@ -1588,8 +1605,16 @@ export function MainWindow() {
             ) : (
               <div className="detail-pane">
                 <div className="empty-state todo-detail-placeholder">
-                  <span className="side-icon" data-icon={conversationView ? "conversation" : "tasks"} aria-hidden="true" />
-                  <h3>{conversationView ? t("选择一段对话") : t("选择一条 Todo")}</h3>
+                  {listCount > 0 ? <>
+                    <span className="side-icon" data-icon={conversationView ? "conversation" : "tasks"} aria-hidden="true" />
+                    <h3>{conversationView ? t("选择一段对话") : t("选择一条 Todo")}</h3>
+                  </> : (
+                    <dl className="navigation-shortcuts">
+                      <dt>{t("快速录入")}</dt><dd><kbd>⌥ Space</kbd></dd>
+                      {!conversationView ? <><dt>{t("搜索 Todo")}</dt><dd><kbd>⌘ F</kbd></dd></> : null}
+                      <dt>{t("搜索对话")}</dt><dd><kbd>⌘ K</kbd></dd>
+                    </dl>
+                  )}
                 </div>
               </div>
             )}

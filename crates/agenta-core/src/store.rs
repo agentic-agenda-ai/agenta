@@ -1,5 +1,5 @@
 use agenta_protocol::{
-    Agent, AppSettings, ApprovalReviewer, ConversationSearchHit, CreateProjectParams, Group, Id,
+    Agent, AppSettings, ApprovalReviewer, CodexAccount, ConversationSearchHit, CreateProjectParams, Group, Id,
     InboxItem, Membership, Project, RouterRole, Session, SessionEvent, SessionStatus, Todo,
     Workspace,
 };
@@ -381,6 +381,31 @@ impl Store {
     }
 
     // -- agents ---------------------------------------------------------------
+
+    pub async fn list_codex_accounts(&self) -> Result<Vec<CodexAccount>> {
+        self.list("codex_account").await
+    }
+
+    pub async fn codex_account(&self, id: &str) -> Result<Option<CodexAccount>> {
+        self.get("codex_account", id).await
+    }
+
+    pub async fn save_codex_account(&self, account: &CodexAccount) -> Result<()> {
+        self.put("codex_account", &account.id, account).await
+    }
+
+    pub async fn remove_codex_account(&self, id: &str) -> Result<bool> {
+        let deleted = sqlx::query(
+            "DELETE FROM entities WHERE kind='codex_account' AND id=?
+             AND NOT EXISTS (SELECT 1 FROM entities WHERE kind IN ('agent','session')
+                             AND json_extract(data,'$.codexAccountId')=?)",
+        )
+        .bind(id)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(deleted.rows_affected() == 1)
+    }
 
     pub async fn list_agents(&self) -> Result<Vec<Agent>> {
         self.list("agent").await
@@ -974,6 +999,28 @@ impl Store {
         .execute(conn)
         .await?;
         Ok(seq)
+    }
+
+    /// A handoff changes who will execute subsequent messages. Keep the
+    /// timeline, reviewer override and target in sync across daemon restarts.
+    pub async fn save_session_handoff(
+        &self,
+        session: &mut Session,
+        status: &mut SessionEvent,
+        notice: &mut SessionEvent,
+        agent_changed: bool,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if agent_changed {
+            sqlx::query("DELETE FROM kv WHERE key=?")
+                .bind(session_approval_reviewer_key(&session.id))
+                .execute(&mut *tx)
+                .await?;
+        }
+        Self::save_session_with_event_on(&mut tx, session, status).await?;
+        Self::save_session_with_event_on(&mut tx, session, notice).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn save_session_with_event(

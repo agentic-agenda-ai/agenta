@@ -1,4 +1,4 @@
-import type { ModelInfo, RuntimeInfo, RuntimeKind } from "../protocol";
+import type { CodexAccount, ModelInfo, RuntimeInfo, RuntimeKind } from "../protocol";
 
 export type FavoriteModelRef = {
   runtime: RuntimeKind;
@@ -21,6 +21,10 @@ export type UnifiedModelChoice = {
 
 const FAVORITES_STORAGE_KEY = "agenta.composer.favoriteModels.v1";
 const MAX_FAVORITES = 18;
+
+function favoritesKey(accountId?: string | null) {
+  return accountId ? `${FAVORITES_STORAGE_KEY}:${accountId}` : FAVORITES_STORAGE_KEY;
+}
 
 const aicolateModelLabels = new Map([
   ["deepseek-ai/deepseek-v41-flash-1017-online", "DeepSeek-V4.1-Flash"],
@@ -80,6 +84,22 @@ export function configuredEffort(
 export function runtimeIsUsable(info: RuntimeInfo | undefined): boolean {
   if (!info) return false;
   return info.kind === "fake" || (info.available && info.adapterReady);
+}
+
+export function runtimesForAccount(
+  runtimes: RuntimeInfo[], accounts: CodexAccount[] | undefined, id?: string | null,
+): RuntimeInfo[] {
+  if (!id) return runtimes;
+  const account = accounts?.find((item) => item.id === id);
+  // Never substitute the default account's models during a profile change or removal.
+  const other = runtimes.filter((item) => item.kind !== "codex");
+  return account ? [account.runtime, ...other] : other;
+}
+
+export function matchesModel(query: string, ...fields: (string | undefined)[]): boolean {
+  const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[-_./\s]+/g, "");
+  const values = fields.filter((part): part is string => Boolean(part)).map(normalize);
+  return query.trim().split(/\s+/).every((token) => values.some((value) => value.includes(normalize(token))));
 }
 
 export function resolveRuntimeModels(
@@ -170,46 +190,12 @@ export function pickEffortForModel(
 export function defaultFavoritesForRuntimes(
   models: readonly UnifiedModelChoice[],
 ): FavoriteModelRef[] {
-  const wanted: FavoriteModelRef[] = [
-    { runtime: "codex", modelId: "gpt-6.2-sol" },
-    { runtime: "codex", modelId: "ferry/ferry-gpt-6-1-sol" },
-    { runtime: "codex", modelId: "gpt-6.2-astra" },
-    { runtime: "antigravity", modelId: "gemini-pro-orchestrator-neon" },
-    { runtime: "antigravity", modelId: "gemini-pro-orchestrator" },
-    { runtime: "antigravity", modelId: "gemini-4-neon" },
-    { runtime: "dsh", modelId: '["aicolate","deepseek-ai/deepseek-v41-flash-1017-online"]' },
-    { runtime: "dsh", modelId: '["deepseek-account","deepseek-flash"]' },
-  ];
-
-  const available = new Map(models.map((m) => [`${m.runtime}:${m.id}`, m]));
-  const picked: FavoriteModelRef[] = [];
-  const seen = new Set<string>();
-
-  for (const ref of wanted) {
-    const key = `${ref.runtime}:${ref.modelId}`;
-    if (available.has(key) && !seen.has(key)) {
-      seen.add(key);
-      picked.push(ref);
-      if (picked.length >= 6) return picked;
-    }
-  }
-
-  // Fill remaining slots with default or first models from each runtime so
-  // non-default environments still start with useful shortcuts.
-  for (const runtime of RUNTIME_ORDER) {
-    if (picked.length >= 6) break;
-    if (runtime === "fake") continue;
-    const runtimeModels = models.filter((m) => m.runtime === runtime);
-    const candidate = runtimeModels.find((m) => m.isDefault) ?? runtimeModels[0];
-    if (!candidate) continue;
-    const key = `${candidate.runtime}:${candidate.id}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      picked.push({ runtime: candidate.runtime, modelId: candidate.id });
-    }
-  }
-
-  return picked;
+  return RUNTIME_ORDER.flatMap((runtime) => {
+    if (runtime === "fake") return [];
+    const available = models.filter((model) => model.runtime === runtime);
+    const preferred = available.find((model) => model.isDefault) ?? available[0];
+    return preferred ? [{ runtime, modelId: preferred.id }] : [];
+  });
 }
 
 export function loadFavoriteModels(
@@ -217,11 +203,12 @@ export function loadFavoriteModels(
   storage: Pick<Storage, "getItem"> | undefined = typeof localStorage !== "undefined"
     ? localStorage
     : undefined,
+  accountId?: string | null,
 ): FavoriteModelRef[] {
   const valid = new Set(models.map((m) => `${m.runtime}:${m.id}`));
   if (storage) {
     try {
-      const raw = storage.getItem(FAVORITES_STORAGE_KEY);
+      const raw = storage.getItem(favoritesKey(accountId));
       if (raw !== null) {
         const parsed: unknown = JSON.parse(raw);
         if (Array.isArray(parsed)) {
@@ -261,10 +248,11 @@ export function saveFavoriteModels(
   storage: Pick<Storage, "setItem"> | undefined = typeof localStorage !== "undefined"
     ? localStorage
     : undefined,
+  accountId?: string | null,
 ) {
   if (!storage) return;
   try {
-    storage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites.slice(0, MAX_FAVORITES)));
+    storage.setItem(favoritesKey(accountId), JSON.stringify(favorites.slice(0, MAX_FAVORITES)));
   } catch {
     // Best-effort persistence only.
   }

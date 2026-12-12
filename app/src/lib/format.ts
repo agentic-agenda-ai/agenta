@@ -161,12 +161,15 @@ export function groupAllowsWorkspace(group: Group | null | undefined, workspaceI
 }
 
 const EFFORT_LABELS: Record<string, string> = {
+  none: "None",
   minimal: "Minimal",
   low: "Low",
   medium: "Medium",
   high: "High",
   xhigh: "Extra High",
   max: "Max",
+  ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 export function formatEffortLabel(effort?: string | null): string {
@@ -177,8 +180,8 @@ export function formatEffortLabel(effort?: string | null): string {
 
 export function effortBucket(effort?: string | null): Effort {
   const key = effort?.trim().toLowerCase();
-  if (key === "low" || key === "minimal") return "low";
-  if (key === "high" || key === "xhigh" || key === "max") return "high";
+  if (key === "low" || key === "minimal" || key === "none") return "low";
+  if (key === "high" || key === "xhigh" || key === "max" || key === "ultra" || key === "persistent") return "high";
   return "medium";
 }
 

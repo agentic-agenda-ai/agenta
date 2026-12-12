@@ -65,6 +65,7 @@ export function EditAgentSkillsModal({
       {skillIsolation ? (
         <SkillPicker
           runtime={agent.runtime}
+          codexAccountId={agent.codexAccountId}
           value={skills}
           onChange={setSkills}
           labelledBy={labelId}

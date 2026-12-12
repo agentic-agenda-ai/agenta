@@ -4243,7 +4243,7 @@ label.field-label {
   flex-direction: column;
   gap: 8px;
   z-index: 100;
-  max-width: 420px;
+  max-width: min(420px, calc(100vw - 36px));
 }
 
 .toast {
@@ -4254,7 +4254,8 @@ label.field-label {
   padding: 9px 12px;
   color: var(--text);
   font-size: 0.92rem;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-pop);
+  overflow-wrap: anywhere;
   animation: toast-in 160ms ease-out;
 }
 

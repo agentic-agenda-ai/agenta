@@ -25,7 +25,7 @@
   --muted: #9a9aa2;
   --dim: #75757d;
   --radius: 8px;
-  --radius-lg: 12px;
+  --agenta-radius-lg: 12px;
   --primary-fill: #0967cf;
   --row-hover: rgb(255 255 255 / 4.5%);
   --row-selected: rgb(10 132 255 / 11%);
@@ -435,8 +435,8 @@
 .todo-filter-clear {
   min-height: 24px;
   padding: 2px 8px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
+  border: 1px solid transparent;
+  border-radius: 6px;
   color: var(--muted);
   font-size: 0.9rem;
 }
@@ -450,7 +450,7 @@
   color: var(--text);
 }
 
-.todo-filter-choice.choice-select:has(option:checked:not([value=""])),
+.todo-filter-choice.choice-select:not(.todo-sort):has(option:checked:not([value=""])),
 .todo-today[aria-pressed="true"] {
   border-color: var(--accent-border);
   background: var(--accent-soft);
@@ -689,7 +689,7 @@
 .card {
   padding: 16px 18px;
   border: 1px solid var(--hairline);
-  border-radius: var(--radius-lg);
+  border-radius: var(--agenta-radius-lg);
   background: var(--panel-2);
 }
 
@@ -917,7 +917,7 @@
 /* ------------------------------------------------------------------ settings */
 .settings-panel {
   border-color: var(--hairline);
-  border-radius: var(--radius-lg);
+  border-radius: var(--agenta-radius-lg);
   background: var(--panel-2);
 }
 
@@ -980,4 +980,40 @@
 .settings-toggle input[type="checkbox"]:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* Keep the main action distinct from inline edits and navigation. */
+.settings-page-content :is(.settings-heading, .settings-entity-body, .settings-entity-heading) .ghost-button:not(.danger) {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-accent);
+  padding-inline: 7px;
+}
+.settings-page-content :is(.settings-heading, .settings-entity-body, .settings-entity-heading) .ghost-button:not(.danger):hover:not(:disabled) {
+  background: var(--row-selected);
+}
+.settings-entity-delete { display: inline-flex; gap: 6px; align-items: center; }
+.settings-entity-row[aria-pressed=true] { background: var(--row-selected); }
+.settings-entity-block .settings-data { margin-block-start: 10px; }
+.settings-entity-body .settings-disclosure summary { min-height: 41px; }
+.settings-entity-body .settings-entity-block { padding-block: 14px; }
+.agent-form-runtime .agent-form-help { color: var(--muted); }
+.modal-body .template-pill:has(svg) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 6px 10px;
+  color: var(--text-soft);
+  font-size: .92rem;
+}
+.modal-body .template-pill:has(svg):is(:hover, .active) {
+  color: var(--text-accent-strong);
+  background: var(--row-selected);
+  border-color: var(--row-selected-ring);
+}
+@media (max-width: 540px) {
+  .agent-form-grid { grid-template-columns: minmax(0, 1fr); }
 }

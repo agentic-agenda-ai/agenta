@@ -124,7 +124,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const toast = useCallback(
     (message: string, level: ToastLevel = "info") => {
       const id = toastId.current++;
-      setToasts((current) => [...current.slice(-4), { id, message, level }]);
+      setToasts((current) => {
+        const visible = current.filter((entry) =>
+          entry.level !== level || (level !== "success" && entry.message !== message));
+        return [...visible.slice(-3), { id, message, level }];
+      });
       window.setTimeout(() => {
         setToasts((current) => current.filter((entry) => entry.id !== id));
       }, level === "error" ? 7000 : 4200);

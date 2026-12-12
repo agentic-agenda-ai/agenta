@@ -10,6 +10,7 @@ while IFS= read -r frame; do
     id=${id%%,*}
     case "$frame" in
         *'"method":"thread/resume"'*)
+            if [ -f "$fixture_dir/hold-resume" ]; then continue; fi
             native_id=original-thread
             if [ -f "$fixture_dir/wrong-thread" ]; then native_id=other-thread; fi
             printf '{"id":%s,"result":{"thread":{"id":"%s","status":{"type":"idle"}}}}\n' "$id" "$native_id"
@@ -204,6 +205,85 @@ async fn assert_conversation_preserved(
             "paused": true, "sendingId": null, "error": null,
         })
     );
+}
+
+#[tokio::test]
+async fn queue_resume_allows_stop_during_native_attach_then_retries_once() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    session.status = SessionStatus::Interrupted;
+    state.store.save_session(&session).await.unwrap();
+    let bin = state.home.join("bin");
+    let gate = bin.join("hold-resume");
+    fs::write(&gate, "").await.unwrap();
+    let params = || Some(json!({"sessionId": session.id}));
+
+    let sending = tokio::time::timeout(
+        Duration::from_secs(3),
+        dispatch(&state, "session.queueResume", params()),
+    ).await.expect("queue admission must not wait for thread/resume").unwrap();
+    assert_eq!(sending["sendingId"], "held");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if fs::read_to_string(bin.join("wire.ndjson")).await.unwrap_or_default()
+                .contains("thread/resume")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the fixture should be waiting on thread/resume");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let starting = state.store.get_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(starting.status, SessionStatus::Starting);
+        dispatch(&state, "session.queueAdd", Some(json!({
+            "sessionId": session.id, "text": "later",
+        }))).await.unwrap();
+        dispatch(&state, "session.interrupt", params()).await.unwrap();
+    }).await.expect("the interrupted handoff must not hold session_updates");
+    let held = conversation_queue::list(&state, &session.id).await.unwrap();
+    assert!(held.paused);
+    assert!(held.sending_id.is_none());
+    assert_eq!(held.messages.len(), 2);
+    assert_eq!(held.messages[0].id, "held");
+    assert_eq!(held.messages[1].text, "later");
+    assert!(!state.runtime_manager.is_running(&session.id).await);
+    assert!(wire(&bin).await.iter().all(|frame| frame["method"] != "turn/start"));
+
+    fs::remove_file(gate).await.unwrap();
+    // A failed native attach must release only its own reservation and keep
+    // the extra message that arrived while the first attempt was blocked.
+    fs::write(bin.join("wrong-thread"), "").await.unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(&state, "session.queueResume", params()).await.unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+    let failed = conversation_queue::list(&state, &session.id).await.unwrap();
+    assert!(failed.paused);
+    assert_eq!(failed.sending_id, None);
+    assert!(failed.error.as_deref().unwrap().contains("不同的线程"));
+    assert_eq!(json!(failed.messages), json!(held.messages));
+
+    fs::remove_file(bin.join("wrong-thread")).await.unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(&state, "session.queueResume", params()).await.unwrap();
+    wait_for_approval(&mut updates, &session.id).await;
+    let pending = conversation_queue::list(&state, &session.id).await.unwrap();
+    assert!(!pending.paused);
+    assert_eq!(pending.sending_id, None);
+    assert_eq!(pending.messages.len(), 1);
+    assert_eq!(pending.messages[0].id, held.messages[1].id);
+    let frames = wire(&bin).await;
+    let mut starts = frames.iter().filter(|frame| frame["method"] == "turn/start");
+    let start = starts.next().unwrap();
+    assert_eq!(start["params"]["threadId"], "original-thread");
+    assert_eq!(start["params"]["input"][0]["text"], "held queue message");
+    assert!(starts.next().is_none());
+    assert!(frames.iter().all(|frame| frame["method"] != "thread/start"));
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
 }
 
 #[tokio::test]

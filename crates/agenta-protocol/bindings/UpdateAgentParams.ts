@@ -5,4 +5,4 @@ import type { ApprovalReviewer } from "./ApprovalReviewer";
 import type { Effort } from "./Effort";
 import type { RuntimeKind } from "./RuntimeKind";
 
-export type UpdateAgentParams = { agentId: string, name: string | null, title: string | null, description: string | null, runtime: RuntimeKind | null, model: string | null, effort: Effort | null, reasoningEffort?: string | null, approvalReviewer: ApprovalReviewer | null, antigravityPermissionMode?: AntigravityPermissionMode | null, systemPrompt: string | null, skills: Array<string> | null, skillIsolation: boolean | null, permissions?: AgentPermissions | null, color?: string | null, };
+export type UpdateAgentParams = { agentId: string, name: string | null, title: string | null, description: string | null, codexAccountId?: string | null, runtime: RuntimeKind | null, model: string | null, effort: Effort | null, reasoningEffort?: string | null, approvalReviewer: ApprovalReviewer | null, antigravityPermissionMode?: AntigravityPermissionMode | null, systemPrompt: string | null, skills: Array<string> | null, skillIsolation: boolean | null, permissions?: AgentPermissions | null, color?: string | null, };

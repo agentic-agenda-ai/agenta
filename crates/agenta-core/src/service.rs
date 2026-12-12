@@ -41,6 +41,7 @@ pub fn default_agent(
         effort,
         reasoning_effort: Some(effort.as_str().to_string()),
         approval_reviewer: Default::default(),
+        codex_account_id: None,
         antigravity_permission_mode: None,
         system_prompt: "你是 Agenta 的默认助手（也是用户的个人总管）。你负责和用户对话、澄清目标、把模糊的想法变成可执行的 Todo，并在用户把 Todo 交给你之后动手完成；同时也会在后台承担收件箱路由、交付前初审与周回顾。回答简洁、具体，优先给出下一步。".to_string(),
         skills: Vec::new(),
@@ -120,7 +121,7 @@ pub async fn complete_onboarding(
         return snapshot(store, &[], &[], home).await;
     }
 
-    let agent = default_agent(
+    let mut agent = default_agent(
         params.runtime,
         params.model.clone(),
         params.effort,
@@ -129,6 +130,9 @@ pub async fn complete_onboarding(
             .clone()
             .unwrap_or_else(|| "助手".to_string()),
     );
+    if let Some(level) = params.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        agent.reasoning_effort = Some(level.to_owned());
+    }
     let group = default_group(&agent.id);
     let membership = default_membership(&agent.id, &group.id);
     let mut router = RouterRole {
@@ -172,6 +176,7 @@ pub async fn snapshot(
     home: &str,
 ) -> Result<Bootstrap> {
     Ok(Bootstrap {
+        codex_accounts: store.list_codex_accounts().await?,
         settings: store.settings(home).await?,
         agents: store.list_agents().await?,
         groups: store.list_groups().await?,
@@ -409,6 +414,7 @@ pub fn build_todo(
 
 pub const RESTART_NEEDS_ME_REASON: &str = "后台服务已重启，会话已中断，发消息可继续";
 pub const LEGACY_RESTART_NEEDS_ME_REASON: &str = "agentad 重启，会话已中断，需要继续";
+pub const SESSION_FAILED_REASON: &str = "会话失败，需要处理";
 
 // Older daemons emitted waiting_input on a strict startup failure, leaving the
 // Todo with a restart reason. Require the exact timeout and the same context.
@@ -618,8 +624,12 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             "previousTurnEndSeq": end.as_ref().map(|(seq, _, _)| *seq),
         }));
         Store::save_session_with_event_on(&mut tx, &mut session, &mut event).await?;
-        if let Some(todo_id) = session.todo_id.as_deref().filter(|_| outcome == "unknown") {
-            if let Some(mut todo) = Store::get_on::<Todo>(&mut *tx, "todo", todo_id).await? {
+        if let Some(todo_id) = session
+            .todo_id
+            .as_deref()
+            .filter(|_| was_waiting_for_approval || matches!(outcome, "unknown" | "failed"))
+        {
+            if let Some(mut todo) = Store::get_todo_on(&mut *tx, todo_id).await? {
                 let reason = todo.needs_me_reason.as_deref();
                 let lost_session_approval = was_waiting_for_approval
                     && (reason == Some("等待审批")
@@ -628,10 +638,25 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
                             .is_some_and(|request| reason == Some(request.title.as_str())));
                 if todo.status.is_open()
                     && todo.status != TodoStatus::Blocked
-                    && (todo.status != TodoStatus::NeedsMe || lost_session_approval)
+                    && (lost_session_approval
+                        || (todo.status != TodoStatus::NeedsMe
+                            && matches!(outcome, "unknown" | "failed")))
                 {
-                    todo.status = TodoStatus::NeedsMe;
-                    todo.needs_me_reason = Some(RESTART_NEEDS_ME_REASON.to_string());
+                    // A provider approval dies on restart. A question or review on
+                    // another session still needs its original answer and callback.
+                    todo.needs_me_reason =
+                        crate::actions::next_pending_reason_on(&mut *tx, todo_id)
+                            .await?
+                            .or_else(|| match outcome {
+                                "unknown" => Some(RESTART_NEEDS_ME_REASON.to_string()),
+                                "failed" => Some(SESSION_FAILED_REASON.to_string()),
+                                _ => None,
+                            });
+                    todo.status = if todo.needs_me_reason.is_some() {
+                        TodoStatus::NeedsMe
+                    } else {
+                        TodoStatus::InProgress
+                    };
                     todo.updated_at = Utc::now();
                     Store::save_todo_on(&mut tx, &todo).await?;
                 }
@@ -1406,6 +1431,7 @@ mod tests {
         let dir = temp_dir("onboarding-invalid");
         let store = Store::open(&dir.join("agenta.db")).await.unwrap();
         let params = CompleteOnboardingParams {
+            reasoning_effort: None,
             runtime: RuntimeKind::Fake,
             model: "fake-smart".to_string(),
             effort: Effort::Medium,
@@ -1459,6 +1485,7 @@ mod tests {
             updated_at: now,
             last_event_at: None,
             sidebar: None,
+            codex_account_id: None,
             default_approval_reviewer: Default::default(),
         };
         store.save_session(&session).await.unwrap();
@@ -1581,6 +1608,7 @@ mod tests {
             updated_at: now,
             last_event_at: None,
             sidebar: None,
+            codex_account_id: None,
             default_approval_reviewer: Default::default(),
         }
     }
@@ -1641,6 +1669,50 @@ mod tests {
         assert_eq!(idle.status, SessionStatus::WaitingInput);
         assert_eq!(idle.event_count, 2);
         assert!(store.list_events("idle", None).await.unwrap().is_empty());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_delegation_assignment_and_durable_handoff() {
+        let dir = temp_dir("restart-delegation");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let mut todo = Todo::new("查验发布结果");
+        todo.parent_id = Some("parent".into());
+        todo.assignee_agent_id = Some("agent-1".into());
+        todo.assignee_is_explicit = true;
+        todo.status = TodoStatus::NeedsMe;
+        todo.needs_me_reason = Some("等待审批".into());
+        store.save_todo(&todo).await.unwrap();
+        for (id, status) in [
+            ("working", SessionStatus::WaitingApproval),
+            ("asking", SessionStatus::WaitingInput),
+        ] {
+            store
+                .save_session(&recovery_session(id, &todo.id, status))
+                .await
+                .unwrap();
+        }
+        let (question, _) = crate::actions::request(
+            &store,
+            "asking",
+            Some(&todo.id),
+            "确认范围",
+            "是否包含灰度环境？",
+            &agenta_protocol::ApprovalAction::AskUser,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+        let saved = store.get_todo(&todo.id).await.unwrap().unwrap();
+        assert!(saved.assignee_is_explicit);
+        assert_eq!(saved.assignee_agent_id, todo.assignee_agent_id);
+        assert_eq!(saved.status, TodoStatus::NeedsMe);
+        assert_eq!(
+            saved.needs_me_reason,
+            Some(crate::actions::pending_reason(&question))
+        );
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 0);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
@@ -2120,6 +2192,7 @@ mod tests {
         let dir = temp_dir("onboarding-ok");
         let store = Store::open(&dir.join("agenta.db")).await.unwrap();
         let params = CompleteOnboardingParams {
+            reasoning_effort: None,
             runtime: RuntimeKind::Fake,
             model: "fake-smart".to_string(),
             effort: Effort::Low,

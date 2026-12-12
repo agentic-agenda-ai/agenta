@@ -1,8 +1,9 @@
 import type { Todo } from "../protocol";
 import { externalConversationUrl } from "./conversation-links";
-import { dateTime, sourceKindLabel, todoStatusLabel } from "./format";
+import { sourceKindLabel, todoStatusLabel } from "./format";
 import { t } from "./i18n";
-import { todoStepLabel, type TodoNextStep } from "./todoLifecycle";
+import type { TodoNextStep } from "./todoLifecycle";
+import { todoStepInfo } from "./todoPresentation";
 
 function handoffLink(value: string | null, kind: "github" | "lark"): string | undefined {
   const target = value?.trim();
@@ -23,12 +24,9 @@ function handoffLink(value: string | null, kind: "github" | "lark"): string | un
 }
 
 function handoffNextStep(step: TodoNextStep | undefined): string[] {
-  if (!step) return [];
-  if (step.kind === "followup") {
-    return [t("下次跟进 · {0}", dateTime(step.at, step.timezone))];
-  }
-  const label = t(todoStepLabel[step.kind]);
-  if (step.kind === "attention") return [label, step.reason ?? ""];
+  if (!step || step.kind === "prerequisite") return [];
+  const { label, hint } = todoStepInfo(step);
+  if (step.kind === "attention") return [label, hint ?? ""];
   if (step.kind === "review" || (step.kind === "approval" && step.actionId)) return [label, step.title];
   return [label];
 }

@@ -1,6 +1,9 @@
+import { BotIcon, CodeXmlIcon, FileCheck2Icon, FilePenLineIcon, GroupIcon, PencilIcon, PlusIcon, SearchIcon, ShapesIcon, Trash2Icon } from "lucide-react";
+import { ModelSelect } from "./ModelControls";
+import { CodexAccountSelect } from "./CodexAccounts";
 import { t } from "../lib/i18n";
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import type { AddGroupMemberParams, Agent, AgentPermissions, AntigravityPermissionMode, ApprovalReviewer, CreateAgentParams, Group, RuntimeKind } from "../protocol";
+import type { CodexAccount, AddGroupMemberParams, Agent, AgentPermissions, AntigravityPermissionMode, ApprovalReviewer, CreateAgentParams, Group, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
 import { antigravityPermissionModes } from "../lib/antigravityPermissions";
 import { approvalReviewerLabel, effortBucket, formatEffortLabel, runtimeLabel } from "../lib/format";
@@ -15,10 +18,12 @@ import { Avatar, EmptyState, Modal } from "./ui";
 import { SettingsDisclosure, SettingsEntityPanel, SettingsPage } from "./SettingsPage";
 import { SpaceWorkerSettings } from "./SpaceWorkerSettings";
 
+const templateIcons = { dev: CodeXmlIcon, review: FileCheck2Icon, research: SearchIcon, pm: FilePenLineIcon };
+
 const AGENT_COLORS = ["#30d158", "#0a84ff", "#bf5af2", "#ff9f0a", "#ff453a", "#64d2ff", "#ff375f"];
 
 const AGENT_TEMPLATES: ReadonlyArray<{
-  id: string;
+  id: keyof typeof templateIcons;
   label: string;
   title: string;
   description: string;
@@ -108,9 +113,9 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
       <SettingsPage
         wide
         title={t("Agent 库")}
-        subtitle={t("Agent = 运行时 + 模型 + 人设 + 技能 + 权限。小组和 Bot 都只是引用它。")}
+        subtitle={t("为每个 Agent 设置账号、模型、技能和权限，再按职责加入小组。")}
         action={(
-          <button className="primary-button" onClick={() => setCreating(true)}>{t("＋ 新建 Agent")}</button>
+          <button className="primary-button" onClick={() => setCreating(true)}><PlusIcon size={15} aria-hidden="true" />{t("新建 Agent")}</button>
         )}
       >
         {selected ? (
@@ -119,15 +124,15 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
             items={agents.map((agent) => ({
               id: agent.id,
               name: agent.name,
-              subtitle: `${runtimeLabel[agent.runtime]} · ${agent.model}`,
+              subtitle: [bootstrap?.codexAccounts?.find((a) => a.id === agent.codexAccountId)?.name ?? runtimeLabel[agent.runtime], agent.model].join(" · "),
               icon: <Avatar name={agent.name} color={agent.color} />,
             }))}
             selectedId={selected.id}
             onSelect={setSelectedId}
             title={selected.name}
             subtitle={selected.title || undefined}
-            action={<button className="ghost-button" type="button" onClick={() => setEditingAgentId(selected.id)}>{t("编辑")}</button>}
-            footer={<button className="settings-entity-delete" type="button" onClick={() => void deleteAgent(selected)}>{t("删除 Agent")}</button>}
+            action={<button className="ghost-button" type="button" onClick={() => setEditingAgentId(selected.id)}><PencilIcon size={14} aria-hidden="true" />{t("编辑")}</button>}
+            footer={<button className="settings-entity-delete" type="button" onClick={() => void deleteAgent(selected)}><Trash2Icon size={13} aria-hidden="true" />{t("删除 Agent")}</button>}
           >
             <AgentDetails
               agent={selected}
@@ -262,6 +267,12 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
               <span>{runtimeLabel[agent.runtime]}</span>
             </span>
           </dd>
+          {agent.runtime === "codex" ? <>
+            <dt>{t("Codex 账号")}</dt>
+            <dd>{agent.codexAccountId
+              ? bootstrap?.codexAccounts?.find((a) => a.id === agent.codexAccountId)?.name ?? t("账号不可用")
+              : t("默认账号")}</dd>
+          </> : null}
           <dt>{t("模型")}</dt>
           <dd><code>{agent.model}</code></dd>
           <dt>{t("思考强度")}</dt>
@@ -331,7 +342,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
             <div className="settings-row-meta">{t("未选择个人技能")}</div>
           ) : null}
         </div>
-        <button className="ghost-button" onClick={editSkills}>{t("编辑技能")}</button>
+        <button className="ghost-button" onClick={editSkills}><ShapesIcon size={14} aria-hidden="true" />{t("编辑技能")}</button>
       </div>
       <div className="settings-entity-block agent-setting-action">
         <div>
@@ -354,7 +365,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
           )}
         </div>
         <button className="ghost-button" onClick={editBot}>
-          {t(bot ? "编辑绑定" : "绑定飞书 Bot")}
+          <BotIcon size={14} aria-hidden="true" />{t(bot ? "编辑绑定" : "绑定飞书 Bot")}
         </button>
       </div>
       <div className="settings-entity-block">
@@ -364,7 +375,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
             {!memberships.length ? <div className="settings-row-meta">{t("还没有加入小组。")}</div> : null}
           </div>
           <button className="ghost-button" type="button" onClick={() => editGroups(!canJoinGroup)}>
-            {t(canJoinGroup ? "加入小组" : "新建小组")}
+            <GroupIcon size={14} aria-hidden="true" />{t(canJoinGroup ? "加入小组" : "新建小组")}
           </button>
         </div>
         {memberships.map((membership) => {
@@ -475,7 +486,7 @@ export function AgentFormModal({
   onClose: () => void;
   onSaved: (agent: Agent) => Promise<void>;
 }) {
-  const { bootstrap, rpc } = useApp();
+  const { bootstrap, rpc, connection } = useApp();
   const fieldId = useId();
   const skillLabelId = useId();
   const runtimes = (bootstrap?.runtimes ?? []).filter(
@@ -489,6 +500,7 @@ export function AgentFormModal({
   const [runtime, setRuntime] = useState<RuntimeKind>(
     agent?.runtime ?? runtimes[0]?.kind ?? "fake",
   );
+  const [accountId, setAccountId] = useState(agent?.codexAccountId ?? "");
   const [model, setModel] = useState(
     agent?.model ??
       runtimes[0]?.models.find((entry) => entry.isDefault)?.id ??
@@ -512,14 +524,12 @@ export function AgentFormModal({
   const [skills, setSkills] = useState<string[]>(agent?.skills ?? []);
   const [saving, setSaving] = useState(false);
 
-  const selectedRuntime = runtimes.find((entry) => entry.kind === runtime);
+  const selectedRuntime = runtime === "codex" && accountId
+    ? bootstrap?.codexAccounts?.find((account) => account.id === accountId)?.runtime
+    : runtimes.find((entry) => entry.kind === runtime);
   const runtimeOptions = runtimes.map((entry) => ({ value: entry.kind, label: runtimeLabel[entry.kind] }));
   if (agent && runtime === agent.runtime && !selectedRuntime) {
     runtimeOptions.unshift({ value: runtime, label: t("{0}（当前不可用）", runtimeLabel[runtime]) });
-  }
-  const modelOptions = (selectedRuntime?.models ?? []).map((entry) => ({ value: entry.id, label: entry.name }));
-  if (model && modelOptions.length > 0 && !modelOptions.some((entry) => entry.value === model)) {
-    modelOptions.unshift({ value: model, label: model });
   }
   const selectedModelInfo = selectedRuntime?.models.find((entry) => entry.id === model);
   const effortChoices = selectedModelInfo?.efforts.length
@@ -550,6 +560,7 @@ export function AgentFormModal({
 
   function changeRuntime(kind: RuntimeKind) {
     setRuntime(kind);
+    setAccountId("");
     const info = runtimes.find((entry) => entry.kind === kind);
     const preferred = info?.models.find((entry) => entry.isDefault) ?? info?.models[0];
     setModel(preferred?.id ?? "");
@@ -557,6 +568,14 @@ export function AgentFormModal({
     if (!nextEfforts.includes(reasoningEffort)) {
       setReasoningEffort(preferred?.defaultEffort ?? nextEfforts[0]);
     }
+  }
+
+  function changeAccount(id: string, account?: CodexAccount) {
+    setAccountId(id);
+    const models = (account?.runtime ?? runtimes.find((entry) => entry.kind === "codex"))?.models ?? [];
+    const next = models.find((entry) => entry.id === model) ?? models.find((entry) => entry.isDefault) ?? models[0];
+    setModel(next?.id ?? "");
+    setReasoningEffort(next?.efforts.includes(activeEffort) ? activeEffort : next?.defaultEffort ?? next?.efforts[0] ?? "medium");
   }
 
   function changeModel(nextModel: string) {
@@ -569,7 +588,7 @@ export function AgentFormModal({
   }
 
   async function save() {
-    if (!name.trim() || !model.trim()) return;
+    if (saving || connection !== "online" || !name.trim() || !model.trim()) return;
     setSaving(true);
     try {
       const payload = {
@@ -578,6 +597,7 @@ export function AgentFormModal({
         description: description.trim(),
         color,
         runtime,
+        codexAccountId: runtime === "codex" ? accountId : undefined,
         model: model.trim(),
         effort: effortBucket(activeEffort),
         reasoningEffort: activeEffort,
@@ -612,7 +632,7 @@ export function AgentFormModal({
           <button className="ghost-button" onClick={onClose}>
             {t("取消")}
           </button>
-          <button className="primary-button" disabled={saving || !name.trim() || !model.trim()} onClick={() => void save()}>
+          <button className="primary-button" disabled={saving || connection !== "online" || !name.trim() || !model.trim()} onClick={() => void save()}>
             {saving ? (agent ? t("保存中…") : t("创建中…")) : agent ? t("保存") : t("创建")}
           </button>
         </>
@@ -622,16 +642,17 @@ export function AgentFormModal({
         <div>
           <div className="field-label">{t("角色模板（可选）")}</div>
           <div className="template-pills">
-            {AGENT_TEMPLATES.map((preset) => (
-              <button
+            {AGENT_TEMPLATES.map((preset) => {
+              const Icon = templateIcons[preset.id];
+              return <button
                 key={preset.id}
                 type="button"
                 className={`template-pill${templateId === preset.id ? " active" : ""}`}
                 onClick={() => applyTemplate(preset)}
               >
-                {t(preset.label)}
-              </button>
-            ))}
+                <Icon size={15} aria-hidden="true" />{t(preset.label)}
+              </button>;
+            })}
           </div>
         </div>
       ) : null}
@@ -679,23 +700,16 @@ export function AgentFormModal({
             onChange={changeRuntime}
           />
         </div>
+        {runtime === "codex" ? (
+          <div>
+            <div className="field-label">{t("Codex 账号")}</div>
+            <CodexAccountSelect value={accountId} onChange={changeAccount} disabled={saving} />
+          </div>
+        ) : null}
         <div>
           <div className="field-label" id="agent-model-label">{t("模型")}</div>
-          {modelOptions.length > 0 ? (
-            <ChoiceSelect
-              aria-labelledby="agent-model-label"
-              value={model}
-              options={modelOptions}
-              onChange={changeModel}
-            />
-          ) : (
-            <input
-              aria-labelledby="agent-model-label"
-              className="text-input"
-              value={model}
-              onChange={(event) => setModel(event.target.value)}
-            />
-          )}
+          <ModelSelect labelId="agent-model-label" value={model} onChange={changeModel}
+            runtime={selectedRuntime} accountId={accountId} disabled={saving} />
         </div>
         <div>
           <div className="field-label" id="agent-effort-label">{t("思考强度")}</div>
@@ -722,7 +736,7 @@ export function AgentFormModal({
               />
             </div>
             <p id={`${fieldId}-reviewer-help`} className="agent-form-help">
-              {t("新会话沿用此审批方式，每个会话可以单独修改。")}
+              {t("账号和审批方式用于新会话，已有会话保留原设置。")}
             </p>
           </>
         ) : null}
@@ -779,7 +793,7 @@ export function AgentFormModal({
           </label>
           {skillIsolation ? (
             <div style={{ marginTop: 8 }}>
-              <SkillPicker runtime={runtime} value={skills} onChange={setSkills} labelledBy={skillLabelId} disabled={saving} />
+              <SkillPicker runtime={runtime} codexAccountId={accountId} value={skills} onChange={setSkills} labelledBy={skillLabelId} disabled={saving} />
             </div>
           ) : null}
         </div>

@@ -231,6 +231,7 @@ async fn file_rewind_prepares_a_new_worktree_from_the_exact_start() -> Result<()
         updated_at: Utc::now(),
         last_event_at: None,
         sidebar: None,
+        codex_account_id: None,
         default_approval_reviewer: Default::default(),
         status: SessionStatus::WaitingInput,
         title: "Review".into(),

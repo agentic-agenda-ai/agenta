@@ -1,0 +1,209 @@
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join, resolve } = require("node:path");
+const { createInterface } = require("node:readline");
+const { setTimeout: delay } = require("node:timers/promises");
+const { app, BrowserWindow } = require("electron");
+
+const profile = mkdtempSync(join(tmpdir(), "agenta-codex-accounts-"));
+const root = resolve(__dirname, "..");
+app.setPath("userData", join(profile, "desktop"));
+
+// A real daemon and renderer, but no real logins, network or model turns.
+function codexFixture() {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  if (process.argv.includes("--version")) return console.log("codex-cli 1.0");
+  if (process.argv.includes("login")) return console.log("Logged in");
+  const home = process.env.CODEX_HOME;
+  const work = path.basename(home) === "work";
+  const newer = fs.existsSync(path.join(home, "refresh"));
+  const model = (id, name) => ({
+    id, model: id, displayName: name, isDefault: true,
+    supportedReasoningEfforts: ["medium", "high", "ultra", "persistent"].map((reasoningEffort) => ({ reasoningEffort })),
+    defaultReasoningEffort: "medium", serviceTiers: [{ id: "priority" }],
+  });
+  require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+    const { method, id } = JSON.parse(line);
+    if (!id) return;
+    const data = work ? [model("company/dev", "Work Model")] : [model("codex-base", "Codex Base")];
+    if (newer) data.push({ ...model("gpt-6.3-astra", "GPT-6.3-Astra"), isDefault: false });
+    console.log(JSON.stringify({ id, result: method === "model/list" ? { data } : {} }));
+  });
+}
+
+let daemon;
+async function run() {
+  app.dock?.hide();
+  const { build } = await import("vite");
+  const outDir = join(profile, "renderer");
+  await build({ root, configFile: join(root, "vite.config.ts"), build: { outDir }, logLevel: "error" });
+  const bin = join(profile, "codex");
+  const work = join(profile, "work");
+  const home = join(profile, "daemon");
+  const source = join(profile, "default");
+  mkdirSync(work);
+  mkdirSync(source);
+  writeFileSync(join(work, "auth.json"), "{}");
+  writeFileSync(bin, "#!/usr/bin/env node\n(" + codexFixture + ")()", { mode: 0o700 });
+  daemon = spawn(resolve(root, "../target/debug/agentad"), [], {
+    env: { ...process.env, HOME: profile, AGENTA_HOME: home, AGENTA_PORT: "0", CODEX_HOME: source,
+      AGENTA_CODEX_BIN: bin, AGENTA_DSH_BIN: "/usr/bin/false", AGENTA_ANTIGRAVITY_ACP_CMD: "/usr/bin/false" },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const port = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Daemon startup timed out")), 30000);
+    daemon.on("error", reject);
+    createInterface({ input: daemon.stdout }).on("line", (line) => {
+      if (!line.startsWith("AGENTAD_READY ")) return;
+      clearTimeout(timer);
+      resolve(JSON.parse(line.slice("AGENTAD_READY ".length)).port);
+    });
+  });
+  const token = readFileSync(join(home, "auth.token"), "utf8").trim();
+  const rpc = async (method, params = {}) => {
+    const reply = await fetch("http://127.0.0.1:" + port + "/rpc", { method: "POST",
+      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+      body: JSON.stringify({ id: 1, method, params, jsonrpc: "2.0" }) });
+    const json = await reply.json();
+    assert(!json.error, JSON.stringify(json.error));
+    return json.result;
+  };
+  const snapshot = await rpc("app.completeOnboarding", {
+    runtime: "codex", model: "codex-base", effort: "medium", agentName: "开发助手",
+  });
+  const agent = snapshot.agents[0];
+  for (const [title, status, priority] of [
+    ["整理访谈记录和反馈", "unscheduled", "low"], ["核对安装包签名", "ready", "medium"],
+    ["修复项目切换后草稿丢失的问题", "ready", "high"],
+  ]) {
+    await rpc("todo.create", { title, status, priority, tags: ["桌面端"], description: "切换项目后，返回原对话检查输入内容和附件。",
+      doneWhen: "草稿与附件均保留，补充回归测试。", groupId: snapshot.groups[0].id, assigneeAgentId: agent.id });
+  }
+  const window = new BrowserWindow({ show: false, width: 1280, height: 810, webPreferences: { backgroundThrottling: false } });
+  const page = (fn, ...args) => window.webContents.executeJavaScript("(" + fn + ")(..." + JSON.stringify(args) + ")");
+  const find = async (selector, label, click = false) => {
+    for (let i = 0; i < 120; i++) {
+      if (await page((selector, label, click) => {
+        const el = [...document.querySelectorAll(selector)].find((item) => item.getClientRects().length &&
+          (!label || item.textContent.includes(label) || item.getAttribute("aria-label") === label));
+        if (el && click) el.click();
+        return Boolean(el);
+      }, selector, label, click)) return;
+      await delay(50);
+    }
+    throw new Error("Missing " + selector + " " + label + "\n" + await page(() => document.body.innerText));
+  };
+  const click = (selector, label) => find(selector, label, true);
+  const input = async (selector, value) => {
+    await find(selector);
+    await page((selector, value) => {
+      const el = document.querySelector(selector);
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }, selector, value);
+  };
+  async function screenshot(name) {
+    if (!process.env.AGENTA_TEST_SHOTS) return;
+    await delay(380);
+    const shot = (await window.webContents.capturePage()).resize({ width: window.getSize()[0] });
+    writeFileSync(join(process.env.AGENTA_TEST_SHOTS, name + ".png"), shot.toPNG());
+  }
+  try {
+    await window.loadFile(join(outDir, "index.html"), { query: { port: String(port), token } });
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "修复项目");
+    await screenshot("todos");
+    await click(".side-settings");
+    await click(".settings-nav-item", "运行时");
+    await find(".runtime-model-row", "Codex Base");
+    await input(".runtime-search input", "GPT 6.3");
+    await find(".runtime-catalog", "没有匹配");
+    writeFileSync(join(source, "refresh"), "");
+    await click(".runtime-catalog .catalog-refresh");
+    await find(".runtime-model-row", "GPT-6.3-Astra");
+    await input(".runtime-search input", "");
+    await screenshot("runtime");
+    await click(".account-identity button", "添加账号");
+    await input(".codex-account-form input[id$='-name']", "工作账号");
+    await input(".codex-account-form input[id$='-home']", work);
+    await click(".modal-foot button", "验证并添加");
+    await find(".runtime-model-row", "Work Model");
+    assert.equal(await page(() => document.querySelectorAll(".runtime-model-row").length), 1);
+    const account = (await rpc("app.bootstrap")).codexAccounts[0];
+    await click(".settings-nav-item", "Agent 库");
+    await click(".settings-entity-heading button", "编辑");
+    await click(".catalog-trigger");
+    await input(".catalog-search input", "gpt63 astra");
+    await find(".catalog-option", "GPT-6.3-Astra");
+    await screenshot("model");
+    await click(".catalog-option", "GPT-6.3-Astra");
+    await find(".catalog-trigger", "GPT-6.3-Astra");
+    await input("select[aria-labelledby='agent-effort-label']", "ultra");
+    await click(".modal-foot button", "保存");
+    await find(".settings-data", "gpt-6.3-astra");
+    const updated = (await rpc("app.bootstrap")).agents[0];
+    assert.equal(updated.reasoningEffort, "ultra");
+    assert.equal(updated.effort, "high");
+    await click(".settings-entity-heading button", "编辑");
+    await input(".codex-account-select", account.id);
+    await find(".catalog-trigger", "Work Model");
+    await input("select[aria-labelledby='agent-effort-label']", "persistent");
+    await click(".modal-foot button", "保存");
+    await find(".settings-data", "工作账号");
+    const workAgent = (await rpc("app.bootstrap")).agents[0];
+    assert.equal(workAgent.codexAccountId, account.id);
+    assert.equal(workAgent.reasoningEffort, "persistent");
+    assert.equal(workAgent.effort, "high");
+    await screenshot("agent");
+    await click("button", "新建 Agent");
+    await input(".agent-form-grid input[id$='-name']", "评审助手");
+    await find(".catalog-trigger", "Codex Base");
+    await click(".modal-foot button", "创建");
+    await click(".modal-foot button", "稍后");
+    const reviewer = (await rpc("app.bootstrap")).agents.find((entry) => entry.name === "评审助手");
+    assert.ok(reviewer);
+    assert.equal(reviewer.codexAccountId ?? null, null);
+    await page(() => document.documentElement.dataset.colorScheme = "light");
+    await click(".settings-nav-item", "运行时");
+    await screenshot("light");
+    await click(".settings-back");
+    await find(".todo-row");
+    await screenshot("todos-light");
+    window.setSize(870, 670);
+    await screenshot("narrow");
+    window.setSize(1280, 810);
+    await click(".side-item", "对话");
+    await click(".list-create-action", "新对话");
+    await click(".composer-model-trigger", "Work Model");
+    await find(".picker-catalog-note", "工作账号");
+    await input(".picker-search-input", "GPT 6.3");
+    await find(".picker-model-empty", "没有匹配的模型");
+    await page(() => document.querySelector(".picker-search-input").dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    await click(".composer-agent-trigger");
+    await click(".composer-agent-picker__item", "评审助手");
+    await click(".composer-model-trigger", "Codex Base");
+    await find(".picker-model-name", "GPT-6.3-Astra");
+    await input(".picker-search-input", "gpt63 astra");
+    await find(".picker-model-name", "GPT-6.3-Astra");
+    assert.equal(await page(() => document.querySelectorAll(".picker-model-row").length), 1);
+    await screenshot("chat");
+    console.log("PASS: Codex refresh, normalized search, scoped draft catalogs and effort persistence");
+  } catch (error) {
+    await screenshot("failure");
+    throw error;
+  } finally { window.destroy(); }
+}
+
+app.whenReady().then(run).then(() => finish(0), (error) => { console.error(error); finish(1); });
+function finish(code) {
+  const exit = () => { rmSync(profile, { recursive: true, force: true }); app.exit(code); };
+  if (daemon?.pid && daemon.exitCode === null) {
+    daemon.once("exit", exit);
+    daemon.kill();
+  } else exit();
+}

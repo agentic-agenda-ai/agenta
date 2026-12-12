@@ -17,6 +17,7 @@ struct Activity {
     completed_turn: bool,
     // Stable across approval/resume and steer, reset only between turns.
     turn_anchor: Option<String>,
+    turn_id: Option<String>,
 }
 
 /// Local delivery envelope. Neither process identity nor admission sequence is
@@ -35,6 +36,10 @@ impl RuntimeEvent {
     pub fn projects_current_turn(&self) -> bool {
         let activity = self.activity.lock().unwrap();
         (!activity.queued_send && self.sequence > activity.before_send)
+            // ACP can acknowledge a queued prompt and begin its replacement
+            // in one pass. The receipt still owns the queue item.
+            || (self.event.kind == SessionEventKind::UserMessage
+                && self.event.data.as_ref().is_some_and(|data| data["queueId"].is_string()))
             || (activity.approval
                 && (self.event.kind == SessionEventKind::ApprovalRequested
                     || self.event.status.as_deref() == Some("waiting_approval")))
@@ -152,6 +157,7 @@ impl RuntimeEvents {
                     a.accepts_input = true;
                     a.approval = false;
                     a.turn_anchor = None;
+                    a.turn_id = None;
                 }
                 Some("waiting_approval") => {
                     a.approval = true;
@@ -160,6 +166,9 @@ impl RuntimeEvents {
                 Some("running") => {
                     a.accepts_input = false;
                     a.turn_anchor.get_or_insert_with(|| event.id.clone());
+                    if let Some(id) = event.data.as_ref().and_then(|data| data["turnId"].as_str()) {
+                        a.turn_id = Some(id.to_owned());
+                    }
                 }
                 Some("starting") => a.accepts_input = false,
                 _ => {}
@@ -171,10 +180,21 @@ impl RuntimeEvents {
             SessionEventKind::TurnStarted => {
                 a.accepts_input = false;
                 a.turn_anchor.get_or_insert_with(|| event.id.clone());
+                if let Some(id) = event.data.as_ref().and_then(|data| data["turn"]["id"].as_str()) {
+                    a.turn_id = Some(id.to_owned());
+                }
             }
             SessionEventKind::TurnCompleted => {
-                a.completed_turn = true;
-                a.accepts_input = true;
+                // Codex also forwards late completions for the audit log.
+                // Only the active turn may reopen admission or expire its stop target.
+                let data = event.data.as_ref();
+                let completed = data.and_then(|data| data["turn"]["id"].as_str());
+                if a.turn_id.as_deref().zip(completed).is_none_or(|(active, id)| active == id) {
+                    a.completed_turn = true;
+                    a.turn_anchor = None;
+                    // An ACP steer already owns the replacement turn.
+                    a.accepts_input = !data.is_some_and(|data| data["superseded"] == true);
+                }
             }
             _ => {}
         }
@@ -217,6 +237,7 @@ impl RuntimeEvents {
         a.before_send = a.emitted;
         a.accepts_input = false;
         a.turn_anchor = None;
+        a.turn_id = None;
     }
 
     pub(crate) fn reject_send(&self) {
@@ -326,6 +347,42 @@ impl TestEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_completion_does_not_disable_interrupts_or_admit_another_send() {
+        let (events, _receiver) = test_channel();
+        let mut running = crate::status_event("session", agenta_protocol::SessionStatus::Running);
+        running.data = Some(serde_json::json!({"turnId": "current"}));
+        let anchor = running.id.clone();
+        events.send(running);
+        let mut late = SessionEvent::new("session", 0, SessionEventKind::TurnCompleted);
+        late.data = Some(serde_json::json!({"turn": {"id": "previous"}}));
+        events.send(late);
+        assert!(events.permits_interrupt(Some(&anchor)));
+        assert!(!events.reserve_send());
+
+        let mut done = SessionEvent::new("session", 0, SessionEventKind::TurnCompleted);
+        done.data = Some(serde_json::json!({"turn": {"id": "current"}}));
+        events.send(done);
+        assert!(!events.permits_interrupt(Some(&anchor)));
+        assert!(events.reserve_send());
+    }
+
+    #[test]
+    fn queued_receipt_survives_an_acp_steer_before_the_event_pump_catches_up() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let events = RuntimeEvents::new(tx, false, false);
+        events.send(crate::manager::queued_user_message_event(
+            "session", "queued", &[], Some("queue-id"),
+        ));
+        let mut done = SessionEvent::new("session", 0, SessionEventKind::TurnCompleted);
+        done.data = Some(serde_json::json!({"superseded": true}));
+        events.send(done);
+        assert!(!events.reserve_send());
+        events.begin_send();
+        assert!(rx.try_recv().unwrap().projects_current_turn());
+        assert!(!rx.try_recv().unwrap().projects_current_turn());
+    }
 
     #[test]
     fn a_turn_scoped_interrupt_expires_at_completion_and_cannot_stop_the_next_turn() {

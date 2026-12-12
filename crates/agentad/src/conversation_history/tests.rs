@@ -81,6 +81,7 @@ async fn fixture() -> (AppState, Session) {
         updated_at: now,
         last_event_at: None,
         sidebar: None,
+        codex_account_id: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();

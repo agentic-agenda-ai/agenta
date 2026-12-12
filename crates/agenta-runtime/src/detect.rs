@@ -1,9 +1,11 @@
 use crate::acp;
 use crate::runtime_env::{resolve_runtime_env, ResolvedRuntimeEnv};
-use agenta_protocol::{ModelInfo, RuntimeCapabilities, RuntimeInfo, RuntimeKind};
+use agenta_protocol::{
+    ModelCatalogSource, ModelInfo, RuntimeCapabilities, RuntimeInfo, RuntimeKind,
+};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -15,11 +17,13 @@ pub async fn detect_runtimes(
     runtime_env: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Vec<RuntimeInfo> {
     let empty = BTreeMap::new();
-    let codex = detect_codex(runtime_env.get("codex").unwrap_or(&empty)).await;
-    let dsh = detect_dsh(home, runtime_env.get("dsh").unwrap_or(&empty)).await;
-    let antigravity =
-        detect_antigravity(home, runtime_env.get("antigravity").unwrap_or(&empty)).await;
+    let (codex, dsh, antigravity) = tokio::join!(
+        detect_codex(runtime_env.get("codex").unwrap_or(&empty), None),
+        detect_dsh(home, runtime_env.get("dsh").unwrap_or(&empty)),
+        detect_antigravity(home, runtime_env.get("antigravity").unwrap_or(&empty)),
+    );
     let fake = RuntimeInfo {
+        model_source: None,
         kind: RuntimeKind::Fake,
         name: "Fake Agent".to_string(),
         available: true,
@@ -56,14 +60,20 @@ pub async fn detect_runtimes(
     vec![codex, dsh, antigravity, fake]
 }
 
-fn find_binary(name: &str, known: &[&str]) -> Option<PathBuf> {
-    if let Ok(path) = std::env::var(format!("AGENTA_{}_BIN", name.to_uppercase())) {
+pub(crate) fn codex_binary(configured: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let name = "codex";
+    let known = ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"];
+    if let Ok(path) = std::env::var("AGENTA_CODEX_BIN") {
         let path = PathBuf::from(path);
         if path.exists() {
             return Some(path);
         }
     }
-    if let Some(paths) = std::env::var_os("PATH") {
+    if let Some(paths) = configured
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+    {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(name);
             if candidate.exists() {
@@ -93,7 +103,11 @@ fn apply_env(command: &mut Command, vars: &[(String, String)]) {
 async fn command_version(bin: &PathBuf, args: &[&str]) -> Option<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(8),
-        Command::new(bin).args(args).stdin(Stdio::null()).output(),
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
     )
     .await
     .ok()?
@@ -109,12 +123,23 @@ async fn command_version(bin: &PathBuf, args: &[&str]) -> Option<String> {
     }
 }
 
-async fn detect_codex(configured: &BTreeMap<String, String>) -> RuntimeInfo {
-    let Some(path) = find_binary(
-        "codex",
-        &["/opt/homebrew/bin/codex", "/usr/local/bin/codex"],
-    ) else {
+// Named profiles must not silently inherit the daemon's default CLI login.
+pub(crate) fn isolate_codex_account(command: &mut Command) {
+    command
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .env_remove("CODEX_ACCESS_TOKEN")
+        .env_remove("CODEX_REFRESH_TOKEN")
+        .args(["-c", "cli_auth_credentials_store=\"file\""]);
+}
+
+pub async fn detect_codex(
+    configured: &BTreeMap<String, String>,
+    account_home: Option<&Path>,
+) -> RuntimeInfo {
+    let Some(path) = codex_binary(configured) else {
         return RuntimeInfo {
+            model_source: Some(ModelCatalogSource::Unavailable),
             kind: RuntimeKind::Codex,
             name: "Codex".to_string(),
             available: false,
@@ -122,27 +147,56 @@ async fn detect_codex(configured: &BTreeMap<String, String>) -> RuntimeInfo {
             adapter_ready: true,
             path: None,
             version: None,
-            detail: "没有找到 codex CLI。安装 Codex 后重启 Agenta。".to_string(),
-            models: fallback_codex_models(),
+            detail: "没有找到 Codex CLI。请检查安装路径后重新检测。".into(),
+            models: vec![],
             capabilities: RuntimeCapabilities::default(),
         };
     };
 
     let resolved = resolve_runtime_env(RuntimeKind::Codex, configured);
-    let version = command_version(&path, &["--version"]).await;
-    let logged_in = check_codex_login(&path, &resolved.vars).await;
-    let models = query_codex_models(&path, &resolved.vars)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "failed to query codex models");
-            fallback_codex_models()
-        });
-    let detail = if logged_in {
-        "已登录，使用 app-server 协议，支持流式输出、审批和打断。".to_string()
+    let command = || {
+        let mut command = Command::new(&path);
+        apply_env(&mut command, &resolved.vars);
+        if let Some(home) = account_home {
+            isolate_codex_account(&mut command);
+            command.env("CODEX_HOME", home);
+        }
+        command.kill_on_drop(true);
+        command
+    };
+    let (version, logged_in, result) = tokio::join!(
+        command_version(&path, &["--version"]),
+        check_codex_login(command()),
+        query_codex_models(command()),
+    );
+    let mut detail = if logged_in {
+        "已登录，支持流式输出、审批和打断。".to_string()
     } else {
-        "已安装，但还没有登录。先在终端运行 codex login。".to_string()
+        "未检测到登录状态，请检查此账号的 Codex 登录。".to_string()
+    };
+    let (model_source, models) = match result {
+        Ok(models) => (ModelCatalogSource::Live, models),
+        Err(error) => {
+            tracing::warn!(%error, "failed to query codex models");
+            let home = account_home
+                .map(Path::to_owned)
+                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+                .or_else(|| dirs::home_dir().map(|dir| dir.join(".codex")));
+            let cached = match home {
+                Some(home) => cached_models(&home).await,
+                None => Vec::new(),
+            };
+            if cached.is_empty() {
+                detail.push_str(" 未能读取模型目录，请检查 CLI 和网络后刷新。");
+                (ModelCatalogSource::Unavailable, cached)
+            } else {
+                detail.push_str(" 实时查询失败，正使用此账号的本地模型缓存。请稍后刷新。");
+                (ModelCatalogSource::Cache, cached)
+            }
+        }
     };
     RuntimeInfo {
+        model_source: Some(model_source),
         kind: RuntimeKind::Codex,
         name: "Codex".to_string(),
         available: true,
@@ -164,31 +218,20 @@ async fn detect_codex(configured: &BTreeMap<String, String>) -> RuntimeInfo {
     }
 }
 
-async fn check_codex_login(bin: &PathBuf, env_vars: &[(String, String)]) -> bool {
-    let mut command = Command::new(bin);
-    apply_env(&mut command, env_vars);
+async fn check_codex_login(mut command: Command) -> bool {
     let output = tokio::time::timeout(
         Duration::from_secs(8),
-        command.args(["login", "status"]).stdin(Stdio::null()).output(),
+        command
+            .args(["login", "status"])
+            .stdin(Stdio::null())
+            .output(),
     )
     .await;
-    match output {
-        Ok(Ok(output)) => {
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            output.status.success() && text.to_lowercase().contains("logged in")
-        }
-        _ => false,
-    }
+    matches!(output, Ok(Ok(output)) if output.status.success())
 }
 
-async fn query_codex_models(bin: &PathBuf, env_vars: &[(String, String)]) -> Result<Vec<ModelInfo>> {
-    tokio::time::timeout(Duration::from_secs(12), async {
-        let mut command = Command::new(bin);
-        apply_env(&mut command, env_vars);
+async fn query_codex_models(mut command: Command) -> Result<Vec<ModelInfo>> {
+    tokio::time::timeout(Duration::from_secs(15), async {
         let mut child = command
             .arg("app-server")
             .stdin(Stdio::piped())
@@ -196,149 +239,158 @@ async fn query_codex_models(bin: &PathBuf, env_vars: &[(String, String)]) -> Res
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
-        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
+        let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-        let mut lines = BufReader::new(stdout).lines();
-
-        let init = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {"name": "agenta", "title": "Agenta", "version": env!("CARGO_PKG_VERSION")},
-                "capabilities": {"experimentalApi": true, "requestAttestation": false}
-            }
-        });
-        stdin.write_all(init.to_string().as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
-
-        loop {
-            let Some(line) = lines.next_line().await? else {
-                return Err(anyhow!("codex app-server closed"));
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if value.get("id").and_then(Value::as_u64) == Some(1) {
-                break;
-            }
-        }
-
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "model/list",
-            "params": {"limit": 50}
-        });
-        stdin.write_all(request.to_string().as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
-
-        loop {
-            let Some(line) = lines.next_line().await? else {
-                return Err(anyhow!("codex app-server closed"));
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if value.get("id").and_then(Value::as_u64) != Some(2) {
-                continue;
-            }
-            let _ = child.kill().await;
-            if let Some(error) = value.get("error") {
-                return Err(anyhow!("model/list failed: {error}"));
-            }
-            let data = value
-                .pointer("/result/data")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let models = data
-                .into_iter()
-                .filter(|model| !model.get("hidden").and_then(Value::as_bool).unwrap_or(false))
-                .map(|model| {
-                    let id = model
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .or_else(|| model.get("id").and_then(Value::as_str))
-                        .unwrap_or_default()
-                        .to_string();
-                    let name = model
-                        .get("displayName")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&id)
-                        .to_string();
-                    let description = model
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let is_default = model
-                        .get("isDefault")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let efforts = model
-                        .get("supportedReasoningEfforts")
-                        .and_then(Value::as_array)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|item| {
-                                    item.get("reasoningEffort")
-                                        .and_then(Value::as_str)
-                                        .map(ToString::to_string)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    ModelInfo {
-                        id,
-                        name,
-                        description,
-                        is_default,
-                        efforts,
-                        default_effort: model.get("defaultReasoningEffort").and_then(Value::as_str).map(str::to_owned),
-                        codex_fast: model["serviceTiers"].as_array().is_some_and(|tiers| {
-                            tiers.iter().any(|tier| matches!(tier["id"].as_str(), Some("priority" | "fast")))
-                        }) || model["additionalSpeedTiers"].as_array().is_some_and(|tiers| {
-                            tiers.iter().any(|tier| tier.as_str() == Some("fast"))
-                        }),
-                    }
-                })
-                .filter(|model| !model.id.is_empty())
-                .collect::<Vec<_>>();
-            if models.is_empty() {
-                return Err(anyhow!("model/list returned no models"));
-            }
-            return Ok(models);
-        }
+        let result = read_catalog(stdin, stdout).await;
+        let _ = child.kill().await;
+        result
     })
     .await
     .map_err(|_| anyhow!("查询 Codex 模型超时"))?
 }
 
-fn fallback_codex_models() -> Vec<ModelInfo> {
-    vec![
-        ModelInfo {
-            id: "gpt-6.2-sol".to_string(),
-            name: "GPT-6.2-Sol".to_string(),
-            description: "Codex 默认模型。".to_string(),
-            is_default: true,
-            efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
-            default_effort: None,
-            codex_fast: false,
-        },
-        ModelInfo {
-            id: "ferry/ferry-deepseek-v4-1-flash".to_string(),
-            name: "Ferry DeepSeek-V4.1-Flash".to_string(),
-            description: "快速、便宜的备选模型。".to_string(),
-            is_default: false,
-            efforts: vec!["low".to_string(), "medium".to_string()],
-            default_effort: None,
-            codex_fast: false,
-        },
-    ]
+async fn read_catalog(
+    mut input: impl tokio::io::AsyncWrite + Unpin,
+    output: impl tokio::io::AsyncRead + Unpin,
+) -> Result<Vec<ModelInfo>> {
+    let mut lines = BufReader::new(output).lines();
+    let mut models = Vec::new();
+    let mut cursors = HashSet::new();
+    let mut request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "clientInfo": {"name": "agenta", "title": "Agenta", "version": env!("CARGO_PKG_VERSION")},
+            "capabilities": {"experimentalApi": true, "requestAttestation": false}
+        }
+    });
+    let mut id = 1u64;
+    loop {
+        input.write_all(request.to_string().as_bytes()).await?;
+        input.write_all(b"\n").await?;
+        input.flush().await?;
+        let response = loop {
+            let line = lines
+                .next_line()
+                .await?
+                .ok_or_else(|| anyhow!("codex app-server closed"))?;
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if value["id"].as_u64() == Some(id) && value.get("method").is_none() {
+                break value;
+            }
+        };
+        if response.get("error").is_some() || !response["result"].is_object() {
+            return Err(anyhow!("Codex {} failed", request["method"]));
+        }
+        let mut params = json!({"limit": 50, "includeHidden": false});
+        if id == 1 {
+            input
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n")
+                .await?;
+        } else {
+            let result = &response["result"];
+            let data = result["data"]
+                .as_array()
+                .ok_or_else(|| anyhow!("invalid model/list response"))?;
+            append_models(&mut models, data, false);
+            let Some(cursor) = result["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
+                break;
+            };
+            if !cursors.insert(cursor.to_owned()) {
+                return Err(anyhow!("repeated model/list cursor"));
+            }
+            params["cursor"] = json!(cursor);
+        }
+        id += 1;
+        request = json!({"jsonrpc":"2.0", "id":id, "method":"model/list", "params":params});
+    }
+    if models.is_empty() {
+        return Err(anyhow!("model/list returned no visible models"));
+    }
+    Ok(models)
+}
+
+fn append_models(models: &mut Vec<ModelInfo>, data: &[Value], cached: bool) {
+    for entry in data {
+        if entry["hidden"] == true || (cached && entry["visibility"] != "list") {
+            continue;
+        }
+        let field = |live: &str, cache: &str| if cached { &entry[cache] } else { &entry[live] };
+        let Some(id) = field("model", "slug")
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                entry["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            })
+        else {
+            continue;
+        };
+        if models.iter().any(|model| model.id == id) {
+            continue;
+        }
+        let efforts = field("supportedReasoningEfforts", "supported_reasoning_levels")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|level| level[if cached { "effort" } else { "reasoningEffort" }].as_str())
+            .map(str::to_owned)
+            .collect();
+        models.push(ModelInfo {
+            id: id.into(),
+            name: field("displayName", "display_name")
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id)
+                .into(),
+            description: entry["description"].as_str().unwrap_or_default().into(),
+            is_default: entry["isDefault"] == true,
+            efforts,
+            default_effort: field("defaultReasoningEffort", "default_reasoning_level")
+                .as_str()
+                .map(str::to_owned),
+            codex_fast: field("serviceTiers", "service_tiers")
+                .as_array()
+                .is_some_and(|tiers| {
+                    tiers
+                        .iter()
+                        .any(|tier| matches!(tier["id"].as_str(), Some("priority" | "fast")))
+                })
+                || field("additionalSpeedTiers", "additional_speed_tiers")
+                    .as_array()
+                    .is_some_and(|tiers| tiers.iter().any(|tier| tier == "fast")),
+        });
+    }
+}
+
+async fn cached_models(home: &Path) -> Vec<ModelInfo> {
+    for file in ["opencodex-catalog.json", "models_cache.json"] {
+        let path = home.join(file);
+        if !tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() <= 16 * 1024 * 1024)
+        {
+            continue;
+        }
+        let Ok(bytes) = tokio::fs::read(&path).await else {
+            continue;
+        };
+        let Ok(cache) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(entries) = cache["models"].as_array() {
+            let mut models = Vec::new();
+            append_models(&mut models, entries, true);
+            if !models.is_empty() {
+                return models;
+            }
+        }
+    }
+    Vec::new()
 }
 
 async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
@@ -361,6 +413,7 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
     }];
     let Some(path) = path else {
         return RuntimeInfo {
+            model_source: None,
             kind: RuntimeKind::Dsh,
             name: "DeepSeek Harness".to_string(),
             available: false,
@@ -416,6 +469,7 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
     let detail = append_proxy_detail(detail, &resolved);
 
     RuntimeInfo {
+        model_source: None,
         kind: RuntimeKind::Dsh,
         name: "DeepSeek Harness".to_string(),
         available: true,
@@ -452,6 +506,7 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
             _ => "没有找到 Antigravity CLI / ACP 入口。".to_string(),
         };
         return RuntimeInfo {
+            model_source: None,
             kind: RuntimeKind::Antigravity,
             name: "Antigravity".to_string(),
             available: path.is_some(),
@@ -467,6 +522,7 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
 
     match acp::probe(&launch, home, Duration::from_secs(18)).await {
         Ok(probe) => RuntimeInfo {
+            model_source: None,
             kind: RuntimeKind::Antigravity,
             name: "Antigravity".to_string(),
             available: true,
@@ -494,6 +550,7 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
             },
         },
         Err(error) => RuntimeInfo {
+            model_source: None,
             kind: RuntimeKind::Antigravity,
             name: "Antigravity".to_string(),
             available: true,
@@ -501,12 +558,78 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
             adapter_ready: false,
             path: path.as_ref().map(|path| path.to_string_lossy().to_string()),
             version: None,
-            detail: append_proxy_detail(
-                format!("找到 ACP 入口，但探测失败：{error:#}"),
-                &resolved,
-            ),
+            detail: append_proxy_detail(format!("找到 ACP 入口，但探测失败：{error:#}"), &resolved),
             models: fallback,
             capabilities: RuntimeCapabilities::default(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn catalog_initializes_paginates_and_ignores_notifications_and_duplicates() {
+        let replies = [
+            json!({"id":1,"result":{}}),
+            json!({"method":"account/updated"}),
+            json!({"id":2,"result":{"data":[{"model":"first","displayName":"First","isDefault":true},{"model":"hidden","hidden":true}],"nextCursor":"more"}}),
+            json!({"id":3,"result":{"data":[{"model":"first"},{"id":"latest","supportedReasoningEfforts":[{"reasoningEffort":"ultra"}],"serviceTiers":[{"id":"priority"}]}]}}),
+        ].map(|v| v.to_string()).join("\n");
+        let mut sent = vec![];
+        let models = read_catalog(&mut sent, replies.as_bytes()).await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "latest");
+        assert!(models[1].codex_fast);
+        assert_eq!(models[1].efforts, ["ultra"]);
+        let requests: Vec<Value> = std::str::from_utf8(&sent)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(requests[1]["method"], "initialized");
+        assert_eq!(requests[3]["params"]["cursor"], "more");
+    }
+
+    #[tokio::test]
+    async fn failed_or_stalled_probes_do_not_report_partial_success() {
+        let init = json!({"id":1,"result":{}});
+        let page =
+            |id| json!({"id":id,"result":{"data":[{"model":"partial"}],"nextCursor":"same"}});
+        for messages in [
+            vec![json!({"id":1,"error":{"message":"failed"}})],
+            vec![init.clone(), page(2), page(3)],
+            vec![init.clone(), page(2)],
+            vec![init, json!({"id":2,"result":{"data":[]}})],
+        ] {
+            let replies = messages
+                .into_iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(read_catalog(Vec::new(), replies.as_bytes()).await.is_err());
+        }
+    }
+
+    #[test]
+    fn local_models_keep_visible_entries_and_reported_efforts_only() {
+        let mut models = Vec::new();
+        append_models(
+            &mut models,
+            &[
+                json!({"slug":"legacy","visibility":"hide"}),
+                json!({"slug":"internal"}),
+                json!({"slug":"new","display_name":"New","visibility":"list","default_reasoning_level":"max",
+                "supported_reasoning_levels":[{"effort":"max"}],"additional_speed_tiers":["fast"]}),
+            ],
+            true,
+        );
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].name, "New");
+        assert_eq!(models[0].efforts, ["max"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("max"));
+        assert!(models[0].codex_fast);
     }
 }
