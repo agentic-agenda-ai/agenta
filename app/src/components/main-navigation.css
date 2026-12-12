@@ -1,0 +1,180 @@
+/* Leave the whole column scrollable on short displays. */
+@media (min-height: 560px) {
+  .side-nav.main-navigation {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .main-navigation .side-primary { flex: none; }
+  .main-navigation .side-scopes { overflow-y: auto; }
+}
+
+.main-navigation .side-links { grid-template-columns: minmax(0, 1fr); }
+.main-navigation::-webkit-scrollbar,
+.main-navigation .side-scopes::-webkit-scrollbar { width: 4px; }
+.main-navigation:not(:hover, :focus-within) ::-webkit-scrollbar-thumb { background: transparent; }
+.main-navigation .side-primary {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.main-navigation .side-primary > :has([data-icon="today"]) { margin-top: 6px; }
+.main-navigation .side-collection { margin-top: 12px; }
+.main-navigation .side-section {
+  padding: 0 5px 2px 10px;
+  color: var(--muted);
+}
+
+.main-navigation .side-section > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.main-navigation .side-links button.side-item:is([aria-current="page"], [data-current]) {
+  color: var(--text-accent-strong);
+  background: var(--row-selected);
+  font-weight: 600;
+}
+
+.main-navigation .side-pin { flex: none; margin-left: -5px; color: var(--muted); }
+.main-navigation .side-space-toggle { gap: 9px; font-weight: 550; }
+.main-navigation .side-space-projects {
+  margin-left: 16px;
+  padding-left: 5px;
+  border-left: 1px solid var(--border-strong);
+}
+
+.main-navigation .side-space-manage {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  min-height: 24px;
+  margin-right: 4px;
+  padding: 0;
+}
+
+.main-navigation .side-space-manage .side-icon { display: block; width: 14px; height: 14px; }
+.main-navigation .side-archived-projects summary { font-size: 0.9rem; border-radius: 6px; }
+.main-navigation .side-archived-projects summary:hover { background: var(--row-hover); }
+.main-navigation .side-archived-projects:not([open]):has([aria-current]) summary { color: var(--text-accent); }
+
+@media (hover: hover) and (min-width: 541px) {
+  .main-navigation .side-space-heading { position: relative; }
+  .side-space-heading:not(:hover, :has(:focus-visible)) .side-space-manage:not([aria-current]) {
+    position: absolute;
+    right: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.main-navigation .side-section .side-icon-button[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--panel-3);
+}
+
+.main-navigation .side-context-menu {
+  max-height: calc(100vh - 12px);
+  background: var(--panel);
+  box-shadow: var(--shadow-pop);
+  font: 1rem/1.4 var(--font);
+  letter-spacing: normal;
+}
+
+.main-navigation .side-context-menu button { display: flex; align-items: center; gap: 9px; }
+.main-navigation .side-context-menu button:disabled { opacity: 0.5; cursor: default; background: none; }
+.main-navigation .side-context-menu svg { width: 15px; height: 15px; color: var(--muted); }
+.main-navigation .side-section .side-context-menu button:last-child { margin-top: 5px; }
+.main-navigation .space-sidebar-status { overflow-wrap: anywhere; }
+.main-navigation .side-links .side-manage:not(.side-space-manage) { color: var(--text-accent); }
+
+.main-navigation :is(button, summary):focus-visible,
+.side-foot .side-settings:focus-visible,
+.navigation-back:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.main-navigation + .side-foot { gap: 2px; }
+.main-navigation + .side-foot:has(.side-offline) { flex-wrap: wrap-reverse; }
+.main-navigation + .side-foot .side-offline { order: 1; }
+.side-foot .side-machines { max-height: 20vh; overflow-y: auto; grid-template-columns: minmax(0, 1fr); }
+.side-foot .machine-row { max-width: 100%; }
+.side-offline {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  min-height: 28px;
+  padding-right: 4px;
+  font-size: 0.88rem;
+  color: var(--text-warning);
+}
+
+.side-offline svg { flex: none; }
+
+.navigation-shortcuts {
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: center;
+  gap: 10px 20px;
+  margin: 0;
+  text-align: left;
+  font-size: 0.94rem;
+}
+
+.navigation-shortcuts dd { margin: 0; text-align: right; }
+.navigation-shortcuts kbd,
+.titlebar-capture.main-capture kbd {
+  border: none;
+  border-radius: 4px;
+  background: var(--chip-bg);
+  padding: 2px 6px;
+  font: 0.84rem var(--font);
+  white-space: nowrap;
+}
+
+.todo-main .agenda-narrow-back { align-items: center; gap: 12px; color: var(--muted); }
+.agenda-narrow-back > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.navigation-back {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  min-height: 28px;
+  border-radius: 6px;
+  color: var(--text-accent);
+}
+
+.navigation-back:hover { background: var(--row-hover); }
+
+@media (min-width: 921px) and (max-width: 1020px) {
+  .sidebar:has(.main-navigation) { width: 190px; }
+}
+
+@media (max-width: 920px) {
+  .titlebar-capture.main-capture kbd { display: none; }
+  .main-navigation .side-item { gap: 6px; padding-inline: 7px; }
+}
+
+/* The 52px rail still needs the section actions and keyboard access to row menus. */
+@media (max-width: 540px) {
+  .todo-main[data-agenda-panel] .main-navigation .side-section {
+    display: flex;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .todo-main .main-navigation .side-section > span,
+  .todo-main .main-navigation .side-pin,
+  .todo-main .main-navigation .space-sidebar-status:not(:has(button)) { display: none; }
+  .todo-main .main-navigation .space-sidebar-status { padding: 0; text-align: center; }
+  .todo-main .main-navigation .side-space-projects { border: none; margin: 0; padding: 0; }
+  .todo-main .main-navigation .side-space-manage { margin: 0; width: 20px; }
+  .todo-main .main-navigation .side-archived-projects summary { text-align: center; }
+  .todo-main .main-navigation + .side-foot { flex-flow: column-reverse nowrap; align-items: center; padding-inline: 0; }
+  .todo-main .side-foot :is(.side-machines, .subscription-quota-trigger) { margin: 0; }
+  .todo-main .side-foot .side-offline { padding: 0; }
+}

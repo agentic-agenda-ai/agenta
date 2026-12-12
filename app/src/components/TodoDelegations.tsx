@@ -2,7 +2,7 @@ import type { Group, PendingAction, Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { followupLabel, sessionStatusLabel, todoStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
-import { isChiefReviewActive, todoSessionFollowups } from "../lib/todoLifecycle";
+import { compareTodoRequests, isChiefReviewActive, todoSessionFollowups } from "../lib/todoLifecycle";
 import {
   CollaborationGraph, type CollaborationActivity, type CollaborationEdge, type CollaborationNode, type CollaborationTask,
 } from "./CollaborationGraph";
@@ -52,11 +52,12 @@ function inferDelegation(
   return { sourceAgentId, targetAgentId, inferred: true };
 }
 
-function pendingStatus(actions: PendingAction[]) {
-  if (actions.some((action) => action.action.kind === "askUser")) return t("待回答");
-  if (actions.some((action) => action.action.kind !== "todoComplete")) return t("待审批");
-  const review = actions.find((action) => action.action.kind === "todoComplete");
-  if (review) return t(isChiefReviewActive(review) ? "总管初审中" : "待验收");
+function pendingStatus(request?: PendingAction) {
+  if (!request) return;
+  if (request.action.kind === "askUser") return t("待回答");
+  if (request.action.kind !== "todoComplete") return t("待审批");
+  if (!isChiefReviewActive(request)) return t("待验收");
+  return t(request.chiefReview?.status === "pending" ? "等待总管初审" : "总管初审中");
 }
 
 export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation }: {
@@ -121,8 +122,10 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
 
   function describeTask(item: Todo, linked: readonly Session[], ownerId?: string, provenanceNote?: string) {
     const actions = pendingActions.filter((action) => action.todoId === item.id);
-    const pending = actions.filter((action) => action.status === "pending");
-    const status = item.status === "done" || item.status === "archived" ? undefined : pendingStatus(pending);
+    const pending = actions.filter((action) => action.status === "pending").sort(compareTodoRequests);
+    const runtimeApproval = linked.some((session) => session.status !== "archived" && session.pendingApproval);
+    const status = item.status === "done" || item.status === "archived" ? undefined
+      : runtimeApproval ? t("待审批") : pendingStatus(pending[0]);
     const rounds = actions.filter((action) => action.action.kind === "todoComplete").length;
     const progress = item.status === "done" ? 100 : item.progressReport?.percent ?? item.progress;
     const meta = [
@@ -165,6 +168,7 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
       title: item.title,
       status: status ?? t(todoStatusLabel[item.status]),
       tone: item.status === "done" ? "completed"
+        : !runtimeApproval && pending[0] && isChiefReviewActive(pending[0]) ? "running"
         : status || item.status === "needs_me" || item.status === "blocked" ? "waiting" : undefined,
       meta,
       summary: item.progressReport?.summary,

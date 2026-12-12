@@ -17,6 +17,8 @@ struct QueueEntry {
     text: String,
     attachments: Vec<RuntimeAttachment>,
     codex_options: Option<CodexTurnOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_owner: Option<(String, Option<String>)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_original: bool,
 }
@@ -135,9 +137,6 @@ pub(crate) async fn enqueue_rejected_steer(
     if queue.entries.len() >= 64 {
         return Err(conflict("消息队列已满"));
     }
-    if matches!(session.status, SessionStatus::Interrupted | SessionStatus::Failed) {
-        queue.paused = true;
-    }
     let require_original = session.native_session_id.is_some();
     append_message(state, &session, &mut queue, text, staged, require_original).await?;
     // The queue owns the staged files after the write, even if starting delivery fails.
@@ -155,11 +154,16 @@ async fn append_message(
     attachments: &[RuntimeAttachment],
     require_original: bool,
 ) -> Result<(), RpcError> {
+    // A queue request can reach the daemon just after the stop was recorded.
+    if matches!(session.status, SessionStatus::Interrupted | SessionStatus::Failed) {
+        queue.paused = true;
+    }
     queue.entries.push(QueueEntry {
         id: uuid::Uuid::new_v4().to_string(),
         text,
         attachments: attachments.to_vec(),
         codex_options: session.codex_options.clone(),
+        codex_owner: None,
         require_original,
     });
     save(state, &session.id, queue).await
@@ -184,6 +188,7 @@ pub(crate) async fn enqueue_lark_on(
         text: text.to_owned(),
         attachments: Vec::new(),
         codex_options: session.codex_options.clone(),
+        codex_owner: None,
         require_original: true,
     });
     Store::save_conversation_queue_on(conn, &session.id, &queue).await?;
@@ -299,11 +304,51 @@ pub(crate) async fn resume(state: &AppState, session_id: &str) -> Result<Convers
 
 pub(crate) async fn pause(state: &AppState, session_id: &str) -> Result<(), RpcError> {
     let mut queue = load(state, session_id).await?;
-    if !queue.entries.is_empty() && !queue.paused {
+    if queue.entries.is_empty() {
+        // As in pause_on, a follow-up can arrive after stop but before the
+        // provider reports the outcome, which can still be a normal success.
+        if !queue.paused && state.store.get_session(session_id).await.map_err(internal)?
+            .is_some_and(|s| matches!(s.status, SessionStatus::Running | SessionStatus::WaitingApproval))
+        {
+            queue.paused = true;
+            state.store.save_conversation_queue(session_id, &queue).await.map_err(internal)?;
+            state.broadcast(ServerEvent::ConversationQueueChanged { session_id: session_id.into() });
+        }
+        return Ok(());
+    }
+    if queue.sending_id.is_some() && !queue.steering
+        && get_session(state, session_id).await?.status == SessionStatus::Starting
+        && state.runtime_manager.interruptible_turn(session_id).await.is_none()
+    {
+        // Cancelling startup retires the provider without a terminal event.
+        // Fence its pending command before making the item retryable.
+        state.runtime_manager.stop_for_history(session_id).await.map_err(internal)?;
+        return pause_stopped(state, session_id).await.map_err(internal);
+    }
+    if !queue.paused {
         queue.paused = true;
         save(state, session_id, &queue).await?;
     }
     Ok(())
+}
+
+pub(crate) async fn pause_for_handoff(state: &AppState, session: &Session) -> Result<(), RpcError> {
+    let mut queue = load(state, &session.id).await?;
+    if queue.sending_id.is_some() {
+        return Err(conflict("正在发送排队消息"));
+    }
+    if queue.entries.is_empty() {
+        return Ok(());
+    }
+    // Bind existing snapshots, including legacy ones, before changing the
+    // target. A failed handoff must leave their original options usable.
+    for entry in &mut queue.entries {
+        if entry.codex_options.is_some() && entry.codex_owner.is_none() {
+            entry.codex_owner = Some((session.agent_id.clone(), session.codex_account_id.clone()));
+        }
+    }
+    queue.paused = true;
+    save(state, &session.id, &queue).await
 }
 
 pub(crate) async fn ensure_no_delivery(state: &AppState, session_id: &str) -> Result<(), RpcError> {
@@ -401,7 +446,7 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
         return pause_with_error(state, &session.id, queue, reason).await;
     }
     let entry = begin_delivery(state, session, queue, index, false).await?;
-    let sent = async {
+    let admission = async {
         ensure_runtime_started_with_resume(state, session, entry.require_original).await?;
         let (_, reviewer) = tokio::join!(
             Box::pin(crate::conversation_checkpoints::begin(state, session)),
@@ -414,24 +459,74 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
             }
         );
         let reviewer = reviewer?;
-        let options = if session.runtime == RuntimeKind::Codex {
-            codex_prompt_options(entry.codex_options, session.codex_options.as_ref())
-        } else {
-            None
-        };
-        let result = state.runtime_manager.send(
-            &session.id,
-            entry.text,
-            entry.attachments,
-            options,
-            Some(entry.id),
-            reviewer,
-        ).await.map_err(internal);
-        if result.is_err() { crate::conversation_checkpoints::discard(&session.id); }
-        result
+        let reservation = state.runtime_manager.reserve_send(&session.id).await.map_err(internal)?;
+        let mut starting = session.clone();
+        starting.status = SessionStatus::Starting;
+        starting.turn_id = None;
+        starting.updated_at = chrono::Utc::now();
+        if let Err(error) = state.store.save_session(&starting).await {
+            reservation.reject();
+            return Err(internal(error));
+        }
+        state.broadcast(ServerEvent::SessionUpserted { session: starting });
+        Ok((reservation, reviewer))
     }.await;
-    if let Err(error) = sent {
-        pause_with_error(state, &session.id, queue, error.message).await?;
+    let (reservation, reviewer) = match admission {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            crate::conversation_checkpoints::discard(&session.id);
+            return pause_with_error(state, &session.id, queue, error.message).await;
+        }
+    };
+
+    // The caller holds session_updates. Native resume can take tens of seconds,
+    // so wait outside that lock with a reservation bound to this exact process.
+    let state = state.clone();
+    let session_id = session.id.clone();
+    let previous = session.status;
+    let options = if session.runtime == RuntimeKind::Codex {
+        let queued = entry.codex_options.filter(|_| {
+            entry.codex_owner.as_ref().is_none_or(|(agent, account)| {
+                agent == &session.agent_id && account == &session.codex_account_id
+            })
+        });
+        codex_prompt_options(queued, session.codex_options.as_ref())
+    } else {
+        None
+    };
+    tokio::spawn(async move {
+        if let Err(error) = state.runtime_manager.send_reserved_with_metadata(
+            &session_id, &reservation, entry.text, entry.attachments, options,
+            Some(entry.id.clone()), reviewer, None,
+        ).await {
+            let _update = state.session_updates.lock().await;
+            if !reservation.was_cancelled() {
+                if let Err(failure) = fail_delivery(&state, &session_id, &entry.id, previous, error.to_string()).await {
+                    tracing::warn!(error = %failure.message, %session_id, "could not settle queued prompt");
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn fail_delivery(
+    state: &AppState, session_id: &str, id: &str, previous: SessionStatus, error: String,
+) -> Result<(), RpcError> {
+    // The event pump may already have settled the failure. Never write back
+    // the old queue or session over edits made during native setup.
+    let mut queue = load(state, session_id).await?;
+    if queue.sending_id.as_deref() != Some(id) {
+        return Ok(());
+    }
+    crate::conversation_checkpoints::discard(session_id);
+    pause_with_error(state, session_id, &mut queue, error).await?;
+    let mut session = get_session(state, session_id).await?;
+    if session.status == SessionStatus::Starting && session.pending_approval.is_none() {
+        session.status = previous;
+        session.updated_at = chrono::Utc::now();
+        state.store.save_session(&session).await.map_err(internal)?;
+        state.broadcast(ServerEvent::SessionUpserted { session });
     }
     Ok(())
 }
@@ -452,7 +547,10 @@ async fn pause_with_error(state: &AppState, id: &str, queue: &mut Queue, error: 
     queue.paused = true;
     queue.sending_id = None;
     queue.steering = false;
-    queue.error = Some(error);
+    // A bare terminal status often follows the provider's detailed error.
+    if !error.trim().is_empty() {
+        queue.error = Some(error);
+    }
     save(state, id, queue).await
 }
 
@@ -472,22 +570,30 @@ pub(crate) async fn after_event(
 ) -> Result<(), RpcError> {
     let accepted = accepted_id(event);
     let status = event.status.as_deref();
-    let finished = event.kind == SessionEventKind::TurnCompleted && current_turn;
-    let superseded = event
-        .data
-        .as_ref()
-        .and_then(|data| data.get("superseded"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     let ready = event.kind == SessionEventKind::Status && status == Some("waiting_input");
-    let failed = event.kind == SessionEventKind::Error
-        || event.kind == SessionEventKind::Status && matches!(status, Some("interrupted" | "failed"))
-        || (finished && !superseded && !matches!(status, Some("completed" | "end_turn")));
+    let failed = match event.kind {
+        // Both Codex and ACP report transport retries as Error. A late error
+        // carries a top-level turnId, unlike the nested ID on TurnCompleted.
+        SessionEventKind::Error if current_turn => event.data.as_ref().is_none_or(|data| {
+            let turn = session.turn_id.as_deref().zip(data["turnId"].as_str());
+            data["willRetry"] != true && turn.is_none_or(|(active, observed)| active == observed)
+        }),
+        SessionEventKind::Status => matches!(status, Some("interrupted" | "failed")),
+        SessionEventKind::TurnCompleted if current_turn => {
+            !matches!(status, Some("completed" | "end_turn"))
+                && !event.data.as_ref().is_some_and(|data| data["superseded"] == true)
+        }
+        _ => false,
+    };
     if accepted.is_none() && !ready && !failed {
         return Ok(());
     }
     let mut queue = load(state, &session.id).await?;
     if queue.entries.is_empty() {
+        if queue.paused && !busy(session) {
+            // No follow-up arrived before the stop settled. Do not pause a future turn.
+            save(state, &session.id, &queue).await?;
+        }
         return Ok(());
     }
     if let Some(id) = accepted {
@@ -523,8 +629,19 @@ pub(crate) async fn pause_stopped(state: &AppState, session_id: &str) -> anyhow:
     };
     if let Some(id) = queue.sending_id.take() {
         queue.steering = false;
-        let events = state.store.list_events(session_id, None).await?;
-        if events.iter().any(|event| accepted_id(event) == Some(id.as_str())) {
+        // The receipt is normally at the tail. Avoid loading a long transcript
+        // into memory while stopping a session or recovering after a crash.
+        let accepted = sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM session_events WHERE session_id = ?
+             AND json_extract(data, '$.kind') = 'user_message'
+             AND json_extract(data, '$.data.queueId') = ?
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(&id)
+        .fetch_optional(state.store.pool())
+        .await?;
+        if accepted.is_some() {
             queue.complete(&id);
         } else {
             queue.error = Some("上次发送未收到确认，请检查对话后恢复队列。".into());

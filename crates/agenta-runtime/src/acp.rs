@@ -3994,6 +3994,7 @@ mod tests {
                 model: String::new(),
                 effort: Effort::Medium,
                 reasoning_effort: None,
+                codex_account_id: None,
                 antigravity_permission_mode: None,
                 approval_reviewer: Default::default(),
                 system_prompt: "Agent persona".into(),

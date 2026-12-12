@@ -2232,7 +2232,7 @@ async fn launch_client(
     codex_home: &Path,
     tx: &RuntimeEvents,
 ) -> Result<(tokio::process::Child, CodexClient, mpsc::UnboundedReceiver<Value>)> {
-    let codex_bin = std::env::var("AGENTA_CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
+    let codex_bin = crate::detect::codex_binary(&ctx.runtime_env).ok_or_else(|| anyhow!("没有找到 Codex CLI"))?;
     let mut command = Command::new(&codex_bin);
     let resolved_env = crate::runtime_env::resolve_runtime_env(
         agenta_protocol::RuntimeKind::Codex,
@@ -2240,6 +2240,9 @@ async fn launch_client(
     );
     for (key, value) in resolved_env.vars {
         command.env(key, value);
+    }
+    if ctx.agent.codex_account_id.is_some() {
+        crate::detect::isolate_codex_account(&mut command);
     }
     command.arg("app-server");
     if let Some(mcp) = &ctx.mcp {
@@ -2262,7 +2265,7 @@ async fn launch_client(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("启动 {codex_bin} app-server 失败"))?;
+        .with_context(|| format!("启动 {} app-server 失败", codex_bin.display()))?;
 
     let stdin = child
         .stdin
@@ -2368,11 +2371,14 @@ pub async fn run(
         "当前 Codex 会话不支持已保存的权限模式"
     );
 
-    let codex_home = ctx
-        .agenta_home
-        .join("runtimes/codex-sessions")
-        .join(&session_id);
-    let rollouts = ctx.agenta_home.join("runtimes/codex").join(&ctx.agent.id);
+    let mut codex_home = ctx.agenta_home.join("runtimes/codex-sessions").join(&session_id);
+    let mut rollouts = ctx.agenta_home.join("runtimes/codex").join(&ctx.agent.id);
+    // A handoff keeps the Agenta session ID. Never reuse the previous login's links or thread store.
+    if let Some(account) = &ctx.agent.codex_account_id {
+        ensure!(ctx.codex_source_home.join("auth.json").is_file(), "Codex 账号登录文件不可用");
+        codex_home = codex_home.join("accounts").join(account).join(&ctx.agent.id);
+        rollouts = rollouts.join("accounts").join(account);
+    }
     agenta_node::prepare_codex_home(
         &ctx.codex_source_home,
         &codex_home,
@@ -2762,6 +2768,7 @@ mod composer_tests {
                 model: "configured-model".into(),
                 effort: Effort::Medium,
                 reasoning_effort: None,
+                codex_account_id: None,
                 antigravity_permission_mode: None,
                 approval_reviewer: Default::default(),
                 system_prompt: String::new(),

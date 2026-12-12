@@ -10,6 +10,7 @@ while IFS= read -r frame; do
     id=${id%%,*}
     case "$frame" in
         *'"method":"thread/resume"'*)
+            if [ -f "$fixture_dir/hold-resume" ]; then continue; fi
             native_id=original-thread
             if [ -f "$fixture_dir/wrong-thread" ]; then native_id=other-thread; fi
             if [ -f "$fixture_dir/model-resume-warning" ]; then
@@ -119,6 +120,7 @@ async fn codex_worktree_before_turn(state: &AppState) -> Session {
             available: true,
             logged_in: true,
             auth_status: None,
+            model_source: None,
             adapter_ready: true,
             path: None,
             version: None,
@@ -391,6 +393,161 @@ async fn switching_runtime_delivers_saved_context_to_the_new_codex_thread() {
         "Use the earlier build result"
     );
 
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn queued_prompt_after_agent_handoff_uses_the_new_account_and_approval_policy() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    session.status = SessionStatus::Interrupted;
+    session.default_approval_reviewer = ApprovalReviewer::AutoReview;
+    session.codex_options = Some(CodexTurnOptions {
+        model: Some(session.model.clone()),
+        permission_mode: Some("never".into()),
+        permission_preset: Some(CodexPermissionPreset::FullAccess),
+        fast: Some(true),
+        ..Default::default()
+    });
+    state.store.save_session(&session).await.unwrap();
+    assert!(state.store.set_session_approval_reviewer(&session.id, ApprovalReviewer::AutoReview).await.unwrap());
+    // A queue saved before the handoff still contains the old account's options.
+    state.store.save_conversation_queue(&session.id, &json!({
+        "entries": [{"id": "held", "text": "held queue message", "attachments": [],
+                     "codex_options": session.codex_options}],
+        "paused": true,
+    })).await.unwrap();
+
+    let home = state.home.join("other-account");
+    fs::create_dir(&home).await.unwrap();
+    fs::write(home.join("auth.json"), "{}").await.unwrap();
+    let mut runtime = state.runtimes.read().await.iter()
+        .find(|rt| rt.kind == RuntimeKind::Codex).unwrap().clone();
+    runtime.models.retain(|model| model.id == "next-model");
+    runtime.models[0].name = "New account model".into();
+    let account = CodexAccount {
+        id: new_id(),
+        name: "Other".into(),
+        home: home.canonicalize().unwrap().to_string_lossy().into_owned(),
+        runtime,
+        checked_at: Utc::now(),
+    };
+    state.store.save_codex_account(&account).await.unwrap();
+    let mut agent = service::default_agent(RuntimeKind::Codex, "next-model", Effort::Medium, "Other");
+    agent.codex_account_id = Some(account.id.clone());
+    state.store.save_agent(&agent).await.unwrap();
+    let switched = dispatch(&state, "session.configureTarget", Some(json!({
+        "sessionId": session.id, "agentId": agent.id,
+    }))).await.unwrap();
+    assert_eq!(switched["codexAccountId"], account.id);
+    assert!(conversation_queue::list(&state, &session.id).await.unwrap().paused);
+
+    let bin = state.home.join("bin");
+    fs::write(bin.join("allow-thread-start"), "").await.unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(&state, "session.queueResume", Some(json!({"sessionId": session.id}))).await.unwrap();
+    wait_for_approval(&mut updates, &session.id).await;
+    let frames = wire(&bin).await;
+    for method in ["thread/start", "turn/start"] {
+        let frame = frames.iter().find(|frame| frame["method"] == method).unwrap();
+        let params = &frame["params"];
+        assert_eq!(params["model"], "next-model", "{method}");
+        assert_eq!(params["serviceTier"], "default", "{method}");
+        assert_eq!(params["approvalsReviewer"], "user", "{method}");
+        assert_eq!(params["approvalPolicy"], "on-request", "{method}");
+    }
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    let handoff = history.iter().find_map(|event| event.data.as_ref()?.get("modelHandoff")).unwrap();
+    assert_eq!(handoff, &json!({"from": "test-codex", "to": "New account model"}));
+    assert!(conversation_queue::list(&state, &session.id).await.unwrap().messages.is_empty());
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn queue_resume_allows_stop_during_native_attach_then_retries_once() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    session.status = SessionStatus::Interrupted;
+    state.store.save_session(&session).await.unwrap();
+    let bin = state.home.join("bin");
+    let gate = bin.join("hold-resume");
+    fs::write(&gate, "").await.unwrap();
+    let params = || Some(json!({"sessionId": session.id}));
+
+    let sending = tokio::time::timeout(
+        Duration::from_secs(3),
+        dispatch(&state, "session.queueResume", params()),
+    ).await.expect("queue admission must not wait for thread/resume").unwrap();
+    assert_eq!(sending["sendingId"], "held");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if fs::read_to_string(bin.join("wire.ndjson")).await.unwrap_or_default()
+                .contains("thread/resume")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the fixture should be waiting on thread/resume");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let starting = state.store.get_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(starting.status, SessionStatus::Starting);
+        dispatch(&state, "session.queueAdd", Some(json!({
+            "sessionId": session.id, "text": "later",
+        }))).await.unwrap();
+        dispatch(&state, "session.interrupt", params()).await.unwrap();
+    }).await.expect("the interrupted handoff must not hold session_updates");
+    let held = conversation_queue::list(&state, &session.id).await.unwrap();
+    assert!(held.paused);
+    assert!(held.sending_id.is_none());
+    assert_eq!(held.messages.len(), 2);
+    assert_eq!(held.messages[0].id, "held");
+    assert_eq!(held.messages[1].text, "later");
+    assert!(!state.runtime_manager.is_running(&session.id).await);
+    assert!(wire(&bin).await.iter().all(|frame| frame["method"] != "turn/start"));
+
+    fs::remove_file(gate).await.unwrap();
+    // A failed native attach must release only its own reservation and keep
+    // the extra message that arrived while the first attempt was blocked.
+    fs::write(bin.join("wrong-thread"), "").await.unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(&state, "session.queueResume", params()).await.unwrap();
+    let restored = wait_for_input(&mut updates, &session.id).await;
+    assert_eq!(restored.native_session_id, session.native_session_id);
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    assert!(history.iter().any(|event| event.kind == SessionEventKind::Error
+        && event.data.as_ref().is_some_and(|data| data["phase"] == "before_send")));
+    assert!(!history.iter().any(|event| event.kind == SessionEventKind::UserMessage
+        && event.data.as_ref().is_some_and(|data| data["queueId"].is_string())));
+    let failed = conversation_queue::list(&state, &session.id).await.unwrap();
+    assert!(failed.paused);
+    assert_eq!(failed.sending_id, None);
+    assert!(failed.error.as_deref().unwrap().contains("不同的线程"));
+    assert_eq!(json!(failed.messages), json!(held.messages));
+
+    fs::remove_file(bin.join("wrong-thread")).await.unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(&state, "session.queueResume", params()).await.unwrap();
+    wait_for_approval(&mut updates, &session.id).await;
+    let pending = conversation_queue::list(&state, &session.id).await.unwrap();
+    assert!(!pending.paused);
+    assert_eq!(pending.sending_id, None);
+    assert_eq!(pending.messages.len(), 1);
+    assert_eq!(pending.messages[0].id, held.messages[1].id);
+    let frames = wire(&bin).await;
+    let mut starts = frames.iter().filter(|frame| frame["method"] == "turn/start");
+    let start = starts.next().unwrap();
+    assert_eq!(start["params"]["threadId"], "original-thread");
+    assert_eq!(start["params"]["input"][0]["text"], "held queue message");
+    assert!(starts.next().is_none());
+    assert!(frames.iter().all(|frame| frame["method"] != "thread/start"));
     consumer.abort();
     let _ = consumer.await;
     cleanup(state).await;

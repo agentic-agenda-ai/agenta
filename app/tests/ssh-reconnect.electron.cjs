@@ -129,9 +129,13 @@ function waitFor(window, description, expression) {
 }
 
 const online = 'document.querySelector(".environment-bar")?.dataset.connection === "online"';
-const editor = 'document.querySelector(".conversation-prompt textarea")';
+const editor = 'document.querySelector("[data-composer-input=true]")';
+// The timeline collapses intermediate narration. Verify both the unique
+// conversation title and its visible final response after each reconnect.
+const historyVisible = 'document.body.innerText.includes("A history marker") && document.body.innerText.includes("补丁已经在 worktree")';
 const draft = "A private unsent draft";
 const attachment = "private-a.png";
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR3EAAAAASUVORK5CYII=";
 const queueText = "queue updated while disconnected";
 
 async function assertSingleToolbar(window, remote) {
@@ -203,11 +207,35 @@ async function seedConversation(daemon) {
 
 async function assertIsolated(window) {
   await waitFor(window, "online", online);
-  assert.deepEqual(await page(window, async () => ({
-    session: JSON.parse(localStorage.getItem("agenta.remote-view") ?? "null")?.conversation ?? null,
-    drafts: (await indexedDB.databases()).some(({ name }) => name === "agenta-conversation-drafts"),
-    privateText: document.body.innerText.includes("收到：A history marker"),
-  })), { session: null, drafts: false, privateText: false });
+  assert.deepEqual(await page(window, async (text, name) => {
+    const view = JSON.parse(localStorage.getItem("agenta.remote-view") ?? "null");
+    return {
+      session: view?.conversation ?? view?.linkedSessionId ?? view?.sessionId ?? null,
+      drafts: (await indexedDB.databases()).some(({ name }) => name === "agenta-conversation-drafts"),
+      history: document.body.innerText.includes("A history marker"),
+      draft: document.body.innerText.includes(text) ||
+        [...document.querySelectorAll("[data-composer-input]")].some((el) => el.dataset.markdownValue === text),
+      attachment: [...document.images].some((img) => img.alt === name),
+    };
+  }, draft, attachment), { session: null, drafts: false, history: false, draft: false, attachment: false });
+}
+
+async function assertStoredDraft(window, sessionId) {
+  assert.deepEqual(await page(window, async (id) => {
+    const read = (request) => new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const db = await read(indexedDB.open("agenta-conversation-drafts"));
+    try {
+      const store = db.transaction("drafts").objectStore("drafts");
+      const key = JSON.stringify(["session", id]);
+      const [content, files] = await Promise.all(["content", "files"].map((section) => read(store.get([key, section]))));
+      return { text: content?.text, files: files?.map(({ name, bytes }) => [name, [...new Uint8Array(bytes)]]) };
+    } finally {
+      db.close();
+    }
+  }, sessionId), { text: draft, files: [[attachment, [...Buffer.from(png, "base64")]]] });
 }
 
 async function scenario() {
@@ -233,18 +261,18 @@ async function scenario() {
   await assertSingleToolbar(window, true);
   assert.equal(await page(window, () => window.agenta.remoteId), identity);
   await page(window, (id) => window.agenta.openStandaloneSessions(id), session.id);
-  await waitFor(window, "existing A conversation", `${editor} && !${editor}.disabled && document.body.innerText.includes("收到：A history marker")`);
-  await page(window, (text, name) => {
-    const input = document.querySelector(".conversation-prompt textarea");
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, text);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
+  await waitFor(window, "existing A conversation", `${editor} && ${editor}.isContentEditable && ${historyVisible}`);
+  await page(window, (text, name, base64) => {
+    const input = document.querySelector("[data-composer-input=true]");
+    input.focus();
+    document.execCommand("insertText", false, text);
     const clipboardData = new DataTransfer();
-    clipboardData.items.add(new File([Uint8Array.from(atob(
-      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR3EAAAAASUVORK5CYII="),
-    (byte) => byte.charCodeAt(0))], name, { type: "image/png" }));
+    clipboardData.items.add(new File([Uint8Array.from(atob(base64), (byte) => byte.charCodeAt(0))],
+      name, { type: "image/png" }));
     input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData }));
-  }, draft, attachment);
-  const draftVisible = `${editor}?.value === ${JSON.stringify(draft)} && document.querySelector('img[alt="${attachment}"]')`;
+  }, draft, attachment, png);
+  const draftVisible = `${editor}?.getAttribute("data-markdown-value") === ${JSON.stringify(draft)} &&
+    ${editor}.textContent === ${JSON.stringify(draft)} && document.querySelector('.composer-attachments img[alt="${attachment}"]')`;
   await waitFor(window, "text and image draft", draftVisible);
 
   hosts.get("fixture-a").disconnected = true;
@@ -255,7 +283,7 @@ async function scenario() {
       document.querySelector(".composer-send-actions .send-button:not(.todo-stop)")?.disabled && ${draftVisible}`);
   await a.rpc("session.queueEdit", { sessionId: session.id, id: queued.id, text: queueText });
   await page(window, () => {
-    document.querySelector(".conversation-prompt textarea").dispatchEvent(
+    document.querySelector("[data-composer-input=true]").dispatchEvent(
       new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
   });
   hosts.get("fixture-a").disconnected = false;
@@ -272,24 +300,27 @@ async function scenario() {
   assert.equal((await a.rpc("app.health")).environmentId, identity);
   await waitFor(window, "daemon restart replay and paused queue",
     `${online} && ${draftVisible} && document.body.innerText.includes("会话已中断") &&
-       document.body.innerText.includes("恢复队列") && document.body.innerText.includes("收到：A history marker")`);
+       document.body.innerText.includes("恢复队列") && ${historyVisible}`);
   const after = await a.rpc("session.events", { sessionId: session.id });
   assert.equal(after.session.status, "interrupted");
+  assert.ok(after.events.some((event) => event.kind === "assistant_message" && event.text?.includes("收到：A history marker")));
   assert.equal(after.events.filter((event) => event.kind === "user_message").length, baseline);
   const queue = await a.rpc("session.queue", { sessionId: session.id });
   assert.deepEqual(queue.messages.map(({ id, text }) => [id, text]), [[queued.id, queueText]]);
   assert.equal(queue.paused, true);
   console.log("PASS daemon restart rotates token, preserves environment ID, replays history and pauses queue without resubmission");
 
+  await assertStoredDraft(window, session.id);
   const loaded = once(window.webContents, "did-finish-load");
   window.reload();
   await loaded;
-  await waitFor(window, "same A view after reload", `${online} && ${draftVisible} && document.body.innerText.includes("收到：A history marker")`);
+  await waitFor(window, "same A view after reload", `${online} && ${draftVisible} && ${historyVisible}`);
+  await assertStoredDraft(window, session.id);
   const capture = await nextWindow(() => page(window, () => document.querySelector(".environment-bar .titlebar-capture").click()));
   await waitFor(capture, "capture in A partition", online);
   assert.equal(capture.webContents.session, window.webContents.session);
   assert.equal(await page(capture, () => window.agenta.remoteId), identity);
-  assert.equal(await page(capture, () => document.body.innerText.includes("收到：A history marker")), false);
+  assert.equal(await page(capture, () => document.body.innerText.includes("A history marker")), false);
 
   window = await switchRemote(window, b, "fixture-b");
   await assertIsolated(window);
@@ -303,20 +334,9 @@ async function scenario() {
 
   window = await switchRemote(window, a, "fixture-a");
   await waitFor(window, "A view, history and draft after switching back",
-    `${online} && ${draftVisible} && document.body.innerText.includes("收到：A history marker")`);
-  assert.deepEqual(await page(window, async (id) => {
-    const db = await new Promise((resolve) => {
-      const request = indexedDB.open("agenta-conversation-drafts");
-      request.onsuccess = () => resolve(request.result);
-    });
-    const result = await new Promise((resolve) => {
-      const request = db.transaction("drafts").objectStore("drafts").get([JSON.stringify(["session", id]), "files"]);
-      request.onsuccess = () => resolve(request.result);
-    });
-    db.close();
-    return [result[0].name, new Uint8Array(result[0].bytes).slice(0, 4).join(",")];
-  }, session.id), [attachment, "137,80,78,71"]);
-  console.log("PASS reload, capture window, A → B → local → A; A view and attachment bytes isolated");
+    `${online} && ${draftVisible} && ${historyVisible}`);
+  await assertStoredDraft(window, session.id);
+  console.log("PASS reload, capture window, A → B → local → A with isolated view, draft text and attachment bytes");
 
   await a.stop();
   const wrong = await startDaemon("wrong", port);

@@ -2,4 +2,4 @@
 import type { Effort } from "./Effort";
 import type { RuntimeKind } from "./RuntimeKind";
 
-export type CompleteOnboardingParams = { runtime: RuntimeKind, model: string, effort: Effort, workingDir: string | null, agentName: string | null, };
+export type CompleteOnboardingParams = { reasoningEffort?: string | null, runtime: RuntimeKind, model: string, effort: Effort, workingDir: string | null, agentName: string | null, };

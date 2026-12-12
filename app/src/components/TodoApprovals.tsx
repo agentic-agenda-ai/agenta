@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  Check, ChevronDown, CircleCheck, ClipboardCheck, History, MessageCircle, MessageCircleQuestion,
+  RotateCcw, ShieldCheck, X,
+} from "lucide-react";
 import type { ChiefReview, ConversationArtifact, PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
-import { isChiefReviewActive } from "../lib/todoLifecycle";
+import { compareTodoRequests, isChiefReviewActive } from "../lib/todoLifecycle";
 import { ArtifactPreview, useOpenConversationFile } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { QuestionAnswer } from "./QuestionAnswer";
@@ -16,6 +20,7 @@ function actionLabel(action: PendingAction): string {
     case "askUser":
       return t("待回答");
     case "todoComplete":
+      if (action.chiefReview?.status === "pending") return t("等待总管初审");
       return isChiefReviewActive(action) ? t("总管初审中") : t("待验收");
     case "larkReply":
       return t("回复飞书");
@@ -127,49 +132,59 @@ function ReviewDetails({ action, session, currentCriteria, onOpenLink }: {
       <details className="todo-review-details">
         <summary>{t("验收详情与交付说明")}</summary>
         <dl className="todo-review-evidence">
-          <dt>{t("提交时的完成标准")}</dt>
-          <dd>{snapshot ? snapshot.doneWhen.trim() || t("未填写完成标准") : t("提交时未保存")}</dd>
-          {currentCriteria !== undefined ? <>
-            <dt>{t("当前完成标准")}</dt>
-            <dd>{currentCriteria.trim() || t("未填写完成标准")}</dd>
-          </> : null}
-          {checks.length > 0 ? <>
-            <dt>{t("总管初审清单")}</dt>
-            <dd>
-              <ul className="chief-review-checks">
-                {checks.map((check, index) => (
-                  <li key={`${index}-${check.criterion}`} className={`chief-review-check ${check.passed ? "ok" : "miss"}`}>
-                    <span className="chief-review-mark" aria-hidden="true">{check.passed ? "✓" : "✗"}</span>
-                    <div>
-                      <div className="chief-review-criterion">{check.criterion}</div>
-                      {check.note ? <div className="chief-review-note">{check.note}</div> : null}
-                    </div>
-                  </li>
-                ))}
-              </ul>
+          <div>
+            <dt>{t("提交时的完成标准")}</dt>
+            <dd>{snapshot ? snapshot.doneWhen.trim() || t("未填写完成标准") : t("提交时未保存")}</dd>
+          </div>
+          {currentCriteria !== undefined ? (
+            <div>
+              <dt>{t("当前完成标准")}</dt>
+              <dd>{currentCriteria.trim() || t("未填写完成标准")}</dd>
+            </div>
+          ) : null}
+          {checks.length > 0 ? (
+            <div className="todo-review-checklist">
+              <dt>{t("总管初审清单")}</dt>
+              <dd>
+                <ul className="chief-review-checks">
+                  {checks.map((check, index) => (
+                    <li key={`${index}-${check.criterion}`} className={`chief-review-check ${check.passed ? "ok" : "miss"}`}>
+                      <span className="chief-review-mark" aria-hidden="true">{check.passed ? "✓" : "✗"}</span>
+                      <div>
+                        <div className="chief-review-criterion">{check.criterion}</div>
+                        {check.note ? <div className="chief-review-note">{check.note}</div> : null}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </dd>
+            </div>
+          ) : null}
+          <div className="todo-review-delivery">
+            <dt>{t(action.sessionId ? "执行 Agent 的交付说明" : "交付说明")}</dt>
+            <dd className="todo-review-markdown">
+              <Markdown text={action.detail} onOpenFile={openFile && ((path) => {
+                fileLink.current = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+                void openFile(path);
+              })} />
             </dd>
-          </> : null}
-          <dt>{t(action.sessionId ? "执行 Agent 的交付说明" : "交付说明")}</dt>
-          <dd className="todo-review-markdown">
-            <Markdown text={action.detail} onOpenFile={openFile && ((path) => {
-              fileLink.current = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
-              void openFile(path);
-            })} />
-          </dd>
-          {evidence?.length || pullRequests.length ? <>
-            <dt>{t("证据引用")}</dt>
-            {evidence?.length ? <dd>{evidence.join(" · ")}</dd> : null}
-            {[...new Set(pullRequests)].map((value) => {
-              const url = todoPullRequestUrl(value);
-              return <dd key={value}>{url ? (
-                <a href={url} target="_blank" rel="noreferrer" onClick={(event) => {
-                  if (!window.agenta?.openExternal) return;
-                  event.preventDefault();
-                  onOpenLink(url);
-                }}>{url}</a>
-              ) : t("链接不可用")}</dd>;
-            })}
-          </> : null}
+          </div>
+          {evidence?.length || pullRequests.length ? (
+            <div className="todo-review-references">
+              <dt>{t("证据引用")}</dt>
+              {evidence?.length ? <dd>{evidence.join(" · ")}</dd> : null}
+              {[...new Set(pullRequests)].map((value) => {
+                const url = todoPullRequestUrl(value);
+                return <dd key={value}>{url ? (
+                  <a href={url} target="_blank" rel="noreferrer" onClick={(event) => {
+                    if (!window.agenta?.openExternal) return;
+                    event.preventDefault();
+                    onOpenLink(url);
+                  }}>{url}</a>
+                ) : t("链接不可用")}</dd>;
+              })}
+            </div>
+          ) : null}
         </dl>
       </details>
       {artifact && session ? (
@@ -187,10 +202,11 @@ export function todoActionCardId(id: string) {
 
 type Decision = "approve" | "reject" | "answer";
 
-function ReviewDecision({ id, disabled, approveBlock, busy, ownerSubmission, onDecide }: {
+function ReviewDecision({ id, disabled, criteriaBlock, acceptBlock, busy, ownerSubmission, onDecide }: {
   id: string;
   disabled: boolean;
-  approveBlock?: string;
+  criteriaBlock?: string;
+  acceptBlock?: string;
   ownerSubmission: boolean;
   busy?: Decision;
   onDecide: (decision: Decision, feedback?: string) => Promise<boolean>;
@@ -199,6 +215,7 @@ function ReviewDecision({ id, disabled, approveBlock, busy, ownerSubmission, onD
   const [returning, setReturning] = useState(false);
   const editFeedback = returning || draft.text.length > 0;
   const feedbackId = `feedback-${id}`;
+  const approveBlock = criteriaBlock ?? acceptBlock;
   const approveBlockId = `review-block-${id}`;
 
   async function decide(decision: Decision) {
@@ -223,7 +240,7 @@ function ReviewDecision({ id, disabled, approveBlock, busy, ownerSubmission, onD
           clearDraft(draft);
         }}>{t("取消")}</button>
         <button type="submit" className="primary primary-button" disabled={!draft.text.trim() || disabled}>
-          {t(busy === "reject" ? "处理中…" : ownerSubmission ? "退回本次验收" : "退回给 Agent")}
+          <RotateCcw size={14} aria-hidden="true" />{t(busy === "reject" ? "处理中…" : ownerSubmission ? "退回本次验收" : "退回给 Agent")}
         </button>
       </div>
     </form>
@@ -231,11 +248,11 @@ function ReviewDecision({ id, disabled, approveBlock, busy, ownerSubmission, onD
     <>
       {approveBlock ? <p id={approveBlockId} className="todo-action-hint">{approveBlock}</p> : null}
       <div className="approval-actions">
-        <button type="button" className="ghost-button" disabled={!ready || Boolean(busy)}
-          onClick={() => setReturning(true)}>{t("退回修改")}</button>
-        <button type="button" className="primary primary-button" disabled={!ready || disabled || Boolean(approveBlock)}
+        <button type="button" className={criteriaBlock ? "primary primary-button" : "ghost-button"} disabled={!ready || Boolean(busy)}
+          onClick={() => setReturning(true)}><RotateCcw size={14} aria-hidden="true" />{t("退回修改")}</button>
+        <button type="button" className={criteriaBlock ? "ghost-button" : "primary primary-button"} disabled={!ready || disabled || Boolean(approveBlock)}
           aria-describedby={approveBlock ? approveBlockId : undefined} onClick={() => void decide("approve")}>
-          {t(busy === "approve" ? "处理中…" : "验收完成")}
+          <CircleCheck size={15} aria-hidden="true" />{t(busy === "approve" ? "处理中…" : "验收完成")}
         </button>
       </div>
     </>
@@ -276,9 +293,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
   const [busy, setBusy] = useState<{ id: string; decision: Decision }>();
   const [failure, setFailure] = useState<{ id: string; message: string }>();
   const closed = todo.status === "done" || todo.status === "archived";
-  const pending = closed ? [] : actions.filter((action) => action.status === "pending")
-    .sort((a, b) => Number(a.action.kind === "todoComplete") - Number(b.action.kind === "todoComplete") ||
-      Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  const pending = closed ? [] : actions.filter((action) => action.status === "pending").sort(compareTodoRequests);
   const resolved = actions.filter((action) => action.status !== "pending")
     .sort((a, b) => Date.parse(b.resolvedAt ?? b.createdAt) - Date.parse(a.resolvedAt ?? a.createdAt));
   const accepted = closed
@@ -332,14 +347,14 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
         onJumpToSession ? (
           <button
             type="button"
-            className="ghost-button"
+            className="ghost-button todo-quiet"
             onClick={() => onJumpToSession(session)}
           >
-            {t("去会话中回答")}
+            <MessageCircle size={14} aria-hidden="true" />{t("去会话中回答")}
           </button>
         ) : null}
-        <button type="button" className="ghost-button" onClick={() => onOpenSession(session, todoActionCardId(action.id))}>
-          {t("查看提交会话")}
+        <button type="button" className="ghost-button todo-quiet" onClick={() => onOpenSession(session, todoActionCardId(action.id))}>
+          <History size={14} aria-hidden="true" />{t("查看提交会话")}
         </button>
       </>
     ) : <span className="settings-row-meta">{completion ? t("执行 Agent 提交 · {0}", unavailable) : unavailable}</span>;
@@ -385,20 +400,22 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
       {failure && !pending.some((action) => action.id === failure.id) ? (
         <p className="todo-inline-error" role="alert">{failure.message}</p>
       ) : null}
-      {pending.map((action) => {
+      {pending.map((action, index) => {
         const review = action.action.kind === "todoComplete";
         const question = action.action.kind === "askUser";
         const session = sessions.find((entry) => entry.id === action.sessionId);
         const promptId = `${todoActionCardId(action.id)}-prompt`;
+        const Icon = review ? ClipboardCheck : question ? MessageCircleQuestion : ShieldCheck;
         const criteriaBlock = review ? reviewBlock(todo, action) : undefined;
         const decision = busy?.id === action.id ? busy.decision : undefined;
         const disabled = Boolean(busy) || mutationsPaused || connection !== "online";
         return (
-          <section key={action.id} id={todoActionCardId(action.id)} tabIndex={-1} className="approval-card">
-            <div className="approval-card-head">
+          <details key={action.id} id={todoActionCardId(action.id)} tabIndex={-1} className="approval-card" open={index === 0}>
+            <summary className="approval-card-head">
+              <span className="approval-kind"><Icon size={15} aria-hidden="true" />{actionLabel(action)}</span>
               <strong>{question ? t(action.title) : action.title}</strong>
-              <span className="approval-kind">{actionLabel(action)}</span>
-            </div>
+              <ChevronDown size={15} aria-hidden="true" />
+            </summary>
             {review ? (
               <ChiefReviewSummary review={action.chiefReview} />
             ) : question ? (
@@ -424,15 +441,15 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
                 onAnswer={(answer) => decide(action, "answer", answer)} />
             ) : review ? (
               <ReviewDecision id={action.id} busy={decision} disabled={disabled} ownerSubmission={!action.sessionId}
-                approveBlock={criteriaBlock ?? acceptBlock}
+                criteriaBlock={criteriaBlock} acceptBlock={acceptBlock}
                 onDecide={(choice, feedback) => decide(action, choice, feedback)} />
             ) : (
               <div className="approval-actions">
                 <button type="button" className="ghost-button" disabled={disabled} onClick={() => void decide(action, "reject")}>
-                  {t(decision === "reject" ? "处理中…" : "拒绝")}
+                  <X size={14} aria-hidden="true" />{t(decision === "reject" ? "处理中…" : "拒绝")}
                 </button>
                 <button type="button" className="primary primary-button" disabled={disabled} onClick={() => void decide(action, "approve")}>
-                  {t(decision === "approve" ? "处理中…" : "批准并执行")}
+                  <Check size={15} aria-hidden="true" />{t(decision === "approve" ? "处理中…" : "批准并执行")}
                 </button>
               </div>
             )}
@@ -440,12 +457,12 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
               <ReviewDetails action={action} session={session}
                 currentCriteria={criteriaBlock ? todo.doneWhen : undefined} onOpenLink={onOpenLink} />
             ) : null}
-          </section>
+          </details>
         );
       })}
       {accepted ? (
         <section className="approval-history">
-          <h3>{t("最近一次验收")}</h3>
+          <h3><CircleCheck size={15} aria-hidden="true" />{t("最近一次验收")}</h3>
           {historyEntry(accepted)}
         </section>
       ) : null}

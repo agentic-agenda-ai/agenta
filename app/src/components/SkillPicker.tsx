@@ -11,12 +11,14 @@ export function SkillPicker({
   onChange,
   labelledBy,
   runtime,
+  codexAccountId,
   disabled,
 }: {
   value: string[];
   onChange: (value: string[]) => void;
   labelledBy: string;
   runtime?: RuntimeKind;
+  codexAccountId?: string | null;
   disabled?: boolean;
 }) {
   const { rpc } = useApp();
@@ -25,7 +27,9 @@ export function SkillPicker({
 
   useEffect(() => {
     let active = true;
-    void rpc<LocalSkill[]>("skills.list", runtime === undefined ? {} : { runtime }).then(
+    setCatalog(null);
+    setLoadFailed(false);
+    void rpc<LocalSkill[]>("skills.list", runtime === undefined ? {} : { runtime, codexAccountId: codexAccountId || undefined }).then(
       (skills) => {
         if (active) {
           setCatalog(skills);
@@ -39,7 +43,7 @@ export function SkillPicker({
     return () => {
       active = false;
     };
-  }, [rpc, runtime]);
+  }, [rpc, runtime, codexAccountId]);
 
   const status = loadFailed
     ? t("无法加载本机技能目录")

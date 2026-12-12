@@ -789,6 +789,7 @@ mod tests {
             effort: Effort::Low,
             reasoning_effort: None,
             approval_reviewer: Default::default(),
+            codex_account_id: None,
             antigravity_permission_mode: None,
             system_prompt: String::new(),
             skills: Vec::new(),

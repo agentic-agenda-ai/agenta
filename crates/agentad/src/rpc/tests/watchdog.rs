@@ -266,6 +266,15 @@ fn stalled_turn_reminds_once_and_preserves_approval_and_manual_reasons() {
                 .as_deref(),
             Some(STALLED_REASON)
         );
+        // A different conversation making progress must not dismiss the only
+        // reminder for this still-quiet turn.
+        let mut delta = SessionEvent::new(&sibling.id, 0, SessionEventKind::AssistantDelta)
+            .text("sibling output");
+        crate::events::record_locked(&state, &mut delta, true)
+            .await
+            .unwrap();
+        let pending = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+        assert_eq!(pending.needs_me_reason.as_deref(), Some(STALLED_REASON));
         state.store.save_todo(&active).await.unwrap(); // user dismissed it
         later(&state, id, 7200).await;
         assert_eq!(

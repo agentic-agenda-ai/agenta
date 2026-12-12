@@ -25,6 +25,7 @@ async fn rule_edits_reach_capture_and_sources_and_preserve_other_rules() {
     let seed = service::complete_onboarding(
         &state.store,
         &CompleteOnboardingParams {
+            reasoning_effort: None,
             runtime: RuntimeKind::Fake,
             model: "fake".into(),
             effort: Effort::Low,

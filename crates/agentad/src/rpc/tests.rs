@@ -7,6 +7,8 @@ use tokio::sync::{broadcast, mpsc};
 
 mod always_on;
 mod chief_review;
+#[cfg(unix)]
+mod codex_accounts;
 mod handoff;
 mod delegation;
 mod delivery;
@@ -124,6 +126,7 @@ async fn antigravity_auth_rejection_updates_runtime_and_keeps_retryable_session(
         available: true,
         logged_in: true,
         auth_status: Some(RuntimeAuthStatus::Authenticated),
+        model_source: None,
         adapter_ready: true,
         path: None,
         version: None,

@@ -165,6 +165,11 @@ async function run() {
   const ownerTodos = () => click(owner, ".space-header button", "返回 Todo");
   const spaceToggle = (name) => `button.side-space-toggle[title="${name}"]`;
   const spaceProjects = (name) => `.side-space:has(${spaceToggle(name)}) .side-space-projects .side-item`;
+  const spaceActions = '.side-collection[aria-busy=false] .space-sidebar-actions button[aria-haspopup=menu]';
+  async function spaceAction(label) {
+    await click(owner, spaceActions);
+    await click(owner, ".space-sidebar-actions [role=menuitem]", label);
+  }
   const defaultProjectName = ({ projects, defaultProjectId }) =>
     defaultProjectId ? projects.find(({ id }) => id === defaultProjectId).name : "共享待办";
   const openDefaultProject = (snapshot) => click(owner, spaceProjects(snapshot.name), defaultProjectName(snapshot));
@@ -179,7 +184,7 @@ async function run() {
     assert.ok(!(await page(owner, () => document.querySelector(".space-list").textContent)).includes(absent));
   };
   async function createSpace(name) {
-    await click(owner, ".sidebar button[aria-label='新建空间']");
+    await spaceAction("新建空间");
     await input(owner, "input[aria-label='空间名称']", name);
     await click(owner, ".modal button[type=submit]", "创建空间");
     await find(owner, ".spaces-view h1", name);
@@ -329,7 +334,7 @@ async function run() {
   await openDefaultProject(design);
   await assertScope("Design", "Personal fixture");
   await find(owner, ".titlebar-capture", "个人快速录入");
-  await click(owner, ".sidebar button[aria-label='加入空间']");
+  await spaceAction("加入空间");
   await find(owner, "#join-space-invite");
   await input(owner, "#join-space-invite", "    ");
   await click(owner, ".modal button[form='join-space-form']", "加入");
@@ -586,11 +591,11 @@ async function run() {
   const previousToken = token;
   await start();
   assert.notEqual(token, previousToken);
-  await find(owner, "button[aria-label='刷新空间列表']", "", "input");
+  await find(owner, spaceActions, "", "input");
   await assertScope("Other", "Shared fixture");
   assert.equal(await page(owner, () => document.querySelector(".space-detail input[name=title]").value), "Draft across reconnect");
-  await click(owner, "button[aria-label='刷新空间列表']");
-  await find(owner, "button[aria-label='刷新空间列表']", "", "input");
+  await spaceAction("刷新空间列表");
+  await find(owner, spaceActions, "", "input");
   await openDefaultProject(design);
   await openDefaultProject(otherSnapshot);
   await ownerTodo("Other space fixture");

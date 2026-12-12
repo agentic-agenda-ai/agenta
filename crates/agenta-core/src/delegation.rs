@@ -4,7 +4,9 @@
 //! a member as assignee. That keeps the list, filters and cleanup that already
 //! exist working, and the lead only needs a compact summary of each child.
 use crate::{actions, memory, Store};
-use agenta_protocol::{Delegation, Memory, MemoryScope, SessionEventKind, Todo, TodoStatus};
+use agenta_protocol::{
+    Delegation, Memory, MemoryScope, PendingAction, SessionStatus, Todo, TodoStatus,
+};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 
@@ -23,54 +25,87 @@ pub async fn children(store: &Store, parent_id: &str) -> Result<Vec<Todo>> {
     Ok(todos)
 }
 
-/// One summary per child, newest session last so the lead sees the live one.
 pub async fn summaries(store: &Store, parent_id: &str) -> Result<Vec<Delegation>> {
     let mut out = Vec::new();
     for todo in children(store, parent_id).await? {
-        let agent_name = match todo.assignee_agent_id.as_deref() {
-            Some(id) => store
-                .get_agent(id)
-                .await?
-                .map(|agent| agent.name)
-                .unwrap_or_else(|| "未分配".to_string()),
-            None => "未分配".to_string(),
-        };
-        let sessions = store.sessions_for_todo(&todo.id).await?;
-        let session = sessions
-            .iter()
-            .filter(|session| session.status != agenta_protocol::SessionStatus::Archived)
-            .max_by_key(|session| session.created_at);
-        let last_message = match session {
-            Some(session) => last_assistant_message(store, &session.id).await?,
-            None => None,
-        };
-        let pending_approval = actions::pending_for_todo(store, &todo.id)
-            .await?
-            .first()
-            .map(|action| action.title.clone());
-        out.push(Delegation {
-            agent_name,
-            session_id: session.map(|session| session.id.clone()),
-            session_status: session.map(|session| session.status),
-            last_message,
-            pending_approval,
-            branch: session.and_then(|session| session.branch.clone()),
-            worktree_path: session.and_then(|session| session.worktree_path.clone()),
-            todo,
-        });
+        out.push(summary(store, todo).await?);
     }
     Ok(out)
 }
 
-async fn last_assistant_message(store: &Store, session_id: &str) -> Result<Option<String>> {
-    let events = store.list_events(session_id, None).await?;
-    let text = events
+/// Check and steer must agree on the member's conversation. Opening another
+/// conversation on the child does not transfer the delegation to its Agent.
+pub async fn summary(store: &Store, todo: Todo) -> Result<Delegation> {
+    let agent_name = match todo.assignee_agent_id.as_deref() {
+        Some(id) => store.get_agent(id).await?.map(|agent| agent.name),
+        None => None,
+    }
+    .unwrap_or_else(|| "未分配".to_string());
+    let sessions = store.sessions_for_todo(&todo.id).await?;
+    let pending = actions::pending_for_todo(store, &todo.id).await?;
+    let session = sessions
         .iter()
-        .rev()
-        .filter(|event| event.kind == SessionEventKind::AssistantMessage)
-        .find_map(|event| event.text.as_deref().map(str::trim))
-        .filter(|text| !text.is_empty());
-    Ok(text.map(clamp))
+        .filter(|s| {
+            s.status != SessionStatus::Archived
+                && Some(&s.agent_id) == todo.assignee_agent_id.as_ref()
+                && s.group_id == todo.group_id
+        })
+        .max_by_key(|s| {
+            let waiting = s.pending_approval.is_some()
+                || s.status == SessionStatus::WaitingApproval
+                || pending.iter().any(|action| action.session_id == s.id);
+            let running = matches!(s.status, SessionStatus::Starting | SessionStatus::Running);
+            (
+                waiting,
+                running,
+                s.status != SessionStatus::Completed,
+                s.created_at,
+            )
+        });
+    let last_message = match session {
+        Some(session) => last_assistant_message(store, &session.id).await?,
+        None => None,
+    };
+    let pending_approval = session.filter(|_| todo.status.is_open()).and_then(|s| {
+        s.pending_approval
+            .as_ref()
+            .map(|a| a.title.clone())
+            .or_else(|| {
+                pending
+                    .iter()
+                    .find(|a| a.session_id == s.id)
+                    .map(|a| a.title.clone())
+            })
+    });
+    Ok(Delegation {
+        agent_name,
+        session_id: session.map(|s| s.id.clone()),
+        session_status: session.map(|s| s.status),
+        last_message,
+        pending_approval,
+        branch: session.and_then(|s| s.branch.clone()),
+        worktree_path: session.and_then(|s| s.worktree_path.clone()),
+        todo,
+    })
+}
+
+async fn last_assistant_message(store: &Store, session_id: &str) -> Result<Option<String>> {
+    // Steer and accept hold the daemon's session lock. Avoid loading every
+    // token from the transcript, and don't report a conclusion that was undone.
+    let text: Option<String> = sqlx::query_scalar(
+        "SELECT json_extract(e.data, '$.text') FROM session_events e
+         WHERE e.session_id=? AND json_extract(e.data, '$.kind')='assistant_message'
+           AND trim(json_extract(e.data, '$.text'), char(9,10,13,32)) != ''
+           AND NOT EXISTS (
+             SELECT 1 FROM session_events m WHERE m.session_id=e.session_id AND m.seq>e.seq
+               AND json_extract(m.data, '$.data.historyRewind.afterSeq') < e.seq
+               AND json_extract(m.data, '$.data.historyRewind.beforeSeq') >= e.seq)
+         ORDER BY e.seq DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(store.pool())
+    .await?;
+    Ok(text.as_deref().map(str::trim).map(clamp))
 }
 
 fn clamp(text: &str) -> String {
@@ -89,32 +124,35 @@ pub async fn accept(
     note: Option<&str>,
     session_id: &str,
     now: DateTime<Utc>,
-) -> Result<(Todo, Memory)> {
-    let mut todo = store
-        .get_todo(todo_id)
+) -> Result<(Todo, Memory, Vec<PendingAction>)> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut todo = Store::get_todo_on(&mut *tx, todo_id)
         .await?
         .context("找不到这个被委派的 Todo")?;
     ensure!(
         todo.parent_id.as_deref() == Some(parent_id),
         "这个 Todo 不是当前 Todo 委派出去的"
     );
-    if todo.status != TodoStatus::Done {
-        todo.completion_unread = true;
-        todo.completed_at = Some(now);
-    }
+    ensure!(todo.status.is_open(), "这个委派已经结束，不能重复验收");
+    let parent = Store::get_todo_on(&mut *tx, parent_id)
+        .await?
+        .context("上级 Todo 已删除")?;
+    ensure!(parent.group_id == todo.group_id, "委派小组已变更");
+    todo.completion_unread = true;
+    todo.completed_at = Some(now);
     todo.status = TodoStatus::Done;
     todo.progress = 100;
     todo.needs_me_reason = None;
     todo.updated_at = now;
-    store.save_todo(&todo).await?;
+    Store::save_todo_on(&mut tx, &todo).await?;
 
     let note = note.map(str::trim).filter(|note| !note.is_empty());
     let content = match note {
         Some(note) => format!("验收「{}」：{}", todo.title, note),
         None => format!("验收「{}」", todo.title),
     };
-    let memory = memory::remember(
-        store,
+    let memory = memory::remember_on(
+        &mut tx,
         MemoryScope::Todo,
         parent_id,
         &content,
@@ -122,7 +160,10 @@ pub async fn accept(
         now,
     )
     .await?;
-    Ok((todo, memory))
+    let expired =
+        actions::expire_for_todo_on(&mut tx, todo_id, "组长已验收，这个批准不再需要", now).await?;
+    tx.commit().await?;
+    Ok((todo, memory, expired))
 }
 
 #[cfg(test)]
@@ -130,7 +171,7 @@ mod tests {
     use super::*;
     use crate::service;
     use agenta_protocol::{
-        Agent, CreateTodoParams, Effort, MemoryScope, RuntimeKind, Session, SessionStatus,
+        Agent, CreateTodoParams, Effort, MemoryScope, RuntimeKind, Session, SessionEventKind,
     };
 
     async fn store() -> Store {
@@ -205,6 +246,7 @@ mod tests {
             last_event_at: None,
             last_turn_outcome: None,
             sidebar: None,
+            codex_account_id: None,
             default_approval_reviewer: Default::default(),
         };
         store.save_session(&session).await.unwrap();
@@ -212,11 +254,16 @@ mod tests {
             (1, SessionEventKind::UserMessage, "查一下"),
             (2, SessionEventKind::AssistantMessage, "第一次结论"),
             (3, SessionEventKind::AssistantMessage, "命中率 92%，前缀带了时间戳"),
+            (4, SessionEventKind::AssistantMessage, "已撤回的结论"),
         ] {
             let mut event = agenta_protocol::SessionEvent::new(&session.id, seq, kind);
             event.text = Some(text.into());
             store.append_event(&mut event).await.unwrap();
         }
+        let mut rewind =
+            agenta_protocol::SessionEvent::new(&session.id, 0, SessionEventKind::Notice)
+                .data(serde_json::json!({"historyRewind": {"afterSeq": 3, "beforeSeq": 4}}));
+        store.append_event(&mut rewind).await.unwrap();
 
         let summary = summaries(&store, &parent.id).await.unwrap();
         assert_eq!(summary.len(), 1);
@@ -260,7 +307,17 @@ mod tests {
         .await
         .unwrap();
 
-        let (done, memory) = accept(
+        let previous = memory::remember(
+            &store,
+            MemoryScope::Todo,
+            &parent.id,
+            "验收「查命中率」：命中率回到 96.8%",
+            Some("previous"),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let (done, memory, expired) = accept(
             &store,
             &parent.id,
             &child.id,
@@ -272,9 +329,13 @@ mod tests {
         .unwrap();
         assert_eq!(done.status, TodoStatus::Done);
         assert!(done.completion_unread);
+        assert!(done.completed_at.is_some());
+        assert!(expired.is_empty());
         assert_eq!(done.progress, 100);
         assert_eq!(memory.scope, MemoryScope::Todo);
         assert_eq!(memory.scope_id, parent.id);
+        assert_eq!(memory.id, previous.id);
+        assert_eq!(memory.source_session_id.as_deref(), Some("session-1"));
         assert_eq!(memory.content, "验收「查命中率」：命中率回到 96.8%");
 
         let err = accept(&store, &parent.id, &stranger.id, None, "session-1", Utc::now())

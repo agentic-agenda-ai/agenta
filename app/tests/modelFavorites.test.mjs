@@ -4,10 +4,12 @@ import {
   configuredEffort,
   decodeModelIdentity,
   loadFavoriteModels,
+  matchesModel,
   normalizeEffort,
   pickEffortForModel,
   resolveModelChoice,
   resolveRuntimeModels,
+  runtimesForAccount,
   saveFavoriteModels,
   searchModelChoices,
   toggleFavoriteModel,
@@ -143,6 +145,24 @@ test("favorite models seed, toggle, and persist in storage", () => {
   saveFavoriteModels(toggledOn, storage);
   const reloaded = loadFavoriteModels(models, storage);
   assert.deepEqual(reloaded, toggledOn);
+  saveFavoriteModels([], storage, "work");
+  assert.deepEqual(loadFavoriteModels(models, storage, "work"), []);
+  assert.deepEqual(loadFavoriteModels(models, storage), toggledOn);
+});
+
+test("model search accepts punctuation variants, multi-field queries and full-width input", () => {
+  for (const query of ["GPT 6.3", "gpt63 astra", "ＧＰＴ６．３", "codex astra"]) {
+    assert.ok(matchesModel(query, "gpt-6.3-astra", "Codex"), query);
+  }
+  assert.equal(matchesModel("codex 6.2", "gpt-6.3-astra", "Codex"), false);
+});
+
+test("an account uses only its own Codex models and keeps other runtimes available", () => {
+  const work = { ...sampleRuntimes[0], models: [{ ...sampleRuntimes[0].models[0], id: "internal" }] };
+  const accounts = [{ id: "work", runtime: work }];
+  assert.deepEqual(runtimesForAccount(sampleRuntimes, accounts, "work"), [work, ...sampleRuntimes.slice(1)]);
+  assert.deepEqual(runtimesForAccount(sampleRuntimes, accounts, "gone"), sampleRuntimes.slice(1));
+  assert.equal(runtimesForAccount(sampleRuntimes, accounts, null), sampleRuntimes);
 });
 
 test("token search combines runtime, provider, raw name, and display name across fields", () => {

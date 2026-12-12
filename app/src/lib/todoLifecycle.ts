@@ -6,12 +6,13 @@ type FollowupTodo = Pick<Todo, "id" | "status" | "completedAt">;
 export type TodoNextStep =
   | { kind: "approval"; title: string; sessionId?: string; actionId?: string }
   | { kind: "review"; title: string; actionId: string }
-  | { kind: "attention"; reason: string | null; actionId?: string }
-  | { kind: "running"; sessionId: string; label?: string }
+  | { kind: "attention"; reason: string | null; actionId?: string; sessionId?: string }
+  | { kind: "running"; sessionId: string; label?: string; actionId?: string }
+  | { kind: "prerequisite"; id: string; title?: string }
   | { kind: "followup"; at: string; timezone: string; prompt: string }
   | { kind: "unread"; sessionId: string }
   | { kind: SessionTurnOutcome; sessionId: string }
-  | { kind: "continue" };
+  | { kind: "continue"; sessionId?: string; label?: string };
 
 export type TodoAttention = "approval" | "review" | "attention";
 export type TodoUnreadResult = "completion" | "reply" | "delegation";
@@ -37,6 +38,7 @@ export const todoStepLabel: Record<Exclude<TodoNextStep["kind"], "followup">, st
   review: "待验收",
   attention: "待处理",
   running: "Agent 执行中",
+  prerequisite: "前置 Todo",
   unread: "有新回复",
   continue: "等待下一步",
   ...turnOutcomeLabel,
@@ -47,6 +49,33 @@ export function isChiefReviewActive(action: PendingAction): boolean {
   return action.action.kind === "todoComplete"
     && action.status === "pending"
     && (status === "pending" || status === "running");
+}
+
+// The row, the first decision card and the collaboration graph must agree.
+function decisionOrder(action: PendingAction) {
+  if (action.action.kind === "askUser") return 1;
+  if (action.action.kind !== "todoComplete") return 0;
+  return isChiefReviewActive(action) ? 3 : 2;
+}
+
+export function compareTodoRequests(a: PendingAction, b: PendingAction) {
+  return decisionOrder(a) - decisionOrder(b) || Date.parse(a.createdAt) - Date.parse(b.createdAt)
+    || a.id.localeCompare(b.id);
+}
+
+export function isRestartAttention(reason: string | null) {
+  return reason === "后台服务已重启，会话已中断，发消息可继续" ||
+    reason === "agentad 重启，会话已中断，需要继续";
+}
+
+function matchesRecoverySession(reason: string | null, session: Session) {
+  if (isRestartAttention(reason)) return session.status === "interrupted" || session.status === "failed";
+  return reason === "会话失败，需要处理" && session.status === "failed";
+}
+
+function keepLatest(index: Map<string, Session>, todoId: string, session: Session) {
+  const previous = index.get(todoId);
+  if (!previous || Date.parse(session.updatedAt) > Date.parse(previous.updatedAt)) index.set(todoId, session);
 }
 
 export function todoAttention(step: TodoNextStep | undefined): TodoAttention | undefined {
@@ -69,7 +98,7 @@ export function matchesTodoFollowupTarget(todo: FollowupTodo, routine: Routine):
 }
 
 export function isScheduledTodoFollowup(todo: FollowupTodo, routine: Routine): routine is ScheduledRoutine {
-  return routine.enabled && Boolean(routine.nextRunAt) && matchesTodoFollowupTarget(todo, routine);
+  return routine.enabled && Number.isFinite(Date.parse(routine.nextRunAt ?? "")) && matchesTodoFollowupTarget(todo, routine);
 }
 
 export function todoSessionFollowups(
@@ -99,6 +128,7 @@ export function todoSessionFollowups(
 }
 
 function runningTodoStep(session: Session, label?: string): TodoNextStep {
+  if (!label && session.status === "starting") label = "正在启动 Agent…";
   return { kind: "running", sessionId: session.id, ...(label ? { label } : {}) };
 }
 
@@ -114,32 +144,21 @@ export function todoNextSteps(
   routines: Routine[],
   runningLabel?: (session: Session) => string | undefined,
 ): Map<string, TodoNextStep> {
-  const approvals = new Map<string, PendingAction>();
-  const reviews = new Map<string, PendingAction>();
-  const chiefReviews = new Map<string, PendingAction>();
-  const questions = new Map<string, PendingAction>();
+  const byId = new Map(todos.map((todo) => [todo.id, todo]));
+  const requests = new Map<string, PendingAction>();
   const followups = new Map<string, ScheduledRoutine>();
   const running = new Map<string, Session>();
   const unread = new Map<string, Session>();
+  const latest = new Map<string, Session>();
+  const recovery = new Map<string, Session>();
   const primary = new Map<string, Session>();
-  const todosById = new Map(todos.map((todo) => [todo.id, todo]));
   for (const action of actions) {
     if (!action.todoId || action.status !== "pending") continue;
-    if (isChiefReviewActive(action)) {
-      const previous = chiefReviews.get(action.todoId);
-      if (!previous || Date.parse(action.createdAt) < Date.parse(previous.createdAt)) {
-        chiefReviews.set(action.todoId, action);
-      }
-      continue;
-    }
-    const target = action.action.kind === "askUser" ? questions : action.action.kind === "todoComplete" ? reviews : approvals;
-    const previous = target.get(action.todoId);
-    if (!previous || Date.parse(action.createdAt) < Date.parse(previous.createdAt)) {
-      target.set(action.todoId, action);
-    }
+    const previous = requests.get(action.todoId);
+    if (!previous || compareTodoRequests(action, previous) < 0) requests.set(action.todoId, action);
   }
   for (const routine of routines) {
-    const todo = routine.todoId ? todosById.get(routine.todoId) : undefined;
+    const todo = routine.todoId ? byId.get(routine.todoId) : undefined;
     if (!todo || !isScheduledTodoFollowup(todo, routine)) continue;
     const previous = followups.get(todo.id);
     if (!previous || Date.parse(routine.nextRunAt) < Date.parse(previous.nextRunAt)) {
@@ -155,26 +174,23 @@ export function todoNextSteps(
       (session.createdAt === first.createdAt && session.id.localeCompare(first.id) < 0)) {
       primary.set(session.todoId, session);
     }
+    keepLatest(latest, session.todoId, session);
+    const todo = byId.get(session.todoId);
+    if (todo?.status === "needs_me" && matchesRecoverySession(todo.needsMeReason, session)) {
+      keepLatest(recovery, todo.id, session);
+    }
     if (session.status === "starting" || session.status === "running") {
-      const previous = running.get(session.todoId);
-      if (!previous || Date.parse(session.updatedAt) > Date.parse(previous.updatedAt)) {
-        running.set(session.todoId, session);
-      }
+      keepLatest(running, session.todoId, session);
     } else if (session.unread && (session.status === "waiting_input" || session.status === "completed")) {
-      const previous = unread.get(session.todoId);
-      if (!previous || Date.parse(session.updatedAt) > Date.parse(previous.updatedAt)) {
-        unread.set(session.todoId, session);
-      }
+      keepLatest(unread, session.todoId, session);
     }
   }
 
   const steps = new Map<string, TodoNextStep>();
   for (const todo of todos) {
     const runtime = runtimeApprovals.get(todo.id);
-    const approval = approvals.get(todo.id);
-    const review = reviews.get(todo.id);
-    const chiefReview = chiefReviews.get(todo.id);
-    const question = questions.get(todo.id);
+    const request = requests.get(todo.id);
+    const prerequisite = todo.prerequisiteIds?.find((id) => byId.get(id)?.status !== "done");
     const executing = running.get(todo.id);
     const scheduled = followups.get(todo.id);
     const unreadSession = unread.get(todo.id);
@@ -193,23 +209,28 @@ export function todoNextSteps(
         Date.parse(mainSession.lastEventAt) > Date.parse(todo.completedAt ?? todo.updatedAt)) {
         steps.set(todo.id, outcomeStep);
       }
-    } else if (approval) {
-      steps.set(todo.id, { kind: "approval", title: approval.title, actionId: approval.id });
-    } else if (question) {
-      steps.set(todo.id, { kind: "attention", reason: question.detail, actionId: question.id });
-    } else if (review) {
-      steps.set(todo.id, { kind: "review", title: review.title, actionId: review.id });
+    } else if (request && !isChiefReviewActive(request)) {
+      if (request.action.kind === "askUser") {
+        steps.set(todo.id, { kind: "attention", reason: request.detail?.trim() || request.title, actionId: request.id });
+      } else {
+        const kind = request.action.kind === "todoComplete" ? "review" : "approval";
+        steps.set(todo.id, { kind, title: request.title, actionId: request.id });
+      }
     } else if (todo.status === "needs_me" || todo.status === "blocked") {
-      steps.set(todo.id, { kind: "attention", reason: todo.needsMeReason });
-    } else if (chiefReview) {
-      const reviewerName = chiefReview.chiefReview?.agentName || "总管";
+      const target = recovery.get(todo.id) ?? executing;
+      steps.set(todo.id, { kind: "attention", reason: todo.needsMeReason, ...(target ? { sessionId: target.id } : {}) });
+    } else if (request) {
       steps.set(todo.id, {
         kind: "running",
-        sessionId: chiefReview.sessionId,
-        label: `${reviewerName}初审中`,
+        actionId: request.id,
+        sessionId: request.sessionId,
+        label: request.chiefReview?.status === "pending" ? "等待总管初审" : "总管初审中",
       });
     } else if (executing) {
       steps.set(todo.id, runningTodoStep(executing, runningLabel?.(executing)));
+    } else if (prerequisite) {
+      // A scheduled wake-up cannot start another turn until the prerequisite is complete.
+      steps.set(todo.id, { kind: "prerequisite", id: prerequisite, title: byId.get(prerequisite)?.title });
     } else if (scheduled) {
       steps.set(todo.id, followupTodoStep(scheduled));
     } else if (outcomeStep && outcome !== "completed") {
@@ -219,7 +240,12 @@ export function todoNextSteps(
     } else if (outcomeStep) {
       steps.set(todo.id, outcomeStep);
     } else if (todo.status === "in_progress") {
-      steps.set(todo.id, { kind: "continue" });
+      const last = latest.get(todo.id);
+      const label = !last ? "还没有会话"
+        : last.status === "interrupted" ? "会话已中断"
+        : last.status === "failed" ? "执行失败"
+        : last.status === "waiting_approval" ? "等待你的审批" : undefined;
+      steps.set(todo.id, { kind: "continue", sessionId: last?.id, label });
     }
   }
   return steps;

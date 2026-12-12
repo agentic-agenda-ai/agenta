@@ -1,11 +1,15 @@
-import { PlusIcon, XIcon } from "lucide-react";
+import { PlusIcon, RefreshCwIcon, SearchIcon, Trash2Icon, XIcon, ZapIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { runtimeLabel, runtimeStatusLabel } from "../lib/format";
+import { formatEffortLabel, runtimeLabel, runtimeStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import type { Bootstrap, RuntimeInfo, RuntimeKind, UpdateSettingsParams } from "../protocol";
 import { useApp } from "../state";
 import { RuntimeIcon } from "./RuntimeIcon";
-import { SettingsEntityPanel, SettingsPage, SettingsStatus } from "./SettingsPage";
+import { matchesModel } from "../lib/model-favorites";
+import { CodexAccountSelect } from "./CodexAccounts";
+import { RefreshCodexButton } from "./ModelControls";
+import { SearchField } from "./SearchField";
+import { SettingsDisclosure, SettingsEntityPanel, SettingsPage, SettingsStatus } from "./SettingsPage";
 
 const RUNTIME_ORDER: readonly RuntimeKind[] = ["codex", "antigravity", "dsh", "fake"];
 
@@ -276,7 +280,7 @@ function RuntimeEnvEditor({
 }
 
 export function RuntimesView() {
-  const { bootstrap, rpc, refresh, toast } = useApp();
+  const { bootstrap, rpc, refresh, toast, connection } = useApp();
   const runtimes = useMemo(
     () =>
       [...(bootstrap?.runtimes ?? [])].sort(
@@ -287,12 +291,41 @@ export function RuntimesView() {
   const [selectedKind, setSelectedKind] = useState<RuntimeKind>("codex");
   const [detecting, setDetecting] = useState(false);
 
-  const selected = runtimes.find((entry) => entry.kind === selectedKind) ?? runtimes[0];
+  const [accountId, setAccountId] = useState("");
+  const [removing, setRemoving] = useState(false);
+  const [search, setSearch] = useState("");
+  const base = runtimes.find((entry) => entry.kind === selectedKind) ?? runtimes[0];
+  const accounts = bootstrap?.codexAccounts ?? [];
+  const account = base?.kind === "codex" ? accounts.find((entry) => entry.id === accountId) : undefined;
+  const selected = account?.runtime ?? base;
+  const agents = bootstrap?.agents.filter((agent) =>
+    agent.runtime === selected?.kind && (agent.codexAccountId || "") === (account?.id ?? "")) ?? [];
+  const linked = agents.length > 0 || (account && bootstrap?.sessions.some((s) => s.codexAccountId === account.id));
+  const models = selected?.models.filter((model) => matchesModel(search, model.name, model.id, selected.name)) ?? [];
+  const offline = connection !== "online";
+
+  async function removeAccount() {
+    if (!account || linked || removing || !window.confirm(t("移除「{0}」？原目录和登录状态会保留。", account.name))) return;
+    setRemoving(true);
+    try {
+      await rpc("codexAccount.remove", { accountId: account.id });
+      setAccountId("");
+      setSearch("");
+      toast(t("已移除账号"), "success");
+    } catch {
+      // The RPC client displays any conflicting Agent or session.
+    } finally {
+      setRemoving(false);
+    }
+  }
 
   async function detectRuntimes() {
     setDetecting(true);
     try {
-      const detected = await rpc<Bootstrap["runtimes"]>("app.detectRuntimes", {});
+      const [detected] = await Promise.all([
+        rpc<Bootstrap["runtimes"]>("app.detectRuntimes", {}),
+        ...accounts.map(({ id }) => rpc("runtime.refreshCodex", { accountId: id })),
+      ]);
       toast(t("检测完成：{0} 个可用", detected.filter(runtimeReady).length), "success");
       await refresh();
     } catch {
@@ -316,7 +349,10 @@ export function RuntimesView() {
       runtimeEnv: { [runtime]: vars },
     };
     await rpc("settings.update", params);
-    await rpc("app.detectRuntimes", {});
+    await Promise.all([
+      rpc("app.detectRuntimes", {}),
+      ...(runtime === "codex" ? accounts.map(({ id }) => rpc("runtime.refreshCodex", { accountId: id })) : []),
+    ]);
     await refresh();
     toast(t("代理与环境变量已保存并重新检测"), "success");
   }
@@ -330,10 +366,11 @@ export function RuntimesView() {
   return (
     <SettingsPage
       wide
-      title={t("运行时")}
-      subtitle={t("查看本地运行时状态，并为每个运行时单独配置代理与环境变量。")}
+      title={t("运行时与账号")}
+      subtitle={t("检查模型和登录状态。在 Agent 库为不同 Agent 指定账号。")}
       action={
-        <button className="ghost-button" type="button" disabled={detecting} onClick={() => void detectRuntimes()}>
+        <button className="ghost-button" type="button" disabled={detecting || offline} onClick={() => void detectRuntimes()}>
+          <RefreshCwIcon size={14} aria-hidden="true" />
           {detecting ? t("检测中…") : t("重新检测运行时")}
         </button>
       }
@@ -357,7 +394,7 @@ export function RuntimesView() {
             };
           })}
           selectedId={selected.kind}
-          onSelect={(id) => setSelectedKind(id as RuntimeKind)}
+          onSelect={(id) => { setSelectedKind(id as RuntimeKind); setSearch(""); }}
           title={runtimeLabel[selected.kind]}
           subtitle={selectedSubtitle}
           action={
@@ -366,47 +403,76 @@ export function RuntimesView() {
             </SettingsStatus>
           }
         >
-          <div className="settings-entity-block">
-            <h3>{t("连接状态")}</h3>
-            <div className="settings-detail-text">{t(selected.detail)}</div>
-            {selected.path ? (
-              <dl className="settings-data" style={{ marginTop: 10 }}>
-                <dt>{t("路径")}</dt>
-                <dd><code>{selected.path}</code></dd>
-              </dl>
-            ) : null}
-          </div>
-
-          {selected.kind !== "fake" ? (
-            <RuntimeEnvEditor
-              runtime={selected.kind}
-              savedEnv={bootstrap?.settings.runtimeEnv?.[selected.kind]}
-              detecting={detecting}
-              onSave={saveRuntimeEnv}
-            />
+          {selected.kind === "codex" ? (
+            <div className="settings-entity-block codex-account-block">
+              <div className="account-identity">
+                <h3>{t("Codex 账号")}</h3>
+                <CodexAccountSelect value={account?.id ?? ""} showAdd disabled={removing}
+                  onChange={(id) => { setAccountId(id); setSearch(""); }} />
+                {account ? (
+                  <button type="button" className="catalog-refresh" disabled={removing || offline || linked}
+                    title={linked ? t("仍有关联的 Agent 或会话") : t("移除账号")}
+                    aria-label={t("移除账号")} data-tooltip={t("移除账号")} onClick={() => void removeAccount()}>
+                    <Trash2Icon size={14} aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+              <div className="settings-row-meta">
+                {agents.length ? t("关联 Agent · {0}", agents.map((agent) => agent.name).join("、")) : t("尚未关联 Agent")}
+                {account ? <span> · {t("上次检测 {0}", new Date(account.checkedAt).toLocaleString())}</span> : null}
+              </div>
+              {account ? <code className="settings-row-meta">{account.home}</code> : null}
+            </div>
           ) : null}
-
-          <div className="settings-entity-block">
-            <h3>{t("可用模型")}</h3>
+          {selected.kind !== "fake" ? (
+            <SettingsDisclosure label={t("环境变量与代理")}
+              summary={t("已设置 {0} 项", Object.keys(bootstrap?.settings.runtimeEnv?.[selected.kind] ?? {}).length)}>
+              <RuntimeEnvEditor runtime={selected.kind} savedEnv={bootstrap?.settings.runtimeEnv?.[selected.kind]}
+                detecting={detecting || offline} onSave={saveRuntimeEnv} />
+            </SettingsDisclosure>
+          ) : null}
+          <SettingsDisclosure label={t("连接诊断")} summary={selectedVersion}>
+            <div className="settings-detail-text">{t(selected.detail)}</div>
+            {selected.path ? <code className="runtime-binary-path">{selected.path}</code> : null}
+          </SettingsDisclosure>
+          <div className="settings-entity-block runtime-catalog">
+            <div className="runtime-catalog-heading">
+              <h3>{t("模型目录")}</h3>
+              <span className="settings-row-meta" aria-live="polite">{search ? `${models.length} / ${selected.models.length}` : selected.models.length}</span>
+              {selected.kind === "codex" ? <>
+                {selected.modelSource === "live" ? <span className="runtime-source">{t("实时查询")}</span> : null}
+                {selected.modelSource === "cache" ? <span className="catalog-warning">{t("本地缓存")}</span> : null}
+                <RefreshCodexButton accountId={account?.id} disabled={detecting || removing} withLabel />
+              </> : null}
+            </div>
+            {!runtimeReady(selected) || (selected.modelSource && selected.modelSource !== "live")
+              ? <p className="catalog-warning">{t(selected.detail)}</p> : null}
+            <SearchField className="runtime-search" inputClassName="text-input"
+              label={t("按名称或模型 ID 搜索")} value={search} onChange={setSearch} clearOnEscape>
+              <SearchIcon size={14} aria-hidden="true" />
+            </SearchField>
             {selected.authStatus === "authentication_required" ? (
               <p className="settings-row-meta">{t("登录后可检测可用模型。")}</p>
-            ) : selected.models.length > 0 ? (
+            ) : models.length ? (
               <ul className="runtime-model-list">
-                {selected.models.map((model) => (
+                {models.map((model) => (
                   <li className="runtime-model-row" key={model.id}>
                     <div className="runtime-model-title">
                       <strong>{model.name}</strong>
                       {model.isDefault ? <span className="runtime-model-default">{t("默认")}</span> : null}
+                      {model.codexFast ? <ZapIcon size={13} aria-label={t("支持快速模式")} /> : null}
                     </div>
-                    <div className="runtime-model-meta">
-                      <code>{model.id}</code>
-                      {model.efforts.length > 0 ? <span> · {model.efforts.join(" / ")}</span> : null}
-                    </div>
+                    {model.efforts.length > 0 ? (
+                      <span className="runtime-model-meta" title={model.efforts.map(formatEffortLabel).join(" / ")}>
+                        {model.efforts.map(formatEffortLabel).join(" · ")}
+                      </span>
+                    ) : null}
+                    {model.id.toLowerCase() !== model.name.toLowerCase() ? <code>{model.id}</code> : null}
                   </li>
                 ))}
               </ul>
             ) : (
-              <p className="settings-row-meta">{t("暂无可用模型。")}</p>
+              <p className="settings-row-meta">{t(search ? "没有匹配的模型" : "暂无可用模型。")}</p>
             )}
           </div>
         </SettingsEntityPanel>

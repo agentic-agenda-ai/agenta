@@ -145,6 +145,9 @@ async fn lead_delegates_checks_and_accepts_a_member_task() {
     .unwrap();
     assert_eq!(accepted["todo"]["status"], "done");
     assert_eq!(accepted["todo"]["progress"], 100);
+    assert_eq!(accepted["todo"]["completionUnread"], true);
+    assert!(accepted["todo"]["completedAt"].is_string());
+    assert_eq!(&accepted["todo"]["source"], source);
 
     let memories = agenta_core::memory::list(&state.store, MemoryScope::Todo, &parent.id)
         .await
@@ -335,6 +338,235 @@ async fn only_the_lead_can_delegate_and_only_inside_its_group() {
     assert!(not_a_child.message.contains("不是当前 Todo 委派出去的"));
 
     assert_eq!(helper.id, child["todo"]["assigneeAgentId"]);
+    let (other, _) = team(&state, "Other lead", vec![]).await;
+    let child_id = &child["todo"]["id"];
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": child_id, "groupId": other.id})),
+    )
+    .await
+    .unwrap();
+    let list = || {
+        dispatch(
+            &state,
+            "delegation.list",
+            Some(json!({"sessionId": session.id})),
+        )
+    };
+    assert!(list().await.unwrap().as_array().unwrap().is_empty());
+    for method in ["delegation.steer", "delegation.accept"] {
+        let result = dispatch(
+            &state,
+            method,
+            Some(json!({"sessionId": session.id, "todoId": child_id, "message": "Continue"})),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code, -32004);
+    }
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": parent.id, "groupId": other.id})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(list().await.unwrap_err().code, -32009);
     drop(consumer);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn delegation_check_and_steer_stay_with_the_assigned_member() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let member = member(&state, &group, "Worker").await;
+    let (_, leader) = lead_session(&state, &group, &lead).await;
+    let child = dispatch(
+        &state,
+        "delegation.create",
+        Some(json!({
+            "sessionId": leader.id, "agent": member.id,
+            "title": "Check inputs", "prompt": "Report the result"
+        })),
+    )
+    .await
+    .unwrap();
+    let todo_id = child["todo"]["id"].as_str().unwrap();
+    let origin = child["sessionId"].as_str().unwrap();
+    // The person opens a parallel conversation on the same child Todo.
+    let other = launch(&state, json!({"todoId": todo_id, "agentId": lead.agent_id}))
+        .await
+        .unwrap();
+    let idle = launch(&state, json!({"todoId": todo_id, "agentId": member.id}))
+        .await
+        .unwrap();
+    let mut settled = agenta_runtime::status_event(&idle.id, SessionStatus::WaitingInput);
+    crate::events::record_locked(&state, &mut settled, true)
+        .await
+        .unwrap();
+    let mut request = agenta_runtime::status_event(origin, SessionStatus::WaitingApproval);
+    crate::events::record_locked(&state, &mut request, true)
+        .await
+        .unwrap();
+    let check = || {
+        dispatch(
+            &state,
+            "delegation.list",
+            Some(json!({"sessionId": leader.id})),
+        )
+    };
+    let list = check().await.unwrap();
+    assert_eq!(list[0]["sessionId"], origin);
+    assert_eq!(list[0]["sessionStatus"], "waiting_approval");
+    assert_eq!(list[0]["worktreePath"], child["worktreePath"]);
+
+    let steer = || {
+        dispatch(
+            &state,
+            "delegation.steer",
+            Some(json!({"sessionId": leader.id, "todoId": todo_id, "message": "Verify again"})),
+        )
+    };
+    assert_eq!(steer().await.unwrap()["sessionId"], origin);
+    let queue = conversation_queue::list(&state, origin).await.unwrap();
+    assert_eq!(queue.messages[0].text, "Verify again");
+    let mut original = state.store.get_session(origin).await.unwrap().unwrap();
+    original.status = SessionStatus::Archived;
+    state.store.save_session(&original).await.unwrap();
+    assert_eq!(check().await.unwrap()[0]["sessionId"], idle.id);
+    let mut archived = idle;
+    archived.status = SessionStatus::Archived;
+    state.store.save_session(&archived).await.unwrap();
+    assert!(check().await.unwrap()[0]["sessionId"].is_null());
+    assert!(steer().await.is_err());
+    assert!(conversation_queue::list(&state, &other.id)
+        .await
+        .unwrap()
+        .messages
+        .is_empty());
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn delegation_acceptance_rolls_back_and_only_one_lead_session_can_win() {
+    use agenta_core::{actions, memory, routines};
+
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let member = member(&state, &group, "Member").await;
+    let (parent, leader) = lead_session(&state, &group, &lead).await;
+    let other = launch(&state, json!({"todoId": parent.id})).await.unwrap();
+    let child = dispatch(
+        &state,
+        "delegation.create",
+        Some(json!({
+            "sessionId": leader.id, "agent": member.id, "title": "Check", "prompt": "Verify"
+        })),
+    )
+    .await
+    .unwrap();
+    let id = child["todo"]["id"].as_str().unwrap();
+    let question = dispatch(
+        &state,
+        "session.askUser",
+        Some(json!({"sessionId": child["sessionId"], "question": "Publish?"})),
+    )
+    .await
+    .unwrap();
+    let timer = dispatch(
+        &state,
+        "session.followup",
+        Some(json!({"sessionId": child["sessionId"], "delaySeconds": 60, "prompt": "Follow up"})),
+    )
+    .await
+    .unwrap();
+    let accept = |session: &Session, note: &str| {
+        dispatch(
+            &state,
+            "delegation.accept",
+            Some(json!({"sessionId": session.id, "todoId": id, "note": note})),
+        )
+    };
+    let before = state.store.get_todo(id).await.unwrap().unwrap();
+    for (name, target) in [
+        ("fail_memory", "INSERT ON memories"),
+        ("fail_expire", "UPDATE ON pending_actions"),
+    ] {
+        sqlx::query(&format!(
+            "CREATE TRIGGER {name} BEFORE {target}
+             BEGIN SELECT RAISE(ABORT, 'injected acceptance failure'); END"
+        ))
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        let error = accept(&leader, "rollback").await.unwrap_err();
+        assert!(error.message.contains("injected acceptance failure"));
+        assert_eq!(
+            json!(state.store.get_todo(id).await.unwrap().unwrap()),
+            json!(before)
+        );
+        assert!(memory::list(&state.store, MemoryScope::Todo, &parent.id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            actions::pending_for_todo(&state.store, id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        sqlx::query(&format!("DROP TRIGGER {name}"))
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+    }
+
+    let (first, second) = tokio::join!(accept(&leader, "first"), accept(&other, "second"));
+    assert_ne!(first.is_ok(), second.is_ok());
+    let notes = memory::list(&state.store, MemoryScope::Todo, &parent.id)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    let winner = if first.is_ok() { &leader } else { &other };
+    assert_eq!(notes[0].source_session_id.as_ref(), Some(&winner.id));
+    let completed = state.store.get_todo(id).await.unwrap().unwrap();
+    assert_eq!(completed.status, TodoStatus::Done);
+    assert!(completed.completion_unread);
+    dispatch(
+        &state,
+        "todo.markCompletionRead",
+        Some(json!({"id": id, "completedAt": completed.completed_at.unwrap()})),
+    )
+    .await
+    .unwrap();
+    assert!(accept(&leader, "duplicate").await.is_err());
+    let read = state.store.get_todo(id).await.unwrap().unwrap();
+    assert!(!read.completion_unread);
+    assert_eq!(read.completed_at, completed.completed_at);
+    let expired = actions::get(&state.store, question["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired.status, PendingActionStatus::Failed);
+    assert!(routines::find(&state.store, timer["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    let late = dispatch(
+        &state,
+        "approval.request",
+        Some(json!({
+            "sessionId": child["sessionId"], "title": "Late", "detail": "Late result",
+            "action": {"kind": "githubComment", "url": "https://github.com/acme/demo/pull/7", "body": "Done"}
+        })),
+    )
+    .await;
+    assert_eq!(late.unwrap_err().code, -32009);
+    assert!(actions::pending_for_todo(&state.store, id)
+        .await
+        .unwrap()
+        .is_empty());
     cleanup(state).await;
 }

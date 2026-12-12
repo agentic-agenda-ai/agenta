@@ -10,11 +10,141 @@
   gap: 6px 8px;
 }
 
-.todo-detail-header .todo-heading-row { flex-wrap: wrap; }
+.todo-detail-heading-stack { container: todo-heading / inline-size; }
 
-.todo-detail-header .todo-heading { flex-basis: min(210px, 100%); }
+.todo-detail-heading-stack .todo-detail-header { padding-block: 14px 4px; }
+.todo-detail-header .todo-heading-row { flex-wrap: wrap; gap: 6px 12px; }
+.todo-detail-header .todo-heading { flex-basis: min(150px, 100%); font-size: 1.38rem; }
+.todo-heading-actions { margin-inline-start: auto; gap: 5px; }
+.todo-heading-actions > button { flex: none; }
 
-.todo-heading-actions { margin-inline-start: auto; }
+.todo-detail-header .todo-detail-meta { gap: 4px 10px; }
+.todo-detail-stage, .todo-detail-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-inline-size: 100%;
+  font-weight: 550;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.todo-detail-stage { color: var(--text-soft); }
+.todo-detail-step {
+  padding: 1px 6px;
+  background: var(--chip-bg);
+  color: var(--text-subtle);
+  border-radius: 5px;
+  font-size: 0.87rem;
+}
+.todo-detail-step:is([data-step="approval"], [data-step="attention"], [data-due="true"]) {
+  color: var(--text-warning);
+  background: color-mix(in srgb, var(--orange) 13%, transparent);
+}
+.todo-detail-step:is([data-step="running"], [data-step="review"], [data-step="unread"]) {
+  color: var(--text-accent);
+  background: var(--accent-soft);
+}
+.todo-detail-header .todo-detail-fact::before { content: none; }
+.todo-detail-meta svg, .todo-attention-banner-main svg, .todo-heading-actions svg { flex: none; }
+.todo-detail-meta :is(.todo-detail-owner, .todo-detail-group) { min-width: 0; max-width: min(44%, 190px); }
+.todo-detail-owner > :first-child { display: flex; }
+.todo-detail-owner > :last-child, .todo-detail-group > span, .todo-parent-link > span,
+.todo-properties summary > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.todo-detail-meta .todo-detail-due { color: var(--text-subtle); }
+.todo-detail-priority[data-priority="high"] { color: var(--text-warning); }
+.todo-detail-priority[data-priority="urgent"], .todo-detail-due[data-overdue="true"] { color: var(--text-danger); }
+.todo-detail-header .todo-reported-progress { margin-top: 4px; }
+
+.todo-detail-heading-stack .todo-detail-edit.ghost-button,
+.todo-detail-heading-stack .todo-stage-link,
+.ghost-button.todo-quiet, .todo-overview-tools .todo-copy-actions > .ghost-button {
+  border-color: transparent;
+  padding-inline: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+.todo-detail-heading-stack .todo-stage-link, .todo-approvals .ghost-button.todo-quiet { color: var(--text-accent); }
+.todo-detail-heading-stack .ghost-button:hover:not(:disabled),
+.ghost-button.todo-quiet:hover:not(:disabled), .todo-overview-tools .todo-copy-actions > .ghost-button:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--row-hover);
+}
+
+.todo-detail-nav > .tabs .tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-block: 9px 8px;
+}
+.todo-detail-nav .tab.active svg { color: var(--text-accent); }
+.todo-tab-count { color: var(--muted); font-size: 0.84rem; font-variant-numeric: tabular-nums; }
+
+@container todo-heading (width < 540px) {
+  .todo-detail-heading-stack .todo-detail-header { padding: 11px 13px 4px; }
+  .todo-detail-heading-stack .todo-detail-nav { padding-inline: 13px; }
+  .todo-detail-heading-stack .todo-detail-nav > .tabs { gap: 12px; padding-inline: 0; }
+  .todo-detail-nav > .tabs svg, .todo-reported-progress > .settings-row-meta,
+  .todo-reported-progress button > span, .todo-heading-actions .todo-detail-edit.ghost-button > span { display: none; }
+  .todo-detail-header .todo-heading { font-size: 1.22rem; flex-basis: 114px; }
+  .todo-heading-actions > button { padding-inline: 8px; }
+  .todo-detail-header .todo-detail-meta { gap: 3px 7px; }
+}
+
+.todo-workflow-body:not(.todo-session-body) { gap: 10px; padding-block-start: 12px; }
+.todo-workflow-body > :is(.todo-overview-content, .todo-properties, .todo-prerequisites, .todo-overview-footer) {
+  flex: none;
+  min-width: 0;
+}
+.todo-workflow-body > .todo-overview-content { padding: 12px 14px; }
+.todo-overview-content.card > * + * { padding-top: 10px; margin-top: 10px; }
+.todo-overview-content.card h3, .todo-prerequisites h3, .todo-approvals .approval-history h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 5px;
+  color: var(--text-subtle);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.todo-overview-content .todo-field-content { line-height: 1.55; }
+.todo-field-empty { color: var(--muted); font-size: 0.92rem; }
+.todo-properties summary, .todo-approvals .approval-card-head {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  gap: 7px;
+  align-items: center;
+}
+.todo-properties summary { padding: 6px 2px; font-weight: 550; color: var(--text-subtle); }
+.todo-properties summary > span {
+  margin-inline-start: auto;
+  font-weight: 400;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+.todo-properties summary > svg, .todo-approvals .approval-card-head > svg { flex: none; }
+:is(.todo-properties, .todo-approvals .approval-card)[open] > summary > svg:last-child { transform: rotate(180deg); }
+.todo-properties .kv {
+  grid-template-columns: minmax(72px, 25%) minmax(0, 1fr);
+  padding: 8px 2px;
+  gap: 6px 12px;
+  font-size: 0.94rem;
+  overflow-wrap: anywhere;
+}
+.todo-properties .kv .chip { max-width: 100%; white-space: normal; }
+.todo-workflow-body :is(summary, .todo-more-actions button):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 5px;
+}
+.todo-workflow-body .todo-attention-banner { margin-bottom: 0; overflow-wrap: anywhere; }
+.todo-attention-banner .todo-attention-banner-actions { max-inline-size: 100%; flex-wrap: wrap; }
+.todo-attention-banner-main > svg { color: var(--text-warning); }
 
 .todo-overview-footer {
   display: flex;
@@ -26,8 +156,29 @@
   padding-top: 12px;
 }
 
-.todo-overview-lifecycle { margin-inline-start: auto; }
-.todo-overview-lifecycle .todo-workflow-actions { padding-top: 0; }
+.todo-overview-lifecycle { margin-inline-start: auto; max-width: 100%; }
+.todo-overview-lifecycle .todo-workflow-actions { padding-top: 0; gap: 4px; justify-content: flex-end; }
+.todo-overview-tools, .todo-overview-tools .todo-copy-actions { gap: 4px; min-inline-size: 0; max-width: 100%; }
+.todo-overview-lifecycle .todo-more-actions {
+  position-area: block-start span-inline-start;
+  justify-self: end;
+  inline-size: max-content;
+  min-inline-size: 148px;
+  background: var(--panel);
+  box-shadow: var(--shadow-pop);
+}
+.todo-more-actions > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border-radius: 5px;
+  padding: 7px 9px;
+  text-align: start;
+}
+.todo-more-actions > button:hover:not(:disabled) { background: var(--row-hover); }
+.todo-more-actions > .todo-delete { color: var(--text-danger); }
+.todo-more-actions > button:disabled { color: var(--muted); opacity: 0.6; }
 
 .todo-copy-actions > button {
   max-inline-size: 100%;
@@ -52,16 +203,54 @@
 .todo-workflow-body .todo-approvals {
   margin-block-end: 0;
   min-width: 0;
+  container: todo-approvals / inline-size;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .todo-workflow-body .todo-approvals .approval-card {
   width: 100%;
   margin: 0;
-  padding: 14px 16px;
-  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+  padding: 11px 14px;
+  border: 1px solid var(--border-strong);
   background: var(--panel);
   border-radius: 12px;
   box-sizing: border-box;
+}
+
+.todo-workflow-body .todo-approvals .approval-card[open] {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+}
+.todo-approvals .approval-card-head strong { flex: 1 1 100px; min-width: 0; }
+.todo-approvals .approval-card-head .approval-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-accent);
+  font-weight: 550;
+  font-size: 0.91rem;
+}
+.todo-approvals .approval-card-head > svg { margin-inline-start: auto; color: var(--muted); }
+.todo-approvals .approval-card[open] .approval-card-head { margin-bottom: 9px; }
+.todo-approvals .approval-card:not([open]) strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.todo-approvals .todo-review-evidence { gap: 8px 12px; grid-template-columns: minmax(0, 1fr); }
+.todo-approvals .todo-review-evidence dt { font-size: 0.86rem; margin-bottom: 3px; }
+.todo-approvals .todo-review-evidence dd { line-height: 1.55; }
+.todo-approvals .todo-review-references dd { background: none; padding: 0; font-size: 0.9rem; color: var(--text-subtle); }
+.todo-approvals .approval-actions button.primary { background: var(--primary-fill); }
+.todo-approvals .approval-actions button.ghost-button { background: transparent; }
+.todo-approvals .approval-actions button.ghost-button:hover:enabled { background: var(--row-hover); }
+.todo-approvals .todo-action-source { gap: 2px 6px; }
+.todo-approvals .todo-action-source button { font-size: 0.88rem; padding: 2px 5px; min-height: 25px; }
+.todo-approvals .approval-session-badge { display: block; }
+.todo-approvals .approval-history h3 > svg { color: var(--text-success); }
+
+@container todo-approvals (min-width: 510px) {
+  .todo-approvals .todo-review-evidence { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  .todo-review-references, .todo-review-delivery:nth-child(n+3), .todo-review-checklist:nth-child(3) { grid-column: 1 / -1; }
 }
 
 .todo-workflow-body .todo-approvals textarea {
@@ -387,14 +576,13 @@
   overflow-wrap: anywhere;
 }
 
-.todo-prerequisites {
+.todo-prerequisites > div {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
 }
 
-.todo-prerequisites .field-label,
-.todo-prerequisites .todo-action-hint {
-  margin: 0;
-}
+.todo-prerequisites button { max-width: 100%; text-align: start; overflow-wrap: anywhere; }
+.todo-prerequisites .primary-button svg { color: inherit; }
+.todo-prerequisites .todo-action-hint { margin: 4px 0; color: var(--text-warning); }

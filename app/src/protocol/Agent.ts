@@ -6,4 +6,4 @@ import type { BotBinding } from "./BotBinding";
 import type { Effort } from "./Effort";
 import type { RuntimeKind } from "./RuntimeKind";
 
-export type Agent = { id: string, name: string, title: string, description: string, avatar: string, color: string, runtime: RuntimeKind, model: string, effort: Effort, reasoningEffort?: string | null, approvalReviewer: ApprovalReviewer, antigravityPermissionMode?: AntigravityPermissionMode | null, systemPrompt: string, skills: Array<string>, skillIsolation: boolean, permissions: AgentPermissions, bot: BotBinding | null, createdAt: string, updatedAt: string, };
+export type Agent = { id: string, name: string, title: string, description: string, avatar: string, color: string, codexAccountId?: string | null, runtime: RuntimeKind, model: string, effort: Effort, reasoningEffort?: string | null, approvalReviewer: ApprovalReviewer, antigravityPermissionMode?: AntigravityPermissionMode | null, systemPrompt: string, skills: Array<string>, skillIsolation: boolean, permissions: AgentPermissions, bot: BotBinding | null, createdAt: string, updatedAt: string, };

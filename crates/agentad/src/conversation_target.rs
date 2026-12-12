@@ -4,7 +4,7 @@ use crate::{
     state::AppState,
 };
 use agenta_protocol::{
-    CodexTurnOptions, ConfigureSessionTargetParams, Effort, ModelInfo, RpcError, RuntimeInfo,
+    ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, ConfigureSessionTargetParams, Effort, ModelInfo, RpcError, RuntimeInfo,
     RuntimeKind, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
 };
 use chrono::Utc;
@@ -17,7 +17,7 @@ pub(crate) fn effort_bucket(effort: &str, fallback: Effort) -> Effort {
     match effort.trim().to_ascii_lowercase().as_str() {
         "none" | "minimal" | "low" => Effort::Low,
         "medium" => Effort::Medium,
-        "high" | "xhigh" | "max" | "ultra" => Effort::High,
+        "high" | "xhigh" | "max" | "ultra" | "persistent" => Effort::High,
         _ => fallback,
     }
 }
@@ -57,12 +57,12 @@ pub(crate) fn default_effort_for_model(
     model.efforts.first().cloned()
 }
 
-pub(crate) fn fallback_default_model(runtime: RuntimeKind) -> &'static str {
+pub(crate) fn fallback_default_model(runtime: RuntimeKind) -> Option<&'static str> {
     match runtime {
-        RuntimeKind::Codex => "gpt-6.2-sol",
-        RuntimeKind::Dsh => "deepseek-v4.1-flash",
-        RuntimeKind::Antigravity => "gemini-pro",
-        RuntimeKind::Fake => "fake-smart",
+        RuntimeKind::Codex => None,
+        RuntimeKind::Dsh => Some("deepseek-v4.1-flash"),
+        RuntimeKind::Antigravity => Some("gemini-pro"),
+        RuntimeKind::Fake => Some("fake-smart"),
     }
 }
 
@@ -90,17 +90,18 @@ async fn model_handoff_labels(
     state: &AppState,
     previous_runtime: RuntimeKind,
     previous_model: &str,
+    previous_account: Option<&str>,
     session: &Session,
 ) -> Option<(String, String)> {
     let runtime_changed = previous_runtime != session.runtime;
     if !runtime_changed && previous_model == session.model {
         return None;
     }
-    let runtimes = state.runtimes.read().await;
-    let label = |runtime: RuntimeKind, model: &str| {
-        let catalog = runtimes
-            .iter()
-            .find(|entry| entry.kind == runtime)
+    let label = async |runtime: RuntimeKind, model: &str, account: Option<&str>| {
+        // A named account can expose a different catalog. If the old one is
+        // gone, the saved model ID is still a valid label for its history.
+        let info = crate::rpc::codex_accounts::catalog(state, runtime, account).await.ok().flatten();
+        let catalog = info.as_ref()
             .and_then(|entry| entry.models.iter().find(|entry| entry.id == model));
         let name = model_display_name(runtime, model, catalog);
         if runtime_changed {
@@ -110,8 +111,8 @@ async fn model_handoff_labels(
         }
     };
     Some((
-        label(previous_runtime, previous_model),
-        label(session.runtime, &session.model),
+        label(previous_runtime, previous_model, previous_account).await,
+        label(session.runtime, &session.model, session.codex_account_id.as_deref()).await,
     ))
 }
 
@@ -122,7 +123,7 @@ pub(crate) async fn save_model_selection(
     mut event: Option<SessionEvent>,
 ) -> Result<(), RpcError> {
     if let Some((from, to)) =
-        model_handoff_labels(state, session.runtime, previous_model, session).await
+        model_handoff_labels(state, session.runtime, previous_model, session.codex_account_id.as_deref(), session).await
     {
         let event = event.get_or_insert_with(|| {
             SessionEvent::new(&session.id, 0, SessionEventKind::Notice)
@@ -158,6 +159,7 @@ pub(crate) fn effort_display_name(effort: &str) -> &str {
         "xhigh" => "很高",
         "max" => "最高",
         "ultra" => "超高",
+        "persistent" => "Persistent",
         other => other,
     }
 }
@@ -247,7 +249,8 @@ pub(crate) async fn configure_target(
         }
     }
 
-    let target_runtime = params.runtime.unwrap_or(initial.runtime);
+    let agent_changed = target_agent.id != initial.agent_id;
+    let target_runtime = params.runtime.unwrap_or(if agent_changed { target_agent.runtime } else { initial.runtime });
     let is_acp = matches!(target_runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
     let requested_model = params
         .model
@@ -256,9 +259,14 @@ pub(crate) async fn configure_target(
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
 
+    let account_id = if target_agent.id == initial.agent_id {
+        initial.codex_account_id.as_deref()
+    } else {
+        target_agent.codex_account_id.as_deref()
+    };
     let catalog_model = {
-        let runtimes = state.runtimes.read().await;
-        let runtime_info = runtimes.iter().find(|rt| rt.kind == target_runtime);
+        let info = crate::rpc::codex_accounts::catalog(state, target_runtime, account_id).await?;
+        let runtime_info = info.as_ref();
         if let Some(rt) = runtime_info {
             if !runtime_usable(rt) {
                 return Err(invalid_params("目标运行时当前不可用"));
@@ -266,16 +274,18 @@ pub(crate) async fn configure_target(
         }
         let target_model_preview = if let Some(model) = requested_model.as_ref() {
             if !is_acp
-                && (model != &initial.model || target_runtime != initial.runtime)
+                && (model != &initial.model || target_runtime != initial.runtime || agent_changed)
             {
                 if let Some(rt) = runtime_info {
-                    if !rt.models.iter().any(|entry| entry.id == *model) {
+                    if !rt.models.iter().any(|entry| entry.id == *model)
+                        && !(rt.models.is_empty() && target_agent.model == *model && target_agent.runtime == target_runtime)
+                    {
                         return Err(invalid_params("当前运行时没有这个模型"));
                     }
                 }
             }
             model.clone()
-        } else if target_runtime != initial.runtime {
+        } else if target_runtime != initial.runtime || target_agent.id != initial.agent_id {
             if target_agent.runtime == target_runtime && !target_agent.model.trim().is_empty() {
                 target_agent.model.clone()
             } else {
@@ -287,7 +297,8 @@ pub(crate) async fn configure_target(
                             .or_else(|| rt.models.first())
                             .map(|entry| entry.id.clone())
                     })
-                    .unwrap_or_else(|| fallback_default_model(target_runtime).to_owned())
+                    .or_else(|| fallback_default_model(target_runtime).map(str::to_owned))
+                    .ok_or_else(|| invalid_params("没有可选的 Codex 模型，请刷新模型目录"))?
             }
         } else {
             initial.model.clone()
@@ -466,8 +477,20 @@ pub(crate) async fn configure_target(
         if session_busy(&session) {
             return Err(conflict("请先结束当前回合并处理待审批请求"));
         }
-        conversation_queue::ensure_no_delivery(state, &session.id).await?;
-        conversation_queue::pause(state, &session.id).await?;
+        if session.agent_id != initial.agent_id || session.runtime != initial.runtime
+            || session.codex_account_id != initial.codex_account_id
+        {
+            return Err(conflict("会话执行者已变更，请刷新后再试"));
+        }
+        if agent_changed && state.store.get_agent(&target_agent.id).await.map_err(internal)?
+            .is_none_or(|agent| agent.updated_at != target_agent.updated_at)
+        {
+            return Err(conflict("Agent 配置已变更，请重新选择"));
+        }
+        if target_runtime == RuntimeKind::Codex {
+            crate::rpc::codex_accounts::source_home(state, account_id).await?;
+        }
+        conversation_queue::pause_for_handoff(state, &session).await?;
         state
             .runtime_manager
             .stop_for_history(&session.id)
@@ -478,6 +501,10 @@ pub(crate) async fn configure_target(
         let previous_runtime = session.runtime;
         let previous_model = std::mem::replace(&mut session.model, target_model.clone());
         session.agent_id = target_agent.id.clone();
+        if agent_changed {
+            session.default_approval_reviewer = ApprovalReviewer::User;
+        }
+        session.codex_account_id = account_id.map(str::to_owned);
         session.membership_id = target_membership_id;
         session.runtime = target_runtime;
         session.reasoning_effort = target_reasoning_effort.clone();
@@ -501,11 +528,21 @@ pub(crate) async fn configure_target(
                 .then(|| session.codex_options.as_ref())
                 .flatten();
             let plan_mode = previous_codex.and_then(|options| options.plan_mode);
-            let permission_mode = previous_codex.and_then(|options| options.permission_mode.clone());
+            // A different Agent must not inherit unattended execution or billing
+            // preferences. Keep explicit read-only and supervised restrictions.
+            let permission_preset = previous_codex
+                .and_then(|options| options.permission_preset)
+                .filter(|preset| !agent_changed || matches!(preset,
+                    CodexPermissionPreset::ReadOnly | CodexPermissionPreset::AskForApproval));
+            let permission_mode = if agent_changed {
+                Some(permission_preset.map(|preset| preset.approval_policy()).unwrap_or("on-request").into())
+            } else {
+                previous_codex.and_then(|options| options.permission_mode.clone())
+            };
             let supports_fast = catalog_model.as_ref().is_some_and(|model| model.codex_fast);
             let fast = match params.fast {
                 Some(fast) => Some(fast),
-                None if supports_fast => previous_codex.and_then(|options| options.fast),
+                None if supports_fast && !agent_changed => previous_codex.and_then(|options| options.fast),
                 None => Some(false),
             };
             session.codex_options = Some(CodexTurnOptions {
@@ -514,7 +551,7 @@ pub(crate) async fn configure_target(
                 plan_mode,
                 fast,
                 permission_mode,
-                permission_preset: previous_codex.and_then(|options| options.permission_preset),
+                permission_preset,
             });
             session.acp_options = None;
         } else {
@@ -581,17 +618,16 @@ pub(crate) async fn configure_target(
         let mut notice_event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
         notice_event.text = Some(notice_text);
         if let Some((from, to)) =
-            model_handoff_labels(state, previous_runtime, &previous_model, &session).await
+            model_handoff_labels(state, previous_runtime, &previous_model, initial.codex_account_id.as_deref(), &session).await
         {
             notice_event.data = Some(json!({ "modelHandoff": { "from": from, "to": to } }));
         }
-        let mut events = [status_event, notice_event];
         state
             .store
-            .save_session_with_events(&mut session, &mut events)
+            .save_session_handoff(&mut session, &mut status_event, &mut notice_event, agent_changed)
             .await
             .map_err(internal)?;
-        for event in events {
+        for event in [status_event, notice_event] {
             state.broadcast(ServerEvent::SessionEvent { event });
         }
         state.broadcast(ServerEvent::SessionUpserted {
@@ -611,7 +647,8 @@ pub(crate) async fn configure_target(
         if session.status == SessionStatus::Archived {
             return Err(conflict("会话已归档"));
         }
-        if session.runtime != RuntimeKind::Codex {
+        if session.runtime != RuntimeKind::Codex || session.agent_id != initial.agent_id
+            || session.codex_account_id != initial.codex_account_id {
             return Err(conflict("会话运行时已变更"));
         }
         let previous = session.codex_options.clone().unwrap_or_default();
@@ -633,7 +670,14 @@ pub(crate) async fn configure_target(
             permission_mode: previous.permission_mode,
             permission_preset: previous.permission_preset,
         };
-        validate_codex_options(state, RuntimeKind::Codex, &session.model, &next_options).await?;
+        validate_codex_options(
+            state,
+            RuntimeKind::Codex,
+            session.codex_account_id.as_deref(),
+            &session.model,
+            &next_options,
+        )
+        .await?;
         let previous_model = std::mem::replace(&mut session.model, target_model);
         session.reasoning_effort = target_reasoning_effort;
         if let Some(eff) = session.reasoning_effort.as_deref() {

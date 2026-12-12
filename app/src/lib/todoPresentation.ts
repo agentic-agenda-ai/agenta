@@ -1,0 +1,72 @@
+import type { Bootstrap, PendingAction, Todo } from "../protocol";
+import { dateTime, formatNeedsMeReason } from "./format";
+import { t } from "./i18n";
+import { isRestartAttention, todoStepLabel, type TodoNextStep } from "./todoLifecycle";
+import { summarizeTodoTitle } from "./todos";
+
+function followupTime(at: string, timezone: string) {
+  try {
+    return `${dateTime(at, timezone)} · ${timezone}`;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return `${dateTime(at, "UTC")} · UTC`;
+  }
+}
+
+export function todoStepInfo(step: TodoNextStep, todoId?: string, actions?: PendingAction[]) {
+  switch (step.kind) {
+    case "followup": {
+      const time = followupTime(step.at, step.timezone);
+      const due = Date.parse(step.at) <= Date.now();
+      const label = due ? [t("定时跟进"), t("已到期"), time].join(" · ") : t("下次跟进 · {0}", time);
+      return { label, hint: step.prompt, due };
+    }
+    case "attention":
+      return {
+        label: t(step.actionId ? "待回答" : todoStepLabel.attention),
+        hint: isRestartAttention(step.reason) ? t("Agenta 重启时，上轮执行中断")
+          : formatNeedsMeReason(step.reason, actions, todoId),
+      };
+    case "approval":
+    case "review":
+      return { label: t(todoStepLabel[step.kind]), hint: step.title };
+    case "prerequisite":
+      return {
+        label: t(todoStepLabel.prerequisite),
+        hint: step.title ? t("等待前置 Todo 完成：{0}", summarizeTodoTitle(step.title))
+          : t("前置 Todo 不可用，无法确认已完成"),
+      };
+    case "running":
+    case "continue":
+      return { label: t(step.label ?? todoStepLabel[step.kind]) };
+    case "completed":
+    case "interrupted":
+    case "failed":
+    case "unread":
+      return { label: t(todoStepLabel[step.kind]) };
+  }
+}
+
+// A submitting or executing session can use a different Agent from the Todo default.
+export function todoRowContext({ agents, groups, sessions, pendingActions = [] }: Bootstrap) {
+  const agentById = new Map(agents.map((agent) => [agent.id, agent]));
+  const groupById = new Map(groups.map((group) => [group.id, group]));
+  const sessionById = new Map(sessions.map((session) => [session.id, session]));
+  const requestById = new Map(pendingActions.map((action) => [action.id, action]));
+  return (todo: Todo, step?: TodoNextStep) => {
+    const group = todo.groupId ? groupById.get(todo.groupId) : undefined;
+    const request = step && "actionId" in step && step.actionId ? requestById.get(step.actionId) : undefined;
+    const sessionId = request?.sessionId ?? (step && "sessionId" in step ? step.sessionId : undefined);
+    const session = sessionId ? sessionById.get(sessionId) : undefined;
+    const reviewer = step?.kind === "running" ? request?.chiefReview : undefined;
+    const agent = agentById.get(reviewer?.agentId ?? session?.agentId ?? "")
+      ?? agentById.get(todo.assigneeAgentId ?? "") ?? agentById.get(group?.leadAgentId ?? "");
+    return {
+      group,
+      name: reviewer?.agentName || agent?.name,
+      color: agent?.color,
+      requestedAt: request?.createdAt ?? session?.pendingApproval?.createdAt,
+      info: step ? todoStepInfo(step, todo.id, pendingActions) : undefined,
+    };
+  };
+}

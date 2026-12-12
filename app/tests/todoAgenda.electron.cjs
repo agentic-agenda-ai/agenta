@@ -108,6 +108,11 @@ function installFixture() {
             runtime.loggedIn = authStatus === "authenticated";
             emit({ type: "runtimes", runtimes: [runtime] });
           };
+          window.agendaFixture.addTodo = (id, title, fields) => {
+            const item = todo(id, title, fields);
+            todos.push(item);
+            emit({ type: "todoUpserted", todo: item });
+          };
           window.agendaFixture.removeTag = () => {
             const beta = todos.find((item) => item.id === "beta");
             beta.tags = [];
@@ -246,7 +251,13 @@ async function run() {
   window.webContents.on("console-message", ({ level, message }) => {
     if (level === "error") errors.push(message);
   });
-  const page = (fn, ...args) => window.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
+  const page = async (fn, ...args) => {
+    try {
+      return await window.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
+    } catch (cause) {
+      throw new Error(`Agenda renderer failed at ${String(fn).slice(0, 120)} with ${JSON.stringify(args)}`, { cause });
+    }
+  };
   const settled = () => page(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   const textOf = (selector) => page((selector) => document.querySelector(selector)?.textContent.trim() ?? "", selector);
   const exists = (selector) => page((selector) => document.querySelector(selector) !== null, selector);
@@ -521,7 +532,8 @@ async function run() {
     await page(() => document.activeElement.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
     await press("ArrowDown");
     assert.equal(await selected(), "alpha", "PLAN-04");
-    await focus(".agenda-list-search input");
+    await press("ArrowUp");
+    assert.equal(await page(() => document.activeElement.matches(".agenda-list-search input")), true);
     await press("Escape");
     assert.equal(await page(() => document.activeElement.value), "", "PLAN-03");
     await find("Beta");
@@ -971,6 +983,32 @@ async function run() {
       return nav.scrollWidth - nav.clientWidth;
     }), 0, "The compact sidebar does not scroll horizontally");
 
+    await view("tasks");
+    await page(() => {
+      const { addTodo } = window.agendaFixture;
+      addTodo("wait", "First validate the build", { prerequisiteIds: ["alpha"] });
+      addTodo("block", "Blocked request", { status: "blocked", needsMeReason: "Missing signing key" });
+      addTodo("long", "超长标题".repeat(96), { status: "needs_me", priority: "high",
+        tags: ["A".repeat(100), "B".repeat(80), "C"], needsMeReason: "等待回答：22c7bc09-8650-48ff-a7cb-e15985dc41c5" });
+    });
+    await settled();
+    window.setContentSize(420, 720);
+    await settled();
+    for (const label of ["列表", "四象限", "看板"]) {
+      await click(layout(label));
+      const item = (id, child) => page((id, child) =>
+        document.querySelector(`button[data-todo-id="${id}"] ${child}`)?.innerText, id, child);
+      assert.equal(await item("wait", ".todo-item-next"), "等待前置 Todo 完成：发布 ＳＤＫ");
+      assert.equal(await item("block", ".todo-item-next"), "Missing signing key");
+      assert.equal(await item("long", ".todo-item-next"), "等待回答");
+      assert.equal(await page(() => [...document.querySelectorAll(".todo-row.todo-item")].every((row) =>
+        row.scrollWidth <= row.clientWidth + 1 && row.querySelector(".todo-title").getBoundingClientRect().height <=
+          parseFloat(getComputedStyle(row.querySelector(".todo-title")).lineHeight) * 2 + 1)), true, label);
+      if (label === "四象限") assert.equal(await item("block", ".todo-item-stage"), "阻塞");
+    }
+    await click('.side-item:has([data-icon="attention"])');
+    assert.deepEqual(await ids(), ["long", "block", "paused"], "Needs Me includes the pending question and excludes ordinary prerequisite waits");
+    assert.match(await textOf(`${row("paused")} .need-line`), /待回答.*确认跟进范围/);
     assert.equal(await page(() => window.agendaFixture.calls.some((method) => /^(todo|session)\.(update|create|send)/.test(method))), false);
     assert.deepEqual(errors, []);
     console.log("PASS: Todo agenda search, keyboard, filters, dates, archive, tags, status alignment, scheduled follow-ups, completed Todo continuations, sidebar preferences, title bar activity, context menus and subscription quota hover");

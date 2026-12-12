@@ -1,3 +1,4 @@
+import { CalendarDays, Clock3, Flag, X } from "lucide-react";
 import { t } from "../lib/i18n";
 import type { Bootstrap, Todo } from "../protocol";
 import type { TodoSort } from "../lib/todoAgenda";
@@ -6,6 +7,7 @@ import { todoStatusLabel } from "../lib/format";
 import { emptyTodoFilters, temporaryWorkspaceId, todoStages } from "../lib/todos";
 import { AllItemsIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
+import { TodoStageIcon } from "./TodoList";
 
 export function TodoFilters({
   bootstrap,
@@ -50,8 +52,10 @@ export function TodoFilters({
         aria-label={t("阶段")}
         value={filters.status}
         options={[
-          { value: "", label: t("全部阶段") },
-          ...statuses.map((status) => ({ value: status, label: t(todoStatusLabel[status]) })),
+          { value: "", label: t("全部阶段"), icon: <AllItemsIcon /> },
+          ...statuses.map((status) => ({
+            value: status, label: t(todoStatusLabel[status]), icon: <TodoStageIcon status={status} />,
+          })),
         ]}
         onChange={(status) => onChange({ ...filters, status })}
       /> : null}
@@ -119,19 +123,19 @@ export function TodoFilters({
         className="todo-today"
         aria-pressed={filters.due}
         aria-label={t("今天到期或已逾期")}
-        title={t("今天到期或已逾期")}
+        data-tooltip={t("今天到期或已逾期")}
         onClick={() => onChange({ ...filters, due: !filters.due })}
       >
-        {t("今日到期")}
+        <CalendarDays size={13} aria-hidden="true" />{t("今日到期")}
       </button> : null}
       {sort && onSort ? <ChoiceSelect
-        className="todo-filter-choice"
+        className="todo-filter-choice todo-sort"
         aria-label={t("排序 Todo")}
         value={sort}
         options={[
-          { value: "priority", label: t("按优先级") },
-          { value: "due", label: t("按截止时间") },
-          { value: "recent", label: t("最近更新") },
+          { value: "priority", label: t("按优先级"), icon: <Flag size={14} /> },
+          { value: "due", label: t("按截止时间"), icon: <CalendarDays size={14} /> },
+          { value: "recent", label: t("最近更新"), icon: <Clock3 size={14} /> },
         ]}
         onChange={onSort}
       /> : null}
@@ -140,13 +144,13 @@ export function TodoFilters({
           type="button"
           className="todo-filter-clear"
           aria-label={t("清除筛选")}
-          title={t("清除筛选")}
+          data-tooltip={t("清除筛选")}
           onClick={(event) => {
             event.currentTarget.parentElement?.querySelector<HTMLElement>("select, .todo-today")?.focus();
             onChange(emptyTodoFilters);
           }}
         >
-          <span aria-hidden="true">×</span>
+          <X size={14} aria-hidden="true" />
         </button>
       ) : null}
       <output className="todo-filter-results">{t("个人 Todo：{0} 条", resultCount)}</output>

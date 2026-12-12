@@ -221,3 +221,7 @@ export type { SpaceWorkerRespondParams } from "./SpaceWorkerRespondParams";
 export type { SpaceWorkerResultStatus } from "./SpaceWorkerResultStatus";
 export type { SpaceWorkerRun } from "./SpaceWorkerRun";
 export type { SpaceWorkerRunStatus } from "./SpaceWorkerRunStatus";
+export type { CodexAccount } from "./CodexAccount";
+export type { CodexAccountParams } from "./CodexAccountParams";
+export type { AddCodexAccountParams } from "./AddCodexAccountParams";
+export type { ModelCatalogSource } from "./ModelCatalogSource";

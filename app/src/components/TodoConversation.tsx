@@ -38,11 +38,12 @@ import { ConversationFilesDialog } from "./ConversationFiles";
 import { ModalBackdrop } from "./ui";
 import { ConversationOverview, type ConversationToolAction } from "./ConversationOverview";
 import { ComposerPalette, type ComposerPaletteItem } from "./ComposerPalette";
+import { RefreshCodexButton } from "./ModelControls";
 import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker";
 import { RuntimeIcon } from "./RuntimeIcon";
 import { codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodexComposer } from "./useCodexComposer";
 import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
-import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels } from "../lib/model-favorites";
+import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels, runtimesForAccount } from "../lib/model-favorites";
 import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
 import { composerShortcuts, matchesShortcut, shortcutLabel } from "../lib/shortcuts";
 import { ConversationContextStrip } from "./ConversationContextStrip";
@@ -307,7 +308,8 @@ function useConversationDetails({ session, draftAgent, events }: ConversationIde
   const metadata = useMemo(() => readComposerMetadata(events, sessionId), [events, sessionId]);
   const configured = session ?? draftAgent;
   const runtime = configured?.runtime;
-  const info = bootstrap?.runtimes.find((entry) => entry.kind === runtime);
+  const info = runtimesForAccount(bootstrap?.runtimes ?? [], bootstrap?.codexAccounts, configured?.codexAccountId)
+    .find((entry) => entry.kind === runtime);
   const modelId = metadata.model?.trim() || configured?.model?.trim() || "";
   const decoded = decodeModel(runtime, modelId);
   const provider = metadata.modelProvider?.trim() || decoded.provider;
@@ -555,9 +557,15 @@ function SessionComposer(props: ConversationComposerProps) {
   const { identity, metadata, modelId } = useConversationDetails({ session, draftAgent: effectiveAgent, events });
   const question = activeQuestion(events, session);
   const allowedWorkspaceId = session?.workspaceId ?? reviewWorkspaceId;
+  const accountId = (session ?? effectiveAgent)?.codexAccountId;
+  const account = bootstrap?.codexAccounts?.find((entry) => entry.id === accountId);
+  const scopedRuntimes = useMemo(() => runtimesForAccount(
+    bootstrap?.runtimes ?? [], bootstrap?.codexAccounts, accountId,
+  ), [bootstrap?.runtimes, bootstrap?.codexAccounts, accountId]);
+  const agentKey = accountId ? `${effectiveAgent?.id}:${accountId}` : effectiveAgent?.id;
   const targetDraftKey = standalone
-    ? JSON.stringify([draftKey, draftAgent?.id, allowedWorkspaceId])
-    : `${draftKey}:${draftAgent?.id ?? ""}`;
+    ? JSON.stringify([draftKey, agentKey, allowedWorkspaceId])
+    : `${draftKey}:${agentKey ?? ""}`;
   type DraftTargetOverride = {
     key: string;
     runtime: RuntimeKind;
@@ -568,7 +576,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const [draftOverride, setDraftOverride] = useState<DraftTargetOverride>();
   const [workspaceDefaultVersion, setWorkspaceDefaultVersion] = useState(0);
   const workspaceTargetDefaultKey = allowedWorkspaceId && effectiveAgent?.id
-    ? `agenta.workspace.targetDefault:${effectiveAgent.id}:${allowedWorkspaceId}`
+    ? `agenta.workspace.targetDefault:${agentKey}:${allowedWorkspaceId}`
     : undefined;
   const rememberedTargetDefault = useMemo(() => {
     if (session || preferAgentPreset || !workspaceTargetDefaultKey) return undefined;
@@ -604,7 +612,7 @@ function SessionComposer(props: ConversationComposerProps) {
   ].includes(rawFailureDetail) ? t(rawFailureDetail) : undefined;
   const codex = effectiveRuntime === "codex";
   const acp = effectiveRuntime === "dsh" || effectiveRuntime === "antigravity";
-  const codexCatalogModels = bootstrap?.runtimes.find((entry) => entry.kind === "codex")?.models ?? [];
+  const codexCatalogModels = scopedRuntimes.find((entry) => entry.kind === "codex")?.models ?? [];
   const codexSetup = useCodexComposer(session, effectiveAgent, codexCatalogModels, reviewWorkspaceId, preferAgentPreset, {
     standalone, discover: codex && connected && session?.status !== "starting" && (!session || events !== undefined), groupId,
     reported: session?.status === "interrupted" || session?.status === "failed" ? undefined : metadata.permissionPresets,
@@ -626,7 +634,7 @@ function SessionComposer(props: ConversationComposerProps) {
     return () => {
       cancelled = true;
     };
-  }, [sessionId, codex]);
+  }, [sessionId, codex, session?.agentId]);
   const liveAcpChoices = acp
     ? (session ? metadata.modelChoices : acpSetup.catalog?.modelChoices)
     : undefined;
@@ -637,12 +645,12 @@ function SessionComposer(props: ConversationComposerProps) {
     ? acpSetup.nativeOptions.find((option) => option.category === "thought_level")
     : undefined;
   const unifiedModels = useMemo(
-    () => resolveRuntimeModels(bootstrap?.runtimes ?? [], effectiveRuntime, liveAcpChoices, liveAcpModelId ? {
+    () => resolveRuntimeModels(scopedRuntimes, effectiveRuntime, liveAcpChoices, liveAcpModelId ? {
       modelId: liveAcpModelId,
       efforts: liveAcpEffort?.choices.map((choice) => choice.value) ?? [],
       currentValue: liveAcpEffort?.currentValue,
     } : undefined),
-    [bootstrap?.runtimes, effectiveRuntime, liveAcpChoices, liveAcpModelId, liveAcpEffort],
+    [scopedRuntimes, effectiveRuntime, liveAcpChoices, liveAcpModelId, liveAcpEffort],
   );
   const fallbackRuntimeModel = useMemo(
     () => unifiedModels.find((entry) => entry.runtime === effectiveRuntime && entry.isDefault)
@@ -690,7 +698,7 @@ function SessionComposer(props: ConversationComposerProps) {
         ? activeDraftTarget.fast
         : settings.fast ?? (metadata.serviceTier === "priority" || metadata.serviceTier === "fast"))
     : false;
-  const activeRuntimeImages = bootstrap?.runtimes.find((entry) => entry.kind === effectiveRuntime)?.capabilities.images;
+  const activeRuntimeImages = scopedRuntimes.find((entry) => entry.kind === effectiveRuntime)?.capabilities.images;
   const images = session?.runtime === effectiveRuntime
     ? (metadata.images ?? activeRuntimeImages)
     : activeRuntimeImages;
@@ -1840,7 +1848,6 @@ function SessionComposer(props: ConversationComposerProps) {
     if (workspaceTargetDefaultKey) removeChoicePreferences(workspaceTargetDefaultKey);
     codexSetup.clearProjectDefault();
     acpSetup.clearProjectDefault();
-    removeChoicePreferences(`agenta.codex.default:${effectiveAgent.id}:${allowedWorkspaceId}`);
     for (const rt of ["dsh", "antigravity"] as const) {
       removeChoicePreferences(`agenta.acp.default:${rt}:${effectiveAgent.id}:${allowedWorkspaceId}`);
     }
@@ -2230,9 +2237,13 @@ function SessionComposer(props: ConversationComposerProps) {
       ) : null}
       {pickerOpen === "model" ? (
         <ComposerModelPicker
+          key={accountId ?? "default"}
           anchor={popoverAnchor.current}
           models={unifiedModels}
-          runtimes={bootstrap?.runtimes ?? []}
+          runtimes={scopedRuntimes}
+          accountId={accountId}
+          accountName={account?.name}
+          refreshControl={<RefreshCodexButton accountId={accountId} disabled={!connected} />}
           activeRuntime={effectiveRuntime}
           activeModelId={activeModelId}
           activeEffort={selectedEffort}
@@ -2265,7 +2276,9 @@ function SessionComposer(props: ConversationComposerProps) {
         <ComposerAgentPicker
           anchor={popoverAnchor.current}
           agents={availableAgents}
-          models={unifiedModels}
+          accounts={bootstrap?.codexAccounts}
+          activeAccountId={accountId}
+          runtimes={bootstrap?.runtimes}
           activeAgentId={effectiveAgent?.id}
           disabled={!connected || busy || (Boolean(session) && runtimeBusy)}
           disabledReason={offline ?? waitForTurn}
@@ -2397,7 +2410,7 @@ function SessionComposer(props: ConversationComposerProps) {
               aria-haspopup="dialog" aria-expanded={pickerOpen === "agent"}
               onClick={(event) => pickerOpen === "agent" ? closePicker() : openPicker("agent", event.currentTarget)}>
               <span className="composer-agent-dot" style={{ background: effectiveAgent.color || "#0a84ff" }} aria-hidden="true" />
-              <span title={effectiveAgent.name}>{effectiveAgent.name}</span>
+              <span title={effectiveAgent.name}>{effectiveAgent.name}{codex && account ? ` · ${account.name}` : ""}</span>
               <ChevronDownIcon className="size-3 opacity-60 shrink-0" aria-hidden="true" />
             </button>
           ) : null}

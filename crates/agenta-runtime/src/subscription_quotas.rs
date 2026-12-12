@@ -65,7 +65,7 @@ impl SubscriptionQuotas {
         let env = runtime_env.get(runtime.as_str()).unwrap_or(&empty_env);
         match runtime {
             RuntimeKind::Codex => {
-                let bin = crate::detect::codex_binary();
+                let bin = crate::detect::codex_binary(env);
                 read_cached(
                     &self.codex,
                     runtime,

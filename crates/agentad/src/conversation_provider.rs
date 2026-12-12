@@ -427,6 +427,7 @@ pub(crate) async fn codex_permission_presets(
             ..Default::default()
         }, false).await?;
         scope.cwd_override.clone_from(&session.worktree_path);
+        scope.agent.codex_account_id.clone_from(&session.codex_account_id);
         scope
     } else {
         resolve_session_scope(state, draft).await?
@@ -468,6 +469,9 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
     let result = async {
         let dir = tokio::fs::canonicalize(&dir).await?;
         let cwd = probe_cwd(&scope, &dir).await?;
+        let codex_source_home = crate::rpc::codex_accounts::source_home(
+            state, scope.agent.codex_account_id.as_deref().filter(|_| runtime == RuntimeKind::Codex)
+        ).await.map_err(|error| anyhow!(error.message))?;
         let ctx = RuntimeContext {
             session_id,
             agent: scope.agent,
@@ -476,7 +480,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             cwd: cwd.to_string_lossy().into_owned(),
             // A capability probe never sends a turn, so the reviewer is moot.
             approval_reviewer: Default::default(),
-            codex_source_home: state.codex_source_home.clone(),
+            codex_source_home,
             agenta_home: state.home.clone(),
             // A catalog probe must not spawn the Agent tools server.
             mcp: None,

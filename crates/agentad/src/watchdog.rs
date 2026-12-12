@@ -5,7 +5,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 pub(crate) const STALLED_REASON: &str = "会话长时间没有新进展，请检查运行状态";
-const STALLED_MARKER: &str = "stalled_turn";
+pub(crate) const STALLED_MARKER: &str = "stalled_turn";
 
 pub(crate) async fn tick(state: &AppState) -> Result<()> {
     tick_at(state, Utc::now(), &Watchdog::daemon()).await
