@@ -37,6 +37,7 @@ export type ComposerPaletteItem = {
     | "status"
     | "compact"
     | "command"
+    | "skill"
     | "attachment";
   submenu?: boolean;
   checked?: boolean;
@@ -56,6 +57,7 @@ function PaletteIcon({ kind }: { kind: NonNullable<ComposerPaletteItem["icon"]> 
     case "model":
       return <CpuIcon className="size-3.5" aria-hidden="true" />;
     case "reasoning":
+    case "skill":
       return <SparklesIcon className="size-3.5" aria-hidden="true" />;
     case "status":
       return <InfoIcon className="size-3.5" aria-hidden="true" />;

@@ -45,6 +45,8 @@ import { codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodex
 import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
 import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels, runtimesForAccount } from "../lib/model-favorites";
 import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
+import { inlineComposerTrigger, insertSkill } from "../lib/skillMentions";
+import { useConversationSkills } from "./useConversationSkills";
 import { composerShortcuts, matchesShortcut, shortcutLabel } from "../lib/shortcuts";
 import { ConversationContextStrip } from "./ConversationContextStrip";
 import {
@@ -93,6 +95,8 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   standalone?: boolean;
   followupAt?: string;
 }) {
+  const { rpc } = useApp();
+  const [cancelling, setCancelling] = useState(false);
   const status = session?.pendingApproval ? "waiting_approval" : session?.status;
   const outcome = session && sessionTurnOutcome(session);
   const question = activeQuestion(events, session);
@@ -127,11 +131,21 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
       label = "Agent 正在运行…";
       tone = "active";
     }
+  } else if (recovery?.kind === "scheduled" && !resuming && !submitting) {
+    const time = new Date(recovery.retryAt).toTimeString().slice(0, 8);
+    label = t("网络中断，{0} 自动续跑", time);
+    tone = "attention";
+  } else if (recovery?.kind === "continuing") {
+    label = "正在自动续跑原会话…";
+    tone = "active";
   } else if (status === "starting" || submitting || resuming) {
     label = resuming || restartPhase === "restoring" ? "正在恢复原会话…"
       : restartPhase === "continuing" ? "正在自动续跑原会话…"
       : status === "starting" || (!standalone && !session) ? "正在启动 Agent…" : "发送中";
     tone = "active";
+  } else if (recovery?.kind === "cancelled") {
+    label = "已取消自动续跑";
+    tone = "idle";
   } else if (outcome === "failed" || lastTurn?.kind === "error" || lastTurn?.status === "failed") {
     label = "执行失败";
     tone = "error";
@@ -141,7 +155,7 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
       : restartPhase === "failed" ? "恢复原会话失败。"
       : recovery?.kind === "restart" ? "后台服务已重启，会话已中断"
       : recovery?.kind === "stopped" ? "已停止" : "会话已中断";
-    tone = "interrupted";
+    tone = recovery?.kind === "stopped" ? "idle" : "interrupted";
   } else if (followupAt && status === "waiting_input") {
     tone = "followup";
   } else if (outcome === "completed" || lastTurn?.status === "completed" || lastTurn?.status === "end_turn") {
@@ -157,7 +171,17 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
       {tone === "followup" && followupAt ? (
         <><ClockIcon className="followup-clock" aria-hidden="true" />{followupLabel(followupAt)}</>
       ) : label ? <><span className="todo-status-dot" aria-hidden="true" />{t(label)}</> : null}
-      {tone === "interrupted" && followupAt ? (
+      {connected && session && recovery?.kind === "scheduled" && tone === "attention" ? (
+        <button type="button" className="composer-cancel-retry" disabled={cancelling}
+          onClick={async () => {
+            setCancelling(true);
+            try {
+              await rpc("session.interrupt", { sessionId: session.id, expectedRetrySeq: recovery.seq });
+            } catch { /* rpc reports the error */ }
+            finally { setCancelling(false); }
+          }}>{t("取消自动续跑")}</button>
+      ) : null}
+      {(tone === "interrupted" || recovery?.kind === "stopped") && followupAt ? (
         <span className="chip blue chip-followup">
           <ClockIcon className="followup-clock" aria-hidden="true" />{t("下次跟进 · {0}", dateTime(followupAt))}
         </span>
@@ -167,6 +191,7 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
 }
 
 type ComposerCommand = { name: string; description: string; inputHint?: string };
+const noCommands: ComposerCommand[] = [];
 type ComposerModelChoice = { id: string; name: string; description?: string; provider?: string; codexFast?: boolean };
 
 type ComposerMetadata = {
@@ -365,7 +390,6 @@ const maxFiles = 12;
 const maxFileBytes = 8 * 1024 * 1024;
 const maxTotalBytes = 20 * 1024 * 1024;
 const commandPrefix = /^\s*\/([^/\s]*)$/;
-const inlineTrigger = /(?:^|\s)([@#$])((?!\s)[^@#$\n]*|)$/;
 const previewableImageTypes = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
 type FileSearchHit = { path: string; name: string; dir: string };
@@ -707,10 +731,6 @@ function SessionComposer(props: ConversationComposerProps) {
   const [codexCatalog, setCodexCatalog] = useState<ComposerCommand[]>();
   const [attachmentError, setAttachmentError] = useState("");
   const [cursor, setCursor] = useState(text.length);
-  type ComposerSkill = { name: string; description?: string };
-  const skillScope = JSON.stringify([sessionId, effectiveAgent?.id, effectiveAgent?.updatedAt, effectiveRuntime, allowedWorkspaceId, todoId, groupId]);
-  const [skillResponse, setSkillResponse] = useState<{ scope: string; skills: ComposerSkill[] }>();
-  const skillList = skillResponse?.scope === skillScope ? skillResponse.skills : [];
   const [fileMatches, setFileMatches] = useState<{ queryKey: string; hits: FileSearchHit[] }>();
   const [pullRequests, setPullRequests] = useState<Array<{ number: number; title: string; url: string }>>([]);
   const [activeNativeOption, setActiveNativeOption] = useState<string>();
@@ -731,6 +751,13 @@ function SessionComposer(props: ConversationComposerProps) {
   const composerShell = useRef<HTMLDivElement>(null);
   const composerBox = useRef<HTMLDivElement>(null);
   const textarea = useRef<ConversationPromptHandle>(null);
+  const skillSelection = useRef<{ text: string; cursor: number } | null>(null);
+  useLayoutEffect(() => {
+    const pending = skillSelection.current;
+    if (!pending) return;
+    skillSelection.current = null;
+    if (pending.text === text) textarea.current?.setSelectionRange(pending.cursor, pending.cursor);
+  }, [text, panel]);
   const promptElement = () => textarea.current?.getElement() ?? null;
   const modelTrigger = useRef<HTMLButtonElement>(null);
   const popoverAnchor = useRef<HTMLElement>(null);
@@ -749,7 +776,7 @@ function SessionComposer(props: ConversationComposerProps) {
     if (wasStopping.current && !stopping) stopClickGuardUntil.current = performance.now() + 500;
     wasStopping.current = stopping;
   }, [stopping]);
-  const trigger = inlineTrigger.exec(text.slice(0, cursor));
+  const trigger = inlineComposerTrigger(text.slice(0, cursor));
   const triggerPanel = trigger && (trigger[1] === "@" ? "mentions" : trigger[1] === "#" ? "prs" : "skills");
   const query = !filterFromInput ? filter
     : panel === "commands" ? commandPrefix.exec(text)?.[1] ?? "" : trigger?.[2] ?? "";
@@ -791,19 +818,14 @@ function SessionComposer(props: ConversationComposerProps) {
   const contextSessions = (bootstrap?.sessions ?? []).filter((candidate) =>
     candidate.id !== session?.id && candidate.status !== "archived");
 
-  useEffect(() => {
-    if (panel !== "skills" || !connected || !(session?.agentId ?? draftAgent?.id)) return;
-    let active = true;
-    void rpc<ComposerSkill[]>("runtime.conversationSkills", {
-      agentId: session?.agentId ?? draftAgent?.id,
-      sessionId: session?.id,
-      todoId, groupId,
-      workspaceId: allowedWorkspaceId,
-      temporaryWorkspace: !allowedWorkspaceId,
-      runtimeOverride: standalone && !sessionId ? effectiveRuntime : undefined,
-    }).then((skills) => { if (active) setSkillResponse({ scope: skillScope, skills }); }).catch(() => {});
-    return () => { active = false; };
-  }, [panel, connected, sessionId, session?.agentId, draftAgent?.id, todoId, groupId, allowedWorkspaceId, rpc, effectiveRuntime, skillScope, standalone]);
+  const skillCatalog = useConversationSkills({
+    session, agent: effectiveAgent, runtime: standalone ? effectiveRuntime : undefined,
+    todoId, groupId, workspaceId: allowedWorkspaceId,
+    enabled: connected && (panel === "skills" || text.includes("$")),
+  });
+  useLayoutEffect(() => {
+    if (panel === "skills" && filterFromInput && triggerPanel !== "skills") setPanel(null);
+  }, [panel, filterFromInput, triggerPanel]);
 
   useEffect(() => {
     if (panel !== "prs" || !allowedWorkspaceId || !connected) return;
@@ -869,7 +891,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }, [acp, connected, hasAcpCatalog, rpc, session?.id, session?.status]);
 
   const draftAcpCommands = !standalone || acp ? acpSetup.catalog?.commands : undefined;
-  const nativeCommands = metadata.commands ?? (codex ? codexCatalog : draftAcpCommands) ?? [];
+  const nativeCommands = metadata.commands ?? (codex ? codexCatalog : draftAcpCommands) ?? noCommands;
   const editingLocked = submitting || switchingTarget || codexSetup.saving || acpSetup.pending;
   const busy = editingLocked || sending;
   const canChooseModel = unifiedModels.length > 0;
@@ -992,10 +1014,14 @@ function SessionComposer(props: ConversationComposerProps) {
         icon: "attachment" as const,
       })),
   ];
-  const skillSeen = new Map(skillList.map((skill) => [skill.name, skill.description]));
-  for (const command of nativeCommands) {
-    if (command.name.startsWith("$")) skillSeen.set(command.name.slice(1), command.description);
-  }
+  const skillSeen = useMemo(() => {
+    const map = new Map(skillCatalog.skills.map((skill) => [skill.name, skill.description]));
+    for (const command of nativeCommands) {
+      if (command.name.startsWith("$")) map.set(command.name.slice(1), command.description);
+    }
+    return map;
+  }, [skillCatalog.skills, nativeCommands]);
+  const skillNames = useMemo(() => [...skillSeen.keys()], [skillSeen]);
   const nativeOptions = acpSetup.nativeOptions.filter(
     (option) => option.category !== "model" && option.category !== "thought_level" && option.choices.length > 0,
   );
@@ -1222,7 +1248,7 @@ function SessionComposer(props: ConversationComposerProps) {
       id: String(pr.number), title: `#${pr.number} ${pr.title}`, description: pr.url, icon: "review",
     })) },
     skills: { title: t("查找技能"), items: [...skillSeen].map(([name, description]) => ({
-      id: name, title: `$${name}`, description, icon: "command",
+      id: name, title: `$${name}`, description, icon: "skill",
     })) },
     nativeOptions: { title: t("运行时选项"), items: nativeOptions.filter((option) => option !== acpMode).map((option) => ({
       id: option.id, title: t(option.name), description: option.description, icon: "plan", submenu: true,
@@ -1243,6 +1269,16 @@ function SessionComposer(props: ConversationComposerProps) {
   const exactCommand = standalone && panel === "commands" && filterFromInput && needle
     ? options.findIndex((item) => (item.command ?? item.title).toLowerCase() === `/${needle}`) : -1;
   if (exactCommand > 0) options.unshift(...options.splice(exactCommand, 1));
+  if (panel === "skills" && needle) {
+    const rank = (item: ComposerPaletteItem) => {
+      const id = item.id.toLowerCase();
+      return id === needle ? 0 : id.startsWith(needle) ? 1 : id.includes(needle) ? 2 : 3;
+    };
+    options.sort((a, b) => rank(a) - rank(b));
+  }
+  if (panel === "skills" && connected && skillCatalog.failed && !options.length) {
+    options.push({ id: "skills:retry", title: t("重新加载技能"), description: t("技能列表加载失败"), icon: "status" });
+  }
   const optionIndex = Math.min(activeCommand, options.length - 1);
   const optionId = optionIndex >= 0 ? `${commandsId}-option-${optionIndex}` : undefined;
   const inputHint = submitBlock ?? (!panel ? metadata.commands?.find((command) =>
@@ -1270,7 +1306,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const showStop = session && displayBusy && (!hasDraft || stopping);
   const showResume = !displayBusy && !hasDraft && Boolean(session?.nativeSessionId?.trim()) &&
     !session?.pendingApproval && (session?.status === "interrupted" || session?.status === "failed");
-  const resumeLabel = t(resuming ? "正在恢复原会话…" : "继续原会话");
+  const resumeLabel = t(resuming ? "正在恢复原会话…" : recovery?.kind === "scheduled" ? "立即继续" : "继续原会话");
   const commandItem = rootItems.find((item) => item.command === typed ||
     (item.id.startsWith("provider:") && item.title === typed));
   const runCommand = commandItem && !(commandItem.disabled && (runtimeBusy || queue?.sendingId) &&
@@ -1868,6 +1904,10 @@ function SessionComposer(props: ConversationComposerProps) {
 
   function chooseItem(item: ComposerPaletteItem, from: PalettePanel = panel ?? "commands") {
     if (item.disabled) return;
+    if (from === "skills" && item.id === "skills:retry") {
+      skillCatalog.retry();
+      return;
+    }
     if (from === "context") {
       if (item.id === "mentions" || item.id === "prs" || item.id === "skills") {
         clearSlash();
@@ -1906,12 +1946,11 @@ function SessionComposer(props: ConversationComposerProps) {
           onText(before + after);
           requestAnimationFrame(() => textarea.current?.setSelectionRange(before.length, before.length));
         }
-      } else if (replaceTrigger) {
-        const inserted = before + `$${item.id} `;
-        onText(inserted + after);
-        requestAnimationFrame(() => textarea.current?.setSelectionRange(inserted.length, inserted.length));
       } else {
-        onText([text.trimEnd(), `$${item.id} `].filter(Boolean).join(" "));
+        const next = insertSkill(text, matched, cursor, item.id);
+        skillSelection.current = next;
+        onText(next.text);
+        setCursor(next.cursor);
       }
       closePanel();
       return;
@@ -2041,6 +2080,11 @@ function SessionComposer(props: ConversationComposerProps) {
         event.preventDefault();
         event.stopPropagation();
         goBack();
+        return;
+      }
+      if (event.key === "Tab" && unmodified && panel === "skills" && filterFromInput && options[optionIndex]) {
+        event.preventDefault();
+        chooseItem(options[optionIndex]);
         return;
       }
       if (event.key === "Tab") setPanel(null);
@@ -2306,7 +2350,10 @@ function SessionComposer(props: ConversationComposerProps) {
           emptyLabel={panel === "branches" && !branches ? t("正在读取分支…")
             : panel === "mentions" ? (mentionFilesLoading ? t("正在搜索文件…") : t("没有匹配的文件或对话"))
             : panel === "commands" ? t("没有匹配的操作")
-            : panel === "skills" ? t("没有匹配的技能")
+            : panel === "skills" ? !connected ? t("连接恢复后可查看技能")
+              : skillCatalog.loading ? t("正在加载技能…")
+              : !skillSeen.size ? t("此 Agent 暂无可用技能")
+              : t("没有匹配的技能")
             : panel === "prs" ? t("没有可引用的 Pull Request")
             : undefined}
           note={panel === "commands" && providerCommandsPending
@@ -2338,6 +2385,7 @@ function SessionComposer(props: ConversationComposerProps) {
       <ConversationPrompt
         ref={textarea}
         value={text}
+        skillNames={skillNames}
         disabled={!draftReady}
         editingDisabled={Boolean(panel) || editingLocked}
         previewOpen={previewOpen}
@@ -2358,7 +2406,7 @@ function SessionComposer(props: ConversationComposerProps) {
           setFilter("");
           setParentPanel(undefined);
           const slash = !inCode && commandPrefix.test(value);
-          const inline = inCode ? undefined : inlineTrigger.exec(value.slice(0, cursor))?.[1];
+          const inline = inCode ? undefined : inlineComposerTrigger(value.slice(0, cursor))?.[1];
           setFilterFromInput(true);
           setPanel(slash ? "commands" : inline === "@" ? "mentions" : inline === "#" && allowedWorkspaceId
             ? "prs" : inline === "$" ? "skills" : null);
@@ -2534,6 +2582,7 @@ function SessionComposer(props: ConversationComposerProps) {
               aria-busy={resuming || undefined} disabled={!canCompose} onClick={() => void resumeConversation()}>
               {resuming ? <LoaderCircleIcon className="size-4 animate-spin" aria-hidden="true" />
                 : <PlayIcon className="size-4 fill-current" aria-hidden="true" />}
+              <span>{t(resuming ? "恢复中" : recovery?.kind === "scheduled" ? "立即继续" : "继续")}</span>
             </button>
           ) : (
             <ComposerSendButton action={primarySendAction} alternate={alternateSendAction} labels={sendLabels} keys={sendKeys}

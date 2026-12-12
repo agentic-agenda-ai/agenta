@@ -159,13 +159,34 @@ export function WorkLogRow({
   );
 }
 
-const toolStatusLabels: Record<ToolEntry["status"], string> = {
+export const toolStatusLabels: Record<ToolEntry["status"], string> = {
   running: "运行中",
   completed: "已完成",
   failed: "失败",
   declined: "已拒绝",
   interrupted: "已打断",
 };
+
+export function WorkLogGroupState({
+  states, turnInterrupted, showRunning,
+}: {
+  states: ReadonlySet<ToolEntry["status"]>;
+  turnInterrupted?: boolean;
+  showRunning?: boolean;
+}) {
+  if (turnInterrupted) return null;
+  const status = states.has("failed") ? "failed"
+    : states.has("declined") ? "declined"
+    : showRunning && states.has("running") ? "running"
+    : states.has("interrupted") ? "interrupted"
+    : undefined;
+  if (!status) return null;
+  return (
+    <span className="transcript-milestone-state" data-state={status}>
+      {t(status === "failed" ? "工具调用失败" : toolStatusLabels[status])}
+    </span>
+  );
+}
 
 function formatToolDuration(durationMs: number) {
   const roundedMs = durationMs < 1_000 ? Math.round(durationMs) : Math.round(durationMs / 10) * 10;
@@ -181,8 +202,8 @@ function formatToolDuration(durationMs: number) {
 
 export function WorkLogToolOutcome({ entry, liveStrip }: { entry: ToolEntry; liveStrip?: boolean }) {
   const status = liveStrip && entry.status === "completed" ? undefined : t(toolStatusLabels[entry.status]);
-  const exitCode = entry.exitCode !== undefined && (!liveStrip || entry.exitCode !== 0)
-    ? `exit ${entry.exitCode}` : undefined;
+  const exitCode = entry.exitCode !== undefined && entry.exitCode !== 0
+    ? t("退出码 {0}", entry.exitCode) : undefined;
   const duration = entry.durationMs === undefined ? undefined : formatToolDuration(entry.durationMs);
   const label = [status, exitCode, duration].filter(Boolean).join(" · ");
   return label ? <span className="transcript-milestone-state tabular-nums" data-state={entry.status}>{label}</span> : null;

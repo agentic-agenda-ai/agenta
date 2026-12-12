@@ -2,6 +2,8 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use tokio::{fs, time::Duration};
 
+mod network;
+
 const CODEX: &str = r#"#!/bin/sh
 fixture_dir=${0%/*}
 while IFS= read -r frame; do
@@ -22,7 +24,26 @@ while IFS= read -r frame; do
             if [ ! -f "$fixture_dir/allow-thread-start" ]; then exit 1; fi
             printf '{"id":%s,"result":{"thread":{"id":"original-thread","status":{"type":"idle"}}}}\n' "$id"
             ;;
+        *'"method":"turn/start"'*'"text":"network fault fixture"'*)
+            printf \
+                '%s\n' \
+                '{"method":"turn/started","params":{"threadId":"original-thread","turn":{"id":"lost-turn","status":"inProgress"}}}'
+            printf \
+                '{"id":%s,"result":{"turn":{"id":"lost-turn","status":"inProgress"}}}\n' \
+                "$id"
+            printf \
+                '%s\n' \
+                '{"method":"turn/completed","params":{"threadId":"original-thread","turn":{"id":"lost-turn","status":"failed","error":{"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}}}}}'
+            ;;
         *'"method":"turn/start"'*)
+            if test \
+                -f "$fixture_dir/offline"
+            then
+                printf \
+                    '{"id":%s,"error":{"code":-32000,"message":"connection reset by peer"}}\n' \
+                    "$id"
+                continue
+            fi
             if [ -f "$fixture_dir/reject-turn" ]; then
                 printf '{"id":%s,"error":{"code":-32000,"message":"continuation refused"}}\n' "$id"
             else
@@ -550,6 +571,161 @@ async fn queue_resume_allows_stop_during_native_attach_then_retries_once() {
     assert!(frames.iter().all(|frame| frame["method"] != "thread/start"));
     consumer.abort();
     let _ = consumer.await;
+    cleanup(state).await;
+}
+
+async fn restarting_before_turn_projection() -> (
+    AppState,
+    String,
+    agenta_runtime::RuntimeEvent,
+    mpsc::UnboundedReceiver<agenta_runtime::RuntimeEvent>,
+) {
+    let (mut state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (session, _) = recover_unfinished_codex_turn(&state).await;
+    consumer.abort();
+    let _ = consumer.await;
+
+    // Control the restarted event pump so the stop can land between durable writes.
+    let (tx, mut events) = mpsc::unbounded_channel();
+    state.runtime_manager = RuntimeManager::new(tx, state.home.join("runtimes/codex"));
+    run_startup_recovery(&state).await;
+    let start = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut delivery = events.recv().await.unwrap();
+            if delivery.event.kind == SessionEventKind::TurnStarted {
+                break delivery;
+            }
+            crate::events::apply_delivery(&state, &mut delivery).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        state.runtime_manager.interruptible_turn(&session.id).await.as_ref(),
+        Some(&start.event.id)
+    );
+    (state, session.id, start, events)
+}
+
+#[tokio::test]
+async fn stopping_an_unpersisted_codex_start_retires_queued_events() {
+    let (state, id, mut start, _events) = restarting_before_turn_projection().await;
+    {
+        let _update = state.session_updates.lock().await;
+        interrupt_session_locked(&state, &id, Some(start.event.id.clone())).await.unwrap();
+    }
+    assert!(start.is_retired());
+    crate::events::apply_delivery(&state, &mut start).await.unwrap();
+    let saved = state.store.get_session(&id).await.unwrap().unwrap();
+    assert_eq!(saved.status, SessionStatus::Interrupted);
+    assert!(saved.turn_id.is_none());
+    let history = state.store.list_events(&id, None).await.unwrap();
+    assert!(history.iter().all(|event| event.id != start.event.id));
+    let stop = history.last().unwrap().data.as_ref().unwrap();
+    assert_eq!(stop["stopRequested"], true);
+    assert!(stop["turnId"].is_null());
+    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 0);
+    run_startup_recovery(&state).await;
+    assert!(!state.runtime_manager.is_running(&id).await);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn only_the_current_stop_blocks_restart_before_codex_acknowledges() {
+    for (status, scoped) in [
+        (SessionStatus::Starting, false),
+        (SessionStatus::Starting, true),
+        (SessionStatus::Running, true),
+    ] {
+        let (state, id, mut start, mut events) = restarting_before_turn_projection().await;
+        crate::events::apply_delivery(&state, &mut start).await.unwrap();
+        if status == SessionStatus::Running {
+            let mut running = events.recv().await.unwrap();
+            assert_eq!(running.event.status.as_deref(), Some("running"));
+            crate::events::apply_delivery(&state, &mut running).await.unwrap();
+        }
+        let saved = state.store.get_session(&id).await.unwrap().unwrap();
+        assert_eq!(saved.status, status);
+        assert_eq!(saved.turn_id.is_none(), status == SessionStatus::Starting);
+        let history = state.store.list_events(&id, None).await.unwrap();
+        let old = history.iter().find(|event| {
+            event.kind == SessionEventKind::TurnStarted
+                && event.data.as_ref().is_some_and(|data| data["turn"]["id"] == "interrupted-turn")
+        }).unwrap();
+        let queue = dispatch(&state, "session.queueResume", Some(json!({"sessionId": id})))
+            .await.unwrap();
+        assert_eq!(queue["paused"], false);
+        {
+            let _update = state.session_updates.lock().await;
+            interrupt_session_locked(&state, &id, Some(old.id.clone())).await.unwrap();
+            assert!(!conversation_queue::list(&state, &id).await.unwrap().paused);
+            assert_eq!(state.store.list_events(&id, None).await.unwrap().len(), history.len());
+            interrupt_session_locked(&state, &id, scoped.then(|| start.event.id.clone()))
+                .await.unwrap();
+        }
+        assert!(conversation_queue::list(&state, &id).await.unwrap().paused);
+        let history = state.store.list_events(&id, None).await.unwrap();
+        let stop = history.last().unwrap();
+        assert_eq!(stop.kind, SessionEventKind::Notice);
+        assert_eq!(stop.data.as_ref().unwrap()["stopRequested"], true);
+        assert_eq!(stop.data.as_ref().unwrap()["turnId"], "continued-turn");
+
+        // Observe the native interrupt without persisting its notification or any reply.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap().event;
+                if let Some(data) = event.data.filter(|data| data["interruptRequested"] == true) {
+                    assert_eq!(data["turnId"], "continued-turn");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the active turn should receive the interrupt");
+        state.runtime_manager.stop_for_history(&id).await.unwrap();
+        assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 1);
+        let recovered = state.store.get_session(&id).await.unwrap().unwrap();
+        let seq = service::restart_candidate_seq(&state.store, &recovered).await.unwrap().unwrap();
+        let restart = state.store.get_session_event(&id, seq).await.unwrap().unwrap();
+        assert_eq!(restart.data.unwrap()["turnId"], "continued-turn");
+        assert!(!service::restart_can_auto_continue(&state.store, &recovered, seq).await.unwrap());
+        run_startup_recovery(&state).await;
+        assert!(!state.runtime_manager.is_running(&id).await);
+        cleanup(state).await;
+    }
+}
+
+#[tokio::test]
+async fn expired_anchor_leaves_network_retry_for_explicit_cancellation() {
+    let (state, id, mut start, mut events) = restarting_before_turn_projection().await;
+    crate::events::apply_delivery(&state, &mut start).await.unwrap();
+    let mut running = events.recv().await.unwrap();
+    assert_eq!(running.event.status.as_deref(), Some("running"));
+    crate::events::apply_delivery(&state, &mut running).await.unwrap();
+    state.runtime_manager.stop_for_history(&id).await.unwrap();
+    let mut failure = SessionEvent::new(&id, 0, SessionEventKind::TurnCompleted)
+        .status("failed")
+        .data(json!({
+            "threadId": "original-thread",
+            "turn": {"id": "continued-turn", "status": "failed",
+                     "error": {"codexErrorInfo": "responseStreamDisconnected"}},
+        }));
+    {
+        let _update = state.session_updates.lock().await;
+        crate::events::record_locked(&state, &mut failure, true).await.unwrap();
+        interrupt_session_locked(&state, &id, Some(start.event.id)).await.unwrap();
+        let history = state.store.list_events(&id, Some(failure.seq)).await.unwrap();
+        let [scheduled] = history.as_slice() else { panic!("expected one pending retry") };
+        assert_eq!(scheduled.data.as_ref().unwrap()["networkRecovery"]["phase"], "scheduled");
+        interrupt_session_locked(&state, &id, None).await.unwrap();
+        let history = state.store.list_events(&id, Some(scheduled.seq)).await.unwrap();
+        let [cancelled] = history.as_slice() else { panic!("expected one cancellation") };
+        let data = cancelled.data.as_ref().unwrap();
+        assert_eq!(data["networkRecovery"]["phase"], "cancelled");
+        assert_eq!(data["networkRecovery"]["scheduledSeq"], scheduled.seq);
+        assert_eq!(data["stopRequested"], true);
+    }
     cleanup(state).await;
 }
 

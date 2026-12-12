@@ -20,6 +20,7 @@ use std::path::Path;
 
 mod background;
 pub(crate) mod codex_accounts;
+pub(crate) mod network_recovery;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -794,8 +795,19 @@ async fn dispatch_inner(
             to_value(params.reviewer)
         }
         "session.interrupt" => {
+            // A stale cancel button must never fall through to a live interrupt,
+            // even when the supplied sequence was malformed.
+            let expected = params.as_ref().and_then(|p| p.get("expectedRetrySeq"))
+                .map(|seq| seq.as_i64().ok_or_else(|| invalid_params("expectedRetrySeq")))
+                .transpose()?;
             let params: SessionIdParams = parse(params)?;
-            interrupt_session_locked(state, &params.session_id, None).await?;
+            if let Some(seq) = expected {
+                if let Some(mut session) = state.store.get_session(&params.session_id).await.map_err(internal)? {
+                    network_recovery::cancel_pending(state, &mut session, Some(seq), "user").await?;
+                }
+            } else {
+                interrupt_session_locked(state, &params.session_id, None).await?;
+            }
             Ok(json!({"ok": true}))
         }
         "session.resume" => {
@@ -1866,44 +1878,67 @@ pub(crate) async fn interrupt_session_locked(
     session_id: &str,
     expected_anchor: Option<String>,
 ) -> Result<(), RpcError> {
-    conversation_queue::pause(state, session_id).await?;
-    if expected_anchor.is_none() {
-        if let Some(mut session) = state.store.get_session(session_id).await.map_err(internal)? {
-            if session.status == SessionStatus::Starting
-                && state
-                    .runtime_manager
-                    .interruptible_turn(session_id)
-                    .await
-                    .is_none()
-            {
-                let _ = state.runtime_manager.stop(session_id).await;
-                crate::conversation_checkpoints::discard(session_id);
-                let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
-                event.text = Some("已取消启动当前回合。".to_string());
-                session.status = SessionStatus::Interrupted;
-                session.turn_id = None;
-                session.pending_approval = None;
-                state.store.save_session_with_event(&mut session, &mut event).await.map_err(internal)?;
-                state.broadcast(ServerEvent::SessionUpserted { session });
-                state.broadcast(ServerEvent::SessionEvent { event });
-                return Ok(());
+    let anchor = state.runtime_manager.interruptible_turn(session_id).await;
+    // An expired request must not pause the next turn's queue or cancel its retry.
+    if expected_anchor.is_some() && expected_anchor != anchor {
+        return Ok(());
+    }
+    if let Some(mut session) = state.store.get_session(session_id).await.map_err(internal)? {
+        let turn_id = match (session.status, session.runtime, anchor.as_deref()) {
+            // Codex anchors the turn at TurnStarted, before Running saves its native ID.
+            (SessionStatus::Starting, RuntimeKind::Codex, Some(id)) => {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT json_extract(data, '$.data.turn.id') FROM session_events
+                     WHERE session_id = ? AND id = ? AND json_extract(data, '$.kind') = 'turn_started'
+                       AND json_type(data, '$.data.turn.id') = 'text'",
+                )
+                .bind(session_id)
+                .bind(id)
+                .fetch_optional(state.store.pool())
+                .await
+                .map_err(internal)?
             }
-            if let Some(turn_id) = session.turn_id.as_deref().filter(|_| {
-                matches!(session.status, SessionStatus::Running | SessionStatus::WaitingApproval)
-            }) {
-                // Keep the stop intent if the daemon exits before the runtime acknowledges it.
-                let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
-                event.text = Some("已提交停止请求。".to_owned());
-                event.data = Some(json!({ "turnId": turn_id, "stopRequested": true }));
-                state.store.save_session_with_event(&mut session, &mut event).await.map_err(internal)?;
-                state.broadcast(ServerEvent::SessionEvent { event });
-                state.broadcast(ServerEvent::SessionUpserted { session });
-            }
+            (SessionStatus::Running | SessionStatus::WaitingApproval, ..) => session.turn_id.clone(),
+            _ => None,
+        };
+        if session.status == SessionStatus::Starting
+            && (anchor.is_none() || (session.runtime == RuntimeKind::Codex && turn_id.is_none()))
+        {
+            // An unpersisted start has no safe turn ID. Retire it so queued events
+            // cannot revive it after the cancellation has committed.
+            let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Notice)
+                .text("已取消启动当前回合。")
+                .data(json!({ "stopRequested": true }));
+            session.status = SessionStatus::Interrupted;
+            session.turn_id = None;
+            session.pending_approval = None;
+            state.store.save_session_with_event(&mut session, &mut event)
+                .await.map_err(internal)?;
+            state.runtime_manager.stop_for_history(session_id).await.map_err(internal)?;
+            crate::conversation_checkpoints::discard(session_id);
+            state.broadcast(ServerEvent::SessionUpserted { session });
+            state.broadcast(ServerEvent::SessionEvent { event });
+            return conversation_queue::pause_stopped(state, session_id).await.map_err(internal);
+        }
+        conversation_queue::pause(state, session_id).await?;
+        if expected_anchor.is_none()
+            && network_recovery::cancel_pending(state, &mut session, None, "user").await?
+        {
+            return Ok(());
+        }
+        if let Some(turn_id) = turn_id {
+            let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Notice)
+                .text("已提交停止请求。")
+                .data(json!({ "turnId": turn_id, "stopRequested": true }));
+            state.store.save_session_with_event(&mut session, &mut event)
+                .await.map_err(internal)?;
+            state.broadcast(ServerEvent::SessionEvent { event });
+            state.broadcast(ServerEvent::SessionUpserted { session });
         }
     }
     state
         .runtime_manager
-        .interrupt(session_id, expected_anchor)
+        .interrupt(session_id, anchor)
         .await
         .map_err(internal)
 }
@@ -1980,14 +2015,15 @@ async fn restore_admitted_session_locked(
         }
         restored.updated_at = Utc::now().max(starting_updated_at).max(latest.updated_at);
         if let Some((restart_seq, message)) = continuation_failure {
-            return record_restart_phase_locked(
+            record_restart_phase_locked(
                 state,
                 &mut restored,
                 restart_seq,
                 "continuationFailed",
                 Some(message),
             )
-            .await;
+            .await?;
+            return network_recovery::after_refusal(state, &mut restored, restart_seq, message).await;
         }
         state
             .store
@@ -2182,6 +2218,9 @@ async fn deliver_admitted_send_unlocked(
         if tokio::time::Instant::now() >= deadline {
             return Err(deadline_error());
         }
+        if let Some(seq) = restart_seq {
+            network_recovery::before_send(state, &admitted.session.id, seq).await?;
+        }
         send_admitted_turn(
             state,
             &admitted.session,
@@ -2362,12 +2401,13 @@ async fn resume_interrupted_session(state: &AppState, session_id: &str) -> Resul
         let _update = tokio::time::timeout_at(deadline, state.session_updates.lock())
             .await
             .map_err(|_| resume_deadline_error())?;
-        let session = state
+        let mut session = state
             .store
             .get_session(session_id)
             .await
             .map_err(internal)?
             .ok_or_else(|| not_found("会话不存在"))?;
+        network_recovery::cancel_pending(state, &mut session, None, "manualResume").await?;
         Box::pin(admit_resume_locked(state, session, None)).await?
     };
     Box::pin(deliver_admitted_send_unlocked(state, admitted, deadline)).await
@@ -2397,6 +2437,9 @@ async fn record_restart_phase_locked(
         recovery["error"] = json!(error);
     }
     event.data = Some(json!({ "restartRecovery": recovery }));
+    if matches!(phase, "continuing" | "continuationFailed") {
+        network_recovery::label_phase(state, &mut event, restart_seq, phase, error).await?;
+    }
     state
         .store
         .save_session_with_event(session, &mut event)
@@ -2434,6 +2477,9 @@ async fn restore_restarted_session(
         {
             return Ok(());
         }
+        if network_recovery::restore_unsent(state, &mut session, restart_seq).await? {
+            return Ok(());
+        }
         if service::restart_can_auto_continue(&state.store, &session, restart_seq)
             .await
             .map_err(internal)?
@@ -2442,6 +2488,15 @@ async fn restore_restarted_session(
             let admitted = Box::pin(admit_resume_locked(state, session, Some(restart_seq))).await?;
             drop(update);
             return Box::pin(deliver_admitted_send_unlocked(state, admitted, deadline)).await;
+        }
+        // A known Codex turn rejected by the continuation guard was stopped,
+        // needs input or exhausted its budget. Leave it for the user.
+        if session.runtime == RuntimeKind::Codex
+            && state.store.get_session_event(&session.id, restart_seq).await.map_err(internal)?
+                .and_then(|event| event.data)
+                .is_some_and(|data| data["turnId"].as_str().is_some_and(|id| !id.trim().is_empty()))
+        {
+            return Ok(());
         }
         conversation_queue::ensure_no_delivery(state, &session.id).await?;
         session.status = SessionStatus::Starting;
@@ -2502,6 +2557,9 @@ pub(crate) async fn auto_resume_restarted_sessions(state: AppState) {
 
     if std::env::var("AGENTA_DISABLE_AUTO_RESUME").ok().as_deref() == Some("1") {
         return;
+    }
+    if let Err(error) = network_recovery::rearm(&state).await {
+        tracing::warn!(error = %error.message, "failed to recover pending Codex retries");
     }
     let sessions = match service::auto_resumable_restart_sessions(&state.store).await {
         Ok(sessions) => sessions,
@@ -3456,6 +3514,7 @@ async fn handle_todo_delete(state: &AppState, params: Option<Value>) -> Result<V
         crate::conversation_checkpoints::discard(&session_id);
         let _ = conversation_queue::pause_stopped(state, &session_id).await;
         if let Ok(Some(mut session)) = state.store.get_session(&session_id).await {
+            network_recovery::cancel_pending(state, &mut session, None, "todoDeleted").await?;
             if cleanup_session_worktree(state, &session)
                 .await
                 .unwrap_or(false)

@@ -504,6 +504,7 @@ async fn starting_codex_turn_on(
                  json_extract(data, '$.kind') IN ('turn_started', 'turn_completed', 'user_message')
                  OR json_extract(data, '$.data.interruption') = 'daemonRestart'
                  OR json_extract(data, '$.data.restartRecovery.phase') IS NOT NULL
+                 OR json_extract(data, '$.data.networkRecovery.phase') IS NOT NULL
                ))
                AND json_extract(data, '$.kind') = 'turn_started'
                AND json_extract(data, '$.data.threadId') = ?2
@@ -546,6 +547,7 @@ async fn continuing_restart_turn_on(
                        AND json_extract(later.data, '$.data.turnId') IS NOT NULL)
                    OR json_extract(later.data, '$.data.interruption') = 'daemonRestart'
                    OR json_extract(later.data, '$.data.restartRecovery.phase') IS NOT NULL
+                   OR json_extract(later.data, '$.data.networkRecovery.phase') IS NOT NULL
                    OR json_extract(later.data, '$.data.reason') = 'manualResume'
                ))
          ORDER BY attempt.seq DESC LIMIT 1",
@@ -687,27 +689,9 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
 /// Only the latest restart marker can authorize an automatic native attach.
 pub async fn restart_candidate_seq(store: &Store, session: &Session) -> Result<Option<i64>> {
     if session.status != SessionStatus::Interrupted
-        || session.runtime == RuntimeKind::Fake
-        || session.pending_approval.is_some()
-        || !session
-            .native_session_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
+        || !allows_native_recovery(store, session).await?
     {
         return Ok(None);
-    }
-    if let Some(todo_id) = session.todo_id.as_deref() {
-        let Some(todo) = store.get_todo(todo_id).await? else {
-            return Ok(None);
-        };
-        if !todo.status.is_open()
-            || todo.status == TodoStatus::Blocked
-            || todo_dependency_block(store, &todo).await?.is_some()
-            || crate::actions::has_queued_question_reply_on(store.pool(), todo_id, Some(&session.id))
-                .await?
-        {
-            return Ok(None);
-        }
     }
     let seq = sqlx::query_scalar(
         "SELECT seq FROM session_events AS restart WHERE session_id = ?
@@ -721,6 +705,31 @@ pub async fn restart_candidate_seq(store: &Store, session: &Session) -> Result<O
     .fetch_optional(store.pool())
     .await?;
     Ok(seq)
+}
+
+pub async fn allows_native_recovery(store: &Store, session: &Session) -> Result<bool> {
+    if session.runtime == RuntimeKind::Fake
+        || !matches!(session.status, SessionStatus::Failed | SessionStatus::Interrupted)
+        || session.pending_approval.is_some()
+        || session.turn_id.is_some()
+        || session.native_session_id.as_deref().is_none_or(|id| id.trim().is_empty())
+    {
+        return Ok(false);
+    }
+    if let Some(todo_id) = session.todo_id.as_deref() {
+        let Some(todo) = store.get_todo(todo_id).await? else {
+            return Ok(false);
+        };
+        if !todo.status.is_open()
+            || todo.status == TodoStatus::Blocked
+            || todo_dependency_block(store, &todo).await?.is_some()
+            || crate::actions::has_queued_question_reply_on(store.pool(), todo_id, Some(&session.id))
+                .await?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Check whether the validated restart candidate can start a new native Codex turn.
@@ -794,10 +803,24 @@ async fn restart_turn_is_unblocked(
         return Ok(false);
     };
 
-    // Approval events may lack a turn ID. Scope them to the current turn before pairing resolutions.
-    let eligible = sqlx::query_scalar(
+    Ok(next_continuation_attempt(store, &session.id, turn_id, restart.seq).await?.is_some())
+}
+
+/// The caller supplies the sequence of the interruption itself. Keep the preceding
+/// evidence, including unresolved requests without turn IDs, scoped to that turn.
+pub async fn next_continuation_attempt(
+    store: &Store,
+    session_id: &str,
+    turn_id: &str,
+    before_seq: i64,
+) -> Result<Option<i64>> {
+    // Match each completion to the turn active when it arrived. A late completion
+    // from an older turn must not reset the budget, even on a later retry.
+    let attempts = sqlx::query_scalar::<_, i64>(
         "WITH events AS (
             SELECT seq, json_extract(data, '$.kind') AS kind,
+                   json_extract(data, '$.status') AS status,
+                   json_extract(data, '$.data.outcome') AS resolution_outcome,
                    COALESCE(json_extract(data, '$.data.turn.id'), json_extract(data, '$.data.turnId')) AS turn_id,
                    CAST(COALESCE(json_extract(data, '$.data.requestId'), json_extract(data, '$.data.approvalId'),
                                  json_extract(data, '$.data.id')) AS TEXT) AS request_id,
@@ -805,7 +828,8 @@ async fn restart_turn_is_unblocked(
                    json_extract(data, '$.data.stopRequested') AS stop_requested,
                    COALESCE(json_extract(data, '$.data.autoResume'), 0) AS auto_resume,
                    COALESCE(json_extract(data, '$.data.superseded'), 0) AS superseded,
-                   json_extract(data, '$.data.restartRecovery.phase') AS phase
+                   COALESCE(json_extract(data, '$.data.restartRecovery.phase'),
+                            json_extract(data, '$.data.networkRecovery.phase')) AS phase
             FROM session_events WHERE session_id = ?1 AND seq < ?2 AND (
                 kind IN ('turn_started', 'turn_completed', 'user_message', 'approval_requested',
                          'approval_resolved', 'question_requested', 'question_resolved')
@@ -816,8 +840,22 @@ async fn restart_turn_is_unblocked(
                 (SELECT MAX(seq) FROM events WHERE kind = 'turn_started' AND turn_id = ?3),
                 (SELECT MAX(seq) FROM events WHERE kind = 'turn_completed' AND turn_id <> ?3), 0
             )
+        ), turn_history AS (
+            SELECT seq, kind, turn_id, status, superseded,
+                   MAX(seq) FILTER (WHERE kind = 'turn_started') OVER (ORDER BY seq) AS start_seq
+            FROM events WHERE kind IN ('turn_started', 'turn_completed')
+        ), budget_resets AS (
+            SELECT seq FROM events WHERE kind = 'user_message' AND auto_resume = 0
+            UNION ALL
+            SELECT finished.seq FROM turn_history AS finished
+            LEFT JOIN events AS started ON started.seq = finished.start_seq
+            WHERE finished.kind = 'turn_completed' AND finished.superseded = 0
+              AND COALESCE(finished.status, '') <> 'failed'
+              AND (finished.turn_id IS NULL OR started.turn_id IS NULL OR finished.turn_id = started.turn_id)
         )
-        SELECT NOT EXISTS (SELECT 1 FROM pending_actions WHERE session_id = ?1 AND status = 'pending')
+        SELECT (SELECT COUNT(*) FROM events WHERE kind = 'notice' AND phase = 'continuing'
+                  AND seq > COALESCE((SELECT MAX(seq) FROM budget_resets), 0))
+        WHERE NOT EXISTS (SELECT 1 FROM pending_actions WHERE session_id = ?1 AND status = 'pending')
             AND NOT EXISTS (SELECT 1 FROM turn_events WHERE
                   (kind = 'turn_completed' AND (turn_id = ?3 OR turn_id IS NULL))
                   OR (kind = 'turn_started' AND turn_id <> ?3)
@@ -833,18 +871,15 @@ async fn restart_turn_is_unblocked(
                           AND ((request.kind = 'approval_requested' AND resolution.kind = 'approval_resolved'
                                    AND (resolution.request_id = request.request_id OR resolution.request_id IS NULL))
                                OR (request.kind = 'question_requested' AND resolution.kind = 'question_resolved'
-                                   AND resolution.request_id = request.request_id))))
-            AND (SELECT COUNT(*) FROM events WHERE kind = 'notice' AND phase = 'continuing'
-                  AND seq > COALESCE((SELECT MAX(seq) FROM events
-                      WHERE (kind = 'user_message' AND auto_resume = 0)
-                         OR (kind = 'turn_completed' AND superseded = 0)), 0)) < 3",
+                                   AND resolution.resolution_outcome = 'answered'
+                                   AND resolution.request_id = request.request_id))))",
     )
-    .bind(&session.id)
-    .bind(restart.seq)
+    .bind(session_id)
+    .bind(before_seq)
     .bind(turn_id)
-    .fetch_one(store.pool())
+    .fetch_optional(store.pool())
     .await?;
-    Ok(eligible)
+    Ok(attempts.filter(|count| *count < 3).map(|count| count + 1))
 }
 
 pub async fn auto_resumable_restart_sessions(store: &Store) -> Result<Vec<(Session, i64)>> {
@@ -2018,6 +2053,14 @@ mod tests {
         let cases = [
             ("secret", vec![(QuestionRequested, question.clone())], false),
             (
+                "cancelled-on-disconnect",
+                vec![
+                    (QuestionRequested, question.clone()),
+                    (QuestionResolved, json!({"requestId": "q", "outcome": "cancelled"})),
+                ],
+                false,
+            ),
+            (
                 "unrelated-answer",
                 vec![
                     (QuestionRequested, question.clone()),
@@ -2142,6 +2185,87 @@ mod tests {
             .save_session_with_event(session, &mut attempt)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_and_network_recovery_count_failed_continuations_together() {
+        use SessionEventKind::{Notice, TurnCompleted, TurnStarted, UserMessage};
+        let dir = temp_dir("network-continuation-limit");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let id = "stream";
+        save_running_codex(&store, id).await;
+        append_recovery_event(&store, id, UserMessage, json!({})).await;
+        for attempt in 1..=4 {
+            let turn = format!("stream-{attempt}");
+            append_recovery_event(&store, id, TurnStarted, json!({"turn": {"id": turn}})).await;
+            let mut failed = SessionEvent::new(id, 0, TurnCompleted).status("failed");
+            failed.data = Some(json!({"turn": {"id": turn, "status":"failed"}}));
+            store.append_event(&mut failed).await.unwrap();
+            assert_eq!(
+                next_continuation_attempt(&store, id, &turn, failed.seq).await.unwrap(),
+                (attempt <= 3).then_some(attempt)
+            );
+            if attempt <= 3 {
+                let field = if attempt == 2 { "restartRecovery" } else { "networkRecovery" };
+                append_recovery_event(&store, id, Notice, json!({(field): {"phase":"continuing"}})).await;
+            }
+        }
+        append_recovery_event(&store, id, UserMessage, json!({})).await;
+        append_recovery_event(&store, id, TurnStarted, json!({"turnId": "new-task"})).await;
+        assert_eq!(next_continuation_attempt(&store, id, "new-task", i64::MAX).await.unwrap(), Some(1));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn late_completions_do_not_reset_the_network_continuation_budget() {
+        use SessionEventKind::{Notice, TurnCompleted, TurnStarted};
+
+        let dir = temp_dir("network-late-completion");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let id = "stream";
+        save_running_codex(&store, id).await;
+        let completion = |turn: &str, status: &str| {
+            SessionEvent::new(id, 0, TurnCompleted)
+                .status(status)
+                .data(json!({"turn": {"id": turn, "status": status}}))
+        };
+        store
+            .append_event(&mut completion("active-turn", "failed"))
+            .await
+            .unwrap();
+
+        for (turn, late, expected) in [
+            ("retry-1", Some("active-turn"), Some(2)),
+            ("retry-2", None, Some(3)),
+            ("retry-3", Some("retry-1"), None),
+        ] {
+            append_recovery_event(
+                &store,
+                id,
+                Notice,
+                json!({"networkRecovery": {"phase": "continuing"}}),
+            )
+            .await;
+            append_recovery_event(&store, id, TurnStarted, json!({"turnId": turn})).await;
+            if let Some(older) = late {
+                store
+                    .append_event(&mut completion(older, "completed"))
+                    .await
+                    .unwrap();
+            }
+            let failed_seq = store
+                .append_event(&mut completion(turn, "failed"))
+                .await
+                .unwrap();
+            assert_eq!(
+                next_continuation_attempt(&store, id, turn, failed_seq)
+                    .await
+                    .unwrap(),
+                expected,
+                "{turn}"
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]

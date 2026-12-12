@@ -1,4 +1,4 @@
-import { createRef, useState } from "react";
+import { createRef, useImperativeHandle, useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import type { Editor } from "@tiptap/react";
@@ -8,6 +8,7 @@ import "../src/styles.css";
 
 const root = createRoot(document.getElementById("root")!);
 const prompt = createRef<ConversationPromptHandle>();
+const controls = createRef<{ setValue: (text: string) => void; setSkills: (names: readonly string[]) => void }>();
 let id = 0;
 let submitted: string[];
 let attachments: string[];
@@ -15,14 +16,17 @@ let menuKeys: string[];
 let cursor: number;
 let editorValue: string;
 
-type Options = { menu?: boolean; readOnly?: boolean; declineAttachment?: boolean };
+type Options = { menu?: boolean; readOnly?: boolean; declineAttachment?: boolean; skillNames?: readonly string[] };
 
-function Fixture({ initial, menu, readOnly, declineAttachment }: { initial: string } & Options) {
+function Fixture({ initial, menu, readOnly, declineAttachment, skillNames }: { initial: string } & Options) {
   const [value, setValue] = useState(initial);
+  const [skills, setSkills] = useState(skillNames);
+  useImperativeHandle(controls, () => ({ setValue, setSkills }), []);
   return (
     <ConversationPrompt
       ref={prompt}
       value={value}
+      skillNames={skills}
       readOnly={readOnly}
       editingDisabled={menu}
       onValueChange={(text, at) => { editorValue = text; cursor = at; setValue(text); }}
@@ -62,6 +66,9 @@ Object.assign(window, {
       editorValue = initial;
       flushSync(() => root.render(<Fixture key={++id} initial={initial} {...options} />));
     },
+    setSkills: (names: readonly string[]) => flushSync(() => controls.current!.setSkills(names)),
+    restore: (text: string) => flushSync(() => controls.current!.setValue(text)),
+    tokens: () => Array.from(editor().view.dom.querySelectorAll(".conversation-skill-token"), (node) => node.textContent),
     select: (start: number, end = start) => prompt.current!.setSelectionRange(start, end),
     selectText(text: string, start = 0, end = start) {
       let position: number | undefined;

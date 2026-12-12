@@ -27,7 +27,7 @@ const vite = await createServer({
 const [{
   buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, formatWorkSummary, groupTurnWork,
   messageTimeMarkers, sessionWorkProgress, summarizeActions, summarizeWorkEntries,
-}, { WorkLogToolOutput, WorkLogToolRow }] = await Promise.all([
+}, { WorkLogGroupState, WorkLogToolOutput, WorkLogToolRow }] = await Promise.all([
   vite.ssrLoadModule("/src/lib/timeline.ts"),
   vite.ssrLoadModule("/src/components/chat/WorkLog.tsx"),
 ]).finally(() => vite.close());
@@ -411,7 +411,7 @@ test("rollups keep successful work counts separate from unfinished calls and pro
   assert.equal(summary.files, 0);
   assert.equal(summary.commands, 1);
   assert.equal(summary.incompleteTools, 3);
-  assert.equal(formatWorkSummary(summary), "已运行 1 条命令 和 工具调用 3 次");
+  assert.equal(formatWorkSummary(summary), "已运行 1 条命令，工具调用 3 次");
   assert.equal(summarizeActions(rows).commands, 2);
   assert.equal(summarizeActions(rows).files, 0);
 });
@@ -424,7 +424,7 @@ test("the web search summary retains completed counts while a second search is r
   const summary = summarizeWorkEntries(rows);
   assert.equal(summary.webSearches, 1);
   assert.equal(summary.activeSearch?.title, "Current query");
-  assert.equal(formatWorkSummary(summary), "联网搜索 1 次 和 正在联网搜索…");
+  assert.equal(formatWorkSummary(summary), "联网搜索 1 次，正在联网搜索…");
 });
 
 test("work log exposes outcomes on static rows and offers native details for recorded tool input", () => {
@@ -436,11 +436,140 @@ test("work log exposes outcomes on static rows and offers native details for rec
     event(2, "tool_completed", { tool: "files/read", data: { arguments: { path: "src/file.ts" } } }),
     event(3, "tool_completed", { tool: "read", data: { locations: [{ path: "src/file.ts" }] } }),
   ], "inline");
-  assert.match(row(failure), /data-state="failed">失败 · exit 2 · 480\s*毫秒/);
+  assert.match(row(failure), /data-state="failed">失败 · 退出码 2 · 480\s*毫秒/);
   assert.doesNotMatch(row(failure), /<details|<summary|<button/);
   assert.match(row(input), /<details[^>]*><summary>/);
   assert.match(row(input), /data-state="completed">已完成</);
   assert.match(row(locations), /<details[^>]*><summary>/);
+});
+
+test("stopping a turn leaves the current outcome to the composer and preserves individual failures", () => {
+  const stopped = [
+    event(1, "turn_started", { data: { turn: { id: "first" } } }),
+    event(2, "tool_completed", { tool: "bash", status: "failed", text: "Check failed", data: { exitCode: 2 } }),
+    event(3, "assistant_message", { text: "Checking another path" }),
+    event(4, "tool_started", { tool: "read", data: { itemId: "pending" } }),
+    event(5, "notice", { text: "已提交停止请求。", data: { turnId: "first", stopRequested: true } }),
+    event(6, "notice", { text: "正在停止当前回合", data: { turnId: "first", interruptRequested: true } }),
+    event(7, "turn_completed", { status: "interrupted", data: { turn: { id: "first" } } }),
+    event(8, "status", { status: "interrupted" }),
+  ];
+  const project = (events, status) =>
+    groupTurnWork(compactInlineActivity(buildTimeline(events, "inline", status), events, status));
+  const state = (summary) => renderToStaticMarkup(createElement(WorkLogGroupState, summary));
+  const rows = project(stopped, "interrupted");
+  assert.deepEqual(rows.map(row => row.kind), ["turnWork"]);
+  assert.equal(state(rows[0].summary), "");
+  const [first, , last] = rows[0].entries;
+  for (const group of [first, last]) {
+    assert.equal(state({ ...summarizeActions(group.entries), turnInterrupted: group.turnInterrupted }), "");
+  }
+  assert.equal(first.entries[0].output, "Check failed");
+  assert.match(renderToStaticMarkup(createElement(WorkLogToolRow, {
+    entry: first.entries[0], label: "命令执行", renderChanges: () => null,
+  })), /失败 · 退出码 2/);
+  assert.equal(last.entries[0].status, "interrupted");
+  assert.equal(buildTimeline(stopped, "inline", "interrupted", false).at(-1).text, "已停止");
+  assert.ok(buildTimeline(stopped, "execution").some(row => row.seq === 5));
+
+  const resumed = project([
+    ...stopped,
+    event(9, "user_message", { text: "Continue" }),
+    event(10, "turn_started", { data: { turn: { id: "next" } } }),
+    event(11, "tool_completed", { tool: "bash", status: "failed", data: { exitCode: 1 } }),
+    event(12, "turn_completed", { status: "failed", data: { turn: { error: { message: "Permission denied" } } } }),
+    event(13, "status", { status: "failed" }),
+  ], "failed");
+  assert.deepEqual(resumed.map(row => row.kind), ["turnWork", "notice", "user", "actions", "error"]);
+  assert.equal(resumed[1].text, "已停止");
+  assert.equal(state(resumed[0].summary), "");
+  assert.match(state({ ...summarizeActions(resumed[3].entries), turnInterrupted: resumed[3].turnInterrupted }), /工具调用失败/);
+  assert.equal(resumed[4].text, "Permission denied");
+});
+
+test("only the current generic outcome is hidden and stop intent is scoped to its turn", () => {
+  const history = [
+    event(1, "turn_started", { data: { turn: { id: "first" } } }),
+    event(2, "notice", { data: { turnId: "stale", stopRequested: true } }),
+    event(3, "turn_completed", { status: "cancelled" }),
+    event(4, "status", { status: "interrupted" }),
+    event(5, "notice", { text: "已打断当前重试回合。" }),
+    event(6, "turn_started"),
+    event(7, "notice", { text: "已请求打断当前回合。" }),
+    event(8, "turn_completed", { status: "interrupted" }),
+    event(9, "notice", { text: "已打断当前回合。" }),
+    event(10, "status", { status: "waiting_input" }),
+  ];
+  const labels = (events, status) => buildTimeline(events, "inline", status).map(row => row.text);
+  assert.deepEqual(labels(history, "waiting_input"), ["已打断"]);
+  assert.deepEqual(labels(history, "archived"), ["已打断", "已停止"]);
+  const failed = [...history, event(11, "turn_started"), event(12, "turn_completed", { status: "failed" })];
+  assert.deepEqual(labels(failed, "failed"), ["已打断", "已停止"]);
+  assert.deepEqual(labels([...failed, event(13, "turn_started")], "running"), ["已打断", "已停止", "回合失败"]);
+});
+
+test("a scheduled network retry replaces only its own failure, including the trailing status echo", () => {
+  const scheduled = [
+    event(1, "turn_started", { data: { turn: { id: "lost" } } }),
+    event(2, "error", { text: "Workspace is read-only" }),
+    event(3, "tool_started", { tool: "bash", title: "Check" }),
+    event(4, "error", { text: "Stream closed", data: { turnId: "lost", modelConnectionLost: true, willRetry: false } }),
+    event(5, "turn_completed", { status: "failed", data: { turn: { id: "lost", error: { message: "Disconnected" } } } }),
+    event(6, "notice", { text: "模型连接中断，稍后自动续跑。", data: {
+      networkRecovery: { phase: "scheduled", turnId: "lost", sourceSeq: 5, attempt: 1, retryAt: "2026-12-01T08:00:05Z" },
+    } }),
+    event(7, "status", { status: "failed" }),
+  ];
+  const feedback = (events, status) => buildTimeline(events, "inline", status)
+    .filter(row => row.kind === "error" || row.kind === "notice").map(row => row.text);
+  assert.deepEqual(feedback(scheduled, "failed"), ["Workspace is read-only"]);
+  const [, group] = compactInlineActivity(buildTimeline(scheduled, "inline", "failed"), scheduled, "failed");
+  assert.equal(group.turnInterrupted, true);
+  assert.equal(group.entries[0].status, "interrupted");
+  const continuing = [...scheduled, event(8, "notice", { text: "正在自动续跑原会话…", data: {
+    networkRecovery: { phase: "continuing", turnId: "lost", scheduledSeq: 6 },
+  } })];
+  assert.deepEqual(feedback(continuing, "starting"), ["Workspace is read-only"]);
+  const resumed = [
+    ...continuing,
+    event(9, "notice", { text: "已自动继续原会话。", data: {
+      autoResume: true, reason: "networkDisconnect", networkRecovery: { phase: "resumed", turnId: "lost", scheduledSeq: 6 },
+    } }),
+    event(10, "turn_started", { data: { turn: { id: "new" } } }),
+    event(11, "turn_completed", { status: "failed", data: { turn: { id: "new", error: { message: "Quota exceeded" } } } }),
+  ];
+  assert.deepEqual(feedback(resumed, "failed"), ["Workspace is read-only", "已自动继续原会话。", "Quota exceeded"]);
+  const audit = buildTimeline(resumed, "execution");
+  for (const seq of [4, 5, 6, 7, 8, 9]) assert.ok(audit.some(row => row.seq === seq));
+
+  const cancelled = [...scheduled, event(8, "notice", { text: "已取消自动续跑。", data: {
+    turnId: "lost", stopRequested: true, networkRecovery: { phase: "cancelled", attempt: 1 },
+  } })];
+  assert.deepEqual(feedback(cancelled, "failed"), ["Workspace is read-only"]);
+  assert.deepEqual(feedback([...cancelled, event(9, "turn_started")], "running"), ["Workspace is read-only", "已取消自动续跑。"]);
+});
+
+test("a rescheduled attempt supersedes its own error but the final failure detail remains readable", () => {
+  const retry = (seq, phase, fields = {}) => event(seq, "notice", { data: {
+    networkRecovery: { phase, turnId: "original", ...fields },
+  } });
+  const history = [
+    event(1, "turn_started", { data: { turnId: "original" } }),
+    event(2, "status", { status: "failed", text: "Network is unreachable" }),
+    retry(3, "scheduled", { sourceSeq: 2 }),
+    retry(4, "continuing", { scheduledSeq: 3 }),
+    retry(5, "continuationFailed", { scheduledSeq: 3, error: "Timed out" }),
+    retry(6, "scheduled", { sourceSeq: 2, attempt: 2 }),
+  ];
+  assert.deepEqual(buildTimeline(history, "inline", "failed"), []);
+  const failed = buildTimeline([...history, retry(7, "continuing", { scheduledSeq: 6 }),
+    retry(8, "continuationFailed", { scheduledSeq: 6, error: "Timed out" })], "inline", "failed");
+  assert.deepEqual(failed.map(row => [row.kind, row.seq]), [["error", 8]]);
+  assert.match(failed[0].text, /Timed out/);
+  for (const stale of [retry(3, "scheduled", { turnId: "older" }), retry(3, "scheduled", { sourceSeq: 1 })]) {
+    assert.deepEqual(buildTimeline([...history.slice(0, 2), stale], "inline", "failed").map(row => row.text),
+      ["Network is unreachable"]);
+  }
 });
 
 test("long tool output keeps a bounded readable head or tail and connects the full-output control", () => {
@@ -894,7 +1023,7 @@ test("groupTurnWork collapses interleaved multi-step reasoning and tools into on
   assert.equal(grouped[1].latest.action?.title, "step-14");
   assert.equal(
     formatWorkSummary(grouped[1].summary),
-    "已读取 5 个文件，已运行 5 条命令，已执行 4 项其他操作 和 工具调用 1 次",
+    "已读取 5 个文件，已运行 5 条命令，工具调用 5 次",
   );
 
   // Streaming trailing reply stays outside turnWork; earlier intermediate commentary stays inside.
@@ -926,7 +1055,7 @@ test("groupTurnWork collapses interleaved multi-step reasoning and tools into on
   ]);
 });
 
-test("summarizeWorkEntries and formatWorkSummary match T3 Code rollup formatting", () => {
+test("work summaries use localized tool counts for calls without a more specific category", () => {
   const entries = [];
   for (let i = 0; i < 47; i++) {
     entries.push({ kind: "tool", name: i % 2 === 0 ? "read" : "files/read", title: `f-${i}`, output: "", status: "completed", seq: i + 1, at: "2026-12-01T08:00:00Z" });
@@ -939,10 +1068,10 @@ test("summarizeWorkEntries and formatWorkSummary match T3 Code rollup formatting
   assert.equal(summary.reads, 47);
   assert.equal(summary.commands, 16);
   assert.equal(summary.other, 1);
-  assert.equal(formatWorkSummary(summary), "已读取 47 个文件，已运行 16 条命令 和 已执行 1 项其他操作");
+  assert.equal(formatWorkSummary(summary), "已读取 47 个文件，已运行 16 条命令，工具调用 1 次");
   globalThis.__agentaTestLanguage = "en";
   try {
-    assert.equal(formatWorkSummary(summary, true), "Files read · 47, Commands run · 16, and Other actions · 1");
+    assert.equal(formatWorkSummary(summary, true), "Files read · 47, Commands run · 16, and Tool calls · 1");
   } finally {
     globalThis.__agentaTestLanguage = "zh-CN";
   }

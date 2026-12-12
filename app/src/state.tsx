@@ -215,11 +215,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const loadEvents = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, options?: RpcOptions) => {
       const pending = historyLoads.current.get(sessionId);
       if (pending) return pending;
       const afterSeq = historyThrough.current.get(sessionId) ?? 0;
-      const request = rpc<SessionEventsResult>("session.events", { sessionId, afterSeq }).then((result) => {
+      const request = rpc<SessionEventsResult>("session.events", { sessionId, afterSeq }, options).then((result) => {
         if (historyLoads.current.get(sessionId) !== request) return;
         const last = result.events.at(-1)?.seq ?? afterSeq;
         historyThrough.current.set(sessionId, Math.max(last, historyThrough.current.get(sessionId) ?? 0));
@@ -245,7 +245,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const resync = useCallback(async () => {
-    const snapshot = await receiveSnapshot(() => rpc<Bootstrap>("app.bootstrap", {}));
+    const snapshot = await receiveSnapshot(() => rpc<Bootstrap>("app.bootstrap", {}, { quiet: true }));
+    setError(null);
     const sessionIds = new Set(snapshot.sessions.map((session) => session.id));
     const histories = new Set([...historyThrough.current.keys(), ...historyLoads.current.keys()]);
     const removed = [...new Set([...Object.keys(eventsRef.current), ...histories])]
@@ -264,7 +265,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await Promise.all([...histories].filter((id) => sessionIds.has(id)).map(async (id) => {
       // The in-flight snapshot may predate the events that triggered this resync.
       await historyLoads.current.get(id)?.catch(() => {});
-      await loadEvents(id);
+      await loadEvents(id, { quiet: true });
     }));
   }, [receiveSnapshot, rpc, loadEvents]);
 
@@ -275,10 +276,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     if (connection !== "online" || !wasOffline.current) return;
     wasOffline.current = false;
-    void resync().catch(() => {
-      // rpc already surfaced the error; the next reconnect retries.
-    });
-  }, [connection, resync]);
+    let cancelled = false;
+    let timer: number | undefined;
+    // A websocket can open before the new daemon or tunnel can serve
+    // history. Retry only the read-side catch-up, never a user's send RPC.
+    const sync = async (attempt: number) => {
+      try {
+        await resync();
+      } catch (error) {
+        if (cancelled) return;
+        if (attempt < 3) {
+          timer = window.setTimeout(() => void sync(attempt + 1), 1000 * 2 ** attempt);
+        } else {
+          toast(error instanceof Error ? error.message : String(error), "error");
+        }
+      }
+    };
+    void sync(0);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [connection, resync, toast]);
 
   useEffect(() => {
     const client = new RpcClient();

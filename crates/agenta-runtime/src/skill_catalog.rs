@@ -74,13 +74,36 @@ pub fn for_conversation(
     source_codex: &Path,
     workspace: Option<&Path>,
 ) -> io::Result<Vec<InstalledSkill>> {
-    let mut roots = workspace.map_or_else(Vec::new, |root| vec![root.join(".agents/skills")]);
-    roots.extend(self::roots(Some(agent.runtime), source_codex));
-    let mut results = scan(&roots)?;
+    let paths = conversation_roots(
+        agent.runtime,
+        agent.skill_isolation,
+        source_codex,
+        workspace,
+    );
+    let mut results = scan(&paths)?;
     if agent.skill_isolation {
         results.retain(|skill| agent.skills.contains(&skill.name));
     }
     Ok(results)
+}
+
+fn conversation_roots(
+    runtime: RuntimeKind,
+    isolated: bool,
+    source_codex: &Path,
+    workspace: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = workspace.map_or_else(Vec::new, |root| vec![root.join(".agents/skills")]);
+    if runtime == RuntimeKind::Codex && !isolated {
+        // prepare_codex_home links skills from other runtimes only for explicit grants.
+        paths.push(source_codex.join("skills"));
+        if let Some(home) = dirs::home_dir() {
+            paths.push(home.join(".agents/skills"));
+        }
+    } else {
+        paths.extend(roots(Some(runtime), source_codex));
+    }
+    paths
 }
 
 fn scan(roots: &[PathBuf]) -> io::Result<Vec<InstalledSkill>> {
@@ -142,6 +165,21 @@ fn description(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_conversation_only_includes_other_runtimes_for_explicit_grants() {
+        let account = Path::new("/fixture/account");
+        let project = Path::new("/fixture/project");
+        let paths = conversation_roots(RuntimeKind::Codex, false, account, Some(project));
+        assert_eq!(paths[0], project.join(".agents/skills"));
+        assert_eq!(paths[1], account.join("skills"));
+        assert!(paths[2..]
+            .iter()
+            .all(|path| path.ends_with(".agents/skills")));
+
+        let granted = conversation_roots(RuntimeKind::Codex, true, account, None);
+        assert_eq!(granted, roots(Some(RuntimeKind::Codex), account));
+    }
 
     #[test]
     fn installed_catalog_deduplicates_roots_and_reads_frontmatter() -> io::Result<()> {

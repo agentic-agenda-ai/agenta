@@ -39,6 +39,8 @@ const environment = createEnvironment(undefined, () => {
 let mainWindow = null;
 let captureWindow = null;
 let agentad = null;
+let restartTimer;
+let restartAttempts = 0;
 let agentPort = DEFAULT_PORT;
 let agentHome = process.env.AGENTA_HOME || "";
 let quitting = false;
@@ -135,11 +137,12 @@ function health(port) {
   });
 }
 
-async function waitForHealth(port, timeoutMs = 25000) {
+async function waitForHealth(child, timeoutMs = 25000) {
   const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    const result = await health(port);
-    if (result?.ok) return result;
+  while (agentad === child && !quitting && Date.now() - started < timeoutMs) {
+    // The daemon may select a different port and publish it in AGENTAD_READY.
+    const result = agentPort ? await health(agentPort) : null;
+    if (result?.ok && agentad === child) return result;
     await new Promise((resolve) => setTimeout(resolve, 350));
   }
   return null;
@@ -157,13 +160,31 @@ function readAuthToken() {
   }
 }
 
-async function startAgentad() {
+function scheduleDaemonRestart() {
+  if (quitting || restartTimer || agentad) return;
+  const delay = [1000, 3000, 8000][restartAttempts++];
+  if (delay === undefined) {
+    dialog.showErrorBox(text("后台服务无法恢复"), text("已尝试重启 3 次。请重新打开 Agenta，草稿仍保存在本机。"));
+    return;
+  }
+  restartTimer = setTimeout(() => {
+    restartTimer = undefined;
+    if (quitting || agentad) return;
+    startAgentad(true).catch((error) => {
+      console.error("Could not restart agentad", error);
+      scheduleDaemonRestart();
+    });
+  }, delay);
+}
+
+async function startAgentad(recovering = false) {
   const home = resolveAgentHome();
   agentHome = home;
-  const existing = await health(DEFAULT_PORT);
+  const existing = DEFAULT_PORT ? await health(DEFAULT_PORT) : null;
+  if (quitting) return false;
   if (existing?.ok) {
     agentPort = DEFAULT_PORT;
-    return;
+    return true;
   }
 
   const binary = agentadPath();
@@ -172,11 +193,12 @@ async function startAgentad() {
       "找不到 agentad",
       "请先在项目根目录运行 `cargo build -p agentad`，或设置 AGENTA_AGENTAD_BIN 指向 agentad 二进制。",
     );
-    app.quit();
-    return;
+    if (!recovering) app.quit();
+    return false;
   }
 
   const shellEnv = await resolveShellEnv();
+  if (quitting) return false;
   if (shellEnv.PATH) {
     process.env.PATH = shellEnv.PATH;
   }
@@ -187,8 +209,12 @@ async function startAgentad() {
     RUST_LOG: process.env.RUST_LOG || "agentad=info,agenta_runtime=info",
   };
   let logTail = "";
-  agentad = spawn(binary, [], { env, stdio: ["ignore", "pipe", "pipe"] });
-  agentad.stdout.on("data", (chunk) => {
+  agentPort = DEFAULT_PORT;
+  const child = spawn(binary, [], { env, stdio: ["ignore", "pipe", "pipe"] });
+  agentad = child;
+  let healthySince;
+  child.stdout.on("data", (chunk) => {
+    if (agentad !== child) return;
     const text = chunk.toString();
     logTail = (logTail + text).slice(-4000);
     const match = text.match(/AGENTAD_READY\s+(\{.*\})/);
@@ -202,26 +228,40 @@ async function startAgentad() {
     }
     process.stdout.write(`[agentad] ${text}`);
   });
-  agentad.stderr.on("data", (chunk) => {
+  child.stderr.on("data", (chunk) => {
     const text = chunk.toString();
     logTail = (logTail + text).slice(-4000);
     process.stderr.write(`[agentad] ${text}`);
   });
-  agentad.on("exit", (code) => {
-    if (!quitting) {
-      console.error(`agentad exited with code ${code}`);
-    }
+  function disconnected(reason) {
+    if (agentad !== child) return;
     agentad = null;
-  });
+    if (quitting) return;
+    console.error("agentad disconnected", reason);
+    if (healthySince && Date.now() - healthySince >= 60000) restartAttempts = 0;
+    // Only supervise a daemon launched by this app. The Rust daemon owns
+    // turn recovery and rotates its token. The renderer keeps its drafts.
+    if (healthySince || recovering) scheduleDaemonRestart();
+  }
+  child.once("exit", (code, signal) => disconnected(signal || code));
+  child.once("error", disconnected);
 
-  const result = await waitForHealth(agentPort, 30000);
+  const result = await waitForHealth(child, 30000);
+  if (quitting) return false;
   if (!result) {
+    if (recovering) {
+      if (agentad === child) child.kill("SIGTERM");
+      return false;
+    }
     dialog.showErrorBox(
       "agentad 启动失败",
       `没有在 30 秒内连上 127.0.0.1:${agentPort}。\n\n${logTail}`,
     );
     app.quit();
+    return false;
   }
+  healthySince = Date.now();
+  return true;
 }
 
 function rendererUrl(query = "") {
@@ -950,7 +990,7 @@ app.whenReady().then(async () => {
   });
   loadCaptureShortcut();
   buildMenu();
-  await startAgentad();
+  if (!await startAgentad()) return;
   createMainWindow();
   createTray();
   app.on("activate", showMain);
@@ -960,17 +1000,18 @@ app.on("before-quit", (event) => {
   if (quitting || environment.remote || lastBadges.running === 0) return;
   const choice = dialog.showMessageBoxSync({
     type: "warning",
-    buttons: [text("取消"), text("仍然退出")],
+    buttons: [text("取消"), text("退出 Agenta")],
     defaultId: 0,
     cancelId: 0,
     message: text("还有 {0} 个会话在运行", lastBadges.running),
-    detail: text("退出 Agenta 会中断这些会话。关闭窗口则只会隐藏到托盘，后台服务会继续运行。"),
+    detail: text("只关闭窗口可以让任务在后台继续。退出后，下次启动会尝试续跑未完成的 Codex 回合。主动停止、等待审批或回答的回合不会自动执行。"),
   });
   if (choice === 0) event.preventDefault();
 });
 
 app.on("will-quit", () => {
   quitting = true;
+  clearTimeout(restartTimer);
   environment.close();
   globalShortcut.unregisterAll();
   if (tray) {

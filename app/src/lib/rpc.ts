@@ -104,8 +104,13 @@ export class RpcClient {
     const token = this.token ? `?token=${encodeURIComponent(this.token)}` : "";
     const socket = new WebSocket(`ws://127.0.0.1:${this.port}/ws${token}`);
     this.ws = socket;
+    const handshake = window.setTimeout(() => {
+      if (this.ws === socket && socket.readyState === WebSocket.CONNECTING) socket.close();
+    }, 15000);
 
     socket.onopen = () => {
+      window.clearTimeout(handshake);
+      if (this.ws !== socket || this.closed) return;
       this.setStatus("online");
       if (this.reconnectTimer) {
         window.clearTimeout(this.reconnectTimer);
@@ -121,6 +126,7 @@ export class RpcClient {
     };
 
     socket.onmessage = (message) => {
+      if (this.ws !== socket || this.closed) return;
       let parsed: unknown;
       try {
         parsed = JSON.parse(message.data as string);
@@ -153,7 +159,9 @@ export class RpcClient {
     };
 
     socket.onclose = () => {
-      if (this.ws === socket) this.ws = null;
+      window.clearTimeout(handshake);
+      if (this.ws !== socket) return;
+      this.ws = null;
       this.setStatus("offline");
       this.openPromise = null;
       this.openReject?.(new Error(t("与 Agenta 后台服务的连接已断开")));
@@ -200,6 +208,11 @@ export class RpcClient {
 
   private ensureOpen(): Promise<void> {
     if (this.ws?.readyState === WebSocket.OPEN) return Promise.resolve();
+    // A closing socket still owns its outstanding requests. Don't replace it
+    // with a new socket using the old token before onclose has rejected them.
+    if (this.closed || (this.ws && this.ws.readyState >= WebSocket.CLOSING)) {
+      return Promise.reject(new Error(t("与 Agenta 后台服务的连接已断开")));
+    }
     if (!this.openPromise) {
       this.openPromise = new Promise<void>((resolve, reject) => {
         this.openResolve = resolve;
@@ -212,7 +225,7 @@ export class RpcClient {
           this.openTimer = null;
         }, 15000);
       });
-      this.connect();
+      void this.reconnect();
     }
     return this.openPromise;
   }
@@ -269,6 +282,11 @@ export class RpcClient {
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.ws?.close();
+    for (const pending of this.pending.values()) {
+      window.clearTimeout(pending.timer);
+      pending.reject(new Error(t("与 Agenta 后台服务的连接已断开")));
+    }
+    this.pending.clear();
     this.ws = null;
   }
 }

@@ -26,6 +26,8 @@ import {
 import type { Session, SessionEvent } from "../protocol";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { conversationRecovery } from "../lib/conversationRecovery";
+import { skillMentionRanges } from "../lib/skillMentions";
+import { useConversationSkills } from "./useConversationSkills";
 import {
   captureConversationScroll, getConversationScrollPosition, restoreConversationScroll, saveConversationScrollPosition,
 } from "../lib/conversation-scroll";
@@ -74,7 +76,7 @@ import { useConversationWorkspace } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { SessionTranscriptAttachment } from "./SessionTranscriptAttachment";
 import { ProposedPlanCard } from "./chat/ProposedPlanCard";
-import { WorkLogToolOutcome, WorkLogToolRow, workToolIcon } from "./chat/WorkLog";
+import { WorkLogGroupState, WorkLogToolOutcome, WorkLogToolRow, toolStatusLabels, workToolIcon } from "./chat/WorkLog";
 import { Spinner } from "./t3-ui/spinner";
 import "./session-transcript.css";
 
@@ -106,13 +108,6 @@ type OpenFile = (path: string) => void;
 type ActivityEntry = Extract<TimelineEntry, { kind: "tool" | "file" | "plan" }>;
 
 const emptyEvents: SessionEvent[] = [];
-const toolStatusLabels = {
-  running: "运行中",
-  completed: "已完成",
-  failed: "失败",
-  declined: "已拒绝",
-  interrupted: "已打断",
-};
 const toolLabels = new Map([
   ["bash", "命令执行"],
   ["command", "命令执行"],
@@ -248,8 +243,8 @@ const ConversationLog = memo(function ConversationLog({
     [events],
   );
   const timeline = useMemo(
-    () => buildTimeline(transcriptEvents, view, sessionStatus),
-    [transcriptEvents, view, language, sessionStatus],
+    () => buildTimeline(transcriptEvents, view, sessionStatus, connection === "online"),
+    [transcriptEvents, view, language, sessionStatus, connection],
   );
   const rows = useMemo(
     () => (view === "inline" ? compactInlineActivity(timeline, transcriptEvents, sessionStatus) : timeline),
@@ -260,6 +255,15 @@ const ConversationLog = memo(function ConversationLog({
     [timeline, view],
   );
   const optimisticMessages = useOptimisticMessages(sessionId);
+  const { skills } = useConversationSkills({
+    session,
+    agent: bootstrap?.agents.find((agent) => agent.id === session?.agentId),
+    enabled: Boolean(session && session.status !== "archived") && (
+      timeline.some((entry) => entry.kind === "user" && entry.text.includes("$"))
+      || optimisticMessages.some((entry) => entry.text.includes("$"))
+    ),
+  });
+  const skillNames = useMemo(() => new Set(skills.map((skill) => skill.name)), [skills]);
   const unmatchedOptimistic = useMemo(() => {
     if (!optimisticMessages.length) return [];
     const matched = matchedOptimisticIds(optimisticMessages, events ?? emptyEvents);
@@ -282,7 +286,8 @@ const ConversationLog = memo(function ConversationLog({
     const waitingForAnswer =
       question && isBlockingQuestion(question) &&
       (progress.beforeSeq === undefined ? session.status === "running" : question.seq >= progress.beforeSeq);
-    if (waitingForAnswer || conversationRecovery(session, history)?.kind === "stopping") return;
+    const recovery = conversationRecovery(session, history)?.kind;
+    if (waitingForAnswer || recovery === "stopping" || recovery === "scheduled" || recovery === "continuing") return;
     return progress;
   }, [connection, effectivePendingSendAt, events, session, view, workProgressEnabled]);
   const displayRows: readonly DisplayEntry[] = useMemo(
@@ -413,6 +418,7 @@ const ConversationLog = memo(function ConversationLog({
         <MessageRow
           key={entry.seq}
           entry={entry}
+          skillNames={skillNames}
           streaming={entry.kind === "assistant" && entry.finalSeq === undefined && workActive}
           sessionId={sessionId}
           isTarget={entry.seq === anchorSeq}
@@ -426,7 +432,7 @@ const ConversationLog = memo(function ConversationLog({
         <TimelineRow key={entry.seq} entry={entry} view={view} onOpenFile={openFile} />
       );
     },
-    [anchorSeq, finding, language, onEditMessage, onForkMessage, onQuote, openFile, sessionId, view, visibleTimes, workActive],
+    [anchorSeq, finding, language, onEditMessage, onForkMessage, onQuote, openFile, sessionId, skillNames, view, visibleTimes, workActive],
   );
 
   const renderDisplayRow = useCallback(
@@ -457,7 +463,7 @@ const ConversationLog = memo(function ConversationLog({
   const renderedRows = [...renderedDisplayRows];
   const hasUnmatchedOptimistic = unmatchedOptimistic.length > 0;
   for (const pendingMessage of unmatchedOptimistic) {
-    renderedRows.push(<OptimisticMessageRow key={pendingMessage.id} entry={pendingMessage} />);
+    renderedRows.push(<OptimisticMessageRow key={pendingMessage.id} entry={pendingMessage} skillNames={skillNames} />);
   }
   if (work) {
     const beforeSeq = work.beforeSeq ?? Infinity;
@@ -513,8 +519,22 @@ const ConversationLog = memo(function ConversationLog({
   );
 });
 
+function UserMessageText({ text, names }: { text: string; names: ReadonlySet<string> }) {
+  const ranges = skillMentionRanges(text, names);
+  if (!ranges.length) return text;
+  const parts: ReactNode[] = [];
+  let offset = 0;
+  for (const { from, to } of ranges) {
+    parts.push(text.slice(offset, from),
+      <span key={from} className="conversation-skill-token">{text.slice(from, to)}</span>);
+    offset = to;
+  }
+  return <>{parts}{text.slice(offset)}</>;
+}
+
 const MessageRow = memo(function MessageRow({
   entry,
+  skillNames,
   sessionId,
   isTarget,
   showTime,
@@ -525,6 +545,7 @@ const MessageRow = memo(function MessageRow({
   onQuote,
 }: MessageActions & {
   entry: TimelineMessage;
+  skillNames: ReadonlySet<string>;
   sessionId: string;
   isTarget: boolean;
   showTime: boolean;
@@ -589,7 +610,7 @@ const MessageRow = memo(function MessageRow({
             </div>
           ) : entry.text ? (
             <div className="user-message" ref={body} data-thread-find-text="true">
-              {entry.text}
+              <UserMessageText text={entry.text} names={skillNames} />
             </div>
           ) : null}
           {entry.attachments.length ? (
@@ -667,14 +688,16 @@ const MessageRow = memo(function MessageRow({
   );
 });
 
-const OptimisticMessageRow = memo(function OptimisticMessageRow({ entry }: { entry: OptimisticMessage }) {
+const OptimisticMessageRow = memo(function OptimisticMessageRow({
+  entry, skillNames,
+}: { entry: OptimisticMessage; skillNames: ReadonlySet<string> }) {
   const failed = entry.status === "failed";
   return (
     <article
       className={`event user transcript-message user is-optimistic${failed ? " is-failed" : ""}`}
       aria-label={t(failed ? "发送失败" : "发送中…")}
     >
-      {entry.text ? <div className="user-message">{entry.text}</div> : null}
+      {entry.text ? <div className="user-message"><UserMessageText text={entry.text} names={skillNames} /></div> : null}
       {entry.attachments.length ? (
         <div className="transcript-attachments" role="group" aria-label={t("附件")}>
           {entry.attachments.map((attachment, index) => (
@@ -837,17 +860,6 @@ const TurnWorkRow = memo(function TurnWorkRow({
   const stepCount = entry.summary.totalTools + entry.summary.thoughts + entry.summary.approvals;
   const showRollup =
     !entry.live || stepCount >= 2 || entry.entries.length >= 2 || Boolean(entry.hasTrailingAssistant);
-  const hasFailed = entry.summary.states.has("failed");
-  const hasDeclined = entry.summary.states.has("declined");
-  const hasInterrupted = entry.summary.states.has("interrupted");
-  const rollupState =
-    !entry.live || hasFailed || hasDeclined ? (
-      <span className="transcript-group-states">
-        {hasFailed ? <ActivityStatus status="failed" /> : null}
-        {hasDeclined ? <ActivityStatus status="declined" /> : null}
-        {!entry.live && hasInterrupted ? <ActivityStatus status="interrupted" /> : null}
-      </span>
-    ) : null;
 
   const livePlan =
     entry.live && entry.latest.plan && (!entry.hasTrailingAssistant || !entry.latest.plan.inactive)
@@ -880,8 +892,8 @@ const TurnWorkRow = memo(function TurnWorkRow({
         >
           <summary>
             <span className="transcript-milestone-icon">{workToolIcon("rollup")}</span>
-            <span className="transcript-milestone-label">{summaryText || t("执行过程")}</span>
-            {rollupState}
+            <span className="transcript-milestone-label" title={summaryText}>{summaryText || t("执行过程")}</span>
+            {!expanded ? <WorkLogGroupState states={entry.summary.states} turnInterrupted={entry.summary.turnInterrupted} /> : null}
             <ChevronRightIcon className="transcript-milestone-chevron size-3.5" aria-hidden="true" />
           </summary>
           {expanded || searching ? (
@@ -1026,7 +1038,8 @@ function Milestone({
     return (
       <div className="transcript-milestone transcript-milestone-static" data-inline="" data-tone={tone}>
         {icon ? <span className="transcript-milestone-icon">{icon}</span> : null}
-        <span className="transcript-milestone-label" title={label}>
+        <span className="transcript-milestone-label" title={label}
+          style={tone === "error" ? { whiteSpace: "normal", overflowWrap: "anywhere" } : undefined}>
           {label}
         </span>
         {subject ? (
@@ -1128,11 +1141,7 @@ const ActionGroupRow = memo(function ActionGroupRow({ group, onOpenFile }: { gro
       view="inline"
       live={Boolean(states.has("running"))}
       state={
-        <span className="transcript-group-states">
-          {!searching && states.has("running") ? <ActivityStatus status="running" /> : null}
-          {states.has("failed") ? <ActivityStatus status="failed" /> : null}
-          {states.has("interrupted") ? <ActivityStatus status="interrupted" /> : null}
-        </span>
+        <WorkLogGroupState states={states} turnInterrupted={group.turnInterrupted} showRunning={!searching} />
       }
       renderBody={() =>
         group.entries.map((entry) =>
@@ -1266,17 +1275,10 @@ const ActivityRow = memo(function ActivityRow({
   }
 });
 
-function ActivityStatus({
-  status,
-  exitCode,
-}: {
-  status: keyof typeof toolStatusLabels;
-  exitCode?: number;
-}) {
+function ActivityStatus({ status }: { status: keyof typeof toolStatusLabels }) {
   return (
     <span className="transcript-milestone-state" data-state={status}>
       {t(toolStatusLabels[status])}
-      {status === "failed" && exitCode ? ` · exit ${exitCode}` : null}
     </span>
   );
 }

@@ -43,6 +43,9 @@ async function run() {
   };
   const snapshot = () => call("snapshot");
   const value = async () => (await snapshot()).value;
+  const tokens = () => call("tokens");
+  const skill = "maas-mixinfer-diagnosis";
+  const mention = "$" + skill;
   const key = (name, modifiers) => call("key", name, modifiers);
   const mod = process.platform === "darwin" ? { metaKey: true } : { ctrlKey: true };
   const undo = () => key("z", mod);
@@ -61,6 +64,152 @@ async function run() {
   };
 
   try {
+    await check("known skills stay editable as plain text after Chinese input and UTF-16 selection", async () => {
+      const prefix = "🔎请使用";
+      const text = prefix + mention + "排查，$unknown 和 $lint_skill";
+      await reset(text, { skillNames: [skill, "lint_skill"] });
+      assert.deepEqual(await tokens(), [mention, "$lint_skill"]);
+      assert.deepEqual((await snapshot()).blocks, [{ type: "paragraph", content: [{ type: "text", text }] }]);
+      await call("select", prefix.length + mention.length);
+      await call("type", "继续");
+      assert.equal(await value(), prefix + mention + "继续排查，$unknown 和 $lint_skill");
+      assert.equal((await snapshot()).cursor, prefix.length + mention.length + 2);
+      assert.deepEqual(await tokens(), [mention, "$lint_skill"]);
+      await call("select", prefix.length, prefix.length + mention.length);
+      assert.equal(await win.webContents.executeJavaScript("window.getSelection().toString()"), mention);
+    });
+
+    await check("skill decoration follows catalog changes and restored drafts without moving the caret or adding undo steps", async () => {
+      await reset(mention);
+      assert.deepEqual(await tokens(), []);
+      await call("select", 5);
+      await call("setSkills", [skill]);
+      assert.deepEqual(await tokens(), [mention]);
+      assert.equal((await snapshot()).parentOffset, 5);
+      await call("type", "x");
+      assert.deepEqual(await tokens(), []);
+      const changed = mention.slice(0, 5) + "x" + mention.slice(5);
+      assert.equal(await value(), changed);
+      await call("setSkills", []);
+      await undo();
+      assert.equal(await value(), mention);
+      assert.deepEqual(await tokens(), []);
+      await call("setSkills", [skill]);
+      await redo();
+      assert.equal(await value(), changed);
+      assert.deepEqual(await tokens(), []);
+      await undo();
+      assert.deepEqual(await tokens(), [mention]);
+      await call("restore", "一行\n第二行 " + mention + "。\n- " + mention);
+      assert.deepEqual(await tokens(), [mention, mention]);
+      assert.equal(await value(), mention, "restoring the draft should not emit an edit");
+    });
+
+    await check("skills in prose, quotes and lists skip inline code, fenced code and unknown names", async () => {
+      const code = "`";
+      const text = [
+        "看 " + code + mention + code + "，用 " + mention,
+        "> 请用 $lint_skill", "- **" + mention + "**", "~~~sh", mention, "~~~", "$unlisted",
+      ].join("\n");
+      await reset(text, { skillNames: [skill, "lint_skill"] });
+      assert.deepEqual(await tokens(), [mention, "$lint_skill", mention]);
+      assert.equal(await win.webContents.executeJavaScript(
+        'document.querySelectorAll(".ProseMirror code .conversation-skill-token").length'), 0);
+      await call("selectText", "，用 " + mention, 3, 3 + mention.length);
+      await key("e", mod);
+      assert.deepEqual(await tokens(), ["$lint_skill", mention]);
+      await undo();
+      assert.deepEqual(await tokens(), [mention, "$lint_skill", mention]);
+    });
+
+    await check("literal fences spanning plain pasted lines do not decorate code", async () => {
+      const text = ["~~~sh", mention, "~~~", "🔎" + mention, "~~~", "$lint_skill"].join("\n");
+      await reset("", { skillNames: [skill, "lint_skill"] });
+      await key("v", { ...mod, shiftKey: true });
+      await call("paste", text);
+      assert.equal(await value(), text);
+      assert.deepEqual(await tokens(), [mention]);
+      assert.equal(await win.webContents.executeJavaScript(
+        'document.querySelector(".conversation-skill-token").parentElement.textContent'), "🔎" + mention);
+    });
+
+    await check("IME commits refresh pending skill decorations without replacing the composing text", async () => {
+      await reset(mention, { skillNames: [skill] });
+      await call("composition", "compositionstart");
+      await call("setSkills", []);
+      assert.deepEqual(await tokens(), [mention]);
+      await call("type", "中文");
+      await key("Enter", { isComposing: true });
+      await call("composition", "compositionend");
+      assert.deepEqual(await tokens(), []);
+      const state = await snapshot();
+      assert.equal(state.value, mention + "中文");
+      assert.equal(state.parentOffset, state.value.length);
+      assert.deepEqual(state.submitted, []);
+      await call("setSkills", [skill]);
+      assert.deepEqual(await tokens(), [mention]);
+    });
+
+    await check("Chinese composition immediately after a skill ends outside the decorated range", async () => {
+      await reset(mention, { skillNames: [skill] });
+      const input = win.webContents.debugger;
+      input.attach("1.3");
+      try {
+        await input.sendCommand("Input.imeSetComposition", { text: "jixu", selectionStart: 4, selectionEnd: 4 });
+        await input.sendCommand("Input.insertText", { text: "继续" });
+      } finally {
+        input.detach();
+      }
+      assert.equal(await value(), mention + "继续");
+      // Chromium temporarily appends the composition inside the preceding inline span.
+      // Wait for ProseMirror to release its composition DOM and reconcile decorations.
+      let rendered = await tokens();
+      for (let frame = 0; frame < 10 && rendered[0] !== mention; frame++) rendered = await tokens();
+      assert.deepEqual(rendered, [mention]);
+      assert.equal((await snapshot()).parentOffset, mention.length + 2);
+      await call("type", "排查");
+      assert.equal(await value(), mention + "继续排查");
+      assert.deepEqual(await tokens(), [mention]);
+    });
+
+    await check("skill tokens use the same compact icon and theme colors in the editor and message", async () => {
+      await reset(mention, { skillNames: [skill] });
+      const samples = await win.webContents.executeJavaScript(`(() => {
+        const token = document.querySelector(".ProseMirror .conversation-skill-token");
+        const message = document.createElement("div");
+        message.className = "user-message";
+        message.style.width = "145px";
+        const copy = message.appendChild(token.cloneNode(true));
+        document.body.appendChild(message);
+        const root = document.documentElement;
+        const previous = root.getAttribute("data-color-scheme");
+        const style = (node) => {
+          const token = getComputedStyle(node);
+          const icon = getComputedStyle(node, "::before");
+          return { color: token.color, background: token.backgroundColor, display: token.display,
+            hasIcon: icon.maskImage !== "none" && parseFloat(icon.width) > 0 };
+        };
+        try {
+          return ["dark", "light"].map((scheme) => {
+            root.dataset.colorScheme = scheme;
+            return { prompt: style(token), message: style(copy), overflow: message.scrollWidth - message.clientWidth };
+          });
+        } finally {
+          message.remove();
+          if (previous === null) root.removeAttribute("data-color-scheme");
+          else root.dataset.colorScheme = previous;
+        }
+      })()`);
+      for (const { prompt, message, overflow } of samples) {
+        assert.deepEqual(prompt, message);
+        assert.equal(prompt.display, "inline");
+        assert.equal(prompt.hasIcon, true);
+        assert.notEqual(prompt.background, "rgba(0, 0, 0, 0)");
+        assert.ok(overflow <= 1, "long skill names wrap in narrow messages");
+      }
+      assert.notEqual(samples[0].prompt.color, samples[1].prompt.color);
+    });
+
     await check("Enter splits an ordered item and renumbers its following sibling", async () => {
       await reset("3. first\n4. beforeafter\n5. last");
       await call("selectText", "beforeafter", 6);

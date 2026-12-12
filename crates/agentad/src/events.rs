@@ -1,3 +1,4 @@
+use crate::rpc::network_recovery;
 use crate::state::AppState;
 use agenta_core::service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON};
 use agenta_protocol::{
@@ -39,6 +40,15 @@ pub(crate) async fn record_locked(
     event: &mut SessionEvent,
     current: bool,
 ) -> anyhow::Result<()> {
+    if event.kind == SessionEventKind::Notice {
+        if let Some(seq) = event.data.as_ref()
+            .filter(|data| data["autoResume"] == true && data["reason"] == "daemonRestart")
+            .and_then(|data| data["restartSeq"].as_i64())
+        {
+            network_recovery::label_phase(state, event, seq, "resumed", None)
+                .await.map_err(|error| anyhow::anyhow!(error.message))?;
+        }
+    }
     let session = state.store.get_session(&event.session_id).await?;
     if let Some(session) = session.as_ref().filter(|_| current) {
         let turn = event
@@ -55,7 +65,6 @@ pub(crate) async fn record_locked(
             crate::conversation_checkpoints::on_event(state, session, event).await;
         }
     }
-    state.store.append_event(event).await?;
     if let Some(mut session) = session {
         let previous_status = session.status;
         let completed_turn_id = event
@@ -73,6 +82,17 @@ pub(crate) async fn record_locked(
             .pending_approval
             .as_ref()
             .map(|approval| approval.title.clone());
+        // Terminal events clear the native turn ID. Only its active owner can
+        // schedule a continuation, never the following duplicate idle status.
+        let failed_turn = if current_turn && session.runtime == RuntimeKind::Codex
+            && previous_status == SessionStatus::Running && session.pending_approval.is_none()
+            && matches!(event.kind, SessionEventKind::TurnCompleted | SessionEventKind::Status)
+            && event.status.as_deref() == Some("failed")
+        {
+            session.turn_id.clone()
+        } else {
+            None
+        };
         match event.kind {
             SessionEventKind::Status => {
                 if let Some(native_id) = event
@@ -191,10 +211,25 @@ pub(crate) async fn record_locked(
             }
             _ => {}
         }
-        session.event_count += 1;
-        session.last_event_at = Some(event.created_at);
-        session.updated_at = Utc::now();
-        state.store.save_session(&session).await?;
+        let mut schedule = None;
+        if let Some(turn) = failed_turn {
+            match network_recovery::prepare_failure(state, &session, &turn, event).await {
+                Ok(notice) => schedule = notice,
+                Err(error) => tracing::warn!(error = %error.message, session_id = session.id, "could not schedule Codex recovery"),
+            }
+        }
+        // Commit the terminal event, snapshot and optional retry claim together.
+        // A process exit between writes must not lose the retry or repeat it.
+        let schedule = if let Some(notice) = schedule {
+            let mut pair = [event.clone(), notice];
+            state.store.save_session_with_events(&mut session, &mut pair).await?;
+            let [failure, scheduled] = pair;
+            *event = failure;
+            Some(scheduled)
+        } else {
+            state.store.save_session_with_event(&mut session, event).await?;
+            None
+        };
         if session.runtime == RuntimeKind::Antigravity {
             let data = event.data.as_ref();
             let auth_status = match event.kind {
@@ -259,6 +294,9 @@ pub(crate) async fn record_locked(
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
         });
+        if let Some(notice) = schedule {
+            network_recovery::publish_schedule(state, notice);
+        }
         state.broadcast(ServerEvent::SessionUpserted {
             session: session.clone(),
         });
@@ -270,6 +308,7 @@ pub(crate) async fn record_locked(
             }
         }
     } else {
+        state.store.append_event(event).await?;
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
         });

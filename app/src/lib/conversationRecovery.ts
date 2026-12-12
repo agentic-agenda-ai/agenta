@@ -6,8 +6,11 @@ type RecoveryData = {
   willRetry?: boolean;
   modelConnectionLost?: boolean;
   interruptRequested?: boolean;
+  stopRequested?: boolean;
   interruption?: string;
   restartRecovery?: { phase?: string };
+  networkRecovery?: { phase?: string; retryAt?: string; attempt?: number };
+  composer?: unknown;
 };
 
 export function latestRestartRecoveryPhase(events: readonly SessionEvent[] = []) {
@@ -26,6 +29,26 @@ export function conversationRecovery(
   events: readonly SessionEvent[] = [],
 ) {
   const interrupted = session.status === "interrupted";
+  if (session.status === "failed" || interrupted || session.status === "starting") {
+    // A terminal status echo can follow the recovery notice. Other events
+    // supersede the retry claim, including a manual send or a target switch.
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event.sessionId !== session.id) continue;
+      const data = event.data as RecoveryData | null;
+      if (event.kind === "status" && (event.status === "failed" || (!event.status && data?.composer))) continue;
+      const retry = event.kind === "notice" && data?.networkRecovery;
+      if (!retry) break;
+      if (retry.phase === "scheduled" && retry.retryAt && Number.isFinite(Date.parse(retry.retryAt))) {
+        return { kind: "scheduled", retryAt: retry.retryAt, seq: event.seq, attempt: retry.attempt, detail: undefined } as const;
+      }
+      if (retry.phase === "cancelled") return { kind: "cancelled", detail: undefined } as const;
+      if (retry.phase === "continuing" || retry.phase === "dispatching") {
+        return { kind: "continuing", detail: undefined } as const;
+      }
+      break;
+    }
+  }
   const active = session.status === "running" || session.status === "waiting_approval";
   if (!active && !interrupted) return;
 
@@ -64,7 +87,7 @@ export function conversationRecovery(
       if (event.kind === "turn_completed" &&
           (!data?.turn?.id || data.turn.id === turnId)) completed = true;
       if (data?.turnId === turnId) {
-        interruptRequested ??= data.interruptRequested;
+        interruptRequested ??= data.interruptRequested ?? data.stopRequested;
         if (event.kind === "error" && typeof data.willRetry === "boolean") retry ??= event;
       }
       if (!retry && (event.kind === "assistant_delta" || event.kind === "assistant_message" ||

@@ -52,6 +52,7 @@ import {
   type ComposerChangeKind,
 } from "../lib/markdown-editing";
 import { interfaceLanguage } from "../lib/preferences";
+import { finishSkillComposition, promptSkillTokens, updatePromptSkills } from "./conversation-prompt-skills";
 import { Markdown } from "./Markdown";
 import "./conversation-prompt.css";
 
@@ -81,6 +82,7 @@ export type ConversationPromptHandle = {
 export type ConversationPromptProps = {
   ref?: Ref<ConversationPromptHandle>;
   value: string;
+  skillNames?: readonly string[];
   disabled?: boolean;
   readOnly?: boolean;
   editingDisabled?: boolean;
@@ -289,6 +291,7 @@ function pasteComposerText(view: EditorView, text: string, literal: boolean, cli
 export function ConversationPrompt({
   ref,
   value,
+  skillNames,
   disabled,
   readOnly,
   editingDisabled,
@@ -453,6 +456,7 @@ export function ConversationPrompt({
         undoRedo: { newGroupDelay: COMPOSER_UNDO_GROUP_DELAY },
       }),
       StarItalic,
+      promptSkillTokens(() => composing.current),
       ComposerUndo,
       ComposerKeymap,
     ];
@@ -484,8 +488,9 @@ export function ConversationPrompt({
           callbacksRef.current.onCompositionStart?.();
           return false;
         },
-        compositionend: () => {
+        compositionend: (view) => {
           composing.current = false;
+          finishSkillComposition(view);
           callbacksRef.current.onCompositionEnd?.();
           return false;
         },
@@ -575,6 +580,10 @@ export function ConversationPrompt({
 
   editorRef.current = editor;
   if (lastEmittedRef.current === null) lastEmittedRef.current = value;
+
+  useLayoutEffect(() => {
+    if (editor) updatePromptSkills(editor.view, skillNames);
+  }, [editor, skillNames]);
 
   useLayoutEffect(() => {
     if (!editor) return;

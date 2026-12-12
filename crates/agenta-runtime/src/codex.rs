@@ -221,7 +221,7 @@ struct CodexClient {
     permission_requirements_read: Option<u64>,
     rate_limit_read: Option<u64>,
     rate_limits: BTreeMap<Option<String>, Value>,
-    skills: Option<BTreeMap<String, String>>,
+    skills: BTreeMap<String, String>,
 }
 
 impl CodexClient {
@@ -270,7 +270,7 @@ impl CodexClient {
             permission_requirements_read: None,
             rate_limit_read: None,
             rate_limits: BTreeMap::new(),
-            skills: None,
+            skills: BTreeMap::new(),
         }
     }
 
@@ -494,36 +494,54 @@ impl CodexClient {
         tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) {
-        if self.skills.is_some() || skill_mentions(text).next().is_none() {
+        let allowed = |name: &str| {
+            !ctx.agent.skill_isolation || ctx.agent.skills.iter().any(|grant| grant == name)
+        };
+        if !skill_mentions(text).any(|name| allowed(name) && !self.skills.contains_key(name)) {
             return;
         }
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             self.request(msg_rx, "skills/list", json!({"cwds": [&ctx.cwd]}), tx, ctx),
-        ).await;
-        if let Ok(Ok(result)) = result {
-            let skills = result.get("data").and_then(Value::as_array).into_iter().flatten()
-                .filter_map(|entry| entry.get("skills")?.as_array())
-                .flatten()
-                .filter_map(|skill| {
-                    let name = skill.get("name")?.as_str()?;
-                    let path = skill.get("path")?.as_str()?;
-                    (skill.get("enabled")?.as_bool()?
-                        && std::path::Path::new(path).is_absolute()
-                        && (!ctx.agent.skill_isolation || ctx.agent.skills.iter().any(|allowed| allowed == name)))
-                        .then(|| (name.to_owned(), path.to_owned()))
-                })
-                .collect();
-            self.skills = Some(skills);
+        )
+        .await;
+        let Ok(Ok(result)) = result else { return };
+        let Some(entries) = result["data"].as_array() else {
+            return;
+        };
+        let mut skills = BTreeMap::new();
+        for entry in entries {
+            match entry["cwd"].as_str() {
+                Some(cwd) if Path::new(cwd) != Path::new(&ctx.cwd) => continue,
+                None if entries.len() != 1 => continue,
+                _ => {}
+            }
+            let Some(list) = entry["skills"].as_array() else {
+                continue;
+            };
+            for skill in list {
+                let (Some(name), Some(path)) = (skill["name"].as_str(), skill["path"].as_str())
+                else {
+                    continue;
+                };
+                if skill["enabled"] == true && Path::new(path).is_absolute() && allowed(name) {
+                    // Preserve the server's first enabled match when scopes overlap.
+                    skills
+                        .entry(name.to_owned())
+                        .or_insert_with(|| path.to_owned());
+                }
+            }
         }
+        self.skills = skills;
     }
 
     fn add_skill_inputs(&self, text: &str, params: &mut Value) {
-        let Some(skills) = self.skills.as_ref() else { return; };
-        let Some(inputs) = params.get_mut("input").and_then(Value::as_array_mut) else { return; };
+        let Some(inputs) = params.get_mut("input").and_then(Value::as_array_mut) else {
+            return;
+        };
         let mut used = std::collections::BTreeSet::new();
         for name in skill_mentions(text) {
-            if let Some(path) = skills.get(name).filter(|_| used.insert(name)) {
+            if let Some(path) = self.skills.get(name).filter(|_| used.insert(name)) {
                 inputs.push(json!({"type": "skill", "name": name, "path": path}));
             }
         }
@@ -715,6 +733,7 @@ impl CodexClient {
             }
         }
         match method {
+            "skills/changed" => self.skills.clear(),
             "thread/started" => {
                 if let Some(thread) = params.get("thread").filter(|thread| {
                     self.thread_id.as_deref() == thread.get("id").and_then(Value::as_str)
@@ -966,6 +985,13 @@ impl CodexClient {
                         "willRetry": will_retry,
                         "modelConnectionLost": connection_lost,
                     }));
+                    // Preserve the decision, not the provider's diagnostic details.
+                    // Some versions omit the error on the final turn/completed.
+                    if !will_retry {
+                        if let Some(data) = event.data.as_mut() {
+                            data["retryableTransport"] = json!(retryable_transport_error(error));
+                        }
+                    }
                 }
                 emit(tx, event);
                 if self
@@ -1659,6 +1685,7 @@ impl CodexClient {
         approval_reviewer: ApprovalReviewer,
         ctx: &RuntimeContext,
     ) -> Result<u64> {
+        self.discover_mentioned_skills(text, msg_rx, tx, ctx).await;
         // Native slash commands inherit thread defaults and take no turn options.
         if let Some(options) = options.filter(|options| saved_permission_policy(options).is_some()) {
             if SlashCommand::parse(text, attachments)?.is_some() {
@@ -2028,6 +2055,62 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
     params
 }
 
+fn transient_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    !blocked_error(&message)
+        && [
+            "stream disconnected before completion",
+            "stream closed before response.completed",
+            "connection reset by peer",
+            "network is unreachable",
+            "temporary failure in name resolution",
+            "connection timed out",
+            "tcp connect error",
+        ]
+        .iter()
+        .any(|part| message.contains(part))
+}
+
+fn blocked_error(message: &str) -> bool {
+    [
+        "unauthorized",
+        "forbidden",
+        "authentication",
+        "rate limit",
+        "quota",
+        "usage limit",
+        "cancelled",
+        "canceled",
+        "401",
+        "403",
+        "429",
+    ]
+    .iter()
+    .any(|part| message.contains(part))
+}
+
+pub fn retryable_transport_error(error: &Value) -> bool {
+    let message = error["message"].as_str().unwrap_or("");
+    let detail = error["additionalDetails"].as_str().unwrap_or("");
+    if matches!(error["httpStatusCode"].as_i64(), Some(401 | 403 | 429))
+        || blocked_error(&message.to_ascii_lowercase()) || blocked_error(&detail.to_ascii_lowercase()) {
+        return false;
+    }
+    let info = &error["codexErrorInfo"];
+    if !info.is_null() {
+        return ["responseStreamDisconnected", "responseStreamConnectionFailed"]
+            .iter()
+            .any(|key| {
+                info.as_str() == Some(*key)
+                    || info.get(*key).is_some_and(|value| {
+                        value["httpStatusCode"].is_null()
+                            || matches!(value["httpStatusCode"].as_i64(), Some(408 | 502 | 503 | 504))
+                    })
+            });
+    }
+    transient_message(message) || transient_message(detail)
+}
+
 fn turn_event_data(mut params: Value) -> Value {
     // The manager records user text and attachment metadata separately.
     if let Some(items) = params
@@ -2040,12 +2123,81 @@ fn turn_event_data(mut params: Value) -> Value {
 }
 
 fn skill_mentions(text: &str) -> impl Iterator<Item = &str> {
-    text.split_whitespace().filter_map(|word| {
-        let name = word.strip_prefix('$')?;
-        let end = name.find(|character: char| !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-')))
-            .unwrap_or(name.len());
-        (end > 0).then(|| &name[..end])
-    })
+    let mut names = Vec::new();
+    if !text.contains('$') {
+        return names.into_iter();
+    }
+    let mut fence = None;
+    let mut inline_ticks = 0;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some((marker, width)) = fence {
+            let tail = trimmed.trim_start_matches(marker);
+            if trimmed.len() - tail.len() >= width && tail.trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker @ ('`' | '~')) = trimmed.chars().next() {
+            let tail = trimmed.trim_start_matches(marker);
+            let width = trimmed.len() - tail.len();
+            if width >= 3 && (marker == '~' || !tail.contains('`')) {
+                fence = Some((marker, width));
+                inline_ticks = 0;
+                continue;
+            }
+        }
+        if trimmed.is_empty() {
+            inline_ticks = 0;
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            continue;
+        }
+        for (index, token) in line.match_indices(['`', '$']) {
+            let before = &line[..index];
+            let after = &line[index + 1..];
+            if token == "`" {
+                if before.ends_with('`') || (inline_ticks == 0 && before.ends_with('\\')) {
+                    continue;
+                }
+                let width = 1 + after.len() - after.trim_start_matches('`').len();
+                if inline_ticks == 0 {
+                    inline_ticks = width;
+                } else if inline_ticks == width {
+                    inline_ticks = 0;
+                }
+            } else if inline_ticks == 0 {
+                if let Some(name) = skill_name(before, after) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names.into_iter()
+}
+
+fn skill_name<'a>(before: &str, after: &'a str) -> Option<&'a str> {
+    // ASCII identifiers stay whole. Chinese prose and punctuation can touch
+    // either end of a mention without a space.
+    let identifier = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    if before.ends_with(|c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '@' | '\\' | '/' | '=')
+    }) {
+        return None;
+    }
+    let (name, tail) = after.split_at(after.find(|c| !identifier(c)).unwrap_or(after.len()));
+    // Exclude amounts, shell variables, mail addresses and path fragments.
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name.bytes().any(|b| b.is_ascii_lowercase() || b == b'-')
+        || tail.starts_with(['$', '@', '/', '\\', '='])
+        || tail
+            .strip_prefix(['.', '+'])
+            .is_some_and(|s| s.starts_with(identifier))
+        || (name.eq_ignore_ascii_case("env") && tail.starts_with(':'))
+    {
+        return None;
+    }
+    Some(name)
 }
 
 async fn turn_input_params(
@@ -2564,7 +2716,6 @@ pub async fn run(
         tracing::info!(session_id = %session_id, "resumed Codex thread");
     }
     if let Some(prompt) = initial_message(&ctx) {
-        client.discover_mentioned_skills(&prompt, &mut msg_rx, &tx, &ctx).await;
         match client
             .send_prompt(
                 &mut msg_rx,
@@ -2621,7 +2772,6 @@ pub async fn run(
                             continue;
                         }
                         tx.begin_send();
-                        client.discover_mentioned_skills(&text, &mut msg_rx, &tx, &ctx).await;
                         match client
                             .send_prompt(&mut msg_rx, &tx, &text, &attachments, codex_options.as_ref(), approval_reviewer, &ctx)
                             .await
@@ -2894,6 +3044,154 @@ mod composer_tests {
         stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     ) -> Value {
         serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn skill_mentions_recognize_chinese_prose_and_punctuation() {
+        let text = "请用$maas-mixinfer-diagnosis排查，接着（$check_logs），再用「$check-2」！\n\
+                    $maas-mixinfer-diagnosis 帮忙看看。Use ($other), [$last]. $_find:检查";
+        assert_eq!(
+            skill_mentions(text).collect::<Vec<_>>(),
+            [
+                "maas-mixinfer-diagnosis",
+                "check_logs",
+                "check-2",
+                "maas-mixinfer-diagnosis",
+                "other",
+                "last",
+                "_find",
+            ]
+        );
+    }
+
+    #[test]
+    fn skill_mentions_ignore_code_money_emails_and_shell_syntax() {
+        let text = r#"先用$first，`code $inline` 还有 ``code ` $nested ` here``。
+  ````sh
+$example
+```
+$still-code
+  ````
+~~~text
+$fenced
+~~~
+$1 $23.45 $1,234 $100元 $HOME $API_KEY $PATH/bin ${name} $(command) $$var
+foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+tag@example.org
+\$escaped /tmp/$path $file.txt $dir/path key=$value $var=42 $env:HOME
+最后用$last。"#;
+        assert_eq!(skill_mentions(text).collect::<Vec<_>>(), ["first", "last"]);
+    }
+
+    #[tokio::test]
+    async fn skill_mentions_retry_missing_names_without_binding_unlisted_paths() {
+        let ctx = context(Path::new("/work/project"));
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, _events) = crate::lifecycle::test_channel();
+        let (messages, mut rx) = mpsc::unbounded_channel();
+        let text = "改用$maas-mixinfer-diagnosis，继续排查";
+        let skill = json!({
+            "name": "maas-mixinfer-diagnosis", "path": "/catalog/actual/SKILL.md", "enabled": true
+        });
+        let other = json!({"name": "other", "path": "/catalog/other/SKILL.md", "enabled": true});
+        for (id, listed) in [(1, other), (3, skill.clone())] {
+            messages
+                .send(json!({"id": id, "result": {"data": [{"cwd": ctx.cwd, "skills": [listed]}]}}))
+                .unwrap();
+            let request = client
+                .send_prompt(&mut rx, &tx, text, &[], None, ctx.approval_reviewer, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(read_wire(&mut wire).await["method"], "skills/list");
+            let start = read_wire(&mut wire).await;
+            assert_eq!(start["params"]["input"][0]["text"], text);
+            if id == 1 {
+                assert_eq!(start["params"]["input"].as_array().unwrap().len(), 1);
+                client
+                    .handle_message(json!({"id": request, "result": {}}), &tx, &ctx)
+                    .await
+                    .unwrap();
+            } else {
+                assert_eq!(
+                    start["params"]["input"][1],
+                    json!({"type": "skill", "name": skill["name"], "path": skill["path"]})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_mentions_bind_only_listed_enabled_grants_on_start_and_steer() {
+        let mut ctx = context(Path::new("/work/project"));
+        let name = "maas-mixinfer-diagnosis";
+        let path = "/runtime/custom/location/SKILL.md";
+        ctx.agent.skill_isolation = true;
+        ctx.agent.skills = [name, "follow-up", "disabled", "relative", "missing"]
+            .map(str::to_owned)
+            .into();
+        ctx.initial_prompt = Some(format!(
+            "请用${name}排查，再用（${name}）。$denied $disabled $relative $missing"
+        ));
+        let text = initial_message(&ctx).unwrap();
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, _events) = crate::lifecycle::test_channel();
+        let (messages, mut rx) = mpsc::unbounded_channel();
+        client
+            .discover_mentioned_skills("只提到$denied，`$follow-up`", &mut rx, &tx, &ctx)
+            .await;
+        assert_eq!(client.next_id, 1);
+        messages
+            .send(json!({"id": 1, "result": {"data": [
+                {"cwd": "/other", "skills": [
+                    {"name": name, "path": "/other/SKILL.md", "enabled": true}
+                ]},
+                {"cwd": ctx.cwd, "skills": [
+                    {"name": name, "path": path, "enabled": true},
+                    {"name": name, "path": "/fallback/SKILL.md", "enabled": true},
+                    {"name": "follow-up", "path": "/runtime/next/SKILL.md", "enabled": true},
+                    {"name": "denied", "path": "/ungranted/SKILL.md", "enabled": true},
+                    {"name": "disabled", "path": "/disabled/SKILL.md", "enabled": false},
+                    {"name": "relative", "path": "relative/SKILL.md", "enabled": true}
+                ]}
+            ]}}))
+            .unwrap();
+        client
+            .send_prompt(&mut rx, &tx, &text, &[], None, ctx.approval_reviewer, &ctx)
+            .await
+            .unwrap();
+        let list = read_wire(&mut wire).await;
+        assert_eq!(list["method"], "skills/list");
+        assert_eq!(list["params"]["cwds"], json!([ctx.cwd]));
+        let start = read_wire(&mut wire).await;
+        assert_eq!(start["method"], "turn/start");
+        assert_eq!(
+            start["params"]["input"],
+            json!([
+                {"type": "text", "text": text, "text_elements": []},
+                {"type": "skill", "name": name, "path": path}
+            ])
+        );
+
+        client.turn_id = Some("active".into());
+        let text = "改用$follow-up，`示例 $maas-mixinfer-diagnosis`，$denied";
+        client
+            .discover_mentioned_skills(text, &mut rx, &tx, &ctx)
+            .await;
+        client.send_steer("active", text, &[]).await.unwrap();
+        let steer = read_wire(&mut wire).await;
+        assert_eq!(steer["method"], "turn/steer");
+        assert_eq!(steer["params"]["expectedTurnId"], "active");
+        assert_eq!(
+            steer["params"]["input"],
+            json!([
+                {"type": "text", "text": text, "text_elements": []},
+                {"type": "skill", "name": "follow-up", "path": "/runtime/next/SKILL.md"}
+            ])
+        );
+        client
+            .handle_notification("skills/changed", json!({}), &tx, &ctx)
+            .await
+            .unwrap();
+        assert!(client.skills.is_empty());
     }
 
     fn question_request(id: Value, thread: &str, turn: &str, blocking: bool) -> Value {
@@ -3412,6 +3710,26 @@ mod composer_tests {
         assert_eq!(error.kind, SessionEventKind::Error);
         assert_eq!(error.text.as_deref(), Some(mismatch));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn final_stream_errors_keep_retry_eligibility_without_diagnostic_details() {
+        let ctx = context(&std::env::temp_dir());
+        for (code, retryable) in [(401, false), (403, false), (429, false), (503, true)] {
+            let (mut client, _, _child) = wire_client();
+            let (tx, mut events) = crate::lifecycle::test_channel();
+            client.handle_notification("error", json!({
+                "threadId": "thread", "turnId": "active", "willRetry": false,
+                "error": {
+                    "message": "stream disconnected before completion",
+                    "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": code}},
+                    "additionalDetails": "private diagnostics"
+                }
+            }), &tx, &ctx).await.unwrap();
+            let data = events.try_recv().unwrap().data.unwrap();
+            assert_eq!(data["retryableTransport"], retryable);
+            assert!(data.get("additionalDetails").is_none());
+        }
     }
 
     #[tokio::test]

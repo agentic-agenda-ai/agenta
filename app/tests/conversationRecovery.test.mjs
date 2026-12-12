@@ -58,3 +58,26 @@ test("the restart phase comes from the current attach attempt", () => {
   assert.equal(latestRestartRecoveryPhase([restart, restored, restart]), undefined);
   assert.equal(latestRestartRecoveryPhase([restart, restored, start]), undefined);
 });
+
+test("a persisted stop intent is distinct from a network interruption", () => {
+  const requested = event("notice", { turnId: "active", stopRequested: true });
+  assert.equal(conversationRecovery(interrupted, [start, requested, completion]).kind, "stopped");
+  const declined = event("error", { turnId: "active", interruptRequested: false });
+  assert.equal(conversationRecovery(interrupted, [start, requested, declined, completion]).kind, "interrupted");
+});
+
+test("only the current session's pending network continuation can be cancelled", () => {
+  const failed = { ...session, status: "failed", turnId: null };
+  const retryAt = "2026-12-12T01:02:03Z";
+  const scheduled = { ...event("notice", { networkRecovery: { phase: "scheduled", retryAt, attempt: 1 } }), seq: 8 };
+  const history = [start, completion, scheduled, event("status", { composer: { model: "alternate" } }),
+    { ...event("status"), status: "failed" }];
+  assert.deepEqual(conversationRecovery(failed, history), {
+    kind: "scheduled", retryAt, attempt: 1, seq: 8, detail: undefined,
+  });
+  assert.equal(conversationRecovery(failed, [{ ...scheduled, sessionId: "other" }]), undefined);
+  assert.equal(conversationRecovery(failed, [...history, event("user_message")]), undefined);
+  assert.equal(conversationRecovery(failed, [...history, event("notice", {
+    networkRecovery: { phase: "cancelled" },
+  })]).kind, "cancelled");
+});

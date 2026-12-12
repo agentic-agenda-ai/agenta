@@ -205,6 +205,21 @@
   color: var(--t3-contrast-muted-foreground);
 }
 
+.composer-palette__icon[data-icon="skill"] {
+  color: var(--text-accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.composer-palette__icon[data-icon="skill"] + .composer-palette__copy {
+  flex-direction: column;
+  gap: 2px;
+}
+
+.composer-palette__icon[data-icon="skill"] + .composer-palette__copy :is(.composer-palette__label, .composer-palette__description) {
+  flex: none;
+  max-inline-size: 100%;
+}
+
 .composer-palette__chevron {
   flex: none;
   color: var(--t3-contrast-icon-muted);

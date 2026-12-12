@@ -17,6 +17,17 @@
   display: none;
 }
 
+.composer-cancel-retry {
+  color: var(--text-accent);
+  font: inherit;
+  white-space: nowrap;
+  text-underline-offset: 3px;
+}
+
+.composer-cancel-retry:hover {
+  text-decoration: underline;
+}
+
 .composer-popover {
   position: fixed;
   inset: auto;
@@ -330,6 +341,15 @@ button.composer-setting-active:is(:hover, [aria-expanded="true"]):not(:disabled)
   background: var(--t3-message-action);
   color: var(--t3-message-action-foreground);
   box-shadow: 0 1px 2px rgb(0 0 0 / 14%);
+}
+
+.t3-chat-scope .composer-shell .todo-composer .composer-resume {
+  width: auto;
+  padding-inline: 10px 12px;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .t3-chat-scope .composer-shell .todo-composer :is(.send-button, .composer-resume):hover:not(:disabled) {

@@ -198,7 +198,10 @@ function installFixture() {
             },
           ],
         });
-        case "runtime.conversationSkills": return respond([{ name: "fixture-skill", description: "An installed skill" }]);
+        case "runtime.conversationSkills": return respond([
+          { name: "fixture-skill", description: "An installed skill" },
+          { name: "maas-mixinfer-diagnosis", description: "推理服务日志诊断" },
+        ]);
         case "session.getApprovalReviewer": return respond("user");
         case "session.configurePermissions": {
           const policy = params.mode === "full-access" ? "never" : params.mode === "ask-for-approval" ? "untrusted" : "on-request";
@@ -752,6 +755,19 @@ async function run() {
     assert.equal(await count("session.resume"), resumesBeforeClick + 2);
     assert.deepEqual(await lastCall("session.resume"), { sessionId: "project" });
     await release("session.resume");
+    const scheduledSeq = await page(() => {
+      window.fixture.update({ status: "failed" });
+      window.fixture.event("notice", {
+        networkRecovery: { phase: "scheduled", attempt: 1, retryAt: new Date(Date.now() + 15000).toISOString() },
+      });
+      return window.fixture.lastSequence;
+    });
+    await shows(".composer-cancel-retry", "取消自动续跑");
+    await click(".composer-cancel-retry");
+    await until((seq) => window.fixture.calls.some((call) =>
+      call.method === "session.interrupt" && call.params.expectedRetrySeq === seq), scheduledSeq);
+    await page(() => window.fixture.event("notice", { networkRecovery: { phase: "cancelled" } }));
+    await until(() => !document.querySelector(".composer-cancel-retry"));
     await page(() => window.fixture.update({ status: "waiting_input", nativeSessionId: null }));
     await onlyComposerAction('.send-button[data-action="message"]');
     assert.equal(await count("session.send"), sendsBeforeResume);
@@ -1241,11 +1257,25 @@ async function run() {
     await until(() => !document.querySelector(".composer-model-picker:popover-open"));
     await value(field, "");
     await until(() => document.activeElement?.matches('.todo-composer [data-composer-input="true"]'));
+    await page(() => { window.fixture.fail["runtime.conversationSkills"] = 1; });
     await fill(field, "Use $fix");
+    await shows(".composer-palette:popover-open", "重新加载技能");
+    await click(".composer-palette:popover-open [role=option]");
+    await value(field, "Use $fix");
     await shows(".composer-palette:popover-open", "$fixture-skill");
     assert.equal(await promptWidth(), true);
     await press("Enter");
     await value(field, "Use $fixture-skill ");
+    await shows(field + " .conversation-skill-token", "$fixture-skill");
+    await fill(field, "再试一下，优化 $maas");
+    await shows(".composer-palette:popover-open", "$maas-mixinfer-diagnosis");
+    await press("Enter");
+    await value(field, "再试一下，优化 $maas-mixinfer-diagnosis ");
+    await page(() => document.execCommand("insertText", false, "这个技能里面查日志的体验"));
+    await value(field, "再试一下，优化 $maas-mixinfer-diagnosis 这个技能里面查日志的体验");
+    await until(() => !document.querySelector(".composer-palette:popover-open"));
+    await shows(field + " .conversation-skill-token", "$maas-mixinfer-diagnosis");
+    await fill(field, "Use $fixture-skill ");
     log("COMPOSER-02");
 
     await page(() => {
@@ -1609,6 +1639,12 @@ async function run() {
 
     await click("nav button", "multi");
     await shows(".session-conversation[data-inline] .transcript-rows", "First project prompt");
+    const skillText = "请用 $maas-mixinfer-diagnosis 继续，并保留 $UNKNOWN";
+    await page((text) => window.fixture.event("user_message", {}, { text }), skillText);
+    await shows(".user-message .conversation-skill-token", "$maas-mixinfer-diagnosis");
+    assert.equal(await page(() => document.querySelector(".user-message .conversation-skill-token")
+      .closest(".user-message").textContent), skillText);
+    log("CONV-SKILL-TRANSCRIPT");
     const legacyHandoff = "This session was recorded with model `gpt-before` but is resuming with `gpt-after`. "
       + "Consider switching back to `gpt-before` as it may affect Codex performance.";
     const warning = legacyHandoff + " Check the runtime configuration.";

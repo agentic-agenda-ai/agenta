@@ -62,7 +62,7 @@ type ApprovalReceipt = TimelineSource & { kind: "approvalReceipt"; text: string;
 
 export type TimelineView = "conversation" | "inline" | "execution";
 type ActionEntry = ToolEntry | FileEntry | ApprovalReceipt;
-export type ActionGroup = TimelineSource & { kind: "actions"; entries: ActionEntry[] };
+export type ActionGroup = TimelineSource & { kind: "actions"; entries: ActionEntry[]; turnInterrupted?: boolean };
 type ReasoningEntry = TimelineSource & { kind: "reasoning"; text: string; status: "running" | "completed" };
 export type InlineEntry = TimelineEntry | ActionGroup | ReasoningEntry;
 type FinishedWork = TimelineSource & { kind: "finishedWork"; elapsed: string; entries: InlineEntry[] };
@@ -78,6 +78,7 @@ export type TurnWorkSummary = {
   thoughts: number;
   totalTools: number;
   incompleteTools: number;
+  turnInterrupted: boolean;
   states: Set<ToolEntry["status"]>;
   activeSearch?: ToolEntry;
   lastSearch?: ToolEntry;
@@ -159,9 +160,13 @@ function parseAttachments(value: unknown): TranscriptAttachment[] {
   });
 }
 
+function isInterrupted(status: string | null | undefined) {
+  return status === "interrupted" || status === "cancelled" || status === "canceled" || status === "stopped";
+}
+
 function isIdleStatus(status: string | null | undefined) {
   return status === "waiting_input" || status === "completed" || status === "failed" ||
-    status === "interrupted" || status === "archived";
+    isInterrupted(status) || status === "archived";
 }
 
 function closesWork(event: SessionEvent) {
@@ -179,6 +184,12 @@ function turnIdOf(event: SessionEvent) {
 function isForAnotherTurn(event: SessionEvent, activeTurnId: string | undefined) {
   const reportedId = turnIdOf(event);
   return Boolean(activeTurnId && reportedId && reportedId !== activeTurnId);
+}
+
+function retriesTurn(recovery: Record<string, unknown>, turnId?: string, endSeq?: number) {
+  if (recovery.phase !== "scheduled" && recovery.phase !== "continuing" && recovery.phase !== "resumed") return false;
+  if (turnId && recovery.turnId && recovery.turnId !== turnId) return false;
+  return endSeq === undefined || recovery.sourceSeq === undefined || recovery.sourceSeq === endSeq;
 }
 
 export function sessionWorkProgress(
@@ -304,6 +315,7 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
   let thoughts = 0;
   let totalTools = 0;
   let incompleteTools = 0;
+  let turnInterrupted = false;
   const readPaths = new Set<string>();
   const changedPaths = new Set<string>();
   const states = new Set<ToolEntry["status"]>();
@@ -350,6 +362,7 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
     if (entry.kind === "reasoning") {
       if (entry.text.trim()) thoughts++;
     } else if (entry.kind === "actions") {
+      if (entry.turnInterrupted) turnInterrupted = true;
       for (const inner of entry.entries) visitAction(inner);
     } else if (entry.kind === "tool" || entry.kind === "file" || entry.kind === "approvalReceipt") {
       visitAction(entry);
@@ -367,6 +380,7 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
     thoughts,
     totalTools,
     incompleteTools,
+    turnInterrupted,
     states,
     activeSearch,
     lastSearch,
@@ -381,9 +395,8 @@ export function formatWorkSummary(summary: TurnWorkSummary, english = false): st
   if (summary.webSearches) parts.push(t("联网搜索 {0} 次", summary.webSearches));
   if (summary.activeSearch) parts.push(t("正在联网搜索…"));
   if (summary.searches) parts.push(t("已搜索 {0} 次", summary.searches));
-  if (summary.other) parts.push(t("已执行 {0} 项其他操作", summary.other));
-  const otherCalls = summary.incompleteTools - (summary.activeSearch ? 1 : 0);
-  if (otherCalls) parts.push(t("工具调用 {0} 次", otherCalls));
+  const calls = summary.other + summary.incompleteTools - (summary.activeSearch ? 1 : 0);
+  if (calls) parts.push(t("工具调用 {0} 次", calls));
 
   if (!parts.length) {
     if (summary.approvals) return t("已批准 {0} 项操作", summary.approvals);
@@ -392,9 +405,9 @@ export function formatWorkSummary(summary: TurnWorkSummary, english = false): st
     return "";
   }
   if (parts.length === 1) return parts[0];
-  const sep = english ? ", " : "，";
-  const lastSep = english ? (parts.length > 2 ? ", and " : " and ") : " 和 ";
-  return `${parts.slice(0, -1).join(sep)}${lastSep}${parts.at(-1)}`;
+  if (!english) return parts.join("，");
+  const lastSep = parts.length > 2 ? ", and " : " and ";
+  return `${parts.slice(0, -1).join(", ")}${lastSep}${parts.at(-1)}`;
 }
 
 export function extractLatestWork(entries: readonly InlineEntry[]): TurnWorkLive {
@@ -527,6 +540,8 @@ export function compactInlineActivity(
   type SummarySlot = { row: ReasoningEntry; itemId: string };
   const rows: CompactEntry[] = [];
   let actions: ActionGroup | undefined;
+  const turnGroups: ActionGroup[] = [];
+  let turnEndSeq: number | undefined;
   let summary: SummarySlot | undefined;
   let thought: ReasoningEntry | undefined;
   let activeTurnId: string | undefined;
@@ -550,6 +565,12 @@ export function compactInlineActivity(
   }
 
   function finishTurn(end: SessionEvent) {
+    // A stopped turn may also contain failed tools. Keep their outcomes in the details.
+    turnEndSeq ??= end.seq;
+    const previous = end.kind === "notice" ? asRecord(end.data).previousTurnOutcome ?? "unknown" : undefined;
+    if (isInterrupted(end.status) || previous === "interrupted" || previous === "unknown") {
+      for (const group of turnGroups) group.turnInterrupted = true;
+    }
     const start = turnStart;
     turnStart = undefined;
     if (!start || end.kind !== "turn_completed" || (end.status !== "completed" && end.status !== "end_turn")) return;
@@ -588,7 +609,14 @@ export function compactInlineActivity(
       activeTurnId = turnIdOf(event);
       turnStart = { event, firstRow: rows.length };
     }
+    if (event.kind === "turn_started" || (event.kind === "user_message" && !turnStart)) {
+      turnEndSeq = undefined;
+      turnGroups.length = 0;
+    }
     if (event.kind === "turn_completed" && isForAnotherTurn(event, activeTurnId)) continue;
+    if (event.kind === "notice" && retriesTurn(asRecord(asRecord(event.data).networkRecovery), activeTurnId, turnEndSeq)) {
+      for (const group of turnGroups) group.turnInterrupted = true;
+    }
     const end = closesWork(event);
     const boundary = end || event.kind === "turn_started" || event.kind === "question_requested" || event.kind === "question_resolved";
     if (end) finishTurn(event);
@@ -664,6 +692,7 @@ export function compactInlineActivity(
         if (summary) summary.row.status = "completed";
         if (!actions) {
           actions = { kind: "actions", seq: row.seq, at: row.at, entries: [] };
+          turnGroups.push(actions);
           rows.push(actions);
         }
         actions.entries.push(row);
@@ -679,6 +708,9 @@ export function compactInlineActivity(
     finishSummary();
     finishThought();
   }
+  if (sessionStatus === "interrupted" && turnEndSeq === undefined) {
+    for (const group of turnGroups) group.turnInterrupted = true;
+  }
   return rows.filter((row) => row.kind !== "reasoning" || row.text.trim());
 }
 
@@ -686,7 +718,7 @@ function toolResult(
   event: SessionEvent, exitCode: unknown, result?: unknown, previous?: ToolEntry["status"],
 ): ToolEntry["status"] {
   if (event.status === "declined") return "declined";
-  if (["interrupted", "cancelled", "canceled", "stopped"].includes(event.status ?? "")) return "interrupted";
+  if (isInterrupted(event.status)) return "interrupted";
   const { isError, is_error } = asRecord(result);
   if (event.status === "failed" || (Number.isInteger(exitCode) && exitCode !== 0) || isError === true || is_error === true) {
     return "failed";
@@ -759,6 +791,7 @@ export function buildTimeline(
   events: readonly SessionEvent[],
   view: TimelineView,
   sessionStatus?: SessionStatus,
+  composerOnline = true,
 ): TimelineEntry[] {
   const inline = view === "inline";
   const entries: TimelineEntry[] = [];
@@ -769,6 +802,13 @@ export function buildTimeline(
   const reportedToolResults = new WeakSet<ToolEntry>();
   const pendingOutput = new Map<string, string>();
   const failureRows = new Map<string, FeedbackEntry>();
+  const retryCauses = new Set<FeedbackEntry>();
+  const superseded = new Set<TimelineEntry>();
+  let turnEndSeq: number | undefined;
+  let retrying = false;
+  let cancelledRetry: FeedbackEntry | undefined;
+  let interruption: FeedbackEntry | undefined;
+  let stopRequested = false;
   const approvals = new Map<string, ApprovalRequest>();
   let activePlan: PlanEntry | undefined;
   let activeTurnId: string | undefined;
@@ -789,19 +829,25 @@ export function buildTimeline(
     }
   }
 
-  function showInlineFailure(source: TimelineSource, message?: string | null) {
+  function showInlineFailure(source: TimelineSource, message?: string | null, retryCause = false) {
     const detail = message?.trim() ?? "";
-    if (failureRows.has(detail) || (!detail && failureRows.size)) return;
-    const fallback = failureRows.get("");
-    if (fallback) {
-      fallback.text = detail;
+    let entry = failureRows.get(detail) ?? failureRows.get("");
+    if (!entry) {
+      if (!detail && failureRows.size) return;
+      entry = { kind: "error", text: detail || t("回合失败"), ...source };
+      entries.push(entry);
+    } else if (detail && failureRows.has("")) {
+      entry.text = detail;
       failureRows.delete("");
-      failureRows.set(detail, fallback);
-      return;
     }
-    const entry: FeedbackEntry = { kind: "error", text: detail || t("回合失败"), ...source };
     failureRows.set(detail, entry);
-    entries.push(entry);
+    if (retryCause) retryCauses.add(entry);
+  }
+
+  function showInterruption(source: TimelineSource) {
+    if (interruption) return;
+    interruption = { kind: "notice", text: t(stopRequested ? "已停止" : "已打断"), turnInterrupted: true, ...source };
+    entries.push(interruption);
   }
 
   for (const event of events) {
@@ -855,7 +901,22 @@ export function buildTimeline(
       }
       continue;
     }
-    if (event.kind === "turn_started" || event.kind === "user_message") failureRows.clear();
+    if (event.kind === "turn_started" || event.kind === "user_message") {
+      failureRows.clear();
+      retryCauses.clear();
+      retrying = false;
+      turnEndSeq = undefined;
+      cancelledRetry = undefined;
+      interruption = undefined;
+      stopRequested = false;
+    }
+    if (inline && closesWork(event)) turnEndSeq ??= event.seq;
+    if (inline && !isForAnotherTurn(event, activeTurnId)) {
+      if (typeof data.interruptRequested === "boolean") stopRequested = data.interruptRequested;
+      else if (data.stopRequested === true || (event.kind === "notice" && event.text === "已请求打断当前回合。")) {
+        stopRequested = true;
+      }
+    }
     if (event.kind === "turn_started" || event.kind === "turn_completed") {
       assistantItems.clear();
       earlierAssistantText = "";
@@ -1087,8 +1148,10 @@ function parseQuestionAnswer(
         const status = event.status as keyof typeof sessionStatusLabel;
         if (view === "execution" && status && sessionStatusLabel[status]) {
           entries.push({ kind: "status", text: t(sessionStatusLabel[status]), ...source });
-        } else if (inline && status === "failed") {
-          showInlineFailure(source, event.text);
+        } else if (inline && status === "failed" && !retrying) {
+          showInlineFailure(source, event.text, true);
+        } else if (inline && isInterrupted(status)) {
+          showInterruption(source);
         }
         break;
       }
@@ -1098,15 +1161,15 @@ function parseQuestionAnswer(
       case "turn_completed":
         if (inline && event.status === "failed") {
           const { message } = asRecord(asRecord(data.turn).error);
-          showInlineFailure(source, typeof message === "string" ? message : event.text);
+          showInlineFailure(source, typeof message === "string" ? message : event.text, true);
         }
-        if (inline && (event.status === "interrupted" || event.status === "cancelled")) {
-          entries.push({ kind: "notice", text: t("已打断"), turnInterrupted: true, ...source });
+        if (inline && isInterrupted(event.status) && !data.superseded) {
+          showInterruption(source);
         }
         if (view === "execution") entries.push({
           kind: "status",
           text:
-            event.status === "interrupted"
+            isInterrupted(event.status)
               ? t("已打断")
               : event.status === "failed"
                 ? t("回合失败")
@@ -1116,7 +1179,9 @@ function parseQuestionAnswer(
         break;
       case "error":
         if (!inline) entries.push({ kind: "error", text: event.text ?? t("未知错误"), ...source });
-        else if (data.willRetry !== true) showInlineFailure(source, event.text);
+        else if (data.willRetry !== true) {
+          showInlineFailure(source, event.text, data.modelConnectionLost === true && !isForAnotherTurn(event, activeTurnId));
+        }
         break;
       case "notice": {
         const kickoff = data.kickoffPrompt === true ? true : undefined;
@@ -1130,10 +1195,35 @@ function parseQuestionAnswer(
             finishUnreportedTools();
             finishInlinePlan();
           }
-          const recovery = asRecord(data.restartRecovery);
+          const network = asRecord(data.networkRecovery);
+          if (retriesTurn(network, activeTurnId, turnEndSeq)) {
+            // Scheduling follows the failed turn, but can precede its duplicate failed status.
+            // Only the matching transport/turn errors are superseded, never unrelated diagnostics.
+            retrying = true;
+            for (const [detail, row] of failureRows) {
+              if (!retryCauses.has(row)) continue;
+              superseded.add(row);
+              failureRows.delete(detail);
+            }
+            retryCauses.clear();
+          }
+          if (network.phase === "scheduled" || network.phase === "continuing" || network.phase === "dispatching") break;
+          if (network.phase === "cancelled") {
+            cancelledRetry = { kind: "notice", text: t("已取消自动续跑。"), ...source };
+            entries.push(cancelledRetry);
+            break;
+          }
+          if (network.phase === "resumed") {
+            entries.push({ kind: "notice", text: t("已自动继续原会话。"), ...source });
+            break;
+          }
+          const recovery = network.phase === "continuationFailed" ? network : asRecord(data.restartRecovery);
           if (recovery.phase === "continuing") break;
-          if (recovery.phase === "continuationFailed" && typeof recovery.error === "string" && recovery.error.trim()) {
-            showInlineFailure(source, t("自动续跑失败（{0}）。可以手动继续。", t(recovery.error)));
+          if (recovery.phase === "continuationFailed") {
+            const detail = typeof recovery.error === "string" && recovery.error.trim()
+              ? t("自动续跑失败（{0}）。可以手动继续。", t(recovery.error))
+              : t(event.text?.trim() || "自动续跑失败，可以手动继续。");
+            showInlineFailure(source, detail, true);
             break;
           }
           if (recovery.phase === "failed" && typeof recovery.error === "string" && recovery.error.trim()) {
@@ -1141,6 +1231,10 @@ function parseQuestionAnswer(
             break;
           }
           const rawText = recovery.phase === "restored" ? "已自动接回原会话，等待你继续。" : event.text?.trim();
+          if (rawText === "已打断当前回合。" || rawText === "已打断当前重试回合。") {
+            showInterruption(source);
+            break;
+          }
           if (
             rawText &&
             !data.interruptRequested &&
@@ -1178,6 +1272,11 @@ function parseQuestionAnswer(
   return entries.filter((entry) => {
     if (entry.kind === "assistant") return entry.text.trim();
     if (entry.kind === "plan") return entry.steps.length;
+    if (superseded.has(entry)) return false;
+    // The composer owns the latest outcome. Preserve past turns and diagnostic details.
+    if (composerOnline && sessionStatus !== "archived" && entry === cancelledRetry) return false;
+    if (composerOnline && (sessionStatus === "interrupted" || sessionStatus === "waiting_input") && entry === interruption) return false;
+    if (composerOnline && (sessionStatus === "failed" || sessionStatus === "waiting_input") && entry === failureRows.get("")) return false;
     return true;
   });
 }
