@@ -1573,17 +1573,20 @@ async function run() {
     await shows(`${legacy} ${reviewDetails}`, "All green");
     await shows(`${legacy} ${reviewDetails}`, "Stored delivery notes");
     await click(`${legacy} ${reviewDetails} > summary`, reviewDisclosure);
-    await shows(".todo-overview-content", "第一行摘要\n第二行详情");
+    await shows(".todo-progress-section .todo-field-content", "第一行摘要\n第二行详情");
+    await shows(".todo-progress-section h3", "最近进展 · 100%");
+    await shows(".todo-progress-section button", "查看汇报会话");
     assert.deepEqual(
       await page(() => {
-        const summary = document.querySelector(".todo-reported-progress-summary");
+        const summary = document.querySelector(".todo-progress-section .todo-field-content");
         const card = document.querySelector("#todo-action-qa-action-e2e");
         return {
           whiteSpace: summary ? getComputedStyle(summary).whiteSpace : "",
+          repeatedInHeader: document.querySelector(".todo-detail-header").innerText.includes("第一行摘要"),
           hasBorder: card ? getComputedStyle(card).borderTopWidth !== "0px" : false,
         };
       }),
-      { whiteSpace: "nowrap", hasBorder: true },
+      { whiteSpace: "pre-wrap", repeatedInHeader: false, hasBorder: true },
     );
 
     await click("#todo-action-qa-action-e2e button", "去会话中回答");
@@ -1940,13 +1943,14 @@ async function run() {
       createdAt: "2026-12-04T12:03:00Z",
     } }));
     await tab("概览");
-    await shows(".todo-reported-progress-summary", "0/1 项分工已采纳");
+    await shows(".todo-detail-meta .todo-detail-team", "0/1 项分工已采纳");
+    assert.equal(await page(() => getComputedStyle(document.querySelector(".todo-detail-team")).whiteSpace), "nowrap");
     await shows("#todo-action-team-review", "还有 1 份分工未采纳");
     await disabled("#todo-action-team-review button", "验收完成");
     await pushSession({ ...idleMember, assignment: {
       ...idleMember.assignment, acceptedAt: "2026-12-04T12:05:00Z", note: "Verified after submission",
     } });
-    await shows(".todo-reported-progress-summary", "1/1 项分工已采纳");
+    await shows(".todo-detail-meta .todo-detail-team", "1/1 项分工已采纳");
     await click("#todo-action-team-review .todo-review-details > summary", reviewDisclosure);
     await shows("#todo-action-team-review .todo-contribution", "提交后采纳");
     await shows("#todo-action-team-review .todo-contribution", "Verified after submission");
