@@ -880,6 +880,10 @@ pub struct Todo {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub progress_report: Option<TodoProgressReport>,
+    // Session whose plan is reflected in the agenda. Other plans stay local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub plan_session_id: Option<Id>,
     pub plan: Vec<PlanStep>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -916,6 +920,7 @@ impl Todo {
             needs_me_reason: None,
             progress: 0,
             progress_report: None,
+            plan_session_id: None,
             plan: Vec::new(),
             created_at: timestamp,
             updated_at: timestamp,
@@ -1024,6 +1029,21 @@ pub enum SessionCheckoutMode {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct MemberAssignment {
+    pub source_session_id: Id,
+    pub source_agent_id: Id,
+    pub title: String,
+    pub prompt: String,
+    pub progress: Option<TodoProgressReport>,
+    pub accepted_at: Option<DateTime<Utc>>,
+    pub note: Option<String>,
+}
+
+/// The member session is the durable identity of an assignment. All sessions
+/// on a team share the same Todo, while keeping separate runtime state.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct Session {
     pub id: Id,
     pub todo_id: Option<Id>,
@@ -1075,6 +1095,9 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub codex_account_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub assignment: Option<Box<MemberAssignment>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1715,8 +1738,18 @@ pub struct ListTodoActionsParams {
 // Group lead delegation
 // ---------------------------------------------------------------------------
 
-/// A child Todo the group lead handed to a member, plus what the lead needs to
-/// judge it without reading the member's whole conversation.
+/// State of the newly appended instruction when delegation.steer returns.
+/// Sending does not imply that the member has received it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum DelegationSteerStatus {
+    Queued,
+    Sending,
+    Paused,
+}
+
+/// A member session on a shared Todo, or a legacy child Todo without assignment metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -1745,6 +1778,13 @@ pub struct Delegation {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub worktree_path: Option<String>,
+    // Only present on delegation.steer, never persisted with the Todo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub steer_status: Option<DelegationSteerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub assignment: Option<Box<MemberAssignment>>,
 }
 
 /// Where an outbound message is going. The destination decides which
@@ -1857,10 +1897,10 @@ pub struct DelegateParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct CheckDelegationsParams {
     pub session_id: Id,
-    /// One child Todo, or every child when omitted.
-    #[serde(default)]
+    /// Member session ID or legacy child Todo ID. Omit to list all assignments.
+    #[serde(default, alias = "todoId")]
     #[ts(optional = nullable)]
-    pub todo_id: Option<Id>,
+    pub assignment_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1868,7 +1908,8 @@ pub struct CheckDelegationsParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct SteerDelegationParams {
     pub session_id: Id,
-    pub todo_id: Id,
+    #[serde(alias = "todoId")]
+    pub assignment_id: Id,
     pub message: String,
 }
 
@@ -1877,8 +1918,9 @@ pub struct SteerDelegationParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct AcceptDelegationParams {
     pub session_id: Id,
-    pub todo_id: Id,
-    /// What the lead verified, kept as a memory on the parent Todo.
+    #[serde(alias = "todoId")]
+    pub assignment_id: Id,
+    // What the lead verified, kept as a memory on the shared Todo.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub note: Option<String>,

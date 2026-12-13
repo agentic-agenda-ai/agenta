@@ -170,6 +170,7 @@ pub async fn request_with_chief_review(
             session.todo_id.as_deref() == Some(todo_id),
             "会话与 Todo 不匹配"
         );
+        ensure!(session.assignment.is_none(), "成员分工须由组长统一申请验收");
         let snapshot = completion_snapshot(&todo, Some(session));
         let has_other_hold = todo.status == TodoStatus::NeedsMe
             && todo
@@ -282,19 +283,33 @@ pub async fn get(store: &Store, id: &str) -> Result<Option<PendingAction>> {
     get_on(&mut conn, id).await
 }
 
-/// Older daemons queued a model receipt after successfully completing a Todo.
-pub async fn is_successful_completion_callback<'e>(
+fn approval_id(key: &str) -> Option<&str> {
+    key.trim_start_matches("retry:").strip_prefix("approval:")
+}
+
+/// Shared by dispatch and manual retry. Older queues may contain both a success
+/// receipt and superseded requests for changes. Reopening the Todo should allow
+/// new feedback without reviving the old review. Row order breaks millisecond ties.
+pub async fn is_obsolete_completion_callback<'e>(
     executor: impl sqlx::SqliteExecutor<'e>,
     key: &str,
     todo_id: &str,
 ) -> Result<bool> {
-    let Some(id) = key.trim_start_matches("retry:").strip_prefix("approval:") else {
+    let Some(id) = approval_id(key) else {
         return Ok(false);
     };
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pending_actions
-         WHERE id=? AND todo_id=? AND status='approved'
-           AND json_extract(action,'$.kind')='todoComplete')",
+        "SELECT EXISTS(SELECT 1 FROM pending_actions a
+         WHERE a.id=?1 AND a.todo_id=?2 AND json_extract(a.action,'$.kind')='todoComplete'
+           AND (a.status='approved' OR (a.status='rejected' AND (
+             EXISTS(SELECT 1 FROM entities WHERE kind='todo' AND id=?2
+                    AND json_extract(data,'$.status') IN ('done','archived'))
+             OR EXISTS(SELECT 1 FROM pending_actions accepted
+                       WHERE accepted.todo_id=?2 AND accepted.status='approved'
+                         AND json_extract(accepted.action,'$.kind')='todoComplete'
+                         AND (COALESCE(accepted.resolved_at,accepted.created_at),accepted.rowid)
+                           > (COALESCE(a.resolved_at,a.created_at),a.rowid))
+           ))))",
     )
     .bind(id)
     .bind(todo_id)
@@ -723,6 +738,7 @@ pub(crate) async fn expire_for_todo_on(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<Vec<PendingAction>> {
+    cancel_completion_feedback_on(conn, todo_id, now).await?;
     let ids: Vec<String> = sqlx::query_scalar(
         "UPDATE pending_actions SET status='failed', result=?, resolved_at=?
          WHERE todo_id=? AND status='pending' RETURNING id",
@@ -737,6 +753,40 @@ pub(crate) async fn expire_for_todo_on(
         out.push(get_on(conn, &id).await?.context("待批准动作不存在")?);
     }
     Ok(out)
+}
+
+/// Revoking a lease here also fences a worker that already read the rejection
+/// but has yet to reserve dispatch. The caller holds the SQLite writer lock.
+async fn cancel_completion_feedback_on(
+    conn: &mut SqliteConnection,
+    todo_id: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT key FROM event_queue WHERE target=? AND kind='start'
+         AND state IN ('ready','leased') AND dispatched_at IS NULL",
+    )
+    .bind(format!("todo:{todo_id}"))
+    .fetch_all(&mut *conn)
+    .await?;
+    for key in keys {
+        let Some(id) = approval_id(&key) else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE event_queue SET state='cancelled', lease=NULL, lease_until=NULL,
+             wait_reason=NULL, finished_at=? WHERE key=?
+             AND EXISTS(SELECT 1 FROM pending_actions WHERE id=? AND todo_id=?
+                        AND status='rejected' AND json_extract(action,'$.kind')='todoComplete')",
+        )
+        .bind(now.timestamp_millis())
+        .bind(&key)
+        .bind(id)
+        .bind(todo_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn expire_for_session(

@@ -22,6 +22,33 @@
 
 .collaboration-tools { min-width: 0; margin-inline-start: auto; }
 
+.collaboration-tools:has(.collaboration-assignment-links) { flex: 1 1 100%; }
+
+.collaboration-assignment-links {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px;
+}
+
+.collaboration-assignment-links button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: min(100%, 24rem);
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.collaboration-assignment-links button:hover { background: var(--panel-2); }
+.collaboration-assignment-links button:focus-visible { outline: 2px solid var(--accent); }
+.collaboration-assignment-links svg { flex: none; width: 13px; height: 13px; color: var(--muted); }
+.collaboration-assignment-links .collaboration-status { flex: none; max-width: 45%; }
+
 .collaboration-workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -155,6 +182,7 @@
 }
 
 .collaboration-participant-identity :is(strong, .collaboration-meta),
+.collaboration-assignment-links button > span,
 .collaboration-participant-task,
 .collaboration-participant-work .collaboration-status {
   overflow: hidden;

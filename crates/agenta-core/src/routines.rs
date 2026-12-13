@@ -370,24 +370,34 @@ pub async fn cancel_followup(
     todo_id: &str,
 ) -> Result<Vec<String>> {
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM routines WHERE next_at IS NOT NULL")
-        .fetch_all(&mut *tx)
-        .await?;
+    let cancelled = cancel_followup_on(&mut tx, session_id, todo_id).await?;
+    tx.commit().await?;
+    Ok(cancelled)
+}
+
+pub(crate) async fn cancel_followup_on(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    todo_id: &str,
+) -> Result<Vec<String>> {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT data FROM routines WHERE next_at IS NOT NULL")
+            .fetch_all(&mut *conn)
+            .await?;
     let mut cancelled = Vec::new();
     for row in rows {
         let routine: Routine = serde_json::from_str(&row)?;
         if routine.todo_id.as_deref() == Some(todo_id)
             && routine.origin_session_id.as_deref() == Some(session_id)
         {
-            cancel_pending(&mut tx, &routine.id).await?;
+            cancel_pending(conn, &routine.id).await?;
             sqlx::query("DELETE FROM routines WHERE id=?")
                 .bind(&routine.id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
             cancelled.push(routine.id);
         }
     }
-    tx.commit().await?;
     Ok(cancelled)
 }
 

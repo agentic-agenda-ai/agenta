@@ -266,6 +266,7 @@ mod tests {
             last_turn_outcome: None,
             sidebar: None,
             codex_account_id: None,
+            assignment: None,
             default_approval_reviewer: Default::default(),
         };
         state.store.save_session(&session).await.unwrap();

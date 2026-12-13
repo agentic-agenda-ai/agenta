@@ -14,6 +14,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -49,11 +50,13 @@ import {
 import {
   buildTimeline,
   compactInlineActivity,
+  describeTurnWork,
   findMessageAnchor,
   formatWorkElapsed,
   formatWorkSummary,
   groupTurnWork,
   isTimelineMessage,
+  isWorkIssue,
   messageTimeMarkers,
   sessionWorkProgress,
   summarizeActions,
@@ -67,6 +70,7 @@ import {
   type TimelineMessage,
   type TimelineView,
   type TurnWork,
+  type WorkAction,
 } from "../lib/timeline";
 import { useApp } from "../state";
 import { findPendingQuestion, isBlockingQuestion } from "./conversation-composer-state";
@@ -74,9 +78,14 @@ import { useConversationWorkspace } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { SessionTranscriptAttachment } from "./SessionTranscriptAttachment";
 import { ProposedPlanCard } from "./chat/ProposedPlanCard";
-import { WorkLogGroupState, WorkLogToolOutcome, WorkLogToolRow, toolStatusLabels, workToolIcon } from "./chat/WorkLog";
+import {
+  WorkLogGroupState, WorkLogToolContext, WorkLogToolInput, WorkLogToolOutcome, WorkLogToolOutput,
+  WorkLogToolRow, toolStatusLabels, workToolIcon,
+} from "./chat/WorkLog";
+import { useWorkClock } from "./chat/WorkLogToolClock";
 import { Spinner } from "./t3-ui/spinner";
 import "./session-transcript.css";
+import "./chat/WorkLogTool.css";
 
 export type SessionConversationMessage = {
   sessionId: string;
@@ -90,6 +99,7 @@ export type SessionConversationProps = {
   sessionId: string;
   session?: Session;
   events: SessionEvent[] | undefined;
+  preview?: boolean;
   pendingSendAt?: number;
   workProgressEnabled?: boolean;
   logRef?: Ref<HTMLDivElement>;
@@ -131,27 +141,21 @@ function isNearLatest(log: HTMLDivElement) {
 }
 
 export const SessionConversation = memo(function SessionConversation(props: SessionConversationProps) {
-  return <ConversationLog key={props.sessionId} {...props} />;
+  if (props.preview) {
+    // A member preview may sit inside a different session's workspace or outside one entirely.
+    return <ConversationLog key={props.sessionId} {...props}
+      pendingSendAt={undefined} onEditMessage={undefined} onForkMessage={undefined} />;
+  }
+  return <WorkspaceConversation {...props} />;
 });
 
+function WorkspaceConversation(props: SessionConversationProps) {
+  const workspace = useConversationWorkspace();
+  return <ConversationLog key={props.sessionId} {...props} workspace={workspace} />;
+}
+
 export function SessionWorkProgress({ startedAt }: { startedAt?: number }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (startedAt === undefined) return;
-    let timer: number | undefined;
-    function syncClock() {
-      window.clearInterval(timer);
-      if (document.hidden) return;
-      setNow(Date.now());
-      timer = window.setInterval(() => setNow(Date.now()), 1000);
-    }
-    syncClock();
-    document.addEventListener("visibilitychange", syncClock);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", syncClock);
-    };
-  }, [startedAt]);
+  const now = useWorkClock(startedAt);
 
   return (
     <div className="transcript-working" role="timer">
@@ -208,6 +212,8 @@ function collapsedMessageAnchors(entries: readonly InlineEntry[]): ReactNode {
 const ConversationLog = memo(function ConversationLog({
   sessionId,
   session: selectedSession,
+  preview = false,
+  workspace,
   events,
   pendingSendAt,
   workProgressEnabled = true,
@@ -218,17 +224,22 @@ const ConversationLog = memo(function ConversationLog({
   onQuote,
   targetSeq,
   targetRequest,
-}: SessionConversationProps) {
-  const { inlineActivity, showExecution, showMessages, openFile, finding } = useConversationWorkspace();
-  const view: TimelineView = showExecution ? "execution" : inlineActivity ? "inline" : "conversation";
+}: SessionConversationProps & { workspace?: ReturnType<typeof useConversationWorkspace> }) {
+  const { inlineActivity, showExecution, showMessages, finding } = workspace ?? {};
+  const view: TimelineView = showExecution ? "execution" : preview || inlineActivity ? "inline" : "conversation";
   const [showJump, setShowJump] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
-  const scrollKey = `${sessionId}:${view}`;
+  const scrollKey = `${preview ? "preview:" : ""}${sessionId}:${view}`;
   const restoredScrollKey = useRef<string | undefined>(undefined);
   const saveScrollFrame = useRef(0);
-  const { bootstrap, connection } = useApp();
+  const { bootstrap, connection, toast } = useApp();
+  const openPreviewFile = useCallback((path: string) => {
+    void window.agenta?.openSessionFile?.(sessionId, path).catch(() => toast(t("文件不可用"), "error"));
+  }, [sessionId, toast]);
+  const openFile = preview && typeof window !== "undefined" && window.agenta?.openSessionFile
+    ? openPreviewFile : workspace?.openFile;
   const language = interfaceLanguage();
   const session = selectedSession ?? bootstrap?.sessions.find((entry) => entry.id === sessionId);
   const sessionStatus =
@@ -241,8 +252,8 @@ const ConversationLog = memo(function ConversationLog({
     [events],
   );
   const timeline = useMemo(
-    () => buildTimeline(transcriptEvents, view, sessionStatus, connection === "online"),
-    [transcriptEvents, view, language, sessionStatus, connection],
+    () => buildTimeline(transcriptEvents, view, sessionStatus, !preview && connection === "online"),
+    [transcriptEvents, view, language, sessionStatus, connection, preview],
   );
   const rows = useMemo(
     () => (view === "inline" ? compactInlineActivity(timeline, transcriptEvents, sessionStatus) : timeline),
@@ -252,7 +263,7 @@ const ConversationLog = memo(function ConversationLog({
     () => (view === "inline" ? messageTimeMarkers(timeline) : undefined),
     [timeline, view],
   );
-  const optimisticMessages = useOptimisticMessages(sessionId);
+  const optimisticMessages = useOptimisticMessages(preview ? undefined : sessionId);
   const catalog = useConversationSkills({
     session,
     agent: bootstrap?.agents.find((agent) => agent.id === session?.agentId),
@@ -333,7 +344,7 @@ const ConversationLog = memo(function ConversationLog({
 
   useLayoutEffect(() => {
     if (anchorSeq === undefined) return;
-    showMessages();
+    showMessages?.();
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
@@ -361,6 +372,10 @@ const ConversationLog = memo(function ConversationLog({
   }
 
   const workActive = Boolean(work);
+  const toolContext = useMemo(() => ({
+    active: workActive,
+    copy: (text: string) => void copyTextWithFeedback(text, toast),
+  }), [toast, workActive]);
   const renderRow = useCallback(
     (entry: CompactEntry): ReactNode => {
       if (entry.kind === "finishedWork") {
@@ -380,7 +395,7 @@ const ConversationLog = memo(function ConversationLog({
         );
       }
       if (entry.kind === "actions") {
-        return <ActionGroupRow key={entry.seq} group={entry} onOpenFile={openFile} />;
+        return <ActionRows key={entry.seq} group={entry} onOpenFile={openFile} />;
       }
       if (entry.kind === "modelHandoff") {
         const label = t("上下文交接 · {0} → {1}", entry.from, entry.to);
@@ -410,7 +425,7 @@ const ConversationLog = memo(function ConversationLog({
             subject={headline}
             view="inline"
             live={live}
-            renderBody={() => <Markdown skillLinks={skillLinks} text={entry.text} streaming={live} />}
+            renderBody={() => <Markdown skillLinks={skillLinks} text={entry.text} onOpenFile={openFile} streaming={live} />}
           />
         );
       }
@@ -421,6 +436,7 @@ const ConversationLog = memo(function ConversationLog({
           skillLinks={skillLinks}
           streaming={entry.kind === "assistant" && entry.finalSeq === undefined && workActive}
           sessionId={sessionId}
+          preview={preview}
           isTarget={entry.seq === anchorSeq}
           showTime={visibleTimes?.has(entry.seq) ?? true}
           onOpenFile={openFile}
@@ -432,17 +448,17 @@ const ConversationLog = memo(function ConversationLog({
         <TimelineRow key={entry.seq} entry={entry} view={view} onOpenFile={openFile} />
       );
     },
-    [anchorSeq, finding, language, onEditMessage, onForkMessage, onQuote, openFile, sessionId, skillLinks, view, visibleTimes, workActive],
+    [anchorSeq, finding, language, onEditMessage, onForkMessage, onQuote, openFile, preview, sessionId, skillLinks, view, visibleTimes, workActive],
   );
 
   const renderDisplayRow = useCallback(
     (entry: DisplayEntry): ReactNode => {
-      if (entry.kind === "turnWork") {
+      if (entry.kind === "turnWork" || entry.kind === "actions") {
         const forceOpen = anchorSeq !== undefined && entryContainsAnchor(entry, anchorSeq);
         return (
           <TurnWorkRow
             key={entry.seq}
-            entry={entry}
+            entry={entry.kind === "actions" ? describeTurnWork([entry], false) : entry}
             english={language === "en"}
             forceOpen={forceOpen}
             searching={finding}
@@ -479,15 +495,17 @@ const ConversationLog = memo(function ConversationLog({
   }
 
   return (
-    <div className="session-conversation" data-inline={view === "inline" ? "" : undefined}>
+    <div className={preview ? "session-conversation t3-chat-scope" : "session-conversation"}
+      data-inline={view === "inline" ? "" : undefined} data-preview={preview ? "" : undefined}>
       <div
         className="event-log"
         onClickCapture={(event) => {
           // Expanding work can add several screens. Keep the summary in view
           // until the reader scrolls back to the end or collapses it.
           if (!(event.target instanceof Element)) return;
-          const details = event.target.closest<HTMLDetailsElement>(".transcript-finished-work > summary")?.parentElement;
+          const details = event.target.closest("details.transcript-finished-work > summary, details.transcript-milestone > summary")?.parentElement;
           if (details instanceof HTMLDetailsElement && !details.open) followLatest.current = false;
+          if (event.target.closest(".work-tool-expand, .work-tool-issues-toggle")) followLatest.current = false;
         }}
         ref={scrollRef}
         role="region"
@@ -508,7 +526,7 @@ const ConversationLog = memo(function ConversationLog({
         }}
       >
         <div className="transcript-rows chat-content-lane" ref={rowsRef}>
-          {renderedRows}
+          <WorkLogToolContext value={toolContext}>{renderedRows}</WorkLogToolContext>
           {renderedRows.length === 0 ? (
             <div className="event dim">
               {!events ? t("正在读取会话…") : showExecution ? t("还没有执行记录。") : t("还没有对话。")}
@@ -544,6 +562,7 @@ const MessageRow = memo(function MessageRow({
   entry,
   skillLinks,
   sessionId,
+  preview,
   isTarget,
   showTime,
   streaming,
@@ -555,6 +574,7 @@ const MessageRow = memo(function MessageRow({
   entry: TimelineMessage;
   skillLinks: SkillLinks;
   sessionId: string;
+  preview: boolean;
   isTarget: boolean;
   showTime: boolean;
   streaming: boolean;
@@ -592,7 +612,7 @@ const MessageRow = memo(function MessageRow({
   return (
     <article
       className={`event ${role} transcript-message`}
-      id={`session-${encodedSessionId}-message-${entry.seq}`}
+      id={`${preview ? "preview-" : ""}session-${encodedSessionId}-message-${entry.seq}`}
       data-message-seq={entry.seq}
       data-timeline-row-id={`msg-${entry.seq}`}
       data-target={isTarget ? "" : undefined}
@@ -861,28 +881,35 @@ const TurnWorkRow = memo(function TurnWorkRow({
   }, [forceOpen]);
 
   const summaryText = formatWorkSummary(entry.summary, english);
+  const expanded = rollupOpen || forceOpen;
   const stepCount = entry.summary.totalTools + entry.summary.thoughts + entry.summary.approvals;
   const showRollup =
-    !entry.live || stepCount >= 2 || entry.entries.length >= 2 || Boolean(entry.hasTrailingAssistant);
+    entry.summary.approvals > 0 || stepCount >= 2 || entry.entries.length >= 2 || Boolean(entry.hasTrailingAssistant);
 
   const livePlan =
-    entry.live && entry.latest.plan && (!entry.hasTrailingAssistant || !entry.latest.plan.inactive)
+    !expanded && entry.live && entry.latest.plan && (!entry.hasTrailingAssistant || !entry.latest.plan.inactive)
       ? entry.latest.plan
       : undefined;
   const liveReasoning =
-    entry.live &&
+    !expanded && entry.live &&
     entry.latest.reasoning &&
     (!entry.hasTrailingAssistant || entry.latest.reasoning.status === "running")
       ? entry.latest.reasoning
       : undefined;
-  const liveAction =
-    entry.live &&
+  const featuredAction =
+    (entry.live || !showRollup) &&
     entry.latest.action &&
+    !isWorkIssue(entry.latest.action) &&
     (!entry.hasTrailingAssistant || entry.latest.action.status === "running")
       ? entry.latest.action
       : undefined;
-  const hasLiveStrip = Boolean(livePlan || liveReasoning || liveAction);
-  const expanded = rollupOpen || forceOpen;
+  const { issues, runningTools } = entry.summary;
+  // Keep the current batch visible alongside the live plan, but never nest a single batch.
+  const currentBatch = entry.live && featuredAction && entry.entries.length > 1 && !issues.length && runningTools <= 1
+    ? entry.entries.find((row) => row.kind === "actions" && row.entries.includes(featuredAction))
+    : undefined;
+  const pinnedAction = !expanded || currentBatch ? featuredAction : undefined;
+  const pinnedIssues = expanded ? [] : issues;
 
   return (
     <div className="transcript-turn-work" data-live={entry.live ? "" : undefined}>
@@ -897,39 +924,29 @@ const TurnWorkRow = memo(function TurnWorkRow({
           <summary>
             <span className="transcript-milestone-icon">{workToolIcon("rollup")}</span>
             <span className="transcript-milestone-label" title={summaryText}>{summaryText || t("执行过程")}</span>
-            {!expanded ? <WorkLogGroupState states={entry.summary.states} turnInterrupted={entry.summary.turnInterrupted} /> : null}
+            {entry.live && runningTools > 1 ? (
+              <span className="transcript-milestone-state" data-state="running">{t("{0} 项正在执行", runningTools)}</span>
+            ) : null}
             <ChevronRightIcon className="transcript-milestone-chevron size-3.5" aria-hidden="true" />
           </summary>
           {expanded || searching ? (
             <div className="transcript-activity-content transcript-turn-entries">
-              {(expanded ? entry.entries : entry.entries.filter(isSearchableWorkMessage)).map(renderInner)}
+              {(expanded ? entry.entries : entry.entries.filter(isSearchableWorkMessage)).map((row) =>
+                row.kind === "actions" && row === currentBatch
+                  ? <ActionGroupRow key={row.seq} group={row} onOpenFile={onOpenFile} />
+                  : renderInner(row))}
             </div>
           ) : (
             collapsedMessageAnchors(entry.entries)
           )}
         </details>
       ) : null}
-      {hasLiveStrip ? (
-        <div className="transcript-live-status">
-          {livePlan ? (
-            <ActivityRow key={`plan-${livePlan.seq}`} entry={livePlan} view="inline" onOpenFile={onOpenFile} />
-          ) : null}
-          {liveReasoning ? (
-            <Milestone
-              key={`reasoning-${liveReasoning.seq}`}
-              className="transcript-reasoning"
-              iconName="reasoning"
-              label={t(liveReasoning.status === "running" ? "思考中…" : "思考过程")}
-              subject={liveReasoning.text.trimStart().split("\n", 1)[0].replace(/^\*\*(.+)\*\*$/, "$1")}
-              view="inline"
-              live={liveReasoning.status === "running"}
-              renderBody={() => (
-                <Markdown text={liveReasoning.text} streaming={liveReasoning.status === "running"} />
-              )}
-            />
-          ) : null}
-          {liveAction ? (
-            <LiveActionRow key={`action-${liveAction.seq}`} entry={liveAction} onOpenFile={onOpenFile} />
+      {livePlan || liveReasoning || pinnedAction || pinnedIssues.length ? (
+        <div className={entry.live ? "transcript-live-status" : undefined}>
+          {livePlan && renderInner(livePlan)}
+          {liveReasoning && renderInner(liveReasoning)}
+          {pinnedAction || pinnedIssues.length ? (
+            <WorkHighlights issues={pinnedIssues} current={pinnedAction} live={entry.live} onOpenFile={onOpenFile} />
           ) : null}
         </div>
       ) : null}
@@ -937,34 +954,38 @@ const TurnWorkRow = memo(function TurnWorkRow({
   );
 });
 
-const LiveActionRow = memo(function LiveActionRow({
-  entry,
-  onOpenFile,
-}: {
-  entry: Extract<InlineEntry, { kind: "tool" | "file" }>;
+function WorkHighlights({ issues, current, live, onOpenFile }: {
+  issues: WorkAction[];
+  current?: WorkAction;
+  live: boolean;
   onOpenFile?: OpenFile;
 }) {
-  if (entry.kind === "file") {
-    return <ActivityRow entry={entry} view="inline" onOpenFile={onOpenFile} />;
-  }
-  const changes = entry.changes ?? [];
-  const isSearch = entry.name === "web_search";
-  const label = isSearch
-    ? t(entry.status === "running" ? "正在联网搜索…" : "联网搜索")
-    : changes.length
-      ? t("文件变更（{0}）", changes.length)
-      : t(toolLabels.get(entry.name) ?? entry.name);
+  const [all, setAll] = useState(false);
+  const id = useId();
+  // Keep the last failure visible even when a later tool was stopped or rejected.
+  const latest = new Map(issues.map((action) => [action.status, action.seq]));
+  const hidden = issues.length - latest.size;
+  const visible = issues.filter((action) => all || latest.get(action.status) === action.seq);
+  // Keep the same keyed row open when the tool being inspected reports an error.
+  if (current) visible.push(current);
   return (
-    <WorkLogToolRow
-      entry={entry}
-      iconName={changes.length ? "file" : entry.name}
-      label={label}
-      subject={changes[0]?.path ?? toolSubject(entry)}
-      liveStrip
-      renderChanges={(files) => <ChangedFiles changes={files} onOpenFile={onOpenFile} inline />}
-    />
+    <div className={issues.length ? "work-tool-issues" : undefined}>
+      {hidden > 0 ? (
+        <button type="button" className="work-tool-issues-toggle" aria-expanded={all} aria-controls={id}
+          onClick={() => setAll(!all)}>
+          <ChevronRightIcon aria-hidden="true" size={13} />
+          {all ? t("收起其他异常") : t("另有 {0} 项异常", hidden)}
+        </button>
+      ) : null}
+      <div id={id}>
+        {visible.map((action) => (
+          <ActivityRow key={action.seq} entry={action} view="inline"
+            liveStrip={live && action === current} onOpenFile={onOpenFile} />
+        ))}
+      </div>
+    </div>
   );
-});
+}
 
 function MessageAction({
   icon,
@@ -1118,6 +1139,19 @@ function isCurrentPlanStep(status: string) {
   return /^in_?progress$/i.test(status);
 }
 
+function ActionRows({ group, onOpenFile }: { group: ActionGroup; onOpenFile?: OpenFile }) {
+  return group.entries.map((entry) =>
+    entry.kind === "approvalReceipt" ? (
+      <div className="transcript-approval-receipt" key={entry.seq}>
+        {entry.text}
+        {entry.title ? <span>{entry.title}</span> : null}
+      </div>
+    ) : (
+      <ActivityRow key={entry.seq} entry={entry} view="inline" onOpenFile={onOpenFile} />
+    ),
+  );
+}
+
 const ActionGroupRow = memo(function ActionGroupRow({ group, onOpenFile }: { group: ActionGroup; onOpenFile?: OpenFile }) {
   const { commands, files, searches, approvals, other, states, currentTool, lastSearch } =
     summarizeActions(group.entries);
@@ -1147,18 +1181,7 @@ const ActionGroupRow = memo(function ActionGroupRow({ group, onOpenFile }: { gro
       state={
         <WorkLogGroupState states={states} turnInterrupted={group.turnInterrupted} showRunning={!searching} />
       }
-      renderBody={() =>
-        group.entries.map((entry) =>
-          entry.kind === "approvalReceipt" ? (
-            <div className="transcript-approval-receipt" key={entry.seq}>
-              {entry.text}
-              {entry.title ? <span>{entry.title}</span> : null}
-            </div>
-          ) : (
-            <ActivityRow key={entry.seq} entry={entry} view="inline" onOpenFile={onOpenFile} />
-          ),
-        )
-      }
+      renderBody={() => <ActionRows group={group} onOpenFile={onOpenFile} />}
     />
   );
 });
@@ -1167,14 +1190,16 @@ const ActivityRow = memo(function ActivityRow({
   entry,
   view,
   onOpenFile,
+  liveStrip,
 }: {
   entry: ActivityEntry;
   view: TimelineView;
   onOpenFile?: OpenFile;
+  liveStrip?: boolean;
 }) {
   switch (entry.kind) {
     case "tool":
-      return <ToolActivity entry={entry} view={view} onOpenFile={onOpenFile} />;
+      return <ToolActivity entry={entry} view={view} onOpenFile={onOpenFile} liveStrip={liveStrip} />;
     case "file": {
       const status = entry.status;
       const label = t("文件变更（{0}）", entry.changes.length);
@@ -1191,9 +1216,11 @@ const ActivityRow = memo(function ActivityRow({
       const hasBody = Boolean(entry.changes.length || entry.output);
       return (
         <Milestone
+          className="work-tool"
           iconName="file"
           label={entry.changes.length ? label : t("变更")}
           subject={entry.changes[0]?.path}
+          tone={status === "failed" ? "error" : status === "declined" ? "notice" : undefined}
           view={view}
           state={status && status !== "completed" ? <ActivityStatus status={status} /> : null}
           renderBody={
@@ -1203,7 +1230,7 @@ const ActivityRow = memo(function ActivityRow({
                     {entry.changes.length ? (
                       <ChangedFiles changes={entry.changes} onOpenFile={onOpenFile} inline />
                     ) : null}
-                    {entry.output ? <ActivityOutput text={entry.output} /> : null}
+                    {entry.output ? <WorkLogToolOutput text={entry.output} tail={isWorkIssue(entry)} /> : null}
                   </>
                 )
               : undefined
@@ -1292,38 +1319,36 @@ function toolSubject(entry: Extract<ActivityEntry, { kind: "tool" }>) {
   const label = toolLabels.get(entry.name) ?? entry.name;
   return title && title !== entry.name && t(title) !== t(label)
     ? title
-    : entry.changes?.[0]?.path;
+    : entry.changes?.[0]?.path ?? entry.readPaths?.[0];
 }
 
 const ToolActivity = memo(function ToolActivity({
   entry,
   view,
   onOpenFile,
+  liveStrip,
 }: {
   entry: Extract<ActivityEntry, { kind: "tool" }>;
   view: TimelineView;
   onOpenFile?: OpenFile;
+  liveStrip?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const label = t(toolLabels.get(entry.name) ?? entry.name);
   if (view === "inline") {
+    const changes = liveStrip && entry.changes?.length ? entry.changes : undefined;
+    const searching = liveStrip && entry.name === "web_search" && entry.status === "running";
     return (
       <WorkLogToolRow
         entry={entry}
-        label={label}
-        subject={toolSubject(entry)}
+        liveStrip={liveStrip}
+        iconName={changes ? "file" : entry.name}
+        label={searching ? t("正在联网搜索…") : changes ? t("文件变更（{0}）", changes.length) : label}
+        subject={changes?.[0]?.path ?? toolSubject(entry)}
         renderChanges={(files) => <ChangedFiles changes={files} onOpenFile={onOpenFile} inline />}
       />
     );
   }
   const execution = view === "execution";
-  const truncated = entry.output.length > 1400;
-  const output =
-    !truncated || expanded
-      ? entry.output
-      : execution
-        ? `${entry.output.slice(0, 1400)}\n…`
-        : `…\n${entry.output.slice(-1400)}`;
   const state = <WorkLogToolOutcome entry={entry} />;
   return (
     <Milestone
@@ -1333,31 +1358,14 @@ const ToolActivity = memo(function ToolActivity({
       view={view}
       renderBody={() => (
         <div className="tool-event">
-          <span className="tool-name">{entry.name}</span> {entry.title} {execution ? state : null}
+          <span className="tool-name">{entry.name}</span> {entry.command !== entry.title ? entry.title : null} {execution ? state : null}
+          {entry.command ? <WorkLogToolInput text={entry.command} command /> : null}
           {entry.cwd ? (
             <div className="transcript-tool-cwd">
               {t("工作目录")} {entry.cwd}
             </div>
           ) : null}
-          {output ? (
-            <pre
-              className="transcript-tool-output"
-              tabIndex={expanded ? 0 : undefined}
-              aria-label={expanded ? t("完整工具输出") : undefined}
-            >
-              {output}
-            </pre>
-          ) : null}
-          {truncated ? (
-            <button
-              type="button"
-              className="ghost-button"
-              aria-expanded={expanded}
-              onClick={() => setExpanded((value) => !value)}
-            >
-              {t(expanded ? "收起工具输出" : "查看完整输出")}
-            </button>
-          ) : null}
+          <WorkLogToolOutput text={entry.output} tail={!execution || isWorkIssue(entry) || entry.status === "running"} />
         </div>
       )}
     />

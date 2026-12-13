@@ -1827,9 +1827,68 @@ async function run() {
     await exists(".transcript-jump");
     await until((top) => Math.abs(document.querySelector("details.transcript-finished-work[open] > summary")
       .getBoundingClientRect().top - top) < 2, topBefore);
+    assert.equal(await page(() => document.querySelectorAll("details.transcript-finished-work[open] .work-tool").length), 24);
+    assert.equal(await page(() => document.querySelectorAll("details.transcript-finished-work[open] .transcript-action-group").length), 0);
     await click(".transcript-jump");
     await until(() => !document.querySelector(".transcript-jump"));
     log("CONV-LONG-WORK-READING-POSITION");
+
+    const liveTool = '.transcript-live-status .work-tool:has([title="verify validate"])';
+    const command = "verify\nvalidate\n";
+    const output = "Start of output\n" + "line\n".repeat(70) + "Fixture mismatch <expected>\n";
+    await page((command) => {
+      const fixture = window.fixture;
+      const turnId = "inspect-tools";
+      const createdAt = new Date(Date.now() - 6000).toISOString();
+      fixture.event("user_message", {}, { text: "Check this fixture", createdAt });
+      fixture.event("turn_started", { turnId }, { createdAt });
+      fixture.event("tool_started", { itemId: "read-source", turnId }, { tool: "read", title: "Source", createdAt });
+      fixture.event("tool_started", { itemId: "verify", turnId, command, cwd: "/fixture" }, { tool: "bash", createdAt });
+      fixture.update({ status: "running", turnId, eventCount: fixture.lastSequence });
+    }, command);
+    await shows(".transcript-turn-work[data-live] > .transcript-turn-rollup > summary", "2 项正在执行");
+    await shows(liveTool, "运行中 · ");
+    await click(liveTool + " > summary");
+    await click(liveTool + ' [aria-label="复制命令"]');
+    await until((raw) => window.fixture.clipboard === raw, command);
+    await page(() => window.fixture.event("tool_output_delta", { itemId: "verify" }, { text: "Live output" }));
+    await shows(liveTool, "Live output");
+    await page((text) => window.fixture.event("tool_completed",
+      { itemId: "verify", turnId: "inspect-tools", exitCode: 2, durationMs: 560 },
+      { tool: "bash", text, status: "failed" }), output);
+    await shows('.work-tool-issues .work-tool[open]:has([title="verify validate"])', "Fixture mismatch <expected>");
+    await page(() => {
+      const fixture = window.fixture;
+      const turnId = "inspect-tools";
+      fixture.event("tool_completed", { itemId: "first-error", turnId, exitCode: 1 },
+        { tool: "bash", title: "Earlier check", status: "failed", text: "Other result" });
+      fixture.event("turn_completed", { turnId }, { status: "interrupted" });
+      fixture.update({ status: "interrupted", turnId: null, eventCount: fixture.lastSequence });
+    });
+    const issues = '.work-tool-issues:has([title="Earlier check"])';
+    await shows(issues, "已打断");
+    await shows(issues, "另有 1 项异常");
+    await click(issues + " .work-tool-issues-toggle");
+    const failedTool = issues + ' .work-tool:has([title="verify validate"])';
+    await shows(failedTool, "失败 · 退出码 2 · 560");
+    await click(failedTool + " > summary");
+    await shows(failedTool, "Fixture mismatch <expected>");
+    assert.equal(await page((selector) => document.querySelector(selector).innerText.includes("Start of output"), failedTool), false);
+    await click(failedTool + ' [aria-label="复制完整输出"]');
+    await until((raw) => window.fixture.clipboard === raw, output);
+    await page(() => { window.fixture.clipboardBlocked = true; });
+    await click(failedTool + ' [aria-label="复制命令"]');
+    await until(() => [...document.querySelectorAll("[data-toast]")].some((toast) => toast.innerText.includes("复制失败")));
+    await page(() => { window.fixture.clipboardBlocked = false; });
+    await click(failedTool + " .work-tool-expand");
+    await shows(failedTool, "Start of output");
+    await click(issues + " .work-tool-issues-toggle");
+    const history = '.transcript-turn-work:has([title="Earlier check"]) > .transcript-turn-rollup';
+    await click(history + " > summary");
+    await until(() => !document.querySelector('.work-tool-issues:has([title="Earlier check"])'));
+    await exists(history + '[open] .work-tool:has([title="verify validate"])');
+    assert.equal(await page((history) => document.querySelector(history).querySelectorAll(".work-tool").length, history), 3);
+    log("CONV-TOOL-LIVE-FAILURE-COPY");
   } finally {
     win.destroy();
   }

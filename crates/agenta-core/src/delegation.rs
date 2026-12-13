@@ -1,11 +1,9 @@
-//! Child Todos a group lead handed to its members.
-//!
-//! A delegation is not a separate table: it is a Todo with `parent_id` set and
-//! a member as assignee. That keeps the list, filters and cleanup that already
-//! exist working, and the lead only needs a compact summary of each child.
+//! A team shares one Todo. Each assignment is a member session, so runtime,
+//! progress and results survive restarts without duplicating the user's agenda.
+//! Children created by earlier versions keep their original lifecycle.
 use crate::{actions, memory, Store};
 use agenta_protocol::{
-    Delegation, Memory, MemoryScope, PendingAction, SessionStatus, Todo, TodoStatus,
+    Delegation, Memory, MemoryScope, PendingAction, Session, SessionStatus, Todo, TodoStatus,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
@@ -43,6 +41,17 @@ pub async fn summary(store: &Store, todo: Todo) -> Result<Delegation> {
     .unwrap_or_else(|| "未分配".to_string());
     let sessions = store.sessions_for_todo(&todo.id).await?;
     let pending = actions::pending_for_todo(store, &todo.id).await?;
+    // Only prefer the recorded conversation within the current assignee's group.
+    // Older delegations and unavailable targets retain the original ranking.
+    let detail = todo
+        .source
+        .as_ref()
+        .filter(|source| source.kind == agenta_protocol::SourceKind::Agent)
+        .and_then(|source| source.detail.as_deref())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let target = detail
+        .as_ref()
+        .and_then(|data| data["targetSessionId"].as_str());
     let session = sessions
         .iter()
         .filter(|s| {
@@ -56,12 +65,50 @@ pub async fn summary(store: &Store, todo: Todo) -> Result<Delegation> {
                 || pending.iter().any(|action| action.session_id == s.id);
             let running = matches!(s.status, SessionStatus::Starting | SessionStatus::Running);
             (
+                s.status != SessionStatus::Completed && target == Some(s.id.as_str()),
                 waiting,
                 running,
                 s.status != SessionStatus::Completed,
                 s.created_at,
             )
         });
+    describe(store, todo, session, agent_name, &pending).await
+}
+
+pub async fn assignments(store: &Store, todo: &Todo) -> Result<Vec<Session>> {
+    Ok(store
+        .sessions_for_todo(&todo.id)
+        .await?
+        .into_iter()
+        .filter(|s| {
+            s.assignment.is_some()
+                && s.group_id == todo.group_id
+                && s.status != SessionStatus::Archived
+        })
+        .collect())
+}
+
+pub async fn assignment_summary(
+    store: &Store,
+    todo: &Todo,
+    session: &Session,
+) -> Result<Delegation> {
+    let name = store
+        .get_agent(&session.agent_id)
+        .await?
+        .map(|a| a.name)
+        .unwrap_or_else(|| "已移除的成员".into());
+    let pending = actions::pending_for_todo(store, &todo.id).await?;
+    describe(store, todo.clone(), Some(session), name, &pending).await
+}
+
+async fn describe(
+    store: &Store,
+    todo: Todo,
+    session: Option<&Session>,
+    agent_name: String,
+    pending: &[PendingAction],
+) -> Result<Delegation> {
     let last_message = match session {
         Some(session) => last_assistant_message(store, &session.id).await?,
         None => None,
@@ -78,9 +125,11 @@ pub async fn summary(store: &Store, todo: Todo) -> Result<Delegation> {
             })
     });
     Ok(Delegation {
+        assignment: session.and_then(|s| s.assignment.clone()),
         agent_name,
         session_id: session.map(|s| s.id.clone()),
         session_status: session.map(|s| s.status),
+        steer_status: None,
         last_message,
         pending_approval,
         branch: session.and_then(|s| s.branch.clone()),
@@ -113,6 +162,57 @@ fn clamp(text: &str) -> String {
         Some((index, _)) => format!("{}…", text[..index].trim_end()),
         None => text.to_string(),
     }
+}
+
+/// Adopt one contribution without closing the shared Todo, clearing other
+/// members' approvals, or deleting the team's scheduled follow-ups.
+pub async fn adopt(
+    store: &Store,
+    parent_id: &str,
+    member_session_id: &str,
+    note: Option<&str>,
+    lead_session_id: &str,
+    now: DateTime<Utc>,
+) -> Result<(Session, Memory, Vec<String>)> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let todo = Store::get_todo_on(&mut *tx, parent_id)
+        .await?
+        .context("Todo 不存在")?;
+    let mut member: Session = Store::get_on(&mut *tx, "session", member_session_id)
+        .await?
+        .context("分工会话不存在")?;
+    ensure!(
+        todo.status.is_open()
+            && member.todo_id.as_deref() == Some(parent_id)
+            && member.group_id == todo.group_id,
+        "Todo 已结束或分工归属已变更"
+    );
+    let work = member.assignment.as_mut().context("会话没有关联分工")?;
+    ensure!(work.accepted_at.is_none(), "这份分工已采纳");
+    work.accepted_at = Some(now);
+    work.note = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let content = match &work.note {
+        Some(note) => format!("已采纳「{}」：{note}", work.title),
+        None => format!("已采纳「{}」", work.title),
+    };
+    member.updated_at = now;
+    Store::put_on(&mut *tx, "session", &member.id, &member).await?;
+    let memory = memory::remember_on(
+        &mut tx,
+        MemoryScope::Todo,
+        parent_id,
+        &content,
+        Some(lead_session_id),
+        now,
+    )
+    .await?;
+    let cancelled =
+        crate::routines::cancel_followup_on(&mut tx, member_session_id, parent_id).await?;
+    tx.commit().await?;
+    Ok((member, memory, cancelled))
 }
 
 /// Close a child the lead has verified and keep the conclusion on the parent,
@@ -204,7 +304,10 @@ mod tests {
         let store = store().await;
         let parent = service::create_todo(
             &store,
-            CreateTodoParams { title: "排查缓存".into(), ..Default::default() },
+            CreateTodoParams {
+                title: "排查缓存".into(),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -212,7 +315,10 @@ mod tests {
         let child = child(&store, &parent.id, "查命中率", &member.id).await;
         service::create_todo(
             &store,
-            CreateTodoParams { title: "无关的 Todo".into(), ..Default::default() },
+            CreateTodoParams {
+                title: "无关的 Todo".into(),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -247,13 +353,18 @@ mod tests {
             last_turn_outcome: None,
             sidebar: None,
             codex_account_id: None,
+            assignment: None,
             default_approval_reviewer: Default::default(),
         };
         store.save_session(&session).await.unwrap();
         for (seq, kind, text) in [
             (1, SessionEventKind::UserMessage, "查一下"),
             (2, SessionEventKind::AssistantMessage, "第一次结论"),
-            (3, SessionEventKind::AssistantMessage, "命中率 92%，前缀带了时间戳"),
+            (
+                3,
+                SessionEventKind::AssistantMessage,
+                "命中率 92%，前缀带了时间戳",
+            ),
             (4, SessionEventKind::AssistantMessage, "已撤回的结论"),
         ] {
             let mut event = agenta_protocol::SessionEvent::new(&session.id, seq, kind);
@@ -294,7 +405,10 @@ mod tests {
         let store = store().await;
         let parent = service::create_todo(
             &store,
-            CreateTodoParams { title: "排查缓存".into(), ..Default::default() },
+            CreateTodoParams {
+                title: "排查缓存".into(),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -302,7 +416,10 @@ mod tests {
         let child = child(&store, &parent.id, "查命中率", &member.id).await;
         let stranger = service::create_todo(
             &store,
-            CreateTodoParams { title: "别人的 Todo".into(), ..Default::default() },
+            CreateTodoParams {
+                title: "别人的 Todo".into(),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -338,9 +455,16 @@ mod tests {
         assert_eq!(memory.source_session_id.as_deref(), Some("session-1"));
         assert_eq!(memory.content, "验收「查命中率」：命中率回到 96.8%");
 
-        let err = accept(&store, &parent.id, &stranger.id, None, "session-1", Utc::now())
-            .await
-            .unwrap_err();
+        let err = accept(
+            &store,
+            &parent.id,
+            &stranger.id,
+            None,
+            "session-1",
+            Utc::now(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("不是当前 Todo 委派出去的"));
     }
 }

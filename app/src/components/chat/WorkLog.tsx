@@ -1,8 +1,9 @@
-import { createContext, use, useId, useState, type ComponentProps, type ReactNode } from "react";
+import { createContext, use, useId, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import {
   BrainIcon,
   CheckIcon,
   ChevronRightIcon,
+  CopyIcon,
   FilePenLineIcon,
   FileTextIcon,
   GlobeIcon,
@@ -17,6 +18,7 @@ import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
 import { interfaceLanguage } from "../../lib/preferences";
 import { formatWorkElapsed, isCommandTool, isReadTool, type FileChange, type ToolEntry } from "../../lib/timeline";
+import { useWorkClock } from "./WorkLogToolClock";
 
 const GroupedRows = createContext(false);
 
@@ -200,13 +202,46 @@ function formatToolDuration(durationMs: number) {
   }).format(millis ? roundedMs : roundedMs / 1_000);
 }
 
+export const WorkLogToolContext = createContext<{
+  copy: (text: string) => void;
+  active: boolean;
+} | undefined>(undefined);
+
 export function WorkLogToolOutcome({ entry, liveStrip }: { entry: ToolEntry; liveStrip?: boolean }) {
+  const active = use(WorkLogToolContext)?.active ?? liveStrip;
   const status = liveStrip && entry.status === "completed" ? undefined : t(toolStatusLabels[entry.status]);
   const exitCode = entry.exitCode !== undefined && entry.exitCode !== 0
     ? t("退出码 {0}", entry.exitCode) : undefined;
-  const duration = entry.durationMs === undefined ? undefined : formatToolDuration(entry.durationMs);
+  const startedAt = active && entry.status === "running" ? Date.parse(entry.at) : NaN;
+  const now = useWorkClock(Number.isFinite(startedAt) ? startedAt : undefined);
+  const duration = entry.durationMs !== undefined ? formatToolDuration(entry.durationMs)
+    : startedAt <= now ? formatWorkElapsed(startedAt, now) : undefined;
   const label = [status, exitCode, duration].filter(Boolean).join(" · ");
   return label ? <span className="transcript-milestone-state tabular-nums" data-state={entry.status}>{label}</span> : null;
+}
+
+function ToolTextBlock({ text, copyLabel, children }: { text: string; copyLabel: string; children: ReactNode }) {
+  const copy = use(WorkLogToolContext)?.copy;
+  if (!copy) return children;
+  return (
+    <div className="work-tool-block">
+      {children}
+      <button type="button" className="transcript-action work-tool-copy"
+        aria-label={copyLabel} data-tooltip={copyLabel} onClick={() => copy(text)}>
+        <CopyIcon aria-hidden="true" size={14} />
+      </button>
+    </div>
+  );
+}
+
+export function WorkLogToolInput({ text, command = false }: { text: string; command?: boolean }) {
+  return (
+    <ToolTextBlock text={text} copyLabel={t(command ? "复制命令" : "复制工具输入")}>
+      <pre className="transcript-tool-output" tabIndex={0} aria-label={t(command ? "命令执行" : "工具输入")}>
+        {text}
+      </pre>
+    </ToolTextBlock>
+  );
 }
 
 function toolOutputPreview(text: string, tail: boolean) {
@@ -223,23 +258,35 @@ function toolOutputPreview(text: string, tail: boolean) {
 
 export function WorkLogToolOutput({ text, tail = false }: { text: string; tail?: boolean }) {
   const [expanded, setExpanded] = useState(false);
+  const outputRef = useRef<HTMLPreElement>(null);
   const id = useId();
   const preview = toolOutputPreview(text, tail);
   const canExpand = preview !== text;
   const showingFull = expanded || !canExpand;
+  useLayoutEffect(() => {
+    if (expanded && outputRef.current) outputRef.current.scrollTop = 0;
+  }, [expanded]);
+  useLayoutEffect(() => {
+    // A single wide line can wrap beyond the preview height on narrow panes.
+    const output = outputRef.current;
+    if (output && !expanded && tail) output.scrollTop = output.scrollHeight;
+  }, [expanded, tail, preview]);
   if (!text.trim()) return null;
   return (
     <>
-      <pre
-        id={id}
-        className="transcript-tool-output"
-        tabIndex={0}
-        aria-label={showingFull ? t("完整工具输出") : interfaceLanguage() === "en" ? "Tool output preview" : "工具输出预览"}
-      >
-        {showingFull ? text : preview}
-      </pre>
+      <ToolTextBlock text={text} copyLabel={t("复制完整输出")}>
+        <pre
+          id={id}
+          ref={outputRef}
+          className="transcript-tool-output"
+          tabIndex={0}
+          aria-label={t(showingFull ? "完整工具输出" : "工具输出预览")}
+        >
+          {showingFull ? text : preview}
+        </pre>
+      </ToolTextBlock>
       {canExpand ? (
-        <button type="button" className="ghost-button" aria-expanded={expanded} aria-controls={id}
+        <button type="button" className="ghost-button work-tool-expand" aria-expanded={expanded} aria-controls={id}
           onClick={() => setExpanded((value) => !value)}>
           {t(expanded ? "收起工具输出" : "查看完整输出")}
         </button>
@@ -260,15 +307,14 @@ export function WorkLogToolRow({
 }) {
   const [open, setOpen] = useState(false);
   const changes = entry.changes ?? [];
-  const fullTitle = entry.command?.trim()
-    ? entry.command
-    : subject && (subject.length > 90 || subject.includes("\n")) ? subject : undefined;
-  const input = !entry.command && entry.input != null
-    ? typeof entry.input === "string" ? entry.input.trim() : JSON.stringify(entry.input, null, 2)
+  const fullTitle = subject && (subject.length > 90 || subject.includes("\n")) ? subject : undefined;
+  const hasInput = !entry.command && entry.input != null && (typeof entry.input !== "string" || !!entry.input.trim());
+  const input = open && hasInput
+    ? typeof entry.input === "string" ? entry.input : JSON.stringify(entry.input, null, 2)
     : undefined;
-  const readPaths = input ? undefined : entry.readPaths?.filter((path) => path !== subject).join("\n");
-  const output = entry.output.trim() === changes.map(({ path }) => path).join("\n") ? "" : entry.output;
-  const hasDetails = Boolean(fullTitle || entry.cwd?.trim() || input || readPaths || changes.length || output.trim());
+  const readPaths = entry.readPaths?.filter((path) => !changes.some((change) => change.path === path));
+  const hasDetails = Boolean(entry.command || fullTitle || entry.cwd?.trim() || hasInput ||
+    readPaths?.length || changes.length || entry.output.trim());
   const compactSubject = subject?.replace(/\s+/g, " ").trim();
   const tone = entry.status === "failed" ? "error" : entry.status === "declined" ? "notice" : undefined;
   const heading = (
@@ -283,24 +329,24 @@ export function WorkLogToolRow({
   );
 
   if (!hasDetails) {
-    return <div className="transcript-milestone transcript-milestone-static" data-inline="" data-tone={tone}>{heading}</div>;
+    return <div className="transcript-milestone transcript-milestone-static work-tool" data-inline="" data-tone={tone}>{heading}</div>;
   }
+  const output = open && changes.length && entry.output.trim() === changes.map(({ path }) => path).join("\n")
+    ? "" : entry.output;
   return (
-    <details className="transcript-milestone" data-inline="" data-tone={tone} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <details className="transcript-milestone work-tool" data-inline="" data-tone={tone} onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>
         {heading}
         <ChevronRightIcon className="transcript-milestone-chevron size-3.5" aria-hidden="true" />
       </summary>
       {open ? (
         <div className="transcript-activity-content">
-          {fullTitle ? <pre className="transcript-tool-output" tabIndex={0} aria-label={entry.command ? t("命令执行") : undefined}>{fullTitle}</pre> : null}
-          {entry.cwd?.trim() ? <div className="transcript-tool-cwd">{t("工作目录")} {entry.cwd}</div> : null}
-          {input ? (
-            <pre className="transcript-tool-output" tabIndex={0} aria-label={interfaceLanguage() === "en" ? "Tool input" : "工具输入"}>
-              {input}
-            </pre>
+          {entry.command ? <WorkLogToolInput text={entry.command} command /> : fullTitle ? (
+            <pre className="transcript-tool-output" tabIndex={0}>{fullTitle}</pre>
           ) : null}
-          {readPaths ? <pre className="transcript-tool-output" tabIndex={0} aria-label={t("读取文件")}>{readPaths}</pre> : null}
+          {entry.cwd?.trim() ? <div className="transcript-tool-cwd">{t("工作目录")} {entry.cwd}</div> : null}
+          {input ? <WorkLogToolInput text={input} /> : null}
+          {readPaths?.length ? renderChanges(readPaths.map((path) => ({ path }))) : null}
           {changes.length ? renderChanges(changes) : null}
           <WorkLogToolOutput text={output} tail={isCommandTool(entry.name) || entry.status === "failed"} />
         </div>

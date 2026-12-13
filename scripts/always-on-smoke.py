@@ -100,6 +100,11 @@ class Bridge:
         assert not result.get("isError"), (name, result)
         return result["content"][0]["text"]
 
+    def refused(self, name, **arguments):
+        result = self.call("tools/call", {"name": name, "arguments": arguments})
+        assert result.get("isError"), (name, result)
+        return result["content"][0]["text"]
+
     def close(self):
         if self.process.poll() is None:
             self.process.stdin.close()
@@ -264,6 +269,126 @@ def daily_quota_scenario(daemon):
     print("PASS: daily quota defers new launches and allows timers before and after the cap")
 
 
+def wait_for_member_turn(daemon, assignment_id, marker):
+    """The initial turn can go idle just before the queued instruction starts."""
+    def finished():
+        history = daemon.transcript(assignment_id)
+        session = history["session"]
+        if session["status"] != "waiting_input" or session.get("turnId") or session.get("pendingApproval"):
+            return False
+        inputs = [e for e in history["events"]
+                  if e["kind"] == "user_message" and marker in (e.get("text") or "")]
+        if not inputs:
+            return False
+        assert len(inputs) == 1, inputs
+        after = [e for e in history["events"] if e["seq"] > inputs[0]["seq"]]
+        turns = [e for e in after if e["kind"] == "turn_completed"]
+        if not turns or not any(e["kind"] == "status" and e["status"] == "waiting_input"
+                                and e["seq"] > turns[-1]["seq"] for e in after):
+            return False
+        assert [t["status"] for t in turns] == ["completed"], turns
+        assert session["lastTurnOutcome"] == "completed", session
+        assert any(e["kind"] == "assistant_message" and marker in (e.get("text") or "")
+                   and e["seq"] < turns[0]["seq"] for e in after), after
+        queue = daemon.rpc("session.queue", sessionId=assignment_id)
+        assert not queue["paused"] and not queue.get("error"), queue
+        if queue["messages"] or queue.get("sendingId"):
+            return False
+        return inputs[0]
+
+    return eventually(finished)
+
+
+def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
+    rpc = daemon.rpc
+    lead = daemon.transcript(lead_id)["session"]
+    before = rpc("todo.list")
+    parent = next(t for t in before if t["id"] == todo_id)
+    helper = rpc("agent.create", name="小查", runtime="fake", model="fake-smart")
+    rpc("group.addMember", groupId=lead["groupId"], agentId=helper["id"])
+    title = "查命中率为什么掉到 92%"
+    created = bridge.tool("delegate", agent="小查", title=title, prompt="找出原因，不要改配置")
+    sessions = rpc("session.list", todoId=todo_id)
+    members = [s for s in sessions if s.get("assignment")]
+    assert len(members) == 1 and {s["id"] for s in sessions} == {lead_id, members[0]["id"]}, sessions
+    member = members[0]
+    assignment_id = member["id"]
+    work = member["assignment"]
+    assert assignment_id not in (todo_id, lead_id) and f"assignment_id={assignment_id}" in created, created
+    assert member["agentId"] == helper["id"] and member["todoId"] == todo_id, member
+    assert work["sourceSessionId"] == lead_id and work["sourceAgentId"] == lead["agentId"], work
+    assert work["title"] == title and not work["acceptedAt"], work
+    assert {t["id"] for t in rpc("todo.list")} == {t["id"] for t in before}
+
+    instruction = "先只看只读指标"
+    receipt = bridge.tool("steer_delegation", assignment_id=assignment_id, message=instruction)
+    assert "小查" in receipt and ("已排队" in receipt or "正在向" in receipt), receipt
+    wait_for_member_turn(daemon, assignment_id, instruction)
+
+    worker = Bridge(daemon, assignment_id)
+    try:
+        worker.tool("report_progress", percent=75, summary="已对比只读指标")
+        checked = bridge.tool("check_delegations", assignment_id=assignment_id)
+        assert f"assignment_id={assignment_id}" in checked and title in checked, checked
+        assert "75%" in checked and "已对比只读指标" in checked and instruction in checked, checked
+        refused = worker.refused("delegate", agent="Tools", title="再往下派", prompt="不允许递归分工")
+        assert "委派授权" in refused or "只有组长" in refused, refused
+        worker.refused("accept_delegation", assignment_id=assignment_id)
+        worker.refused("request_approval", title="完成主任务", detail="成员不能代组长提交",
+                       action={"kind": "todoComplete"})
+        assert {s["id"] for s in rpc("session.list", todoId=todo_id)} == {lead_id, assignment_id}
+        worker.tool("ask_user", mode="continue", question="需要核对哪个基线？")
+    finally:
+        worker.close()
+
+    def pending_for_member():
+        return [a for a in rpc("approval.listForTodo", todoId=todo_id)
+                if a["sessionId"] == assignment_id and a["status"] == "pending"]
+
+    pending = pending_for_member()
+    assert len(pending) == 1 and pending[0]["action"]["kind"] == "askUser", pending
+    question_id = pending[0]["id"]
+    blocked = bridge.refused("accept_delegation", assignment_id=assignment_id)
+    assert "等待审批或回答" in blocked, blocked
+    # Hold only this fixture's background dispatch so a resolved, undelivered
+    # answer cannot race the negative acceptance check.
+    answer = "请用周一的基线"
+    rpc("background.setPaused", todoId=todo_id, paused=True)
+    try:
+        rpc("approval.resolve", id=question_id, decision="answer", feedback=answer)
+        assert not pending_for_member()
+        blocked = bridge.refused("accept_delegation", assignment_id=assignment_id)
+        assert "未送达" in blocked, blocked
+    finally:
+        rpc("background.setPaused", todoId=todo_id, paused=False)
+
+    reply = wait_for_member_turn(daemon, assignment_id, answer)
+    assert reply["data"]["questionAnswer"]["actionId"] == question_id, reply
+
+    def replies_delivered():
+        runs = [r for r in rpc("background.inspect", todoId=todo_id)["runs"]
+                if r["sessionId"] == assignment_id and r["source"] in ("approval", "question")]
+        assert any(r["key"] == f"question:{question_id}" for r in runs), runs
+        return all(r["status"] == "delivered" for r in runs)
+
+    eventually(replies_delivered)
+    assert not pending_for_member()
+
+    note = "确认是前缀里带了时间戳"
+    accepted = bridge.tool("accept_delegation", assignment_id=assignment_id, note=note)
+    assert "已采纳" in accepted and title in accepted, accepted
+    saved = daemon.transcript(assignment_id)["session"]["assignment"]
+    assert saved["acceptedAt"] and saved["note"] == note, saved
+    assert saved["progress"]["sessionId"] == assignment_id and saved["progress"]["percent"] == 75, saved
+    snapshot = rpc("app.bootstrap")
+    current = next(t for t in snapshot["todos"] if t["id"] == todo_id)
+    assert current["status"] == "in_progress" and not current["completedAt"], current
+    for field in ("assigneeAgentId", "progress", "progressReport"):
+        assert current.get(field) == parent.get(field), (field, current)
+    assert any(m["scopeId"] == todo_id and title in m["content"] and note in m["content"]
+               for m in snapshot["memories"]), snapshot["memories"]
+
+
 def agent_tools_scenario(daemon):
     """The Agent's own tools: follow-up, memory and a durable approval."""
     rpc = daemon.rpc
@@ -299,9 +424,9 @@ def agent_tools_scenario(daemon):
         assert too_soon["isError"], too_soon
 
         def followup_ran():
-            prompts = [e["text"] for e in daemon.transcript(session_id)["events"]
-                       if e["kind"] == "user_message"]
-            return "检查冒烟 CI 结果" in prompts
+            history = daemon.transcript(session_id)
+            prompts = [e["text"] for e in history["events"] if e["kind"] == "user_message"]
+            return "检查冒烟 CI 结果" in prompts and history["session"]["status"] == "waiting_input"
 
         eventually(followup_ran, timeout=40)
         assert "当前没有待执行的跟进" in bridge.tool("cancel_followup")
@@ -325,40 +450,16 @@ def agent_tools_scenario(daemon):
         assert linked["pullRequests"][0]["repo"] == "agenta-smoke/nonexistent", linked
         assert linked["pullRequests"][0]["state"] == "open", linked
 
-        # A lead hands work to a group member and judges the result.
-        snapshot = rpc("app.bootstrap")
-        group = snapshot["groups"][0]
-        helper = rpc("agent.create", name="小查", runtime="fake", model="fake-smart")
-        rpc("group.addMember", groupId=group["id"], agentId=helper["id"])
-        assert "已把" in bridge.tool("delegate", agent="小查", title="查命中率为什么掉到 92%",
-                                     prompt="只看只读指标，找出原因，不要改配置")
-        snapshot = rpc("app.bootstrap")
-        child = next(t for t in snapshot["todos"] if t.get("parentId") == todo["id"])
-        assert child["status"] == "in_progress" and child["assigneeAgentId"] == helper["id"], child
-        assert "查命中率为什么掉到 92%" in bridge.tool("check_delegations")
-        assert "小查" in bridge.tool("steer_delegation", todo_id=child["id"], message="先只看只读指标")
-        assert "已验收" in bridge.tool("accept_delegation", todo_id=child["id"],
-                                       note="确认是前缀里带了时间戳")
-        snapshot = rpc("app.bootstrap")
-        child = next(t for t in snapshot["todos"] if t["id"] == child["id"])
-        assert child["status"] == "done" and child["progress"] == 100, child
-        assert any(m["scopeId"] == todo["id"] and "验收" in m["content"]
-                   for m in snapshot["memories"]), snapshot["memories"]
-        # A member cannot fan out further, and a non-lead cannot accept.
-        child_session = next(s for s in rpc("session.list") if s.get("todoId") == child["id"])
-        member_bridge = Bridge(daemon, child_session["id"])
-        try:
-            refused = member_bridge.call("tools/call", {"name": "delegate", "arguments": {
-                "agent": "Tools", "title": "再往下派", "prompt": "不行"}})
-            assert refused["isError"] and "只有组长" in refused["content"][0]["text"], refused
-        finally:
-            member_bridge.close()
+        shared_assignment_scenario(daemon, bridge, todo["id"], session_id)
 
         bridge.tool("request_approval", title="把冒烟 Todo 标记完成", detail="CI 已通过",
                     action={"kind": "todoComplete"})
         snapshot = rpc("app.bootstrap")
-        pending = [a for a in snapshot["pendingActions"] if a["todoId"] == todo["id"]]
-        assert len(pending) == 1 and pending[0]["status"] == "pending", pending
+        pending = [a for a in snapshot["pendingActions"]
+                   if a["todoId"] == todo["id"] and a["status"] == "pending"]
+        assert len(pending) == 1 and pending[0]["sessionId"] == session_id, pending
+        assert pending[0]["action"]["kind"] == "todoComplete", pending
+        approval_id = pending[0]["id"]
         attention = next(t for t in snapshot["todos"] if t["id"] == todo["id"])
         assert attention["status"] == "needs_me" and "等待批准" in attention["needsMeReason"]
         memories = [m for m in snapshot["memories"]
@@ -371,11 +472,11 @@ def agent_tools_scenario(daemon):
     daemon.stop()
     daemon.start()
     snapshot = rpc("app.bootstrap")
-    pending = [a for a in snapshot["pendingActions"] if a["todoId"] == todo["id"]]
-    assert len(pending) == 1 and pending[0]["status"] == "pending", pending
+    pending = [a for a in snapshot["pendingActions"]
+               if a["todoId"] == todo["id"] and a["status"] == "pending"]
+    assert len(pending) == 1 and pending[0]["id"] == approval_id, pending
     assert any(m["scopeId"] == todo["id"] for m in snapshot["memories"])
 
-    approval_id = pending[0]["id"]
     resolved = rpc("approval.resolve", id=approval_id, decision="approve")
     assert resolved["status"] == "approved" and "完成" in resolved["result"], resolved
     todo = next(t for t in rpc("todo.list") if t["id"] == todo["id"])
@@ -387,7 +488,7 @@ def agent_tools_scenario(daemon):
     # A decision is final: the same action cannot be executed twice.
     replay = rpc_raw(daemon, "approval.resolve", id=approval_id, decision="approve")
     assert replay.get("error") and "已经处理过" in replay["error"]["message"], replay
-    print("PASS: agent-scheduled follow-up, memory, durable approval across restart")
+    print("PASS: agent-scheduled follow-up, shared assignments, memory, durable approval across restart")
 
 
 def rpc_raw(daemon, method, **params):

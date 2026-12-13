@@ -102,10 +102,9 @@ async fn read_run(
         && Start::deserialize(&payload).is_ok_and(|start| {
             start.todo_id == todo.id
                 && (!start.followup || start.prompt.is_some_and(|prompt| !prompt.trim().is_empty()))
-                && (!response
-                    || (start.followup && start.session_id.is_some()))
+                && (!response || (start.followup && start.session_id.is_some()))
         })
-        && !actions::is_successful_completion_callback(conn, &key, &todo.id).await?;
+        && !actions::is_obsolete_completion_callback(conn, &key, &todo.id).await?;
     let reason = note.map(str::to_owned).or(row.try_get("error")?);
     let record = BackgroundRun {
         retry_of: key.strip_prefix("retry:").map(str::to_owned),

@@ -190,6 +190,7 @@ async fn cross_runtime_handoff_preserves_history_worktree_and_todo() {
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: None,
+        assignment: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
@@ -314,6 +315,7 @@ async fn switching_agent_mid_conversation_updates_membership_and_passes_scope_ch
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: None,
+        assignment: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
@@ -391,6 +393,7 @@ async fn same_runtime_codex_switch_keeps_native_id_and_resets_fast_for_non_fast_
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: None,
+        assignment: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
@@ -486,6 +489,7 @@ async fn stopped_acp_switch_updates_model_effort_and_strips_stale_effort_options
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: None,
+        assignment: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();
@@ -568,6 +572,7 @@ async fn busy_session_rejects_runtime_or_agent_switch() {
             last_turn_outcome: None,
             sidebar: None,
             codex_account_id: None,
+            assignment: None,
             default_approval_reviewer: Default::default(),
         };
         state.store.save_session(&session).await.unwrap();
@@ -667,6 +672,7 @@ async fn configure_target_preserves_agent_reasoning_effort_when_switching_agents
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: None,
+        assignment: None,
         default_approval_reviewer: Default::default(),
     };
     state.store.save_session(&session).await.unwrap();

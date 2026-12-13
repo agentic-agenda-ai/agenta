@@ -1,0 +1,108 @@
+.work-tool-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 28px;
+  align-items: start;
+  min-width: 0;
+  margin-block: 4px;
+  background: var(--t3-code-background);
+  border: 1px solid var(--t3-contrast-border);
+  border-radius: 8px;
+}
+
+.work-tool-block > .transcript-tool-output {
+  margin: 0;
+  padding: 8px 6px 8px 10px;
+  background: transparent;
+  border: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  color: var(--t3-contrast-foreground);
+}
+
+.work-tool-block > .work-tool-copy {
+  margin-block-start: 4px;
+}
+
+.work-tool {
+  container: work-tool-row / inline-size;
+}
+
+.work-tool.transcript-milestone-static {
+  flex-wrap: wrap;
+}
+
+.work-tool.transcript-milestone-static > .transcript-milestone-subject {
+  flex-basis: 6em;
+}
+
+.work-tool > summary > .transcript-milestone-label,
+.work-tool.transcript-milestone-static > .transcript-milestone-label {
+  max-width: 48%;
+}
+
+.work-tool .transcript-milestone-state[data-state="declined"] {
+  color: var(--t3-warning-foreground);
+}
+
+.work-tool > .transcript-activity-content {
+  margin-inline-start: 14px;
+  padding-block: 0;
+  border-inline-start: none;
+}
+
+.work-tool[data-tone="error"] > .transcript-activity-content {
+  border-inline-start: 2px solid color-mix(in srgb, var(--t3-error-foreground) 45%, transparent);
+}
+
+@container work-tool-row (max-width: 380px) {
+  .work-tool[data-inline] > summary:has(.transcript-milestone-state) {
+    display: grid;
+    grid-template-columns: 16px minmax(0, max-content) minmax(0, 1fr) 14px;
+    row-gap: 2px;
+  }
+
+  .work-tool > summary:has(.transcript-milestone-state) > .transcript-milestone-label {
+    max-width: 9em;
+  }
+
+  .work-tool[data-inline] > summary > .transcript-milestone-state {
+    grid-area: 2 / 2 / 3 / 4;
+    margin-inline-start: 0;
+    white-space: normal;
+  }
+
+  .work-tool > summary:has(.transcript-milestone-state) > .transcript-milestone-chevron {
+    grid-area: 1 / 4 / 3 / 5;
+  }
+}
+
+.work-tool-issues-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--t3-contrast-secondary-label);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.work-tool-issues-toggle:hover {
+  background: var(--t3-contrast-accent);
+  color: var(--t3-contrast-foreground);
+}
+
+.work-tool-issues-toggle[aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
+
+.work-tool > summary:focus-visible,
+.work-tool-issues-toggle:focus-visible,
+.work-tool-block > :focus-visible {
+  outline: 2px solid var(--t3-ring);
+  outline-offset: -2px;
+}

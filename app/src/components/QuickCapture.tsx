@@ -1,7 +1,7 @@
 import { SharedQuickCapture } from "./SharedQuickCapture";
 import { projectName } from "../lib/personalProjects";
 import { t } from "../lib/i18n";
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Priority, Quadrant, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { groupAllowsWorkspace, priorityLabel, quadrantLabel, runtimeLabel } from "../lib/format";
@@ -80,7 +80,6 @@ export function QuickCapture({
   const [askedToStart, setAskedToStart] = useState(false);
   const [creatingTarget, setCreatingTarget] = useState<"group" | "agent" | null>(null);
   const [showTodoOptions, setShowTodoOptions] = useState(false);
-  const [triage, setTriage] = useState<{ text: string; workspaceId: string | null; suggestion: TriageSuggestion } | null>(null);
   const [showCommands, setShowCommands] = useState(false);
   const [caret, setCaret] = useState(-1);
   const [activeCommand, setActiveCommand] = useState(0);
@@ -152,7 +151,19 @@ export function QuickCapture({
   const canUseWorkspace = (group: (typeof groups)[number]) =>
     !workspaceId || allowsWorkspace(group, workspaceId);
   const eligible = (id?: string | null) => groups.find((group) => group.id === id && canUseWorkspace(group))?.id;
-  const suggestion = !sendToInbox && triage?.text === triageText && triage.workspaceId === workspaceId ? triage.suggestion : undefined;
+  // Preview and quick start share one lookup. Changing input or reconnecting retires
+  // both the result and any intent to start, even if the text later changes back.
+  const lookup = useMemo(() => {
+    let request: Promise<TriageSuggestion | null> | undefined;
+    return () => request ??= rpc<TriageSuggestion>("router.suggest", { text: triageText, workspaceId }, { quiet: true })
+      .catch(() => null)
+      .finally(() => { request = undefined; });
+  }, [rpc, store, text, triageText, workspaceId, workspace, online, sharing, bootstrap?.router, bootstrap?.groups,
+    bootstrap?.settings.defaultGroupId, project]);
+  const [triage, setTriage] = useState<{ lookup: typeof lookup; suggestion: TriageSuggestion | null }>();
+  const [pendingStart, setPendingStart] = useState<{ lookup: typeof lookup; draft: typeof draft }>();
+  const routing = pendingStart?.lookup === lookup && pendingStart.draft === draft;
+  const suggestion = !sendToInbox && triage?.lookup === lookup ? triage.suggestion : undefined;
   const routedGroupId = manualTodo || saveOnly ? undefined : eligible(suggestion?.groupId);
   // The router still includes legacy directory defaults and wildcard rules in its suggestion.
   const explicitRule = routedGroupId && bootstrap?.router?.rules.some((rule) =>
@@ -198,10 +209,12 @@ export function QuickCapture({
   const choosingCommand = (!command && commandOptions.length > 0) || (commands.length > 0 && trimmedText === "/");
   const noEligibleGroups = !groups.some(canUseWorkspace);
   const needsCommandBody = !!command && !title;
+  const needsLookup = !!title && !manualTodo && todoFields && !saveOnly && chosenGroup === null && !noEligibleGroups && !suggestion;
   const canStart = (Boolean(groupId && !invalidGroup) || Boolean(directAgent && !invalidAgent)) && !saveOnly;
-  const needsGroup = !invalidGroup && !invalidAgent && !canStart && !!title && (startCommand || (!command && !chat && askedToStart));
+  const canRequestStart = canStart || needsLookup;
+  const needsGroup = !invalidGroup && !invalidAgent && !canRequestStart && !!title && (startCommand || (!command && !chat && askedToStart));
   const canSubmit = !!title && !manualTitle?.needsShortening && !invalidProject && !invalidWorkspace && !invalidGroup && !invalidAgent && !invalidDates &&
-    !choosingCommand && (!startCommand || canStart)
+    !choosingCommand && (!startCommand || canRequestStart)
     && !locked && online;
   const primaryLabel = command ? commandLabels[command.action]
     : manualTodo ? t("创建 Todo") : chat ? t("开始对话") : t("只创建");
@@ -223,9 +236,13 @@ export function QuickCapture({
     const off = standalone ? window.agenta?.onCaptureFocus?.(() => {
       textarea.current?.focus();
     }) : undefined;
+    // Electron hides the capture window without unmounting it.
+    const onVisibilityChange = () => { if (document.hidden) setPendingStart(undefined); };
+    if (standalone) document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       mountedStore.current = null;
       off?.();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [standalone, store]);
 
@@ -254,29 +271,48 @@ export function QuickCapture({
   }, [manualTodo, invalidDates]);
 
   useEffect(() => {
-    if (!online || sharing || !title || choosingCommand || invalidProject || invalidWorkspace ||
-      triageText.trim().length < 2 || chat || sendToInbox) return;
+    if (!online || sharing || !title || choosingCommand || invalidProject || invalidWorkspace || chat || sendToInbox || locked ||
+      suggestion || (!routing && (triageText.trim().length < 2 || suggestion === null))) return;
     let cancelled = false;
-    const handle = window.setTimeout(async () => {
-      try {
-        const result = await rpc<TriageSuggestion>("router.suggest", { text: triageText, workspaceId });
-        if (!cancelled) setTriage({ text: triageText, workspaceId, suggestion: result });
-      } catch {
-        // RPC failures are shown by useApp.
+    async function resolveRoute() {
+      const result = await lookup();
+      if (cancelled) return;
+      // No match is a valid route to the configured default. A failed lookup
+      // or a group we can no longer use must never silently choose another team.
+      const usable = result && (result.groupId === null || eligible(result.groupId)) ? result : null;
+      setTriage({ lookup, suggestion: usable });
+      if (routing && !usable) {
+        setPendingStart(undefined);
+        toast(t("无法确认自动分派，未创建 Todo。请重试或手动选择执行者。"), "error");
       }
-    }, 250);
+    }
+    const handle = routing ? undefined : window.setTimeout(resolveRoute, 250);
+    if (routing) void resolveRoute();
     return () => {
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [text, triageText, rpc, chat, sendToInbox, workspaceId, title, choosingCommand, sharing, invalidProject, invalidWorkspace, online]);
+  }, [lookup, triageText, chat, sendToInbox, title, choosingCommand, sharing, invalidProject, invalidWorkspace,
+    online, locked, suggestion, routing, toast]);
+
+  useEffect(() => {
+    if (!pendingStart) return;
+    if (routing && canSubmit) {
+      if (!suggestion) return;
+      // Submit through the same render that resolved the form's target and priority.
+      void submit(true);
+    }
+    setPendingStart(undefined);
+  }, [pendingStart, routing, canSubmit, suggestion]);
 
   function close() {
+    setPendingStart(undefined);
     if (standalone) window.agenta?.closeCapture();
     onClose?.();
   }
 
   function openSessions(sessionId?: string) {
+    setPendingStart(undefined);
     if (standalone) window.agenta?.openStandaloneSessions(sessionId);
     else onOpenSessions?.(sessionId);
     close();
@@ -350,6 +386,10 @@ export function QuickCapture({
     if (!online) return;
     if (start !== undefined) {
       if (!canSubmit || store.getSnapshot().draft !== draft) return;
+      if ((startCommand || start) && needsLookup) {
+        if (!routing) setPendingStart({ lookup, draft });
+        return;
+      }
       if (start && !command && !chat && !canStart) {
         setAskedToStart(true);
         return;
@@ -437,7 +477,6 @@ export function QuickCapture({
         ? { text: value, doneWhen: null, dueDate: null, plannedStart: "", priority: null, quadrant: null, tagsText: "" }
         : { text: value },
     );
-    setTriage(null);
     setAskedToStart(false);
   }
 
@@ -451,7 +490,6 @@ export function QuickCapture({
   }
 
   function changeWorkspace(workspaceChoice: string | null) {
-    setTriage(null);
     store.edit({ workspaceChoice });
   }
 
@@ -468,7 +506,6 @@ export function QuickCapture({
     if (completed.text === text) input?.setSelectionRange(completed.caret, completed.caret);
     else caretAfterCommand.current = completed.caret;
     store.edit({ text: completed.text });
-    setTriage(null);
     setShowCommands(false);
   }
 
@@ -499,7 +536,7 @@ export function QuickCapture({
     }
     if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
       event.preventDefault();
-      if (!event.repeat) void submit(event.metaKey || event.ctrlKey);
+      if (!event.repeat && !routing) void submit(event.metaKey || event.ctrlKey);
     }
   }
 
@@ -986,13 +1023,13 @@ export function QuickCapture({
             <button type="button" className="ghost-button" disabled={locked || !!draft.pending}
               onClick={() => switchCapture(true)}>{t("选择共享项目")}</button>
           ) : null}
-          {!command && !chat && canStart ? (
-            <button type="button" className="ghost-button" disabled={!canSubmit} onClick={() => void submit(true)}>
-              {t("创建并开始")}
+          {!command && !chat && canRequestStart ? (
+            <button type="button" className="ghost-button" disabled={!canSubmit || routing} onClick={() => void submit(true)}>
+              {routing ? t("正在匹配小组…") : t("创建并开始")}
             </button>
           ) : null}
-          <button type="button" className="primary-button" disabled={!canSubmit} onClick={() => void submit(false)}>
-            {operation === "submit" ? t("创建中…") : primaryLabel}
+          <button type="button" className="primary-button" disabled={!canSubmit || routing} onClick={() => void submit(false)}>
+            {operation === "submit" ? t("创建中…") : routing && startCommand ? t("正在匹配小组…") : primaryLabel}
           </button>
         </div>
       </div>

@@ -231,6 +231,7 @@ pub(crate) async fn fork_locked(
     let now = Utc::now();
     let mut session = Session {
         id: fork_id,
+        assignment: None,
         todo_id: None,
         worktree_path: None,
         branch: None,

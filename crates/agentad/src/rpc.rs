@@ -298,7 +298,7 @@ async fn dispatch_inner(
             to_value(json!({"cancelled": cancelled}))
         }
         "delegation.create" => {
-            let delegation = crate::agent_tools::delegate(state, parse(params)?).await?;
+            let delegation = Box::pin(crate::agent_tools::delegate(state, parse(params)?)).await?;
             to_value(delegation)
         }
         "delegation.list" => {
@@ -1918,6 +1918,11 @@ pub(crate) async fn session_dependency_block(
     state: &AppState,
     session: &Session,
 ) -> Result<Option<String>, RpcError> {
+    if session.assignment.is_some() {
+        if let Err(error) = crate::agent_tools::validate_member_session(state, session).await {
+            return Ok(Some(error.message));
+        }
+    }
     if let Some(id) = &session.todo_id {
         if let Some(todo) = state.store.get_todo(id).await.map_err(internal)? {
             return service::todo_dependency_block(&state.store, &todo)
@@ -2653,8 +2658,21 @@ pub(crate) async fn create_session(
 
 pub(crate) async fn create_session_locked(
     state: &AppState,
+    params: CreateSessionParams,
+    session_id: Id,
+) -> Result<Session, RpcError> {
+    Box::pin(create_scoped_session_locked(
+        state, params, session_id, None,
+    ))
+    .await
+}
+
+// Assignment provenance is only issued by the validated team dispatcher.
+pub(crate) async fn create_scoped_session_locked(
+    state: &AppState,
     mut params: CreateSessionParams,
     session_id: Id,
+    assignment: Option<agenta_protocol::MemberAssignment>,
 ) -> Result<Session, RpcError> {
     let shared = crate::space_worker::is_shared_session(&session_id);
     let request = create_request(params.request_id.take(), &params)?;
@@ -2872,6 +2890,7 @@ pub(crate) async fn create_session_locked(
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: agent.codex_account_id.clone(),
+        assignment: assignment.map(Box::new),
         default_approval_reviewer: agent.approval_reviewer,
     };
     let has_custom_initial_prompt = params
@@ -3038,9 +3057,10 @@ async fn build_session_context_notes(
         Some(group_id) => state.store.get_group(group_id).await.map_err(internal)?,
         None => None,
     };
-    let is_lead = group
-        .as_ref()
-        .is_some_and(|group| group.lead_agent_id == agent.id);
+    let is_lead = session.assignment.is_none()
+        && group
+            .as_ref()
+            .is_some_and(|group| group.lead_agent_id == agent.id);
     if agent.runtime != RuntimeKind::Codex
         && include_acp_persona
         && !agent.system_prompt.trim().is_empty()
@@ -3139,6 +3159,12 @@ async fn build_session_context_notes(
     }
     if todo.is_some() && state.mcp_bin.is_some() && agent.runtime != RuntimeKind::Fake {
         notes.push(agenta_runtime::agent_tools_hint(is_lead));
+    }
+    if let Some(work) = &session.assignment {
+        notes.push(format!(
+            "你和组长共同完成同一个 Todo。你的分工是「{}」。仅汇报这份分工的进展，完成后直接回复结论、证据和未决问题，交给组长汇总。不要再次委派或申请完成整个 Todo。\n分工说明：{}",
+            work.title, work.prompt
+        ));
     }
     if agent.runtime != RuntimeKind::Fake && session.worktree_path.is_some() {
         notes.push("在 Agenta 聊天里交付截图或文件时，把文件保存到当前会话工作目录内，确认文件存在，再用相对路径发送 Markdown 链接。".into());
@@ -3394,6 +3420,9 @@ async fn acp_recovery_merges_only_the_sessions_group_and_membership_grants() {
 
 async fn handle_todo_update(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
     let params: UpdateTodoParams = parse(params)?;
+    if params.status.is_some_and(|status| !status.is_open()) {
+        crate::agent_tools::ensure_team_quiet(state, &params.id).await?;
+    }
     if let Some(ref group_id) = params.group_id {
         if state
             .store
@@ -3436,6 +3465,9 @@ async fn handle_todo_update(state: &AppState, params: Option<Value>) -> Result<V
 
 async fn handle_todo_complete(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
     let params: SetTodoDoneParams = parse(params)?;
+    if params.done {
+        crate::agent_tools::ensure_team_quiet(state, &params.id).await?;
+    }
     let todo = service::update_todo(
         &state.store,
         UpdateTodoParams {
@@ -3494,6 +3526,7 @@ async fn handle_todo_delete(state: &AppState, params: Option<Value>) -> Result<V
                 session.branch = None;
             }
             session.todo_id = None;
+            session.assignment = None;
             session.status = SessionStatus::Interrupted;
             session.turn_id = None;
             session.pending_approval = None;

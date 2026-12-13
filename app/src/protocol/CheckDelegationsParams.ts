@@ -2,6 +2,6 @@
 
 export type CheckDelegationsParams = { sessionId: string, 
 /**
- * One child Todo, or every child when omitted.
+ * Member session ID or legacy child Todo ID. Omit to list all assignments.
  */
-todoId?: string | null, };
+assignmentId?: string | null, };

@@ -418,7 +418,7 @@ async fn sync_todo(
             state.broadcast(ServerEvent::TodoUpserted { todo });
         }
     }
-    if event.kind == SessionEventKind::Plan {
+    if event.kind == SessionEventKind::Plan && owns_plan(state, &todo, session).await? {
         let steps = parse_plan(event);
         if !steps.is_empty() {
             let done = steps
@@ -426,6 +426,7 @@ async fn sync_todo(
                 .filter(|step| step.status == StepStatus::Done)
                 .count();
             todo.progress = ((done * 100) / steps.len()) as i32;
+            todo.plan_session_id = Some(session.id.clone());
             todo.plan = steps;
             changed = true;
         }
@@ -437,6 +438,38 @@ async fn sync_todo(
         state.broadcast(ServerEvent::TodoUpserted { todo });
     }
     Ok(())
+}
+
+// Keep an independent conversation from replacing the shared plan. An
+// archived, detached or reassigned owner hands it off on the next plan event.
+async fn owns_plan(
+    state: &AppState,
+    todo: &agenta_protocol::Todo,
+    session: &Session,
+) -> anyhow::Result<bool> {
+    if session.assignment.is_some()
+        || agenta_core::service::session_scope_block(&state.store, session, todo)
+            .await?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    let Some(id) = todo
+        .plan_session_id
+        .as_ref()
+        .filter(|id| **id != session.id)
+    else {
+        return Ok(true);
+    };
+    let Some(owner) = state.store.get_session(id).await? else {
+        return Ok(true);
+    };
+    Ok(matches!(
+        owner.status,
+        SessionStatus::Completed | SessionStatus::Archived
+    ) || agenta_core::service::session_scope_block(&state.store, &owner, todo)
+        .await?
+        .is_some())
 }
 
 async fn remaining_reason(

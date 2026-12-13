@@ -1071,7 +1071,7 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
         }
     }
     if lark_group {
-        prompt.push_str("\n完成 Todo 工作后，请将简短的最终结果通过 Agenta MCP 的 request_approval 提交 larkReply。Agenta 根据群触发设置自动授权或请用户批准，再回复原话题。进度、告警和等待中的事项请留在 Todo 对话里。用户明确要求不回帖时，跳过这一步。\n");
+        prompt.push_str("\n仅由主会话回复原话题。主会话完成 Todo 工作后，请将简短的最终结果通过 Agenta MCP 的 request_approval 提交 larkReply。Agenta 根据群触发设置自动授权或请用户批准，再回复原话题。进度、告警和等待中的事项请留在 Todo 对话里。用户明确要求不回帖时，跳过这一步。\n");
     }
     prompt.push_str("\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。");
     prompt
@@ -1109,16 +1109,22 @@ pub fn agent_tools_hint(is_lead: bool) -> String {
          - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前会话安排一次自动跟进；到点会唤醒这段对话。再次调用会替换该会话的待执行跟进。收到包含时间的成功回执后才能告诉用户已安排。调用失败时向用户说明原因。\n\
          - cancel_followup：不再需要跟进时取消。\n\
          - recall：只读检索用户记下的记忆（本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用；记忆由用户手动维护，阶段进展请用 report_progress。\n\
-         - report_progress：达成阶段结果或遇到阻塞时，更新当前 Todo 的进度百分比和简短说明，供用户在列表和详情查看。\n\
-         - request_approval：通过 Agenta 提交飞书最终结果、GitHub PR 评论或 Todo 验收。符合群触发策略的飞书结果可自动投递，其余动作需要用户批准。\n\
+         - 达成阶段结果或遇到阻塞时，用 report_progress 汇报百分比和简短说明。主会话更新 Todo 整体进度，成员分工会话只更新自己的进度。\n\
+         - 通过 request_approval 提交 GitHub PR 评论。主会话还可提交 Todo 验收（todoComplete）或飞书最终结果（larkReply）。符合群触发策略的飞书结果可自动投递，其余动作需要用户批准。\n\
          - link_pull_request：用 gh 建好 PR 后，把 PR 记在当前 Todo 上；CI 失败、review 要求修改或合并时会回到这段对话。\n\
          - create_todo：发现不属于当前 Todo 的事，记成一个新 Todo 并归到同一个组；它不会自动开始，由用户安排。",
     );
     if is_lead {
         hint.push_str(
-            "\n- delegate / check_delegations / steer_delegation / accept_delegation：你是这个小组的组长。\
-             可以把能独立完成的部分委派给组内成员，各自开会话推进；用 check_delegations 看结论，\
-             用 steer_delegation 补充说明，确认后 accept_delegation 验收。验收结论会写进当前 Todo 的记忆。",
+            "\n- 你是组长。用 delegate 在同一个 Todo 下为成员开独立会话，明确分工范围和验证要求。并行修改时划分文件边界。\
+             保留返回的 assignment_id（成员会话 ID），用它调用 check_delegations、steer_delegation 或 accept_delegation。旧委派沿用子任务的 todo_id。\n\
+             - 用 check_delegations 查看进度和结论，也可省略 ID 查看全部分工。需修改时用 steer_delegation 补充说明。排队或发送中都未确认送达，队列暂停时请提示用户检查，避免重复提交。\n\
+             - 核实成员结果后用 accept_delegation 采纳分工。采纳不会完成主 Todo。汇总并验证整体结果后，单独用 request_approval(todoComplete) 提交主 Todo 验收。",
+        );
+    } else {
+        hint.push_str(
+            "\n- 如果本会话承担组长分配的分工，只处理分工范围内的工作，遇到阻塞用 report_progress 说明原因。\
+             完成后直接回复结论、证据和未决问题，交给组长汇总，无需等待采纳。不要再次分派，禁止调用 request_approval(todoComplete)。",
         );
     }
     hint.push_str("\n不要用 sleep 或轮询等待；用 schedule_followup。");
@@ -1273,6 +1279,19 @@ mod tests {
     }
 
     #[test]
+    fn delegation_hints_separate_member_reports_from_todo_acceptance() {
+        let lead = agent_tools_hint(true);
+        assert!(lead.contains("同一个 Todo") && lead.contains("assignment_id（成员会话 ID）"));
+        assert!(lead.contains("todo_id") && lead.contains("采纳不会完成主 Todo"));
+        assert!(lead.contains("队列暂停") && lead.contains("提交主 Todo 验收"));
+        let member = agent_tools_hint(false);
+        assert!(member.contains("report_progress") && member.contains("只更新自己的进度"));
+        assert!(member.contains("直接回复结论"));
+        assert!(member.contains("禁止调用 request_approval(todoComplete)"));
+        assert!(!member.contains("accept_delegation"));
+    }
+
+    #[test]
     fn todo_prompt_keeps_description_and_source() {
         let mut todo = Todo::new("#42 Fix reconnect");
         todo.description = "After a daemon restart the UI stays offline.".to_string();
@@ -1316,6 +1335,7 @@ mod tests {
         assert!(prompt.contains("仅在缺少会阻碍执行或验收的关键条件时提问"));
         assert!(!prompt.contains("请先向我确认"));
         assert!(prompt.contains("完成 Todo 工作后，请将简短的最终结果"));
+        assert!(prompt.contains("仅由主会话回复原话题"));
         assert!(prompt.contains("request_approval 提交 larkReply"));
         assert!(prompt.contains("进度、告警和等待中的事项请留在 Todo 对话里"));
         assert!(prompt.contains("用户明确要求不回帖时，跳过这一步"));

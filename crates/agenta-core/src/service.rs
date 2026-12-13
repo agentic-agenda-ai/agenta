@@ -707,6 +707,64 @@ pub async fn restart_candidate_seq(store: &Store, session: &Session) -> Result<O
     Ok(seq)
 }
 
+/// Recheck the current Todo and group before delivering background work.
+/// A member acts on a lead's assignment, but keeps their own membership and
+/// workspace grants. Reassignment must never redirect a queued reply.
+pub async fn session_scope_block(
+    store: &Store,
+    session: &Session,
+    todo: &Todo,
+) -> Result<Option<&'static str>> {
+    let owner = if let Some(work) = &session.assignment {
+        if work.accepted_at.is_some() || !todo.status.is_open() {
+            return Ok(Some("这份分工已采纳或 Todo 已结束，无法再推进"));
+        }
+        if session.membership_id.is_none() || session.group_id.is_none() {
+            return Ok(Some("会话成员授权已移除"));
+        }
+        &work.source_agent_id
+    } else {
+        &session.agent_id
+    };
+    if session.todo_id.as_ref() != Some(&todo.id)
+        || session.group_id != todo.group_id
+        || (todo.assignee_is_explicit && todo.assignee_agent_id.as_ref() != Some(owner))
+        || (!todo.workspace_ids.is_empty()
+            && !session
+                .workspace_id
+                .as_ref()
+                .is_some_and(|id| todo.workspace_ids.contains(id)))
+        || (todo.temporary_workspace && session.workspace_id.is_some())
+    {
+        return Ok(Some("当前会话的任务授权已变更"));
+    }
+    if let Some(group_id) = &session.group_id {
+        let Some(group) = store.get_group(group_id).await? else {
+            return Ok(Some("会话小组已移除"));
+        };
+        if session.assignment.is_some() && group.lead_agent_id != *owner {
+            return Ok(Some("原组长已变更，请由新组长重新分工"));
+        }
+        if session
+            .workspace_id
+            .as_ref()
+            .is_some_and(|id| !group.allows_workspace(id))
+        {
+            return Ok(Some("小组无权访问会话工作区"));
+        }
+        if let Some(membership_id) = &session.membership_id {
+            if !store.list_memberships().await?.iter().any(|member| {
+                member.id == *membership_id
+                    && member.agent_id == session.agent_id
+                    && member.group_id == *group_id
+            }) {
+                return Ok(Some("会话成员授权已移除"));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub async fn allows_native_recovery(store: &Store, session: &Session) -> Result<bool> {
     if session.runtime == RuntimeKind::Fake
         || !matches!(session.status, SessionStatus::Failed | SessionStatus::Interrupted)
@@ -722,6 +780,7 @@ pub async fn allows_native_recovery(store: &Store, session: &Session) -> Result<
         };
         if !todo.status.is_open()
             || todo.status == TodoStatus::Blocked
+            || session_scope_block(store, session, &todo).await?.is_some()
             || todo_dependency_block(store, &todo).await?.is_some()
             || crate::actions::has_queued_question_reply_on(store.pool(), todo_id, Some(&session.id))
                 .await?
@@ -976,7 +1035,7 @@ pub async fn report_progress(
     store: &Store,
     params: ReportProgressParams,
     now: DateTime<Utc>,
-) -> Result<(Todo, bool)> {
+) -> Result<(Todo, Option<agenta_protocol::ServerEvent>)> {
     let summary = params.summary.trim();
     ensure!(
         (0..=100).contains(&params.percent),
@@ -987,7 +1046,7 @@ pub async fn report_progress(
         "进展说明须为 1 到 500 个字符"
     );
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    let session: Session = Store::get_on(&mut *tx, "session", &params.session_id)
+    let mut session: Session = Store::get_on(&mut *tx, "session", &params.session_id)
         .await?
         .context("会话不存在")?;
     let todo_id = session
@@ -998,23 +1057,38 @@ pub async fn report_progress(
         .await?
         .context("Todo 已删除")?;
     ensure!(todo.status.is_open(), "Todo 已完成或归档");
-    let duplicate = todo.progress_report.as_ref().is_some_and(|report| {
+    let slot = match session.assignment.as_mut() {
+        Some(work) => {
+            ensure!(work.accepted_at.is_none(), "这份分工已采纳");
+            &mut work.progress
+        }
+        None => &mut todo.progress_report,
+    };
+    if slot.as_ref().is_some_and(|report| {
         report.session_id == session.id
             && report.percent == params.percent
             && report.summary == summary
-    });
-    if !duplicate {
-        todo.progress_report = Some(TodoProgressReport {
-            percent: params.percent,
-            summary: summary.to_owned(),
-            session_id: session.id,
-            agent_id: session.agent_id,
-            reported_at: now,
-        });
-        Store::save_todo_on(&mut tx, &todo).await?;
+    }) {
+        tx.commit().await?;
+        return Ok((todo, None));
     }
+    *slot = Some(TodoProgressReport {
+        percent: params.percent,
+        summary: summary.to_owned(),
+        session_id: session.id.clone(),
+        agent_id: session.agent_id.clone(),
+        reported_at: now,
+    });
+    let update = if session.assignment.is_some() {
+        session.updated_at = now;
+        Store::put_on(&mut *tx, "session", &session.id, &session).await?;
+        agenta_protocol::ServerEvent::SessionUpserted { session }
+    } else {
+        Store::save_todo_on(&mut tx, &todo).await?;
+        agenta_protocol::ServerEvent::TodoUpserted { todo: todo.clone() }
+    };
     tx.commit().await?;
-    Ok((todo, !duplicate))
+    Ok((todo, Some(update)))
 }
 
 pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo> {
@@ -1170,6 +1244,7 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
         todo.progress = progress.clamp(0, 100);
     }
     if let Some(plan) = params.plan {
+        todo.plan_session_id = None;
         todo.plan = plan;
         let total = todo.plan.len() as f32;
         let done = todo
@@ -1598,6 +1673,7 @@ mod tests {
             last_turn_outcome: None,
             sidebar: None,
             codex_account_id: None,
+            assignment: None,
             default_approval_reviewer: Default::default(),
         };
         store.save_session(&session).await.unwrap();
@@ -1761,6 +1837,7 @@ mod tests {
             last_turn_outcome: None,
             sidebar: None,
             codex_account_id: None,
+            assignment: None,
             default_approval_reviewer: Default::default(),
         }
     }

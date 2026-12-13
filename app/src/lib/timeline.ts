@@ -49,6 +49,7 @@ export type ToolEntry = TimelineSource & {
 };
 
 type FileEntry = TimelineSource & { kind: "file"; changes: FileChange[]; output?: string; status?: ToolEntry["status"] };
+export type WorkAction = ToolEntry | FileEntry;
 type PlanStep = { title: string; status: string };
 type PlanEntry = TimelineSource & { kind: "plan"; steps: PlanStep[]; inactive?: boolean };
 type FeedbackEntry = TimelineSource & {
@@ -78,6 +79,8 @@ export type TurnWorkSummary = {
   thoughts: number;
   totalTools: number;
   incompleteTools: number;
+  runningTools: number;
+  issues: WorkAction[];
   turnInterrupted: boolean;
   states: Set<ToolEntry["status"]>;
   activeSearch?: ToolEntry;
@@ -86,7 +89,7 @@ export type TurnWorkSummary = {
 export type TurnWorkLive = {
   plan?: PlanEntry;
   reasoning?: ReasoningEntry;
-  action?: ToolEntry | FileEntry;
+  action?: WorkAction;
 };
 export type TurnWork = TimelineSource & {
   kind: "turnWork";
@@ -301,8 +304,12 @@ function isSearchTool(name: string) {
   return name === "search" || name === "grep" || name === "glob";
 }
 
-function confirmedChanges(entry: ToolEntry | FileEntry) {
+function confirmedChanges(entry: WorkAction) {
   return !entry.status || entry.status === "completed" ? entry.changes?.filter(({ path }) => path) ?? [] : [];
+}
+
+export function isWorkIssue(entry: WorkAction) {
+  return entry.status === "failed" || entry.status === "declined" || entry.status === "interrupted";
 }
 
 export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkSummary {
@@ -315,6 +322,8 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
   let thoughts = 0;
   let totalTools = 0;
   let incompleteTools = 0;
+  let runningTools = 0;
+  const issues: WorkAction[] = [];
   let turnInterrupted = false;
   const readPaths = new Set<string>();
   const changedPaths = new Set<string>();
@@ -336,6 +345,8 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
     }
     if (entry.status && entry.status !== "completed") {
       incompleteTools++;
+      if (entry.status === "running") runningTools++;
+      else if (isWorkIssue(entry)) issues.push(entry);
       return;
     }
     const changes = confirmedChanges(entry);
@@ -380,6 +391,8 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
     thoughts,
     totalTools,
     incompleteTools,
+    runningTools,
+    issues,
     turnInterrupted,
     states,
     activeSearch,
@@ -452,6 +465,19 @@ function isProcessSpanCandidate(row: CompactEntry): row is InlineEntry {
   );
 }
 
+export function describeTurnWork(entries: InlineEntry[], live: boolean, hasTrailingAssistant = false): TurnWork {
+  return {
+    kind: "turnWork",
+    seq: entries[0].seq,
+    at: entries[0].at,
+    live,
+    entries,
+    summary: summarizeWorkEntries(entries),
+    latest: extractLatestWork(entries),
+    hasTrailingAssistant,
+  };
+}
+
 export function groupTurnWork(
   rows: readonly CompactEntry[],
   activeBeforeSeq?: number,
@@ -493,16 +519,7 @@ export function groupTurnWork(
       } else {
         const hasTrailingAssistant =
           trailingAssistants.length > 0 || (index < rows.length && rows[index].kind === "assistant");
-        result.push({
-          kind: "turnWork",
-          seq: span[0].seq,
-          at: span[0].at,
-          live,
-          entries: span,
-          summary: summarizeWorkEntries(span),
-          latest: extractLatestWork(span),
-          hasTrailingAssistant,
-        });
+        result.push(describeTurnWork(span, live, hasTrailingAssistant));
       }
     }
 

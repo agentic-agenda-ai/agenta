@@ -9,7 +9,7 @@ use agenta_protocol::{
     BackgroundLaunchWindow, BackgroundLimits, CreateSessionParams, RuntimeKind, SendMessageParams,
     ServerEvent, SessionStatus, TodoStatus,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
 use std::time::Duration as StdDuration;
 use tokio::sync::watch;
@@ -234,7 +234,7 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
     if !todo.status.is_open() && !user_response && !continues_completed {
         return finish(state, event, None, false).await;
     }
-    if actions::is_successful_completion_callback(state.store.pool(), &event.key, &todo.id).await? {
+    if actions::is_obsolete_completion_callback(state.store.pool(), &event.key, &todo.id).await? {
         return finish(state, event, None, false).await;
     }
     if let Some(reason) = agenta_core::service::todo_dependency_block(&state.store, &todo)
@@ -273,7 +273,7 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
     let sessions = state.store.sessions_for_todo(&todo.id).await?;
     let previous = sessions.iter().find(|s| {
         !matches!(s.status, SessionStatus::Archived | SessionStatus::Completed)
-            && addressed_session.is_none_or(|id| s.id == *id)
+            && addressed_session.map_or_else(|| s.assignment.is_none(), |id| s.id == *id)
     });
     if (addressed_session.is_some() && previous.is_none())
         || (user_response && addressed_session.is_none())
@@ -293,8 +293,22 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
     if let Some(session) = previous {
         automation::record_origin(&state.store, event, &session.id).await?;
     }
+    // A reply has exactly one recipient. An unrelated busy thread must
+    // not deadlock a member waiting for the user while the lead waits on it.
+    let targeted = addressed_session.is_some()
+        && (user_response || session_timer)
+        && !matches!(
+            todo.needs_me_reason.as_deref(),
+            Some(
+                INTERRUPTED_DISPATCH_REASON
+                    | UNCONFIRMED_DISPATCH_REASON
+                    | RESTART_NEEDS_ME_REASON
+                    | LEGACY_RESTART_NEEDS_ME_REASON
+            )
+        );
+    let relevant = |s: &&agenta_protocol::Session| !targeted || Some(&s.id) == addressed_session;
     if todo.status == TodoStatus::Blocked
-        || sessions.iter().any(|s| {
+        || sessions.iter().filter(relevant).any(|s| {
             matches!(
                 s.status,
                 SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
@@ -309,7 +323,27 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
         }
         _ => false,
     };
-    if todo.status == TodoStatus::NeedsMe {
+    let pending = if todo.status == TodoStatus::NeedsMe || restart_followup {
+        actions::pending_for_todo(&state.store, &todo.id).await?
+    } else {
+        Vec::new()
+    };
+    let other_wait = targeted
+        && user_response
+        && todo.needs_me_reason.as_ref().is_some_and(|reason| {
+            pending.iter().any(|a| {
+                Some(&a.session_id) != addressed_session && &actions::pending_reason(a) == reason
+            }) || sessions
+                .iter()
+                .filter(|s| Some(&s.id) != addressed_session)
+                .any(|s| {
+                    s.pending_approval
+                        .as_ref()
+                        .is_some_and(|a| &a.title == reason)
+                        || (s.status == SessionStatus::WaitingApproval && reason == "等待审批")
+                })
+        });
+    if todo.status == TodoStatus::NeedsMe && !other_wait {
         let reason = todo.needs_me_reason.as_deref();
         let restart_hold = matches!(reason, Some(RESTART_NEEDS_ME_REASON | LEGACY_RESTART_NEEDS_ME_REASON));
         if !(restart_followup && restart_hold) {
@@ -329,13 +363,13 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
         }
     }
     if todo.status == TodoStatus::NeedsMe || restart_followup {
-        if !actions::pending_for_todo(&state.store, &todo.id)
-            .await?
-            .is_empty()
+        if pending
+            .iter()
+            .any(|a| !targeted || addressed_session == Some(&a.session_id))
         {
             return defer(state, event, "等待处理审批").await;
         }
-        for session in &sessions {
+        for session in sessions.iter().filter(relevant) {
             if state
                 .runtime_manager
                 .has_pending_approval(&session.id)
@@ -369,32 +403,10 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
         {
             return defer(state, event, "等待原会话处理已排队的消息").await;
         }
-        // A scheduled follow-up must not silently switch agents or directories
-        // after the Todo is reassigned, or bypass a tightened workspace grant.
-        let group = match &s.group_id {
-            Some(id) => Some(state.store.get_group(id).await?.context("会话小组已移除")?),
-            None => None,
-        };
-        if s.group_id != todo.group_id
-            || (todo.assignee_is_explicit && todo.assignee_agent_id.as_ref() != Some(&s.agent_id))
-            || (!todo.workspace_ids.is_empty()
-                && !s
-                    .workspace_id
-                    .as_ref()
-                    .is_some_and(|id| todo.workspace_ids.contains(id)))
-            || (todo.temporary_workspace && s.workspace_id.is_some())
-            || s.workspace_id
-                .as_ref()
-                .zip(group.as_ref())
-                .is_some_and(|(id, g)| !g.allows_workspace(id))
+        if let Some(reason) =
+            agenta_core::service::session_scope_block(&state.store, s, &todo).await?
         {
-            return finish(
-                state,
-                event,
-                Some("Todo 分配或工作区权限已变更，请确认定时跟进使用的会话"),
-                false,
-            )
-            .await;
+            return finish(state, event, Some(reason), false).await;
         }
         if !live
             && s.runtime != RuntimeKind::Fake

@@ -150,7 +150,7 @@ function installFixture() {
       { id: "ops", name: "Operations", emoji: "🔧", leadAgentId: "executor", allowedWorkspaceIds: [] },
       { id: lead.groupId, name: "Delegation team", emoji: "👥", leadAgentId: "default-agent", allowedWorkspaceIds: [] },
     ],
-    memberships: [], workspaces: [], inbox: [], routines: [routine], memories: [], runtimes: [], machines: [], sources: [],
+    memberships: [{ id: "member", agentId: "member-agent", groupId: lead.groupId, role: "member", duty: "Review" }], workspaces: [], inbox: [], routines: [routine], memories: [], runtimes: [], machines: [], sources: [],
     todos: [reviewTodo, editable, directDependent, indirectDependent, prerequisite, archived, completed, followupTodo,
       lead, solo, directlyAssigned, ...childTodos],
     sessions: [origin, archivedSession, backgroundSession, leadSession, soloSession, ...childSessions],
@@ -243,7 +243,12 @@ function installFixture() {
       fixture.calls.push({ method, params });
       switch (method) {
         case "app.bootstrap": return reply(snapshot);
+        case "spaceWorker.list":
+        case "runtime.codexCommands":
+        case "runtime.conversationSkills":
+        case "todo.listCopies":
         case "delivery.due": return reply([]);
+        case "runtime.conversationCatalog": return reply({ commands: [], models: [], skills: [] });
         case "approval.listForTodo":
           if (params.todoId === "qa-todo-e2e") {
             return reply(snapshot.pendingActions.filter((entry) => entry.todoId === params.todoId));
@@ -349,6 +354,29 @@ function installFixture() {
           return;
         }
         case "session.queue": return reply({ messages: [], sendingId: null, paused: false, error: null });
+        case "delegation.create": {
+          if (params.sessionId !== leadSession.id || params.agent !== "member-agent") return fail("Invalid assignment");
+          const assigned = { ...session("shared-review", lead.id, params.title, "waiting_input"),
+            lastTurnOutcome: "completed", groupId: lead.groupId, agentId: params.agent,
+            assignment: { title: params.title, prompt: params.prompt, sourceAgentId: leadSession.agentId,
+              sourceSessionId: leadSession.id, progress: { percent: 100, summary: "检查完成" } } };
+          extraEvents.set(assigned.id, [{ id: "result", sessionId: assigned.id, seq: 2, createdAt: at,
+            kind: "assistant_message", text: "已核对三个样本，所有回归测试均已通过。", data: null }]);
+          fixture.pushEvent({ type: "sessionUpserted", session: assigned });
+          return reply({ sessionId: assigned.id, assignment: assigned.assignment, todo: lead });
+        }
+        case "delegation.steer": {
+          if (params.sessionId !== leadSession.id || params.assignmentId !== "shared-review") return fail("Invalid target");
+          return reply({ sessionId: params.assignmentId, steerStatus: "queued" });
+        }
+        case "delegation.accept": {
+          if (params.sessionId !== leadSession.id || params.assignmentId !== "shared-review") return fail("Invalid target");
+          const assigned = snapshot.sessions.find((s) => s.id === params.assignmentId);
+          assigned.assignment = { ...assigned.assignment, acceptedAt: at, note: "检查通过" };
+          assigned.updatedAt = new Date().toISOString();
+          fixture.pushEvent({ type: "sessionUpserted", session: assigned });
+          return reply({ sessionId: assigned.id, assignment: assigned.assignment, todo: lead });
+        }
         case "session.events": {
           const session = snapshot.sessions.find((entry) => entry.id === params.sessionId);
           return reply({ session, events: [
@@ -1038,6 +1066,46 @@ async function run() {
     ]);
     assert.equal(calls.some(({ method }) => method === "session.create" || method === "session.send"), false);
     assert.deepEqual(errors, []);
+
+    // Shared assignments keep the lead draft and member timeline independent.
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Delegation fixture");
+    await tab("对话");
+    await click(".team-trigger", "分派给成员");
+    await shows(".team-form", "Review member");
+    await setField(".team-form input", "核对回归测试结果");
+    await setField(".team-form textarea", "核对样本，并说明未通过的用例");
+    await click(".team-form button", "分派并启动");
+    await shows(".team-entry[aria-pressed=true]", "已回复");
+    await shows(".team-right .session-conversation", "所有回归测试均已通过");
+    await setField(".team-guidance input", "再核对所有样本");
+    assert.equal(await page(() => document.querySelector(".team-accept").disabled), true);
+    await click(".team-guidance button");
+    await fieldHas(".team-guidance input", "");
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls.find(({ method }) => method === "delegation.steer").params),
+      { sessionId: "lead-session", assignmentId: "shared-review", message: "再核对所有样本" });
+    await click(".team-quote");
+    await shows(".conversation-context-strip", "核对回归测试结果");
+    assert.match(await page(() => document.querySelector(".conversation-context-source").title), /三个样本/);
+    await until(() => !document.querySelector(".team-dialog") &&
+      document.querySelector(".conversation-reader-tab[data-active]")?.textContent.includes("Lead coordination"));
+    assert.equal(await page(() => window.todoDetailFixture.calls.some(({ method }) =>
+      ["session.send", "todo.create"].includes(method))), false);
+    await click(".team-trigger", "1 份分工");
+    await click(".team-toolbar button", "打开会话");
+    await shows(".conversation-reader-tab[data-active]", "核对回归测试结果");
+    await click(".team-back", "回到组长会话");
+    await click(".team-trigger");
+    await click(".team-accept");
+    await shows(".team-entry", "已采纳");
+    assert.equal(await page(() => Boolean(document.querySelector(".team-accept"))), false);
+    await click(".team-dialog .close");
+    await shows(".team-trigger", "已采纳");
+    await tab("协作关系");
+    await shows(".collaboration-assignment-links", "核对回归测试结果");
+    await click(".collaboration-assignment-links button");
+    await shows(".conversation-reader-tab[data-active]", "核对回归测试结果");
+    await click(".team-back");
 
     // Multi-session side-by-side tabs + new draft tab + in-place promotion
     await click(".side-item", "全部 Todo");

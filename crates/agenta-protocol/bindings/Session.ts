@@ -4,11 +4,16 @@ import type { ApprovalRequest } from "./ApprovalRequest";
 import type { ApprovalReviewer } from "./ApprovalReviewer";
 import type { CodexTurnOptions } from "./CodexTurnOptions";
 import type { Effort } from "./Effort";
+import type { MemberAssignment } from "./MemberAssignment";
 import type { RuntimeKind } from "./RuntimeKind";
 import type { SessionSidebar } from "./SessionSidebar";
 import type { SessionStatus } from "./SessionStatus";
 import type { SessionTurnOutcome } from "./SessionTurnOutcome";
 
+/**
+ * The member session is the durable identity of an assignment. All sessions
+ * on a team share the same Todo, while keeping separate runtime state.
+ */
 export type Session = { id: string, todoId: string | null, agentId: string, groupId: string | null, membershipId: string | null, workspaceId: string | null, worktreePath: string | null, branch: string | null, baseBranch?: string | null, runtime: RuntimeKind, model: string, effort: Effort, reasoningEffort?: string | null, codexOptions?: CodexTurnOptions | null, acpOptions?: Array<AcpOptionSelection> | null, status: SessionStatus, title: string, sidebar?: SessionSidebar | null, 
 /**
  * Provider-native conversation id. Codex stores a thread id; ACP stores
@@ -19,4 +24,4 @@ nativeSessionId: string | null, turnId: string | null, pendingApproval: Approval
  * Copied from the Agent when the session starts. A later per-session
  * override lives in the store, not here.
  */
-defaultApprovalReviewer: ApprovalReviewer, lastTurnOutcome?: SessionTurnOutcome | null, codexAccountId?: string | null, };
+defaultApprovalReviewer: ApprovalReviewer, lastTurnOutcome?: SessionTurnOutcome | null, codexAccountId?: string | null, assignment?: MemberAssignment | null, };

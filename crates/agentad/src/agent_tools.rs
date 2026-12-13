@@ -53,59 +53,51 @@ pub(crate) async fn report_progress(
     state: &AppState,
     params: ReportProgressParams,
 ) -> Result<Todo, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    if scope.session.assignment.is_some() {
+        validate_handoff(state, &scope).await?;
+    }
     let (todo, changed) = service::report_progress(&state.store, params, Utc::now())
         .await
         .map_err(invalid_params)?;
-    if changed {
-        state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+    if let Some(update) = changed {
+        state.broadcast(update);
     }
     Ok(todo)
 }
 
 async fn handoff_scope(state: &AppState, session_id: &str) -> Result<SessionScope, RpcError> {
     let scope = load_scope(state, session_id).await?;
-    let todo = require_todo(&scope)?;
+    validate_handoff(state, &scope).await?;
+    Ok(scope)
+}
+
+pub(crate) async fn validate_member_session(
+    state: &AppState,
+    session: &Session,
+) -> Result<(), RpcError> {
+    if session.assignment.is_some() {
+        handoff_scope(state, &session.id).await?;
+    }
+    Ok(())
+}
+
+async fn validate_handoff(state: &AppState, scope: &SessionScope) -> Result<(), RpcError> {
+    let todo = require_todo(scope)?;
     let session = &scope.session;
     if matches!(
         session.status,
         agenta_protocol::SessionStatus::Archived | agenta_protocol::SessionStatus::Completed
-    ) || session.group_id != todo.group_id
-        || (todo.assignee_is_explicit && todo.assignee_agent_id.as_ref() != Some(&session.agent_id))
-        || (!todo.workspace_ids.is_empty()
-            && !session
-                .workspace_id
-                .as_ref()
-                .is_some_and(|id| todo.workspace_ids.contains(id)))
-        || (todo.temporary_workspace && session.workspace_id.is_some())
-    {
+    ) {
         return Err(conflict("当前会话的任务授权已变更"));
     }
-    if let Some(group_id) = &session.group_id {
-        let group = state
-            .store
-            .get_group(group_id)
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| conflict("会话小组已移除"))?;
-        if session
-            .workspace_id
-            .as_ref()
-            .is_some_and(|id| !group.allows_workspace(id))
-        {
-            return Err(conflict("小组无权访问会话工作区"));
-        }
-        if let Some(membership_id) = &session.membership_id {
-            let memberships = state.store.list_memberships().await.map_err(internal)?;
-            if !memberships.iter().any(|member| {
-                member.id == *membership_id
-                    && member.agent_id == session.agent_id
-                    && member.group_id == *group_id
-            }) {
-                return Err(conflict("会话成员授权已移除"));
-            }
-        }
+    if let Some(reason) = service::session_scope_block(&state.store, session, todo)
+        .await
+        .map_err(internal)?
+    {
+        return Err(conflict(reason));
     }
-    Ok(scope)
+    Ok(())
 }
 
 pub(crate) async fn get_todo_context(
@@ -579,6 +571,18 @@ pub(crate) async fn request_approval(
 ) -> Result<PendingAction, RpcError> {
     let scope = load_scope(state, &params.session_id).await?;
     let todo = require_todo(&scope)?;
+    if scope.session.assignment.is_some() {
+        validate_handoff(state, &scope).await?;
+        match params.action {
+            ApprovalAction::TodoComplete => {
+                return Err(conflict("请直接回复分工结论，由组长统一申请验收 Todo"))
+            }
+            ApprovalAction::LarkReply { .. } => {
+                return Err(conflict("请把结论交给组长，由主会话统一回复原话题"))
+            }
+            _ => {}
+        }
+    }
     validate_action(todo, &params.action)?;
     let initial_review = if matches!(params.action, ApprovalAction::TodoComplete) {
         crate::chief_review::should_pre_review(state, todo)
@@ -842,6 +846,20 @@ pub(crate) async fn resolve_action(
     state: &AppState,
     params: ResolveActionParams,
 ) -> Result<PendingAction, RpcError> {
+    if params.decision == "approve" {
+        if let Some(action) = actions::get(&state.store, &params.id)
+            .await
+            .map_err(internal)?
+        {
+            if matches!(action.action, ApprovalAction::TodoComplete)
+                && action.status == PendingActionStatus::Pending
+            {
+                if let Some(id) = action.todo_id.as_ref() {
+                    ensure_team_quiet(state, id).await?;
+                }
+            }
+        }
+    }
     let actions::ActionResolution {
         action,
         todo,
@@ -916,7 +934,7 @@ async fn clear_approval_reason(state: &AppState, todo_id: &str, title: &str) {
 
 /// A lead that fans out without bound can spawn more sessions than the person
 /// can review, so the fan-out is capped per parent Todo.
-const MAX_CHILDREN: usize = 6;
+const MAX_OPEN_ASSIGNMENTS: usize = 6;
 
 async fn require_lead(state: &AppState, scope: &SessionScope) -> Result<Group, RpcError> {
     let group_id = scope
@@ -924,7 +942,8 @@ async fn require_lead(state: &AppState, scope: &SessionScope) -> Result<Group, R
         .group_id
         .clone()
         .ok_or_else(|| conflict("这段对话不属于任何小组，无法委派"))?;
-    if require_todo(scope)?.group_id.as_ref() != Some(&group_id)
+    if scope.session.assignment.is_some()
+        || require_todo(scope)?.group_id.as_ref() != Some(&group_id)
         || matches!(
             scope.session.status,
             agenta_protocol::SessionStatus::Archived | agenta_protocol::SessionStatus::Completed
@@ -988,11 +1007,27 @@ fn clamp_chars(value: &str, limit: usize) -> String {
 async fn delegation_summary(
     state: &AppState,
     parent: &Todo,
-    todo_id: &str,
+    assignment_id: &str,
 ) -> Result<Delegation, RpcError> {
+    if let Some(session) = state
+        .store
+        .get_session(assignment_id)
+        .await
+        .map_err(internal)?
+        .filter(|s| {
+            s.assignment.is_some()
+                && s.todo_id.as_ref() == Some(&parent.id)
+                && s.group_id == parent.group_id
+                && s.status != agenta_protocol::SessionStatus::Archived
+        })
+    {
+        return agenta_core::delegation::assignment_summary(&state.store, parent, &session)
+            .await
+            .map_err(internal);
+    }
     let child = state
         .store
-        .get_todo(todo_id)
+        .get_todo(assignment_id)
         .await
         .map_err(internal)?
         .filter(|todo| {
@@ -1008,7 +1043,7 @@ pub(crate) async fn delegate(
     state: &AppState,
     params: DelegateParams,
 ) -> Result<Delegation, RpcError> {
-    let scope = load_scope(state, &params.session_id).await?;
+    let scope = handoff_scope(state, &params.session_id).await?;
     let parent = require_todo(&scope)?.clone();
     let group = require_lead(state, &scope).await?;
     if !parent.status.is_open() {
@@ -1022,9 +1057,21 @@ pub(crate) async fn delegate(
     let existing = agenta_core::delegation::children(&state.store, &parent.id)
         .await
         .map_err(internal)?;
-    if existing.len() >= MAX_CHILDREN {
+    let assignments = agenta_core::delegation::assignments(&state.store, &parent)
+        .await
+        .map_err(internal)?;
+    let open = assignments
+        .iter()
+        .filter(|s| {
+            s.assignment
+                .as_ref()
+                .is_some_and(|a| a.accepted_at.is_none())
+        })
+        .count()
+        + existing.iter().filter(|t| t.status.is_open()).count();
+    if open >= MAX_OPEN_ASSIGNMENTS {
         return Err(conflict(format!(
-            "这个 Todo 已经委派了 {MAX_CHILDREN} 个任务，先验收或删掉一些"
+            "这个 Todo 已经委派了 {MAX_OPEN_ASSIGNMENTS} 份分工，请先采纳或归档已结束的分工"
         )));
     }
     let member = resolve_member(state, &group, &params.agent, &scope.session.agent_id).await?;
@@ -1039,87 +1086,57 @@ pub(crate) async fn delegate(
     if prompt.chars().count() > 8000 {
         return Err(invalid_params("委派说明过长"));
     }
-    let workspace_ids = match params.workspace_id.clone() {
-        Some(id) => {
-            if !group.allows_workspace(&id) {
-                return Err(conflict("这个小组没有该工作区的权限"));
-            }
-            vec![id]
+    let workspace_id = params
+        .workspace_id
+        .or_else(|| scope.session.workspace_id.clone())
+        .or_else(|| parent.workspace_ids.first().cloned());
+    if let Some(id) = &workspace_id {
+        if !group.allows_workspace(id) {
+            return Err(conflict("这个小组没有该工作区的权限"));
         }
-        None => {
-            let workspaces = if parent.workspace_ids.is_empty() {
-                scope.session.workspace_id.as_slice()
-            } else {
-                &parent.workspace_ids
-            };
-            workspaces.iter().filter(|id| group.allows_workspace(id)).cloned().collect()
+        if parent.temporary_workspace
+            || (!parent.workspace_ids.contains(id)
+                && scope.session.workspace_id.as_ref() != Some(id))
+        {
+            return Err(conflict("所选工作区不属于当前 Todo"));
         }
+    }
+    let work = agenta_protocol::MemberAssignment {
+        source_session_id: scope.session.id,
+        source_agent_id: scope.session.agent_id,
+        title: title.clone(),
+        prompt: prompt.to_owned(),
+        progress: None,
+        accepted_at: None,
+        note: None,
     };
-    let temporary_workspace = workspace_ids.is_empty();
-    let child = service::create_todo(
-        &state.store,
-        agenta_protocol::CreateTodoParams {
-            title: title.clone(),
-            project_id: parent.project_id.clone(),
-            description: Some(prompt.to_string()),
-            status: Some(TodoStatus::InProgress),
-            group_id: Some(group.id.clone()),
-            assignee_agent_id: Some(member.id.clone()),
-            workspace_ids: Some(workspace_ids),
-            temporary_workspace: Some(temporary_workspace),
-            parent_id: Some(parent.id.clone()),
-            source: Some(SourceRef {
-                kind: SourceKind::Agent,
-                label: format!("委派自 · {}", parent.title),
-                url: None,
-                external_id: Some(parent.id.clone()),
-                detail: Some(
-                    json!({
-                        "sourceAgentId": scope.session.agent_id,
-                        "sourceSessionId": scope.session.id,
-                        "targetAgentId": member.id,
-                    })
-                    .to_string(),
-                ),
-            }),
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(invalid_params)?;
-    let session = match crate::rpc::create_session_locked(
+    let session = crate::rpc::create_scoped_session_locked(
         state,
         agenta_protocol::CreateSessionParams {
-            todo_id: Some(child.id.clone()),
-            agent_id: Some(member.id.clone()),
-            group_id: Some(group.id.clone()),
-            initial_prompt: Some(prompt.to_string()),
+            todo_id: Some(parent.id.clone()),
+            agent_id: Some(member.id),
+            group_id: Some(group.id),
+            temporary_workspace: Some(workspace_id.is_none()),
+            workspace_id,
+            title: Some(title),
+            initial_prompt: Some(prompt.to_owned()),
             ..Default::default()
         },
         agenta_core::new_id(),
+        Some(work),
     )
-    .await
-    {
-        Ok(session) => session,
-        Err(error) => {
-            // A Todo without a session looks like work in progress that never
-            // started; drop it so a retry does not leave duplicates behind.
-            let _ = state.store.delete_todo(&child.id).await;
-            return Err(error);
-        }
-    };
-    state.broadcast(ServerEvent::TodoUpserted {
-        todo: child.clone(),
-    });
+    .await?;
     Ok(Delegation {
+        assignment: session.assignment,
         agent_name: member.name,
         session_id: Some(session.id),
         session_status: Some(session.status),
+        steer_status: None,
         last_message: None,
         pending_approval: None,
         branch: session.branch,
         worktree_path: session.worktree_path,
-        todo: child,
+        todo: parent,
     })
 }
 
@@ -1135,8 +1152,27 @@ pub(crate) async fn check_delegations(
         .map_err(internal)?;
     summaries.retain(|summary| {
         summary.todo.group_id == parent.group_id
-            && params.todo_id.as_ref().is_none_or(|id| id == &summary.todo.id)
+            && params
+                .assignment_id
+                .as_ref()
+                .is_none_or(|id| id == &summary.todo.id)
     });
+    for session in agenta_core::delegation::assignments(&state.store, parent)
+        .await
+        .map_err(internal)?
+    {
+        if params
+            .assignment_id
+            .as_ref()
+            .is_none_or(|id| id == &session.id)
+        {
+            summaries.push(
+                agenta_core::delegation::assignment_summary(&state.store, parent, &session)
+                    .await
+                    .map_err(internal)?,
+            );
+        }
+    }
     Ok(summaries)
 }
 
@@ -1144,10 +1180,12 @@ pub(crate) async fn steer_delegation(
     state: &AppState,
     params: SteerDelegationParams,
 ) -> Result<Delegation, RpcError> {
+    use agenta_protocol::{DelegationSteerStatus, SessionStatus};
+
     let scope = load_scope(state, &params.session_id).await?;
     let parent = require_todo(&scope)?;
     require_lead(state, &scope).await?;
-    let summary = delegation_summary(state, parent, &params.todo_id).await?;
+    let mut summary = delegation_summary(state, parent, &params.assignment_id).await?;
     if !summary.todo.status.is_open() {
         return Err(conflict("这个委派已经结束，不需要再推进"));
     }
@@ -1162,7 +1200,7 @@ pub(crate) async fn steer_delegation(
     }
     // Queueing instead of rejecting a busy member keeps the lead's guidance in
     // order and lets it arrive after the current turn.
-    crate::conversation_queue::enqueue(
+    let queue = crate::conversation_queue::enqueue(
         state,
         agenta_protocol::SendMessageParams {
             session_id: session_id.to_owned(),
@@ -1171,7 +1209,129 @@ pub(crate) async fn steer_delegation(
         },
     )
     .await?;
+    // enqueue appends under session_updates. An older entry may already be in flight.
+    summary.steer_status = Some(if queue.paused {
+        DelegationSteerStatus::Paused
+    } else if queue
+        .messages
+        .last()
+        .is_some_and(|last| queue.sending_id.as_ref() == Some(&last.id))
+    {
+        summary.session_status = Some(SessionStatus::Starting);
+        DelegationSteerStatus::Sending
+    } else {
+        DelegationSteerStatus::Queued
+    });
     Ok(summary)
+}
+
+/// Recheck at the final decision, because someone can start a new member
+/// turn after the lead submitted the review. The caller holds session_updates.
+pub(crate) async fn ensure_team_quiet(state: &AppState, todo_id: &str) -> Result<(), RpcError> {
+    let sessions = state
+        .store
+        .sessions_for_todo(todo_id)
+        .await
+        .map_err(internal)?;
+    for session in sessions.iter().filter(|s| {
+        s.status != agenta_protocol::SessionStatus::Archived
+            && s.assignment
+                .as_ref()
+                .is_some_and(|work| work.accepted_at.is_none())
+    }) {
+        ensure_delegation_settled(state, todo_id, session, false).await?;
+    }
+    Ok(())
+}
+
+async fn ensure_delegation_settled(
+    state: &AppState,
+    todo_id: &str,
+    session: &Session,
+    adopting: bool,
+) -> Result<(), RpcError> {
+    use agenta_protocol::{SessionStatus, SessionTurnOutcome};
+    let session_id = &session.id;
+    let runtime = &state.runtime_manager;
+    if session.pending_approval.is_some()
+        || session.status == SessionStatus::WaitingApproval
+        || runtime.awaits_user_input(session_id).await
+    {
+        return Err(conflict("成员正在等待审批或回答，请先处理再验收"));
+    }
+    let queue = crate::conversation_queue::list(state, session_id).await?;
+    if queue.sending_id.is_some() || !queue.messages.is_empty() {
+        return Err(conflict(if queue.paused {
+            "成员的消息队列已暂停，请先检查未发送的消息再验收"
+        } else {
+            "成员还有排队或发送中的消息，请等处理完成后再验收"
+        }));
+    }
+    if adopting
+        && (matches!(
+            session.status,
+            SessionStatus::Interrupted | SessionStatus::Failed
+        ) || matches!(
+            session.last_turn_outcome,
+            Some(SessionTurnOutcome::Interrupted | SessionTurnOutcome::Failed)
+        ))
+    {
+        return Err(conflict("成员上一轮已中断或失败，请先核对并完成任务再验收"));
+    }
+    if matches!(
+        session.status,
+        SessionStatus::Running | SessionStatus::Starting
+    ) || session.turn_id.is_some()
+        || (runtime.is_running(session_id).await
+            && (!runtime.events_settled(session_id).await
+                || runtime.interruptible_turn(session_id).await.is_some()))
+    {
+        return Err(conflict("成员当前回合还未结束，请等完成后再验收"));
+    }
+
+    // Legacy child acceptance expires other obsolete actions. A shared
+    // assignment must never discard another decision on the same Todo.
+    for action in actions::pending_for_todo(&state.store, todo_id)
+        .await
+        .map_err(internal)?
+    {
+        if &action.session_id != session_id {
+            continue;
+        }
+        if matches!(action.action, ApprovalAction::TodoComplete) {
+            return Err(conflict("成员已提交验收申请，请等待审批结果"));
+        }
+        if session.assignment.is_some() {
+            return Err(conflict("成员正在等待审批或回答，请先处理再验收"));
+        }
+    }
+
+    // scheduler::start can deliver these replies even after a Todo closes.
+    // Match its retry address and ignore timers, history and sibling sessions.
+    let callbacks = sqlx::query_scalar::<_, String>(
+        "SELECT key FROM event_queue WHERE target=? AND kind='start'
+         AND state IN ('ready','leased','dispatching')
+         AND COALESCE(json_extract(payload,'$.retrySessionId'),json_extract(payload,'$.sessionId'))=?",
+    )
+    .bind(format!("todo:{todo_id}"))
+    .bind(session_id)
+    .fetch_all(state.store.pool())
+    .await
+    .map_err(internal)?;
+    for key in callbacks {
+        let trigger = key.trim_start_matches("retry:");
+        if trigger.starts_with("question:")
+            || (trigger.starts_with("approval:")
+                && !actions::is_obsolete_completion_callback(state.store.pool(), &key, todo_id)
+                    .await
+                    .map_err(internal)?)
+        {
+            return Err(conflict(
+                "成员还有未送达的审批反馈或答复，请等处理完成后再验收",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn accept_delegation(
@@ -1181,14 +1341,61 @@ pub(crate) async fn accept_delegation(
     let scope = load_scope(state, &params.session_id).await?;
     let parent = require_todo(&scope)?;
     require_lead(state, &scope).await?;
-    let mut summary = delegation_summary(state, parent, &params.todo_id).await?;
+    let mut summary = delegation_summary(state, parent, &params.assignment_id).await?;
     if !summary.todo.status.is_open() {
         return Err(conflict("这个委派已经结束，不能重复验收"));
+    }
+    let member_id = summary
+        .session_id
+        .as_deref()
+        .ok_or_else(|| conflict("这个委派没有可用的成员会话"))?;
+    let target = state
+        .store
+        .get_session(member_id)
+        .await
+        .map_err(internal)?
+        .filter(|s| {
+            s.todo_id.as_ref() == Some(&summary.todo.id)
+                && s.status != agenta_protocol::SessionStatus::Archived
+        })
+        .ok_or_else(|| conflict("这个委派没有可用的成员会话"))?;
+    ensure_delegation_settled(state, &summary.todo.id, &target, true).await?;
+    if let Some(work) = &summary.assignment {
+        if work.accepted_at.is_some() {
+            return Err(conflict("这份分工已采纳，不能重复验收"));
+        }
+        if let Some(reason) = service::session_scope_block(&state.store, &target, parent)
+            .await
+            .map_err(internal)?
+        {
+            return Err(conflict(reason));
+        }
+        let (session, memory, cancelled) = agenta_core::delegation::adopt(
+            &state.store,
+            &parent.id,
+            member_id,
+            params
+                .note
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(summary.last_message.as_deref()),
+            &scope.session.id,
+            Utc::now(),
+        )
+        .await
+        .map_err(invalid_params)?;
+        for id in cancelled {
+            state.broadcast(ServerEvent::RoutineRemoved { id });
+        }
+        summary.assignment = session.assignment.clone();
+        state.broadcast(ServerEvent::SessionUpserted { session });
+        state.broadcast(ServerEvent::MemoryUpserted { memory });
+        return Ok(summary);
     }
     let (todo, memory, expired) = agenta_core::delegation::accept(
         &state.store,
         &parent.id,
-        &params.todo_id,
+        &params.assignment_id,
         params.note.as_deref(),
         &scope.session.id,
         Utc::now(),

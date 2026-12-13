@@ -75,6 +75,8 @@ import { RoutinesView } from "./RoutinesView";
 import { TodoBackgroundRuns } from "./TodoBackgroundRuns";
 import { TodoMemory } from "./TodoMemory";
 import { TodoApprovals, todoActionCardId } from "./TodoApprovals";
+import { TodoTeam } from "./TodoTeam";
+import { delegationOrigin } from "../lib/teamTasks";
 import { TodoDelegations } from "./TodoDelegations";
 import { TodoPullRequests, todoPullRequestUrl } from "./TodoPullRequests";
 import { externalConversationUrl } from "../lib/conversation-links";
@@ -310,6 +312,9 @@ export function TodoDetail({
     runtimeApproval ??
     attentionSession ??
     questionSession ??
+    (currentSessions.some((s) => s.assignment)
+      ? sortedActiveSessions.find((s) => !s.assignment && s.agentId === bootstrap?.groups.find((g) => g.id === todo.groupId)?.leadAgentId)
+      : undefined) ??
     currentSessions.find(canStopConversation) ??
     (closed ? unreadSessions[0] : undefined) ??
     (stageSession?.status !== "archived" ? stageSession : undefined) ??
@@ -1157,7 +1162,7 @@ export function TodoDetail({
           {closed && todo.completedAt ? <span className="todo-detail-fact">{t("完成时间")} {dateTime(todo.completedAt)}</span> : null}
         </div>
         {delegationParent && onOpenTodo ? (
-          <button type="button" className="ghost-button todo-parent-link todo-quiet" onClick={() => onOpenTodo(delegationParent)}>
+          <button type="button" className="ghost-button todo-parent-link todo-quiet" onClick={() => onOpenTodo(delegationParent, delegationOrigin(todo, delegationParent, bootstrap?.sessions ?? [])?.id)}>
             <ArrowLeft size={14} aria-hidden="true" /><span>{t("上级 Todo")} · {summarizeTodoTitle(delegationParent.title)}</span>
           </button>
         ) : null}
@@ -1245,6 +1250,12 @@ export function TodoDetail({
         />
         {tab === "sessions" ? (
           <>
+            {!readOnly && displayedSession && group ? (
+              <TodoTeam key={displayedSession.id} todo={todo} sessions={currentSessions} current={displayedSession}
+                pending={pendingRequests} onOpen={showCurrentConversation}
+                onAction={(id) => { setTab("overview"); focusEvidence(todoActionCardId(id)); }}
+                onReference={actions.addReference} />
+            ) : null}
             {!readOnly && showAttentionBanner && (!attentionSession || attentionSession.id === displayedSessionId)
               ? attentionBanner(displayedSession, false) : null}
             {!readOnly && otherPendingRequests.length > 0 ? (
@@ -1745,7 +1756,8 @@ export function TodoDetail({
             draftKey={composerKey}
             draftPatch={actions.draftPatch} onDraftPatchApplied={actions.consumePatch}
             focusOnMount={messageTarget?.sessionId !== displayedSessionId || messageTarget?.seq === undefined}
-            onSend={send} submitBlock={startBlock} todoId={todo.id} groupId={todo.groupId ?? undefined}
+            onSend={send} submitBlock={displayedSession?.assignment?.acceptedAt
+              ? t("这份分工已采纳，请回到组长会话继续") : startBlock} todoId={todo.id} groupId={todo.groupId ?? undefined}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
             workspaceIsGit={activeWorkspace?.kind === "repo" && (Boolean(displayedSession) || !temporaryWorkspace)}
             workspaceName={activeWorkspace?.name}

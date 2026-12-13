@@ -233,6 +233,7 @@ async fn file_rewind_prepares_a_new_worktree_from_the_exact_start() -> Result<()
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: None,
+        assignment: None,
         default_approval_reviewer: Default::default(),
         status: SessionStatus::WaitingInput,
         title: "Review".into(),

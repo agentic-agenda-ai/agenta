@@ -110,10 +110,11 @@ export function todoSessionFollowups(
   if (todo.status === "archived") return followups;
 
   const candidates = sessions.filter((session) =>
-    session.todoId === todo.id && session.status !== "archived" && session.status !== "completed");
+    session.todoId === todo.id && !session.assignment?.acceptedAt && session.status !== "archived" && session.status !== "completed");
   const sessionsById = new Map(candidates.map((session) => [session.id, session]));
   // For an unbound timer the scheduler selects a session at dispatch time.
-  const onlyCandidate = candidates.length === 1 ? candidates[0] : undefined;
+  const primary = candidates.filter((s) => !s.assignment);
+  const onlyCandidate = primary.length === 1 ? primary[0] : undefined;
   for (const routine of routines) {
     if (!isScheduledTodoFollowup(todo, routine)) continue;
     const target = routine.originSessionId ? sessionsById.get(routine.originSessionId) : onlyCandidate;
@@ -166,12 +167,12 @@ export function todoNextSteps(
     }
   }
   for (const session of sessions) {
-    if (!session.todoId || session.status === "archived") continue;
+    if (!session.todoId || session.status === "archived" || session.assignment?.acceptedAt) continue;
     const first = primary.get(session.todoId);
     // Match the Todo's default conversation. A result in a side conversation
     // shouldn't hide an interruption in the main one.
-    if (!first || session.createdAt < first.createdAt ||
-      (session.createdAt === first.createdAt && session.id.localeCompare(first.id) < 0)) {
+    if (!session.assignment && (!first || session.createdAt < first.createdAt ||
+      (session.createdAt === first.createdAt && session.id.localeCompare(first.id) < 0))) {
       primary.set(session.todoId, session);
     }
     keepLatest(latest, session.todoId, session);
