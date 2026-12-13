@@ -440,6 +440,8 @@ export function TodoDetail({
     selectedOutcome && (!nextStep || todoOutcome || nextStep.kind === "continue" || nextStep.kind === "unread")
       ? selectedOutcome : todoOutcome;
   const stepInfo = nextStep && todoStepInfo(nextStep, todo.id, bootstrap?.pendingActions);
+  const stepChipShown = !headerOutcome && !archived && Boolean(nextStep && stepInfo) &&
+    nextStep?.kind !== "prerequisite" && !(nextStep?.kind === "attention" && !nextStep.actionId);
   const reviewer = nextStep?.kind === "running" ? stageAction?.chiefReview : undefined;
   const executorId = reviewer?.agentId ?? visibleApproval?.agentId ?? stageSession?.agentId;
   const executor = bootstrap?.agents.find((agent) => agent.id === executorId);
@@ -1165,11 +1167,13 @@ export function TodoDetail({
           </div>
         </div>
         <div className="detail-meta todo-detail-meta">
-          <span className={todo.status === "done" ? "todo-detail-stage chip green" : "todo-detail-stage"} data-stage={todo.status}>
-            <TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}
-          </span>
-          {headerOutcome ? <TodoTurnResult outcome={headerOutcome} chip /> : !archived && nextStep && stepInfo && nextStep.kind !== "prerequisite" &&
-          !(nextStep.kind === "attention" && !nextStep.actionId) ? (
+          {/* "需要我 + 待验收" or "进行中 + 执行中" say the same thing twice; the step chip is the more specific one. */}
+          {stepChipShown && (todo.status === "needs_me" || todo.status === "in_progress") ? null : (
+            <span className={todo.status === "done" ? "todo-detail-stage chip green" : "todo-detail-stage"} data-stage={todo.status}>
+              <TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}
+            </span>
+          )}
+          {headerOutcome ? <TodoTurnResult outcome={headerOutcome} chip /> : stepChipShown && nextStep && stepInfo ? (
             <span className={`todo-detail-step${nextStep.kind === "running" ? " chip-running" : nextStep.kind === "followup" ? " chip-followup" : ""}`}
               data-step={nextStep.kind} data-due={stepInfo.due} title={nextStep.kind === "followup"
                 ? [stepInfo.label, stepInfo.hint].filter(Boolean).join(" · ") : visibleApproval?.pendingApproval?.title ?? stepInfo.hint}>
@@ -1194,9 +1198,18 @@ export function TodoDetail({
               <span>{group.emoji} {group.name}</span>
             </span>
           ) : null}
-          <span className="todo-detail-fact todo-detail-priority" data-priority={todo.priority}>
-            <Flag size={12} aria-hidden="true" />{t("{0}优先级", t(priorityLabel[todo.priority]))}
-          </span>
+          {/* Medium is the default priority; only a deviation is worth a chip. */}
+          {todo.priority !== "medium" ? (
+            <span className="todo-detail-fact todo-detail-priority" data-priority={todo.priority}>
+              <Flag size={12} aria-hidden="true" />{t("{0}优先级", t(priorityLabel[todo.priority]))}
+            </span>
+          ) : null}
+          {teamProgress ? (
+            <button type="button" className="todo-detail-fact todo-detail-team todo-reported-progress-summary"
+              data-tooltip={t("查看分工")} onClick={() => setTab("relationships")}>
+              <Network size={13} aria-hidden="true" />{teamProgress}
+            </button>
+          ) : null}
           {todo.plannedStartAt && !closed ? (
             <span className="todo-detail-fact"><CalendarDays size={13} aria-hidden="true" />{t("计划开始")} {dateTime(todo.plannedStartAt)}</span>
           ) : null}
@@ -1213,29 +1226,6 @@ export function TodoDetail({
           </button>
         ) : null}
         {startFromOverview && startHint ? <p id="todo-start-hint" className="todo-action-hint">{startHint}</p> : null}
-        {teamProgress ? (
-          <div className="todo-reported-progress">
-            <p className="todo-reported-progress-summary">{teamProgress}</p>
-            <button className="ghost-button todo-quiet" type="button" onClick={() => setTab("relationships")}>
-              <Network size={14} aria-hidden="true" /><span>{t("查看分工")}</span>
-            </button>
-          </div>
-        ) : progress && !closed ? (() => {
-          const progressLine = t("最近进展 {0}% · {1}", String(progress.percent), progress.summary);
-          const compactProgressLine = progressLine.replace(/\s+/g, " ").trim();
-          return (
-            <div className="todo-reported-progress">
-              <p className="todo-reported-progress-summary" title={progressLine}>{compactProgressLine}</p>
-              <span className="settings-row-meta">{progressAgent?.name ?? t("Agent")} · {dateTime(progress.reportedAt)}</span>
-              {progressSession ? (
-                <button className="ghost-button todo-quiet" type="button" onClick={() => selectConversation(progressSession)}
-                  aria-label={t("查看汇报会话")} data-tooltip={t("查看汇报会话")}>
-                  <MessageCircle size={14} aria-hidden="true" /><span>{t("查看汇报会话")}</span>
-                </button>
-              ) : null}
-            </div>
-          );
-        })() : null}
         {archived ? (
           <p id="todo-restore-hint" className="todo-action-hint">
             {t("归档前的状态没有保存。恢复后进入待开始，进度重置为 0%。")}
@@ -1506,23 +1496,26 @@ export function TodoDetail({
                   <div className="todo-field-content">{todo.doneWhen}</div>
                 </section>
               ) : null}
-              <section>
-                <h3><FileText size={14} aria-hidden="true" />{t("描述")}</h3>
-                <div className={`todo-field-content${todo.description ? "" : " todo-field-empty"}`}>
-                  {todo.description || t(archived ? "还没有描述。" : "还没有描述。点右上角「编辑」补上背景和约束。")}
-                </div>
-              </section>
+              {/* An empty description is not worth a section; "编辑" is one click away. */}
+              {todo.description ? (
+                <section>
+                  <h3><FileText size={14} aria-hidden="true" />{t("描述")}</h3>
+                  <div className="todo-field-content">{todo.description}</div>
+                </section>
+              ) : null}
               {showFullTitle ? (
                 <details className="todo-full-title">
                   <summary>{t("完整标题")}</summary>
                   <div className="todo-field-content">{todo.title}</div>
                 </details>
               ) : null}
-              {progress && (closed || teamProgress || progress.summary.includes("\n") || progress.summary.length > 90) ? (
-                <section>
-                  <h3>{teamProgress ? t("上次汇报 · {0}", dateTime(progress.reportedAt)) : t("最近进展")} · {progress.percent}%</h3>
+              {progress ? (
+                <section className="todo-progress-section">
+                  <h3>{t(teamProgress ? "上次汇报" : "最近进展")} · {progress.percent}%
+                    <span className="settings-row-meta">{progressAgent?.name ?? t("Agent")} · {dateTime(progress.reportedAt)}</span>
+                  </h3>
                   <div className="todo-field-content">{progress.summary}</div>
-                  {closed && progressSession ? (
+                  {progressSession ? (
                     <button type="button" className="ghost-button todo-quiet" onClick={() => selectConversation(progressSession)}>
                       <MessageCircle size={14} aria-hidden="true" />{t("查看汇报会话")}
                     </button>
@@ -1630,7 +1623,9 @@ export function TodoDetail({
                   </div>
                 </div>
                 {!online || (!archived && closureBlock) || runningBlock ? (
-                  <p id="todo-close-hint" className="todo-action-hint">
+                  // The pending request cards sit right above; keep the reason for assistive tech only.
+                  <p id="todo-close-hint" className={online && !archived && pendingRequests.length > 0
+                    ? "todo-action-hint sr-only" : "todo-action-hint"}>
                     {!online ? t("连接恢复后可用") : (!archived && closureBlock) || runningBlock}
                   </p>
                 ) : null}

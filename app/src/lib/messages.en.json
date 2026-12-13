@@ -2325,6 +2325,7 @@
   "{0} 项待审批": "Pending approvals ({0})",
   "成员交付跟进": "Member delivery follow-up",
   "提交后采纳 · {0}": "Accepted after submission · {0}",
+  "上次汇报": "Last report",
   "上次汇报 · {0}": "Last report · {0}",
   "还有 {0} 份分工未采纳，请先由组长核对，或退回修改。": "{0} assignments still need the lead’s review. Wait for acceptance or request changes.",
   "成员已回复，Agenta 已通知组长核对交付": "Agenta notified the lead to review the team's replies",
@@ -2344,5 +2345,7 @@
   "{0} 项待回答": "{0} awaiting answers",
   "成员汇报 · {0}% · {1}": "Member report · {0}% · {1}",
   "成员进展": "Member progress",
-  "采纳说明": "Acceptance note"
+  "采纳说明": "Acceptance note",
+  "执行 Agent 提交": "Agent submission",
+  "来自本 Todo 的会话": "From this Todo's conversation"
 }

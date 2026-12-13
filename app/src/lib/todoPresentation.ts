@@ -47,14 +47,20 @@ export function todoStepInfo(step: TodoNextStep, todoId?: string, actions?: Pend
   }
 }
 
-// The last manual progress report often predates adoption. While reviewing
-// a team delivery show its live count, without rewriting the reported percent.
-export function reviewTeamProgress(todo: Todo, sessions: readonly Session[]) {
+export { echoesTodoTitle } from "./todoTitle";
+
+export function reviewTeamCounts(todo: Todo, sessions: readonly Session[]) {
   const members = sessions.filter(s => s.todoId === todo.id && s.groupId === todo.groupId &&
     s.status !== "archived" && s.assignment);
   if (!members.length) return;
-  const accepted = members.filter(s => s.assignment?.acceptedAt).length;
-  return t("{0}/{1} 项分工已采纳", String(accepted), String(members.length));
+  return { accepted: members.filter(s => s.assignment?.acceptedAt).length, total: members.length };
+}
+
+// The last manual progress report often predates adoption. While reviewing
+// a team delivery show its live count, without rewriting the reported percent.
+export function reviewTeamProgress(todo: Todo, sessions: readonly Session[]) {
+  const counts = reviewTeamCounts(todo, sessions);
+  return counts && t("{0}/{1} 项分工已采纳", String(counts.accepted), String(counts.total));
 }
 
 // A submitting or executing session can use a different Agent from the Todo default.
@@ -69,6 +75,8 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
     const sessionId = request?.sessionId ?? (step && "sessionId" in step ? step.sessionId : undefined);
     const session = sessionId ? sessionById.get(sessionId) : undefined;
     const reviewer = step?.kind === "running" ? request?.chiefReview : undefined;
+    // In a list row the count only matters while it still blocks acceptance.
+    const team = step?.kind === "review" ? reviewTeamCounts(todo, sessions) : undefined;
     const agent = agentById.get(reviewer?.agentId ?? session?.agentId ?? "")
       ?? agentById.get(todo.assigneeAgentId ?? "") ?? agentById.get(group?.leadAgentId ?? "");
     return {
@@ -76,7 +84,8 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
       name: reviewer?.agentName || agent?.name,
       color: agent?.color,
       requestedAt: request?.createdAt ?? session?.pendingApproval?.createdAt,
-      teamProgress: step?.kind === "review" ? reviewTeamProgress(todo, sessions) : undefined,
+      teamProgress: team && team.accepted < team.total
+        ? t("{0}/{1} 项分工已采纳", String(team.accepted), String(team.total)) : undefined,
       info: step ? todoStepInfo(step, todo.id, pendingActions) : undefined,
     };
   };

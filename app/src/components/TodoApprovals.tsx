@@ -10,6 +10,7 @@ import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { executionLabel } from "../lib/teamRuntime";
 import { compareTodoRequests, isChiefReviewActive } from "../lib/todoLifecycle";
+import { echoesTodoTitle } from "../lib/todoPresentation";
 import { ArtifactPreview, useOpenConversationFile } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { QuestionAnswer } from "./QuestionAnswer";
@@ -395,7 +396,11 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
       return <span className="settings-row-meta">{t("owner 手动提交")}</span>;
     }
     const sessionTitle = session?.title.trim() || t("未命名会话");
-    const source = t(completion ? "执行 Agent 提交 · {0}" : "来源会话 · {0}", sessionTitle);
+    // Sessions spawned for the Todo inherit its title; the button below already links the session.
+    const echoed = echoesTodoTitle(session?.title, todo.title);
+    const source = completion
+      ? echoed ? t("执行 Agent 提交") : t("执行 Agent 提交 · {0}", sessionTitle)
+      : echoed ? t("来自本 Todo 的会话") : t("来源会话 · {0}", sessionTitle);
     const unavailable = t("来源会话不可用");
     return session ? (
       <>
@@ -474,7 +479,8 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
           <details key={action.id} id={todoActionCardId(action.id)} tabIndex={-1} className="approval-card" open={index === 0}>
             <summary className="approval-card-head">
               <span className="approval-kind"><Icon size={15} aria-hidden="true" />{actionLabel(action)}</span>
-              <strong>{question ? t(action.title) : action.title}</strong>
+              {echoesTodoTitle(action.title, todo.title) ? null
+                : <strong>{question ? t(action.title) : action.title}</strong>}
               <ChevronDown size={15} aria-hidden="true" />
             </summary>
             {review ? (

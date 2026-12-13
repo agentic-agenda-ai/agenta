@@ -58,6 +58,32 @@
 .todo-detail-meta .todo-detail-due { color: var(--text-subtle); }
 .todo-detail-priority[data-priority="high"] { color: var(--text-warning); }
 .todo-detail-priority[data-priority="urgent"], .todo-detail-due[data-overdue="true"] { color: var(--text-danger); }
+/* Team adoption lives in the meta row as a link instead of its own line. */
+.todo-detail-meta .todo-detail-team {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: inherit;
+  color: var(--text-soft);
+  cursor: pointer;
+}
+.todo-detail-meta .todo-detail-team:hover { color: var(--text-accent); text-decoration: underline; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
 .todo-detail-header .todo-reported-progress { margin-top: 4px; }
 
 .todo-detail-heading-stack .todo-detail-edit.ghost-button,
