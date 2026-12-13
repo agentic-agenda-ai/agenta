@@ -323,29 +323,31 @@ async function run() {
       .map((signal) => signal.dataset.sidebarSignal).sort();
   }, label);
   const expectResults = async (count, message) => assert.equal((await activityCounts()).results, count, message);
+  // Manual Todos no longer carry a source chip, so the two status kinds are
+  // compared with each other: unread and needs-me dots share one gutter.
   const assertStatusAlignment = async (container) => {
+    const measured = [];
     for (const [id, indicator] of [["beta", ".todo-unread-line"], ["paused", ".need-line"]]) {
-      const { source, status } = await page((selector, indicator) => {
+      const status = await page((selector, indicator) => {
         const todoRow = document.querySelector(selector);
-        const measure = (statusSelector) => {
-          const status = todoRow?.querySelector(statusSelector);
-          if (!status?.textContent.trim()) throw new Error(`Missing ${statusSelector} text in ${selector}`);
-          const dot = getComputedStyle(status, "::before");
-          const dotWidth = parseFloat(dot.width);
-          if (dot.content === "none" || !(dotWidth > 0)) throw new Error(`Missing ${statusSelector} dot in ${selector}`);
-          const label = document.createRange();
-          label.selectNodeContents(status);
-          const contentLeft = status.getBoundingClientRect().left + status.clientLeft + parseFloat(getComputedStyle(status).paddingLeft);
-          const rowLeft = todoRow.getBoundingClientRect().left;
-          return {
-            dotCenter: contentLeft + dotWidth / 2 - rowLeft,
-            labelLeft: label.getBoundingClientRect().left - rowLeft,
-          };
+        const status = todoRow?.querySelector(indicator);
+        if (!status?.textContent.trim()) throw new Error(`Missing ${indicator} text in ${selector}`);
+        if (todoRow.querySelector(".source-chip.src-manual")) throw new Error(`Manual source chip still shown in ${selector}`);
+        const dot = getComputedStyle(status, "::before");
+        const dotWidth = parseFloat(dot.width);
+        if (dot.content === "none" || !(dotWidth > 0)) throw new Error(`Missing ${indicator} dot in ${selector}`);
+        const label = document.createRange();
+        label.selectNodeContents(status);
+        const contentLeft = status.getBoundingClientRect().left + status.clientLeft + parseFloat(getComputedStyle(status).paddingLeft);
+        const rowLeft = todoRow.getBoundingClientRect().left;
+        return {
+          dotCenter: contentLeft + dotWidth / 2 - rowLeft,
+          labelLeft: label.getBoundingClientRect().left - rowLeft,
         };
-        return { source: measure(".source-chip.src-manual"), status: measure(indicator) };
       }, `${container} button.todo-row[data-todo-id="${id}"]`, indicator);
-      assert.deepEqual(status, source, `${indicator} dot center and text start match the source chip in ${container}`);
+      measured.push(status);
     }
+    assert.deepEqual(measured[1], measured[0], `Unread and needs-me dots align in ${container}`);
   };
 
   const loadAgenda = async () => {

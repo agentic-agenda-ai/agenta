@@ -52,6 +52,11 @@
   color: var(--muted);
 }
 
+/* An idle category collapses to icon + 0 so the live ones stand out. */
+.work-activity-trigger[data-activity-count="0"] .work-activity-label {
+  display: none;
+}
+
 .work-activity-trigger:not([data-activity-count="0"]):is([data-activity-kind="results"], [data-activity-kind="running"]) svg {
   color: color-mix(in srgb, var(--text-accent) 65%, var(--muted));
 }

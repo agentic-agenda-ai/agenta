@@ -12,7 +12,7 @@ import {
 } from "../lib/format";
 import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { isTurnOutcome, todoAttention, todoStepLabel, turnOutcomeLabel, type TodoNextStep, type TodoUnreadResult } from "../lib/todoLifecycle";
-import { todoRowContext } from "../lib/todoPresentation";
+import { echoesTodoTitle, todoRowContext } from "../lib/todoPresentation";
 import type { TodayBucket, TodayEntry } from "../lib/todoAgenda";
 import { Avatar, EmptyState } from "./ui";
 import "./todo-list.css";
@@ -144,16 +144,21 @@ export function TodoRow({
     : entry?.bucket === "followup" ? "下次跟进" : "截止";
   const decision = todoAttention(step);
   const closed = todo.status === "done" || todo.status === "archived";
-  const progress = !closed && todo.progressReport;
-  const showStage = entry || layout === "quadrant" || needsMe;
+  const grouped = needsMe && (decision === "approval" || decision === "review");
+  const progress = todo.progressReport;
+  // 100% or a decision already waiting: the bar would only restate the step line.
+  const percent = closed || grouped ? 0 : progress?.percent ?? todo.progress;
+  const showStage = entry || layout === "quadrant";
   const priority = todo.priority === "high" || todo.priority === "urgent";
   const matchingFollowup = step?.kind === "followup" && entry?.bucket === "followup" && Date.parse(step.at) === entry.at;
   const stepLabel = step?.kind === "followup"
     ? matchingFollowup ? t("等待定时跟进") : followupLabel(step.at)
     : info?.label;
   const showHint = decision || step?.kind === "prerequisite";
-  const hint = showHint && info?.hint?.trim();
-  const grouped = needsMe && (decision === "approval" || decision === "review");
+  const rawHint = showHint && info?.hint?.trim();
+  const hint = rawHint && !echoesTodoTitle(rawHint, todo.title) ? rawHint : undefined;
+  // The group heading already names the step; with an echoed hint the line would say nothing new.
+  const quietStep = grouped && Boolean(rawHint) && !hint;
   const showLabel = !hint || !(grouped || step?.kind === "prerequisite" ||
     (step?.kind === "attention" && !step.actionId));
   const stepClass = decision ? "need-line" : step?.kind === "running" ? "todo-running-line"
@@ -180,7 +185,7 @@ export function TodoRow({
           </span>
         ) : null}
       </span>
-      {isTurnOutcome(step?.kind) ? <TodoTurnResult outcome={step.kind} /> : step && info ? (
+      {isTurnOutcome(step?.kind) ? <TodoTurnResult outcome={step.kind} /> : step && info && !quietStep ? (
         <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
           title={[info.label, info.hint].filter(Boolean).join(" · ")}>
           {needsMe || (!decision && step.kind !== "unread") ? <TodoStepIcon step={step} /> : null}
@@ -190,9 +195,12 @@ export function TodoRow({
         </span>
       ) : null}
       <span className="todo-meta">
-        <span className={`source-chip ${sourceClass(todo.source)}`} title={sourceLabel(todo.source)}>
-          {sourceLabel(todo.source).split(" · ")[0]}
-        </span>
+        {/* Self-entered Todos are the default; only external provenance earns a chip. */}
+        {todo.source && todo.source.kind !== "manual" && todo.source.kind !== "capture" ? (
+          <span className={`source-chip ${sourceClass(todo.source)}`} title={sourceLabel(todo.source)}>
+            {sourceLabel(todo.source).split(" · ")[0]}
+          </span>
+        ) : null}
         {showStage ? (
           <span className="todo-item-stage"><TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}</span>
         ) : null}
@@ -204,6 +212,9 @@ export function TodoRow({
         ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
         {result && (result !== "reply" || step?.kind !== "unread") ? <TodoNewResult kind={result} /> : null}
         <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
+        {quietStep && requestedAt ? (
+          <time className="todo-item-due" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
+        ) : null}
         {upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
           : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
           : time && entry?.bucket !== "overdue" ? (
@@ -225,13 +236,11 @@ export function TodoRow({
       </span>
       {teamProgress ? (
         <span className="todo-next-line todo-progress-line">{teamProgress}</span>
-      ) : progress ? (
-        <span className="todo-next-line todo-progress-line" title={progress.summary}>
-          {t("最近进展 {0}% · {1}", String(progress.percent), progress.summary)}
-        </span>
-      ) : !closed && todo.progress > 0 && todo.progress < 100 ? (
-        <span className="progress" role="progressbar" aria-label={t("最近进展")} aria-valuenow={todo.progress}>
-          <i style={{ width: `${todo.progress}%` }} />
+      ) : percent > 0 && percent < 100 ? (
+        // Agent prose belongs in the detail; a list row only needs to show how far along it is.
+        <span className="progress" role="progressbar" aria-label={t("最近进展")} aria-valuenow={percent}
+          title={progress ? `${percent}% · ${progress.summary}` : `${percent}%`}>
+          <i style={{ width: `${percent}%` }} />
         </span>
       ) : null}
     </button>

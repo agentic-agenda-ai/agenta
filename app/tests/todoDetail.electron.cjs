@@ -646,7 +646,8 @@ async function run() {
     await shows(`${action} .todo-review-contributions`, "Quality · Verify migration");
     await shows(`${action} .todo-review-contributions`, "Compared 12 cases");
     await shows(`${action} .todo-review-contributions`, "来源会话不可用");
-    await shows(".todo-detail-stage", "需要我");
+    // The specific step chip replaces the generic "需要我" stage chip.
+    assert.equal(await page(() => document.querySelector(".todo-detail-stage")), null);
     await shows(".todo-detail-step", "待验收");
     await shows(".todo-detail-owner", "Actual executor");
     assert.equal(await page(() => document.querySelector(".todo-heading-actions .primary-button")), null);

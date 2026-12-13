@@ -17,7 +17,7 @@ fi
 
 if curl -sf "http://127.0.0.1:${AGENTA_PORT}/health" >/dev/null 2>&1; then
   echo "注意：127.0.0.1:${AGENTA_PORT} 已有 agentad，Electron 会复用它。"
-  echo "如果要使用 $AGENTA_HOME，请先停掉旧 daemon。"
+  echo "如果要使用 ${AGENTA_HOME}，请先停掉旧 daemon。"
 fi
 
 echo "AGENTA_HOME=$AGENTA_HOME"

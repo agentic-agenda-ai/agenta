@@ -2326,5 +2326,7 @@
   "提交时已采纳的分工 · {0}": "Accepted at submission · {0}",
   "会话中的采纳记录 · {0}": "Accepted in conversations · {0}",
   "查看分工会话 · {0}": "Open assignment conversation · {0}",
-  "查看分工": "View assignment"
+  "查看分工": "View assignment",
+  "执行 Agent 提交": "Agent submission",
+  "来自本 Todo 的会话": "From this Todo's conversation"
 }

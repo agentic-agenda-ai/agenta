@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agenta — 把待办交给 Agent，把决定留给自己</title>
+  <meta name="description" content="Agenta 是开源的 macOS Agentic Agenda：Todo 管理 + 多 Agent 编排。记下要做的事，交给 Codex、DeepSeek Harness 或 Antigravity 小组执行，在「需要我」里审批和验收。" />
+  <meta property="og:title" content="Agenta — Agentic Agenda for macOS" />
+  <meta property="og:description" content="Todo management meets multi-agent orchestration. Local-first, open source." />
+  <link rel="icon" href="assets/agenta-mark.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip" href="#main"><span lang="zh">跳到正文</span><span lang="en">Skip to content</span></a>
+
+  <header class="nav">
+    <div class="wrap nav-inner">
+      <a class="logo" href="#top" aria-label="Agenta">
+        <img class="logo-light" src="assets/agenta-wordmark.svg" alt="Agenta" height="26" />
+        <img class="logo-dark" src="assets/agenta-wordmark-dark.svg" alt="" height="26" />
+      </a>
+      <nav class="nav-links" aria-label="Sections">
+        <a href="#flow"><span lang="zh">工作流</span><span lang="en">Workflow</span></a>
+        <a href="#features"><span lang="zh">特性</span><span lang="en">Features</span></a>
+        <a href="#architecture"><span lang="zh">架构</span><span lang="en">Architecture</span></a>
+        <a href="#start"><span lang="zh">快速开始</span><span lang="en">Quick start</span></a>
+      </nav>
+      <div class="nav-actions">
+        <button class="lang-toggle" type="button" aria-label="Switch language / 切换语言">
+          <span lang="zh">EN</span><span lang="en">中文</span>
+        </button>
+        <a class="btn btn-dark" data-repo href="https://github.com/agenta-dev/agenta">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          GitHub
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section class="hero" id="top">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="dot"></span><span lang="zh">开源 · 本地优先 · macOS</span><span lang="en">Open source · Local-first · macOS</span></p>
+          <h1>
+            <span lang="zh"><span class="line">把待办交给 Agent，</span><br /><em class="line">把决定留给自己。</em></span>
+            <span lang="en"><span class="line">Hand the work to agents.</span><br /><em class="line">Keep the decisions.</em></span>
+          </h1>
+          <p class="lede">
+            <span lang="zh">Agenta 是一款 Agentic Agenda：Todo 管理加多 Agent 编排。随手记下要做的事，交给 Codex、DeepSeek Harness 或 Antigravity 组成的小组去执行。进度、审批、代码变更和交付结果都回到原来那条 Todo，你只在「需要我」里拍板。</span>
+            <span lang="en">Agenta is an agentic agenda: todo management plus multi-agent orchestration. Capture what needs doing, route it to a group of Codex, DeepSeek Harness or Antigravity agents, and get progress, approvals, diffs and deliveries back on the same Todo. You only step in where it says “Needs me”.</span>
+          </p>
+          <div class="cta">
+            <a class="btn btn-primary btn-lg" href="#start"><span lang="zh">5 分钟上手</span><span lang="en">Try it in 5 minutes</span></a>
+            <a class="btn btn-ghost btn-lg" data-repo href="https://github.com/agenta-dev/agenta"><span lang="zh">在 GitHub 上 Star</span><span lang="en">Star on GitHub</span> →</a>
+          </div>
+          <ul class="facts">
+            <li><span lang="zh">内置 Fake 运行时，无需模型账号即可试用</span><span lang="en">Built-in fake runtime — no model account needed</span></li>
+            <li><span lang="zh">Rust 守护进程 + Electron，数据留在本机</span><span lang="en">Rust daemon + Electron, data stays on your Mac</span></li>
+          </ul>
+        </div>
+
+        <!-- A simplified, static mock of the app: it shows the product idea without a stale screenshot. -->
+        <div class="mock" aria-hidden="true">
+          <div class="mock-bar">
+            <i></i><i></i><i></i>
+            <span class="mock-pill"><b class="live"></b><span lang="zh">执行中 2</span><span lang="en">Running 2</span></span>
+          </div>
+          <div class="mock-body">
+            <aside class="mock-side">
+              <div class="ms-item"><span lang="zh">收件箱</span><span lang="en">Inbox</span><em>3</em></div>
+              <div class="ms-item active"><span lang="zh">需要我</span><span lang="en">Needs me</span><em>2</em></div>
+              <div class="ms-item"><span lang="zh">今日</span><span lang="en">Today</span></div>
+              <div class="ms-item"><span lang="zh">全部 Todo</span><span lang="en">All todos</span></div>
+              <div class="ms-sep"></div>
+              <div class="ms-item muted"># agenta</div>
+              <div class="ms-item muted"># infra</div>
+            </aside>
+            <div class="mock-list">
+              <div class="ml-group"><span lang="zh">待验收 · 1</span><span lang="en">Review · 1</span></div>
+              <div class="ml-row selected">
+                <strong><span lang="zh">修复登录态在重启后丢失</span><span lang="en">Fix session loss after restart</span></strong>
+                <span class="ml-meta"><b class="av" style="--c:#0a6cff">C</b>Codex · <span lang="zh">3 分钟前</span><span lang="en">3m ago</span></span>
+              </div>
+              <div class="ml-group"><span lang="zh">待审批 · 1</span><span lang="en">Approval · 1</span></div>
+              <div class="ml-row">
+                <strong><span lang="zh">发布 v0.3 更新日志</span><span lang="en">Publish v0.3 changelog</span></strong>
+                <span class="ml-hint"><span lang="zh">飞书回复 · 产品群</span><span lang="en">Lark reply · product</span></span>
+                <span class="ml-meta"><b class="av" style="--c:#a259ff">A</b>Antigravity</span>
+              </div>
+              <div class="ml-group"><span lang="zh">执行中</span><span lang="en">Running</span></div>
+              <div class="ml-row">
+                <strong><span lang="zh">迁移 SQLite 索引</span><span lang="en">Migrate SQLite indexes</span></strong>
+                <span class="ml-run"><b class="spin"></b><span lang="zh">组长委派 2 项分工</span><span lang="en">Lead delegated 2 tasks</span></span>
+              </div>
+            </div>
+            <div class="mock-detail">
+              <h4><span lang="zh">修复登录态在重启后丢失</span><span lang="en">Fix session loss after restart</span></h4>
+              <div class="md-chips">
+                <span class="chip blue"><span lang="zh">待验收</span><span lang="en">In review</span></span>
+                <span class="chip"><b class="av sm" style="--c:#0a6cff">C</b>Codex</span>
+                <span class="chip">+42 −7</span>
+              </div>
+              <div class="md-card">
+                <p><span lang="zh">已复现并修复：token 在守护进程重启时被轮换，窗口未重新读取。新增 3 个用例。</span><span lang="en">Reproduced and fixed: the token rotated on daemon restart and the window never re-read it. Added 3 tests.</span></p>
+                <div class="md-diff">
+                  <code class="del">- const token = cached</code>
+                  <code class="add">+ const token = await bridge.token()</code>
+                </div>
+                <div class="md-actions">
+                  <span class="b ghost"><span lang="zh">退回修改</span><span lang="en">Send back</span></span>
+                  <span class="b primary"><span lang="zh">验收完成</span><span lang="en">Accept</span></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Runtimes strip -->
+    <section class="strip">
+      <div class="wrap strip-inner">
+        <span class="strip-label"><span lang="zh">接入的运行时与来源</span><span lang="en">Runtimes &amp; sources</span></span>
+        <span class="tag">Codex app-server</span>
+        <span class="tag">DeepSeek Harness · ACP</span>
+        <span class="tag">Antigravity · ACP</span>
+        <span class="tag">MCP</span>
+        <span class="tag"><span lang="zh">飞书</span><span lang="en">Lark</span></span>
+        <span class="tag">GitHub</span>
+        <span class="tag">Git worktree</span>
+      </div>
+    </section>
+
+    <!-- Flow -->
+    <section class="section" id="flow">
+      <div class="wrap">
+        <p class="kicker"><span lang="zh">一条 Todo 怎么推进</span><span lang="en">How a Todo moves</span></p>
+        <h2><span lang="zh">先分拣，再分组。一个 Agent 也是一个小组。</span><span lang="en">Triage first, then group. A single agent is a solo group.</span></h2>
+        <ol class="flow">
+          <li>
+            <span class="num">1</span>
+            <h3><span lang="zh">记下</span><span lang="en">Capture</span></h3>
+            <p><span lang="zh"><kbd>⌥</kbd> <kbd>Space</kbd> 随手录入。飞书消息、GitHub Issue 和定时任务也进收件箱。</span><span lang="en"><kbd>⌥</kbd> <kbd>Space</kbd> from anywhere. Lark messages, GitHub issues and schedules land in the inbox too.</span></p>
+          </li>
+          <li>
+            <span class="num">2</span>
+            <h3><span lang="zh">分拣</span><span lang="en">Triage</span></h3>
+            <p><span lang="zh">「帮我做 X」变成交给小组的 Todo；「记一下 X」只是一条未安排的待办。</span><span lang="en">“Do X for me” becomes a Todo routed to a group; “note X” stays an unscheduled todo.</span></p>
+          </li>
+          <li>
+            <span class="num">3</span>
+            <h3><span lang="zh">执行</span><span lang="en">Execute</span></h3>
+            <p><span lang="zh">组长拆分并委派给成员，每段会话跑在独立的 worktree 里，计划和工具调用全程可见。</span><span lang="en">The lead splits and delegates; every session runs in its own worktree with plans and tool calls in view.</span></p>
+          </li>
+          <li>
+            <span class="num">4</span>
+            <h3><span lang="zh">需要我</span><span lang="en">Needs me</span></h3>
+            <p><span lang="zh">只有审批、提问和交付验收会打扰你，它们都集中在一个视图里。</span><span lang="en">Only approvals, questions and deliveries interrupt you — and they all live in one view.</span></p>
+          </li>
+          <li>
+            <span class="num">5</span>
+            <h3><span lang="zh">验收</span><span lang="en">Accept</span></h3>
+            <p><span lang="zh">看过会话和改动后验收或带反馈退回；本地合并或推分支建 PR。</span><span lang="en">Review the session and diff, accept or send back with feedback, then merge locally or open a PR.</span></p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section class="section alt" id="features">
+      <div class="wrap">
+        <p class="kicker"><span lang="zh">特性</span><span lang="en">Features</span></p>
+        <h2><span lang="zh">像待办一样轻，像团队一样能干活。</span><span lang="en">As light as a todo list. As capable as a team.</span></h2>
+        <div class="grid">
+          <article class="card">
+            <div class="ic" style="--c:#0a6cff">◎</div>
+            <h3><span lang="zh">多运行时小组</span><span lang="en">Multi-runtime groups</span></h3>
+            <p><span lang="zh">Codex、DeepSeek Harness、Antigravity 可以在同一个小组里协作。每个 Agent 有独立的运行时目录和账号绑定。</span><span lang="en">Codex, DeepSeek Harness and Antigravity work side by side in one group, each with an isolated runtime home and account.</span></p>
+          </article>
+          <article class="card">
+            <div class="ic" style="--c:#ffb01f">✓</div>
+            <h3><span lang="zh">审批与验收在一处</span><span lang="en">One place to decide</span></h3>
+            <p><span lang="zh">权限审批、Agent 的提问和交付验收集中在「需要我」。退回时带上反馈，原会话接着改。</span><span lang="en">Permission prompts, agent questions and delivery reviews gather in “Needs me”. Send back with feedback and the same session continues.</span></p>
+          </article>
+          <article class="card">
+            <div class="ic" style="--c:#30d158">⑂</div>
+            <h3><span lang="zh">Worktree 隔离</span><span lang="en">Worktree isolation</span></h3>
+            <p><span lang="zh">Git 仓库里每段会话都有自己的 worktree，并行任务互不干扰；变更可逐文件审阅后合并或建 PR。</span><span lang="en">Every session in a Git repo gets its own worktree, so parallel work never collides. Review per file, then merge or open a PR.</span></p>
+          </article>
+          <article class="card">
+            <div class="ic" style="--c:#bf5af2">◷</div>
+            <h3><span lang="zh">后台运行与定时跟进</span><span lang="en">Always-on follow-ups</span></h3>
+            <p><span lang="zh">守护进程按日程创建 Todo、续跑跟进；PR 出现 CI 失败或评审意见时唤醒原会话。</span><span lang="en">The daemon creates scheduled todos and resumes follow-ups, and wakes the original session when CI fails or reviewers ask for changes.</span></p>
+          </article>
+          <article class="card">
+            <div class="ic" style="--c:#ff9f0a">⌘</div>
+            <h3><span lang="zh">给 Agent 的 MCP 工具</span><span lang="en">MCP tools for agents</span></h3>
+            <p><span lang="zh"><code>agenta-mcp</code> 让 Agent 汇报进度、请求批准、安排下一次跟进、把发现的新事记成 Todo。</span><span lang="en"><code>agenta-mcp</code> lets agents report progress, request approval, schedule follow-ups and file new todos they discover.</span></p>
+          </article>
+          <article class="card">
+            <div class="ic" style="--c:#64d2ff">⇄</div>
+            <h3><span lang="zh">个人与协作空间</span><span lang="en">Personal &amp; shared spaces</span></h3>
+            <p><span lang="zh">个人空间用项目组织待办；协作空间里同事指派、执行、回传、验收，执行仍在各自设备上。</span><span lang="en">Organize personal work by project; in shared spaces teammates assign, deliver and review while execution stays on each person’s machine.</span></p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Principles -->
+    <section class="section" id="principles">
+      <div class="wrap">
+        <p class="kicker"><span lang="zh">设计原则</span><span lang="en">Principles</span></p>
+        <h2><span lang="zh">几条我们不打算妥协的规则</span><span lang="en">Rules we don’t bend</span></h2>
+        <div class="principles">
+          <div class="pr">
+            <h3><span lang="zh">技能取并集，权限取交集</span><span lang="en">Skills are a union, permissions an intersection</span></h3>
+            <p><span lang="zh">Agent 在任何小组里身份不变。小组可以授予技能，但只能收紧权限，不能放宽。</span><span lang="en">An agent is the same agent in every group. Groups can add skills but can only tighten permissions.</span></p>
+          </div>
+          <div class="pr">
+            <h3><span lang="zh">看门狗是代码，不是 Agent</span><span lang="en">The watchdog is code, not an agent</span></h3>
+            <p><span lang="zh">超时、卡住和重试由确定性的引擎逻辑处理，不靠另一个模型盯着。</span><span lang="en">Timeouts, stalls and retries are handled by deterministic engine logic, not another model watching.</span></p>
+          </div>
+          <div class="pr">
+            <h3><span lang="zh">控制面与执行面分离</span><span lang="en">Control plane ≠ execution</span></h3>
+            <p><span lang="zh"><code>agentad</code> 管 Todo 和编排，运行时进程在 worktree 里干活。今天在本机，明天可以是 Mac mini 或 GPU 开发机。</span><span lang="en"><code>agentad</code> owns todos and orchestration; runtimes work in worktrees. Today your Mac, tomorrow a Mac mini or a GPU devbox.</span></p>
+          </div>
+          <div class="pr">
+            <h3><span lang="zh">先落盘，再广播</span><span lang="en">Persist before broadcast</span></h3>
+            <p><span lang="zh">每个会话事件先写入 SQLite 再推给界面。事件日志既是审计记录，也是回放来源。</span><span lang="en">Every session event hits SQLite before it reaches the UI. The log is both the audit trail and the replay source.</span></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section class="section alt" id="architecture">
+      <div class="wrap">
+        <p class="kicker"><span lang="zh">架构</span><span lang="en">Architecture</span></p>
+        <h2><span lang="zh">一个 Rust 守护进程，一个薄薄的界面</span><span lang="en">One Rust daemon, one thin UI</span></h2>
+        <div class="arch">
+          <div class="arch-col">
+            <div class="box ui">
+              <b>Electron + React</b>
+              <span lang="zh">三栏界面 · 快速录入窗口 · 菜单栏</span><span lang="en">Three-pane UI · quick capture · menu bar</span>
+            </div>
+            <div class="box src">
+              <b><span lang="zh">来源</span><span lang="en">Sources</span></b>
+              <span lang="zh">飞书 · GitHub · 定时任务</span><span lang="en">Lark · GitHub · schedules</span>
+            </div>
+          </div>
+          <div class="arch-link"><span>HTTP + WS<br />127.0.0.1</span></div>
+          <div class="arch-col">
+            <div class="box core">
+              <b>agentad</b>
+              <span lang="zh">Todo · 路由 · 看门狗 · 审批队列</span><span lang="en">Todos · router · watchdog · approvals</span>
+              <span class="db">SQLite · event log</span>
+            </div>
+            <div class="box mcp">
+              <b>agenta-mcp</b>
+              <span lang="zh">进度 · 跟进 · 审批 · 记忆</span><span lang="en">Progress · follow-ups · approvals · memory</span>
+            </div>
+          </div>
+          <div class="arch-link"><span>stdio<br />app-server / ACP</span></div>
+          <div class="arch-col">
+            <div class="box rt"><b>Codex</b><span>app-server</span></div>
+            <div class="box rt"><b>DeepSeek Harness</b><span>ACP</span></div>
+            <div class="box rt"><b>Antigravity</b><span>ACP</span></div>
+            <div class="box wt"><span lang="zh">每段会话一个 worktree 与独立运行时目录</span><span lang="en">A worktree and isolated runtime home per session</span></div>
+          </div>
+        </div>
+        <p class="note"><span lang="zh">协议类型用 <code>ts-rs</code> 从 Rust 生成，界面不手写第二份。守护进程只监听本机回环地址，每次启动轮换令牌。</span><span lang="en">Wire types are generated from Rust with <code>ts-rs</code>; the UI never hand-writes a second copy. The daemon binds loopback only and rotates its token on every start.</span></p>
+      </div>
+    </section>
+
+    <!-- Quick start -->
+    <section class="section" id="start">
+      <div class="wrap start-grid">
+        <div>
+          <p class="kicker"><span lang="zh">快速开始</span><span lang="en">Quick start</span></p>
+          <h2><span lang="zh">从源码跑起来</span><span lang="en">Run from source</span></h2>
+          <p class="muted"><span lang="zh">需要 macOS 13+、Xcode 命令行工具、Rust 1.89+ 和 Node.js 22.12+。</span><span lang="en">Requires macOS 13+, Xcode Command Line Tools, Rust 1.89+ and Node.js 22.12+.</span></p>
+          <ol class="steps">
+            <li><span lang="zh">首次配置选 <b>Fake → Fake Smart</b>，工作目录可以留空。</span><span lang="en">On first launch pick <b>Fake → Fake Smart</b>; the workspace can stay empty.</span></li>
+            <li><span lang="zh">新建一条 Todo，交给「默认组」，点「创建并开始」。</span><span lang="en">Create a Todo, hand it to the default group and click “Create and start”.</span></li>
+            <li><span lang="zh">打开会话批准模拟请求，再回到 Todo 验收。</span><span lang="en">Approve the simulated request in the session, then accept the Todo.</span></li>
+          </ol>
+        </div>
+        <div class="code">
+          <div class="code-head">
+            <span>Terminal</span>
+            <button type="button" class="copy" data-copy="#cmd"><span lang="zh">复制</span><span lang="en">Copy</span></button>
+          </div>
+<pre id="cmd"><code><span class="c"># 1. Build the daemon and MCP server</span>
+cargo build --locked -p agentad -p agenta-mcp
+
+<span class="c"># 2. Install UI dependencies</span>
+npm --prefix app ci
+
+<span class="c"># 3. Launch the desktop app (fake runtime by default)</span>
+env -u ELECTRON_RUN_AS_NODE ./scripts/dev.sh</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- CTA -->
+    <section class="final">
+      <div class="wrap final-inner">
+        <img src="assets/agenta-mark.svg" alt="" width="56" height="56" />
+        <h2><span lang="zh">Agenta 现已开源</span><span lang="en">Agenta is open source</span></h2>
+        <p><span lang="zh">欢迎提 Issue、讨论设计，或者直接发 PR。新手可以从 Fake 运行时和界面开始。</span><span lang="en">Issues, design discussions and pull requests are welcome. The fake runtime and the UI are a good place to start.</span></p>
+        <div class="cta center">
+          <a class="btn btn-primary btn-lg" data-repo href="https://github.com/agenta-dev/agenta"><span lang="zh">前往 GitHub</span><span lang="en">Go to GitHub</span></a>
+          <a class="btn btn-ghost btn-lg" data-repo-path="/blob/main/CONTRIBUTING.md" href="https://github.com/agenta-dev/agenta/blob/main/CONTRIBUTING.md"><span lang="zh">贡献指南</span><span lang="en">Contributing guide</span></a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <span>© 2026 Agenta contributors</span>
+      <span class="muted"><span lang="zh">为 macOS 打造 · Rust + Electron</span><span lang="en">Made for macOS · Rust + Electron</span></span>
+    </div>
+  </footer>
+
+  <script src="main.js"></script>
+</body>
+</html>

@@ -9,3 +9,5 @@ app/dist/
 app/dist-electron/
 __pycache__/
 dist-mac/
+
+site/preview/
