@@ -311,19 +311,13 @@ pub async fn save_followup(
     } else {
         None
     };
-    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM routines WHERE next_at IS NOT NULL")
-        .fetch_all(&mut *tx)
-        .await?;
-    let mut existing: Vec<Routine> = Vec::new();
-    for row in rows {
-        let routine: Routine = serde_json::from_str(&row)?;
-        if routine.todo_id.as_deref() == Some(todo_id)
-            && routine.origin_session_id.as_deref() == Some(session_id)
-            && routine.next_run_at.is_some()
-        {
-            existing.push(routine);
-        }
-    }
+    // Scheduling replaces the next alarm. Already due deliveries keep their
+    // place in the queue until explicitly cancelled by the owner.
+    let existing: Vec<_> = pending_followups_on(&mut tx, todo_id, Some(session_id))
+        .await?
+        .into_iter()
+        .filter(|r| r.next_run_at.is_some())
+        .collect();
     let mut routine = Routine {
         id: existing
             .first()
@@ -363,6 +357,35 @@ pub async fn save_followup(
     Ok(routine)
 }
 
+// A one-shot timer loses next_at as soon as it becomes due. Its undelivered
+// message may still be waiting behind a review, an approval or a pause.
+async fn pending_followups_on(
+    conn: &mut SqliteConnection,
+    todo_id: &str,
+    session_id: Option<&str>,
+) -> Result<Vec<Routine>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT data FROM routines
+         WHERE json_extract(data,'$.todoId')=?1
+           AND json_extract(data,'$.originSessionId') IS NOT NULL
+           AND (?2 IS NULL OR json_extract(data,'$.originSessionId')=?2)
+           AND (next_at IS NOT NULL OR id IN (
+               SELECT json_extract(payload,'$.routineId') FROM event_queue
+               WHERE target='todo:' || ?1 AND kind='start' AND state IN ('ready','leased')
+           ))
+         ORDER BY next_at IS NULL, id",
+    )
+    .bind(todo_id)
+    .bind(session_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.iter().map(|s| Ok(serde_json::from_str(s)?)).collect()
+}
+
+pub async fn pending_followups(store: &Store, todo_id: &str) -> Result<Vec<Routine>> {
+    pending_followups_on(&mut *store.pool().acquire().await?, todo_id, None).await
+}
+
 /// Cancel only the follow-ups this session scheduled for this Todo.
 pub async fn cancel_followup(
     store: &Store,
@@ -380,23 +403,14 @@ pub(crate) async fn cancel_followup_on(
     session_id: &str,
     todo_id: &str,
 ) -> Result<Vec<String>> {
-    let rows: Vec<String> =
-        sqlx::query_scalar("SELECT data FROM routines WHERE next_at IS NOT NULL")
-            .fetch_all(&mut *conn)
-            .await?;
     let mut cancelled = Vec::new();
-    for row in rows {
-        let routine: Routine = serde_json::from_str(&row)?;
-        if routine.todo_id.as_deref() == Some(todo_id)
-            && routine.origin_session_id.as_deref() == Some(session_id)
-        {
-            cancel_pending(conn, &routine.id).await?;
-            sqlx::query("DELETE FROM routines WHERE id=?")
-                .bind(&routine.id)
-                .execute(&mut *conn)
-                .await?;
-            cancelled.push(routine.id);
-        }
+    for routine in pending_followups_on(conn, todo_id, Some(session_id)).await? {
+        cancel_pending(conn, &routine.id).await?;
+        sqlx::query("DELETE FROM routines WHERE id=?")
+            .bind(&routine.id)
+            .execute(&mut *conn)
+            .await?;
+        cancelled.push(routine.id);
     }
     Ok(cancelled)
 }
@@ -796,6 +810,28 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn due_followups_survive_rescheduling_until_explicitly_cancelled_by_the_owner() {
+        let root = std::env::temp_dir().join(new_id());
+        let store = Store::open(&root.join("agent.db")).await.unwrap();
+        let todo = Todo::new("Review results");
+        store.save_todo(&todo).await.unwrap();
+        let now = Utc::now();
+        let due = now + Duration::minutes(1);
+        let initial = save_followup(&store, "lead", &todo.id, due, "Check", now).await.unwrap();
+        tick(&store, due).await.unwrap();
+        assert!(find(&store, &initial.id).await.unwrap().unwrap().next_run_at.is_none());
+        assert!(cancel_followup(&store, "member", &todo.id).await.unwrap().is_empty());
+        let next = due + Duration::minutes(1);
+        let updated = save_followup(&store, "lead", &todo.id, next, "Recheck", due).await.unwrap();
+        assert_ne!(updated.id, initial.id);
+        assert_eq!(pending_followups(&store, &todo.id).await.unwrap().len(), 2);
+        assert_eq!(cancel_followup(&store, "lead", &todo.id).await.unwrap(), vec![updated.id, initial.id]);
+        tick(&store, next).await.unwrap();
+        assert!(automation::claim(&store, next).await.unwrap().is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

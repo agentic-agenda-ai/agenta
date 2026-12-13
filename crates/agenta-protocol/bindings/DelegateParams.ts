@@ -4,4 +4,4 @@ export type DelegateParams = { sessionId: string,
 /**
  * Member name or id. The lead may only delegate inside its own group.
  */
-agent: string, title: string, prompt: string, workspaceId?: string | null, };
+agent: string, title: string, prompt: string, workspaceId?: string | null, notifyLead?: boolean | null, };

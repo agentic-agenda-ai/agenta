@@ -226,6 +226,20 @@ pub(crate) async fn record_locked(
             let [failure, scheduled] = pair;
             *event = failure;
             Some(scheduled)
+        } else if current_turn
+            && event.kind == SessionEventKind::TurnCompleted
+            && matches!(previous_status, SessionStatus::Running | SessionStatus::Starting)
+            && session.last_turn_outcome == Some(SessionTurnOutcome::Completed)
+            && session.assignment.as_ref().is_some_and(|work| {
+                work.notify_lead == Some(true) && work.accepted_at.is_none()
+            })
+            && session.todo_id.is_some()
+        {
+            agenta_core::delegation::save_member_reply(&state.store, &mut session, event).await?;
+            if let Some(todo_id) = &session.todo_id {
+                state.broadcast(ServerEvent::BackgroundChanged { todo_id: todo_id.clone() });
+            }
+            None
         } else {
             state.store.save_session_with_event(&mut session, event).await?;
             None

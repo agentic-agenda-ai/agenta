@@ -106,9 +106,11 @@ function ChiefReviewSummary({ review }: { review?: ChiefReview | null }) {
   );
 }
 
-function ReviewDetails({ action, session, currentCriteria, onOpenLink }: {
+function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink, onOpenSession }: {
   action: PendingAction;
   session?: Session;
+  sessions: Session[];
+  onOpenSession: (session: Session, focusId: string) => void;
   currentCriteria?: string;
   onOpenLink: (url: string) => void;
 }) {
@@ -118,6 +120,15 @@ function ReviewDetails({ action, session, currentCriteria, onOpenLink }: {
   const openFile = useOpenConversationFile(session, undefined, setArtifact);
   const snapshot = action.completionSnapshot;
   const checks = action.chiefReview?.checks ?? [];
+  // Legacy reviews can predate the last adoption. Identify those late
+  // receipts separately instead of presenting them as submission evidence.
+  const receipts = snapshot?.assignments ?? (action.sessionId ? sessions.flatMap((s) => {
+    const work = s.assignment;
+    if (s.todoId !== action.todoId || work?.sourceSessionId !== action.sessionId || !work.acceptedAt ||
+        (action.status !== "pending" && Date.parse(work.acceptedAt) > Date.parse(action.createdAt))) return [];
+    return [{ sessionId: s.id, agentName: bootstrap?.agents.find(a => a.id === s.agentId)?.name,
+      title: work.title, acceptedAt: work.acceptedAt, note: work.note }];
+  }) : []);
   const pullRequests = snapshot?.pullRequests ?? [];
   const workspaceName = snapshot?.workspaceId
     ? bootstrap?.workspaces.find((w) => w.id === snapshot.workspaceId)?.name ?? snapshot.workspaceId
@@ -157,6 +168,35 @@ function ReviewDetails({ action, session, currentCriteria, onOpenLink }: {
                     </li>
                   ))}
                 </ul>
+              </dd>
+            </div>
+          ) : null}
+          {receipts.length > 0 ? (
+            <div className="todo-review-contributions">
+              <dt>{t(snapshot?.assignments ? "提交时已采纳的分工 · {0}" : "会话中的采纳记录 · {0}", String(receipts.length))}</dt>
+              <dd>
+                {receipts.map((receipt) => {
+                  const member = sessions.find(s => s.todoId === action.todoId && s.id === receipt.sessionId);
+                  return (
+                    <div key={receipt.sessionId} className="todo-contribution">
+                      <div>
+                        <strong>{[receipt.agentName, receipt.title].filter(Boolean).join(" · ")}</strong>
+                        {receipt.note && <p dir="auto">{receipt.note}</p>}
+                        <time dateTime={receipt.acceptedAt}>
+                          {!snapshot?.assignments && Date.parse(receipt.acceptedAt) > Date.parse(action.createdAt)
+                            ? t("提交后采纳 · {0}", dateTime(receipt.acceptedAt)) : dateTime(receipt.acceptedAt)}
+                        </time>
+                      </div>
+                      {member ? (
+                        <button type="button" className="ghost-button todo-quiet"
+                          onClick={() => onOpenSession(member, todoActionCardId(action.id))}
+                          aria-label={t("查看分工会话 · {0}", receipt.title)}>
+                          <History size={14} aria-hidden="true" />{t("查看分工")}
+                        </button>
+                      ) : <span className="settings-row-meta">{t("来源会话不可用")}</span>}
+                    </div>
+                  );
+                })}
               </dd>
             </div>
           ) : null}
@@ -301,10 +341,16 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
     : undefined;
   const history = resolved.filter((action) => action !== accepted);
   if (!pending.length && !accepted && !history.length && !historyError) return null;
+  const unreviewed = sessions.filter(s =>
+    s.todoId === todo.id && s.status !== "archived" && s.assignment && !s.assignment.acceptedAt);
+  const teamBlock = unreviewed.length
+    ? t("还有 {0} 份分工未采纳，请先由组长核对，或退回修改。", String(unreviewed.length))
+    : undefined;
+  const completionBlock = acceptBlock ?? teamBlock;
 
   async function decide(action: PendingAction, decision: Decision, feedback?: string): Promise<boolean> {
     if (deciding.current || connection !== "online" || closed || mutationsPaused || action.status !== "pending"
-        || (action.action.kind === "todoComplete" && decision === "approve" && (acceptBlock || reviewBlock(todo, action)))) return false;
+        || (action.action.kind === "todoComplete" && decision === "approve" && (completionBlock || reviewBlock(todo, action)))) return false;
     deciding.current = true;
     setBusy({ id: action.id, decision });
     setFailure(undefined);
@@ -379,7 +425,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
         ) : null}
         {review ? <>
           <div className="todo-action-source">{sourceLink(action, session)}</div>
-          <ReviewDetails action={action} session={session} onOpenLink={onOpenLink} />
+          <ReviewDetails action={action} session={session} sessions={sessions} onOpenSession={onOpenSession} onOpenLink={onOpenLink} />
         </> : sourceLink(action, session)}
       </section>
     );
@@ -441,7 +487,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
                 onAnswer={(answer) => decide(action, "answer", answer)} />
             ) : review ? (
               <ReviewDecision id={action.id} busy={decision} disabled={disabled} ownerSubmission={!action.sessionId}
-                criteriaBlock={criteriaBlock} acceptBlock={acceptBlock}
+                criteriaBlock={criteriaBlock} acceptBlock={completionBlock}
                 onDecide={(choice, feedback) => decide(action, choice, feedback)} />
             ) : (
               <div className="approval-actions">
@@ -454,7 +500,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
               </div>
             )}
             {review ? (
-              <ReviewDetails action={action} session={session}
+              <ReviewDetails action={action} session={session} sessions={sessions} onOpenSession={onOpenSession}
                 currentCriteria={criteriaBlock ? todo.doneWhen : undefined} onOpenLink={onOpenLink} />
             ) : null}
           </details>

@@ -13,11 +13,15 @@ import {
   WrenchIcon,
   AlertCircleIcon,
   ListTodoIcon,
+  UsersRoundIcon,
+  ListChecksIcon,
+  MessageSquarePlusIcon,
+  ClipboardCheckIcon,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
 import { interfaceLanguage } from "../../lib/preferences";
-import { formatWorkElapsed, isCommandTool, isReadTool, type FileChange, type ToolEntry } from "../../lib/timeline";
+import { agentaOutcomeLabels, formatWorkElapsed, isCommandTool, isReadTool, type FileChange, type ToolEntry } from "../../lib/timeline";
 import { useWorkClock } from "./WorkLogToolClock";
 
 const GroupedRows = createContext(false);
@@ -54,10 +58,19 @@ export function WorkLogList({ children }: { children: ReactNode }) {
   );
 }
 
+const delegationIcons = new Map([
+  ["agenta/delegate", UsersRoundIcon],
+  ["agenta/check_delegations", ListChecksIcon],
+  ["agenta/steer_delegation", MessageSquarePlusIcon],
+  ["agenta/accept_delegation", ClipboardCheckIcon],
+]);
+
 export function workToolIcon(name: string, status?: string, tone?: "error" | "notice"): ReactNode {
   if (status === "failed" || tone === "error") {
     return <AlertCircleIcon className="size-3.5 text-error-foreground" aria-hidden="true" />;
   }
+  const DelegationIcon = delegationIcons.get(name);
+  if (DelegationIcon) return <DelegationIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />;
   if (name === "rollup") {
     return <HammerIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />;
   }
@@ -207,17 +220,26 @@ export const WorkLogToolContext = createContext<{
   active: boolean;
 } | undefined>(undefined);
 
-export function WorkLogToolOutcome({ entry, liveStrip }: { entry: ToolEntry; liveStrip?: boolean }) {
+export function WorkLogToolOutcome({ entry, liveStrip, showAction = true }: {
+  entry: ToolEntry;
+  liveStrip?: boolean;
+  showAction?: boolean;
+}) {
   const active = use(WorkLogToolContext)?.active ?? liveStrip;
-  const status = liveStrip && entry.status === "completed" ? undefined : t(toolStatusLabels[entry.status]);
+  const outcome = entry.status === "completed" ? entry.agenta?.outcome : undefined;
+  const status = outcome ? t(agentaOutcomeLabels[outcome])
+    : liveStrip && entry.status === "completed" ? undefined
+    : entry.agenta && entry.status === "completed" ? t("调用完成") : t(toolStatusLabels[entry.status]);
   const exitCode = entry.exitCode !== undefined && entry.exitCode !== 0
     ? t("退出码 {0}", entry.exitCode) : undefined;
   const startedAt = active && entry.status === "running" ? Date.parse(entry.at) : NaN;
   const now = useWorkClock(Number.isFinite(startedAt) ? startedAt : undefined);
   const duration = entry.durationMs !== undefined ? formatToolDuration(entry.durationMs)
     : startedAt <= now ? formatWorkElapsed(startedAt, now) : undefined;
-  const label = [status, exitCode, duration].filter(Boolean).join(" · ");
-  return label ? <span className="transcript-milestone-state tabular-nums" data-state={entry.status}>{label}</span> : null;
+  // The execution log renders the raw MCP name separately from this outcome.
+  const action = showAction && entry.agenta && t(entry.agenta.label);
+  const label = [action, status, exitCode, duration].filter(Boolean).join(" · ");
+  return label ? <span className="transcript-milestone-state tabular-nums" data-state={outcome ?? entry.status}>{label}</span> : null;
 }
 
 function ToolTextBlock({ text, copyLabel, children }: { text: string; copyLabel: string; children: ReactNode }) {
@@ -307,6 +329,10 @@ export function WorkLogToolRow({
 }) {
   const [open, setOpen] = useState(false);
   const changes = entry.changes ?? [];
+  if (entry.agenta) {
+    label = t(entry.agenta.label);
+    subject = entry.title;
+  }
   const fullTitle = subject && (subject.length > 90 || subject.includes("\n")) ? subject : undefined;
   const hasInput = !entry.command && entry.input != null && (typeof entry.input !== "string" || !!entry.input.trim());
   const input = open && hasInput
@@ -316,7 +342,8 @@ export function WorkLogToolRow({
   const hasDetails = Boolean(entry.command || fullTitle || entry.cwd?.trim() || hasInput ||
     readPaths?.length || changes.length || entry.output.trim());
   const compactSubject = subject?.replace(/\s+/g, " ").trim();
-  const tone = entry.status === "failed" ? "error" : entry.status === "declined" ? "notice" : undefined;
+  const tone = entry.status === "failed" ? "error"
+    : entry.status === "declined" || entry.agenta?.outcome === "paused" ? "notice" : undefined;
   const heading = (
     <>
       <span className="transcript-milestone-icon">{workToolIcon(iconName, entry.status, tone)}</span>
@@ -324,7 +351,7 @@ export function WorkLogToolRow({
         {label}
       </span>
       {compactSubject ? <span className="transcript-milestone-subject" title={compactSubject}>{compactSubject}</span> : null}
-      <WorkLogToolOutcome entry={entry} liveStrip={liveStrip} />
+      <WorkLogToolOutcome entry={entry} liveStrip={liveStrip} showAction={false} />
     </>
   );
 
@@ -345,9 +372,11 @@ export function WorkLogToolRow({
             <pre className="transcript-tool-output" tabIndex={0}>{fullTitle}</pre>
           ) : null}
           {entry.cwd?.trim() ? <div className="transcript-tool-cwd">{t("工作目录")} {entry.cwd}</div> : null}
+          {input && entry.agenta ? <div className="work-tool-caption">{t("工具输入")}</div> : null}
           {input ? <WorkLogToolInput text={input} /> : null}
           {readPaths?.length ? renderChanges(readPaths.map((path) => ({ path }))) : null}
           {changes.length ? renderChanges(changes) : null}
+          {output.trim() && entry.agenta ? <div className="work-tool-caption">{t("工具回执")}</div> : null}
           <WorkLogToolOutput text={output} tail={isCommandTool(entry.name) || entry.status === "failed"} />
         </div>
       ) : null}

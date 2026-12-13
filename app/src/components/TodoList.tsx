@@ -138,7 +138,7 @@ export function TodoRow({
   layout?: "list" | "board" | "quadrant";
 }) {
   const title = summarizeTodoTitle(todo.title);
-  const { info, name, color, group, requestedAt } = context(todo, step);
+  const { info, name, color, group, requestedAt, teamProgress } = context(todo, step);
   const time = entry ? new Date(entry.at).toISOString() : undefined;
   const upcomingLabel = entry?.bucket === "planned" ? "计划开始"
     : entry?.bucket === "followup" ? "下次跟进" : "截止";
@@ -223,7 +223,9 @@ export function TodoRow({
             </time>
           : null}
       </span>
-      {progress ? (
+      {teamProgress ? (
+        <span className="todo-next-line todo-progress-line">{teamProgress}</span>
+      ) : progress ? (
         <span className="todo-next-line todo-progress-line" title={progress.summary}>
           {t("最近进展 {0}% · {1}", String(progress.percent), progress.summary)}
         </span>

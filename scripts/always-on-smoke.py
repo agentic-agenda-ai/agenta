@@ -318,12 +318,28 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
     assert member["agentId"] == helper["id"] and member["todoId"] == todo_id, member
     assert work["sourceSessionId"] == lead_id and work["sourceAgentId"] == lead["agentId"], work
     assert work["title"] == title and not work["acceptedAt"], work
+    assert work["notifyLead"] is True, work
     assert {t["id"] for t in rpc("todo.list")} == {t["id"] for t in before}
 
     instruction = "先只看只读指标"
     receipt = bridge.tool("steer_delegation", assignment_id=assignment_id, message=instruction)
     assert "小查" in receipt and ("已排队" in receipt or "正在向" in receipt), receipt
     wait_for_member_turn(daemon, assignment_id, instruction)
+    # The lead did not set a timer for this assignment. The daemon should
+    # return the delivery to the same conversation without a second Todo.
+    def notified():
+        history = daemon.transcript(lead_id)
+        callbacks = [e for e in history["events"] if e["kind"] == "user_message"
+                     and (e.get("data") or {}).get("delegationFollowup")]
+        if callbacks and history["session"]["status"] == "waiting_input":
+            assert len(callbacks) == 1, callbacks
+            return True
+        return False
+
+    eventually(notified)
+    blocked = bridge.refused("request_approval", title="过早验收", detail="分工尚未采纳",
+                            action={"kind": "todoComplete"})
+    assert assignment_id in blocked, blocked
 
     worker = Bridge(daemon, assignment_id)
     try:
@@ -459,6 +475,9 @@ def agent_tools_scenario(daemon):
                    if a["todoId"] == todo["id"] and a["status"] == "pending"]
         assert len(pending) == 1 and pending[0]["sessionId"] == session_id, pending
         assert pending[0]["action"]["kind"] == "todoComplete", pending
+        receipts = pending[0]["completionSnapshot"]["assignments"]
+        assert len(receipts) == 1 and receipts[0]["agentName"] == "小查", receipts
+        assert receipts[0]["note"] == "确认是前缀里带了时间戳", receipts
         approval_id = pending[0]["id"]
         attention = next(t for t in snapshot["todos"] if t["id"] == todo["id"])
         assert attention["status"] == "needs_me" and "等待批准" in attention["needsMeReason"]
@@ -475,6 +494,7 @@ def agent_tools_scenario(daemon):
     pending = [a for a in snapshot["pendingActions"]
                if a["todoId"] == todo["id"] and a["status"] == "pending"]
     assert len(pending) == 1 and pending[0]["id"] == approval_id, pending
+    assert pending[0]["completionSnapshot"]["assignments"] == receipts
     assert any(m["scopeId"] == todo["id"] for m in snapshot["memories"])
 
     resolved = rpc("approval.resolve", id=approval_id, decision="approve")

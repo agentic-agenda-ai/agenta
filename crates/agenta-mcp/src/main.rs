@@ -369,6 +369,7 @@ impl Bridge {
             "agent": agent,
             "title": title,
             "prompt": prompt,
+            "notifyLead": args.get("notify_lead").and_then(Value::as_bool).unwrap_or(true),
         });
         if let Some(workspace) = args.get("workspace_id").and_then(Value::as_str) {
             params["workspaceId"] = json!(workspace);
@@ -881,6 +882,7 @@ fn tools() -> Value {
                     "agent": {"type": "string", "description": "成员的名字或 id"},
                     "title": {"type": "string", "description": "一句话概括这项分工"},
                     "prompt": {"type": "string", "description": "说明分工目标、边界、验证方法和应交给组长的结论"},
+                    "notify_lead": {"type": "boolean", "default": true, "description": "成员回复后由 Agenta 在组长原会话自动跟进。已另行安排跟进时可关闭。"},
                     "workspace_id": {"type": "string", "description": "可选，指定当前 Todo 中小组获准使用的工作区，默认沿用组长会话的工作区"}
                 },
                 "required": ["agent", "title", "prompt"]

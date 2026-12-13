@@ -47,7 +47,7 @@ import {
   compareTodoRequests, isChiefReviewActive, isRestartAttention, isTurnOutcome, sessionTurnOutcome,
   todoDependentIds, todoSessionFollowups, type TodoNextStep,
 } from "../lib/todoLifecycle";
-import { todoStepInfo } from "../lib/todoPresentation";
+import { reviewTeamProgress, todoStepInfo } from "../lib/todoPresentation";
 import { TodoStageIcon, TodoStepIcon, TodoTurnResult } from "./TodoList";
 import { useAutoMarkSessionRead, useAutoMarkTodoCompletionRead } from "../lib/notifications";
 import { conversationTabKey } from "../lib/conversation-tabs";
@@ -286,8 +286,11 @@ export function TodoDetail({
   const todoRequests = (bootstrap?.pendingActions ?? []).filter((action) => action.todoId === todo.id);
   const pendingRequests = todoRequests.filter((action) => action.status === "pending").sort(compareTodoRequests);
   const showingReview = !closed && pendingRequests.some((action) => action.action.kind === "todoComplete");
+  const teamProgress = showingReview && reviewTeamProgress(todo, currentSessions);
   const running = currentSessions.some(canStopConversation);
-  const runtimeApproval = currentSessions.find((session) => session.pendingApproval);
+  // A session has at most one pending request. Different runtimes can reuse an approval ID.
+  const runtimeApprovals = currentSessions.filter((session) => session.pendingApproval);
+  const runtimeApproval = runtimeApprovals[0];
   const restartAttention = isRestartAttention(todo.needsMeReason);
   const stageAction = nextStep && "actionId" in nextStep
     ? pendingRequests.find((action) => action.id === nextStep.actionId) : undefined;
@@ -420,6 +423,7 @@ export function TodoDetail({
     (memory) => memory.scope === "todo" && memory.scopeId === todo.id,
   ).length;
   const pending = readOnly ? undefined : displayedSession?.pendingApproval;
+  const visibleApproval = tab === "sessions" && activeTab?.kind === "session" && pending ? displayedSession : undefined;
   const formattedNeedsMeReason = restartAttention
     ? t("Agenta 重启时，上轮执行中断")
     : formatNeedsMeReason(todo.needsMeReason, bootstrap?.pendingActions, todo.id);
@@ -430,7 +434,8 @@ export function TodoDetail({
       ? selectedOutcome : todoOutcome;
   const stepInfo = nextStep && todoStepInfo(nextStep, todo.id, bootstrap?.pendingActions);
   const reviewer = nextStep?.kind === "running" ? stageAction?.chiefReview : undefined;
-  const executor = bootstrap?.agents.find((agent) => agent.id === (reviewer?.agentId ?? stageSession?.agentId));
+  const executorId = reviewer?.agentId ?? visibleApproval?.agentId ?? stageSession?.agentId;
+  const executor = bootstrap?.agents.find((agent) => agent.id === executorId);
   const owner = executor ?? assignee ?? lead;
   const canStart = !closed && todo.status !== "blocked" && !activeSession && !closureBlock && !startBlock;
   const changesBusy = Boolean(finishing || cleaning || sending || canStopConversation(displayedSession) ||
@@ -992,9 +997,14 @@ export function TodoDetail({
       </div>
     );
   }
+  // Only the header cycles. Reopening the Todo still follows its original next step.
+  const approvalIndex = visibleApproval ? runtimeApprovals.findIndex((entry) => entry.id === visibleApproval.id) : -1;
+  const approvalTarget = currentSessions.length > 1 && nextStep?.kind === "approval" && nextStep.sessionId
+    ? runtimeApprovals[approvalIndex + 1] ?? runtimeApproval : undefined;
   const targetSessionId = stageTab !== "sessions" ? undefined
     : nextStep?.kind === "continue" ? activeSessionId : stageSessionId ?? activeSessionId;
-  const stageVisible = tab === stageTab && (!targetSessionId || (!readOnly && displayedSessionId === targetSessionId));
+  const stageVisible = approvalTarget ? visibleApproval?.id === approvalTarget.id
+    : tab === stageTab && (!targetSessionId || (!readOnly && displayedSessionId === targetSessionId));
   const decisionInSession = tab === "sessions" && !readOnly && stageAction && !isChiefReviewActive(stageAction);
   const showStageLink = (nextStep || todo.status === "done") && !stageVisible && !decisionInSession &&
     !(evidence && tab === "sessions") && !(nextStep?.kind === "continue" && (!targetSessionId || tab === "sessions")) &&
@@ -1005,7 +1015,7 @@ export function TodoDetail({
   const editPrimary = tab === "overview" && !stageAction && !runtimeApproval &&
     (nextStep?.kind === "prerequisite" && (!blocker?.task || !onOpenTodo) || todo.status === "blocked");
   function stageLink() {
-    if (nextStep?.kind === "approval") return { label: "查看审批", Icon: ShieldCheck };
+    if (nextStep?.kind === "approval") return { label: visibleApproval ? "下一项审批" : "查看审批", Icon: ShieldCheck };
     if (showCompletedFollowupLink) return { label: "查看跟进", Icon: CalendarClock };
     if (closed) return { label: "查看完成记录", Icon: History };
     if (nextStep?.kind === "review" || reviewer) return { label: "查看交付", Icon: ClipboardCheck };
@@ -1033,6 +1043,16 @@ export function TodoDetail({
 
   const sessionAgentName = (entry: Session) =>
     bootstrap?.agents.find((agent) => agent.id === entry.agentId)?.name ?? runtimeLabel[entry.runtime];
+
+  function approvalRequester(entry: Session) {
+    if (currentSessions.length < 2) return undefined;
+    const role = entry.assignment ? t("成员") : group && entry.agentId === group.leadAgentId ? t("组长") : undefined;
+    const name = [role, sessionAgentName(entry)].filter(Boolean).join(" ");
+    const task = entry.assignment?.title.trim() || entry.title.trim();
+    return task && runtimeApprovals.some((other) => other.id !== entry.id && other.agentId === entry.agentId)
+      ? `${name} · ${task}` : name;
+  }
+  const targetRequester = approvalTarget && approvalRequester(approvalTarget);
 
   const sessionManagement = showTabbedSessions
     ? {
@@ -1113,8 +1133,11 @@ export function TodoDetail({
                   </button>
                 ) : continueFromOverview || showStageLink ? (
                   <button type="button" className={closed || tab === "overview" ? "primary-button" : "ghost-button todo-stage-link"}
-                    title={stepInfo?.hint} onClick={continueFromOverview ? () => showCurrentConversation(activeSession.id, true) : openNextStep}>
+                    title={approvalTarget?.pendingApproval ? `${targetRequester} · ${approvalTarget.pendingApproval.title}` : stepInfo?.hint}
+                    onClick={continueFromOverview ? () => showCurrentConversation(activeSession.id, true)
+                      : approvalTarget ? () => showCurrentConversation(approvalTarget.id) : openNextStep}>
                     <StageLinkIcon size={15} aria-hidden="true" />{t(stageLinkLabel)}
+                    {targetRequester ? <span className="max-w-[min(14rem,40cqi)] truncate">· {targetRequester}</span> : null}
                   </button>
                 ) : null}
               </>
@@ -1129,11 +1152,11 @@ export function TodoDetail({
           !(nextStep.kind === "attention" && !nextStep.actionId) ? (
             <span className={`todo-detail-step${nextStep.kind === "running" ? " chip-running" : nextStep.kind === "followup" ? " chip-followup" : ""}`}
               data-step={nextStep.kind} data-due={stepInfo.due} title={nextStep.kind === "followup"
-                ? [stepInfo.label, stepInfo.hint].filter(Boolean).join(" · ") : stepInfo.hint}>
+                ? [stepInfo.label, stepInfo.hint].filter(Boolean).join(" · ") : visibleApproval?.pendingApproval?.title ?? stepInfo.hint}>
               <TodoStepIcon step={nextStep} />
               {nextStep.kind === "followup"
                 ? (stepInfo.due ? t("已到期") + " · " : "") + followupLabel(nextStep.at)
-                : stepInfo.label}
+                : approvalTarget ? t("{0} 项待审批", runtimeApprovals.length) : stepInfo.label}
             </span>
           ) : null}
           {ownerName ? (
@@ -1167,7 +1190,14 @@ export function TodoDetail({
           </button>
         ) : null}
         {startFromOverview && startHint ? <p id="todo-start-hint" className="todo-action-hint">{startHint}</p> : null}
-        {progress && !closed ? (() => {
+        {teamProgress ? (
+          <div className="todo-reported-progress">
+            <p className="todo-reported-progress-summary">{teamProgress}</p>
+            <button className="ghost-button todo-quiet" type="button" onClick={() => setTab("relationships")}>
+              <Network size={14} aria-hidden="true" /><span>{t("查看分工")}</span>
+            </button>
+          </div>
+        ) : progress && !closed ? (() => {
           const progressLine = t("最近进展 {0}% · {1}", String(progress.percent), progress.summary);
           const compactProgressLine = progressLine.replace(/\s+/g, " ").trim();
           return (
@@ -1394,7 +1424,8 @@ export function TodoDetail({
         ) : null}
 
         {tab === "sessions" && pending && displayedSession ? (
-          <ConversationApproval session={displayedSession} busy={!online || detailBusy} onApprove={onApprove} />
+          <ConversationApproval session={displayedSession} requester={approvalRequester(displayedSession)}
+            busy={!online || detailBusy} onApprove={onApprove} />
         ) : null}
 
         {tab === "followups" || evidence?.tab === "followups" ? (
@@ -1464,9 +1495,9 @@ export function TodoDetail({
                   <div className="todo-field-content">{todo.title}</div>
                 </details>
               ) : null}
-              {progress && (closed || progress.summary.includes("\n") || progress.summary.length > 90) ? (
+              {progress && (closed || teamProgress || progress.summary.includes("\n") || progress.summary.length > 90) ? (
                 <section>
-                  <h3>{t("最近进展")} · {progress.percent}%</h3>
+                  <h3>{teamProgress ? t("上次汇报 · {0}", dateTime(progress.reportedAt)) : t("最近进展")} · {progress.percent}%</h3>
                   <div className="todo-field-content">{progress.summary}</div>
                   {closed && progressSession ? (
                     <button type="button" className="ghost-button todo-quiet" onClick={() => selectConversation(progressSession)}>

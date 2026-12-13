@@ -33,9 +33,14 @@ const vite = await createServer({
     load: (id) => id.startsWith("\0") ? stubs[id.slice(1)] : undefined,
   }],
 });
-const [{ SessionConversation }, { WorkLogToolContext, WorkLogToolInput, WorkLogToolOutput }] = await Promise.all([
+const [
+  { SessionConversation },
+  { WorkLogToolContext, WorkLogToolInput, WorkLogToolOutcome, WorkLogToolOutput },
+  { buildTimeline },
+] = await Promise.all([
   vite.ssrLoadModule("/src/components/SessionConversation.tsx"),
   vite.ssrLoadModule("/src/components/chat/WorkLog.tsx"),
+  vite.ssrLoadModule("/src/lib/timeline.ts"),
 ]).finally(() => vite.close());
 
 const transcript = (events, status, props = {}) => renderToStaticMarkup(createElement(SessionConversation, {
@@ -47,6 +52,161 @@ const transcript = (events, status, props = {}) => renderToStaticMarkup(createEl
   })),
   ...props,
 }));
+
+const start = (title, args, itemId = title) => ({
+  kind: "tool_started", tool: "agenta/" + title, title, status: "running", data: { itemId, arguments: args },
+});
+const done = (title, text, itemId = title, result = {}) => ({
+  kind: "tool_completed", tool: "agenta/" + title, title, text: title, status: "completed",
+  data: { itemId, result: { content: [{ type: "text", text }], ...result } },
+});
+const assignment = "b0000000-1111-2222-3333-444444444444";
+const header = "- [未采纳] 核验回归用例 · Agenta 质量 · assignment_id=" + assignment;
+const receipt = "已为 Agenta 质量 创建分工。用 check_delegations 查看进展，核实结果后用 accept_delegation 采纳。\n" +
+  header + "\n  会话：running";
+
+test("Agenta delegation keeps the actual arguments and receipt behind a short live and replay heading", () => {
+  const args = { agent: "Agenta 质量", title: "核验回归用例", prompt: "仅供成员阅读".repeat(300), workspace_id: "private-id" };
+  const begin = start("delegate", args);
+  const end = done("delegate", receipt, "delegate", { structuredContent: null, _meta: { private: "internal" } });
+  const live = transcript([{ kind: "turn_started" }, begin], "running");
+  assert.match(live, /委派[\s\S]*Agenta 质量 · 核验回归用例[\s\S]*运行中/);
+  assert.doesNotMatch(live, /已创建分工|仅供成员阅读|private-id|delegate/);
+  const html = transcript([begin, end], "waiting_input");
+  assert.match(html, /<details[^>]+work-tool[\s\S]*委派[\s\S]*Agenta 质量 · 核验回归用例[\s\S]*已创建分工/);
+  assert.doesNotMatch(html, /delegate|assignment_id|b0000000|仅供成员阅读|private-id|internal|已完成/);
+
+  for (const view of ["inline", "conversation", "execution"]) {
+    const [tool] = buildTimeline([begin, end], view);
+    assert.deepEqual(tool.input, args);
+    assert.equal(tool.output, receipt);
+    if (view !== "inline") {
+      assert.match(renderToStaticMarkup(createElement(WorkLogToolOutcome, { entry: tool })), /委派 · 已创建分工/);
+    }
+  }
+  const [tool] = buildTimeline([begin, end, { ...end, data: { itemId: "delegate" } }], "inline");
+  assert.equal(tool.output, receipt);
+  const details = renderToStaticMarkup(createElement(WorkLogToolContext, { value: { copy() {}, active: false } },
+    createElement(WorkLogToolInput, { text: JSON.stringify(tool.input, null, 2) }),
+    createElement(WorkLogToolOutput, { text: tool.output }),
+  ));
+  assert.match(details, /复制工具输入[\s\S]*已为 Agenta 质量 创建分工[\s\S]*复制完整输出/);
+  assert.ok(details.includes(args.prompt));
+  assert.doesNotMatch(details, /internal|structuredContent/);
+});
+
+test("checks use the returned assignments and never treat member text or session failure as the tool outcome", () => {
+  const check = done("check_delegations", header + "\n  会话：failed\n  最近结论：给 其他成员 的补充说明已排队，尚未发送。");
+  const html = transcript([start("check_delegations", {}), check], "waiting_input");
+  assert.match(html, /检查分工[\s\S]*Agenta 质量 · 核验回归用例/);
+  assert.doesNotMatch(html, /failed|失败|assignment_id|b0000000|已排队|其他成员|check_delegations/);
+  const second = "- [进行中 42%] 核实设计 · 设计员 · Todo ID: old-id";
+  const [list, pending] = buildTimeline([
+    start("check_delegations", {}), done("check_delegations", header + "\n" + second),
+    { kind: "turn_completed" }, { kind: "turn_started" },
+    start("accept_delegation", { todo_id: "old-id", note: "私有说明" }),
+  ], "inline");
+  assert.deepEqual(list.input, {});
+  assert.equal(list.title, "2 项分工");
+  assert.equal(pending.title, "设计员 · 核实设计");
+  assert.equal(pending.status, "running");
+  assert.match(transcript([done("check_delegations", "当前 Todo 还没有成员分工。")], "waiting_input"), /暂无分工/);
+});
+
+test("guidance reflects each bridge receipt without implying delivery or exposing the instructions", () => {
+  const begin = start("steer_delegation", { assignment_id: assignment, message: "私有说明，已排队" });
+  for (const [reply, state] of [
+    ["给 Agenta 质量 的补充说明已排队，尚未发送。", "已排队"],
+    ["Agenta 质量 的消息队列已暂停。补充说明已保留，尚未发送。", "队列已暂停"],
+    ["正在向 Agenta 质量 发送补充说明，尚未确认送达。", "发送中"],
+    ["已提交给 Agenta 质量 的补充说明，无法确认发送状态。请查看成员会话，无需重复提交。", "发送状态未确认"],
+  ]) {
+    const html = transcript([{ kind: "turn_started" }, begin, done("steer_delegation", reply)], "running");
+    assert.match(html, /指导成员[\s\S]*Agenta 质量/);
+    assert.ok(html.includes(state));
+    assert.doesNotMatch(html, /已发送|已送达|已完成|私有说明|b0000000|steer_delegation/);
+  }
+  const sparse = transcript([begin, done("steer_delegation", "")], "waiting_input");
+  assert.doesNotMatch(sparse, /已排队|暂停|已发送|私有说明|b0000000|steer_delegation/);
+});
+
+test("paused guidance and failed MCP calls stay visible after the turn ends", () => {
+  const html = transcript([
+    { kind: "turn_started" },
+    done("steer_delegation", "小查 的消息队列已暂停。补充说明已保留，尚未发送。"),
+    done("accept_delegation", "已采纳分工「错误中的引文」。", "error", { isError: true }),
+    { kind: "assistant_message", text: "稍后重试" },
+    { kind: "turn_completed", status: "completed" },
+  ], "waiting_input");
+  assert.match(html, /data-state="paused">队列已暂停/);
+  assert.match(html, /采纳结果[\s\S]*data-state="failed">失败/);
+  assert.doesNotMatch(html, /已采纳|错误中的引文|回合失败|已完成/);
+});
+
+test("a completed turn summarizes real Agenta actions without double-counting ordinary tools", () => {
+  const accepted = done("accept_delegation", "已采纳分工「核验回归用例」。主 Todo 仍需组长汇总验证后单独提交验收。");
+  const single = transcript([start("accept_delegation", { assignment_id: assignment, note: "私有说明" }), accepted], "waiting_input");
+  assert.match(single, /采纳结果[\s\S]*核验回归用例[\s\S]*已采纳/);
+  assert.doesNotMatch(single, /主 Todo|私有说明|b0000000|已完成/);
+  const html = transcript([
+    { kind: "turn_started" },
+    done("delegate", receipt), done("check_delegations", header),
+    done("steer_delegation", "给 Agenta 质量 的补充说明已排队，尚未发送。"), accepted,
+    { kind: "tool_completed", tool: "other/delegate", text: "ordinary" },
+    { kind: "assistant_message", text: "小结" }, { kind: "turn_completed", status: "completed" },
+  ], "waiting_input");
+  assert.match(html, /transcript-finished-work[\s\S]*委派.*检查分工.*指导成员.*已排队.*采纳结果.*工具调用 1 次/);
+  assert.doesNotMatch(html, /assignment_id|b0000000|delegate/);
+});
+
+test("parallel delegations use the right item and only resolve targets from this transcript", () => {
+  const first = { agent: assignment, title: "核验回归用例", prompt: "长指令" };
+  const second = { agent: "设计员", title: "核实设计" };
+  const guidance = start("steer_delegation", { assignment_id: assignment, message: "私有说明" });
+  const tools = buildTimeline([
+    start("delegate", first, "a"), start("delegate", JSON.stringify(second), "b"),
+    done("delegate", "已为 设计员 创建分工。\n- [未采纳] 核实设计 · 设计员 · assignment_id=other", "b"),
+    done("delegate", receipt, "a"), guidance,
+  ], "inline");
+  assert.deepEqual(tools.map((item) => item.title), ["Agenta 质量 · 核验回归用例", "设计员 · 核实设计", "Agenta 质量 · 核验回归用例"]);
+  assert.deepEqual(tools[0].input, first);
+  assert.equal(tools[1].input, JSON.stringify(second));
+  assert.equal(tools[0].output, receipt);
+  assert.equal(tools[2].status, "running");
+  assert.equal(buildTimeline([guidance], "inline")[0].title, "");
+});
+
+test("only short public fields reach Agenta headings and tooltips, including on a failed call", () => {
+  const title = "核验" + "🧪".repeat(100) + "不显示末尾\n不显示后续指令";
+  const html = transcript([
+    start("delegate", { agent: assignment, title, prompt: "私有提示" }),
+    { ...done("delegate", "已为 不可信内容 创建分工。"), status: "failed" },
+  ], "waiting_input");
+  assert.match(html, /委派[\s\S]*核验🧪{34}…[\s\S]*失败/u);
+  assert.doesNotMatch(html, /b0000000|不显示|不可信内容|私有提示|已创建分工|�/);
+  const sensitive = transcript([
+    start("delegate", { agent: "agent-123", title: "调试 token=private", prompt: "内部任务" }),
+    done("delegate", "调用失败", "delegate", { is_error: true }),
+  ], "waiting_input");
+  assert.match(sensitive, /委派[\s\S]*失败/);
+  assert.doesNotMatch(sensitive, /agent-123|private|内部任务|delegate/);
+});
+
+test("other session tools keep private bodies in details and unrelated MCP servers keep their original text", () => {
+  const [report, approval, question, foreign] = buildTimeline([
+    start("report_progress", { percent: 40, summary: "私有说明" }),
+    start("request_approval", { title: "回归报告", detail: "私有说明", action: { kind: "todoComplete" } }),
+    start("ask_user", { question: "私有提问" }),
+    { ...done("delegate", "other receipt", "foreign"), tool: "other/delegate", text: "original text" },
+  ], "inline");
+  assert.equal(report.title, "40%");
+  assert.equal(approval.title, "回归报告");
+  assert.equal(approval.agenta.label, "提交验收");
+  assert.equal(question.title, "");
+  assert.equal(foreign.agenta, undefined);
+  assert.equal(foreign.title, "delegate");
+  assert.equal(foreign.output, "original text");
+});
 
 test("current tool has a live elapsed time and parallel work retains a visible count", () => {
   const html = transcript([

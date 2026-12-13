@@ -214,6 +214,56 @@ async fn defer_until(state: &AppState, event: &Event, until: DateTime<Utc>, reas
     Ok(())
 }
 
+// This is a receipt for the original lead, never permission to start a
+// replacement conversation. Re-read the assignments after the team settles:
+// the lead may already have accepted them while this receipt was queued.
+async fn needs_team_review(
+    state: &AppState,
+    event: &Event,
+    todo: &agenta_protocol::Todo,
+    lead: &agenta_protocol::Session,
+    sessions: &[agenta_protocol::Session],
+) -> Result<bool> {
+    use agenta_protocol::SessionTurnOutcome;
+    let Some(after) = event.payload["leadMessageSeq"].as_i64() else {
+        return Ok(false);
+    };
+    if lead.assignment.is_some()
+        || lead.status != SessionStatus::WaitingInput
+        || lead.last_turn_outcome != Some(SessionTurnOutcome::Completed)
+        || !agenta_core::delegation::lead_turn_unchanged(&state.store, &lead.id, after).await?
+    {
+        return Ok(false);
+    }
+    // A deliberately scheduled check takes precedence over an automatic one.
+    let timers = routines::pending_followups(&state.store, &todo.id).await?;
+    let scheduled = |id: &str| {
+        timers.iter().any(|r| r.origin_session_id.as_deref() == Some(id))
+    };
+    if scheduled(&lead.id) {
+        return Ok(false);
+    }
+    for member in sessions {
+        let Some(work) = &member.assignment else { continue };
+        if work.notify_lead != Some(true)
+            || work.source_session_id != lead.id
+            || work.source_agent_id != lead.agent_id
+            || work.accepted_at.is_some()
+            || member.status != SessionStatus::WaitingInput
+            || member.last_turn_outcome != Some(SessionTurnOutcome::Completed)
+            || scheduled(&member.id)
+            || agenta_core::service::session_scope_block(&state.store, member, todo).await?.is_some()
+        {
+            continue;
+        }
+        let queue = conversation_queue::list(state, &member.id).await.map_err(|e| anyhow!(e.message))?;
+        if queue.messages.is_empty() && queue.sending_id.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn start(state: &AppState, event: &Event) -> Result<()> {
     let request: automation::Start = serde_json::from_value(event.payload.clone())?;
     let Some(todo) = state.store.get_todo(&request.todo_id).await? else {
@@ -223,6 +273,7 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
     let approval_outcome = event.trigger_key().starts_with("approval:");
     let question_outcome = event.trigger_key().starts_with("question:");
     let user_response = approval_outcome || question_outcome;
+    let member_reply = event.trigger_key().starts_with("delegation:");
     let routine = match &request.routine_id {
         Some(id) => routines::find(&state.store, id).await?,
         None => None,
@@ -263,6 +314,8 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
     }
     let callback = if approval_outcome {
         "审批结果"
+    } else if member_reply {
+        "成员交付跟进"
     } else if question_outcome {
         "问题答复"
     } else if event.trigger_key().starts_with("pr:") {
@@ -275,6 +328,16 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
         !matches!(s.status, SessionStatus::Archived | SessionStatus::Completed)
             && addressed_session.map_or_else(|| s.assignment.is_none(), |id| s.id == *id)
     });
+    if member_reply && (addressed_session.is_none() || previous.is_none_or(|lead| {
+        matches!(lead.status, SessionStatus::Interrupted | SessionStatus::Failed)
+            || !sessions.iter().any(|session| {
+                session.status != SessionStatus::Archived && session.assignment.as_ref().is_some_and(|a| {
+                    a.source_session_id == lead.id && a.notify_lead == Some(true) && a.accepted_at.is_none()
+                })
+            })
+    })) {
+        return finish(state, event, None, false).await;
+    }
     if (addressed_session.is_some() && previous.is_none())
         || (user_response && addressed_session.is_none())
     {
@@ -380,6 +443,9 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
         }
     }
     if let Some(s) = previous {
+        if member_reply && !needs_team_review(state, event, &todo, s, &sessions).await? {
+            return finish(state, event, None, false).await;
+        }
         let live = state.runtime_manager.is_running(&s.id).await;
         if live && !state.runtime_manager.events_settled(&s.id).await {
             return defer(state, event, "等待原会话完成当前回合").await;
@@ -470,7 +536,8 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
             params,
             request
                 .question_answer
-                .map(|qa| serde_json::json!({ "questionAnswer": qa })),
+                .map(|qa| serde_json::json!({ "questionAnswer": qa }))
+                .or_else(|| member_reply.then(|| serde_json::json!({ "delegationFollowup": true }))),
         )
         .await
     } else {

@@ -7,6 +7,7 @@ import { ComposerBanner } from "./ComposerBanner";
 
 export function ApprovalBanner({
   pending,
+  requester,
   disabled,
   submitting,
   submitted,
@@ -15,6 +16,7 @@ export function ApprovalBanner({
   onDecide,
 }: {
   pending: NonNullable<Session["pendingApproval"]>;
+  requester?: string;
   disabled: boolean;
   submitting: boolean;
   submitted: boolean;
@@ -22,6 +24,7 @@ export function ApprovalBanner({
   online: boolean;
   onDecide: (decision: string) => void;
 }) {
+  const title = requester ? `${requester} · ${pending.title}` : pending.title;
   return (
     <ComposerBanner.Root
       detached
@@ -29,14 +32,14 @@ export function ApprovalBanner({
       density="spacious"
       className="approval-card chat-content-lane"
       role="region"
-      aria-label={pending.title}
+      aria-label={title}
     >
       <ComposerBanner.Row layout="approval">
         <ComposerBanner.Icon>
           <AlertTriangleIcon className="size-4 text-warning" aria-hidden="true" />
         </ComposerBanner.Icon>
         <ComposerBanner.Content className="flex-col items-start gap-1">
-          <h3 className="m-0 text-sm font-medium text-foreground">{pending.title}</h3>
+          <h3 className="m-0 text-sm font-medium text-foreground">{title}</h3>
           <div className="todo-approval-detail w-full text-xs text-muted-foreground space-y-1.5">
             {pending.detail ? <p className="m-0 leading-relaxed">{pending.detail}</p> : null}
             {pending.command ? (

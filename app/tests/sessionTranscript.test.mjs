@@ -1106,6 +1106,15 @@ test("legacy resume notices are hidden in inline view and legacy restart copy is
   assert.ok(en["Agenta 后台服务已重启，上轮执行已中断。"]);
 });
 
+test("member delivery callbacks are labeled, without posing as the user", () => {
+  const timeline = buildTimeline([
+    event(1, "user_message", { text: "Review it" }),
+    event(2, "user_message", { text: "internal team prompt", data: { delegationFollowup: true } }),
+  ], "inline", "waiting_input");
+  assert.deepEqual(timeline.filter(row => row.kind === "user").map(row => row.text), ["Review it"]);
+  assert.ok(timeline.some(row => row.kind === "notice" && row.text.includes("已通知组长")));
+});
+
 test("autoResume user_message events render as compact notices rather than user chat bubbles", () => {
   const history = [
     event(1, "user_message", { text: "Real user prompt" }),

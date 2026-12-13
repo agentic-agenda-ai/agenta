@@ -1,4 +1,4 @@
-import type { Bootstrap, PendingAction, Todo } from "../protocol";
+import type { Bootstrap, PendingAction, Session, Todo } from "../protocol";
 import { dateTime, formatNeedsMeReason } from "./format";
 import { t } from "./i18n";
 import { isRestartAttention, todoStepLabel, type TodoNextStep } from "./todoLifecycle";
@@ -47,6 +47,16 @@ export function todoStepInfo(step: TodoNextStep, todoId?: string, actions?: Pend
   }
 }
 
+// The last manual progress report often predates adoption. While reviewing
+// a team delivery show its live count, without rewriting the reported percent.
+export function reviewTeamProgress(todo: Todo, sessions: readonly Session[]) {
+  const members = sessions.filter(s => s.todoId === todo.id && s.groupId === todo.groupId &&
+    s.status !== "archived" && s.assignment);
+  if (!members.length) return;
+  const accepted = members.filter(s => s.assignment?.acceptedAt).length;
+  return t("{0}/{1} 项分工已采纳", String(accepted), String(members.length));
+}
+
 // A submitting or executing session can use a different Agent from the Todo default.
 export function todoRowContext({ agents, groups, sessions, pendingActions = [] }: Bootstrap) {
   const agentById = new Map(agents.map((agent) => [agent.id, agent]));
@@ -66,6 +76,7 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
       name: reviewer?.agentName || agent?.name,
       color: agent?.color,
       requestedAt: request?.createdAt ?? session?.pendingApproval?.createdAt,
+      teamProgress: step?.kind === "review" ? reviewTeamProgress(todo, sessions) : undefined,
       info: step ? todoStepInfo(step, todo.id, pendingActions) : undefined,
     };
   };

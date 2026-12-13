@@ -1,5 +1,7 @@
 use super::*;
 
+mod followup;
+
 async fn member(state: &AppState, group: &Group, name: &str) -> Agent {
     let agent = service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, name);
     state.store.save_agent(&agent).await.unwrap();
@@ -75,6 +77,173 @@ async fn steer(state: &AppState, lead: &Session, target: &str) -> Result<Value, 
         Some(json!({"sessionId": lead.id, "todoId": target, "message": "先只看只读指标"})),
     )
     .await
+}
+
+async fn submit_completion(state: &AppState, lead: &Session) -> Result<Value, RpcError> {
+    dispatch(
+        state,
+        "approval.request",
+        Some(json!({
+            "sessionId": lead.id, "title": "提交验收", "detail": "已核实结果",
+            "action": {"kind": "todoComplete"}
+        })),
+    )
+    .await
+}
+
+async fn fail_assignment(state: &AppState, id: &str) {
+    state.runtime_manager.stop(id).await.unwrap();
+    let _update = state.session_updates.lock().await;
+    let mut end = SessionEvent::new(id, 0, SessionEventKind::TurnCompleted).status("failed");
+    crate::events::record_locked(state, &mut end, true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn agent_completion_requires_review_of_each_member_assignment() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let (todo, leader) = lead_session(&state, &group, &lead).await;
+    // An ordinary conversation with the same agent is not a delegated assignment.
+    let ordinary = launch(&state, json!({"todoId": todo.id, "agentId": worker.id}))
+        .await
+        .unwrap();
+    assert!(ordinary.assignment.is_none());
+    let assigned = assign(&state, &leader, &worker.id, "Check logs").await;
+    let id = assigned["sessionId"].as_str().unwrap();
+    state.runtime_manager.stop(id).await.unwrap();
+    let mut session = state.store.get_session(id).await.unwrap().unwrap();
+    let before = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    for (status, outcome) in [
+        (SessionStatus::Running, None),
+        (SessionStatus::WaitingApproval, None),
+        (SessionStatus::Failed, Some(SessionTurnOutcome::Failed)),
+        (
+            SessionStatus::Interrupted,
+            Some(SessionTurnOutcome::Interrupted),
+        ),
+        (
+            SessionStatus::WaitingInput,
+            Some(SessionTurnOutcome::Completed),
+        ),
+    ] {
+        session.status = status;
+        session.last_turn_outcome = outcome;
+        state.store.save_session(&session).await.unwrap();
+        let error = submit_completion(&state, &leader).await.unwrap_err();
+        assert_eq!(error.code, -32009, "{status:?}");
+        assert!(error.message.contains(id));
+        assert!(error.message.contains("check_delegations"));
+        assert!(error.message.contains("accept_delegation"));
+    }
+    assert!(
+        agenta_core::actions::pending_for_todo(&state.store, &todo.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        json!(state.store.get_todo(&todo.id).await.unwrap().unwrap()),
+        json!(before)
+    );
+
+    let accepted = accept(&state, &leader, id).await.unwrap();
+    let review = submit_completion(&state, &leader).await.unwrap();
+    assert_eq!(review["status"], "pending");
+    assert_eq!(
+        review["completionSnapshot"]["assignments"],
+        json!([{
+            "sessionId": id,
+            "agentName": worker.name,
+            "title": "Check logs",
+            "acceptedAt": accepted["assignment"]["acceptedAt"],
+            "note": "确认是前缀里带了时间戳",
+        }])
+    );
+
+    // Approval must return the evidence originally submitted, even if the
+    // member is renamed and its session archived in the meantime.
+    let mut renamed = worker;
+    renamed.name = "New name".into();
+    state.store.save_agent(&renamed).await.unwrap();
+    dispatch(&state, "session.archive", Some(json!({"sessionId": id})))
+        .await
+        .unwrap();
+    let approved = dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": review["id"], "decision": "approve"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved["completionSnapshot"], review["completionSnapshot"]);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn agent_completion_rechecks_new_assignments_before_approval() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let (todo, leader) = lead_session(&state, &group, &lead).await;
+    let review = submit_completion(&state, &leader).await.unwrap();
+    let approve = || {
+        dispatch(
+            &state,
+            "approval.resolve",
+            Some(json!({"id": review["id"], "decision": "approve"})),
+        )
+    };
+    let assigned = assign(&state, &leader, &worker.id, "Late check").await;
+    let id = assigned["sessionId"].as_str().unwrap();
+    fail_assignment(&state, id).await;
+    let error = approve().await.unwrap_err();
+    assert_eq!(error.code, -32009);
+    assert!(error.message.contains("失败"));
+    let pending = agenta_core::actions::pending_for_todo(&state.store, &todo.id)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, review["id"]);
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert!(saved.status.is_open());
+
+    dispatch(&state, "session.archive", Some(json!({"sessionId": id})))
+        .await
+        .unwrap();
+    assert_eq!(approve().await.unwrap()["status"], "approved");
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn manual_completion_can_override_a_settled_failed_assignment() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let (todo, leader) = lead_session(&state, &group, &lead).await;
+    let review = submit_completion(&state, &leader).await.unwrap();
+    let assigned = assign(&state, &leader, &worker.id, "Check logs").await;
+    let id = assigned["sessionId"].as_str().unwrap();
+    fail_assignment(&state, id).await;
+    dispatch(
+        &state,
+        "approval.resolve",
+        Some(json!({"id": review["id"], "decision": "reject"})),
+    )
+    .await
+    .unwrap();
+    dispatch(
+        &state,
+        "todo.complete",
+        Some(json!({"id": todo.id, "done": true})),
+    )
+    .await
+    .unwrap();
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::Done);
+    cleanup(state).await;
 }
 
 #[tokio::test]

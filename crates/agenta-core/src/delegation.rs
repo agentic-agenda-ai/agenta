@@ -12,6 +12,64 @@ use chrono::{DateTime, Utc};
 /// conclusion, small enough that a status check stays cheap.
 const LAST_MESSAGE_CHARS: usize = 1200;
 
+// A new user message (including a delivered follow-up) supersedes the old receipt.
+async fn lead_message(conn: &mut sqlx::SqliteConnection, lead: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT seq FROM session_events WHERE session_id=? AND json_extract(data,'$.kind')='user_message'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(lead)
+    .fetch_optional(conn)
+    .await?
+    .unwrap_or_default())
+}
+
+pub async fn save_member_reply(
+    store: &Store,
+    member: &mut Session,
+    event: &mut agenta_protocol::SessionEvent,
+) -> Result<()> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    Store::save_session_with_event_on(&mut tx, member, event).await?;
+    let work = member.assignment.as_ref().context("缺少成员分工")?;
+    let todo = member.todo_id.as_deref().context("缺少分工所属的 Todo")?;
+    let lead = &work.source_session_id;
+    let after = lead_message(&mut tx, lead).await?;
+    let target = format!("todo:{todo}");
+    // Coalesce replies while a check is pending, but allow a fresh receipt if
+    // the last check was skipped because another instruction was still queued.
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM event_queue WHERE target=? AND key GLOB 'delegation:*'
+         AND state IN ('ready','leased') AND json_extract(payload,'$.sessionId')=?
+         AND json_extract(payload,'$.leadMessageSeq')=?)",
+    )
+    .bind(&target)
+    .bind(lead)
+    .bind(after)
+    .fetch_one(&mut *tx)
+    .await?;
+    if pending {
+        return Ok(tx.commit().await?);
+    }
+    crate::automation::enqueue_on(
+        &mut tx,
+        &format!("delegation:{}:{}", member.id, event.seq),
+        &target,
+        "start",
+        &serde_json::json!({
+            "todoId": todo, "sessionId": lead, "followup": true, "leadMessageSeq": after,
+            "prompt": "Agenta 自动跟进 · 成员已回复。请用 check_delegations 查看这条 Todo 的全部分工，核对交付和测试证据。需要补充时指导原成员，核实后逐份采纳。整合并验证后再向用户提交验收。"
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn lead_turn_unchanged(store: &Store, lead: &str, after: i64) -> Result<bool> {
+    Ok(lead_message(&mut *store.pool().acquire().await?, lead).await? == after)
+}
+
 pub async fn children(store: &Store, parent_id: &str) -> Result<Vec<Todo>> {
     let mut todos: Vec<Todo> = store
         .list_todos()

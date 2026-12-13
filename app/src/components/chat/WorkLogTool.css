@@ -41,8 +41,18 @@
   max-width: 48%;
 }
 
-.work-tool .transcript-milestone-state[data-state="declined"] {
+.work-tool .transcript-milestone-state:is([data-state="declined"], [data-state="paused"], [data-state="unconfirmed"]) {
   color: var(--t3-warning-foreground);
+}
+
+.work-tool .transcript-milestone-state:is([data-state="queued"], [data-state="sending"]) {
+  color: var(--t3-info-foreground);
+}
+
+.work-tool-caption {
+  margin-block-start: 6px;
+  color: var(--t3-contrast-secondary-label);
+  font-size: 11.5px;
 }
 
 .work-tool > .transcript-activity-content {

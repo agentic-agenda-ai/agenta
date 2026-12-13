@@ -2135,10 +2135,12 @@ function SessionComposer(props: ConversationComposerProps) {
         (event.key === "ArrowUp" || event.key === "ArrowDown") &&
         (historyIndex !== undefined || (!text && event.key === "ArrowUp")) &&
         unmodified) {
-      const prompts = (events ?? []).flatMap((entry) =>
-        entry.kind === "user_message" && entry.text?.trim() && !(entry.data as { autoResume?: boolean } | null)?.autoResume
+      const prompts = (events ?? []).flatMap((entry) => {
+        const meta = entry.data as { autoResume?: boolean; delegationFollowup?: boolean } | null;
+        return entry.kind === "user_message" && entry.text?.trim() && !meta?.autoResume && !meta?.delegationFollowup
           ? [entry.text]
-          : []);
+          : [];
+      });
       if (prompts.length) {
         event.preventDefault();
         const step = event.key === "ArrowUp" ? -1 : 1;
@@ -2782,6 +2784,7 @@ function DraftImageLightbox({ file, onClose }: { file: File; onClose: () => void
 
 type ConversationApprovalProps = {
   session: Session;
+  requester?: string;
   busy?: boolean;
   onApprove: (session: Session, approvalId: string, decision: string) => void | Promise<void | boolean>;
 };
@@ -2793,7 +2796,7 @@ export function ConversationApproval(props: ConversationApprovalProps) {
   return <PendingConversationApproval key={`${session.id}:${pending.id}`} pending={pending} {...props} />;
 }
 
-function PendingConversationApproval({ session, pending, busy, onApprove }: ConversationApprovalProps & {
+function PendingConversationApproval({ session, pending, requester, busy, onApprove }: ConversationApprovalProps & {
   pending: NonNullable<Session["pendingApproval"]>;
 }) {
   const { connection } = useApp();
@@ -2822,6 +2825,7 @@ function PendingConversationApproval({ session, pending, busy, onApprove }: Conv
   return (
     <ApprovalBanner
       pending={pending}
+      requester={requester}
       disabled={Boolean(disabled)}
       submitting={submitting}
       submitted={submitted}

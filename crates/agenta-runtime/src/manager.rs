@@ -1119,6 +1119,7 @@ pub fn agent_tools_hint(is_lead: bool) -> String {
             "\n- 你是组长。用 delegate 在同一个 Todo 下为成员开独立会话，明确分工范围和验证要求。并行修改时划分文件边界。\
              保留返回的 assignment_id（成员会话 ID），用它调用 check_delegations、steer_delegation 或 accept_delegation。旧委派沿用子任务的 todo_id。\n\
              - 用 check_delegations 查看进度和结论，也可省略 ID 查看全部分工。需修改时用 steer_delegation 补充说明。排队或发送中都未确认送达，队列暂停时请提示用户检查，避免重复提交。\n\
+             - 默认情况下，成员回复且小组空闲后 Agenta 会在本会话通知你。等待交付时可先结束本轮，无需轮询或另设定时提醒。收到通知后先检查全部分工。\n\
              - 核实成员结果后用 accept_delegation 采纳分工。采纳不会完成主 Todo。汇总并验证整体结果后，单独用 request_approval(todoComplete) 提交主 Todo 验收。",
         );
     } else {

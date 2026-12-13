@@ -1037,6 +1037,9 @@ pub struct MemberAssignment {
     pub progress: Option<TodoProgressReport>,
     pub accepted_at: Option<DateTime<Utc>>,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub notify_lead: Option<bool>,
 }
 
 /// The member session is the durable identity of an assignment. All sessions
@@ -1354,6 +1357,7 @@ pub enum BackgroundTrigger {
     Routine,
     Followup,
     AgentFollowup,
+    Delegation,
     Question,
     Approval,
     PullRequest,
@@ -1568,6 +1572,18 @@ impl PendingActionStatus {
     }
 }
 
+/// A member contribution as it was recorded when the Todo was submitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AssignmentReceipt {
+    pub session_id: Id,
+    pub agent_name: String,
+    pub title: String,
+    pub accepted_at: DateTime<Utc>,
+    pub note: Option<String>,
+}
+
 /// Criteria and references recorded by Agenta when a session requests review.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1579,6 +1595,9 @@ pub struct TodoCompletionSnapshot {
     pub branch: Option<String>,
     pub turn_id: Option<String>,
     pub pull_requests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub assignments: Option<Vec<AssignmentReceipt>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1890,6 +1909,9 @@ pub struct DelegateParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub workspace_id: Option<Id>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub notify_lead: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

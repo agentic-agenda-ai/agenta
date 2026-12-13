@@ -386,6 +386,9 @@ pub(crate) async fn cancel_followup(
     for id in &cancelled {
         state.broadcast(ServerEvent::RoutineRemoved { id: id.clone() });
     }
+    if !cancelled.is_empty() {
+        state.broadcast(ServerEvent::BackgroundChanged { todo_id: todo.id.clone() });
+    }
     Ok(cancelled.len())
 }
 
@@ -585,6 +588,7 @@ pub(crate) async fn request_approval(
     }
     validate_action(todo, &params.action)?;
     let initial_review = if matches!(params.action, ApprovalAction::TodoComplete) {
+        ensure_assignments_reviewed(state, &todo.id).await?;
         crate::chief_review::should_pre_review(state, todo)
             .await
             .map_err(internal)?
@@ -855,7 +859,8 @@ pub(crate) async fn resolve_action(
                 && action.status == PendingActionStatus::Pending
             {
                 if let Some(id) = action.todo_id.as_ref() {
-                    ensure_team_quiet(state, id).await?;
+                    // The lead may have delegated more work since submitting the review.
+                    ensure_assignments_reviewed(state, id).await?;
                 }
             }
         }
@@ -1102,6 +1107,7 @@ pub(crate) async fn delegate(
         }
     }
     let work = agenta_protocol::MemberAssignment {
+        notify_lead: params.notify_lead.filter(|enabled| *enabled),
         source_session_id: scope.session.id,
         source_agent_id: scope.session.agent_id,
         title: title.clone(),
@@ -1225,21 +1231,47 @@ pub(crate) async fn steer_delegation(
     Ok(summary)
 }
 
-/// Recheck at the final decision, because someone can start a new member
-/// turn after the lead submitted the review. The caller holds session_updates.
-pub(crate) async fn ensure_team_quiet(state: &AppState, todo_id: &str) -> Result<(), RpcError> {
-    let sessions = state
+async fn outstanding_assignments(
+    state: &AppState,
+    todo_id: &str,
+) -> Result<Vec<Session>, RpcError> {
+    let mut sessions = state
         .store
         .sessions_for_todo(todo_id)
         .await
         .map_err(internal)?;
-    for session in sessions.iter().filter(|s| {
+    sessions.retain(|s| {
         s.status != agenta_protocol::SessionStatus::Archived
             && s.assignment
                 .as_ref()
                 .is_some_and(|work| work.accepted_at.is_none())
-    }) {
-        ensure_delegation_settled(state, todo_id, session, false).await?;
+    });
+    Ok(sessions)
+}
+
+/// An agent's delivery requires explicit adoption even when the member is idle.
+async fn ensure_assignments_reviewed(state: &AppState, todo_id: &str) -> Result<(), RpcError> {
+    let outstanding = outstanding_assignments(state, todo_id).await?;
+    let Some(session) = outstanding.first() else {
+        return Ok(());
+    };
+    let mut error = match ensure_delegation_settled(state, todo_id, session, true).await {
+        Ok(()) => conflict("成员结果尚未采纳"),
+        Err(error) => error,
+    };
+    error.message = format!(
+        "暂不能验收 Todo。{}（assignment_id={}）。请组长用 check_delegations 核对分工，\
+         需补做时用 steer_delegation，队列暂停时请用户恢复。核实后用 accept_delegation 采纳，\
+         不再需要的分工请用户归档对应会话。",
+        error.message, session.id
+    );
+    Err(error)
+}
+
+/// Manual completion can override an unreviewed result once work has stopped.
+pub(crate) async fn ensure_team_quiet(state: &AppState, todo_id: &str) -> Result<(), RpcError> {
+    for session in outstanding_assignments(state, todo_id).await? {
+        ensure_delegation_settled(state, todo_id, &session, false).await?;
     }
     Ok(())
 }

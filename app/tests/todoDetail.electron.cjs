@@ -114,6 +114,10 @@ function installFixture() {
     completionSnapshot: {
       doneWhen: reviewTodo.doneWhen, doneWhenRevision: "review-v1",
       branch: "agenta/fixture", pullRequests: [evidenceUrl, "file:///fixture/hidden-evidence"],
+      assignments: [
+        { sessionId: "receipt-member", agentName: "Quality", title: "Verify migration", acceptedAt: at, note: "Compared 12 cases" },
+        { sessionId: "missing-member", agentName: "Design", title: "Review label", acceptedAt: at, note: null },
+      ],
     },
     action: { kind: "todoComplete" }, status: "pending", createdAt: at,
   };
@@ -153,7 +157,8 @@ function installFixture() {
     memberships: [{ id: "member", agentId: "member-agent", groupId: lead.groupId, role: "member", duty: "Review" }], workspaces: [], inbox: [], routines: [routine], memories: [], runtimes: [], machines: [], sources: [],
     todos: [reviewTodo, editable, directDependent, indirectDependent, prerequisite, archived, completed, followupTodo,
       lead, solo, directlyAssigned, ...childTodos],
-    sessions: [origin, archivedSession, backgroundSession, leadSession, soloSession, ...childSessions],
+    sessions: [origin, session("receipt-member", "review", "Member evidence", "archived"),
+      archivedSession, backgroundSession, leadSession, soloSession, ...childSessions],
     pendingActions: [submission, childSubmission, previousChildSubmission, waitingQuestion],
     appVersion: "test", home: "/fixture",
   };
@@ -376,6 +381,12 @@ function installFixture() {
           assigned.updatedAt = new Date().toISOString();
           fixture.pushEvent({ type: "sessionUpserted", session: assigned });
           return reply({ sessionId: assigned.id, assignment: assigned.assignment, todo: lead });
+        }
+        case "session.approve": {
+          const target = snapshot.sessions.find((entry) => entry.id === params.sessionId);
+          if (target?.pendingApproval?.id !== params.approvalId) return fail("Unknown approval");
+          fixture.pushEvent({ type: "sessionUpserted", session: { ...target, pendingApproval: null, status: "running" } });
+          return reply({ ok: true });
         }
         case "session.events": {
           const session = snapshot.sessions.find((entry) => entry.id === params.sessionId);
@@ -632,6 +643,9 @@ async function run() {
     await click(`${action} ${reviewDetails} > summary`, reviewDisclosure);
     await shows(`${action} ${reviewDetails}`, "Verify the checks");
     await shows(`${action} ${reviewDetails}`, "当前完成标准");
+    await shows(`${action} .todo-review-contributions`, "Quality · Verify migration");
+    await shows(`${action} .todo-review-contributions`, "Compared 12 cases");
+    await shows(`${action} .todo-review-contributions`, "来源会话不可用");
     await shows(".todo-detail-stage", "需要我");
     await shows(".todo-detail-step", "待验收");
     await shows(".todo-detail-owner", "Actual executor");
@@ -703,6 +717,10 @@ async function run() {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, feedback);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     }, field, feedback);
+    await click(`${action} .todo-contribution button`, "查看分工");
+    await shows(".todo-workflow-body", "Member evidence");
+    await click(".todo-history-banner button", "返回审批与验收");
+    await until((selector, feedback) => document.querySelector(selector)?.value === feedback, field, feedback);
     await click(`${action} button`, "查看提交会话");
     await shows(".todo-workflow-body", "Submitting conversation");
     await click(".todo-history-banner button", "返回审批与验收");
@@ -1731,6 +1749,77 @@ async function run() {
     await click(".todo-row", "Check unread");
     await shows(".todo-detail-nav [aria-pressed=true]", "概览");
     await shows("#todo-action-larkReply[open]", "Check larkReply");
+
+    // Command IDs are local to a runtime. Both sessions can be waiting for request "1".
+    await click(".agenda-narrow-back button", "返回列表");
+    const commandTitle = "需要批准：执行命令";
+    const commandSession = (id, agentId, updatedAt) => ({
+      id, agentId, todoId: "solo", groupId: "delegation-team", title: "Shared title",
+      runtime: "fake", model: "fake-smart", status: "waiting_approval", createdAt: updatedAt, updatedAt,
+      pendingApproval: { id: "1", sessionId: id, kind: "command", title: commandTitle, command: `check-${id}`,
+        options: [{ id: "allow", label: "批准", tone: "primary" }], createdAt: updatedAt },
+    });
+    const pushSession = (session) => page((session) =>
+      window.todoDetailFixture.pushEvent({ type: "sessionUpserted", session }), session);
+    const leadCommand = commandSession("solo-session", "default-agent", "2026-12-04T12:02:00Z");
+    const memberCommand = {
+      ...commandSession("review-command", "member-agent", "2026-12-04T12:01:00Z"),
+      assignment: { sourceSessionId: leadCommand.id, sourceAgentId: leadCommand.agentId, title: "Review" },
+    };
+    const card = ".todo-session-body > .approval-card";
+    await pushSession(leadCommand);
+    await click(".todo-row", "Solo collaboration fixture");
+    await shows(`${card} h3`, commandTitle);
+    assert.equal(await page((selector) => document.querySelector(selector).ariaLabel, card), commandTitle);
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-stage-link"))), false);
+
+    await pushSession({ ...commandSession("old-command", "executor", "2026-12-04T12:03:00Z"), status: "archived" });
+    await pushSession(memberCommand);
+    await pushSession(memberCommand);
+    await shows(".todo-detail-step", "2 项待审批");
+    await shows(`${card} h3`, `组长 Default executor · ${commandTitle}`);
+    await shows(".todo-stage-link", "下一项审批");
+    await click(".todo-stage-link", "Review member");
+    await shows(`${card} h3`, `成员 Review member · ${commandTitle}`);
+    assert.equal(await page((selector) => document.querySelector(selector).ariaLabel, card), `成员 Review member · ${commandTitle}`);
+    await shows(`${card} code`, "check-review-command");
+    await shows(".todo-detail-owner", "Review member");
+    await click(".todo-stage-link", "Default executor");
+    await shows(`${card} code`, "check-solo-session");
+    await tab("概览");
+    await shows(".todo-heading-actions .primary-button", "查看审批");
+    await click(".todo-heading-actions .primary-button", "Default executor");
+    await shows(`${card} code`, "check-solo-session");
+    await click(`${card} button`, "批准");
+    await shows(".todo-detail-step", "1 项待审批");
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.approve")),
+      [{ method: "session.approve", params: { sessionId: leadCommand.id, approvalId: "1", decision: "allow" } }]);
+    await click(".todo-stage-link", "Review member");
+    await shows(`${card} code`, "check-review-command");
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-stage-link"))), false);
+
+    // Legacy review submitted before the last member was adopted. Keep the
+    // live count distinct from a frozen submission and allow returning it.
+    const idleMember = { ...memberCommand, pendingApproval: null, status: "waiting_input" };
+    await pushSession({ ...leadCommand, pendingApproval: null, status: "waiting_input" });
+    await pushSession(idleMember);
+    await page(() => window.todoDetailFixture.pushEvent({ type: "pendingActionUpserted", action: {
+      id: "team-review", todoId: "solo", sessionId: "solo-session", status: "pending",
+      action: { kind: "todoComplete" }, title: "Check team evidence", detail: "Review evidence",
+      completionSnapshot: { doneWhen: "Verify the checks", doneWhenRevision: null, pullRequests: [] },
+      createdAt: "2026-12-04T12:03:00Z",
+    } }));
+    await tab("概览");
+    await shows(".todo-reported-progress-summary", "0/1 项分工已采纳");
+    await shows("#todo-action-team-review", "还有 1 份分工未采纳");
+    await disabled("#todo-action-team-review button", "验收完成");
+    await pushSession({ ...idleMember, assignment: {
+      ...idleMember.assignment, acceptedAt: "2026-12-04T12:05:00Z", note: "Verified after submission",
+    } });
+    await shows(".todo-reported-progress-summary", "1/1 项分工已采纳");
+    await click("#todo-action-team-review .todo-review-details > summary", reviewDisclosure);
+    await shows("#todo-action-team-review .todo-contribution", "提交后采纳");
+    await shows("#todo-action-team-review .todo-contribution", "Verified after submission");
 
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");

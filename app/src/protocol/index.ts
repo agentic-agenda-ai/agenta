@@ -1,5 +1,6 @@
 export type { AcceptDelegationParams } from "./AcceptDelegationParams";
 export type { ArchiveSessionParams } from "./ArchiveSessionParams";
+export type { AssignmentReceipt } from "./AssignmentReceipt";
 export type { ArtifactFormat } from "./ArtifactFormat";
 export type { ArtifactSource } from "./ArtifactSource";
 export type { ConversationArtifact } from "./ConversationArtifact";

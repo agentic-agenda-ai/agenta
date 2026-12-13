@@ -33,6 +33,8 @@ export type TimelineMessage =
     })
   | (TimelineSource & { kind: "proposedPlan"; text: string });
 
+type AgentaAction = { label: string; outcome?: keyof typeof agentaOutcomeLabels };
+
 export type ToolEntry = TimelineSource & {
   kind: "tool";
   name: string;
@@ -44,6 +46,7 @@ export type ToolEntry = TimelineSource & {
   exitCode?: number;
   durationMs?: number;
   input?: unknown;
+  agenta?: AgentaAction;
   readPaths?: string[];
   changes?: FileChange[];
 };
@@ -76,6 +79,7 @@ export type TurnWorkSummary = {
   webSearches: number;
   approvals: number;
   other: number;
+  agenta: (AgentaAction & { subject: string })[];
   thoughts: number;
   totalTools: number;
   incompleteTools: number;
@@ -309,7 +313,8 @@ function confirmedChanges(entry: WorkAction) {
 }
 
 export function isWorkIssue(entry: WorkAction) {
-  return entry.status === "failed" || entry.status === "declined" || entry.status === "interrupted";
+  return entry.status === "failed" || entry.status === "declined" || entry.status === "interrupted" ||
+    (entry.kind === "tool" && entry.agenta?.outcome === "paused");
 }
 
 export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkSummary {
@@ -324,6 +329,7 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
   let incompleteTools = 0;
   let runningTools = 0;
   const issues: WorkAction[] = [];
+  const agenta: TurnWorkSummary["agenta"] = [];
   let turnInterrupted = false;
   const readPaths = new Set<string>();
   const changedPaths = new Set<string>();
@@ -338,6 +344,8 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
     }
     totalTools++;
     if (entry.status) states.add(entry.status);
+    if (isWorkIssue(entry)) issues.push(entry);
+    if (entry.kind === "tool" && entry.agenta) agenta.push({ ...entry.agenta, subject: entry.title });
     const webSearch = entry.kind === "tool" && entry.name === "web_search";
     if (webSearch) {
       lastSearch = entry;
@@ -346,7 +354,6 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
     if (entry.status && entry.status !== "completed") {
       incompleteTools++;
       if (entry.status === "running") runningTools++;
-      else if (isWorkIssue(entry)) issues.push(entry);
       return;
     }
     const changes = confirmedChanges(entry);
@@ -361,7 +368,7 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
         } else {
           readsWithoutPaths++;
         }
-      } else if (!changes.length) {
+      } else if (entry.agenta || !changes.length) {
         other++;
       }
     } else if (!changes.length) {
@@ -388,6 +395,7 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
     webSearches,
     approvals,
     other,
+    agenta,
     thoughts,
     totalTools,
     incompleteTools,
@@ -402,13 +410,20 @@ export function summarizeWorkEntries(entries: readonly InlineEntry[]): TurnWorkS
 
 export function formatWorkSummary(summary: TurnWorkSummary, english = false): string {
   const parts: string[] = [];
+  const actions = new Map<string, number>();
+  for (const { label, outcome, subject } of summary.agenta) {
+    const state = outcome ? t(agentaOutcomeLabels[outcome]) : "";
+    const action = [t(label), summary.agenta.length === 1 && subject, state].filter(Boolean).join(" · ");
+    actions.set(action, (actions.get(action) ?? 0) + 1);
+  }
+  for (const [action, count] of actions) parts.push(count > 1 ? `${action} × ${count}` : action);
   if (summary.reads) parts.push(t("已读取 {0} 个文件", summary.reads));
   if (summary.files) parts.push(t("变更 {0} 个文件", summary.files));
   if (summary.commands) parts.push(t("已运行 {0} 条命令", summary.commands));
   if (summary.webSearches) parts.push(t("联网搜索 {0} 次", summary.webSearches));
   if (summary.activeSearch) parts.push(t("正在联网搜索…"));
   if (summary.searches) parts.push(t("已搜索 {0} 次", summary.searches));
-  const calls = summary.other + summary.incompleteTools - (summary.activeSearch ? 1 : 0);
+  const calls = summary.other + summary.incompleteTools - (summary.activeSearch ? 1 : 0) - summary.agenta.length;
   if (calls) parts.push(t("工具调用 {0} 次", calls));
 
   if (!parts.length) {
@@ -547,8 +562,7 @@ export function messageTimeMarkers(timeline: readonly TimelineEntry[]) {
 
 function canFoldWork(row: CompactEntry): row is InlineEntry {
   return row.kind === "assistant" || row.kind === "reasoning" || row.kind === "plan" ||
-    (row.kind === "actions" && !row.entries.some((entry) => entry.kind !== "approvalReceipt" &&
-      (entry.status === "failed" || entry.status === "declined" || entry.status === "interrupted")));
+    (row.kind === "actions" && !row.entries.some((entry) => entry.kind !== "approvalReceipt" && isWorkIssue(entry)));
 }
 
 export function compactInlineActivity(
@@ -743,6 +757,12 @@ function toolResult(
   return previous ?? "completed";
 }
 
+function toolBlockText(block: unknown) {
+  const item = asRecord(block);
+  const content = item.type === "content" ? asRecord(item.content) : item;
+  return content.type === "text" && typeof content.text === "string" ? content.text : undefined;
+}
+
 function toolOutputText(value: unknown): string {
   if (typeof value === "string") return value;
   if (value == null) return "";
@@ -750,15 +770,143 @@ function toolOutputText(value: unknown): string {
   const keys = Object.keys(record).filter((key) => key !== "isError" && key !== "is_error" && key !== "_meta");
   const blocks = Array.isArray(value) ? value : keys.length === 1 && keys[0] === "content" ? record.content : undefined;
   if (Array.isArray(blocks)) {
-    const text = blocks.map((block) => {
-      const item = asRecord(block);
-      const content = item.type === "content" ? asRecord(item.content) : item;
-      return content.type === "text" && typeof content.text === "string" ? content.text : undefined;
-    });
+    const text = blocks.map(toolBlockText);
     if (text.every((part) => part !== undefined)) return text.join("\n");
   }
   if (typeof value === "object" && keys.every((key) => ["exitCode", "exit_code", "durationMs", "duration_ms"].includes(key))) return "";
   return JSON.stringify(value, null, 2) ?? "";
+}
+
+// Only the session-bound Agenta server has this argument and receipt format.
+const agentaToolLabels = new Map([
+  ["agenta/delegate", "委派"],
+  ["agenta/check_delegations", "检查分工"],
+  ["agenta/steer_delegation", "指导成员"],
+  ["agenta/accept_delegation", "采纳结果"],
+  ["agenta/get_todo_context", "读取 Todo 上下文"],
+  ["agenta/ask_user", "向用户提问"],
+  ["agenta/schedule_followup", "添加定时跟进"],
+  ["agenta/cancel_followup", "取消跟进"],
+  ["agenta/recall", "检索记忆"],
+  ["agenta/report_progress", "汇报进度"],
+  ["agenta/request_approval", "请求审批"],
+  ["agenta/link_pull_request", "关联 PR"],
+  ["agenta/create_todo", "创建 Todo"],
+]);
+
+export const agentaOutcomeLabels = {
+  created: "已创建分工",
+  accepted: "已采纳",
+  reviewed: "已验收",
+  queued: "已排队",
+  paused: "队列已暂停",
+  sending: "发送中",
+  unconfirmed: "发送状态未确认",
+  empty: "暂无分工",
+  missing: "未找到分工",
+};
+
+function agentaReceipt(result: unknown) {
+  const content = asRecord(result).content ?? result;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map(toolBlockText).filter((part) => part !== undefined).join("\n");
+}
+
+function agentaArguments(input: unknown) {
+  if (typeof input !== "string") return asRecord(input);
+  try {
+    return asRecord(JSON.parse(input));
+  } catch {
+    return {};
+  }
+}
+
+const opaqueId = /[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[a-z\d_-]{28,}|(?:assignment|todo|session|workspace|agent)[_ ]?id\s*[:=：]|^(?:assignment|todo|session|workspace|agent)[_:-]\S+$/i;
+const privateSubject = /(?:https?:\/\/|\/Users\/|\bBearer\s|\bsk-|(?:token|password|secret|api[_ -]?key|密钥|密码)\s*[:=：])/i;
+
+function subjectPart(value: unknown, limit = 36) {
+  if (typeof value !== "string") return "";
+  const text = value.trim().split(/[\r\n]/, 1)[0].replace(/\s+/g, " ");
+  if (opaqueId.test(text) || privateSubject.test(text)) return "";
+  const chars = Array.from(text);
+  return chars.length > limit ? chars.slice(0, limit).join("") + "…" : text;
+}
+
+function assignmentSubject(agent: unknown, title: unknown) {
+  return [subjectPart(agent, 20), subjectPart(title)].filter(Boolean).join(" · ");
+}
+
+// Match the bridge's receipt headers only. The rest can contain arbitrary member replies,
+// paths and quoted instructions, including words such as "失败" and "已排队".
+const assignmentHeader = /^- \[(?:[未已]采纳|\S+ \d+%)\] (.+?) · ([^·\r\n]+?)(?: · (?:assignment_id=|Todo ID: )(\S+))?$/gm;
+const steerHeaders = [
+  ["paused", /^(.+?) 的消息队列已暂停。/],
+  ["queued", /^给 (.+?) 的补充说明已排队(?:[，。]|$)/],
+  ["sending", /^正在向 (.+?) 发送补充说明(?:[，。]|$)/],
+  ["unconfirmed", /^已提交给 (.+?) 的补充说明，无法确认发送状态。/],
+] as const;
+
+function describeAgentaTool(tool: ToolEntry, label: string, assignments: Map<string, string>) {
+  const args = agentaArguments(tool.input);
+  const receipt = tool.status === "completed" ? tool.output.trim() : "";
+  const id = args.assignment_id ?? args.todo_id;
+  const target = typeof id === "string" ? assignments.get(id.trim()) ?? "" : "";
+  const action: AgentaAction = { label };
+  tool.agenta = action;
+  tool.title = "";
+  switch (tool.name) {
+    case "agenta/delegate":
+    case "agenta/check_delegations": {
+      const created = tool.name === "agenta/delegate" ? receipt.match(/^已为 (.+?) 创建分工。.*(?:\r?\n|$)/) : null;
+      const list = created ? receipt.slice(created[0].length) : receipt;
+      const rows = list.startsWith("- [") ? [...list.matchAll(assignmentHeader)] : [];
+      for (const [, title, agent, key] of rows) {
+        const subject = assignmentSubject(agent, title);
+        if (key && subject) assignments.set(key, subject);
+      }
+      const [, title, agent] = rows[0] ?? [];
+      if (tool.name === "agenta/delegate") {
+        if (created) action.outcome = "created";
+        tool.title = assignmentSubject(agent ?? created?.[1] ?? args.agent, args.title ?? title);
+      } else if (receipt.startsWith("当前 Todo 还没有成员分工。")) {
+        action.outcome = "empty";
+      } else if (receipt.startsWith("未找到这项分工，")) {
+        action.outcome = "missing";
+      } else {
+        tool.title = rows.length > 1 ? t("{0} 项分工", rows.length) : assignmentSubject(agent, title) || target;
+      }
+      break;
+    }
+    case "agenta/steer_delegation": {
+      tool.title = target;
+      for (const [outcome, header] of steerHeaders) {
+        const match = receipt.match(header);
+        if (!match) continue;
+        action.outcome = outcome;
+        tool.title = subjectPart(match[1], 20) || target;
+        break;
+      }
+      break;
+    }
+    case "agenta/accept_delegation": {
+      const accepted = receipt.match(/^(已采纳分工|已验收)「(.+?)」(?:[。，]|$)/);
+      if (accepted) action.outcome = accepted[1] === "已采纳分工" ? "accepted" : "reviewed";
+      tool.title = subjectPart(accepted?.[2]) || target;
+      break;
+    }
+    case "agenta/request_approval":
+    case "agenta/create_todo":
+      if (tool.name === "agenta/request_approval" && asRecord(args.action).kind === "todoComplete") action.label = "提交验收";
+      tool.title = subjectPart(args.title);
+      break;
+    case "agenta/report_progress":
+      if (typeof args.percent === "number" && args.percent >= 0 && args.percent <= 100) tool.title = args.percent + "%";
+      break;
+    case "agenta/link_pull_request":
+      if (typeof args.number === "number" && args.number > 0) tool.title = "#" + args.number;
+      break;
+  }
 }
 
 function toolReadPaths(input: unknown, locations: unknown): string[] {
@@ -815,6 +963,7 @@ export function buildTimeline(
   const assistantItems = new Map<string | undefined, AssistantItem>();
   const activeTools = new Map<string, ToolEntry>();
   const toolsById = new Map<string, ToolEntry>();
+  const assignments = new Map<string, string>();
   const legacyToolTitles = new WeakMap<ToolEntry, string>();
   const reportedToolResults = new WeakSet<ToolEntry>();
   const pendingOutput = new Map<string, string>();
@@ -999,6 +1148,10 @@ function parseQuestionAnswer(
     switch (event.kind) {
       case "user_message": {
         const text = event.text ?? "";
+        if (data.delegationFollowup === true) {
+          entries.push({ kind: "notice", text: "成员已回复，Agenta 已通知组长核对交付", ...source });
+          break;
+        }
         if (data.autoResume === true) {
           entries.push({
             kind: "notice",
@@ -1058,11 +1211,13 @@ function parseQuestionAnswer(
         const existing = activeTools.get(key) ?? (inline && itemId ? toolsById.get(itemId) : undefined);
         const tool: ToolEntry = existing ?? { kind: "tool", name, title, output: "", status: "running", ...source };
         if (tool.name === "tool" && name !== "tool") tool.name = name;
+        const agentaLabel = agentaToolLabels.get(tool.name);
         if (typeof command === "string" && command.trim()) { tool.command = command; tool.title = command; }
         if (typeof cwd === "string") tool.cwd = cwd;
         if (typeof exitCode === "number" && Number.isInteger(exitCode)) tool.exitCode = exitCode;
         const toolInput = data.arguments ?? item.arguments ?? data.rawInput;
-        if (toolInput != null && (typeof toolInput !== "object" || Object.keys(toolInput).length)) tool.input = toolInput;
+        if (toolInput != null && (typeof toolInput !== "object" || Object.keys(toolInput).length ||
+            (agentaLabel && tool.input == null))) tool.input = toolInput;
         if (isReadTool(tool.name)) {
           const paths = toolReadPaths(toolInput, data.locations);
           if (paths.length) tool.readPaths = paths;
@@ -1077,7 +1232,10 @@ function parseQuestionAnswer(
           }
         }
         if (!tool.title || query) tool.title = title;
-        if (event.text?.trim()) tool.output = event.text;
+        // Codex can repeat the tool name in text even when the reply is in result.content.
+        const text = event.text?.trim();
+        const echo = agentaLabel && (text === tool.name || text === tool.name.slice("agenta/".length));
+        if (event.text && text && !echo) tool.output = event.text;
         if (event.kind === "tool_started") {
           activeTools.set(key, tool);
           if (!itemId && event.title) legacyToolTitles.set(tool, event.title);
@@ -1093,13 +1251,16 @@ function parseQuestionAnswer(
           }
           reportedToolResults.add(tool);
           activeTools.delete(key);
-          if (!event.text?.trim()) {
+          const receipt = agentaLabel ? agentaReceipt(result ?? data.content) : "";
+          if (receipt.trim()) tool.output = receipt;
+          else if (!text || echo) {
             const output = [raw.combinedOutput, raw.combined_output, raw.output, raw.text, raw.error]
               .find((part): part is string => typeof part === "string" && Boolean(part.trim()));
             if (output) tool.output = output;
-            else if (!tool.output.trim() && inline) tool.output = toolOutputText(result ?? data.content);
+            else if (!agentaLabel && !tool.output.trim() && inline) tool.output = toolOutputText(result ?? data.content);
           }
         }
+        if (agentaLabel) describeAgentaTool(tool, agentaLabel, assignments);
         break;
       }
       case "file_change": {

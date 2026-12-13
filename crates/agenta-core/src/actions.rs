@@ -5,8 +5,9 @@
 //! and the daemon executes it with credentials the Agent never sees.
 use crate::{automation, lark_results, new_id, outbox, service, Store};
 use agenta_protocol::{
-    ApprovalAction, ChiefReview, ChiefReviewStatus, PendingAction, PendingActionStatus,
-    ResolveActionParams, Session, Todo, TodoCompletionSnapshot, TodoStatus, UpdateTodoParams,
+    ApprovalAction, AssignmentReceipt, ChiefReview, ChiefReviewStatus, PendingAction,
+    PendingActionStatus, ResolveActionParams, Session, Todo, TodoCompletionSnapshot, TodoStatus,
+    UpdateTodoParams,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
@@ -171,7 +172,8 @@ pub async fn request_with_chief_review(
             "会话与 Todo 不匹配"
         );
         ensure!(session.assignment.is_none(), "成员分工须由组长统一申请验收");
-        let snapshot = completion_snapshot(&todo, Some(session));
+        let assignments = assignment_receipts_on(&mut tx, &todo).await?;
+        let snapshot = completion_snapshot(&todo, session, assignments);
         let has_other_hold = todo.status == TodoStatus::NeedsMe
             && todo
                 .needs_me_reason
@@ -263,18 +265,61 @@ fn completion_pull_requests(todo: &Todo) -> Vec<String> {
     todo.pull_requests.iter().map(|pr| format!("{}#{}", pr.repo, pr.number)).collect()
 }
 
-fn completion_snapshot(todo: &Todo, session: Option<Session>) -> TodoCompletionSnapshot {
-    let (workspace_id, branch, turn_id) = match session {
-        Some(session) => (session.workspace_id, session.branch, session.turn_id),
-        None => (None, None, None),
-    };
+async fn assignment_receipts_on(
+    conn: &mut SqliteConnection,
+    todo: &Todo,
+) -> Result<Vec<AssignmentReceipt>> {
+    // Match delegation::assignments in the submission transaction. Project only
+    // receipt fields so member prompts and session history stay out of review.
+    let rows = sqlx::query(
+        "SELECT s.id AS session_id,
+                COALESCE(NULLIF(json_extract(a.data,'$.name'), ''),
+                         json_extract(s.data,'$.agentId')) AS agent_name,
+                json_extract(s.data,'$.assignment.title') AS title,
+                json_extract(s.data,'$.assignment.acceptedAt') AS accepted_at,
+                json_extract(s.data,'$.assignment.note') AS note
+         FROM entities s LEFT JOIN entities a
+           ON a.kind='agent' AND a.id=json_extract(s.data,'$.agentId')
+         WHERE s.kind='session' AND json_extract(s.data,'$.todoId')=?
+           AND json_extract(s.data,'$.groupId') IS ?
+           AND json_extract(s.data,'$.status') <> 'archived'
+           AND json_extract(s.data,'$.assignment.acceptedAt') IS NOT NULL",
+    )
+    .bind(&todo.id)
+    .bind(todo.group_id.as_deref())
+    .fetch_all(conn)
+    .await?;
+    let mut assignments = Vec::with_capacity(rows.len());
+    for row in rows {
+        assignments.push(AssignmentReceipt {
+            session_id: row.try_get("session_id")?,
+            agent_name: row.try_get("agent_name")?,
+            title: row.try_get("title")?,
+            accepted_at: row.try_get("accepted_at")?,
+            note: row.try_get("note")?,
+        });
+    }
+    assignments.sort_unstable_by(|a, b| {
+        a.accepted_at
+            .cmp(&b.accepted_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    Ok(assignments)
+}
+
+fn completion_snapshot(
+    todo: &Todo,
+    session: Session,
+    assignments: Vec<AssignmentReceipt>,
+) -> TodoCompletionSnapshot {
     TodoCompletionSnapshot {
         done_when: todo.done_when.clone(),
         done_when_revision: todo.done_when_revision.clone(),
-        workspace_id,
-        branch,
-        turn_id,
+        workspace_id: session.workspace_id,
+        branch: session.branch,
+        turn_id: session.turn_id,
         pull_requests: completion_pull_requests(todo),
+        assignments: Some(assignments),
     }
 }
 
@@ -1022,6 +1067,45 @@ mod tests {
         let root = std::env::temp_dir().join(new_id());
         let store = Store::open(&root.join("db")).await.unwrap();
         (store, root)
+    }
+
+    #[tokio::test]
+    async fn receipts_use_the_submission_transaction_and_only_current_accepted_work() {
+        let (store, root) = store().await;
+        let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let mut todo = Todo::new("Review");
+        todo.group_id = Some("team".into());
+        let todo_id = todo.id.as_str();
+        let first = DateTime::<Utc>::UNIX_EPOCH;
+        let later = first + Duration::milliseconds(1);
+        Store::put_on(&mut *tx, "agent", "worker", &json!({"name": "小查"}))
+            .await
+            .unwrap();
+        for (id, owner, group, status, accepted) in [
+            ("a", todo_id, "team", "waiting_input", Some(later)),
+            ("z", todo_id, "team", "waiting_input", Some(first)),
+            ("pending", todo_id, "team", "waiting_input", None),
+            ("archived", todo_id, "team", "archived", Some(first)),
+            ("prior", todo_id, "prior", "waiting_input", Some(first)),
+            ("other-todo", "other", "team", "waiting_input", Some(first)),
+        ] {
+            let data = json!({
+                "todoId": owner, "groupId": group, "agentId": "worker", "status": status,
+                "assignment": {"title": id, "acceptedAt": accepted, "note": null, "prompt": "private"}
+            });
+            Store::put_on(&mut *tx, "session", id, &data).await.unwrap();
+        }
+        let receipts = assignment_receipts_on(&mut tx, &todo).await.unwrap();
+        assert_eq!(
+            json!(receipts),
+            json!([
+                {"sessionId": "z", "agentName": "小查", "title": "z", "acceptedAt": first, "note": null},
+                {"sessionId": "a", "agentName": "小查", "title": "a", "acceptedAt": later, "note": null}
+            ])
+        );
+        tx.rollback().await.unwrap();
+        store.pool().close().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

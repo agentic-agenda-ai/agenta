@@ -62,6 +62,7 @@ async fn read_run(
     let todo_source = todo.source.as_ref().map(|source| source.kind);
     let source = match trigger.split(':').next() {
         Some("question") => Trigger::Question,
+        Some("delegation") => Trigger::Delegation,
         Some("approval") => Trigger::Approval,
         Some("pr") => Trigger::PullRequest,
         Some("weekly") => Trigger::Weekly,
