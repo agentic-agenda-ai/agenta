@@ -3,11 +3,12 @@ import {
   Check, ChevronDown, CircleCheck, ClipboardCheck, History, MessageCircle, MessageCircleQuestion,
   RotateCcw, ShieldCheck, X,
 } from "lucide-react";
-import type { ChiefReview, ConversationArtifact, PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
+import type { AssignmentReceipt, ChiefReview, ConversationArtifact, PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { executionLabel } from "../lib/teamRuntime";
 import { compareTodoRequests, isChiefReviewActive } from "../lib/todoLifecycle";
 import { ArtifactPreview, useOpenConversationFile } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
@@ -122,11 +123,12 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
   const checks = action.chiefReview?.checks ?? [];
   // Legacy reviews can predate the last adoption. Identify those late
   // receipts separately instead of presenting them as submission evidence.
-  const receipts = snapshot?.assignments ?? (action.sessionId ? sessions.flatMap((s) => {
+  const receipts: AssignmentReceipt[] = snapshot?.assignments ?? (action.sessionId ? sessions.flatMap((s) => {
     const work = s.assignment;
     if (s.todoId !== action.todoId || work?.sourceSessionId !== action.sessionId || !work.acceptedAt ||
         (action.status !== "pending" && Date.parse(work.acceptedAt) > Date.parse(action.createdAt))) return [];
-    return [{ sessionId: s.id, agentName: bootstrap?.agents.find(a => a.id === s.agentId)?.name,
+    return [{ sessionId: s.id, agentName: bootstrap?.agents.find(a => a.id === s.agentId)?.name ?? "",
+      runtime: s.runtime, model: s.model, progress: work.progress,
       title: work.title, acceptedAt: work.acceptedAt, note: work.note }];
   }) : []);
   const pullRequests = snapshot?.pullRequests ?? [];
@@ -177,14 +179,27 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
               <dd>
                 {receipts.map((receipt) => {
                   const member = sessions.find(s => s.todoId === action.todoId && s.id === receipt.sessionId);
+                  const execution = receipt.runtime
+                    ? executionLabel({ runtime: receipt.runtime, model: receipt.model ?? "" }, bootstrap?.runtimes)
+                    : receipt.model;
+                  const progress = receipt.progress;
                   return (
                     <div key={receipt.sessionId} className="todo-contribution">
                       <div>
                         <strong>{[receipt.agentName, receipt.title].filter(Boolean).join(" · ")}</strong>
+                        {execution && <div className="settings-row-meta" dir="auto">{execution}</div>}
+                        {progress && (
+                          <p dir="auto">
+                            <time dateTime={progress.reportedAt}>
+                              {t("成员汇报 · {0}% · {1}", progress.percent, dateTime(progress.reportedAt))}
+                            </time>
+                            <br />{progress.summary}
+                          </p>
+                        )}
                         {receipt.note && <p dir="auto">{receipt.note}</p>}
                         <time dateTime={receipt.acceptedAt}>
                           {!snapshot?.assignments && Date.parse(receipt.acceptedAt) > Date.parse(action.createdAt)
-                            ? t("提交后采纳 · {0}", dateTime(receipt.acceptedAt)) : dateTime(receipt.acceptedAt)}
+                            ? t("提交后采纳 · {0}", dateTime(receipt.acceptedAt)) : t("采纳时间 · {0}", dateTime(receipt.acceptedAt))}
                         </time>
                       </div>
                       {member ? (

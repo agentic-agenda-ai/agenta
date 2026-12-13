@@ -6,6 +6,8 @@
 //! protocol code here (instead of one module per vendor) means a new runtime
 //! only needs a launch descriptor and a capability probe.
 
+mod agenta_tools;
+
 use crate::manager::{
     attachment_prompt, composer_event, native_session_event, resume_notice, status_event,
     RuntimeAttachment, RuntimeCommand, RuntimeContext, CONTINUE_IN_CONTEXT_PROMPT,
@@ -1575,7 +1577,8 @@ async fn respond_error_line(stdin: &mut ChildStdin, id: Value) -> Result<()> {
 struct PendingPermission {
     request_id: Value,
     options: Vec<Value>,
-    is_user_input: bool,
+    kind: ApprovalKind,
+    read_turn: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1604,10 +1607,11 @@ struct PendingAcpSteer {
 
 struct ActiveAcpPrompt {
     turn_id: String,
-    text: String,
-    attachments: Vec<RuntimeAttachment>,
+    allow_todo_reads: bool,
+    // Replay the exact enriched prompt only until the provider starts producing output.
+    retry_params: Option<Value>,
     retry_count: u8,
-    had_output: bool,
+    cancel_requested: bool,
     continuation: bool,
 }
 
@@ -1956,7 +1960,9 @@ impl AcpClient {
             if self.antigravity_full_access {
                 let approvals = self.pending_permissions.iter()
                     .filter(|(_, pending)| {
-                        !pending.is_user_input && permission_allow_option(&pending.options).is_some()
+                        antigravity_auto_allow(pending.kind, self.antigravity_full_access,
+                            pending.kind == ApprovalKind::UserInput, &ctx.agent.permissions)
+                            && permission_allow_option(&pending.options).is_some()
                     })
                     .map(|(id, _)| id.clone())
                     .collect::<Vec<_>>();
@@ -2012,99 +2018,61 @@ impl AcpClient {
                 self.pending_retry_deadline = None;
                 let next_steer = self.pending_steer.take();
                 self.finish_thought(tx, &ctx.session_id);
-                if let Some(error) = message.get("error") {
-                    let error = AcpRequestError::new("session/prompt", error);
-                    let (transient, connection_lost) = if error.auth_required {
-                        (false, false)
-                    } else {
-                        is_transient_prompt_error(&error.message)
+                self.cancel_pending_permissions(tx, &ctx.session_id).await;
+                let stop = if let Some(error) = message.get("error") {
+                    let Some(active) = self.active_prompt.as_mut() else {
+                        return Ok(());
                     };
-                    let text = &error.message;
-                    if next_steer.is_none()
-                        && transient
-                        && self
-                            .active_prompt
-                            .as_ref()
-                            .is_some_and(|active| !active.continuation && active.retry_count < ACP_MAX_PROMPT_RETRIES)
-                    {
-                        self.accept_queued_prompt(tx, &ctx.session_id);
-                        let active = self.active_prompt.as_mut().unwrap();
-                        let attempt = active.retry_count;
-                        active.retry_count += 1;
-                        let turn_id = active.turn_id.clone();
-                        self.pending_retry_deadline =
-                            Some(tokio::time::Instant::now() + acp_retry_backoff(attempt));
-                        let mut err_event =
-                            SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
-                        err_event.text = Some(text.to_string());
-                        err_event.data = Some(json!({
-                            "turnId": turn_id,
-                            "willRetry": true,
-                            "modelConnectionLost": connection_lost,
-                        }));
-                        emit(tx, err_event);
+                    if active.cancel_requested || next_steer.is_some() {
+                        // Some providers acknowledge session/cancel with a prompt error.
+                        "cancelled"
                     } else {
-                        self.pending_queued_message = None;
-                        let active = self.active_prompt.take();
-                        let continuation = active.as_ref().is_some_and(|prompt| prompt.continuation);
-                        let turn_id = active.map(|prompt| prompt.turn_id);
-                        let mut err_event =
-                            SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
-                        err_event.text = Some(text.to_string());
-                        if let Some(turn_id) = turn_id {
-                            err_event.data = Some(json!({
-                                "turnId": turn_id,
-                                "willRetry": false,
-                                "modelConnectionLost": connection_lost,
-                            }));
-                        }
+                        let error = AcpRequestError::new("session/prompt", error);
+                        let (transient, connection_lost) = if error.auth_required {
+                            (false, false)
+                        } else {
+                            is_transient_prompt_error(&error.message)
+                        };
+                        let retry = transient
+                            && !active.continuation
+                            && active.retry_count < ACP_MAX_PROMPT_RETRIES;
+                        let mut data = json!({
+                            "turnId": active.turn_id,
+                            "willRetry": retry,
+                            "modelConnectionLost": connection_lost,
+                        });
                         if error.auth_required {
-                            let data = err_event.data.get_or_insert_with(|| json!({}));
                             data["reason"] = json!(AUTHENTICATION_REQUIRED);
                         }
-                        emit(tx, err_event);
-                        if let Some(steer) = next_steer {
-                            self.dispatch_steer(steer, tx, ctx).await;
-                        } else {
-                            let status = if continuation {
-                                SessionStatus::Failed
-                            } else {
-                                SessionStatus::WaitingInput
-                            };
-                            emit(tx, status_event(&ctx.session_id, status));
+                        if retry {
+                            self.pending_retry_deadline = Some(
+                                tokio::time::Instant::now() + acp_retry_backoff(active.retry_count),
+                            );
+                            active.retry_count += 1;
+                            self.accept_queued_prompt(tx, &ctx.session_id);
                         }
+                        let event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error)
+                            .text(error.message)
+                            .data(data);
+                        emit(tx, event);
+                        if retry {
+                            return Ok(());
+                        }
+                        "failed"
                     }
                 } else {
                     self.accept_queued_prompt(tx, &ctx.session_id);
-                    let turn_id = self.active_prompt.take().map(|active| active.turn_id);
-                    let stop = message
+                    self.flush_assistant(tx, &ctx.session_id);
+                    message
                         .pointer("/result/stopReason")
                         .and_then(Value::as_str)
-                        .unwrap_or("end_turn")
-                        .to_string();
-                    self.flush_assistant(tx, &ctx.session_id);
-                    let mut done =
-                        SessionEvent::new(&ctx.session_id, 0, SessionEventKind::TurnCompleted);
-                    done.status = Some(stop.clone());
-                    if let Some(steer) = next_steer {
-                        done.data = Some(match turn_id {
-                            Some(id) => json!({"superseded": true, "turn": {"id": id}}),
-                            None => json!({"superseded": true}),
-                        });
-                        emit(tx, done);
-                        self.dispatch_steer(steer, tx, ctx).await;
-                    } else {
-                        if let Some(id) = turn_id {
-                            done.data = Some(json!({"turn": {"id": id}}));
-                        }
-                        emit(tx, done);
-                        let status = if stop == "cancelled" {
-                            SessionStatus::Interrupted
-                        } else {
-                            SessionStatus::WaitingInput
-                        };
-                        emit(tx, status_event(&ctx.session_id, status));
-                    }
+                        .unwrap_or("unknown")
+                };
+                let status = self.finish_prompt(tx, &ctx.session_id, stop, next_steer.is_some());
+                if let Some(steer) = next_steer {
+                    self.dispatch_steer(steer, tx, ctx).await;
+                } else {
+                    emit(tx, status_event(&ctx.session_id, status));
                 }
             } else if let Some(error) = message.get("error") {
                 emit_acp_error(tx, &ctx.session_id, AcpRequestError::new("ACP", error));
@@ -2216,6 +2184,18 @@ impl AcpClient {
                 if self.suppress_updates {
                     return Ok(());
                 }
+                if matches!(
+                    kind,
+                    "agent_message_chunk"
+                        | AGENT_THOUGHT_CHUNK
+                        | "tool_call"
+                        | "tool_call_update"
+                        | "plan"
+                ) {
+                    if let Some(active) = self.active_prompt.as_mut() {
+                        active.retry_params = None;
+                    }
+                }
                 if ctx.agent.runtime == RuntimeKind::Antigravity {
                     if let Some(steps) = antigravity_plan(update) {
                         self.accept_queued_prompt(tx, session_id);
@@ -2239,9 +2219,6 @@ impl AcpClient {
                 }
                 match kind {
                     "agent_message_chunk" => {
-                        if let Some(active) = self.active_prompt.as_mut() {
-                            active.had_output = true;
-                        }
                         self.finish_thought(tx, session_id);
                         if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                         {
@@ -2255,16 +2232,8 @@ impl AcpClient {
                             emit(tx, event);
                         }
                     }
-                    AGENT_THOUGHT_CHUNK => {
-                        if let Some(active) = self.active_prompt.as_mut() {
-                            active.had_output = true;
-                        }
-                        self.append_thought(update, tx, session_id);
-                    }
+                    AGENT_THOUGHT_CHUNK => self.append_thought(update, tx, session_id),
                     "tool_call" => {
-                        if let Some(active) = self.active_prompt.as_mut() {
-                            active.had_output = true;
-                        }
                         let id = update
                             .get("toolCallId")
                             .and_then(Value::as_str)
@@ -2397,7 +2366,7 @@ impl AcpClient {
             .unwrap_or("other");
         let tool = tool_name(kind, update);
         let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ToolStarted);
-        event.tool = Some(tool.to_string());
+        event.tool = Some(tool);
         event.title = Some(tool_command(update).unwrap_or(title).to_string());
         event.status = Some("running".to_string());
         event.data = Some(json!({
@@ -2431,7 +2400,7 @@ impl AcpClient {
             .unwrap_or("completed");
         let output = tool_text(update).unwrap_or_default();
         let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ToolCompleted);
-        event.tool = Some(tool.to_string());
+        event.tool = Some(tool);
         event.title = Some(tool_command(update).unwrap_or(title).to_string());
         event.text = Some(output);
         event.status = Some(status.to_string());
@@ -2496,7 +2465,11 @@ impl AcpClient {
                     .and_then(Value::as_str)
                     .or_else(|| tool.get("toolCallId").and_then(Value::as_str))
                     .unwrap_or("工具调用");
+                let is_user_input = tool["toolCallId"].as_str().is_some_and(|id| id.starts_with("interaction_"));
+                let collaboration = agenta_tools::call(&tool);
                 let kind = match tool.get("kind").and_then(Value::as_str) {
+                    _ if is_user_input => ApprovalKind::UserInput,
+                    _ if collaboration.is_some() => ApprovalKind::Other,
                     Some("execute") => ApprovalKind::Command,
                     Some("edit") | Some("delete") | Some("move") => ApprovalKind::FileChange,
                     _ if tool_command(&tool).is_some() => ApprovalKind::Command,
@@ -2508,9 +2481,15 @@ impl AcpClient {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let is_user_input = tool["toolCallId"].as_str().is_some_and(|id| id.starts_with("interaction_"));
-                if ctx.agent.runtime == RuntimeKind::Antigravity
-                    && antigravity_auto_allow(kind, self.antigravity_full_access, is_user_input, &ctx.agent.permissions)
+                let read_turn = self.active_prompt.as_ref().filter(|_| {
+                    ctx.mcp.is_some() && ctx.agent.runtime == RuntimeKind::Antigravity
+                        && !is_user_input && self.session_id.is_some()
+                        && params["sessionId"].as_str() == self.session_id.as_deref()
+                        && agenta_tools::scoped_read(&tool, &options)
+                });
+                let allowed_read = read_turn.is_some_and(|turn| turn.allow_todo_reads);
+                if allowed_read || (ctx.agent.runtime == RuntimeKind::Antigravity
+                    && antigravity_auto_allow(kind, self.antigravity_full_access, is_user_input, &ctx.agent.permissions))
                 {
                     if let Some(option_id) = permission_allow_option(&options)
                     {
@@ -2523,7 +2502,7 @@ impl AcpClient {
                         return Ok(());
                     }
                 }
-                let approval_options = options
+                let mut approval_options = options
                     .iter()
                     .map(|option| {
                         let option_id = option
@@ -2553,19 +2532,27 @@ impl AcpClient {
                         }
                     })
                     .collect::<Vec<_>>();
+                if read_turn.is_some() {
+                    approval_options.push(ApprovalOption {
+                        id: agenta_tools::READ_TURN.into(),
+                        label: "本轮允许查看任务和分工".into(),
+                        tone: "default".into(),
+                    });
+                }
+                let (title, detail) = if is_user_input {
+                    (format!("等待回答 · {title}"), format!("{} 正在等待你的选择。", ctx.agent.name))
+                } else if let Some((name, args)) = collaboration {
+                    let (label, detail) = agenta_tools::approval(name, args);
+                    (format!("允许{label}？"), format!("{} · {detail}", ctx.agent.name))
+                } else {
+                    (format!("需要批准：{title}"), format!("{} 请求执行操作。", ctx.agent.name))
+                };
                 let request = ApprovalRequest {
                     id: approval_id.clone(),
                     session_id: session_id.clone(),
                     kind,
-                    title: format!("需要批准：{title}"),
-                    detail: format!(
-                        "{} 请求执行操作。{}",
-                        ctx.agent.name,
-                        command
-                            .as_deref()
-                            .map(|command| format!("命令：{command}"))
-                            .unwrap_or_default()
-                    ),
+                    title,
+                    detail,
                     command,
                     cwd: Some(tool_cwd(&tool).unwrap_or(&ctx.cwd).to_owned()),
                     options: approval_options,
@@ -2576,7 +2563,8 @@ impl AcpClient {
                     PendingPermission {
                         request_id: id,
                         options,
-                        is_user_input,
+                        kind,
+                        read_turn: read_turn.map(|turn| turn.turn_id.clone()),
                     },
                 );
                 let mut event =
@@ -2642,18 +2630,12 @@ impl AcpClient {
             );
             return Ok(());
         };
-        let selected = if decision == "accept" || decision == "approved" {
-            pending
-                .options
-                .iter()
-                .find(|option| {
-                    option
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .map(|kind| kind.starts_with("allow"))
-                        .unwrap_or(false)
-                })
-                .cloned()
+        let grant = decision == agenta_tools::READ_TURN && pending.read_turn.is_some() &&
+            self.active_prompt.as_ref().map(|turn| &turn.turn_id) == pending.read_turn.as_ref();
+        let selected = if grant || decision == "accept" || decision == "approved" {
+            permission_allow_option(&pending.options).and_then(|id| {
+                pending.options.iter().find(|option| option["optionId"] == id).cloned()
+            })
         } else if decision == "decline" || decision == "rejected" {
             pending
                 .options
@@ -2685,6 +2667,11 @@ impl AcpClient {
             None => json!({"outcome": {"outcome": "cancelled"}}),
         };
         self.respond(pending.request_id, result).await?;
+        if grant {
+            if let Some(turn) = self.active_prompt.as_mut() {
+                turn.allow_todo_reads = true;
+            }
+        }
         let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::ApprovalResolved);
         event.title = Some("审批结果".to_string());
         event.status = Some(decision.to_string());
@@ -2732,19 +2719,20 @@ impl AcpClient {
             &self.capabilities,
         )
         .await;
-        let id = self.send_request("session/prompt", params).await?;
+        let id = self.send_request("session/prompt", params.clone()).await?;
         if with_history.is_some() {
             self.history_context.take();
         }
-        let turn_id = format!("acp-{id}");
+        // JSON-RPC request numbers restart when a hibernated session is reattached.
+        let turn_id = format!("acp-{}", uuid::Uuid::new_v4());
         self.pending_prompt_id = Some(id);
         self.pending_retry_deadline = None;
         self.active_prompt = Some(ActiveAcpPrompt {
             turn_id: turn_id.clone(),
-            text: text.to_string(),
-            attachments: attachments.to_vec(),
+            allow_todo_reads: false,
+            retry_params: Some(params),
             retry_count: 0,
-            had_output: false,
+            cancel_requested: false,
             continuation,
         });
         self.assistant_text.clear();
@@ -2785,31 +2773,28 @@ impl AcpClient {
 
     async fn retry_active_prompt(&mut self, tx: &RuntimeEvents, ctx: &RuntimeContext) -> Result<()> {
         self.pending_retry_deadline = None;
-        let Some((turn_id, prompt_text, attachments)) = self.active_prompt.as_ref().map(|active| {
-            if active.had_output {
-                (
-                    active.turn_id.clone(),
-                    "上一轮回复因临时网络中断未能完成，请接着中断处继续完成，不要重复已经输出或执行过的内容。".to_string(),
-                    Vec::new(),
-                )
-            } else {
-                (
-                    active.turn_id.clone(),
-                    active.text.clone(),
-                    active.attachments.clone(),
-                )
-            }
-        }) else {
+        let Some(active) = self.active_prompt.as_ref() else {
             return Ok(());
         };
-        let Some(session_id) = self.session_id.clone() else {
-            self.active_prompt = None;
-            simple_event(tx, &ctx.session_id, SessionEventKind::Error, "ACP session 尚未就绪");
-            emit(tx, status_event(&ctx.session_id, SessionStatus::WaitingInput));
-            return Ok(());
+        let turn_id = active.turn_id.clone();
+        let sent = if let Some(session_id) = self.session_id.as_deref() {
+            let params = match &active.retry_params {
+                Some(params) => params.clone(),
+                None => {
+                    prompt_params(
+                        session_id,
+                        "上一轮回复因临时网络中断未能完成，请接着中断处继续完成，不要重复已经输出或执行过的内容。",
+                        &[],
+                        &self.capabilities,
+                    )
+                    .await
+                }
+            };
+            self.send_request("session/prompt", params).await
+        } else {
+            Err(anyhow!("ACP session 尚未就绪"))
         };
-        let params = prompt_params(&session_id, &prompt_text, &attachments, &self.capabilities).await;
-        match self.send_request("session/prompt", params).await {
+        match sent {
             Ok(id) => {
                 self.pending_prompt_id = Some(id);
                 self.assistant_text.clear();
@@ -2819,7 +2804,6 @@ impl AcpClient {
                 Ok(())
             }
             Err(error) => {
-                self.active_prompt = None;
                 let mut err_event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
                 err_event.text = Some(format!("重连发送失败：{error:#}"));
                 err_event.data = Some(json!({
@@ -2828,10 +2812,51 @@ impl AcpClient {
                     "modelConnectionLost": true,
                 }));
                 emit(tx, err_event);
-                emit(tx, status_event(&ctx.session_id, SessionStatus::WaitingInput));
+                let status = self.finish_prompt(tx, &ctx.session_id, "failed", false);
+                emit(tx, status_event(&ctx.session_id, status));
                 Err(error)
             }
         }
+    }
+
+    fn finish_prompt(
+        &mut self,
+        tx: &RuntimeEvents,
+        session_id: &str,
+        stop: &str,
+        superseded: bool,
+    ) -> SessionStatus {
+        self.pending_prompt_id = None;
+        self.pending_retry_deadline = None;
+        self.pending_queued_deadline = None;
+        let active = self.active_prompt.take();
+        // An immediate queue rejection has no accepted user message or TurnStarted.
+        if self.pending_queued_message.take().is_some() {
+            return if stop == "cancelled" {
+                SessionStatus::Interrupted
+            } else {
+                SessionStatus::WaitingInput
+            };
+        }
+        let (outcome, status) = match stop {
+            "end_turn" | "completed" => (stop, SessionStatus::WaitingInput),
+            "cancelled" | "interrupted" => (stop, SessionStatus::Interrupted),
+            _ => ("failed", SessionStatus::Failed),
+        };
+        if let Some(active) = active {
+            let mut data = json!({"turn": {"id": active.turn_id}});
+            if superseded {
+                data["superseded"] = json!(true);
+            }
+            if outcome != stop {
+                data["stopReason"] = json!(stop);
+            }
+            let mut done = SessionEvent::new(session_id, 0, SessionEventKind::TurnCompleted);
+            done.status = Some(outcome.into());
+            done.data = Some(data);
+            emit(tx, done);
+        }
+        status
     }
 
     async fn dispatch_steer(
@@ -2890,13 +2915,7 @@ impl AcpClient {
         }
         if self.pending_prompt_id.is_none() && self.pending_retry_deadline.take().is_some() {
             self.finish_thought(tx, &ctx.session_id);
-            let turn_id = self.active_prompt.take().map(|active| active.turn_id);
-            let mut done = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::TurnCompleted);
-            done.status = Some("cancelled".to_string());
-            if let Some(id) = turn_id {
-                done.data = Some(json!({"turn": {"id": id}}));
-            }
-            emit(tx, done);
+            self.finish_prompt(tx, &ctx.session_id, "cancelled", false);
             emit(tx, status_event(&ctx.session_id, SessionStatus::Interrupted));
             simple_event(
                 tx,
@@ -2917,6 +2936,10 @@ impl AcpClient {
         };
         self.send_notification("session/cancel", json!({"sessionId": session_id}))
             .await?;
+        if let Some(active) = self.active_prompt.as_mut() {
+            active.cancel_requested = true;
+        }
+        self.cancel_pending_permissions(tx, &ctx.session_id).await;
         simple_event(
             tx,
             &ctx.session_id,
@@ -2926,19 +2949,25 @@ impl AcpClient {
         Ok(())
     }
 
-    async fn close(&mut self) {
-        if let Some(session_id) = self.session_id.take() {
-            let _ = self
-                .send_request("session/close", json!({"sessionId": session_id}))
-                .await;
-        }
-        let pending = self.pending_permissions.drain().collect::<Vec<_>>();
-        for (_, pending) in pending {
+    async fn cancel_pending_permissions(&mut self, tx: &RuntimeEvents, session_id: &str) {
+        for (id, pending) in std::mem::take(&mut self.pending_permissions) {
             let _ = self
                 .respond(
                     pending.request_id,
                     json!({"outcome": {"outcome": "cancelled"}}),
                 )
+                .await;
+            let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalResolved);
+            event.status = Some("cancelled".into());
+            event.data = Some(json!({"approvalId": id, "decision": "cancelled"}));
+            emit(tx, event);
+        }
+    }
+
+    async fn close(&mut self) {
+        if let Some(session_id) = self.session_id.take() {
+            let _ = self
+                .send_request("session/close", json!({"sessionId": session_id}))
                 .await;
         }
     }
@@ -2987,7 +3016,10 @@ fn antigravity_plan(update: &Value) -> Option<Vec<Value>> {
     }).collect())
 }
 
-fn tool_name(kind: &str, update: &Value) -> &'static str {
+fn tool_name(kind: &str, update: &Value) -> String {
+    if let Some((name, _)) = agenta_tools::call(update) {
+        return format!("agenta/{name}");
+    }
     match kind {
         "execute" => "bash",
         "read" => "read",
@@ -2999,7 +3031,7 @@ fn tool_name(kind: &str, update: &Value) -> &'static str {
         "think" => "think",
         _ if tool_command(update).is_some() => "bash",
         _ => "tool",
-    }
+    }.to_owned()
 }
 
 fn tool_text(update: &Value) -> Option<String> {
@@ -3722,7 +3754,7 @@ pub async fn run(
                     SessionEventKind::Error,
                     format!("发送初始任务失败：{error:#}"),
                 );
-                emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+                emit(&tx, status_event(&session_id, SessionStatus::Failed));
             }
         } else {
             simple_event(
@@ -3807,15 +3839,8 @@ pub async fn run(
                         }
                         if client.pending_prompt_id.is_none() {
                             if client.pending_retry_deadline.take().is_some() {
-                                let turn_id = client.active_prompt.take().map(|active| active.turn_id);
                                 client.finish_thought(&tx, &session_id);
-                                let mut done = SessionEvent::new(&session_id, 0, SessionEventKind::TurnCompleted);
-                                done.status = Some("cancelled".to_string());
-                                done.data = Some(match turn_id {
-                                    Some(id) => json!({"superseded": true, "turn": {"id": id}}),
-                                    None => json!({"superseded": true}),
-                                });
-                                emit(&tx, done);
+                                client.finish_prompt(&tx, &session_id, "cancelled", true);
                             }
                             tx.begin_send();
                             let message = crate::manager::user_message_event_with_data(
@@ -3907,9 +3932,9 @@ pub async fn run(
                     }
                     RuntimeCommand::Stop => {
                         client.pending_steer = None;
-                        client.pending_retry_deadline = None;
-                        client.active_prompt = None;
                         client.finish_thought(&tx, &session_id);
+                        client.cancel_pending_permissions(&tx, &session_id).await;
+                        client.finish_prompt(&tx, &session_id, "cancelled", false);
                         client.close().await;
                         let _ = child.kill().await;
                         emit(&tx, status_event(&session_id, SessionStatus::Interrupted));
@@ -3949,6 +3974,7 @@ pub async fn run(
                     // session as finished without emitting a terminal status.
                     None => {
                         client.finish_thought(&tx, &session_id);
+                        client.finish_prompt(&tx, &session_id, "failed", false);
                         return Err(anyhow!("{} 已关闭输出", launch.label));
                     }
                 }
@@ -3962,6 +3988,7 @@ pub async fn run(
                     SessionEventKind::Error,
                     format!("{} 已退出（code: {code:?}）", launch.label),
                 );
+                client.finish_prompt(&tx, &session_id, "failed", false);
                 emit(&tx, status_event(&session_id, SessionStatus::Failed));
                 break;
             }
@@ -3977,6 +4004,7 @@ mod tests {
     mod antigravity;
     mod eof;
     mod idle;
+    mod turns;
     use agenta_protocol::Effort;
 
     fn composer_context(cwd: PathBuf) -> RuntimeContext {

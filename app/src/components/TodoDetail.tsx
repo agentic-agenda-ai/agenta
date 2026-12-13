@@ -261,6 +261,13 @@ export function TodoDetail({
     () => sessions.filter((session) => session.status !== "archived"),
     [sessions],
   );
+  // ACP choices arrive with the session snapshot. Only native question events need replay.
+  const questionHistories = (tab === "sessions" || tab === "relationships")
+    ? currentSessions.filter((session) => session.assignment && !session.assignment.acceptedAt &&
+      session.groupId === todo.groupId && !session.pendingApproval && session.runtime === "codex" &&
+      (session.status === "starting" || session.status === "running"))
+      .map((session) => session.id).sort().join(",")
+    : "";
   const sortedActiveSessions = useMemo(
     () => [...currentSessions].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)),
     [currentSessions],
@@ -492,6 +499,14 @@ export function TodoDetail({
     });
     return () => { cancelled = true; };
   }, [online, displayedSessionId, loadEvents, tab, transcriptRetry]);
+
+  useEffect(() => {
+    if (!online || !questionHistories) return;
+    // A question may predate opening this Todo. Live events keep the same cache current.
+    for (const id of questionHistories.split(",")) {
+      void loadEvents(id, { quiet: true }).catch(() => {});
+    }
+  }, [online, questionHistories, loadEvents]);
 
   const resetForSelection = useEffectEvent(() => {
     setDraftAgents({});
@@ -999,6 +1014,7 @@ export function TodoDetail({
   }
   // Only the header cycles. Reopening the Todo still follows its original next step.
   const approvalIndex = visibleApproval ? runtimeApprovals.findIndex((entry) => entry.id === visibleApproval.id) : -1;
+  const inputCount = runtimeApprovals.filter((entry) => entry.pendingApproval?.kind === "user_input").length;
   const approvalTarget = currentSessions.length > 1 && nextStep?.kind === "approval" && nextStep.sessionId
     ? runtimeApprovals[approvalIndex + 1] ?? runtimeApproval : undefined;
   const targetSessionId = stageTab !== "sessions" ? undefined
@@ -1015,7 +1031,11 @@ export function TodoDetail({
   const editPrimary = tab === "overview" && !stageAction && !runtimeApproval &&
     (nextStep?.kind === "prerequisite" && (!blocker?.task || !onOpenTodo) || todo.status === "blocked");
   function stageLink() {
-    if (nextStep?.kind === "approval") return { label: visibleApproval ? "下一项审批" : "查看审批", Icon: ShieldCheck };
+    if (nextStep?.kind === "approval") {
+      if ((approvalTarget ?? runtimeApproval)?.pendingApproval?.kind === "user_input")
+        return { label: "回答问题", Icon: MessageCircleQuestion };
+      return { label: visibleApproval ? "下一项审批" : "查看审批", Icon: ShieldCheck };
+    }
     if (showCompletedFollowupLink) return { label: "查看跟进", Icon: CalendarClock };
     if (closed) return { label: "查看完成记录", Icon: History };
     if (nextStep?.kind === "review" || reviewer) return { label: "查看交付", Icon: ClipboardCheck };
@@ -1156,6 +1176,9 @@ export function TodoDetail({
               <TodoStepIcon step={nextStep} />
               {nextStep.kind === "followup"
                 ? (stepInfo.due ? t("已到期") + " · " : "") + followupLabel(nextStep.at)
+                : nextStep.kind === "approval" && inputCount > 0
+                  ? [t("{0} 项待回答", inputCount), runtimeApprovals.length > inputCount &&
+                    t("{0} 项待审批", runtimeApprovals.length - inputCount)].filter(Boolean).join(" · ")
                 : approvalTarget ? t("{0} 项待审批", runtimeApprovals.length) : stepInfo.label}
             </span>
           ) : null}
@@ -1282,7 +1305,7 @@ export function TodoDetail({
           <>
             {!readOnly && displayedSession && group ? (
               <TodoTeam key={displayedSession.id} todo={todo} sessions={currentSessions} current={displayedSession}
-                pending={pendingRequests} onOpen={showCurrentConversation}
+                actions={todoRequests} followups={sessionFollowups} assignmentEvents={eventsBySession} onOpen={showCurrentConversation}
                 onAction={(id) => { setTab("overview"); focusEvidence(todoActionCardId(id)); }}
                 onReference={actions.addReference} />
             ) : null}

@@ -44,6 +44,7 @@ function installFixture() {
   lead.groupId = "delegation-team";
   lead.assigneeAgentId = "executor";
   const leadSession = { ...session("lead-session", lead.id, "Lead coordination", "waiting_input"),
+    runtime: "antigravity", model: "gemini-4-neon",
     agentId: "default-agent", groupId: lead.groupId };
   const solo = { ...todo("solo", "Solo collaboration fixture", "in_progress"), groupId: lead.groupId };
   const soloSession = { ...session("solo-session", solo.id, "Solo coordination", "waiting_input"), agentId: leadSession.agentId };
@@ -216,6 +217,14 @@ function installFixture() {
     send(message) {
       const { id, method, params } = JSON.parse(message);
       const emit = (value) => this.onmessage?.({ data: JSON.stringify(value) });
+      fixture.seedSiblingQuestion = () => {
+        extraEvents.set("shared-sibling", [{ id: "member-question-event", sessionId: "shared-sibling",
+          seq: 2, kind: "question_requested", createdAt: "2026-12-04T09:30:00Z",
+          data: { requestId: "member-question", turnId: "member-turn", blocking: true,
+            questions: [{ id: "sample", question: "Which sample should I check?", options: [
+              { label: "Trace", description: "Use the trace sample" }, { label: "Summary", description: "Use the summary" },
+            ] }] } }]);
+      };
       fixture.pushEvent = (event) => {
         if (event.type === "sessionEvent") {
           const list = extraEvents.get(event.event.sessionId) ?? [];
@@ -248,6 +257,7 @@ function installFixture() {
       fixture.calls.push({ method, params });
       switch (method) {
         case "app.bootstrap": return reply(snapshot);
+        case "space.list":
         case "spaceWorker.list":
         case "runtime.codexCommands":
         case "runtime.conversationSkills":
@@ -362,9 +372,11 @@ function installFixture() {
         case "delegation.create": {
           if (params.sessionId !== leadSession.id || params.agent !== "member-agent") return fail("Invalid assignment");
           const assigned = { ...session("shared-review", lead.id, params.title, "waiting_input"),
-            lastTurnOutcome: "completed", groupId: lead.groupId, agentId: params.agent,
+            runtime: "dsh", model: JSON.stringify(["aicolate", "deepseek-ai/deepseek-v41-flash-1017-online"]),
+            lastTurnOutcome: "completed", groupId: lead.groupId, agentId: params.agent, lastEventAt: at,
             assignment: { title: params.title, prompt: params.prompt, sourceAgentId: leadSession.agentId,
-              sourceSessionId: leadSession.id, progress: { percent: 100, summary: "检查完成" } } };
+              sourceSessionId: leadSession.id, progress: { percent: 100, summary: "检查完成", reportedAt: at,
+                agentId: params.agent, sessionId: "shared-review" } } };
           extraEvents.set(assigned.id, [{ id: "result", sessionId: assigned.id, seq: 2, createdAt: at,
             kind: "assistant_message", text: "已核对三个样本，所有回归测试均已通过。", data: null }]);
           fixture.pushEvent({ type: "sessionUpserted", session: assigned });
@@ -397,6 +409,16 @@ function installFixture() {
             },
             ...(extraEvents.get(session.id) ?? []),
           ].filter((event) => event.seq > (params.afterSeq ?? 0)) });
+        }
+        case "session.answerQuestion": {
+          if (params.sessionId !== "shared-sibling" || params.requestId !== "member-question") {
+            return fail("Invalid native question");
+          }
+          reply(true);
+          fixture.pushEvent({ type: "sessionEvent", event: { id: "member-question-answer", sessionId: params.sessionId,
+            seq: 3, kind: "question_resolved", createdAt: "2026-12-04T09:31:00Z",
+            data: { requestId: params.requestId, outcome: "answered" } } });
+          return;
         }
         case "approval.resolve":
           if (params.decision === "answer") {
@@ -1095,6 +1117,20 @@ async function run() {
     await setField(".team-form textarea", "核对样本，并说明未通过的用例");
     await click(".team-form button", "分派并启动");
     await shows(".team-entry[aria-pressed=true]", "已回复");
+    await shows(".team-lead", "Antigravity · gemini-4-neon");
+    await shows(".team-entry[aria-pressed=true] .team-runtime", "DSH · DeepSeek-V4.1-Flash");
+    await shows(".team-task-head", "shared-review");
+    await shows(".team-entry[aria-pressed=true]", "待采纳");
+    await shows(".team-entry[aria-pressed=true]", "100%");
+    await shows(".team-entry[aria-pressed=true]", "检查完成");
+    assert.equal(await page(() => document.querySelector(".team-entry[aria-pressed=true] time")?.dateTime),
+      "2026-12-04T08:00:00Z");
+    await until(() => {
+      const row = document.querySelector(".team-entry[aria-pressed=true]");
+      row?.focus();
+      return row && document.activeElement === row && row.dataset.tooltip?.includes("最近活动") &&
+        row.querySelector("time .sr-only")?.textContent.includes("本地时间");
+    });
     await shows(".team-right .session-conversation", "所有回归测试均已通过");
     await setField(".team-guidance input", "再核对所有样本");
     assert.equal(await page(() => document.querySelector(".team-accept").disabled), true);
@@ -1117,11 +1153,104 @@ async function run() {
     await click(".team-accept");
     await shows(".team-entry", "已采纳");
     assert.equal(await page(() => Boolean(document.querySelector(".team-accept"))), false);
+    await page(() => {
+      const { pushEvent } = window.todoDetailFixture;
+      const todoId = "lead";
+      const groupId = "delegation-team";
+      const agentId = "member-agent";
+      const createdAt = "2026-12-04T08:00:00Z";
+      const updatedAt = "2026-12-04T09:00:00Z";
+      const sibling = {
+        id: "shared-sibling", title: "独立检查", todoId, groupId, agentId, createdAt, updatedAt,
+        runtime: "codex", model: "fixture-model", effort: "medium", defaultApprovalReviewer: "user",
+        status: "waiting_input", lastEventAt: null, unread: false, eventCount: 0,
+        assignment: { sourceAgentId: "default-agent", sourceSessionId: "lead-session",
+          title: "独立检查", prompt: "检查独立样本", progress: null },
+      };
+      pushEvent({ type: "sessionUpserted", session: sibling });
+      window.todoDetailFixture.acpChoice = (kind, model) => {
+        pushEvent({ type: "sessionUpserted", session: { ...sibling, status: "waiting_approval",
+          runtime: "antigravity", model, updatedAt: "2026-12-04T10:30:00Z", pendingApproval: { sessionId: sibling.id, id: "one", kind,
+            title: kind === "user_input" ? "选择样本" : "允许检查分工？", detail: "", options: [], createdAt } } });
+      };
+      window.todoDetailFixture.scheduleSibling = () => {
+        const nextRunAt = new Date(Date.now() + 3_600_000).toISOString();
+        pushEvent({ type: "routineUpserted", routine: { id: "sibling-followup", todoId, groupId,
+          title: "继续独立检查", cadence: "once", enabled: true, nextRunAt, originSessionId: sibling.id } });
+      };
+      window.todoDetailFixture.updateSibling = (status, lastEventAt) => {
+        pushEvent({ type: "sessionUpserted", session: { ...sibling, status, lastEventAt, updatedAt: lastEventAt,
+          turnId: status === "running" ? "member-turn" : null,
+          assignment: { ...sibling.assignment,
+            progress: { agentId, sessionId: sibling.id, percent: 42, summary: "正在检查独立样本", reportedAt: lastEventAt } } } });
+      };
+    });
+    await until(() => [...document.querySelectorAll(".team-entry")].some((row) =>
+      row.textContent.includes("独立检查") && row.textContent.includes("暂无活动") && !row.querySelector("time")));
+    await page(() => window.todoDetailFixture.scheduleSibling());
+    await until(() => [...document.querySelectorAll(".team-entry")].some((row) =>
+      row.textContent.includes("独立检查") && row.textContent.includes("等待定时跟进") &&
+      row.textContent.includes("暂无活动")));
+    await page(() => {
+      const fixture = window.todoDetailFixture;
+      fixture.seedSiblingQuestion();
+      fixture.updateSibling("running", "2026-12-04T09:30:00Z");
+    });
+    await until(() => [...document.querySelectorAll(".team-entry")].some((row) =>
+      row.textContent.includes("独立检查") && row.textContent.includes("待回答")));
+    await shows(".team-entry[aria-pressed=true]", "核对回归测试结果");
+    await click(".team-dialog .close");
+    await tab("协作关系");
+    const siblingLink = '.collaboration-assignment-links [data-session-id="shared-sibling"]';
+    await shows(siblingLink, "待回答");
+    await shows(siblingLink, "Codex · fixture-model");
+    await shows('.collaboration-assignment-links [data-session-id="shared-review"]', "DSH · DeepSeek-V4.1-Flash");
+    await tab("对话");
+    await click(".team-trigger", "2 份分工");
+    await click(".team-entry", "独立检查");
+    await click(".team-toolbar button", "前往处理");
+    const nativeQuestion = "form.conversation-interaction";
+    await shows(nativeQuestion, "Which sample should I check?");
+    await click(`${nativeQuestion} label`, "Trace");
+    await click(`${nativeQuestion} button[type=submit]`);
+    await until((selector) => !document.querySelector(selector), nativeQuestion);
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls.find(({ method }) => method === "session.answerQuestion")?.params),
+      { sessionId: "shared-sibling", requestId: "member-question", answers: { sample: ["Trace"] } });
+    await click(".team-back", "回到组长会话");
+    await tab("协作关系");
+    await shows(siblingLink, "运行中");
+    await tab("对话");
+    await click(".team-trigger", "2 份分工");
+    await click(".team-entry", "核对回归测试结果");
+    await until(() => [...document.querySelectorAll(".team-entry")].some((row) =>
+      row.textContent.includes("独立检查") && row.textContent.includes("执行中")));
+    await page(() => window.todoDetailFixture.updateSibling("waiting_approval", "2026-12-04T10:00:00Z"));
+    await until(() => [...document.querySelectorAll(".team-entry")].some((row) =>
+      row.textContent.includes("独立检查") && row.textContent.includes("待审批") &&
+      row.textContent.includes("42%") && row.textContent.includes("正在检查独立样本") &&
+      row.querySelector("time")?.dateTime === "2026-12-04T10:00:00Z"));
+    const acpChoice = '.team-entry[data-session-id="shared-sibling"]';
+    await page(() => window.todoDetailFixture.acpChoice("user_input", ""));
+    await shows(acpChoice, "Antigravity · 模型未上报");
+    await shows(acpChoice, "待回答");
+    await page(() => window.todoDetailFixture.acpChoice("other", "new-model"));
+    await shows(acpChoice, "Antigravity · new-model");
+    await shows(acpChoice, "待工具授权");
+    await shows(acpChoice, "允许检查分工？");
+    await page(() => window.todoDetailFixture.updateSibling("failed", "2026-12-04T11:00:00Z"));
+    await until(() => [...document.querySelectorAll(".team-entry")].some((row) =>
+      row.textContent.includes("独立检查") && row.textContent.includes("失败")));
+    const selectedAssignment = ".team-entry[aria-pressed=true]";
+    await shows(selectedAssignment, "核对回归测试结果");
+    await shows(selectedAssignment, "100%");
     await click(".team-dialog .close");
     await shows(".team-trigger", "已采纳");
     await tab("协作关系");
     await shows(".collaboration-assignment-links", "核对回归测试结果");
-    await click(".collaboration-assignment-links button");
+    await shows(siblingLink, "42% · 正在检查独立样本");
+    assert.equal(await page((selector) => document.querySelector(selector)?.querySelector("time")?.dateTime, siblingLink),
+      "2026-12-04T11:00:00Z");
+    await click('.collaboration-assignment-links [data-session-id="shared-review"]');
     await shows(".conversation-reader-tab[data-active]", "核对回归测试结果");
     await click(".team-back");
 

@@ -477,12 +477,19 @@ async fn persisted_turn_end_on(
     let Some(turn_id) = turn_id else {
         return Ok(None);
     };
+    // Older ACP clients reused request numbers after reattaching. A queued prompt
+    // can persist its running status before its first TurnStarted acknowledgement.
     let end = sqlx::query_as(
-        "SELECT seq, json_extract(data, '$.status'),
+        "WITH latest AS (
+             SELECT seq, data FROM session_events WHERE session_id = ?
+               AND COALESCE(json_extract(data, '$.data.turn.id'), json_extract(data, '$.data.turnId')) = ?
+               AND (json_extract(data, '$.kind') IN ('turn_started', 'turn_completed')
+                    OR (json_extract(data, '$.kind') = 'status' AND json_extract(data, '$.status') = 'running'))
+             ORDER BY seq DESC LIMIT 1
+         )
+         SELECT seq, json_extract(data, '$.status'),
                 COALESCE(json_extract(data, '$.data.superseded'), 0)
-         FROM session_events WHERE session_id = ? AND json_extract(data, '$.kind') = 'turn_completed'
-           AND COALESCE(json_extract(data, '$.data.turn.id'), json_extract(data, '$.data.turnId')) = ?
-         ORDER BY seq DESC LIMIT 1",
+         FROM latest WHERE json_extract(data, '$.kind') = 'turn_completed'",
     )
     .bind(session_id)
     .bind(turn_id)
@@ -715,6 +722,27 @@ pub async fn session_scope_block(
     session: &Session,
     todo: &Todo,
 ) -> Result<Option<&'static str>> {
+    check_session_scope(store, session, todo, false).await
+}
+
+/// A project can receive a reply from its assigned Agent's scratch conversation.
+/// That grants neither workspace access nor permission to resume background work.
+pub async fn reply_scope_block(
+    store: &Store,
+    session: &Session,
+    todo: &Todo,
+) -> Result<Option<&'static str>> {
+    let scratch = session.assignment.is_none() && session.workspace_id.is_none()
+        && todo.assignee_agent_id.as_ref() == Some(&session.agent_id);
+    check_session_scope(store, session, todo, scratch).await
+}
+
+async fn check_session_scope(
+    store: &Store,
+    session: &Session,
+    todo: &Todo,
+    scratch_reply: bool,
+) -> Result<Option<&'static str>> {
     let owner = if let Some(work) = &session.assignment {
         if work.accepted_at.is_some() || !todo.status.is_open() {
             return Ok(Some("这份分工已采纳或 Todo 已结束，无法再推进"));
@@ -729,7 +757,7 @@ pub async fn session_scope_block(
     if session.todo_id.as_ref() != Some(&todo.id)
         || session.group_id != todo.group_id
         || (todo.assignee_is_explicit && todo.assignee_agent_id.as_ref() != Some(owner))
-        || (!todo.workspace_ids.is_empty()
+        || (!scratch_reply && !todo.workspace_ids.is_empty()
             && !session
                 .workspace_id
                 .as_ref()
@@ -1999,6 +2027,57 @@ mod tests {
         let candidates = auto_resumable_restart_sessions(&store).await.unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].0.id, "different");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn restart_ignores_an_earlier_completion_for_a_reused_acp_turn_id() {
+        let dir = temp_dir("restart-acp-turn");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        for (id, runtime) in [
+            ("started", RuntimeKind::Dsh),
+            ("queued", RuntimeKind::Antigravity),
+            ("finished", RuntimeKind::Dsh),
+        ] {
+            let mut session = recovery_session(id, "", SessionStatus::Running);
+            session.todo_id = None;
+            session.runtime = runtime;
+            session.turn_id = Some("acp-3".into());
+            store.save_session(&session).await.unwrap();
+            let mut end = SessionEvent::new(id, 0, SessionEventKind::TurnCompleted)
+                .data(json!({"turn": {"id": "acp-3"}}));
+            end.status = Some("end_turn".into());
+            store.append_event(&mut end).await.unwrap();
+            let mut start = if id == "queued" {
+                let mut running = SessionEvent::new(id, 0, SessionEventKind::Status)
+                    .data(json!({"turnId": "acp-3"}));
+                running.status = Some("running".into());
+                running
+            } else {
+                SessionEvent::new(id, 0, SessionEventKind::TurnStarted)
+                    .data(json!({"turn": {"id": "acp-3"}}))
+            };
+            store.append_event(&mut start).await.unwrap();
+            if id == "finished" {
+                let mut failure = SessionEvent::new(id, 0, SessionEventKind::TurnCompleted)
+                    .data(json!({"turn": {"id": "acp-3"}}));
+                failure.status = Some("failed".into());
+                store.append_event(&mut failure).await.unwrap();
+            }
+        }
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 3);
+        let finished = store.get_session("finished").await.unwrap().unwrap();
+        assert_eq!(finished.status, SessionStatus::Failed);
+        assert_eq!(finished.last_turn_outcome, Some(SessionTurnOutcome::Failed));
+        for id in ["started", "queued"] {
+            let saved = store.get_session(id).await.unwrap().unwrap();
+            assert_eq!(saved.status, SessionStatus::Interrupted);
+            assert_eq!(saved.last_turn_outcome, None);
+            let notice = store.get_session_event(id, 3).await.unwrap().unwrap();
+            let data = notice.data.unwrap();
+            assert_eq!(data["previousTurnOutcome"], "unknown");
+            assert!(data["previousTurnEndSeq"].is_null());
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

@@ -116,6 +116,7 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
+#[cfg_attr(test, derive(Debug))]
 enum RpcFailure {
     Protocol(i64, String),
     Daemon(String),
@@ -274,10 +275,7 @@ impl Bridge {
             "session.followupCancel",
             json!({"sessionId": self.session_id}),
         )?;
-        let cancelled = result
-            .get("cancelled")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let cancelled = result.get("cancelled").and_then(Value::as_u64).unwrap_or(0);
         Ok(if cancelled == 0 {
             "当前没有待执行的跟进。".to_string()
         } else {
@@ -330,10 +328,7 @@ impl Bridge {
     fn request_approval(&self, args: &Value) -> Result<String, RpcFailure> {
         let title = string_arg(args, "title")?;
         let detail = string_arg(args, "detail")?;
-        let action = args
-            .get("action")
-            .cloned()
-            .ok_or_else(|| RpcFailure::Protocol(-32602, "missing action".into()))?;
+        let action = approval_action(&args["action"])?;
         let pending = self.rpc(
             "approval.request",
             json!({
@@ -412,8 +407,17 @@ impl Bridge {
     }
 
     fn check_delegations(&self, args: &Value) -> Result<String, RpcFailure> {
-        let params = self.delegation_params(args, false)?;
+        let mut params = self.delegation_params(args, false)?;
         let targeted = params.get("assignmentId").is_some();
+        if let Some(offset) = args.get("message_offset") {
+            if !targeted || !offset.as_u64().is_some_and(|n| n <= u32::MAX.into()) {
+                return Err(RpcFailure::Protocol(
+                    -32602,
+                    "续读需要指定分工和非负整数 message_offset".into(),
+                ));
+            }
+            params["messageOffset"] = offset.clone();
+        }
         let delegations = self.rpc("delegation.list", params)?;
         let items = delegations
             .as_array()
@@ -559,10 +563,38 @@ fn describe_steer(delegation: &Value) -> String {
     }
 }
 
+// Some ACP clients encode the nested action as a JSON string. Only adapt the
+// exact local review request. Never coerce a malformed external write.
+fn approval_action(action: &Value) -> Result<Value, RpcFailure> {
+    if action.is_object() {
+        return Ok(action.clone());
+    }
+    let complete = json!({"kind":"todoComplete"});
+    if action
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .as_ref()
+        == Some(&complete)
+    {
+        return Ok(complete);
+    }
+    Err(RpcFailure::Protocol(-32602, "action 必须是审批对象".into()))
+}
+
 fn describe(delegation: &Value) -> String {
     let agent = delegation["agentName"].as_str().unwrap_or("未分配");
     let session = delegation["sessionId"].as_str().filter(|id| !id.is_empty());
     let session_status = delegation["sessionStatus"].as_str().unwrap_or("未知");
+    let mut execution = String::new();
+    for (field, label) in [("sessionRuntime", "runtime"), ("sessionModel", "model")] {
+        if let Some(value) = delegation[field]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            execution.push_str(&format!(" · {label}={value}"));
+        }
+    }
     let assignment = &delegation["assignment"];
     let todo = &delegation["todo"];
     // A shared Todo's title, progress and acceptance belong to the lead.
@@ -576,7 +608,9 @@ fn describe(delegation: &Value) -> String {
         let report = &assignment["progress"];
         let mut text = format!("- [{status}] {title} · {agent}");
         if let Some(id) = session {
-            text.push_str(&format!(" · assignment_id={id}\n  会话：{session_status}"));
+            text.push_str(&format!(
+                " · assignment_id={id}\n  会话：{session_status}{execution}"
+            ));
         }
         if let Some(percent) = report["percent"].as_i64() {
             text.push_str(&format!("\n  成员进度：{percent}%"));
@@ -599,7 +633,7 @@ fn describe(delegation: &Value) -> String {
             text.push_str(&format!(" · Todo ID: {id}"));
         }
         if let Some(id) = session {
-            text.push_str(&format!("\n  会话：{session_status} · ID: {id}"));
+            text.push_str(&format!("\n  会话：{session_status} · ID: {id}{execution}"));
         }
         (text, &todo["progressReport"])
     };
@@ -608,6 +642,16 @@ fn describe(delegation: &Value) -> String {
     }
     if let Some(message) = delegation.get("lastMessage").and_then(Value::as_str) {
         text.push_str(&format!("\n  最近结论：{message}"));
+        if let Some(offset) = delegation["nextMessageOffset"].as_u64() {
+            let target = if assignment.is_object() {
+                session
+            } else {
+                todo["id"].as_str()
+            };
+            if let Some(id) = target {
+                text.push_str(&format!("\n  回复未完。用 check_delegations(assignment_id={id}, message_offset={offset}) 继续读取，无需成员重发。"));
+            }
+        }
     }
     if let Some(pending) = delegation.get("pendingApproval").and_then(Value::as_str) {
         text.push_str(&format!("\n  等待批准：{pending}"));
@@ -793,7 +837,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "get_todo_context",
-            "description": "读取当前 Todo 的最新目标、完成标准、状态和已授权执行地址。成员会话以此了解共同目标，只执行组长分配给自己的部分。",
+            "description": "读取当前 Todo 的最新目标、完成标准、状态和已授权执行地址。progressReport 是整体进展，assignmentProgress 仅含本会话的分工进展。组长可从 groupMemberDetails 查看成员的 agentId、姓名、职责和默认运行时、模型。成员只执行组长分配给自己的部分。",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         },
         {
@@ -879,7 +923,7 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "agent": {"type": "string", "description": "成员的名字或 id"},
+                    "agent": {"type": "string", "description": "优先填写 get_todo_context 返回的 groupMemberDetails 中的 agentId，也可填写组内唯一的成员名。同名时必须使用 agentId。"},
                     "title": {"type": "string", "description": "一句话概括这项分工"},
                     "prompt": {"type": "string", "description": "说明分工目标、边界、验证方法和应交给组长的结论"},
                     "notify_lead": {"type": "boolean", "default": true, "description": "成员回复后由 Agenta 在组长原会话自动跟进。已另行安排跟进时可关闭。"},
@@ -890,12 +934,13 @@ fn tools() -> Value {
         },
         {
             "name": "check_delegations",
-            "description": "查看成员会话状态、分工进度、结论、待审批事项和采纳情况。可传 assignment_id 或旧版 todo_id，省略两者时列出全部。",
+            "description": "查看成员会话的实际运行时、模型、状态、分工进度、结论、待审批事项和采纳情况。默认列出摘要；传 assignment_id 或旧版 todo_id 查看详细回复。如有后续，按提示续读，勿要求成员重复提交。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "assignment_id": assignment_id,
-                    "todo_id": todo_id
+                    "todo_id": todo_id,
+                    "message_offset": {"type": "integer", "minimum": 0, "description": "仅在指定分工时使用上次返回的后续字符位置。"}
                 }
             }
         },
@@ -957,6 +1002,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalizes_only_a_stringified_local_completion_request() {
+        let action = json!({"kind":"todoComplete"});
+        assert_eq!(approval_action(&action).unwrap(), action);
+        assert_eq!(approval_action(&json!(action.to_string())).unwrap(), action);
+        for bad in [
+            "not json",
+            r#"{"kind":"larkReply"}"#,
+            r#"{"kind":"todoComplete","extra":1}"#,
+        ] {
+            assert!(approval_action(&json!(bad)).is_err());
+        }
+        let item = json!({"sessionId":"dsh-worker","assignment":{"title":"测试"},
+            "lastMessage":"前半段","nextMessageOffset":1200});
+        assert!(describe(&item).contains("assignment_id=dsh-worker, message_offset=1200"));
+    }
+
+    #[test]
     fn delegation_summary_keeps_member_progress_separate_from_the_shared_todo() {
         let mut item = json!({
             "todo": {
@@ -968,15 +1030,19 @@ mod tests {
         });
         let text = describe(&item);
         assert!(text.contains("[未采纳] Audit") && text.contains("assignment_id=worker-session"));
+        assert!(!text.contains("runtime=") && !text.contains("model="));
         for parent_field in ["Overall goal", "shared-id", "90%", "Lead report"] {
             assert!(!text.contains(parent_field));
         }
         item["assignment"]["progress"] = json!({"percent": 70, "summary": "Reviewed inputs"});
+        item["sessionRuntime"] = json!("codex");
+        item["sessionModel"] = json!("audit-model");
         item["assignment"]["acceptedAt"] = json!("2026-01-01T00:00:00Z");
         item["assignment"]["note"] = json!("Validated");
         item["lastMessage"] = json!("No regressions");
         let text = describe(&item);
         assert!(text.contains("[已采纳] Audit") && text.contains("成员进度：70%"));
+        assert!(text.contains("runtime=codex · model=audit-model"));
         assert!(text.contains("Reviewed inputs"));
         assert!(text.contains("Validated") && text.contains("No regressions"));
     }
@@ -1054,14 +1120,18 @@ mod tests {
         assert!(describe(&delegation).contains("Todo ID: child-id\n  暂无可用会话"));
 
         delegation["sessionId"] = json!("dsh-session");
+        delegation["sessionRuntime"] = json!("dsh");
+        delegation["sessionModel"] = json!("  ");
         for status in ["running", "waiting_approval", "failed", "interrupted"] {
             delegation["sessionStatus"] = json!(status);
             let summary = describe(&delegation);
             assert!(summary.contains("[进行中 0%]"));
             assert!(summary.contains(&format!("会话：{status} · ID: dsh-session")));
+            assert!(summary.contains("runtime=dsh") && !summary.contains("model="));
         }
 
         delegation["sessionStatus"] = json!("waiting_input");
+        delegation["sessionModel"] = json!("flash");
         delegation["pendingApproval"] = json!("Review the result");
         assert!(describe(&delegation).contains("等待批准：Review the result"));
         delegation["todo"]["status"] = json!("done");
@@ -1070,6 +1140,7 @@ mod tests {
         let summary = describe(&delegation);
         assert!(summary.contains("[已完成 100%]"));
         assert!(summary.contains("会话：waiting_input · ID: dsh-session"));
+        assert!(summary.contains("runtime=dsh · model=flash"));
     }
 
     #[test]
@@ -1111,11 +1182,9 @@ mod tests {
         let tools = tools();
         let tools = tools.as_array().unwrap();
         assert_eq!(tools.len(), 13);
-        assert!(
-            !tools
-                .iter()
-                .any(|tool| tool.get("name").and_then(Value::as_str) == Some("remember"))
-        );
+        assert!(!tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("remember")));
         assert!(tools
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("recall")));
@@ -1306,14 +1375,23 @@ mod tests {
         };
         let (legacy, receipt) = call(None);
         assert!(receipt.is_none());
-        assert!(legacy["content"][0]["text"].as_str().unwrap().contains("legacy-id"));
+        assert!(legacy["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("legacy-id"));
         let (live, receipt) = call(Some("await"));
-        assert!(live["content"][0]["text"].as_str().unwrap().contains("Release 7"));
+        assert!(live["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Release 7"));
         assert!(live.get("lease").is_none());
         bridge.confirm_question_reply(receipt.unwrap());
         let (deferred, receipt) = call(Some("await"));
         assert!(receipt.is_none());
-        assert!(deferred["content"][0]["text"].as_str().unwrap().contains("deferred-id"));
+        assert!(deferred["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("deferred-id"));
         server.join().unwrap();
     }
 }

@@ -4,4 +4,8 @@ export type CheckDelegationsParams = { sessionId: string,
 /**
  * Member session ID or legacy child Todo ID. Omit to list all assignments.
  */
-assignmentId?: string | null, };
+assignmentId?: string | null, 
+/**
+ * Unicode character offset in this member's latest reply.
+ */
+messageOffset?: number | null, };

@@ -34,6 +34,14 @@ def options():
 def update(value):
     send({'method': 'session/update', 'params': {'sessionId': 'native', 'update': value}})
 
+def ask_mcp(rid, action):
+    call = {'toolCallId': 'mcp_' + str(rid), 'kind': 'execute', 'title': 'MCP Tool ' + action,
+            'rawInput': {'ServerName': 'agenta', 'ToolName': action, 'Arguments': {}}}
+    update(dict(call, sessionUpdate='tool_call'))
+    send({'id':rid, 'method':'session/request_permission', 'params': {
+        'sessionId':'native','toolCall':{'toolCallId':call['toolCallId']},
+        'options':[{'kind':'allow_always','optionId':'always'}, {'kind':'allow_once','optionId':'once'}]}})
+
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get('method')
@@ -61,6 +69,9 @@ for line in sys.stdin:
         if 'expected_config' in fixture:
             assert configured == fixture['expected_config'], configured
         prompt_id = request_id
+        if fixture.get('mcp'):
+            ask_mcp(910, 'get_todo_context')
+            continue
         if any('question' in block.get('text', '') for block in request['params']['prompt']):
             tool_id = 'interaction_1'
         update({'sessionUpdate': 'tool_call', 'toolCallId': tool_id,
@@ -73,6 +84,13 @@ for line in sys.stdin:
         continue
     elif method == 'session/close':
         break
+    elif request_id in (910, 911, 912):
+        assert request['result']['outcome']['optionId'] == 'once'
+        if request_id == 912:
+            send({'id': prompt_id, 'result': {'stopReason':'end_turn'}})
+        else:
+            ask_mcp(request_id + 1, 'check_delegations' if request_id == 910 else 'delegate')
+        continue
     elif request_id == 900:
         assert request['result']['outcome']['optionId'] == 'yes'
         update({'sessionUpdate': 'tool_call_update', 'toolCallId': tool_id,
@@ -382,6 +400,124 @@ async fn full_access_restores_before_the_prompt_and_preserves_sparse_tool_detail
 }
 
 #[tokio::test]
+async fn only_approved_todo_reads_are_automatic_and_only_during_one_turn() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.initial_prompt = Some("Check assignments".into());
+        ctx.mcp = Some(crate::manager::McpBridge {
+            command: "fixture".into(),
+            port: 0,
+        });
+        let (commands, receiver) = mpsc::channel(8);
+        let (sink, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(
+            ctx,
+            receiver,
+            sink.clone(),
+            startup_provider(json!({"mcp":true})),
+        ));
+        let mut ids = vec![];
+        let mut turns = 0;
+        let mut automatic = 0;
+        while let Some(event) = events.recv().await {
+            match event.kind {
+                SessionEventKind::ApprovalRequested => {
+                    let request = event.data.unwrap();
+                    assert_eq!(request["kind"], "other");
+                    let id = request["id"].as_str().unwrap().to_owned();
+                    let has_grant = request["options"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|option| option["id"] == agenta_tools::READ_TURN);
+                    assert_eq!(has_grant, id != "912");
+                    let decision = if ids.is_empty() {
+                        agenta_tools::READ_TURN
+                    } else {
+                        "accept"
+                    };
+                    ids.push(id.clone());
+                    commands
+                        .send(RuntimeCommand::Approve {
+                            approval_id: id,
+                            decision: decision.into(),
+                        })
+                        .await?;
+                }
+                SessionEventKind::ApprovalResolved
+                    if event.data.unwrap_or_default()["automatic"] == true =>
+                {
+                    automatic += 1
+                }
+                SessionEventKind::Status if event.status.as_deref() == Some("waiting_input") => {
+                    turns += 1;
+                    if turns == 2 {
+                        break;
+                    }
+                    assert!(sink.reserve_send());
+                    commands
+                        .send(RuntimeCommand::Send {
+                            text: "Check again".into(),
+                            attachments: vec![],
+                            codex_options: None,
+                            queue_id: None,
+                            approval_reviewer: Default::default(),
+                            event_data: None,
+                        })
+                        .await?;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ids, ["910", "912", "910", "911", "912"]);
+        assert_eq!(automatic, 1);
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn full_access_switch_keeps_restricted_pending_commands_manual() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.initial_prompt = Some("Run command".into());
+        ctx.agent.permissions.can_run_commands = false;
+        let (commands, receiver) = mpsc::channel(8);
+        let (sink, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, receiver, sink, provider()));
+        while events.recv().await.unwrap().kind != SessionEventKind::ApprovalRequested {}
+        let (reply, confirmed) = tokio::sync::oneshot::channel();
+        commands
+            .send(RuntimeCommand::ConfigureAcpOption {
+                config_id: "mode".into(),
+                value: "full-access".into(),
+                reply,
+            })
+            .await?;
+        confirmed.await??;
+        commands
+            .send(RuntimeCommand::Approve {
+                approval_id: "900".into(),
+                decision: "yes".into(),
+            })
+            .await?;
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.kind == SessionEventKind::ApprovalResolved {
+                assert_eq!(event.data.unwrap()["decision"], "yes");
+                break;
+            }
+        }
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn permission_modes_change_while_a_tool_is_waiting_for_approval() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut ctx = composer_context(std::env::temp_dir());
@@ -442,6 +578,7 @@ async fn full_access_keeps_user_input_interactive() -> Result<()> {
         let task = tokio::spawn(run(ctx, receiver, events, provider()));
         while let Some(event) = received.recv().await {
             if event.kind == SessionEventKind::ApprovalRequested {
+                assert_eq!(event.data.as_ref().unwrap()["kind"], "user_input");
                 commands
                     .send(RuntimeCommand::Approve {
                         approval_id: event.data.unwrap()["id"].as_str().unwrap().into(),

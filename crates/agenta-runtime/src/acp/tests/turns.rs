@@ -1,0 +1,262 @@
+use super::*;
+
+fn provider() -> AcpLaunch {
+    let script = r#"
+import json, os, sys
+
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+def fail(prompt, message):
+    send(id=prompt, error={"code": -32603, "message": message})
+
+def reply(text):
+    send(method="session/update", params={"sessionId": "native", "update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}})
+
+expected_retry = None
+pending = False
+for line in sys.stdin:
+    request = json.loads(line)
+    method, rid = request.get("method"), request.get("id")
+    if method == "initialize":
+        send(id=rid, result={"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
+    elif method in ("session/new", "session/load"):
+        send(id=rid, result={"sessionId": "native"})
+    elif method == "session/close":
+        break
+    elif method == "session/cancel":
+        assert pending
+        fail(prompt, "connection reset")
+    elif rid == 900:
+        assert request["result"]["outcome"] == {"outcome": "cancelled"}
+        pending = False
+    elif method == "session/prompt":
+        assert not pending
+        params = request["params"]
+        text = params["prompt"][0]["text"]
+        if expected_retry is not None:
+            assert params == expected_retry
+            expected_retry = None
+        elif text.endswith("retry"):
+            assert text == "Group rules\n\nSaved history\n\nretry"
+            expected_retry = params
+            fail(rid, "503 Service Unavailable")
+            continue
+        elif text == "partial":
+            reply("partial output")
+            fail(rid, "connection reset")
+            continue
+        elif text == "eof":
+            os.close(1)
+            continue
+        elif text == "exhaust":
+            fail(rid, "503 Service Unavailable")
+            continue
+        elif text == "reject":
+            fail(rid, "invalid params")
+            continue
+        elif text in ("interrupt", "orphan"):
+            pending, prompt = True, rid
+            send(id=900, method="session/request_permission", params={
+                "sessionId": "native", "toolCall": {"toolCallId": "step", "kind": "execute"},
+                "options": [{"optionId": "yes", "kind": "allow_once", "name": "Allow"}]})
+            if text == "orphan":
+                fail(rid, "invalid params")
+            continue
+        elif text == "limit":
+            send(id=rid, result={"stopReason": "max_tokens"})
+            continue
+        else:
+            assert text == "next" or "接着中断处继续" in text
+        reply("ok")
+        send(id=rid, result={"stopReason": "end_turn"})
+    else:
+        raise AssertionError(method)
+"#;
+    AcpLaunch {
+        program: "python3".into(),
+        args: vec![
+            "-I".into(),
+            "-S".into(),
+            "-u".into(),
+            "-c".into(),
+            script.into(),
+        ],
+        env: vec![],
+        label: "ACP turn fixture".into(),
+    }
+}
+
+async fn exercise(mut ctx: RuntimeContext, prompts: &[&str]) -> Result<Vec<Vec<SessionEvent>>> {
+    ctx.send_initial_prompt = false;
+    let (commands, rx) = mpsc::channel(4);
+    let (sink, mut events) = crate::lifecycle::test_channel();
+    let task = tokio::spawn(run(ctx, rx, sink.clone(), provider()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.recv().await.unwrap().status.as_deref() != Some("waiting_input") {}
+        let mut turns = Vec::new();
+        for &text in prompts {
+            assert!(sink.reserve_send());
+            commands
+                .send(RuntimeCommand::Send {
+                    text: text.into(),
+                    attachments: vec![],
+                    codex_options: None,
+                    queue_id: None,
+                    approval_reviewer: Default::default(),
+                    event_data: None,
+                })
+                .await?;
+            let mut turn = Vec::new();
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.kind == SessionEventKind::ApprovalRequested && text == "interrupt" {
+                    commands
+                        .send(RuntimeCommand::Interrupt {
+                            expected_anchor: None,
+                        })
+                        .await?;
+                }
+                let done = event.kind == SessionEventKind::Status
+                    && matches!(
+                        event.status.as_deref(),
+                        Some("waiting_input" | "failed" | "interrupted")
+                    );
+                turn.push(event);
+                if done {
+                    break;
+                }
+            }
+            turns.push(turn);
+        }
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok(turns)
+    })
+    .await?
+}
+
+fn check_turn<'a>(events: &'a [SessionEvent], text: &str, outcome: &str, status: &str) -> &'a str {
+    use SessionEventKind::*;
+    let only = |kind| {
+        let mut found = events.iter().filter(|event| event.kind == kind);
+        let event = found.next().unwrap();
+        assert!(found.next().is_none(), "duplicate {kind:?}");
+        event
+    };
+    assert_eq!(only(UserMessage).text.as_deref(), Some(text));
+    let id = only(TurnStarted).data.as_ref().unwrap()["turn"]["id"]
+        .as_str()
+        .unwrap();
+    let done = only(TurnCompleted);
+    assert_eq!(done.data.as_ref().unwrap()["turn"]["id"], id);
+    assert_eq!(done.status.as_deref(), Some(outcome));
+    assert_eq!(events.last().unwrap().status.as_deref(), Some(status));
+    for event in events {
+        if event.kind == Error || event.status.as_deref() == Some("running") {
+            assert_eq!(event.data.as_ref().unwrap()["turnId"], id);
+        }
+    }
+    id
+}
+
+#[tokio::test]
+async fn retry_keeps_enriched_payload_and_turn_id_until_native_reattach() -> Result<()> {
+    for runtime in [RuntimeKind::Dsh, RuntimeKind::Antigravity] {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.agent.runtime = runtime;
+        ctx.context_notes = Some("Group rules".into());
+        ctx.history_context = Some("Saved history".into());
+        let initial = exercise(ctx.clone(), &["retry", "next"]).await?;
+        let id = check_turn(&initial[0], "retry", "end_turn", "waiting_input");
+        assert!(initial[0].iter().any(|e| e.kind == SessionEventKind::Error));
+        assert_ne!(
+            id,
+            check_turn(&initial[1], "next", "end_turn", "waiting_input")
+        );
+
+        ctx.resume_session_id = Some("native".into());
+        let loaded = exercise(ctx, &["partial"]).await?;
+        assert_ne!(
+            id,
+            check_turn(&loaded[0], "partial", "end_turn", "waiting_input")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_exhausted_and_truncated_prompts_are_terminal_failures() -> Result<()> {
+    let ctx = composer_context(std::env::temp_dir());
+    let turns = exercise(ctx, &["reject", "exhaust", "limit"]).await?;
+    for (events, text, retries) in [
+        (&turns[0], "reject", 0),
+        (&turns[1], "exhaust", ACP_MAX_PROMPT_RETRIES),
+    ] {
+        check_turn(events, text, "failed", "failed");
+        let errors: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == SessionEventKind::Error)
+            .collect();
+        assert_eq!(errors.len(), usize::from(retries) + 1);
+        for (i, error) in errors.iter().enumerate() {
+            assert_eq!(
+                error.data.as_ref().unwrap()["willRetry"],
+                i < usize::from(retries)
+            );
+        }
+    }
+    check_turn(&turns[2], "limit", "failed", "failed");
+    let end = turns[2]
+        .iter()
+        .find(|e| e.kind == SessionEventKind::TurnCompleted)
+        .unwrap();
+    assert_eq!(end.data.as_ref().unwrap()["stopReason"], "max_tokens");
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminated_turn_releases_permissions_and_cancel_never_retries() -> Result<()> {
+    let ctx = composer_context(std::env::temp_dir());
+    let turns = exercise(ctx, &["interrupt", "orphan", "next"]).await?;
+    check_turn(&turns[0], "interrupt", "cancelled", "interrupted");
+    assert!(!turns[0].iter().any(|e| e.kind == SessionEventKind::Error));
+    check_turn(&turns[1], "orphan", "failed", "failed");
+    for events in &turns[..2] {
+        assert!(events
+            .iter()
+            .any(|event| event.kind == SessionEventKind::ApprovalResolved
+                && event.status.as_deref() == Some("cancelled")));
+    }
+    check_turn(&turns[2], "next", "end_turn", "waiting_input");
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_eof_completes_the_active_initial_turn_once() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("eof".into());
+    let (_commands, rx) = mpsc::channel(1);
+    let (sink, mut events) = crate::lifecycle::test_channel();
+    let result =
+        tokio::time::timeout(Duration::from_secs(5), run(ctx, rx, sink, provider())).await?;
+    assert!(result.is_err());
+    let mut started = None;
+    let mut finished = 0;
+    while let Some(event) = events.recv().await {
+        match event.kind {
+            SessionEventKind::TurnStarted => {
+                started = Some(event.data.unwrap()["turn"]["id"].clone())
+            }
+            SessionEventKind::TurnCompleted => {
+                assert_eq!(event.status.as_deref(), Some("failed"));
+                assert_eq!(Some(&event.data.unwrap()["turn"]["id"]), started.as_ref());
+                finished += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(finished, 1);
+    Ok(())
+}

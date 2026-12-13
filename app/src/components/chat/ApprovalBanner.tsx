@@ -70,7 +70,9 @@ export function ApprovalBanner({
                 disabled={disabled}
                 onClick={() => onDecide(option.id)}
               >
-                {option.label}
+                {pending.kind !== "user_input" && option.label === "Allow" ? t("允许")
+                  : pending.kind !== "user_input" && ["Deny", "Reject"].includes(option.label) ? t("拒绝")
+                  : t(option.label)}
               </Button>
             ))}
             {submitting || submitted || !online ? (

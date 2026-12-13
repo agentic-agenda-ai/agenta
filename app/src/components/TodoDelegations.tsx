@@ -1,15 +1,16 @@
 import { ArrowRightIcon } from "lucide-react";
 import type { Group, PendingAction, Session, Todo } from "../protocol";
 import { useApp } from "../state";
-import { followupLabel, sessionStatusLabel, todoStatusLabel, truncate } from "../lib/format";
+import { dateTime, followupLabel, relativeTime, sessionStatusLabel, todoStatusLabel, truncate } from "../lib/format";
 import { t } from "../lib/i18n";
-import { assignmentState, isDelegation, recordedDelegation, type DelegationProvenance } from "../lib/teamTasks";
+import { approvalLabel, executionLabel, shortIdentity } from "../lib/teamRuntime";
+import { assignmentLastActivityAt, isDelegation, recordedDelegation, teamAssignments, type DelegationProvenance, type WorkState } from "../lib/teamTasks";
 import { compareTodoRequests, isChiefReviewActive, todoSessionFollowups } from "../lib/todoLifecycle";
 import {
   CollaborationGraph, type CollaborationActivity, type CollaborationEdge, type CollaborationNode, type CollaborationTask,
 } from "./CollaborationGraph";
 
-type SessionActivity = { session: Session; activity: CollaborationActivity };
+type SessionActivity = { session: Session; activity: CollaborationActivity; lastActivityAt?: string };
 type AgentNode = CollaborationNode & { tasks: CollaborationTask[] };
 type TaskEdge = CollaborationEdge & { tasks: CollaborationTask[] };
 
@@ -42,13 +43,11 @@ function pendingStatus(request?: PendingAction) {
 }
 
 function assignmentDisplay(
-  session: Session, request?: PendingAction, followupAt?: string,
+  session: Session, state?: WorkState, followupAt?: string,
 ): Pick<CollaborationActivity, "status" | "tone"> {
-  if (session.status === "archived") return { status: t(sessionStatusLabel.archived) };
-  const state = assignmentState(session, request);
   switch (state) {
     case "adopted": return { status: t("已采纳"), tone: "completed" };
-    case "approval": return { status: t(session.pendingApproval?.kind === "user_input" ? "待回答" : "待审批"), tone: "waiting" };
+    case "approval": return { status: approvalLabel(session), tone: "waiting" };
     case "question": return { status: t("待回答"), tone: "waiting" };
     case "running": return { status: t(sessionStatusLabel[session.status]), tone: "running" };
     case "failed": return { status: t(sessionStatusLabel.failed), tone: "failed" };
@@ -56,7 +55,8 @@ function assignmentDisplay(
     case "idle":
     case "replied":
       if (followupAt) return { status: followupLabel(followupAt), tone: "followup" };
-      return state === "replied" ? { status: t("待采纳"), tone: "waiting" } : { status: t("空闲") };
+      return state === "replied" ? { status: t(session.lastTurnOutcome === "completed" ? "待采纳" : "已回复"), tone: "waiting" } : { status: t("空闲") };
+    default: return { status: t(sessionStatusLabel[session.status]) };
   }
 }
 
@@ -70,7 +70,7 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
   onOpenTodo?: (todo: Todo, sessionId?: string) => void;
   onOpenConversation: (session: Session) => void;
 }) {
-  const { bootstrap } = useApp();
+  const { bootstrap, eventsBySession } = useApp();
   if (!bootstrap) return null;
 
   const { todos, groups, agents, memberships = [], sessions: allSessions, pendingActions = [], routines = [] } = bootstrap;
@@ -152,6 +152,8 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
     ]
       .filter((value): value is string => value !== undefined);
     const followups = todoSessionFollowups(item, linked, routines);
+    const membersBySession = new Map(teamAssignments(item, linked, actions, followups, eventsBySession)
+      .map((entry) => [entry.session.id, entry]));
     const entries = linked.map((session): SessionActivity => {
       const action = item.id === todo.id ? { label: t("查看对话"), onOpen: () => onOpenConversation(session) }
         : onOpenTodo ? { label: t("查看对话"), onOpen: () => onOpenTodo(item, session.id) } : undefined;
@@ -161,11 +163,12 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
       if (assignment) {
         const { progress, note } = assignment;
         const summary = note?.trim() || progress?.summary.trim();
-        const title = [actor, assignment.title, progress && `${progress.percent}%`, summary && truncate(summary, 100)]
+        const title = [actor, assignment.title, executionLabel(session, bootstrap?.runtimes), progress && `${progress.percent}%`, summary && truncate(summary, 100)]
           .filter(Boolean).join(" · ");
-        const request = pending.find((entry) => entry.sessionId === session.id);
-        const state = assignmentDisplay(session, request, followupAt);
-        return { session, activity: {
+        const member = membersBySession.get(session.id);
+        const state = assignmentDisplay(session, member?.state, member?.followupAt);
+        const lastActivityAt = member ? member.lastActivityAt : assignmentLastActivityAt(session, actions);
+        return { session, lastActivityAt, activity: {
           id: session.id, title, action, ...state,
           status: session.unread && session.status !== "archived" ? t("{0} · 有新结果", state.status) : state.status,
         } };
@@ -173,7 +176,7 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
       const sessionStatus = session.pendingApproval ? "waiting_approval" : session.status;
       const waitingQuestion = sessionStatus !== "archived" && pending.some((action) =>
         action.sessionId === session.id && action.action.kind === "askUser");
-      const status = sessionStatus === "waiting_approval" ? t(sessionStatusLabel.waiting_approval)
+      const status = sessionStatus === "waiting_approval" ? (session.pendingApproval ? approvalLabel(session) : t(sessionStatusLabel.waiting_approval))
         : waitingQuestion ? t("待回答")
         : followupAt ? followupLabel(followupAt)
         : t(sessionStatus === "waiting_input" ? "空闲" : sessionStatusLabel[sessionStatus]);
@@ -185,7 +188,7 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
       const title = session.title.trim();
       const activity: CollaborationActivity = {
         id: session.id,
-        title: [actor, title && title !== item.title ? title : t("会话")].filter(Boolean).join(" · "),
+        title: [actor, title && title !== item.title ? title : t("会话"), executionLabel(session, bootstrap?.runtimes)].filter(Boolean).join(" · "),
         status: session.unread && sessionStatus !== "archived" ? t("{0} · 有新结果", status) : status,
         tone,
         action,
@@ -319,17 +322,29 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
       ].filter(Boolean).join(" · ")}
       tools={assignments.length > 0 && (
         <div className="collaboration-assignment-links">
-          {assignments.map(({ session, activity }) => {
+          {assignments.map(({ session, activity, lastActivityAt }) => {
             if (!activity.action) return null;
             const name = agentsById.get(session.agentId)?.name ?? `Agent · ${session.agentId}`;
             const label = `${name} · ${session.assignment?.title}`;
-            const description = [activity.action.label, label, activity.status].join(" · ");
+            const execution = executionLabel(session, bootstrap.runtimes);
+            const suffix = shortIdentity(session.id, assignments.map((entry) => entry.session.id));
+            const progress = session.assignment?.progress;
+            const progressLabel = progress
+              ? [`${progress.percent}%`, progress.summary.trim()].filter(Boolean).join(" · ")
+              : t("未上报进展");
+            const activityLabel = lastActivityAt ? t("最近活动 · {0}", dateTime(lastActivityAt)) : t("暂无活动记录");
+            const description = [activity.action.label, label, activity.status, progressLabel, activityLabel, execution, session.id].join(" · ");
             return (
               <button type="button" key={session.id} data-session-id={session.id}
                 aria-label={description} title={description} onClick={activity.action.onOpen}>
                 <span>{label}</span>
                 <span className="collaboration-status" data-tone={activity.tone}>{activity.status}</span>
                 <ArrowRightIcon aria-hidden="true" />
+                <span className="collaboration-assignment-runtime">{execution} · #{suffix}</span>
+                <span className="collaboration-assignment-progress">{progressLabel}</span>
+                {lastActivityAt
+                  ? <time dateTime={lastActivityAt} title={activityLabel}>{t("最近活动 · {0}", relativeTime(lastActivityAt))}</time>
+                  : <span className="collaboration-assignment-time">{activityLabel}</span>}
               </button>
             );
           })}

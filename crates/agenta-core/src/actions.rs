@@ -46,6 +46,7 @@ pub fn pending_reason(action: &PendingAction) -> String {
 /// An Agent that keeps asking should not bury the user in cards.
 const MAX_PENDING_PER_SESSION: i64 = 3;
 const MAX_FEEDBACK_CHARS: usize = 4000;
+pub const MAX_DELIVERY_CHARS: usize = 12_000;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -194,6 +195,15 @@ pub async fn request_with_chief_review(
     };
     let id = new_id();
     let auto_authorized = auto_delivery.is_some();
+    // Retain the boundary whitespace so an over-limit delivery remains detectable
+    // by chief review even if the cut falls between paragraphs.
+    let stored_detail = match action {
+        ApprovalAction::TodoComplete => match detail.char_indices().nth(MAX_DELIVERY_CHARS) {
+            Some((end, _)) => format!("{}…", &detail[..end]),
+            None => detail.to_owned(),
+        },
+        _ => truncate(detail, 4000),
+    };
     let chief_review_json = initial_chief_review
         .filter(|_| matches!(action, ApprovalAction::TodoComplete))
         .map(serde_json::to_string)
@@ -206,7 +216,7 @@ pub async fn request_with_chief_review(
     .bind(session_id)
     .bind(todo_id)
     .bind(truncate(title, 200))
-    .bind(truncate(detail, 4000))
+    .bind(stored_detail)
     .bind(serde_json::to_string(action)?)
     .bind(if auto_authorized { "approved" } else { "pending" })
     .bind(now.timestamp_millis())
@@ -275,6 +285,9 @@ async fn assignment_receipts_on(
         "SELECT s.id AS session_id,
                 COALESCE(NULLIF(json_extract(a.data,'$.name'), ''),
                          json_extract(s.data,'$.agentId')) AS agent_name,
+                json_extract(s.data,'$.runtime') AS runtime,
+                NULLIF(TRIM(json_extract(s.data,'$.model')), '') AS model,
+                json_extract(s.data,'$.assignment.progress') AS progress,
                 json_extract(s.data,'$.assignment.title') AS title,
                 json_extract(s.data,'$.assignment.acceptedAt') AS accepted_at,
                 json_extract(s.data,'$.assignment.note') AS note
@@ -294,6 +307,14 @@ async fn assignment_receipts_on(
         assignments.push(AssignmentReceipt {
             session_id: row.try_get("session_id")?,
             agent_name: row.try_get("agent_name")?,
+            runtime: row
+                .try_get::<Option<&str>, _>("runtime")?
+                .and_then(|v| v.parse().ok()),
+            model: row.try_get("model")?,
+            progress: row
+                .try_get::<Option<&str>, _>("progress")?
+                .map(serde_json::from_str)
+                .transpose()?,
             title: row.try_get("title")?,
             accepted_at: row.try_get("accepted_at")?,
             note: row.try_get("note")?,
@@ -1078,7 +1099,12 @@ mod tests {
         let todo_id = todo.id.as_str();
         let first = DateTime::<Utc>::UNIX_EPOCH;
         let later = first + Duration::milliseconds(1);
-        Store::put_on(&mut *tx, "agent", "worker", &json!({"name": "小查"}))
+        let progress = json!({
+            "percent": 80, "summary": "已复核", "reportedAt": first,
+            "sessionId": "a", "agentId": "worker"
+        });
+        let agent = json!({"name": "小查", "runtime": "codex", "model": "preset"});
+        Store::put_on(&mut *tx, "agent", "worker", &agent)
             .await
             .unwrap();
         for (id, owner, group, status, accepted) in [
@@ -1089,10 +1115,15 @@ mod tests {
             ("prior", todo_id, "prior", "waiting_input", Some(first)),
             ("other-todo", "other", "team", "waiting_input", Some(first)),
         ] {
-            let data = json!({
+            let mut data = json!({
                 "todoId": owner, "groupId": group, "agentId": "worker", "status": status,
                 "assignment": {"title": id, "acceptedAt": accepted, "note": null, "prompt": "private"}
             });
+            if id == "a" {
+                data["runtime"] = json!("dsh");
+                data["model"] = json!("session-model");
+                data["assignment"]["progress"] = progress.clone();
+            }
             Store::put_on(&mut *tx, "session", id, &data).await.unwrap();
         }
         let receipts = assignment_receipts_on(&mut tx, &todo).await.unwrap();
@@ -1100,7 +1131,8 @@ mod tests {
             json!(receipts),
             json!([
                 {"sessionId": "z", "agentName": "小查", "title": "z", "acceptedAt": first, "note": null},
-                {"sessionId": "a", "agentName": "小查", "title": "a", "acceptedAt": later, "note": null}
+                {"sessionId": "a", "agentName": "小查", "title": "a", "acceptedAt": later, "note": null,
+                 "runtime": "dsh", "model": "session-model", "progress": progress}
             ])
         );
         tx.rollback().await.unwrap();

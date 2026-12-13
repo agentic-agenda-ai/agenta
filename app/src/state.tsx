@@ -43,7 +43,7 @@ type AppContextValue = {
   rpc: <T>(method: string, params?: unknown, options?: RpcOptions) => Promise<T>;
   onEvent: (listener: (event: ServerEvent) => void) => () => void;
   refresh: () => Promise<void>;
-  loadEvents: (sessionId: string) => Promise<void>;
+  loadEvents: (sessionId: string, options?: RpcOptions) => Promise<void>;
   toast: (message: string, level?: ToastLevel) => void;
   dismissToast: (id: number) => void;
 };

@@ -32,22 +32,33 @@
 }
 
 .collaboration-assignment-links button {
-  display: inline-flex;
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   flex: none;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
   min-width: 0;
   max-width: min(100%, 24rem);
   padding: 4px 7px;
   border-radius: 6px;
   background: var(--panel);
   color: var(--text);
+  text-align: start;
 }
 
 .collaboration-assignment-links button:hover { background: var(--panel-2); }
 .collaboration-assignment-links button:focus-visible { outline: 2px solid var(--accent); }
-.collaboration-assignment-links svg { flex: none; width: 13px; height: 13px; color: var(--muted); }
-.collaboration-assignment-links .collaboration-status { flex: none; max-width: 45%; }
+.collaboration-assignment-links svg { width: 13px; height: 13px; color: var(--muted); }
+.collaboration-assignment-links .collaboration-status { max-width: 10rem; }
+.collaboration-assignment-runtime { grid-column: 1 / -1; font-size: 0.79rem; color: var(--muted); }
+.collaboration-assignment-links :is(.collaboration-assignment-progress, time, .collaboration-assignment-time) {
+  color: var(--muted);
+  font-size: 0.79rem;
+}
+.collaboration-assignment-links :is(time, .collaboration-assignment-time) {
+  grid-column: 2 / -1;
+  justify-self: end;
+}
 
 .collaboration-workspace {
   display: grid;

@@ -1573,7 +1573,7 @@ impl PendingActionStatus {
 }
 
 /// A member contribution as it was recorded when the Todo was submitted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct AssignmentReceipt {
@@ -1582,6 +1582,15 @@ pub struct AssignmentReceipt {
     pub title: String,
     pub accepted_at: DateTime<Utc>,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub runtime: Option<RuntimeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub progress: Option<TodoProgressReport>,
 }
 
 /// Criteria and references recorded by Agenta when a session requests review.
@@ -1705,6 +1714,18 @@ pub struct GetTodoContextParams {
     pub session_id: Id,
 }
 
+/// Only the fields a lead needs to select a member for a new assignment.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct GroupMemberDetail {
+    pub agent_id: Id,
+    pub name: String,
+    pub duty: String,
+    pub runtime: RuntimeKind,
+    pub model: String,
+}
+
 /// Only the current task and the session's already-authorized execution address.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1719,6 +1740,12 @@ pub struct TodoContext {
     pub needs_me_reason: Option<String>,
     pub due_at: Option<DateTime<Utc>>,
     pub progress: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub progress_report: Option<TodoProgressReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub assignment_progress: Option<TodoProgressReport>,
     pub updated_at: DateTime<Utc>,
     pub agent_id: Id,
     pub group_id: Option<Id>,
@@ -1734,6 +1761,10 @@ pub struct TodoContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub group_members: Option<Vec<String>>,
+    /// Lead-only member defaults in groupMembers order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub group_member_details: Option<Vec<GroupMemberDetail>>,
     pub workspace_id: Option<Id>,
     pub cwd: Option<String>,
 }
@@ -1781,10 +1812,21 @@ pub struct Delegation {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub session_status: Option<SessionStatus>,
+    /// The selected session can differ from the member's current defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub session_runtime: Option<RuntimeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub session_model: Option<String>,
     /// The member's latest conclusion, trimmed for a status check.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub last_message: Option<String>,
+    /// More text from the same reply is available via a targeted check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub next_message_offset: Option<u32>,
     /// A write the member is waiting on the person to approve.
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -1923,6 +1965,10 @@ pub struct CheckDelegationsParams {
     #[serde(default, alias = "todoId")]
     #[ts(optional = nullable)]
     pub assignment_id: Option<Id>,
+    /// Unicode character offset in this member's latest reply.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub message_offset: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

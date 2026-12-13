@@ -1,9 +1,11 @@
 import { ArrowLeft, ArrowUp, ArrowUpRight, Check, ChevronRight, Plus, Quote, UserRoundPlus, UsersRound, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { dateTime, relativeTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { approvalLabel, executionLabel, shortIdentity } from "../lib/teamRuntime";
 import { assignmentOrigin, canDelegate, teamAssignments, type WorkState } from "../lib/teamTasks";
 import type { ConversationContextRef } from "../lib/conversation-context";
-import type { Agent, Delegation, PendingAction, Session, Todo } from "../protocol";
+import type { Agent, Delegation, PendingAction, Session, SessionEvent, Todo } from "../protocol";
 import { useApp } from "../state";
 import { Avatar, ModalBackdrop, ResizableDialog } from "./ui";
 import { SessionConversation } from "./SessionConversation";
@@ -14,7 +16,9 @@ type Props = {
   todo: Todo;
   sessions: Session[];
   current: Session;
-  pending: PendingAction[];
+  actions: PendingAction[];
+  followups: ReadonlyMap<string, string>;
+  assignmentEvents?: Readonly<Record<string, readonly SessionEvent[]>>;
   onOpen: (id: string, focus?: boolean) => void;
   onAction: (id: string) => void;
   onReference: (ref: ConversationContextRef) => void;
@@ -25,7 +29,7 @@ const labels: Record<WorkState, string> = {
   interrupted: "已中断", replied: "已回复", idle: "等待输入", adopted: "已采纳",
 };
 
-export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, onReference }: Props) {
+export function TodoTeam({ todo, sessions, current, actions, followups, assignmentEvents, onOpen, onAction, onReference }: Props) {
   const { bootstrap, connection, loadEvents, eventsBySession, rpc, refresh, toast } = useApp();
   const group = bootstrap?.groups.find((g) => g.id === todo.groupId);
   const agents = bootstrap?.agents ?? [];
@@ -33,7 +37,8 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
   const origin = assignmentOrigin(current, sessions);
   const members = (bootstrap?.memberships ?? []).filter((m) => group && m.groupId === group.id &&
     m.agentId !== group.leadAgentId && agent(m.agentId));
-  const tasks = useMemo(() => teamAssignments(todo, sessions, pending), [todo, sessions, pending]);
+  const tasks = useMemo(() => teamAssignments(todo, sessions, actions, followups, assignmentEvents),
+    [todo, sessions, actions, followups, assignmentEvents]);
   const isLead = canDelegate(todo, group, current);
   const canAssign = isLead && members.length > 0 && todo.status !== "blocked";
   const [panel, setPanel] = useState<"list" | "new">();
@@ -46,6 +51,7 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
+  const [, setActivityClock] = useState(Date.now);
   const trigger = useRef<HTMLButtonElement>(null);
   const online = connection === "online";
   const active = tasks.find((task) => task.session.id === selection) ?? tasks[0];
@@ -61,6 +67,12 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
     }
   }, [events]);
   const selectedMember = members.find((m) => m.agentId === member) ?? members[0];
+  const hasActivity = tasks.some(({ lastActivityAt }) => lastActivityAt !== undefined);
+  useEffect(() => {
+    if (!panel || !hasActivity) return;
+    const timer = window.setInterval(() => setActivityClock(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [panel, hasActivity]);
   useEffect(() => {
     if (!online || !previewId) return;
     let disposed = false;
@@ -70,12 +82,17 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
   }, [loadEvents, previewId, online, attempt]);
 
   if (!tasks.length && !canAssign) return null;
-  const urgent = tasks.filter((task) => ["question", "approval", "failed", "interrupted"].includes(task.state));
+  const questions = tasks.filter((task) => task.state === "question").length;
+  const permissions = tasks.filter((task) => task.state === "approval").length;
+  const blocked = tasks.filter((task) => task.state === "failed" || task.state === "interrupted").length;
   const running = tasks.filter((task) => task.state === "running").length;
   const accepted = tasks.filter((task) => task.state === "adopted").length;
-  const replied = tasks.filter((task) => task.state === "replied").length;
+  const scheduled = tasks.filter((task) => task.followupAt).length;
+  const replied = tasks.filter((task) => task.state === "replied" && !task.followupAt).length;
   const summary = [
-    urgent.length && t("{0} 项需处理", urgent.length), running && t("{0} 项执行中", running),
+    questions && t("{0} 项待回答", questions), permissions && t("{0} 项待审批", permissions),
+    blocked && t("{0} 项需处理", blocked), running && t("{0} 项执行中", running),
+    scheduled && t("{0} 项等待定时跟进", scheduled),
     replied && t("{0} 项已回复", replied), accepted && t("{0} 项已采纳", accepted),
   ].filter(Boolean).join(" · ");
   const close = () => { if (!busy) { setPanel(undefined); setError(""); } };
@@ -86,7 +103,7 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
   };
   const jump = () => {
     close();
-    if (active.request && active.request.action.kind !== "askUser" && !active.session.pendingApproval) {
+    if (!active.nativeQuestion && active.request && active.request.action.kind !== "askUser" && !active.session.pendingApproval) {
       onAction(active.request.id);
     } else {
       onOpen(active.session.id, true);
@@ -142,12 +159,14 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
       setBusy(false);
     }
   }
-  const leader = origin ?? sessions.find((s) => !s.assignment && s.agentId === group?.leadAgentId &&
-    s.groupId === todo.groupId && s.status !== "archived");
+  const leader = origin ?? (isLead ? current : sessions.find((s) => !s.assignment && s.agentId === group?.leadAgentId &&
+    s.todoId === todo.id && s.groupId === todo.groupId && s.status !== "archived"));
+  const taskIds = tasks.map(({ session }) => session.id);
+  const runtime = (entry: Agent | Session) => executionLabel(entry, bootstrap?.runtimes);
   const name = (a?: Agent) => a?.name ?? t("已移除的成员");
   const contributor = active && agent(active.session.agentId);
   const decision = active?.state === "approval" || active?.state === "question";
-  const ready = active?.state === "replied" || (active?.state === "idle" && latest);
+  const ready = active?.state === "replied" && active.session.lastTurnOutcome === "completed" && !active.followupAt;
   return (
     <div className="todo-team">
       {current.assignment && leader ? <button className="team-back" type="button" onClick={() => onOpen(leader.id)}>
@@ -158,7 +177,7 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
         {tasks.length ? <>
           <UsersRound size={15} />
           <strong>{t("{0} 份分工", tasks.length)}</strong>
-          <span className="team-counts" data-alert={urgent.length > 0}>{summary}</span>
+          <span className="team-counts" data-alert={questions + permissions + blocked > 0} title={summary}>{summary}</span>
           <ChevronRight size={13} />
         </> : <><UserRoundPlus size={15} />{t("分派给成员")}</>}
       </button>
@@ -170,22 +189,48 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
           <ResizableDialog className="modal team-dialog" width={920} role="dialog" aria-modal="true" aria-label={t("小组协作")}>
             <div className="modal-head">
               <UsersRound size={17} /><h2>{t("小组协作")}</h2><span title={todo.title}>{todo.title}</span>
+              {leader ? <small className="team-lead" title={runtime(leader)}>
+                {t("组长")} {name(agent(leader.agentId))} · {runtime(leader)}
+              </small> : null}
               <button type="button" className="close" aria-label={t("关闭")} onClick={close} disabled={busy}><X size={16} /></button>
             </div>
             <div className="team-layout">
               <aside aria-label={t("成员分工")}>
                 {canAssign ? <button type="button" className="team-create" aria-pressed={panel === "new"}
                   disabled={busy} onClick={() => open("new")}><UserRoundPlus size={15} />{t("分派给成员")}</button> : null}
-                {tasks.map(({ session, work, state, request }) => {
+                {tasks.map(({ session, work, state, request, lastActivityAt, followupAt, nativeQuestion }) => {
                   const a = agent(session.agentId);
+                  const absolute = lastActivityAt && dateTime(lastActivityAt);
+                  const activity = lastActivityAt ? t("最近活动 · {0}", relativeTime(lastActivityAt)) : t("暂无活动记录");
+                  const progress = work.progress;
+                  const detail = session.pendingApproval?.title ?? (nativeQuestion ? undefined : request?.title);
+                  const stateLabel = followupAt ? t("等待定时跟进")
+                    : state === "approval" ? approvalLabel(session)
+                    : state === "replied" && session.lastTurnOutcome === "completed" ? t("已回复 · 待采纳")
+                    : t(labels[state]);
                   return <button type="button" key={session.id} className="team-entry" disabled={busy}
+                    data-session-id={session.id}
+                    data-tooltip={absolute && t("最近活动 · {0}", absolute)}
                     aria-pressed={previewId === session.id} onClick={() => { setPanel("list"); setSelection(session.id); setError(""); }}>
                     <Avatar name={name(a)} color={a?.color} />
-                    <span className="team-person">{name(a)}</span>
-                    <span className="team-state" data-state={state}>{t(labels[state])}</span>
+                    <span className="team-person" title={name(a)}>{name(a)}</span>
+                    <span className="team-state" data-state={followupAt ? "followup" : state}>
+                      {stateLabel}
+                    </span>
+                    <small className="team-runtime" title={runtime(session)}>{runtime(session)}</small>
                     <strong title={work.title}>{work.title}</strong>
-                    <small>{session.pendingApproval?.title ?? request?.title ?? work.note ??
-                      (work.progress && work.progress.percent + "% · " + work.progress.summary) ?? work.prompt}</small>
+                    <small className="team-progress">
+                      <span className="team-percent">{progress ? t("已上报 {0}%", progress.percent) : t("未上报进展")}</span>
+                      {progress?.summary ? <span title={progress.summary}>{progress.summary}</span> : null}
+                    </small>
+                    <small className="team-activity">
+                      {lastActivityAt && absolute ? <time dateTime={lastActivityAt}>
+                        {activity}<span className="sr-only">{t("（本地时间 {0}）", absolute)}</span>
+                      </time> : activity}
+                      <code title={session.id}>#{shortIdentity(session.id, taskIds)}</code>
+                    </small>
+                    {followupAt ? <time className="team-followup" dateTime={followupAt}>{t("下次跟进 · {0}", dateTime(followupAt))}</time> : null}
+                    {detail && detail !== progress?.summary ? <small title={detail}>{detail}</small> : null}
                   </button>;
                 })}
               </aside>
@@ -196,9 +241,14 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
                     <p>{t("成员在这条 Todo 下独立执行，结果交给组长汇总。")}</p>
                     <label>{t("成员")}
                       <select value={selectedMember.agentId} onChange={(e) => setMember(e.target.value)} disabled={busy}>
-                        {members.map((m) => <option value={m.agentId} key={m.id}>
-                          {[name(agent(m.agentId)), m.duty, agent(m.agentId)?.runtime].filter(Boolean).join(" · ")}
-                        </option>)}
+                        {members.map((m) => {
+                          const target = agent(m.agentId)!;
+                          const peers = members.filter((entry) => agent(entry.agentId)?.name === target.name);
+                          return <option value={m.agentId} key={m.id}>
+                            {[name(target), m.duty, runtime(target), peers.length > 1 &&
+                              "#" + shortIdentity(target.id, peers.map((entry) => entry.agentId))].filter(Boolean).join(" · ")}
+                          </option>;
+                        })}
                       </select>
                     </label>
                     <label>{t("分工标题")}<input value={title} disabled={busy} onChange={(e) => setTitle(e.target.value)}
@@ -215,7 +265,14 @@ export function TodoTeam({ todo, sessions, current, pending, onOpen, onAction, o
                 ) : active ? <>
                   <div className="team-task-head">
                     <strong>{active.work.title}</strong>
-                    <span>{[name(contributor), active.session.branch, active.work.note ?? active.work.progress?.summary].filter(Boolean).join(" · ")}</span>
+                    <span title={runtime(active.session)}>{[name(contributor), runtime(active.session), active.session.branch].filter(Boolean).join(" · ")}</span>
+                    <span className="team-identity" title={active.session.id}>{t("分工 ID")} · {active.session.id}</span>
+                    {active.work.note || active.work.progress?.summary ? (
+                      <details key={active.session.id} className="team-receipt">
+                        <summary>{active.work.note ? t("采纳说明") : t("成员进展")}</summary>
+                        <p>{active.work.note ?? active.work.progress?.summary}</p>
+                      </details>
+                    ) : null}
                   </div>
                   {previewId === loadError ? <button type="button" className="ghost-button" onClick={() => setAttempt(attempt + 1)}>
                     {t("加载失败，点击重试")}</button> : null}

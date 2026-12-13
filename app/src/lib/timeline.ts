@@ -745,13 +745,17 @@ export function compactInlineActivity(
   return rows.filter((row) => row.kind !== "reasoning" || row.text.trim());
 }
 
+function isMcpError(result: unknown) {
+  const { isError, is_error } = asRecord(result);
+  return isError === true || is_error === true;
+}
+
 function toolResult(
-  event: SessionEvent, exitCode: unknown, result?: unknown, previous?: ToolEntry["status"],
+  event: SessionEvent, exitCode: unknown, mcpError = false, previous?: ToolEntry["status"],
 ): ToolEntry["status"] {
   if (event.status === "declined") return "declined";
   if (isInterrupted(event.status)) return "interrupted";
-  const { isError, is_error } = asRecord(result);
-  if (event.status === "failed" || (Number.isInteger(exitCode) && exitCode !== 0) || isError === true || is_error === true) {
+  if (event.status === "failed" || (Number.isInteger(exitCode) && exitCode !== 0) || mcpError) {
     return "failed";
   }
   return previous ?? "completed";
@@ -806,11 +810,15 @@ export const agentaOutcomeLabels = {
   missing: "未找到分工",
 };
 
-function agentaReceipt(result: unknown) {
-  const content = asRecord(result).content ?? result;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.map(toolBlockText).filter((part) => part !== undefined).join("\n");
+function agentaReceipt(...sources: unknown[]) {
+  for (const source of sources) {
+    const content = asRecord(source).content ?? source;
+    const text = Array.isArray(content)
+      ? content.map(toolBlockText).filter((part) => part !== undefined).join("\n")
+      : content;
+    if (typeof text === "string" && text.trim()) return text;
+  }
+  return "";
 }
 
 function agentaArguments(input: unknown) {
@@ -820,6 +828,28 @@ function agentaArguments(input: unknown) {
   } catch {
     return {};
   }
+}
+
+// Antigravity wraps the arguments even after the runtime normalizes the tool name.
+// Older events have the ACP kind's generic "bash" or "tool" instead.
+function acpAgentaCall(event: SessionEvent, data: Record<string, unknown>) {
+  const { kind, rawInput } = data;
+  if (kind != null && kind !== "execute" && kind !== "other") return;
+  const name = event.tool ?? "tool";
+  if (name !== "bash" && name !== "tool" && !agentaToolLabels.has(name)) return;
+  const input = agentaArguments(rawInput);
+  const server = input.ServerName ?? input.serverName ?? input.server_name ?? input.server;
+  // DSH puts the qualified name in the title and passes arguments directly.
+  const prefix = "mcp__agenta__";
+  if (name === "tool" && server == null && event.title?.startsWith(prefix)) {
+    const qualified = "agenta/" + event.title.slice(prefix.length);
+    if (agentaToolLabels.has(qualified)) return { name: qualified, args: rawInput };
+  }
+  const tool = input.ToolName ?? input.toolName ?? input.tool_name ?? input.tool;
+  if (server !== "agenta" || typeof tool !== "string") return;
+  const qualified = `agenta/${tool}`;
+  if (!agentaToolLabels.has(qualified) || (agentaToolLabels.has(name) && name !== qualified)) return;
+  return { name: qualified, args: input.Arguments ?? input.arguments };
 }
 
 const opaqueId = /[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[a-z\d_-]{28,}|(?:assignment|todo|session|workspace|agent)[_ ]?id\s*[:=：]|^(?:assignment|todo|session|workspace|agent)[_:-]\S+$/i;
@@ -847,9 +877,8 @@ const steerHeaders = [
   ["unconfirmed", /^已提交给 (.+?) 的补充说明，无法确认发送状态。/],
 ] as const;
 
-function describeAgentaTool(tool: ToolEntry, label: string, assignments: Map<string, string>) {
+function describeAgentaTool(tool: ToolEntry, label: string, assignments: Map<string, string>, receipt: string) {
   const args = agentaArguments(tool.input);
-  const receipt = tool.status === "completed" ? tool.output.trim() : "";
   const id = args.assignment_id ?? args.todo_id;
   const target = typeof id === "string" ? assignments.get(id.trim()) ?? "" : "";
   const action: AgentaAction = { label };
@@ -897,7 +926,7 @@ function describeAgentaTool(tool: ToolEntry, label: string, assignments: Map<str
     }
     case "agenta/request_approval":
     case "agenta/create_todo":
-      if (tool.name === "agenta/request_approval" && asRecord(args.action).kind === "todoComplete") action.label = "提交验收";
+      if (tool.name === "agenta/request_approval" && agentaArguments(args.action).kind === "todoComplete") action.label = "提交验收";
       tool.title = subjectPart(args.title);
       break;
     case "agenta/report_progress":
@@ -1182,8 +1211,9 @@ function parseQuestionAnswer(
         const cwd = data.cwd ?? item.cwd ?? input.Cwd ?? input.WorkingDirectory ?? input.working_dir ?? input.workingDir ?? input.cwd;
         const exitCode = data.exitCode ?? item.exitCode ?? raw.exitCode ?? raw.exit_code;
         const durationMs = data.durationMs ?? item.durationMs ?? raw.durationMs ?? raw.duration_ms;
-        const name = (!event.tool || event.tool === "tool") && typeof command === "string" && command.trim()
-          ? "bash" : event.tool ?? "tool";
+        const hasCommand = typeof command === "string" && !!command.trim();
+        const acp = hasCommand ? undefined : acpAgentaCall(event, data);
+        const name = (!event.tool || event.tool === "tool") && hasCommand ? "bash" : acp?.name ?? event.tool ?? "tool";
         const query = inline && name === "web_search" && typeof data.query === "string" ? data.query.trim() : "";
         const title = query || (typeof command === "string" ? command : event.title ?? "");
         let key = itemId ? `id:${itemId}` : JSON.stringify([name, title]);
@@ -1197,7 +1227,7 @@ function parseQuestionAnswer(
         if (event.kind === "tool_output_delta") {
           const tool = activeTools.get(key) ?? (!itemId && activeTools.size === 1 ? activeTools.values().next().value : undefined);
           if (tool) {
-            if (typeof command === "string" && command.trim()) { tool.command = command; tool.title = command; }
+            if (hasCommand && !tool.agenta) { tool.command = command; tool.title = command; }
             if (typeof cwd === "string") tool.cwd = cwd;
             if (event.text != null) tool.output = data.outputSnapshot ? event.text : tool.output + event.text;
           }
@@ -1210,12 +1240,12 @@ function parseQuestionAnswer(
 
         const existing = activeTools.get(key) ?? (inline && itemId ? toolsById.get(itemId) : undefined);
         const tool: ToolEntry = existing ?? { kind: "tool", name, title, output: "", status: "running", ...source };
-        if (tool.name === "tool" && name !== "tool") tool.name = name;
+        if (tool.name === "tool" || (tool.name === "bash" && !tool.command && agentaToolLabels.has(name))) tool.name = name;
         const agentaLabel = agentaToolLabels.get(tool.name);
-        if (typeof command === "string" && command.trim()) { tool.command = command; tool.title = command; }
+        if (hasCommand && !agentaLabel) { tool.command = command; tool.title = command; }
         if (typeof cwd === "string") tool.cwd = cwd;
         if (typeof exitCode === "number" && Number.isInteger(exitCode)) tool.exitCode = exitCode;
-        const toolInput = data.arguments ?? item.arguments ?? data.rawInput;
+        const toolInput = data.arguments ?? item.arguments ?? (acp ? acp.args : data.rawInput);
         if (toolInput != null && (typeof toolInput !== "object" || Object.keys(toolInput).length ||
             (agentaLabel && tool.input == null))) tool.input = toolInput;
         if (isReadTool(tool.name)) {
@@ -1231,18 +1261,19 @@ function parseQuestionAnswer(
             pendingOutput.delete(itemId);
           }
         }
-        if (!tool.title || query) tool.title = title;
+        if (!agentaLabel && (!tool.title || query)) tool.title = title;
         // Codex can repeat the tool name in text even when the reply is in result.content.
         const text = event.text?.trim();
-        const echo = agentaLabel && (text === tool.name || text === tool.name.slice("agenta/".length));
-        if (event.text && text && !echo) tool.output = event.text;
+        const echo = agentaLabel && (text === tool.name || text === tool.name.slice("agenta/".length) || text === event.title);
+        let output = event.text && text && !echo ? event.text : "";
+        const reported = reportedToolResults.has(tool);
         if (event.kind === "tool_started") {
           activeTools.set(key, tool);
           if (!itemId && event.title) legacyToolTitles.set(tool, event.title);
         } else {
-          const reported = reportedToolResults.has(tool);
           const result = data.result ?? item.result ?? data.rawOutput;
-          tool.status = toolResult(event, tool.exitCode, result, reported ? tool.status : undefined);
+          const mcpError = isMcpError(result) || Boolean(agentaLabel && (raw.error || isMcpError(raw.result)));
+          tool.status = toolResult(event, tool.exitCode, mcpError, reported ? tool.status : undefined);
           if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0) {
             tool.durationMs = durationMs;
           } else if (existing && !reported) {
@@ -1251,16 +1282,19 @@ function parseQuestionAnswer(
           }
           reportedToolResults.add(tool);
           activeTools.delete(key);
-          const receipt = agentaLabel ? agentaReceipt(result ?? data.content) : "";
-          if (receipt.trim()) tool.output = receipt;
-          else if (!text || echo) {
-            const output = [raw.combinedOutput, raw.combined_output, raw.output, raw.text, raw.error]
-              .find((part): part is string => typeof part === "string" && Boolean(part.trim()));
-            if (output) tool.output = output;
-            else if (!agentaLabel && !tool.output.trim() && inline) tool.output = toolOutputText(result ?? data.content);
+          if (agentaLabel) output = agentaReceipt(result, asRecord(raw.result).content, data.content) || output;
+          if (!output) {
+            output = [raw.combinedOutput, raw.combined_output, raw.output, raw.text, raw.error]
+              .find((part): part is string => typeof part === "string" && Boolean(part.trim())) ?? "";
+            if (!output && !agentaLabel && !tool.output.trim() && inline) output = toolOutputText(result ?? data.content);
           }
         }
-        if (agentaLabel) describeAgentaTool(tool, agentaLabel, assignments);
+        if (output) tool.output = output;
+        // Keep streamed text for inspection, but only a final receipt can confirm an action.
+        if (agentaLabel && (!reported || output || tool.status !== "completed")) {
+          const receipt = event.status === "completed" && tool.status === "completed" ? output.trim() : "";
+          describeAgentaTool(tool, agentaLabel, assignments, receipt);
+        }
         break;
       }
       case "file_change": {

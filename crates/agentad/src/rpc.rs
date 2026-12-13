@@ -3091,24 +3091,21 @@ async fn build_session_context_notes(
             }
         }
         if is_lead {
-            let agents = state.store.list_agents().await.map_err(internal)?;
-            let members: Vec<String> = memberships
-                .iter()
-                .filter(|m| m.group_id == group.id && m.agent_id != agent.id)
-                .filter_map(|m| {
-                    let member_agent = agents.iter().find(|a| a.id == m.agent_id)?;
-                    let duty = m.duty.trim();
-                    Some(if duty.is_empty() {
-                        format!("- {}", member_agent.name)
-                    } else {
-                        format!("- {}（{}）", member_agent.name, duty)
-                    })
-                })
-                .collect();
+            let members =
+                crate::agent_tools::list_group_member_details(state, group, &memberships).await?;
             if !members.is_empty() {
-                group_lines
-                    .push("可委派的小组成员（使用 delegate 时可填写名字或 ID）：".to_string());
-                group_lines.extend(members);
+                group_lines.push(
+                    "可委派的小组成员及默认配置。调用 delegate 时优先将 agentId 填入 agent，同名时必须用 ID。".into(),
+                );
+                for member in members {
+                    group_lines.push(format!(
+                        "- {} · agentId={} · runtime={} · model={}",
+                        crate::agent_tools::group_member_label(&member),
+                        member.agent_id,
+                        member.runtime.as_str(),
+                        member.model
+                    ));
+                }
             }
         }
         notes.push(group_lines.join("\n"));

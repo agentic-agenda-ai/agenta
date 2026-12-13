@@ -65,6 +65,193 @@ const header = "- [未采纳] 核验回归用例 · Agenta 质量 · assignment_
 const receipt = "已为 Agenta 质量 创建分工。用 check_delegations 查看进展，核实结果后用 accept_delegation 采纳。\n" +
   header + "\n  会话：running";
 
+const acpCall = (name, args, itemId = name) => ({
+  kind: "tool_started", tool: "bash", title: "MCP Tool " + name, status: "running",
+  data: {
+    itemId, kind: "execute", command: null, cwd: null, locations: null,
+    rawInput: { Arguments: args, ServerName: "agenta", ToolName: name },
+  },
+});
+const acpText = (text) => ({ type: "content", content: { type: "text", text } });
+const acpDone = (call, text) => ({
+  ...call, kind: "tool_completed", status: "completed", text,
+  data: { ...call.data, exitCode: null, rawOutput: text, content: [acpText(text)] },
+});
+const dshDone = (name, args, text, normalized = false) => ({
+  kind: "tool_completed", tool: normalized ? "agenta/" + name : "tool", title: "mcp__agenta__" + name,
+  status: "completed", text, data: { itemId: "call_" + name, kind: "other", rawInput: args, rawOutput: null },
+});
+
+test("Antigravity MCP history and normalized events use the same Agenta arguments and headings", () => {
+  const args = { agent: "Agenta 质量", title: "核验回归用例", prompt: "成员私有指令", workspace_id: "private-id" };
+  for (const normalized of [false, true]) {
+    const context = acpCall("get_todo_context", {}, "call_1");
+    const begin = acpCall("delegate", args, "call_2");
+    if (normalized) {
+      context.tool = "agenta/get_todo_context";
+      begin.tool = "agenta/delegate";
+    }
+    const body = JSON.stringify({ todo: { title: "私有上下文" } });
+    const [read] = buildTimeline([context, acpDone(context, body)], "inline");
+    assert.equal(read.name, "agenta/get_todo_context");
+    assert.equal(read.agenta.label, "读取 Todo 上下文");
+    assert.deepEqual(read.input, {});
+    assert.equal(read.title, "");
+    assert.equal(read.output, body);
+    assert.doesNotMatch(transcript([context, acpDone(context, body)], "waiting_input"), /私有上下文|MCP Tool/);
+
+    const live = transcript([{ kind: "turn_started" }, begin], "running");
+    assert.match(live, /委派[\s\S]*Agenta 质量 · 核验回归用例[\s\S]*运行中/);
+    assert.doesNotMatch(live, /命令|MCP Tool|private-id|成员私有指令|已创建分工/);
+    const end = acpDone(begin, receipt);
+    for (const view of ["inline", "conversation", "execution"]) {
+      const [tool, ...extra] = buildTimeline([begin, end], view);
+      assert.equal(extra.length, 0);
+      assert.equal(tool.name, "agenta/delegate");
+      assert.deepEqual(tool.input, args);
+      assert.equal(tool.output, receipt);
+      assert.equal(tool.agenta.outcome, "created");
+    }
+    const html = transcript([
+      { kind: "turn_started" }, begin, end,
+      { kind: "assistant_message", text: "小结" }, { kind: "turn_completed", status: "completed" },
+    ], "waiting_input");
+    assert.match(html, /委派 · Agenta 质量 · 核验回归用例 · 已创建分工/);
+    assert.doesNotMatch(html, /命令|工具调用|MCP Tool|delegate|assignment_id|private-id|成员私有指令/);
+  }
+});
+
+test("DSH titles identify known Agenta calls with direct arguments and text-only results", () => {
+  const search = { limit: 10, query: "私有检索词", scope: "todo" };
+  for (const normalized of [false, true]) {
+    const result = dshDone("recall", search, "私有记忆", normalized);
+    const begin = { ...result, kind: "tool_started", status: "running", text: null };
+    const live = transcript([{ kind: "turn_started" }, begin], "running");
+    assert.match(live, /检索记忆[\s\S]*运行中/);
+    assert.doesNotMatch(live, /mcp__|私有检索词/);
+    const events = [
+      begin, result,
+      dshDone("get_todo_context", {}, "私有上下文", normalized),
+      dshDone("check_delegations", {}, header, normalized),
+      dshDone("steer_delegation", { assignment_id: assignment, message: "私有指令" },
+        "给 Agenta 质量 的补充说明已排队，尚未发送。", normalized),
+    ];
+    const [recall, context, check, steer] = buildTimeline(events, "inline");
+    assert.equal(recall.name, "agenta/recall");
+    assert.deepEqual(recall.input, search);
+    assert.equal(recall.output, "私有记忆");
+    assert.deepEqual(context.input, {});
+    assert.equal(context.output, "私有上下文");
+    assert.equal(check.title, "Agenta 质量 · 核验回归用例");
+    assert.equal(steer.agenta.outcome, "queued");
+    const html = transcript(events, "waiting_input");
+    assert.match(html, /检索记忆[\s\S]*读取 Todo 上下文[\s\S]*检查分工[\s\S]*指导成员[\s\S]*已排队/);
+    assert.doesNotMatch(html, /mcp__|私有|assignment_id|b0000000|已送达|已完成/);
+  }
+});
+
+test("late ACP metadata updates only its own row and keeps a parallel shell command intact", () => {
+  const call = acpCall("report_progress", { percent: 42, summary: "私有进展" });
+  const initial = { ...call, data: { ...call.data, rawInput: null } };
+  const shell = { kind: "tool_started", tool: "bash", data: { itemId: "shell", command: "pwd" } };
+  const [report, command] = buildTimeline([
+    initial, shell, acpDone(call, "已记录本会话的进展（42%）。"),
+  ], "inline");
+  assert.equal(report.name, "agenta/report_progress");
+  assert.equal(report.title, "42%");
+  assert.equal(report.agenta.label, "汇报进度");
+  assert.equal(command.name, "bash");
+  assert.equal(command.title, "pwd");
+  assert.equal(command.status, "running");
+});
+
+test("ACP metadata variants recover arguments and structured receipts on the matching call", () => {
+  const message = JSON.stringify({ assignment_id: assignment, message: "私有指令" });
+  const guidance = {
+    kind: "tool_started", tool: "tool", status: "running", title: "MCP Tool steer_delegation",
+    data: { itemId: "guide", rawInput: { serverName: "agenta", toolName: "steer_delegation", arguments: message } },
+  };
+  const check = {
+    kind: "tool_completed", tool: "tool", status: "completed", text: "",
+    data: {
+      itemId: "check", rawInput: { server_name: "agenta", tool_name: "check_delegations", arguments: {} },
+      rawOutput: { _meta: { private: "internal" } }, content: [acpText(header), acpText("  会话：failed")],
+    },
+  };
+  const [list, pending] = buildTimeline([check, guidance], "inline");
+  assert.equal(list.output, header + "\n  会话：failed");
+  assert.equal(pending.title, "Agenta 质量 · 核验回归用例");
+  assert.equal(pending.input, message);
+
+  const queued = "给 Agenta 质量 的补充说明已排队，尚未发送。";
+  const [guide] = buildTimeline([guidance, {
+    kind: "tool_completed", tool: "tool", status: "completed",
+    data: { itemId: "guide", rawOutput: { content: [{ type: "text", text: queued }], _meta: { private: "internal" } } },
+  }], "inline");
+  assert.equal(guide.output, queued);
+  assert.equal(guide.agenta.outcome, "queued");
+  assert.equal(guide.input, message);
+});
+
+test("only a final, successful ACP receipt can confirm a delegation action", () => {
+  const start = acpCall("accept_delegation", { assignment_id: assignment, note: "私有说明" });
+  const accepted = "已采纳分工「私有引文」。";
+  const end = acpDone(start, accepted);
+  const partial = { kind: "tool_output_delta", data: { itemId: start.data.itemId, outputSnapshot: true }, text: accepted };
+  for (const event of [
+    { ...end, status: "failed" },
+    { ...end, data: { ...end.data, rawOutput: { is_error: true } } },
+    { ...end, data: { ...end.data, rawOutput: { result: { isError: true, content: [{ type: "text", text: accepted }] } } } },
+    { ...end, data: { ...end.data, rawOutput: { error: accepted } } },
+  ]) {
+    const [tool] = buildTimeline([start, partial, event], "inline");
+    assert.equal(tool.status, "failed");
+    assert.equal(tool.agenta.outcome, undefined);
+    assert.equal(tool.title, "");
+  }
+  for (const event of [
+    acpDone(start, ""),
+    acpDone(start, "结果未知"),
+    { ...end, status: "unknown" },
+    { ...end, text: "", data: { itemId: start.data.itemId, rawOutput: { result: accepted, _meta: { note: accepted } } } },
+  ]) {
+    const [tool] = buildTimeline([start, partial, event], "inline");
+    assert.equal(tool.agenta.outcome, undefined);
+    assert.equal(tool.title, "");
+    const html = transcript([start, partial, event], "waiting_input");
+    assert.match(html, /采纳结果/);
+    assert.doesNotMatch(html, /已采纳|已验收|已完成|私有|b0000000/);
+  }
+  const [confirmed] = buildTimeline([start, partial, end, acpDone(start, "")], "inline");
+  assert.equal(confirmed.agenta.outcome, "accepted");
+  assert.equal(confirmed.output, accepted);
+});
+
+test("only explicit Agenta metadata can reclassify generic ACP calls", () => {
+  const call = acpCall("delegate", { agent: "甲", title: "一" });
+  const dsh = dshDone("delegate", { agent: "甲", title: "一" }, receipt);
+  for (const event of [
+    { ...call, data: { ...call.data, rawInput: { ...call.data.rawInput, ServerName: "other" } } },
+    { ...call, data: { ...call.data, rawInput: { ToolName: "delegate", Arguments: {} } } },
+    { ...call, tool: "other/delegate" },
+    { ...call, tool: "tool", data: { ...call.data, kind: "read" } },
+    { ...call, tool: "tool", title: "Run delegate", data: { rawInput: { agent: "甲", title: "一" } } },
+    { ...call, data: { ...call.data, command: "echo delegate" } },
+    acpCall("delegate_extra", {}),
+    { ...dsh, tool: "other/delegate" },
+    { ...dsh, title: "mcp__other__delegate" },
+    { ...dsh, title: "Run mcp__agenta__delegate" },
+    { ...dsh, title: "mcp__agenta__delegate extra" },
+    { ...dsh, title: "mcp__agenta__unknown" },
+    { ...dsh, data: { rawInput: { ServerName: "other", ToolName: "delegate" } } },
+    { ...dsh, data: { rawInput: { server_name: "other" } } },
+  ]) {
+    const [tool] = buildTimeline([event], "inline");
+    assert.equal(tool.name, event.tool);
+    assert.equal(tool.agenta, undefined);
+  }
+});
+
 test("Agenta delegation keeps the actual arguments and receipt behind a short live and replay heading", () => {
   const args = { agent: "Agenta 质量", title: "核验回归用例", prompt: "仅供成员阅读".repeat(300), workspace_id: "private-id" };
   const begin = start("delegate", args);

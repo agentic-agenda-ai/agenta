@@ -95,6 +95,7 @@ export type { DeleteTodoParams } from "./DeleteTodoParams";
 export type { Effort } from "./Effort";
 export type { Group } from "./Group";
 export type { GroupMemberInput } from "./GroupMemberInput";
+export type { GroupMemberDetail } from "./GroupMemberDetail";
 export type { GroupPermissions } from "./GroupPermissions";
 export type { InboxActionParams } from "./InboxActionParams";
 export type { InboxItem } from "./InboxItem";

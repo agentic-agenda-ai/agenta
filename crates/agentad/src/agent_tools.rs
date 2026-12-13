@@ -13,14 +13,15 @@ use agenta_protocol::{
     AcceptDelegationParams, Agent, ApprovalAction, AskUserParams, CancelFollowupParams,
     CheckDelegationsParams, CreateTodoFromSessionParams, CreateTodoParams, DelegateParams,
     Delegation, DeleteMemoryParams, DeliveryDestination, GetTodoContextParams, Group,
-    LinkPullRequestParams, ListMemoriesParams, Memory, MemoryScope, PendingAction,
-    PendingActionStatus, PullRequestLink, PullRequestReview, PullRequestState, RecallParams,
-    RememberParams, ReportProgressParams, RequestApprovalParams, ResolveActionParams, Routine, RpcError,
-    ScheduleFollowupParams, ServerEvent, Session, SourceKind, SourceRef, SteerDelegationParams,
-    Todo, TodoContext, TodoStatus, UpdateTodoParams,
+    GroupMemberDetail, LinkPullRequestParams, ListMemoriesParams, Membership, Memory, MemoryScope,
+    PendingAction, PendingActionStatus, PullRequestLink, PullRequestReview, PullRequestState,
+    RecallParams, RememberParams, ReportProgressParams, RequestApprovalParams, ResolveActionParams,
+    Routine, RpcError, ScheduleFollowupParams, ServerEvent, Session, SourceKind, SourceRef,
+    SteerDelegationParams, Todo, TodoContext, TodoStatus, UpdateTodoParams,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
+use std::collections::HashSet;
 use tokio::sync::broadcast::error::RecvError;
 
 pub(crate) struct SessionScope {
@@ -53,10 +54,7 @@ pub(crate) async fn report_progress(
     state: &AppState,
     params: ReportProgressParams,
 ) -> Result<Todo, RpcError> {
-    let scope = load_scope(state, &params.session_id).await?;
-    if scope.session.assignment.is_some() {
-        validate_handoff(state, &scope).await?;
-    }
+    handoff_scope(state, &params.session_id).await?;
     let (todo, changed) = service::report_progress(&state.store, params, Utc::now())
         .await
         .map_err(invalid_params)?;
@@ -68,7 +66,7 @@ pub(crate) async fn report_progress(
 
 async fn handoff_scope(state: &AppState, session_id: &str) -> Result<SessionScope, RpcError> {
     let scope = load_scope(state, session_id).await?;
-    validate_handoff(state, &scope).await?;
+    validate_handoff(state, &scope, false).await?;
     Ok(scope)
 }
 
@@ -82,7 +80,7 @@ pub(crate) async fn validate_member_session(
     Ok(())
 }
 
-async fn validate_handoff(state: &AppState, scope: &SessionScope) -> Result<(), RpcError> {
+async fn validate_handoff(state: &AppState, scope: &SessionScope, reply: bool) -> Result<(), RpcError> {
     let todo = require_todo(scope)?;
     let session = &scope.session;
     if matches!(
@@ -91,13 +89,45 @@ async fn validate_handoff(state: &AppState, scope: &SessionScope) -> Result<(), 
     ) {
         return Err(conflict("当前会话的任务授权已变更"));
     }
-    if let Some(reason) = service::session_scope_block(&state.store, session, todo)
-        .await
-        .map_err(internal)?
-    {
+    let block = if reply {
+        service::reply_scope_block(&state.store, session, todo).await
+    } else {
+        service::session_scope_block(&state.store, session, todo).await
+    };
+    if let Some(reason) = block.map_err(internal)? {
         return Err(conflict(reason));
     }
     Ok(())
+}
+
+pub(crate) async fn list_group_member_details(
+    state: &AppState,
+    group: &Group,
+    memberships: &[Membership],
+) -> Result<Vec<GroupMemberDetail>, RpcError> {
+    let agents = state.store.list_agents().await.map_err(internal)?;
+    Ok(memberships
+        .iter()
+        .filter(|m| m.group_id == group.id && m.agent_id != group.lead_agent_id)
+        .filter_map(|m| {
+            let agent = agents.iter().find(|a| a.id == m.agent_id)?;
+            Some(GroupMemberDetail {
+                agent_id: agent.id.clone(),
+                name: agent.name.clone(),
+                duty: m.duty.trim().to_owned(),
+                runtime: agent.runtime,
+                model: agent.model.clone(),
+            })
+        })
+        .collect())
+}
+
+pub(crate) fn group_member_label(member: &GroupMemberDetail) -> String {
+    if member.duty.is_empty() {
+        member.name.clone()
+    } else {
+        format!("{}（{}）", member.name, member.duty)
+    }
 }
 
 pub(crate) async fn get_todo_context(
@@ -106,54 +136,36 @@ pub(crate) async fn get_todo_context(
 ) -> Result<TodoContext, RpcError> {
     let scope = handoff_scope(state, &params.session_id).await?;
     let todo = require_todo(&scope)?;
-    let (group_name, group_rules, member_duty, group_members) =
-        if let Some(group_id) = scope.session.group_id.as_deref() {
-            if let Some(group) = state.store.get_group(group_id).await.map_err(internal)? {
-                let memberships = state.store.list_memberships().await.map_err(internal)?;
-                let my_duty = memberships
-                    .iter()
-                    .find(|m| m.group_id == group.id && m.agent_id == scope.session.agent_id)
-                    .map(|m| m.duty.trim().to_string())
-                    .filter(|d| !d.is_empty());
-                let members = if group.lead_agent_id == scope.session.agent_id {
-                    let agents = state.store.list_agents().await.map_err(internal)?;
-                    let list: Vec<String> = memberships
-                        .iter()
-                        .filter(|m| {
-                            m.group_id == group.id && m.agent_id != scope.session.agent_id
-                        })
-                        .filter_map(|m| {
-                            let agent = agents.iter().find(|a| a.id == m.agent_id)?;
-                            let duty = m.duty.trim();
-                            Some(if duty.is_empty() {
-                                agent.name.clone()
-                            } else {
-                                format!("{}（{}）", agent.name, duty)
-                            })
-                        })
-                        .collect();
-                    (!list.is_empty()).then_some(list)
-                } else {
-                    None
-                };
-                let rules: Vec<String> = group
-                    .rules
-                    .iter()
-                    .map(|r| r.trim().to_string())
-                    .filter(|r| !r.is_empty())
-                    .collect();
-                (
-                    Some(group.name),
-                    (!rules.is_empty()).then_some(rules),
-                    my_duty,
-                    members,
-                )
-            } else {
-                (None, None, None, None)
-            }
-        } else {
-            (None, None, None, None)
-        };
+    let mut group_member_details = None;
+    let group = match scope.session.group_id.as_deref() {
+        Some(id) => state.store.get_group(id).await.map_err(internal)?,
+        None => None,
+    };
+    let (group_name, group_rules, member_duty) = if let Some(group) = group {
+        let memberships = state.store.list_memberships().await.map_err(internal)?;
+        let my_duty = memberships
+            .iter()
+            .find(|m| m.group_id == group.id && m.agent_id == scope.session.agent_id)
+            .map(|m| m.duty.trim().to_string())
+            .filter(|d| !d.is_empty());
+        if scope.session.assignment.is_none() && group.lead_agent_id == scope.session.agent_id {
+            let members = list_group_member_details(state, &group, &memberships).await?;
+            group_member_details = (!members.is_empty()).then_some(members);
+        }
+        let rules: Vec<String> = group
+            .rules
+            .iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        (
+            Some(group.name),
+            (!rules.is_empty()).then_some(rules),
+            my_duty,
+        )
+    } else {
+        (None, None, None)
+    };
     Ok(TodoContext {
         session_id: scope.session.id.clone(),
         todo_id: todo.id.clone(),
@@ -164,13 +176,22 @@ pub(crate) async fn get_todo_context(
         needs_me_reason: todo.needs_me_reason.clone(),
         due_at: todo.due_at,
         progress: todo.progress,
+        progress_report: todo.progress_report.clone(),
+        assignment_progress: scope
+            .session
+            .assignment
+            .as_ref()
+            .and_then(|work| work.progress.clone()),
         updated_at: todo.updated_at,
         agent_id: scope.session.agent_id.clone(),
         group_id: scope.session.group_id.clone(),
         group_name,
         group_rules,
         member_duty,
-        group_members,
+        group_members: group_member_details
+            .as_ref()
+            .map(|members| members.iter().map(group_member_label).collect()),
+        group_member_details,
         workspace_id: scope.session.workspace_id.clone(),
         cwd: scope.session.worktree_path.clone(),
     })
@@ -573,9 +594,9 @@ pub(crate) async fn request_approval(
     params: RequestApprovalParams,
 ) -> Result<PendingAction, RpcError> {
     let scope = load_scope(state, &params.session_id).await?;
+    validate_handoff(state, &scope, matches!(params.action, ApprovalAction::LarkReply { .. })).await?;
     let todo = require_todo(&scope)?;
     if scope.session.assignment.is_some() {
-        validate_handoff(state, &scope).await?;
         match params.action {
             ApprovalAction::TodoComplete => {
                 return Err(conflict("请直接回复分工结论，由组长统一申请验收 Todo"))
@@ -968,38 +989,44 @@ async fn require_lead(state: &AppState, scope: &SessionScope) -> Result<Group, R
     Ok(group)
 }
 
-/// Resolve a member by name or id inside the lead's own group.
-async fn resolve_member(
-    state: &AppState,
-    group: &Group,
-    wanted: &str,
-    lead_id: &str,
-) -> Result<Agent, RpcError> {
+/// An exact group member ID takes precedence even if another member uses it as a name.
+async fn resolve_member(state: &AppState, group: &Group, wanted: &str) -> Result<Agent, RpcError> {
     let wanted = wanted.trim();
     if wanted.is_empty() {
         return Err(invalid_params("请说明要委派给谁"));
     }
-    let memberships = state.store.list_memberships().await.map_err(internal)?;
-    for membership in memberships
+    let member_ids: HashSet<_> = state
+        .store
+        .list_memberships()
+        .await
+        .map_err(internal)?
         .into_iter()
-        .filter(|membership| membership.group_id == group.id)
-    {
-        let Some(agent) = state
+        .filter(|m| m.group_id == group.id)
+        .map(|m| m.agent_id)
+        .collect();
+    let member = if member_ids.contains(wanted) {
+        state.store.get_agent(wanted).await.map_err(internal)?
+    } else {
+        let mut matches = state
             .store
-            .get_agent(&membership.agent_id)
+            .list_agents()
             .await
             .map_err(internal)?
-        else {
-            continue;
-        };
-        if agent.id == wanted || agent.name.eq_ignore_ascii_case(wanted) {
-            if agent.id == lead_id {
-                return Err(invalid_params("不能把任务委派给组长自己"));
-            }
-            return Ok(agent);
+            .into_iter()
+            .filter(|a| member_ids.contains(&a.id) && a.name.trim().eq_ignore_ascii_case(wanted));
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(invalid_params(format!(
+                "小组里有多位同名成员「{wanted}」，请将 get_todo_context 返回的 groupMemberDetails 中的 agentId 填入 delegate 的 agent 参数"
+            )));
         }
+        first
     }
-    Err(invalid_params(format!("小组里没有叫「{wanted}」的成员")))
+    .ok_or_else(|| invalid_params(format!("小组里没有叫「{wanted}」的成员")))?;
+    if member.id == group.lead_agent_id {
+        return Err(invalid_params("不能把任务委派给组长自己"));
+    }
+    Ok(member)
 }
 
 fn clamp_chars(value: &str, limit: usize) -> String {
@@ -1079,7 +1106,7 @@ pub(crate) async fn delegate(
             "这个 Todo 已经委派了 {MAX_OPEN_ASSIGNMENTS} 份分工，请先采纳或归档已结束的分工"
         )));
     }
-    let member = resolve_member(state, &group, &params.agent, &scope.session.agent_id).await?;
+    let member = resolve_member(state, &group, &params.agent).await?;
     let title = clamp_chars(&params.title, 200);
     if title.is_empty() {
         return Err(invalid_params("请给委派的任务一个标题"));
@@ -1137,8 +1164,11 @@ pub(crate) async fn delegate(
         agent_name: member.name,
         session_id: Some(session.id),
         session_status: Some(session.status),
+        session_runtime: Some(session.runtime),
+        session_model: Some(session.model).filter(|model| !model.trim().is_empty()),
         steer_status: None,
         last_message: None,
+        next_message_offset: None,
         pending_approval: None,
         branch: session.branch,
         worktree_path: session.worktree_path,
@@ -1153,6 +1183,9 @@ pub(crate) async fn check_delegations(
     let scope = load_scope(state, &params.session_id).await?;
     let parent = require_todo(&scope)?;
     require_lead(state, &scope).await?;
+    if params.message_offset.is_some() && params.assignment_id.is_none() {
+        return Err(invalid_params("读取后续内容时请指定分工 ID"));
+    }
     let mut summaries = agenta_core::delegation::summaries(&state.store, &parent.id)
         .await
         .map_err(internal)?;
@@ -1177,6 +1210,13 @@ pub(crate) async fn check_delegations(
                     .await
                     .map_err(internal)?,
             );
+        }
+    }
+    // Only page an already authorized result. Never read an arbitrary supplied session ID.
+    if params.assignment_id.is_some() {
+        for summary in &mut summaries {
+            agenta_core::delegation::expand_reply(&state.store, summary, params.message_offset.unwrap_or_default())
+                .await.map_err(internal)?;
         }
     }
     Ok(summaries)
@@ -1319,6 +1359,14 @@ async fn ensure_delegation_settled(
                 || runtime.interruptible_turn(session_id).await.is_some()))
     {
         return Err(conflict("成员当前回合还未结束，请等完成后再验收"));
+    }
+    // A previous reply can still be visible after a new turn clears its outcome.
+    // Legacy child Todos may predate turn outcomes entirely.
+    if adopting
+        && session.assignment.is_some()
+        && session.last_turn_outcome != Some(SessionTurnOutcome::Completed)
+    {
+        return Err(conflict("成员最近一轮尚未确认成功完成，请先核对分工再采纳"));
     }
 
     // Legacy child acceptance expires other obsolete actions. A shared

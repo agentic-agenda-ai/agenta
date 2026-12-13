@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 /// How much of the member's last message the lead sees. Enough to judge a
 /// conclusion, small enough that a status check stays cheap.
 const LAST_MESSAGE_CHARS: usize = 1200;
+const REPLY_PAGE_CHARS: usize = 8000;
 
 // A new user message (including a delivered follow-up) supersedes the old receipt.
 async fn lead_message(conn: &mut sqlx::SqliteConnection, lead: &str) -> Result<i64> {
@@ -167,9 +168,9 @@ async fn describe(
     agent_name: String,
     pending: &[PendingAction],
 ) -> Result<Delegation> {
-    let last_message = match session {
-        Some(session) => last_assistant_message(store, &session.id).await?,
-        None => None,
+    let (last_message, next_message_offset) = match session {
+        Some(session) => reply_page(store, &session.id, 0, LAST_MESSAGE_CHARS).await?,
+        None => (None, None),
     };
     let pending_approval = session.filter(|_| todo.status.is_open()).and_then(|s| {
         s.pending_approval
@@ -187,8 +188,13 @@ async fn describe(
         agent_name,
         session_id: session.map(|s| s.id.clone()),
         session_status: session.map(|s| s.status),
+        session_runtime: session.map(|s| s.runtime),
+        session_model: session
+            .map(|s| s.model.clone())
+            .filter(|model| !model.trim().is_empty()),
         steer_status: None,
         last_message,
+        next_message_offset,
         pending_approval,
         branch: session.and_then(|s| s.branch.clone()),
         worktree_path: session.and_then(|s| s.worktree_path.clone()),
@@ -196,7 +202,22 @@ async fn describe(
     })
 }
 
-async fn last_assistant_message(store: &Store, session_id: &str) -> Result<Option<String>> {
+pub async fn expand_reply(store: &Store, item: &mut Delegation, offset: u32) -> Result<()> {
+    if let Some(id) = &item.session_id {
+        if item.next_message_offset.is_some() || offset > 0 {
+            (item.last_message, item.next_message_offset) =
+                reply_page(store, id, offset, REPLY_PAGE_CHARS).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn reply_page(
+    store: &Store,
+    session_id: &str,
+    offset: u32,
+    limit: usize,
+) -> Result<(Option<String>, Option<u32>)> {
     // Steer and accept hold the daemon's session lock. Avoid loading every
     // token from the transcript, and don't report a conclusion that was undone.
     let text: Option<String> = sqlx::query_scalar(
@@ -212,14 +233,13 @@ async fn last_assistant_message(store: &Store, session_id: &str) -> Result<Optio
     .bind(session_id)
     .fetch_optional(store.pool())
     .await?;
-    Ok(text.as_deref().map(str::trim).map(clamp))
-}
-
-fn clamp(text: &str) -> String {
-    match text.char_indices().nth(LAST_MESSAGE_CHARS) {
-        Some((index, _)) => format!("{}…", text[..index].trim_end()),
-        None => text.to_string(),
-    }
+    let Some(text) = text else {
+        return Ok((None, None));
+    };
+    let mut chars = text.trim().chars().skip(offset as usize);
+    let page: String = chars.by_ref().take(limit).collect();
+    let next = chars.next().and_then(|_| offset.checked_add(limit as u32));
+    Ok((Some(page), next))
 }
 
 /// Adopt one contribution without closing the shared Todo, clearing other
@@ -371,6 +391,8 @@ mod tests {
         .unwrap();
         let member = agent(&store, "小查").await;
         let child = child(&store, &parent.id, "查命中率", &member.id).await;
+        let unstarted = summary(&store, child.clone()).await.unwrap();
+        assert!(unstarted.session_runtime.is_none() && unstarted.session_model.is_none());
         service::create_todo(
             &store,
             CreateTodoParams {
@@ -392,8 +414,8 @@ mod tests {
             worktree_path: Some("/tmp/agenta/worktrees/check-rate".into()),
             branch: Some("agenta/check-rate".into()),
             base_branch: None,
-            runtime: RuntimeKind::Fake,
-            model: "fake-smart".into(),
+            runtime: RuntimeKind::Dsh,
+            model: "session-model".into(),
             effort: Effort::Medium,
             reasoning_effort: None,
             codex_options: None,
@@ -438,6 +460,8 @@ mod tests {
         assert_eq!(summary.len(), 1);
         assert_eq!(summary[0].agent_name, "小查");
         assert_eq!(summary[0].session_id.as_deref(), Some(session.id.as_str()));
+        assert_eq!(summary[0].session_runtime, Some(RuntimeKind::Dsh));
+        assert_eq!(summary[0].session_model.as_deref(), Some("session-model"));
         assert_eq!(
             summary[0].last_message.as_deref(),
             Some("命中率 92%，前缀带了时间戳")
@@ -456,6 +480,23 @@ mod tests {
         let cleared_summaries = summaries(&store, &parent.id).await.unwrap();
         assert!(cleared_summaries[0].branch.is_none());
         assert!(cleared_summaries[0].worktree_path.is_none());
+
+        let reply = format!("{}TC-06 失败与交付", "测🌟".repeat(REPLY_PAGE_CHARS));
+        let mut event =
+            agenta_protocol::SessionEvent::new(&session.id, 0, SessionEventKind::AssistantMessage);
+        event.text = Some(reply.clone());
+        store.append_event(&mut event).await.unwrap();
+        let mut item = summaries(&store, &parent.id).await.unwrap().remove(0);
+        assert_eq!(item.next_message_offset, Some(1200));
+        let mut joined = item.last_message.clone().unwrap();
+        while let Some(offset) = item.next_message_offset {
+            expand_reply(&store, &mut item, offset).await.unwrap();
+            joined.push_str(item.last_message.as_deref().unwrap());
+        }
+        assert_eq!(joined, reply);
+        let mut targeted = summaries(&store, &parent.id).await.unwrap().remove(0);
+        expand_reply(&store, &mut targeted, 0).await.unwrap();
+        assert_eq!(targeted.next_message_offset, Some(REPLY_PAGE_CHARS as u32));
     }
 
     #[tokio::test]

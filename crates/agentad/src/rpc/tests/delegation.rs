@@ -61,6 +61,16 @@ async fn assign(state: &AppState, lead: &Session, agent: &str, title: &str) -> V
     .unwrap()
 }
 
+async fn context(state: &AppState, session_id: &str) -> Value {
+    dispatch(
+        state,
+        "session.getTodoContext",
+        Some(json!({"sessionId": session_id})),
+    )
+    .await
+    .unwrap()
+}
+
 async fn accept(state: &AppState, lead: &Session, target: &str) -> Result<Value, RpcError> {
     dispatch(
         state,
@@ -98,6 +108,168 @@ async fn fail_assignment(state: &AppState, id: &str) {
     crate::events::record_locked(state, &mut end, true)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn lead_context_and_hints_show_only_in_group_member_defaults() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let (todo, mut leader) = lead_session(&state, &group, &lead).await;
+    let (other, _) = team(&state, "Other", vec![]).await;
+    let outsider = member(&state, &other, "Outsider").await;
+    let mut coder = member(&state, &group, "Reviewer").await;
+    coder.runtime = RuntimeKind::Codex;
+    coder.model = "code-model".into();
+    coder.system_prompt = "private persona".into();
+    coder.codex_account_id = Some("private-account".into());
+    state.store.save_agent(&coder).await.unwrap();
+    let mut duty = state
+        .store
+        .list_memberships()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.agent_id == coder.id)
+        .unwrap();
+    duty.duty = "  Test  ".into();
+    state.store.save_membership(&duty).await.unwrap();
+    let mut analyst = member(&state, &group, "Reviewer").await;
+    analyst.runtime = RuntimeKind::Dsh;
+    analyst.model = "flash".into();
+    state.store.save_agent(&analyst).await.unwrap();
+
+    // Exercise the Antigravity lead's context without launching a live runtime.
+    let mut agent = state
+        .store
+        .get_agent(&leader.agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    agent.runtime = RuntimeKind::Antigravity;
+    leader.runtime = agent.runtime;
+    state.store.save_session(&leader).await.unwrap();
+    let current = context(&state, &leader.id).await;
+    let notes =
+        build_session_context_notes(&state, &leader, &agent, Some(&todo), false, true, true)
+            .await
+            .unwrap()
+            .unwrap();
+    let details = current["groupMemberDetails"].as_array().unwrap();
+    assert_eq!(details.len(), 2);
+    assert_eq!(current["groupMembers"].as_array().unwrap().len(), 2);
+    for (member, duty, label) in [
+        (&coder, "Test", "Reviewer（Test）"),
+        (&analyst, "", "Reviewer"),
+    ] {
+        let i = details
+            .iter()
+            .position(|d| d["agentId"] == member.id)
+            .unwrap();
+        assert_eq!(current["groupMembers"][i], label);
+        assert_eq!(
+            details[i],
+            json!({
+                "agentId": member.id, "name": member.name, "duty": duty,
+                "runtime": member.runtime, "model": member.model,
+            })
+        );
+        assert!(notes.contains(&format!(
+            "{label} · agentId={} · runtime={} · model={}",
+            member.id,
+            member.runtime.as_str(),
+            member.model
+        )));
+    }
+    for private in [outsider.id.as_str(), "private-account", "private persona"] {
+        assert!(!notes.contains(private) && !current.to_string().contains(private));
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn duplicate_member_names_require_an_exact_id_even_when_another_name_matches_it() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Reviewer").await;
+    member(&state, &group, "reviewer").await;
+    member(&state, &group, &worker.id).await;
+    let (todo, leader) = lead_session(&state, &group, &lead).await;
+    let error = dispatch(
+        &state,
+        "delegation.create",
+        Some(json!({
+            "sessionId": leader.id, "agent": " Reviewer ", "title": "Check", "prompt": "Verify",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, -32602);
+    assert!(error.message.contains("agentId"));
+    assert_eq!(
+        state.store.sessions_for_todo(&todo.id).await.unwrap().len(),
+        1
+    );
+
+    let assigned = assign(&state, &leader, &worker.id, "Check").await;
+    let id = assigned["sessionId"].as_str().unwrap();
+    let mut session = state.store.get_session(id).await.unwrap().unwrap();
+    assert_eq!(session.agent_id, worker.id);
+    assert_eq!(assigned["sessionRuntime"], "fake");
+    assert_eq!(assigned["sessionModel"], session.model);
+    state.runtime_manager.stop(id).await.unwrap();
+    session.runtime = RuntimeKind::Dsh;
+    session.model = "changed-session-model".into();
+    state.store.save_session(&session).await.unwrap();
+    let checked = dispatch(
+        &state,
+        "delegation.list",
+        Some(json!({"sessionId": leader.id, "assignmentId": id})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(checked[0]["sessionId"], id);
+    assert_eq!(checked[0]["sessionRuntime"], "dsh");
+    assert_eq!(checked[0]["sessionModel"], session.model);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn reassigned_main_session_cannot_report_progress_or_request_approval() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let next = member(&state, &group, "Next").await;
+    let (todo, leader) = lead_session(&state, &group, &lead).await;
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": todo.id, "assigneeAgentId": next.id})),
+    )
+    .await
+    .unwrap();
+    let before = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(before.assignee_agent_id.as_ref(), Some(&next.id));
+    let progress = dispatch(
+        &state,
+        "session.reportProgress",
+        Some(json!({"sessionId": leader.id, "percent": 95, "summary": "Stale"})),
+    )
+    .await;
+    assert_eq!(progress.unwrap_err().code, -32009);
+    assert_eq!(
+        submit_completion(&state, &leader).await.unwrap_err().code,
+        -32009
+    );
+    assert!(
+        agenta_core::actions::pending_for_todo(&state.store, &todo.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        json!(state.store.get_todo(&todo.id).await.unwrap().unwrap()),
+        json!(before)
+    );
+    cleanup(state).await;
 }
 
 #[tokio::test]
@@ -149,14 +321,35 @@ async fn agent_completion_requires_review_of_each_member_assignment() {
         json!(before)
     );
 
+    dispatch(
+        &state,
+        "session.reportProgress",
+        Some(json!({"sessionId": id, "percent": 90, "summary": "核实了时间戳"})),
+    )
+    .await
+    .unwrap();
     let accepted = accept(&state, &leader, id).await.unwrap();
-    let review = submit_completion(&state, &leader).await.unwrap();
+    let detail = "交付".repeat(2500) + "最终用例";
+    let review = dispatch(
+        &state,
+        "approval.request",
+        Some(json!({
+            "sessionId": leader.id, "title": "提交验收", "detail": detail,
+            "action": {"kind": "todoComplete"}
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(review["detail"], detail);
     assert_eq!(review["status"], "pending");
     assert_eq!(
         review["completionSnapshot"]["assignments"],
         json!([{
             "sessionId": id,
             "agentName": worker.name,
+            "runtime": session.runtime,
+            "model": session.model,
+            "progress": accepted["assignment"]["progress"],
             "title": "Check logs",
             "acceptedAt": accepted["assignment"]["acceptedAt"],
             "note": "确认是前缀里带了时间戳",
@@ -618,6 +811,9 @@ async fn same_member_assignments_keep_separate_progress_queues_and_acceptance() 
             .unwrap();
     }
     report(&leader.id, 25, "Planning").await.unwrap();
+    let earlier = context(&state, a).await;
+    assert!(earlier.get("assignmentProgress").is_none());
+    assert_eq!(earlier["progressReport"]["percent"], 25);
     let before = state.store.get_todo(&todo.id).await.unwrap().unwrap();
     assert_eq!(
         before.progress_report.as_ref().unwrap().session_id,
@@ -638,6 +834,9 @@ async fn same_member_assignments_keep_separate_progress_queues_and_acceptance() 
     assert_eq!(json!(shared.plan), json!(before.plan));
     assert_eq!(json!(shared.progress_report), json!(before.progress_report));
     assert_eq!(shared.progress, before.progress);
+    let main = context(&state, &leader.id).await;
+    assert_eq!(main["progressReport"], json!(shared.progress_report));
+    assert!(main.get("assignmentProgress").is_none());
 
     let all = dispatch(
         &state,
@@ -672,6 +871,13 @@ async fn same_member_assignments_keep_separate_progress_queues_and_acceptance() 
         assert_eq!(progress["summary"], summary);
         assert_eq!(progress["sessionId"], id);
         assert_eq!(progress["agentId"], worker.id);
+        let refreshed = context(&state, id).await;
+        assert_eq!(refreshed["progress"], 50);
+        assert_eq!(refreshed["progressReport"], main["progressReport"]);
+        assert_eq!(&refreshed["assignmentProgress"], progress);
+        for field in ["groupMembers", "groupMemberDetails", "assignment"] {
+            assert!(refreshed.get(field).is_none());
+        }
     }
     assert_eq!(
         steer(&state, &leader, &ordinary.id).await.unwrap_err().code,
@@ -721,6 +927,60 @@ async fn same_member_assignments_keep_separate_progress_queues_and_acceptance() 
         1
     );
     assert_eq!(accept(&state, &leader, b).await.unwrap_err().code, -32009);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn adoption_requires_a_successful_latest_turn_even_after_a_previous_reply() {
+    async fn record(state: &AppState, mut event: SessionEvent) {
+        let _update = state.session_updates.lock().await;
+        crate::events::record_locked(state, &mut event, true)
+            .await
+            .unwrap();
+    }
+
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let (todo, leader) = lead_session(&state, &group, &lead).await;
+    let assigned = assign(&state, &leader, &worker.id, "Check").await;
+    let id = assigned["sessionId"].as_str().unwrap();
+    state.runtime_manager.stop(id).await.unwrap();
+    let event = |kind| SessionEvent::new(id, 0, kind);
+    let mut reply = event(SessionEventKind::AssistantMessage);
+    reply.text = Some("Earlier result".into());
+    record(&state, reply).await;
+    record(
+        &state,
+        event(SessionEventKind::TurnCompleted).status("completed"),
+    )
+    .await;
+    for (next, outcome) in [
+        (event(SessionEventKind::TurnStarted), None),
+        (
+            event(SessionEventKind::TurnCompleted).status("failed"),
+            Some(SessionTurnOutcome::Failed),
+        ),
+    ] {
+        record(&state, next).await;
+        record(
+            &state,
+            agenta_runtime::status_event(id, SessionStatus::WaitingInput),
+        )
+        .await;
+        let saved = state.store.get_session(id).await.unwrap().unwrap();
+        assert_eq!(saved.status, SessionStatus::WaitingInput);
+        assert_eq!(saved.last_turn_outcome, outcome);
+        assert_eq!(accept(&state, &leader, id).await.unwrap_err().code, -32009);
+    }
+    let saved = state.store.get_session(id).await.unwrap().unwrap();
+    assert!(saved.assignment.unwrap().accepted_at.is_none());
+    assert!(
+        agenta_core::memory::list(&state.store, MemoryScope::Todo, &todo.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     cleanup(state).await;
 }
 
@@ -990,6 +1250,21 @@ async fn legacy_member_session(state: &AppState) -> (Session, Session) {
     .unwrap();
     assert!(session.assignment.is_none());
     (leader, session)
+}
+
+#[tokio::test]
+async fn legacy_child_without_a_recorded_outcome_can_still_be_accepted() {
+    let state = fixture().await;
+    let (leader, mut child) = legacy_member_session(&state).await;
+    state.runtime_manager.stop(&child.id).await.unwrap();
+    child.status = SessionStatus::WaitingInput;
+    child.last_turn_outcome = None;
+    state.store.save_session(&child).await.unwrap();
+    let accepted = accept(&state, &leader, child.todo_id.as_deref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(accepted["todo"]["status"], "done");
+    cleanup(state).await;
 }
 
 #[tokio::test]
