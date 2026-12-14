@@ -1,4 +1,5 @@
 import { t } from "../lib/i18n";
+import { syncElementAnimations } from "../lib/visibleAnimation";
 import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import { Ellipsis, FolderOpen, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, UserPlus, WifiOff } from "lucide-react";
 import { temporaryWorkspaceId } from "../lib/todos";
@@ -96,7 +97,7 @@ function SideLink({
       {results || running ? (
         <span className="side-signals" aria-hidden="true">
           {results ? <span data-sidebar-signal="results" /> : null}
-          {running ? <span className="running-spinner" data-sidebar-signal="running" /> : null}
+          {running ? <span ref={syncElementAnimations} className="running-spinner" data-sidebar-signal="running" /> : null}
         </span>
       ) : null}
     </button>

@@ -838,6 +838,29 @@ async function run() {
         /有新结果.*执行中|执行中.*有新结果/, `${label} exposes both statuses to assistive technology`);
     }
 
+    const sidebarSpinnerSync = await page(() => new Promise((resolve) => requestAnimationFrame(() => {
+      const spinners = [...document.querySelectorAll(".side-nav .running-spinner")]
+        .filter((el) => el.checkVisibility());
+      resolve(spinners.map((el) => {
+        const anim = el.getAnimations().find((entry) => entry.animationName === "agenta-spin");
+        return {
+          startTime: anim?.startTime ?? null,
+          playState: anim?.playState ?? null,
+          transform: getComputedStyle(el).transform,
+        };
+      }));
+    })));
+    assert.ok(sidebarSpinnerSync.length >= 4, "All visible staggered sidebar spinners are present");
+    assert.ok(
+      sidebarSpinnerSync.every((entry) => entry.playState === "running" && entry.startTime === 0 && entry.transform !== "none"),
+      `Every sidebar spinner locks to timeline startTime=0: ${JSON.stringify(sidebarSpinnerSync)}`,
+    );
+    assert.equal(
+      new Set(sidebarSpinnerSync.map((entry) => entry.transform)).size,
+      1,
+      `Staggered sidebar spinners share the exact same rotation angle: ${JSON.stringify(sidebarSpinnerSync)}`,
+    );
+
     const cdp = window.webContents.debugger;
     cdp.attach("1.3");
     for (const [kind, todoTitle] of [["results", "Beta"], ["running", "Follow-up fixture"]]) {
@@ -1003,15 +1026,91 @@ async function run() {
       assert.equal(await item("wait", ".todo-item-next"), "等待前置 Todo 完成：发布 ＳＤＫ");
       assert.equal(await item("block", ".todo-item-next"), "Missing signing key");
       assert.equal(await item("long", ".todo-item-next"), "等待回答");
-      assert.equal(await page(() => [...document.querySelectorAll(".todo-row.todo-item")].every((row) =>
-        row.scrollWidth <= row.clientWidth + 1 && row.querySelector(".todo-title").getBoundingClientRect().height <=
-          parseFloat(getComputedStyle(row.querySelector(".todo-title")).lineHeight) * 2 + 1)), true, label);
+      assert.equal(await page(() => [...document.querySelectorAll(".todo-row.todo-item")].every((row) => {
+        const title = row.querySelector(".todo-title");
+        const style = getComputedStyle(title);
+        const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4;
+        return row.scrollWidth <= row.clientWidth + 1 &&
+          style.whiteSpace === "nowrap" &&
+          style.textOverflow === "ellipsis" &&
+          title.getBoundingClientRect().height <= lineHeight + 2;
+      })), true, label);
       if (label === "四象限") assert.equal(await item("block", ".todo-item-stage"), "阻塞");
     }
     await click('.side-item:has([data-icon="attention"])');
     assert.deepEqual(await ids(), ["long", "block", "paused"], "Needs Me includes the pending question and excludes ordinary prerequisite waits");
     assert.match(await textOf(`${row("paused")} .need-line`), /待回答.*确认跟进范围/);
     assert.equal(await page(() => window.agendaFixture.calls.some((method) => /^(todo|session)\.(update|create|send)/.test(method))), false);
+
+    // Wide layout: draggable vertical column splitters persist widths, support keyboard/double-click reset, and keep titles single-line
+    window.setContentSize(1280, 800);
+    await view("tasks");
+    await click(layout("列表"));
+    await settled();
+    await waitFor(".pane-resizer-list");
+    await settled();
+    assert.equal(await page(() => Boolean(document.querySelector(".pane-resizer-sidebar")?.checkVisibility() &&
+      document.querySelector(".pane-resizer-list")?.checkVisibility())), true);
+
+    const beforeSidebar = await page(() => document.querySelector(".sidebar").getBoundingClientRect().width);
+    const beforeList = await page(() => document.querySelector(".list-pane").getBoundingClientRect().width);
+
+    await page(() => {
+      const handle = document.querySelector(".pane-resizer-sidebar");
+      const rect = handle.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + 80;
+      handle.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: x, clientY: y }));
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, cancelable: true, pointerId: 1, clientX: x + 48, clientY: y }));
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerId: 1, clientX: x + 48, clientY: y }));
+    });
+    await settled();
+    const afterSidebarDrag = await page(() => document.querySelector(".sidebar").getBoundingClientRect().width);
+    assert.equal(Math.round(afterSidebarDrag), Math.round(beforeSidebar + 48));
+
+    await page(() => {
+      const handle = document.querySelector(".pane-resizer-list");
+      const rect = handle.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + 80;
+      handle.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerId: 2, clientX: x, clientY: y }));
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, cancelable: true, pointerId: 2, clientX: x + 60, clientY: y }));
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerId: 2, clientX: x + 60, clientY: y }));
+    });
+    await settled();
+    const afterListDrag = await page(() => document.querySelector(".list-pane").getBoundingClientRect().width);
+    assert.equal(Math.round(afterListDrag), Math.round(beforeList + 60));
+
+    await page(() => {
+      const handle = document.querySelector(".pane-resizer-list");
+      handle.focus();
+      handle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    await settled();
+    const afterListKey = await page(() => document.querySelector(".list-pane").getBoundingClientRect().width);
+    assert.equal(Math.round(afterListKey), Math.round(beforeList + 76));
+
+    const storedWidths = await page(() => JSON.parse(localStorage.getItem("agenta.pane-widths") || "{}"));
+    assert.equal(storedWidths.sidebar, Math.round(beforeSidebar + 48));
+    assert.equal(storedWidths.list, Math.round(beforeList + 76));
+
+    assert.equal(await page(() => {
+      const title = document.querySelector('button[data-todo-id="long"] .todo-title');
+      const style = getComputedStyle(title);
+      const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4;
+      return style.whiteSpace === "nowrap" && style.textOverflow === "ellipsis" &&
+        title.getBoundingClientRect().height <= lineHeight + 2;
+    }), true, "Long title stays single-line with ellipsis after resizing columns");
+
+    await page(() => {
+      document.querySelector(".pane-resizer-sidebar").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      document.querySelector(".pane-resizer-list").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    await settled();
+    assert.equal(Math.round(await page(() => document.querySelector(".sidebar").getBoundingClientRect().width)), Math.round(beforeSidebar));
+    assert.equal(Math.round(await page(() => document.querySelector(".list-pane").getBoundingClientRect().width)), Math.round(beforeList));
+    assert.equal(await page(() => localStorage.getItem("agenta.pane-widths")), null);
+
     assert.deepEqual(errors, []);
     console.log("PASS: Todo agenda search, keyboard, filters, dates, archive, tags, status alignment, scheduled follow-ups, completed Todo continuations, sidebar preferences, title bar activity, context menus and subscription quota hover");
   } finally {

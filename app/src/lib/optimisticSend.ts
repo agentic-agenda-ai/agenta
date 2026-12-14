@@ -66,7 +66,9 @@ export function latestSendOutcome(events: readonly SessionEvent[] = []) {
     const event = events[index];
     if (event.kind === "user_message") {
       const data = eventRecord(event.data);
-      if (!data?.autoResume && !data?.questionAnswer && !data?.delegationFollowup) return { latestFailure, deliveredSeq: event.seq };
+      if (!data?.autoResume && !data?.questionAnswer && !data?.delegationFollowup && !data?.scheduledFollowup) {
+        return { latestFailure, deliveredSeq: event.seq };
+      }
     }
     if (!latestFailure) {
       const failure = preSendFailure(event);

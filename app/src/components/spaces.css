@@ -42,13 +42,18 @@
 .space-heading { min-width: 0; overflow-wrap: anywhere; }
 .spaces-view .space-note { padding: 10px 16px; }
 .space-board {
-  display: grid;
-  grid-template-columns: minmax(190px, min(34%, var(--list-pane-width))) minmax(0, 1fr);
+  display: flex;
   flex: 1;
   min-height: 0;
 }
 .space-board[hidden] { display: none; }
-.space-list { border-right: 1px solid var(--hairline); background: var(--panel); overflow: auto; }
+.space-list {
+  flex: none;
+  width: clamp(200px, var(--space-list-user-width, min(34%, var(--list-pane-width))), min(520px, 60%));
+  border-right: 1px solid var(--hairline);
+  background: var(--panel);
+  overflow: auto;
+}
 .space-list-top {
   position: sticky;
   z-index: 1;
@@ -64,7 +69,7 @@
 .spaces-view .space-list .todo-row {
   width: calc(100% - 16px);
 }
-.space-detail, .space-management { overflow: auto; padding: 0 22px 18px; }
+.space-detail, .space-management { flex: 1; min-width: 0; overflow: auto; padding: 0 22px 18px; }
 .space-detail > form, .space-detail > p { padding-top: 15px; }
 .space-detail {
   --space-detail-tabs-height: 39px;
@@ -122,7 +127,8 @@
 
 @container space (max-width: 560px) {
   .space-board { display: flex; flex-direction: column; }
-  .space-list { flex: none; max-height: 40%; border-right: 0; border-bottom: 1px solid var(--border); }
+  .space-board > .pane-resizer { display: none; }
+  .space-list { width: auto; flex: none; max-height: 40%; border-right: 0; border-bottom: 1px solid var(--border); }
   .space-detail { flex: 1; min-height: 0; padding-inline: var(--list-gutter); }
 }
 

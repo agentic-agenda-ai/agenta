@@ -124,6 +124,64 @@
   font-weight: 500;
 }
 
+.composer-followup-banner {
+  min-width: 0;
+  font-size: 12px;
+}
+
+.composer-followup-pulse {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--t3-info);
+}
+
+.composer-followup-pulse::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--t3-info);
+  animation: composer-followup-dot 1.8s ease-in-out infinite;
+}
+
+@keyframes composer-followup-dot {
+  0%, 100% {
+    opacity: 0.4;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+.composer-followup-content {
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.composer-followup-title {
+  font-weight: 500;
+  color: var(--t3-contrast-foreground);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.composer-followup-prompt {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--t3-contrast-muted-foreground);
+}
+
 .composer-stash-banner {
   display: flex;
   align-items: center;
@@ -221,10 +279,6 @@
 .composer-icon-button.composer-action-small {
   width: 26px;
   height: 26px;
-}
-
-.composer-icon-button.composer-compact-tools {
-  display: none;
 }
 
 .composer-icon-button.is-active {
@@ -727,14 +781,6 @@ button.composer-footer-pill:disabled {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  [data-compact-draft-tools] .composer-icon-button.composer-action-small {
-    display: none;
-  }
-
-  .composer-icon-button.composer-compact-tools {
-    display: inline-flex;
   }
 
   .composer-footer-bar {

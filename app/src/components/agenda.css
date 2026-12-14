@@ -30,6 +30,7 @@
 
 @media (min-width: 921px) {
   .list-pane.board-pane {
+    width: auto;
     flex: 3 1 0;
     min-width: 0;
   }
@@ -37,6 +38,16 @@
   .board-pane ~ .detail-pane {
     flex: 2 1 0;
     min-width: 318px;
+  }
+
+  .todo-main[data-board-detail-resized] > .list-pane.board-pane {
+    flex: 1 1 0;
+    min-width: 280px;
+  }
+
+  .todo-main[data-board-detail-resized] > .board-pane ~ .detail-pane {
+    flex: 0 0 clamp(320px, var(--board-detail-user-width), max(320px, calc(100% - var(--sidebar-width) - 280px)));
+    min-width: 320px;
   }
 
   .board-pane ~ .detail-pane:has(> .todo-detail-placeholder) {
@@ -82,14 +93,6 @@
   padding: 3px 2px;
   color: var(--muted);
   font-size: 0.88rem;
-}
-
-.agenda-board-lanes .todo-title {
-  display: -webkit-box;
-  overflow: hidden;
-  white-space: normal;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
 }
 
 .agenda-narrow-back { display: none; }

@@ -451,7 +451,95 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
     .await;
     assert_eq!(recalled.len(), 1);
     assert_eq!(recalled[0].id, manual.id);
-    assert!(agenta_core::memory::delete(&state.store, &manual.id)
+
+    let global_mem: Memory = call(
+        &state,
+        "memory.add",
+        json!({"scope": "global", "scopeId": "ignored", "content": "## 全局路径\n- `hdfs://sg/shared`"}),
+    )
+    .await;
+    assert_eq!(global_mem.scope, MemoryScope::Global);
+    assert_eq!(global_mem.scope_id, "global");
+
+    let promoted: Memory = call(
+        &state,
+        "memory.update",
+        json!({
+            "id": manual.id,
+            "scope": "global",
+            "content": "SG:\n- `hdfs://sg/promoted`\nVA:\n- `hdfs://va/promoted`"
+        }),
+    )
+    .await;
+    assert_eq!(promoted.scope, MemoryScope::Global);
+    assert_eq!(promoted.scope_id, "global");
+    assert!(agenta_core::memory::list(&state.store, MemoryScope::Agent, &source.agent_id)
+        .await
+        .unwrap()
+        .iter()
+        .all(|entry| entry.id != manual.id));
+
+    let global_hits: Vec<Memory> = call(
+        &state,
+        "memory.recall",
+        json!({"sessionId": source.id, "scope": "global"}),
+    )
+    .await;
+    assert_eq!(global_hits.len(), 2);
+
+    let updated_agent: Agent = call(
+        &state,
+        "agent.update",
+        json!({"agentId": source.agent_id, "inheritGlobalMemory": false}),
+    )
+    .await;
+    assert!(!updated_agent.inherit_global_memory);
+    let gated_hits: Vec<Memory> = call(
+        &state,
+        "memory.recall",
+        json!({"sessionId": source.id, "scope": "global"}),
+    )
+    .await;
+    assert!(gated_hits.is_empty());
+    let notes_without_global = crate::rpc::build_session_context_notes(
+        &state,
+        &source,
+        &updated_agent,
+        None,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap_or_default();
+    assert!(!notes_without_global.contains("全局公共记忆"));
+
+    let reenabled: Agent = call(
+        &state,
+        "agent.update",
+        json!({"agentId": source.agent_id, "inheritGlobalMemory": true}),
+    )
+    .await;
+    let notes_with_global = crate::rpc::build_session_context_notes(
+        &state,
+        &source,
+        &reenabled,
+        None,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(notes_with_global.contains("## 全局公共记忆"));
+    assert!(notes_with_global.contains("- SG:\n  - `hdfs://sg/promoted`"));
+
+    assert!(agenta_core::memory::delete(&state.store, &global_mem.id)
+        .await
+        .unwrap());
+    assert!(agenta_core::memory::delete(&state.store, &promoted.id)
         .await
         .unwrap());
     delete_error(&state, &source, "执行记录引用").await;

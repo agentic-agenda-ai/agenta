@@ -3,9 +3,64 @@ interface ObservedAnimation {
   intersecting: boolean;
 }
 
+const SYNCED_ANIMATION_NAMES = new Set(["agenta-spin", "spin", "agenta-pulse"]);
+
 const animations = new Map<Element, ObservedAnimation>();
 let observer: IntersectionObserver | null = null;
 let reducedMotion: MediaQueryList | null = null;
+let syncedInstalled = false;
+
+function isSyncedCssAnimation(animation: Animation): boolean {
+  const name = (animation as { animationName?: unknown }).animationName;
+  return typeof name === "string" && SYNCED_ANIMATION_NAMES.has(name);
+}
+
+function syncAnimations(list: readonly Animation[]) {
+  for (const animation of list) {
+    if (
+      isSyncedCssAnimation(animation) &&
+      animation.playState === "running" &&
+      animation.startTime !== 0
+    ) {
+      animation.startTime = 0;
+    }
+  }
+}
+
+/**
+ * Lock synced CSS spinner/pulse animations on an element to the shared
+ * document timeline origin (`startTime = 0`) so concurrent indicators never drift.
+ */
+export function syncElementAnimations(element: Element | null): void {
+  if (!element || typeof element.getAnimations !== "function") return;
+  syncAnimations(element.getAnimations());
+}
+
+function syncDocumentAnimations(): void {
+  if (typeof document === "undefined" || typeof document.getAnimations !== "function") return;
+  syncAnimations(document.getAnimations());
+}
+
+/**
+ * Install document-wide phase synchronization for newly started and resumed
+ * spinner/pulse CSS animations. Safe to call repeatedly.
+ */
+export function installSyncedAnimations(): void {
+  if (typeof document === "undefined" || syncedInstalled) return;
+  syncedInstalled = true;
+  document.addEventListener(
+    "animationstart",
+    (event) => {
+      if (SYNCED_ANIMATION_NAMES.has(event.animationName) && event.target instanceof Element) {
+        syncElementAnimations(event.target);
+      }
+    },
+    true,
+  );
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") syncDocumentAnimations();
+  });
+}
 
 function updateAnimation(animation: ObservedAnimation) {
   const running =
@@ -15,6 +70,7 @@ function updateAnimation(animation: ObservedAnimation) {
     "--visible-animation-will-change",
     running ? "transform" : "auto",
   );
+  if (running) syncElementAnimations(animation.element);
 }
 
 function updateAnimations() {

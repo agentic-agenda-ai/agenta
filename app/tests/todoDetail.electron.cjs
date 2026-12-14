@@ -250,7 +250,23 @@ function installFixture() {
           if (idx >= 0) snapshot.workspaces[idx] = event.workspace;
           else snapshot.workspaces.push(event.workspace);
         }
+        if (event.type === "routineUpserted" && event.routine) {
+          const idx = snapshot.routines.findIndex((r) => r.id === event.routine.id);
+          if (idx >= 0) snapshot.routines[idx] = event.routine;
+          else snapshot.routines.push(event.routine);
+        }
+        if (event.type === "routineRemoved" && event.id) {
+          snapshot.routines = snapshot.routines.filter((r) => r.id !== event.id);
+        }
+        if (event.type === "bootstrap" && event.bootstrap) {
+          snapshot.agents = event.bootstrap.agents ?? snapshot.agents;
+        }
         emit(event);
+      };
+      fixture.setAgentInheritGlobal = (agentId, enabled) => {
+        const target = snapshot.agents.find((entry) => entry.id === agentId);
+        if (target) target.inheritGlobalMemory = enabled;
+        emit({ type: "bootstrap", bootstrap: { ...snapshot, agents: snapshot.agents.map((a) => ({ ...a })) } });
       };
       const reply = (result) => emit({ jsonrpc: "2.0", id, result });
       const fail = (message) => emit({ jsonrpc: "2.0", id, error: { message } });
@@ -288,10 +304,41 @@ function installFixture() {
           emit({ type: "backgroundChanged", todoId: params.todoId });
           return reply({ paused });
         case "memory.add": {
-          const memory = { ...params, id: "new-memory", createdAt: at, updatedAt: at };
+          const memory = { ...params, id: `new-memory-${snapshot.memories.length + 1}`, createdAt: at, updatedAt: at };
           snapshot.memories.push(memory);
           emit({ type: "memoryUpserted", memory });
           return reply(memory);
+        }
+        case "memory.update": {
+          const idx = snapshot.memories.findIndex((entry) => entry.id === params.id);
+          if (idx < 0) return fail("记忆不存在");
+          const current = snapshot.memories[idx];
+          const nextScope = params.scope ?? current.scope;
+          const nextScopeId = nextScope === "global" ? "global" : (params.scopeId ?? current.scopeId);
+          const updated = {
+            ...current,
+            scope: nextScope,
+            scopeId: nextScopeId,
+            content: params.content,
+            updatedAt: new Date().toISOString(),
+          };
+          snapshot.memories[idx] = updated;
+          emit({ type: "memoryUpserted", memory: updated });
+          return reply(updated);
+        }
+        case "memory.delete": {
+          snapshot.memories = snapshot.memories.filter((entry) => entry.id !== params.id);
+          emit({ type: "memoryRemoved", id: params.id });
+          return reply({ deleted: true });
+        }
+        case "agent.update": {
+          const target = snapshot.agents.find((entry) => entry.id === params.agentId);
+          if (!target) return fail("Agent 不存在");
+          if (typeof params.inheritGlobalMemory === "boolean") {
+            target.inheritGlobalMemory = params.inheritGlobalMemory;
+          }
+          emit({ type: "bootstrap", bootstrap: snapshot });
+          return reply({ ...target });
         }
         case "todo.update":
           if (fixture.editError) {
@@ -595,6 +642,31 @@ function installFixture() {
             return fail("无法预览产物");
           }
           return reply({ content: "# Test evidence file\n\nVerified in the submitting session.", truncated: false });
+        case "routine.delete": {
+          const prev = snapshot.routines.length;
+          snapshot.routines = snapshot.routines.filter((r) => r.id !== params.id);
+          if (snapshot.routines.length !== prev) emit({ type: "routineRemoved", id: params.id });
+          return reply({ ok: true });
+        }
+        case "session.followupCancel": {
+          const removed = snapshot.routines.filter((r) => r.originSessionId === params.sessionId);
+          snapshot.routines = snapshot.routines.filter((r) => r.originSessionId !== params.sessionId);
+          for (const entry of removed) emit({ type: "routineRemoved", id: entry.id });
+          return reply(removed.length);
+        }
+        case "session.followupRunNow": {
+          const bound = snapshot.routines.find((r) => r.enabled && r.originSessionId === params.sessionId);
+          const targetSession = snapshot.sessions.find((s) => s.id === params.sessionId);
+          const unbound = bound ? null : snapshot.routines.find((r) =>
+            r.enabled && r.todoId === targetSession?.todoId && !r.originSessionId);
+          const match = bound ?? unbound;
+          if (!match) return fail("当前没有待执行的定时跟进");
+          if (match.originSessionId || match.cadence === "once") {
+            snapshot.routines = snapshot.routines.filter((r) => r.id !== match.id);
+            emit({ type: "routineRemoved", id: match.id });
+          }
+          return reply(true);
+        }
         default: return fail("Unexpected fixture RPC " + method);
       }
     }
@@ -883,6 +955,43 @@ async function run() {
     await shows(".memory-row", maxMemory);
     assert.deepEqual(await page(() => window.todoDetailFixture.calls.filter(({ method }) =>
       method === "memory.add").map(({ params }) => params.content)), [maxMemory]);
+
+    // Global memory creation, Markdown rendering (clickable inline-code URL), editing/scope migration, and inheritance banner
+    await click(".memory-composer .memory-scope-tabs button", "全局公共");
+    const globalMarkdown = "# 共享资源\n- `https://huggingface.co/audnai/penclaw-Ergo-unrestricted`";
+    await setField(memory, globalMarkdown);
+    await click(".memory-composer button", "记下");
+    await shows(".memory-row .memory-markdown h1", "共享资源");
+    await until(() => {
+      const link = document.querySelector('.memory-row .memory-markdown a.md-inline-code-link');
+      return link?.getAttribute("href") === "https://huggingface.co/audnai/penclaw-Ergo-unrestricted" &&
+        link?.getAttribute("target") === "_blank";
+    });
+
+    await click(".memory-card:has(h1) button", "编辑");
+    await setField(".memory-edit-textarea", "## SG 集群\n- `https://example.org/sg`");
+    await setField(".memory-edit-scope select", "agent:executor");
+    await click(".memory-edit-buttons button", "保存");
+    await shows(".memory-row .memory-markdown h2", "SG 集群");
+    const updateCalls = await page(() => window.todoDetailFixture.calls.filter((c) => c.method === "memory.update"));
+    assert.equal(updateCalls.length, 1);
+    assert.equal(updateCalls[0].params.scope, "agent");
+    assert.equal(updateCalls[0].params.scopeId, "executor");
+
+    await page(() => window.todoDetailFixture.setAgentInheritGlobal("executor", false));
+    await shows(".memory-layer-banner", "已关闭继承全局公共记忆");
+    await click(".memory-layer-banner button", "为 Actual executor 开启继承");
+    await until(() => !document.querySelector(".memory-layer-banner"));
+    assert.deepEqual(
+      await page(() => window.todoDetailFixture.calls.filter((c) => c.method === "agent.update")),
+      [{ method: "agent.update", params: { agentId: "executor", inheritGlobalMemory: true } }],
+    );
+
+    await click(".side-settings");
+    await click(".settings-nav-item", "记忆");
+    await shows("h1", "记忆");
+    await shows(".memories-target-bar", "当前已对");
+    await click(".settings-back", "返回");
 
     await click(".side-item", "已归档 Todo");
     await click(".todo-row", "Archived fixture");
@@ -2052,6 +2161,63 @@ async function run() {
     await click("#todo-action-team-review .todo-review-details > summary", reviewDisclosure);
     await shows("#todo-action-team-review .todo-contribution", "提交后采纳");
     await shows("#todo-action-team-review .todo-contribution", "Verified after submission");
+
+    // Scheduled follow-up waiting banner & collapsible followup wakeup milestone
+    const followupRoutine = () => ({
+      id: "solo-followup",
+      todoId: "solo",
+      originSessionId: "solo-session",
+      title: "定时跟进",
+      prompt: "Verify RDMA warmup counters",
+      timezone: "UTC",
+      cadence: "once",
+      firstRunAt: new Date(Date.now() + 120_000).toISOString(),
+      nextRunAt: new Date(Date.now() + 120_000).toISOString(),
+      enabled: true,
+      createdAt: "2026-12-04T08:00:00Z",
+      updatedAt: "2026-12-04T08:00:00Z",
+    });
+    window.setContentSize(1200, 780);
+    await tab("对话");
+    if (await page(() => [...document.querySelectorAll("button")].some((el) => el.textContent.includes("回到组长会话")))) {
+      await click("button", "回到组长会话");
+    }
+    await page((routine) => window.todoDetailFixture.pushEvent({ type: "routineUpserted", routine }), followupRoutine());
+    await shows(".composer-followup-banner", "等待定时跟进");
+    await shows(".composer-followup-banner", "Verify RDMA warmup counters");
+    await click(".composer-followup-banner button", "取消等待");
+    await until(() => !document.querySelector(".composer-followup-banner"));
+    assert.deepEqual(
+      await page(() => window.todoDetailFixture.calls.filter((c) => c.method === "session.followupCancel")),
+      [{ method: "session.followupCancel", params: { sessionId: "solo-session" } }],
+    );
+
+    await page((routine) => window.todoDetailFixture.pushEvent({ type: "routineUpserted", routine }), followupRoutine());
+    await shows(".composer-followup-banner", "Verify RDMA warmup counters");
+    await click(".composer-followup-banner button", "立即继续");
+    await until(() => !document.querySelector(".composer-followup-banner"));
+    assert.deepEqual(
+      await page(() => window.todoDetailFixture.calls.filter((c) => c.method === "session.followupRunNow")),
+      [{ method: "session.followupRunNow", params: { sessionId: "solo-session" } }],
+    );
+
+    await page(() => window.todoDetailFixture.pushEvent({
+      type: "sessionEvent",
+      event: {
+        id: "solo-followup-wakeup",
+        sessionId: "solo-session",
+        seq: 2,
+        kind: "user_message",
+        text: "Verify RDMA warmup counters",
+        createdAt: new Date().toISOString(),
+        data: { scheduledFollowup: true, routineId: "solo-followup" },
+      },
+    }));
+    await shows(".transcript-milestone", "定时跟进已触发");
+    assert.equal(await page(() => [...document.querySelectorAll(".transcript-user-message, [data-role='user']")]
+      .some((el) => el.textContent.includes("Verify RDMA warmup counters"))), false);
+    await click("details.transcript-milestone > summary", "定时跟进已触发");
+    await shows("details.transcript-milestone[open]", "Verify RDMA warmup counters");
 
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");

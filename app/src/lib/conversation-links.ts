@@ -20,6 +20,12 @@ export function externalConversationUrl(value: string): string | undefined {
   if (url && !url.username && !url.password) return url.href;
 }
 
+export function inlineCodeConversationUrl(value: string): string | undefined {
+  const target = value.trim();
+  if (!target || /\s/.test(target)) return;
+  return externalConversationUrl(target);
+}
+
 function decodeFilePath(value: string): string {
   try {
     return decodeURIComponent(value.replace(/%(?![0-9a-f]{2})/gi, "%25"));

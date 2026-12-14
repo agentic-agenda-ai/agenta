@@ -2924,6 +2924,7 @@ mod composer_tests {
                 system_prompt: String::new(),
                 skills: Vec::new(),
                 skill_isolation: false,
+                inherit_global_memory: true,
                 permissions: Default::default(),
                 bot: None,
                 created_at: Utc::now(),

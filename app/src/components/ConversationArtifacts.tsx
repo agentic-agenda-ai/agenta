@@ -46,6 +46,7 @@ import {
   type ConversationTabsState,
 } from "../lib/conversation-tabs";
 import { relativeTime, runtimeLabel } from "../lib/format";
+import { syncElementAnimations } from "../lib/visibleAnimation";
 import { t } from "../lib/i18n";
 import type {
   ConversationArtifact,
@@ -702,7 +703,7 @@ function TabbedConversationWorkspace({
   const renderStatusIcon = (indicator: ReturnType<typeof sessionNavigationIndicator>) => {
     const state = indicator?.state;
     if (state === "running") {
-      return <span className="running-spinner conversation-nav-spinner" aria-hidden="true" />;
+      return <span ref={syncElementAnimations} className="running-spinner conversation-nav-spinner" aria-hidden="true" />;
     }
     if (state === "waiting_approval" || state === "waiting_question") {
       return <span className="conversation-tab-attention-dot conversation-nav-dot" aria-hidden="true" />;

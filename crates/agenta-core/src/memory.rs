@@ -13,8 +13,34 @@ use sqlx::{Row, SqliteConnection};
 /// `recall`, but a long-running Todo must not grow every prompt forever.
 const MAX_PER_SCOPE: i64 = 100;
 const CONTEXT_PER_SCOPE: usize = 8;
-const CONTEXT_MAX_CHARS: usize = 6000;
+const CONTEXT_MAX_CHARS: usize = 8000;
 pub const MAX_CONTENT_CHARS: usize = 2000;
+pub const GLOBAL_SCOPE_ID: &str = "global";
+
+fn normalize_scope_id(scope: MemoryScope, scope_id: &str) -> &str {
+    match scope {
+        MemoryScope::Global => GLOBAL_SCOPE_ID,
+        MemoryScope::Todo | MemoryScope::Group | MemoryScope::Agent => scope_id,
+    }
+}
+
+fn format_context_entry(content: &str) -> String {
+    let mut lines = content.lines();
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    let mut out = format!("- {first}\n");
+    for line in lines {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
 
 fn clamp(content: &str) -> String {
     let trimmed = content.trim();
@@ -59,7 +85,7 @@ async fn list_on(
 
 pub async fn list(store: &Store, scope: MemoryScope, scope_id: &str) -> Result<Vec<Memory>> {
     let mut conn = store.pool().acquire().await?;
-    list_on(&mut conn, scope, scope_id, MAX_PER_SCOPE).await
+    list_on(&mut conn, scope, normalize_scope_id(scope, scope_id), MAX_PER_SCOPE).await
 }
 
 /// Everything the UI needs for its memory panels. The cap keeps bootstrap
@@ -99,6 +125,7 @@ pub(crate) async fn remember_on(
     source_session_id: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Memory> {
+    let scope_id = normalize_scope_id(scope, scope_id);
     let content = clamp(content);
     ensure!(!content.is_empty(), "记忆内容不能为空");
     let existing: Option<String> = sqlx::query_scalar(
@@ -205,6 +232,80 @@ pub async fn delete(store: &Store, id: &str) -> Result<bool> {
     Ok(result.rows_affected() > 0)
 }
 
+pub async fn update(
+    store: &Store,
+    id: &str,
+    content: &str,
+    scope: Option<MemoryScope>,
+    scope_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<Memory>> {
+    let content = clamp(content);
+    ensure!(!content.is_empty(), "记忆内容不能为空");
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let existing = sqlx::query("SELECT scope, scope_id FROM memories WHERE id=?")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(existing) = existing else {
+        return Ok(None);
+    };
+    let prev_scope_raw: String = existing.try_get("scope")?;
+    let prev_scope = MemoryScope::parse(&prev_scope_raw).unwrap_or(MemoryScope::Todo);
+    let prev_scope_id: String = existing.try_get("scope_id")?;
+
+    let next_scope = scope.unwrap_or(prev_scope);
+    let next_scope_id = if next_scope == MemoryScope::Global {
+        GLOBAL_SCOPE_ID.to_string()
+    } else if let Some(requested_id) = scope_id {
+        let trimmed = requested_id.trim();
+        ensure!(!trimmed.is_empty(), "记忆作用域 ID 不能为空");
+        trimmed.to_string()
+    } else if scope.is_none() || next_scope == prev_scope {
+        prev_scope_id
+    } else {
+        anyhow::bail!("切换记忆作用域时必须提供目标 ID");
+    };
+
+    let duplicate: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM memories WHERE scope=? AND scope_id=? AND content=? AND id<>?",
+    )
+    .bind(next_scope.as_str())
+    .bind(&next_scope_id)
+    .bind(&content)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    ensure!(duplicate.is_none(), "该作用域下已存在相同内容的记忆");
+
+    sqlx::query("UPDATE memories SET scope=?, scope_id=?, content=?, updated_at=? WHERE id=?")
+        .bind(next_scope.as_str())
+        .bind(&next_scope_id)
+        .bind(&content)
+        .bind(now.timestamp_millis())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM memories WHERE scope=? AND scope_id=? AND id NOT IN (
+           SELECT id FROM memories WHERE scope=? AND scope_id=?
+           ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
+    )
+    .bind(next_scope.as_str())
+    .bind(&next_scope_id)
+    .bind(next_scope.as_str())
+    .bind(&next_scope_id)
+    .bind(MAX_PER_SCOPE)
+    .execute(&mut *tx)
+    .await?;
+    let memory = list_on(&mut tx, next_scope, &next_scope_id, MAX_PER_SCOPE)
+        .await?
+        .into_iter()
+        .find(|entry| entry.id == id);
+    tx.commit().await?;
+    Ok(memory)
+}
+
 pub async fn delete_for_scope(store: &Store, scope: MemoryScope, scope_id: &str) -> Result<u64> {
     let result = sqlx::query("DELETE FROM memories WHERE scope=? AND scope_id=?")
         .bind(scope.as_str())
@@ -221,6 +322,7 @@ pub async fn context(
     todo_id: Option<&str>,
     group_id: Option<&str>,
     agent_id: Option<&str>,
+    include_global: bool,
 ) -> Result<Option<String>> {
     let mut sections = Vec::new();
     let mut remaining = CONTEXT_MAX_CHARS;
@@ -228,6 +330,11 @@ pub async fn context(
         (MemoryScope::Todo, todo_id, "本 Todo"),
         (MemoryScope::Group, group_id, "小组"),
         (MemoryScope::Agent, agent_id, "你的个人记忆"),
+        (
+            MemoryScope::Global,
+            include_global.then_some(GLOBAL_SCOPE_ID),
+            "全局公共记忆",
+        ),
     ] {
         let Some(id) = id else { continue };
         let entries = list(store, scope, id).await?;
@@ -236,12 +343,12 @@ pub async fn context(
         }
         let mut section = format!("## {title}\n");
         for memory in entries.into_iter().take(CONTEXT_PER_SCOPE) {
-            let line = format!("- {}\n", memory.content.replace('\n', " "));
-            if line.len() > remaining {
+            let entry = format_context_entry(&memory.content);
+            if entry.len() > remaining {
                 break;
             }
-            remaining -= line.len();
-            section.push_str(&line);
+            remaining -= entry.len();
+            section.push_str(&entry);
         }
         if section.lines().count() > 1 {
             sections.push(section);
@@ -325,7 +432,7 @@ mod tests {
         let literal = search(&store, &scopes, Some("%"), 10).await.unwrap();
         assert_eq!(literal.len(), 1);
         assert!(literal[0].content.contains("92%"));
-        let context = context(&store, Some("t1"), Some("g1"), Some("a1"))
+        let context = context(&store, Some("t1"), Some("g1"), Some("a1"), true)
             .await
             .unwrap()
             .unwrap();
@@ -339,6 +446,53 @@ mod tests {
         assert_eq!(stored.content.chars().count(), MAX_CONTENT_CHARS);
         assert!(delete(&store, &stored.id).await.unwrap());
         assert!(!delete(&store, &stored.id).await.unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn global_scope_update_move_and_multiline_context() {
+        let (store, root) = store().await;
+        let now = Utc::now();
+        let personal = remember(&store, MemoryScope::Agent, "a1", "第一行\n第二行", None, now)
+            .await
+            .unwrap();
+        let global = remember(
+            &store,
+            MemoryScope::Global,
+            "ignored-id",
+            "## 资源\nhdfs://va/shared",
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(global.scope_id, GLOBAL_SCOPE_ID);
+
+        let moved = update(
+            &store,
+            &personal.id,
+            "SG:\n- hdfs://sg/a\nVA:\n- hdfs://va/a",
+            Some(MemoryScope::Global),
+            None,
+            now + Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(moved.scope, MemoryScope::Global);
+        assert_eq!(moved.scope_id, GLOBAL_SCOPE_ID);
+        assert!(list(&store, MemoryScope::Agent, "a1").await.unwrap().is_empty());
+
+        let with_global = context(&store, None, None, Some("a1"), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(with_global.contains("## 全局公共记忆"));
+        assert!(with_global.contains("- SG:\n  - hdfs://sg/a\n  VA:\n  - hdfs://va/a"));
+
+        let without_global = context(&store, None, None, Some("a1"), false).await.unwrap();
+        assert!(without_global.is_none());
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

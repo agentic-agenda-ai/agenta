@@ -7,6 +7,7 @@ import {
   getOptimisticMessages,
   hasUnmatchedOptimisticMessages,
   markOptimisticMessageFailed,
+  latestSendOutcome,
   matchedOptimisticIds,
   reconcileOptimisticMessages,
   removeOptimisticMessage,
@@ -145,4 +146,15 @@ test("failed optimistic entries do not keep busy state and async runtime failure
   // Once marked failed, it no longer keeps displayBusy / composer-stop active.
   markOptimisticMessageFailed("sess-fail", id, failedMatches[0].error);
   assert.equal(hasUnmatchedOptimisticMessages(getOptimisticMessages("sess-fail"), []), false);
+
+  const wakeupEvent = {
+    id: "ev-wake",
+    sessionId: "sess-fail",
+    seq: 14,
+    kind: "user_message",
+    text: "Check CI",
+    data: { scheduledFollowup: true, routineId: "r1" },
+    createdAt: "2026-12-08T10:01:00Z",
+  };
+  assert.equal(latestSendOutcome([wakeupEvent]).deliveredSeq, 0);
 });

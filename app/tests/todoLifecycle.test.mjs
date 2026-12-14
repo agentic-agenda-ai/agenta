@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { todayTodos, upcomingTodos } from "../src/lib/todoAgenda.ts";
-import { todoAttention, todoDueByEndOfDay, todoNextSteps, todoSessionFollowups, todoStepLabel } from "../src/lib/todoLifecycle.ts";
+import {
+  todoAttention, todoDueByEndOfDay, todoNextSteps, todoSessionFollowupDetails, todoSessionFollowups, todoStepLabel,
+} from "../src/lib/todoLifecycle.ts";
 
 const date = "2026-12-04T08:00:00Z";
 const todo = { id: "todo", status: "in_progress", needsMeReason: null };
@@ -272,4 +274,26 @@ test("unread idle session surfaces before continue while yielding to running and
   assert.equal(step({ ...todo, status: "needs_me", needsMeReason: "Check" }, [unreadSession])?.kind, "attention");
   // Done Todos ignore unread.
   assert.equal(step({ ...todo, status: "done" }, [unreadSession]), undefined);
+});
+
+test("todoSessionFollowupDetails exposes id, prompt, nextRunAt, cadence, and canCancel flag", () => {
+  const bound = { ...reminder, id: "r-bound", originSessionId: session.id, prompt: "Check build", cadence: "once" };
+  const boundMap = todoSessionFollowupDetails(todo, [session], [bound]);
+  assert.deepEqual(boundMap.get(session.id), {
+    id: "r-bound",
+    nextRunAt: date,
+    prompt: "Check build",
+    cadence: "once",
+    canCancel: true,
+  });
+
+  const unbound = { ...reminder, id: "r-unbound", prompt: "Check primary", cadence: "daily" };
+  const unboundMap = todoSessionFollowupDetails(todo, [session], [unbound]);
+  assert.deepEqual(unboundMap.get(session.id), {
+    id: "r-unbound",
+    nextRunAt: date,
+    prompt: "Check primary",
+    cadence: "daily",
+    canCancel: false,
+  });
 });

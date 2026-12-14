@@ -1,22 +1,26 @@
 import {
-  ArchiveIcon,
   ChevronDownIcon,
   ClockIcon,
-  EyeIcon,
   FolderIcon,
   GitBranchIcon,
   LoaderCircleIcon,
-  MoreHorizontalIcon,
   PlayIcon,
   PlusIcon,
   SearchIcon,
   SquareIcon,
+  XIcon,
 } from "lucide-react";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { t } from "../lib/i18n";
 import { usePreferences } from "../lib/preferences";
 import { conversationRecovery, latestRestartRecoveryPhase } from "../lib/conversationRecovery";
-import { sessionTurnOutcome } from "../lib/todoLifecycle";
+import { sessionTurnOutcome, type ActiveSessionFollowup } from "../lib/todoLifecycle";
+import {
+  formatAttachmentBytes,
+  isPreviewableImageFile,
+  mergeAttachmentFiles,
+  readUploadAttachment,
+} from "../lib/attachments";
 import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, ConversationQueue, RuntimeKind, Session, SessionCheckoutMode, SessionEvent, UploadAttachment, WorkspaceBranchesResult } from "../protocol";
 import {
   addOptimisticMessage,
@@ -80,6 +84,7 @@ import { ComposerPermissionsMenu, iconForPermissionMode, type PermissionOptionIt
 import { ComposerSendButton, type ComposerSendAction } from "./chat/ComposerSendButton";
 import { ComposerSurface, composerMainSurfaceClassName } from "./chat/ComposerSurface";
 import { FastBolt } from "./chat/EffortGlyph";
+import { Button } from "./t3-ui/button";
 import "./ConversationComposer.css";
 
 export function canStopConversation(session: Session | undefined) {
@@ -388,23 +393,9 @@ function codexPresetDescription(preset: CodexPermissionPreset): string {
   }
 }
 
-const maxFiles = 12;
-const maxFileBytes = 8 * 1024 * 1024;
-const maxTotalBytes = 20 * 1024 * 1024;
 const commandPrefix = /^\s*\/([^/\s]*)$/;
-const previewableImageTypes = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
 type FileSearchHit = { path: string; name: string; dir: string };
-
-function isPreviewableImage(file: File) {
-  return previewableImageTypes.has(file.type);
-}
-
-function formatBytes(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
-}
 
 function formatCompactTokens(tokens: number) {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
@@ -439,27 +430,106 @@ function ContextRingIcon({ percent }: { percent?: number }) {
   );
 }
 
-function readAttachment(file: File): Promise<UploadAttachment> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    const fail = () => reject(new Error(t("无法读取附件「{0}」。", file.name)));
-    reader.onerror = fail;
-    reader.onabort = fail;
-    reader.onload = () => {
-      const url = reader.result;
-      const comma = typeof url === "string" ? url.indexOf(",") : -1;
-      if (typeof url !== "string" || comma < 0 || !url.slice(0, comma).endsWith(";base64")) {
-        fail();
-        return;
-      }
-      resolve({ name: file.name, mimeType: file.type || "application/octet-stream", data: url.slice(comma + 1) });
+function formatFollowupCountdown(nextRunAt: string, nowMs: number): string {
+  const targetMs = Date.parse(nextRunAt);
+  const diffSecs = Math.ceil((targetMs - nowMs) / 1000);
+  if (!Number.isFinite(targetMs) || diffSecs <= 0) return t("等待定时跟进 · 即将唤醒…");
+  if (diffSecs < 60) return t("等待定时跟进 · {0} 秒后唤醒", diffSecs);
+  if (diffSecs < 3600) {
+    const mins = Math.floor(diffSecs / 60);
+    const secs = diffSecs % 60;
+    return secs > 0
+      ? t("等待定时跟进 · {0} 分 {1} 秒后唤醒", mins, secs)
+      : t("等待定时跟进 · {0} 分钟后唤醒", mins);
+  }
+  return t("等待定时跟进 · {0}", dateTime(nextRunAt));
+}
+
+function FollowupWaitingBanner({
+  followup,
+  connected,
+  busy,
+  onRunNow,
+  onCancel,
+}: {
+  followup: ActiveSessionFollowup;
+  connected: boolean;
+  busy: boolean;
+  onRunNow: () => Promise<void>;
+  onCancel: () => Promise<void>;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [acting, setActing] = useState<"run" | "cancel" | null>(null);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => {
+      mounted.current = false;
+      window.clearInterval(timer);
     };
+  }, [followup.id, followup.nextRunAt]);
+
+  async function trigger(kind: "run" | "cancel", action: () => Promise<void>) {
+    if (acting) return;
+    setActing(kind);
     try {
-      reader.readAsDataURL(file);
+      await action();
     } catch {
-      fail();
+      // rpc reports the error toast.
+    } finally {
+      if (mounted.current) setActing(null);
     }
-  });
+  }
+
+  return (
+    <ComposerBanner.Attachment>
+      <ComposerBanner.Root
+        variant="info"
+        density="comfortable"
+        className="composer-followup-banner border-0"
+        role="status"
+      >
+        <ComposerBanner.Row>
+          <ComposerBanner.Icon>
+            <span className="composer-followup-pulse">
+              <ClockIcon className="size-3.5" aria-hidden="true" />
+            </span>
+          </ComposerBanner.Icon>
+          <ComposerBanner.Content className="composer-followup-content">
+            <span className="composer-followup-title">{formatFollowupCountdown(followup.nextRunAt, nowMs)}</span>
+            {followup.prompt.trim() ? (
+              <span className="composer-followup-prompt" title={followup.prompt}>
+                {followup.prompt.trim().replace(/\s+/g, " ")}
+              </span>
+            ) : null}
+          </ComposerBanner.Content>
+          <ComposerBanner.Actions>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={!connected || busy || acting !== null}
+              onClick={() => void trigger("run", onRunNow)}
+            >
+              <PlayIcon className="size-3" />
+              <span>{t("立即继续")}</span>
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={!connected || acting !== null}
+              onClick={() => void trigger("cancel", onCancel)}
+            >
+              <XIcon className="size-3" />
+              <span>{t("取消等待")}</span>
+            </Button>
+          </ComposerBanner.Actions>
+        </ComposerBanner.Row>
+      </ComposerBanner.Root>
+    </ComposerBanner.Attachment>
+  );
 }
 
 export type ComposerSendInput = {
@@ -517,10 +587,11 @@ type ConversationComposerProps = ConversationIdentityProps & {
   onUseTemporary?: () => void;
   onOpenChanges?: () => void;
   bannerSlot?: ReactNode;
+  followup?: ActiveSessionFollowup;
   followupAt?: string;
 };
 
-type PalettePanel = "commands" | "composerTools" | "context" | "review" | "branches" | "status"
+type PalettePanel = "commands" | "context" | "review" | "branches" | "status"
   | "mentions" | "prs" | "skills" | "nativeOptions" | "nativeValues" | "permissions" | "reviewer";
 
 export function ConversationComposer(props: ConversationComposerProps) {
@@ -740,7 +811,6 @@ function SessionComposer(props: ConversationComposerProps) {
   const [sending, setSending] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
-  const [previewOpen, setPreviewOpen] = useState(false);
   const [draftPreviewImage, setDraftPreviewImage] = useState<File>();
   const [panel, setPanel] = useState<PalettePanel | null>(null);
   const [pickerOpen, setPickerOpen] = useState<"model" | "agent" | null>(null);
@@ -1129,13 +1199,10 @@ function SessionComposer(props: ConversationComposerProps) {
     { id: "prs", title: t("引用 Pull Request"), icon: "review", submenu: true, disabled: !allowedWorkspaceId },
     { id: "skills", title: t("查找技能"), icon: "command", submenu: true },
   ];
-  const draftTools: ComposerPaletteItem[] = [
-    ...(text.trim() ? [{ id: "previewDraft", title: t("Markdown 预览"), checked: previewOpen }] : []),
-    ...(hasConversationDraft(draft) && stash.ready ? [{ id: "stashDraft", title: t("暂存草稿"), disabled: busy }] : []),
-    ...(hasConversationDraft(stash.draft) ? [{
-      id: "restoreDraft", title: t("取回暂存草稿"), disabled: busy || !stash.ready,
-    }] : []),
-  ];
+  const hasStash = stash.ready && hasConversationDraft(stash.draft);
+  const draftTools: ComposerPaletteItem[] = hasStash ? [{
+    id: "restoreDraft", title: t("取回暂存草稿"), disabled: busy || !stash.ready,
+  }] : [];
   const appActions: ComposerPaletteItem[] = [
     { id: "context", title: t("添加上下文"), icon: "attachment", submenu: true, disabled: busy },
     ...draftTools,
@@ -1195,7 +1262,6 @@ function SessionComposer(props: ConversationComposerProps) {
   ];
   const panels: Record<PalettePanel, { title: string; items: ComposerPaletteItem[] }> = {
     commands: { title: t(standalone ? "命令" : "对话操作"), items: rootItems },
-    composerTools: { title: t("更多输入操作"), items: draftTools },
     context: { title: t("添加上下文"), items: contextItems },
     review: { title: t("代码审查"), items: [
       { id: "changes", title: t("审查未提交改动"), icon: "review", disabled: runtimeBusy || busy },
@@ -1297,7 +1363,6 @@ function SessionComposer(props: ConversationComposerProps) {
   ].filter(Boolean).join(" ");
   const typed = text.trim();
   const hasDraft = Boolean(typed || pending.files.length || draft.context.length);
-  const hasStash = stash.ready && hasConversationDraft(stash.draft);
   const stashSummary = hasStash
     ? stash.draft.text.trim().replace(/\s+/g, " ") || [
         stash.draft.files.length ? t("{0} 个附件", stash.draft.files.length) : "",
@@ -1352,10 +1417,6 @@ function SessionComposer(props: ConversationComposerProps) {
     (session?.worktreePath && window.agenta?.openSessionFile) ||
     (footerWorkspace?.path && window.agenta?.openPath),
   );
-  const hasCompactDraftTools = Boolean(typed) && stash.ready;
-  const contextMeterLabel = contextPct !== undefined && contextText ? t("上下文用量 {0}", contextText)
-    : usedTokens !== undefined ? t("已用 {0} tokens", contextText ?? formatCompactTokens(usedTokens)) : t("会话信息");
-
   function openWorkspaceDir() {
     if (session?.worktreePath && window.agenta?.openSessionFile) {
       void window.agenta.openSessionFile(session.id, "").catch(() => toast(t("文件不可用"), "error"));
@@ -1369,24 +1430,20 @@ function SessionComposer(props: ConversationComposerProps) {
 
   function addFiles(files: File[]) {
     if (!mounted.current || !draftReady || editingLocked || files.length === 0) return false;
-    const next = [...latestFiles.current];
-    let total = next.reduce((bytes, file) => bytes + file.size, 0);
-    const errors = new Set<string>();
-    for (const file of files) {
-      if (next.length >= maxFiles) {
-        errors.add(t("最多可添加 12 个附件。"));
-        break;
-      }
-      if (file.size > maxFileBytes) errors.add(t("附件「{0}」超过 8 MiB。", file.name));
-      else if (total + file.size > maxTotalBytes) errors.add(t("附件总计不能超过 20 MiB。"));
-      else { total += file.size; next.push(file); }
-    }
-    setAttachmentError([...errors].join(" "));
+    const { files: next, error } = mergeAttachmentFiles(0, 0, latestFiles.current, files, {
+      tooMany: t("最多可添加 12 个附件。"),
+      fileTooLarge: (name) => t("附件「{0}」超过 8 MiB。", name),
+      totalTooLarge: t("附件总计不能超过 20 MiB。"),
+    });
+    setAttachmentError(error ?? "");
     if (next.length === latestFiles.current.length) return false;
     latestFiles.current = next;
     setDraft({ files: next });
     return true;
   }
+
+  const contextMeterLabel = contextPct !== undefined && contextText ? t("上下文用量 {0}", contextText)
+    : usedTokens !== undefined ? t("已用 {0} tokens", contextText ?? formatCompactTokens(usedTokens)) : t("会话信息");
 
   async function handleDroppedFiles(dropped: File[]) {
     if (!dropped.length || editingLocked) return;
@@ -1528,6 +1585,11 @@ function SessionComposer(props: ConversationComposerProps) {
           id: optimisticQueueId,
           text: initialPreview,
           attachmentNames: snapshotDraft.files.map((file) => file.name),
+          attachments: snapshotDraft.files.map((file, index) => ({
+            index,
+            name: file.name,
+            mimeType: file.type || "application/octet-stream",
+          })),
         });
       } else {
         optimisticMessageId = addOptimisticMessage(optimisticSessionId, {
@@ -1550,7 +1612,11 @@ function SessionComposer(props: ConversationComposerProps) {
 
     let reading = !direct && snapshotDraft.files.length > 0;
     try {
-      const attachments = reading ? await Promise.all(snapshotDraft.files.map(readAttachment)) : [];
+      const attachments = reading
+        ? await Promise.all(
+            snapshotDraft.files.map((file) => readUploadAttachment(file, t("无法读取附件「{0}」。", file.name))),
+          )
+        : [];
       reading = false;
       const codexOptions = !session && codex && (Object.keys(settings).length || activeDraftTarget)
         ? {
@@ -1605,6 +1671,11 @@ function SessionComposer(props: ConversationComposerProps) {
             id: optimisticQueueId,
             text: payload.trim(),
             attachmentNames: snapshotDraft.files.map((file) => file.name),
+            attachments: snapshotDraft.files.map((file, index) => ({
+              index,
+              name: file.name,
+              mimeType: file.type || "application/octet-stream",
+            })),
           });
         }
       } else if (optimisticSessionId && !willQueue && optimisticQueueId) {
@@ -1779,7 +1850,7 @@ function SessionComposer(props: ConversationComposerProps) {
     skillLinks.open(option.title.slice(1), input, () => setPanel(panel));
   }
 
-  function swapStashedDraft() {
+  function restoreStashedDraft() {
     const saved = stash.draft;
     stash.setDraft(draft);
     setDraft(saved);
@@ -2029,13 +2100,8 @@ function SessionComposer(props: ConversationComposerProps) {
       case "nativeOptions": return openPanel("nativeOptions", "commands");
       case "permissions": return openPanel("permissions", "commands");
       case "reviewer": return openPanel("reviewer", "commands");
-      case "previewDraft":
-        setPreviewOpen((current) => !current);
-        return closePanel();
-      case "stashDraft":
       case "restoreDraft":
-        swapStashedDraft();
-        if (item.id === "stashDraft") toast(t("草稿已暂存"), "success");
+        restoreStashedDraft();
         return closePanel();
       case "model":
       case "reasoning":
@@ -2149,8 +2215,16 @@ function SessionComposer(props: ConversationComposerProps) {
         (historyIndex !== undefined || (!text && event.key === "ArrowUp")) &&
         unmodified) {
       const prompts = (events ?? []).flatMap((entry) => {
-        const meta = entry.data as { autoResume?: boolean; delegationFollowup?: boolean } | null;
-        return entry.kind === "user_message" && entry.text?.trim() && !meta?.autoResume && !meta?.delegationFollowup
+        const meta = entry.data as {
+          autoResume?: boolean;
+          delegationFollowup?: boolean;
+          scheduledFollowup?: boolean;
+        } | null;
+        return entry.kind === "user_message" &&
+          entry.text?.trim() &&
+          !meta?.autoResume &&
+          !meta?.delegationFollowup &&
+          !meta?.scheduledFollowup
           ? [entry.text]
           : [];
       });
@@ -2236,6 +2310,26 @@ function SessionComposer(props: ConversationComposerProps) {
               </ComposerBanner.Root>
             </ComposerBanner.Attachment>
           ) : null}
+          {session && props.followup && (session.status === "waiting_input" || session.status === "interrupted") &&
+            !session.pendingApproval ? (
+            <FollowupWaitingBanner
+              followup={props.followup}
+              connected={connected}
+              busy={busy || stopping || resuming}
+              onRunNow={async () => {
+                await rpc("session.followupRunNow", { sessionId: session.id });
+              }}
+              onCancel={async () => {
+                if (props.followup!.canCancel) {
+                  await rpc("session.followupCancel", { sessionId: session.id });
+                } else if (props.followup!.cadence === "once") {
+                  await rpc("routine.delete", { id: props.followup!.id });
+                } else {
+                  await rpc("routine.setEnabled", { id: props.followup!.id, enabled: false });
+                }
+              }}
+            />
+          ) : null}
           {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest}
             online={connected} steerTurnId={steerTurnId} stopping={stopping || Boolean(question && isBlockingQuestion(question))}
             recoverEdit={(edit) => {
@@ -2265,9 +2359,7 @@ function SessionComposer(props: ConversationComposerProps) {
                 <span className="composer-stash-preview" title={stashSummary}>{stashSummary}</span>
                 <div className="composer-stash-actions">
                   <button type="button" className="ghost-button" disabled={busy} onClick={() => {
-                    const saved = stash.draft;
-                    stash.setDraft(draft);
-                    setDraft(saved);
+                    restoreStashedDraft();
                     textarea.current?.focus();
                   }}>{t("取回")}</button>
                   <button type="button" className="ghost-button" disabled={busy} onClick={() => {
@@ -2433,8 +2525,7 @@ function SessionComposer(props: ConversationComposerProps) {
         skillLinks={skillLinks}
         disabled={!draftReady}
         editingDisabled={Boolean(panel) || editingLocked}
-        previewOpen={previewOpen}
-        onPreviewOpenChange={setPreviewOpen}
+        previewOpen={false}
         onPasteFile={(file) => addFiles([file])}
         onFocus={() => { if (pickerOpen) setPickerOpen(null); }}
         onCursorChange={(nextCursor, inCode) => {
@@ -2508,7 +2599,7 @@ function SessionComposer(props: ConversationComposerProps) {
             </button>
           ) : null}
         </div>
-        <div className="composer-controls-right" data-compact-draft-tools={hasCompactDraftTools || undefined}>
+        <div className="composer-controls-right">
           {acpMode && !acpPermissionMode ? (
             <button type="button" className="composer-setting" disabled={busy || Boolean(acpModeDisabled)}
               data-tooltip={t(acpMode.name)} data-tooltip-detail={acpModeDisabled}
@@ -2560,25 +2651,6 @@ function SessionComposer(props: ConversationComposerProps) {
               <span className="composer-model-trigger-name" title={activeModelName}>{activeModelName}</span>
             </span>
           ) : null}
-          {typed ? (
-            <button type="button" className={`composer-icon-button composer-action-small${previewOpen ? " is-active" : ""}`}
-              aria-pressed={previewOpen} data-tooltip={t("Markdown 预览")} aria-label={t("Markdown 预览")}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => setPreviewOpen((current) => !current)}>
-              <EyeIcon className="size-3.5" aria-hidden="true" />
-            </button>
-          ) : null}
-          {hasDraft && stash.ready ? (
-            <button type="button" className="composer-icon-button composer-action-small"
-              data-tooltip={t("暂存草稿")} aria-label={t("暂存草稿")} disabled={busy}
-              onClick={() => {
-                swapStashedDraft();
-                toast(t("草稿已暂存"), "success");
-                textarea.current?.focus();
-              }}>
-              <ArchiveIcon className="size-3.5" aria-hidden="true" />
-            </button>
-          ) : null}
           {contextPct !== undefined || usedTokens !== undefined ? (
             <button type="button" className="composer-setting composer-context-meter" data-tone={contextTone}
               aria-expanded={panel === "status"} aria-label={contextMeterLabel}
@@ -2593,14 +2665,6 @@ function SessionComposer(props: ConversationComposerProps) {
                   : usedTokens !== undefined ? formatCompactTokens(usedTokens)
                   : providerName}
               </span>
-            </button>
-          ) : null}
-          {hasCompactDraftTools ? (
-            <button type="button" className="composer-icon-button composer-compact-tools"
-              data-tooltip={t("更多输入操作")} aria-label={t("更多输入操作")}
-              aria-expanded={panel === "composerTools"} aria-controls={panel === "composerTools" ? commandsId : undefined}
-              onClick={(event) => panel === "composerTools" ? closePanel() : openPanel("composerTools", undefined, event.currentTarget)}>
-              <MoreHorizontalIcon className="size-3.5" aria-hidden="true" />
             </button>
           ) : null}
         </div>
@@ -2707,7 +2771,7 @@ function SessionComposer(props: ConversationComposerProps) {
           {!standalone ? (
             <div className="composer-footer-right">
               <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery }}
-                submitting={submitting || sending || optimisticBusy} followupAt={props.followupAt} />
+                submitting={submitting || sending || optimisticBusy} followupAt={props.followup?.nextRunAt ?? props.followupAt} />
               <button type="button" className="composer-footer-pill composer-footer-search"
                 data-tooltip={t("搜索对话与消息")} data-tooltip-detail={shortcuts.search ? shortcutLabel(shortcuts.search) : undefined}
                 aria-label={t("搜索对话与消息")}
@@ -2734,7 +2798,7 @@ function DraftAttachmentCard({ file, disabled, onPreview, onRemove }: {
   onRemove: () => void;
 }) {
   const [src, setSrc] = useState<string>();
-  const isImage = isPreviewableImage(file);
+  const isImage = isPreviewableImageFile(file);
   useEffect(() => {
     if (!isImage) return;
     const url = URL.createObjectURL(file);
@@ -2762,7 +2826,7 @@ function DraftAttachmentCard({ file, disabled, onPreview, onRemove }: {
     <li className="composer-attachment-card">
       <span className="composer-attachment-kind" aria-hidden="true">📄</span>
       <span className="composer-attachment-name" title={file.name}>{file.name}</span>
-      <span className="composer-attachment-size">{formatBytes(file.size)}</span>
+      <span className="composer-attachment-size">{formatAttachmentBytes(file.size)}</span>
       <button type="button" className="composer-icon-button" disabled={disabled}
         title={t("移除 {0}", file.name)} aria-label={t("移除 {0}", file.name)} onClick={onRemove}>
         <span aria-hidden="true">×</span>
@@ -2786,7 +2850,7 @@ function DraftImageLightbox({ file, onClose }: { file: File; onClose: () => void
         tabIndex={-1}>
         <header>
           <span className="composer-image-lightbox-title" title={file.name}>
-            {file.name} <small>{formatBytes(file.size)}</small>
+            {file.name} <small>{formatAttachmentBytes(file.size)}</small>
           </span>
           <button type="button" className="ghost-button" onClick={onClose}>{t("关闭")}</button>
         </header>

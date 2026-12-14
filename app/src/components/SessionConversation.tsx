@@ -2,6 +2,7 @@ import {
   ArrowDownIcon,
   ArrowRightLeftIcon,
   ChevronRightIcon,
+  Clock3Icon,
   CopyIcon,
   GitForkIcon,
   HelpCircleIcon,
@@ -1403,6 +1404,21 @@ const TimelineRow = memo(function TimelineRow({
         <pre className="kickoff-prompt-body">{entry.text}</pre>
       </details>
     );
+  }
+  if (entry.kind === "notice" && entry.scheduledFollowup) {
+    const label = t(entry.text);
+    const body = entry.detail;
+    if (view === "inline" || body) {
+      return (
+        <Milestone
+          icon={<Clock3Icon className="size-3.5 text-muted-foreground" aria-hidden="true" />}
+          label={label}
+          tone="notice"
+          view={view}
+          renderBody={body ? () => <ActivityOutput text={body} label={t("定时跟进指令")} /> : undefined}
+        />
+      );
+    }
   }
   if (view === "inline" && (entry.kind === "error" || entry.kind === "notice")) {
     const text = entry.text.trim();

@@ -4028,6 +4028,7 @@ mod tests {
                 system_prompt: "Agent persona".into(),
                 skills: Vec::new(),
                 skill_isolation: true,
+                inherit_global_memory: true,
                 permissions: Default::default(),
                 bot: None,
                 created_at: Utc::now(),

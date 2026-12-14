@@ -255,7 +255,7 @@ async fn assert_conversation_preserved(
         .await
         .unwrap(),
         json!({
-            "messages": [{"id": "held", "text": "held queue message", "attachmentNames": []}],
+            "messages": [{"id": "held", "text": "held queue message", "attachmentNames": [], "attachments": []}],
             "paused": true, "sendingId": null, "error": null,
         })
     );

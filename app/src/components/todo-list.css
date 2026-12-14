@@ -76,7 +76,7 @@
 }
 
 .todo-item-heading { justify-content: space-between; align-items: baseline; }
-.todo-item-heading .todo-title { flex: 1; }
+.todo-item-heading .todo-title { flex: 1; min-width: 0; }
 .todo-item-priority, .todo-item-owner, .todo-item-due, .todo-item-stage {
   display: inline-flex;
   align-items: center;
@@ -84,6 +84,8 @@
 }
 
 .todo-item-priority {
+  flex: none;
+  white-space: nowrap;
   font-size: 0.82rem;
   font-weight: 550;
   color: var(--text-warning);

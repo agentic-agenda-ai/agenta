@@ -52,6 +52,23 @@
   text-underline-offset: 2px;
 }
 
+.md a.md-inline-code-link {
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.md a.md-inline-code-link > code {
+  color: var(--text-accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 2px;
+}
+
+.md a.md-inline-code-link:hover > code {
+  text-decoration-color: currentColor;
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
+}
+
 .t3-chat-scope .md.chat-markdown a:not(.conversation-file-link) {
   color: var(--t3-info-foreground);
   text-decoration: none;
@@ -70,6 +87,10 @@
   color: var(--t3-contrast-foreground);
   font-size: 0.86em;
   font-family: var(--font-mono);
+}
+
+.t3-chat-scope .md.chat-markdown a.md-inline-code-link > code {
+  color: var(--t3-info-foreground);
 }
 
 .t3-chat-scope .md.chat-markdown button.conversation-file-link {

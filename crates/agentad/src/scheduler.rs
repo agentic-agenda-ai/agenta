@@ -537,7 +537,15 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
             request
                 .question_answer
                 .map(|qa| serde_json::json!({ "questionAnswer": qa }))
-                .or_else(|| member_reply.then(|| serde_json::json!({ "delegationFollowup": true }))),
+                .or_else(|| member_reply.then(|| serde_json::json!({ "delegationFollowup": true })))
+                .or_else(|| {
+                    session_timer.then(|| {
+                        serde_json::json!({
+                            "scheduledFollowup": true,
+                            "routineId": request.routine_id,
+                        })
+                    })
+                }),
         )
         .await
     } else {

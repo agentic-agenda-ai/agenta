@@ -1,6 +1,24 @@
 import { t } from "../lib/i18n";
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChevronLeft } from "lucide-react";
+import {
+  BOARD_DETAIL_DEFAULT_WIDTH,
+  BOARD_DETAIL_MAX_WIDTH,
+  BOARD_DETAIL_MIN_WIDTH,
+  LIST_DEFAULT_WIDTH,
+  LIST_MAX_WIDTH,
+  LIST_MIN_WIDTH,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  clampBoardDetailWidth,
+  clampListWidth,
+  clampSidebarWidth,
+  readPaneWidths,
+  writePaneWidths,
+  type PaneWidths,
+} from "../lib/paneLayout";
+import { PaneResizer } from "./PaneResizer";
 import type { ArchiveSessionParams, PendingAction, Project, ResolveActionParams, Session, SessionEvent,
   Todo, UpdateSessionSidebarParams, Workspace } from "../protocol";
 import { useApp } from "../state";
@@ -31,6 +49,7 @@ import { GroupsView } from "./GroupsView";
 import { SettingsView } from "./SettingsView";
 import { RuntimesView } from "./RuntimesView";
 import { RoutinesView } from "./RoutinesView";
+import { MemoriesView } from "./MemoriesView";
 import { BackgroundLimitsSettings } from "./BackgroundLimitsSetting";
 import { AppearanceSettings } from "./InterfaceSettings";
 import { ShortcutsSettings } from "./ShortcutsSettings";
@@ -64,6 +83,7 @@ const settingsTabs = [
   { id: "backgroundLimits", label: "后台限流", icon: "limits" },
   { id: "agents", label: "Agent 库", icon: "agent" },
   { id: "groups", label: "小组", icon: "team" },
+  { id: "memories", label: "记忆", icon: "memory" },
   { id: "workspaces", label: "执行目录", icon: "folder" },
   { id: "routines", label: "定时任务", icon: "schedule" },
   { id: "routing", label: "路由规则", icon: "routing" },
@@ -374,6 +394,11 @@ export function MainWindow() {
     setConversationRequest(({ id }) => ({ id: id + 1, reselectedTodoId }));
   }
   const [retainedApprovalTodo, setRetainedApprovalTodo] = useState<{ id: string } | null>(null);
+  const mainRef = useRef<HTMLDivElement>(null);
+  const [paneWidths, setPaneWidths] = useState<PaneWidths>(() => readPaneWidths());
+  useEffect(() => {
+    writePaneWidths(paneWidths);
+  }, [paneWidths]);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>(savedView?.workspaceTab ?? "todo");
   const [sessionMode, setSessionMode] = useState<ConversationMode>(savedView?.sessionMode ?? "standalone");
   const [sessionMenu, setSessionMenu] = useState<SessionMenuAnchor>();
@@ -1396,9 +1421,24 @@ export function MainWindow() {
     <WorkActivity entries={activity} onSelect={openWorkActivity} />
   ) : null;
 
+  const boardLayoutActive = Boolean(todoView && view === "all" && layout === "board");
+  const hasVisibleListPane = Boolean(todoView || conversationView);
+  const mainContainerWidth = () => mainRef.current?.getBoundingClientRect().width;
+  const measureSidebar = () => mainRef.current?.querySelector<HTMLElement>(":scope > .sidebar")?.getBoundingClientRect().width;
+  const measureListPane = () => mainRef.current?.querySelector<HTMLElement>(":scope > .list-pane")?.getBoundingClientRect().width;
+  const measureDetailPane = () => mainRef.current?.querySelector<HTMLElement>(":scope > .detail-pane")?.getBoundingClientRect().width;
+  const appMainStyle = {
+    ...(paneWidths.sidebar !== undefined ? { "--sidebar-user-width": `${paneWidths.sidebar}px` } : {}),
+    ...(paneWidths.list !== undefined ? { "--list-pane-user-width": `${paneWidths.list}px` } : {}),
+    ...(paneWidths.boardDetail !== undefined ? { "--board-detail-user-width": `${paneWidths.boardDetail}px` } : {}),
+  } as CSSProperties;
+
   return (
     <EnvironmentFrame toolbar={{ inert: dialogOpen, quickCapture, activity: workActivity }}>
-      <div className={`app-main${todoView || conversationView ? " todo-main" : view === "inbox" ? " inbox-main" : ""}`}
+      <div ref={mainRef}
+        className={`app-main${todoView || conversationView ? " todo-main" : view === "inbox" ? " inbox-main" : ""}`}
+        style={appMainStyle}
+        data-board-detail-resized={boardLayoutActive && paneWidths.boardDetail !== undefined ? "" : undefined}
         data-agenda-panel={todoView || conversationView ? showNarrowDetail && detailOpen ? "detail" : "list" : undefined}
         inert={dialogOpen}>
         <Sidebar
@@ -1478,6 +1518,22 @@ export function MainWindow() {
             </nav>
           ) : undefined}
         />
+        <PaneResizer
+          className="pane-resizer-sidebar"
+          label={t("调整侧边栏宽度")}
+          value={paneWidths.sidebar ?? SIDEBAR_DEFAULT_WIDTH}
+          min={SIDEBAR_MIN_WIDTH}
+          max={SIDEBAR_MAX_WIDTH}
+          measure={measureSidebar}
+          onResize={(next) => {
+            const activeList = hasVisibleListPane && !boardLayoutActive
+              ? (measureListPane() ?? paneWidths.list ?? LIST_DEFAULT_WIDTH)
+              : 0;
+            const clamped = clampSidebarWidth(next, mainContainerWidth(), activeList);
+            setPaneWidths((prev) => ({ ...prev, sidebar: clamped }));
+          }}
+          onReset={() => setPaneWidths((prev) => ({ ...prev, sidebar: undefined }))}
+        />
 
         {view === "inbox" ? <InboxView onOpenTodo={openCreatedTodo} /> : null}
         {view === "spaces" ? <SpacesView key={activeSpaceId ?? spaceId}
@@ -1493,6 +1549,7 @@ export function MainWindow() {
           settingsTab === "runtimes" ? <RuntimesView />
             : settingsTab === "agents" ? <AgentsView initialWorkerAgentId={workerAgentId} onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />
+            : settingsTab === "memories" ? <MemoriesView />
             : settingsTab === "workspaces" ? <WorkspacesView initialWorkspaceId={settingsWorkspaceId} />
             : settingsTab === "routines" ? <RoutinesView onOpenTodo={openCreatedTodo} />
             : settingsTab === "backgroundLimits" ? <BackgroundLimitsSettings />
@@ -1704,6 +1761,41 @@ export function MainWindow() {
                 </div>
               ) : todoRows}
             </section>
+
+            {boardLayoutActive ? (
+              detailTodo ? (
+                <PaneResizer
+                  className="pane-resizer-list"
+                  label={t("调整详情面板宽度")}
+                  direction={-1}
+                  value={paneWidths.boardDetail ?? BOARD_DETAIL_DEFAULT_WIDTH}
+                  min={BOARD_DETAIL_MIN_WIDTH}
+                  max={BOARD_DETAIL_MAX_WIDTH}
+                  measure={measureDetailPane}
+                  onResize={(next) => {
+                    const sidebarW = measureSidebar() ?? paneWidths.sidebar ?? SIDEBAR_DEFAULT_WIDTH;
+                    const clamped = clampBoardDetailWidth(next, mainContainerWidth(), sidebarW);
+                    setPaneWidths((prev) => ({ ...prev, boardDetail: clamped }));
+                  }}
+                  onReset={() => setPaneWidths((prev) => ({ ...prev, boardDetail: undefined }))}
+                />
+              ) : null
+            ) : (
+              <PaneResizer
+                className="pane-resizer-list"
+                label={t("调整列表宽度")}
+                value={paneWidths.list ?? LIST_DEFAULT_WIDTH}
+                min={LIST_MIN_WIDTH}
+                max={LIST_MAX_WIDTH}
+                measure={measureListPane}
+                onResize={(next) => {
+                  const sidebarW = measureSidebar() ?? paneWidths.sidebar ?? SIDEBAR_DEFAULT_WIDTH;
+                  const clamped = clampListWidth(next, mainContainerWidth(), sidebarW);
+                  setPaneWidths((prev) => ({ ...prev, list: clamped }));
+                }}
+                onReset={() => setPaneWidths((prev) => ({ ...prev, list: undefined }))}
+              />
+            )}
 
             {detailOpen ? <div className="agenda-narrow-back">
               <button type="button" className="navigation-back" ref={narrowBack} onClick={backToList}>

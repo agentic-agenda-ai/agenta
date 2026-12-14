@@ -1101,14 +1101,20 @@ pub fn kickoff_prompt_preview(ctx: &RuntimeContext, todo: &Todo) -> String {
 /// Tells the model which Agenta tools exist and when to reach for them. The
 /// MCP server also publishes schemas, but a model that never looks at its tool
 /// list still needs to know that time and memory are available.
-pub fn agent_tools_hint(is_lead: bool) -> String {
-    let mut hint = String::from(
+pub fn agent_tools_hint(is_lead: bool, runtime: RuntimeKind) -> String {
+    let antigravity = runtime == RuntimeKind::Antigravity;
+    let followup_rule = if antigravity {
+        "- schedule_followup：用于长时间等待（如 30 分钟以上、跨天、等外部回复或需要跨重启持久化），为当前会话安排一次自动跟进；调用后请先结束本轮，到点会唤醒这段对话。再次调用会替换该会话的待执行跟进。收到包含时间的成功回执后才能告诉用户已安排。调用失败时向用户说明原因。若只是几分钟内的短时等待（如构建、部署、热身或脚本检查），优先使用运行时内置 schedule 工具保持当前会话运行态。"
+    } else {
+        "- schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前会话安排一次自动跟进；到点会唤醒这段对话。再次调用会替换该会话的待执行跟进。收到包含时间的成功回执后才能告诉用户已安排。调用失败时向用户说明原因。"
+    };
+    let mut hint = format!(
         "Agenta 工具（MCP，服务名 agenta）：\n\
          - get_todo_context：每次接手或续跑时，读取当前 Todo 的最新目标、完成标准和状态，用户编辑后以工具返回的新值为准。\n\
          - ask_user：把问题持久保存到「需要我」。后台或还有独立工作可做时用 mode=continue（默认），继续做不依赖答复的工作。前台在线且支持原生提问（如 Codex 的 request_user_input）时，用原生工具在当前回合等回答。没有原生工具且下一步依赖答复时，用 mode=await；收到答复后直接继续，若收到保存回执，Agenta 会将后续答复送回原会话。等待时把依赖用户决定的部分留待答复后执行。\n\
-         - schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前会话安排一次自动跟进；到点会唤醒这段对话。再次调用会替换该会话的待执行跟进。收到包含时间的成功回执后才能告诉用户已安排。调用失败时向用户说明原因。\n\
+         {followup_rule}\n\
          - cancel_followup：不再需要跟进时取消。\n\
-         - recall：只读检索用户记下的记忆（本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用；记忆由用户手动维护，阶段进展请用 report_progress。\n\
+         - recall：只读检索用户记下的记忆（全局公共、本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用；记忆由用户手动维护，阶段进展请用 report_progress。\n\
          - 达成阶段结果或遇到阻塞时，用 report_progress 汇报百分比和简短说明。主会话更新 Todo 整体进度，成员分工会话只更新自己的进度。\n\
          - 通过 request_approval 提交 GitHub PR 评论。主会话还可提交 Todo 验收（todoComplete）或飞书最终结果（larkReply）。符合群触发策略的飞书结果可自动投递，其余动作需要用户批准。\n\
          - link_pull_request：用 gh 建好 PR 后，把 PR 记在当前 Todo 上；CI 失败、review 要求修改或合并时会回到这段对话。\n\
@@ -1128,7 +1134,11 @@ pub fn agent_tools_hint(is_lead: bool) -> String {
              完成后直接回复结论、证据和未决问题，交给组长汇总，无需等待采纳。不要再次分派，禁止调用 request_approval(todoComplete)。",
         );
     }
-    hint.push_str("\n不要用 sleep 或轮询等待；用 schedule_followup。");
+    if antigravity {
+        hint.push_str("\n不要用 sleep 或轮询等待；几分钟内的短时等待优先用运行时原生 schedule 保持会话运行态，长时间或需跨重启的等待用 schedule_followup。");
+    } else {
+        hint.push_str("\n不要用 sleep 或轮询等待；用 schedule_followup。");
+    }
     hint
 }
 
@@ -1281,15 +1291,20 @@ mod tests {
 
     #[test]
     fn delegation_hints_separate_member_reports_from_todo_acceptance() {
-        let lead = agent_tools_hint(true);
+        let lead = agent_tools_hint(true, RuntimeKind::Codex);
         assert!(lead.contains("同一个 Todo") && lead.contains("assignment_id（成员会话 ID）"));
         assert!(lead.contains("todo_id") && lead.contains("采纳不会完成主 Todo"));
         assert!(lead.contains("队列暂停") && lead.contains("提交主 Todo 验收"));
-        let member = agent_tools_hint(false);
+        assert!(lead.contains("不要用 sleep 或轮询等待；用 schedule_followup。"));
+        let member = agent_tools_hint(false, RuntimeKind::Codex);
         assert!(member.contains("report_progress") && member.contains("只更新自己的进度"));
         assert!(member.contains("直接回复结论"));
         assert!(member.contains("禁止调用 request_approval(todoComplete)"));
         assert!(!member.contains("accept_delegation"));
+
+        let ag = agent_tools_hint(true, RuntimeKind::Antigravity);
+        assert!(ag.contains("原生 schedule"));
+        assert!(ag.contains("长时间或需跨重启的等待用 schedule_followup"));
     }
 
     #[test]
@@ -1402,6 +1417,7 @@ mod tests {
                 system_prompt: String::new(),
                 skills: Vec::new(),
                 skill_isolation: false,
+                inherit_global_memory: true,
                 permissions: Default::default(),
                 bot: None,
                 created_at: now,
@@ -1537,6 +1553,7 @@ done
                 system_prompt: String::new(),
                 skills: Vec::new(),
                 skill_isolation: false,
+                inherit_global_memory: true,
                 permissions: Default::default(),
                 bot: None,
                 created_at: chrono::Utc::now(),

@@ -508,6 +508,8 @@ pub struct Agent {
     // Older agents already had an enforced allowlist, including empty lists.
     #[serde(default = "legacy_skill_isolation")]
     pub skill_isolation: bool,
+    #[serde(default = "default_inherit_global_memory")]
+    pub inherit_global_memory: bool,
     pub permissions: AgentPermissions,
     pub bot: Option<BotBinding>,
     pub created_at: DateTime<Utc>,
@@ -515,6 +517,10 @@ pub struct Agent {
 }
 
 fn legacy_skill_isolation() -> bool {
+    true
+}
+
+fn default_inherit_global_memory() -> bool {
     true
 }
 
@@ -1410,6 +1416,7 @@ pub struct TodoBackground {
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename_all = "snake_case")]
 pub enum MemoryScope {
+    Global,
     Todo,
     Group,
     Agent,
@@ -1418,6 +1425,7 @@ pub enum MemoryScope {
 impl MemoryScope {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Global => "global",
             Self::Todo => "todo",
             Self::Group => "group",
             Self::Agent => "agent",
@@ -1426,6 +1434,7 @@ impl MemoryScope {
 
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
+            "global" => Self::Global,
             "todo" => Self::Todo,
             "group" => Self::Group,
             "agent" => Self::Agent,
@@ -1486,6 +1495,20 @@ pub struct AddMemoryParams {
     pub scope: MemoryScope,
     pub scope_id: Id,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UpdateMemoryParams {
+    pub id: Id,
+    pub content: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope: Option<MemoryScope>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -2693,10 +2716,24 @@ pub struct SendMessageParams {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct QueuedAttachment {
+    pub index: usize,
+    pub name: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub storage_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct QueuedConversationMessage {
     pub id: Id,
     pub text: String,
     pub attachment_names: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<QueuedAttachment>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -2780,6 +2817,9 @@ pub struct CreateAgentParams {
     pub skill_isolation: Option<bool>,
     #[serde(default)]
     #[ts(optional = nullable)]
+    pub inherit_global_memory: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
     pub permissions: Option<AgentPermissions>,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -2810,6 +2850,9 @@ pub struct UpdateAgentParams {
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
     pub skill_isolation: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub inherit_global_memory: Option<bool>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub permissions: Option<AgentPermissions>,

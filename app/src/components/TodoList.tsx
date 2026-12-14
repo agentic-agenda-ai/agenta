@@ -13,6 +13,7 @@ import {
 import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { isTurnOutcome, todoAttention, todoStepLabel, turnOutcomeLabel, type TodoNextStep, type TodoUnreadResult } from "../lib/todoLifecycle";
 import { echoesTodoTitle, todoRowContext } from "../lib/todoPresentation";
+import { syncElementAnimations } from "../lib/visibleAnimation";
 import type { TodayBucket, TodayEntry } from "../lib/todoAgenda";
 import { Avatar, EmptyState } from "./ui";
 import "./todo-list.css";
@@ -45,7 +46,7 @@ export function TodoGroupTitle({ id, label, count }: { id: string; label: string
 }
 
 export function TodoStepIcon({ step }: { step: TodoNextStep }) {
-  if (step.kind === "running") return <span className="running-spinner" aria-hidden="true" />;
+  if (step.kind === "running") return <span ref={syncElementAnimations} className="running-spinner" aria-hidden="true" />;
   if (step.kind === "followup") return <Clock3 className="followup-clock" size={14} aria-hidden="true" />;
   if (isTurnOutcome(step.kind)) return null;
   const Icon = step.kind === "attention" && step.actionId ? MessageCircleQuestion

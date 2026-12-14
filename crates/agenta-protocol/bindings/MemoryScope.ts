@@ -5,4 +5,4 @@
  * across sessions, a group shares reusable lessons, an Agent keeps personal
  * preferences.
  */
-export type MemoryScope = "todo" | "group" | "agent";
+export type MemoryScope = "global" | "todo" | "group" | "agent";

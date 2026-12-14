@@ -541,19 +541,13 @@ async function run() {
     await fill(field, "/");
     await shows(composerPalette, "/model");
     await fill(field, "keep me");
-    await click(compactTools);
-    await shows(`${composerPalette} .composer-palette__heading`, "更多输入操作");
-    assert.equal(await page((selector) => document.querySelectorAll(selector).length, composerOptions), 2);
-    await click(composerOptions, "Markdown 预览");
-    await shows(".conversation-prompt-preview", "keep me");
-    await setComposerWidth("481px");
-    assert.equal(await visibleComposerMore(), false, "The Todo composer should hide more actions at 481px with a draft");
-    await click('button[aria-label="Markdown 预览"][aria-pressed="true"]');
-    await setComposerWidth("480px");
-    await click(compactTools);
-    await click(composerOptions, "暂存草稿");
-    await value(field, "");
-    await setComposerWidth("");
+    assert.equal(await visibleComposerMore(), false, "More draft tools remain removed with a draft at 480px");
+    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="Markdown 预览"]'))), false);
+    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="暂存草稿"]'))), false);
+    await click('[aria-label="编辑消息"]');
+    await click(".conversation-rewind-dialog button", "编辑消息，保留当前文件");
+    await shows(".composer-stash-preview", "keep me");
+    const rewindsBeforeBlocked = await count("session.rewind");
     await fill(field, "current draft");
     await click('[aria-label="编辑消息"]');
     await shows(".conversation-rewind-dialog", "请先腾出草稿或暂存位置");
@@ -561,7 +555,7 @@ async function run() {
       "编辑消息，保留当前文件": true,
       "同时恢复到当时的文件": true,
     });
-    assert.equal(await count("session.rewind"), 0);
+    assert.equal(await count("session.rewind"), rewindsBeforeBlocked);
     await click(".conversation-rewind-dialog button", "取消");
     await value(field, "current draft");
     await shows(".composer-stash-preview", "keep me");
@@ -570,6 +564,7 @@ async function run() {
     await click(".conversation-rewind-dialog button", "编辑消息，保留当前文件");
     await value(field, "Restored earlier prompt");
     await shows(".composer-stash-preview", "current draft");
+    await setComposerWidth("");
     log("CONV-10");
 
     await click(".composer-stash-actions button", "清空");
@@ -1125,9 +1120,20 @@ async function run() {
       window.fixture.update({ status: "failed", turnId: null });
     });
     await shows(".transcript-message.is-optimistic.is-failed", "发送失败");
-    await click('button[aria-label="暂存草稿"]');
+    await click(".transcript-message.is-optimistic.is-failed .transcript-optimistic-btn", "放回输入框");
+    await value(field, "First message failing later");
     await shows(".composer-stash-preview", "Keep my new draft");
+    await page(() => { window.fixture.update({ status: "waiting_input", turnId: null }); });
+    const retrySendBefore2 = await count("session.send");
+    await click(".composer-send-actions .send-button");
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.send").length > n, retrySendBefore2);
+    await value(field, "");
     await fill(field, "A third draft");
+    await page(() => {
+      window.fixture.event("error", null, { text: "运行时出错：Authentication required" });
+      window.fixture.update({ status: "failed", turnId: null });
+    });
+    await shows(".transcript-message.is-optimistic.is-failed", "发送失败");
     await click(".transcript-message.is-optimistic.is-failed .transcript-optimistic-btn", "放回输入框");
     await until(() => [...document.querySelectorAll("[data-toast]")].some((toast) => toast.innerText.includes("请先腾出草稿")));
     await value(field, "A third draft");
@@ -1241,10 +1247,9 @@ async function run() {
     assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-left .standalone-directory"))), true);
     await fill(field, "Keep the narrow draft");
     await page(() => { document.querySelector('[data-slot="composer-shell"]').style.maxWidth = "376px"; });
-    await click('button[aria-label="更多输入操作"]');
-    await shows(".composer-palette:popover-open", "Markdown 预览");
-    await shows(".composer-palette:popover-open", "暂存草稿");
-    await press("Escape");
+    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="更多输入操作"]'))), false);
+    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="Markdown 预览"]'))), false);
+    assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="暂存草稿"]'))), false);
     await value(field, "Keep the narrow draft");
     await page(() => { document.querySelector('[data-slot="composer-shell"]').style.maxWidth = ""; });
     await fill(field, "");
@@ -1343,11 +1348,6 @@ async function run() {
     await value(field, "/maas-mix");
     await press("Tab");
     await value(field, "$maas-mixinfer-diagnosis ");
-    await click('button[aria-label="Markdown 预览"]');
-    await click(".conversation-prompt-preview .conversation-skill-token");
-    await shows(skillDialog + " h2", "maas-mixinfer-diagnosis");
-    await dismissSkill();
-    await click('button[aria-label="Markdown 预览"]');
     assert.equal(await count("session.create"), sendsBeforeSkill);
     await fill(field, "@draftfile");
     await shows(".composer-palette:popover-open", "draftfile.md");

@@ -4,7 +4,8 @@ import { astToMarkdown } from "markdown-to-jsx/markdown";
 import { astToJSX, parser, RuleType, type MarkdownToJSX } from "markdown-to-jsx/react";
 import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
 import { Fragment, lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { conversationFileTarget, externalConversationUrl, proseConversationFiles } from "../lib/conversation-links";
+import { conversationFileTarget, externalConversationUrl, inlineCodeConversationUrl, proseConversationFiles } from "../lib/conversation-links";
+import { parseConversationMarkdown } from "../lib/conversation-markdown";
 import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
 import { skillMentionRanges } from "../lib/skillMentions";
@@ -302,8 +303,14 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
           return <CodeBlock key={key} code={node.text} {...fenceInfo(node)} pending={node === pendingCode}
             onOpenFile={onOpenFile} english={english} />;
         case RuleType.codeInline: {
-          const file = (onOpenFile || skillLinks) && !state.inAnchor ? conversationFileTarget(node.text) : undefined;
           const code = <code dir="ltr">{node.text}</code>;
+          if (state.inAnchor) return <Fragment key={key}>{code}</Fragment>;
+          const href = inlineCodeConversationUrl(node.text);
+          if (href) {
+            return <a key={key} href={href} target="_blank" rel="noreferrer noopener"
+              className="md-inline-code-link">{code}</a>;
+          }
+          const file = (onOpenFile || skillLinks) ? conversationFileTarget(node.text) : undefined;
           return <Fragment key={key}>{linkedFile(file, code)}</Fragment>;
         }
         case RuleType.link: {
@@ -401,7 +408,7 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
   const noteBodies = new Map<string, ReactNode>();
   for (const note of notes.values()) {
     const source = note.body.replace(/\n(?: {2,4}|\t)/g, "\n");
-    const noteAst = parser(`${source}\n\n${definitions}`, {
+    const noteAst = parseConversationMarkdown(`${source}\n\n${definitions}`, {
       ...parserOptions,
       slugify: (text) => `${note.id}-${headingSlug(text)}`,
     });
@@ -442,7 +449,10 @@ export const Markdown = memo(function Markdown({
 }) {
   const scope = useId();
   // Keep the full AST so a definition streamed later can resolve earlier references.
-  const ast = useMemo(() => parser(text, { ...parserOptions, optimizeForStreaming: streaming }), [text, streaming]);
+  const ast = useMemo(
+    () => parseConversationMarkdown(text, { ...parserOptions, optimizeForStreaming: streaming }),
+    [text, streaming],
+  );
   const rendered = useMemo(
     () => renderMarkdown(ast, scope, onOpenFile, streaming ? text : undefined, skillLinks),
     [ast, onOpenFile, scope, streaming, text, skillLinks],

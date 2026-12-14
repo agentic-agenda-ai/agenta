@@ -251,6 +251,23 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
     }
   }
 
+  async function toggleGlobalMemory(next: boolean) {
+    if (savingPerm) return;
+    setSavingPerm(true);
+    try {
+      await rpc("agent.update", {
+        agentId: agent.id,
+        inheritGlobalMemory: next,
+      });
+      await refresh();
+      toast(t(next ? "已开启继承全局公共记忆" : "已关闭继承全局公共记忆"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setSavingPerm(false);
+    }
+  }
+
   return (
     <>
       <div className="settings-entity-block">
@@ -343,6 +360,15 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
           ) : null}
         </div>
         <button className="ghost-button" onClick={editSkills}><ShapesIcon size={14} aria-hidden="true" />{t("编辑技能")}</button>
+      </div>
+      <div className="settings-entity-block">
+        <label className="skill-row">
+          <span className="skill-row-text">
+            <span>{t("继承全局公共记忆")}</span>
+            <span className="skill-note">{t("开启后自动加载全局公共记忆并在 recall 时检索；关闭后仅使用个人、小组与当前 Todo 记忆。")}</span>
+          </span>
+          <ToggleSwitch checked={agent.inheritGlobalMemory !== false} disabled={savingPerm} onChange={(value) => void toggleGlobalMemory(value)} />
+        </label>
       </div>
       <div className="settings-entity-block agent-setting-action">
         <div>
@@ -522,6 +548,7 @@ export function AgentFormModal({
   );
   const [skillIsolation, setSkillIsolation] = useState(agent?.skillIsolation ?? false);
   const [skills, setSkills] = useState<string[]>(agent?.skills ?? []);
+  const [inheritGlobalMemory, setInheritGlobalMemory] = useState(agent?.inheritGlobalMemory ?? true);
   const [saving, setSaving] = useState(false);
 
   const selectedRuntime = runtime === "codex" && accountId
@@ -605,6 +632,7 @@ export function AgentFormModal({
         antigravityPermissionMode: runtime === "antigravity" ? antigravityPermissionMode : undefined,
         systemPrompt: systemPrompt.trim(),
         permissions,
+        inheritGlobalMemory,
       };
       const saved = agent
         ? await rpc<Agent>("agent.update", { agentId: agent.id, ...payload })
@@ -798,6 +826,15 @@ export function AgentFormModal({
           ) : null}
         </div>
       ) : null}
+      <div>
+        <label className="skill-row">
+          <span className="skill-row-text">
+            <span>{t("继承全局公共记忆")}</span>
+            <span className="skill-note">{t("开启后自动加载全局公共记忆并在 recall 时检索；关闭后仅使用个人、小组与当前 Todo 记忆。")}</span>
+          </span>
+          <ToggleSwitch checked={inheritGlobalMemory} disabled={saving} onChange={setInheritGlobalMemory} />
+        </label>
+      </div>
       <div>
         <label className="field-label" htmlFor={`${fieldId}-prompt`}>{t("系统提示词（可选）")}</label>
         <textarea id={`${fieldId}-prompt`} className="textarea" value={systemPrompt}

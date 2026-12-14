@@ -246,7 +246,10 @@
 
 .app-main {
   --list-gutter: 14px;
-  --list-pane-width: 372px;
+  --sidebar-default-width: 218px;
+  --sidebar-width: clamp(168px, var(--sidebar-user-width, var(--sidebar-default-width)), min(360px, 38vw));
+  --list-pane-default-width: 372px;
+  --list-pane-width: clamp(220px, var(--list-pane-user-width, var(--list-pane-default-width)), min(560px, max(220px, calc(100vw - var(--sidebar-width) - 320px))));
   --list-control-height: 29px;
   flex: 1;
   display: flex;
@@ -255,7 +258,7 @@
 
 
 .sidebar {
-  width: 218px;
+  width: var(--sidebar-width);
   flex: none;
   background: var(--bg-deep);
   border-right: 1px solid var(--border);
@@ -263,6 +266,49 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+
+.pane-resizer {
+  position: relative;
+  flex: none;
+  width: 9px;
+  margin-inline: -4px -5px;
+  z-index: 6;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.pane-resizer::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+
+.pane-resizer:hover::after {
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.pane-resizer:focus-visible::after,
+.pane-resizer[data-dragging="true"]::after {
+  background: var(--accent);
+}
+
+body[data-pane-resizing="col"] {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+@media (max-width: 920px) {
+  .app-main > .pane-resizer {
+    display: none;
+  }
 }
 
 .side-nav {
@@ -479,7 +525,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .side-signals .running-spinner {
+  .running-spinner,
+  .spin {
     animation: none;
   }
 }
@@ -516,7 +563,7 @@
   border: 1.75px solid var(--accent-soft);
   border-top-color: var(--accent);
   flex: none;
-  animation: agenta-spin 0.85s linear infinite;
+  animation: agenta-spin 1s linear infinite;
 }
 
 .side-collection {
@@ -1072,12 +1119,17 @@
 }
 
 .todo-title {
+  display: block;
   font-weight: 600;
   font-size: 1.024rem;
   line-height: 1.35;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.todo-title,
 .todo-heading {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -2485,6 +2537,19 @@
   border-right: 1.4px solid currentColor;
   border-bottom: 1.4px solid currentColor;
   transform: translateY(5px) rotate(-45deg);
+}
+
+.side-icon[data-icon="memory"]::before {
+  inset: 2px 3px;
+  border: 1.5px solid currentColor;
+  border-radius: 3px;
+}
+
+.side-icon[data-icon="memory"]::after {
+  inset: 6px 6px auto 6px;
+  height: 4px;
+  border-top: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
 }
 
 .settings-nav-item:hover {
@@ -4325,7 +4390,7 @@ label.field-label {
   border: 2px solid var(--border-strong);
   border-top-color: var(--accent);
   border-radius: 50%;
-  animation: spin 0.8s linear infinite;
+  animation: spin 1s linear infinite;
 }
 
 @keyframes spin {
@@ -4336,21 +4401,18 @@ label.field-label {
 
 @media (max-width: 1020px) {
   .app-main {
-    --list-pane-width: 320px;
-  }
-
-  .sidebar {
-    width: 190px;
+    --sidebar-default-width: 190px;
+    --list-pane-default-width: 320px;
   }
 }
 
 @media (max-width: 900px) {
   .app-main {
-    --list-pane-width: min(320px, 30vw);
+    --list-pane-default-width: min(320px, 30vw);
   }
 
   :is(.todo-main, .inbox-main) > .sidebar {
-    width: min(190px, 24vw);
+    width: min(var(--sidebar-width), 24vw);
   }
 
   .todo-main > .list-pane {
@@ -5208,48 +5270,6 @@ label.field-label {
   padding-block: 6px;
   border-block-start: 1px solid var(--border);
   font-size: 0.88rem;
-}
-
-.memory-composer {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  margin-block-end: 8px;
-}
-
-.memory-composer textarea {
-  flex: 1;
-  min-width: 0;
-  padding: 8px 10px;
-  background: var(--panel);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  font: inherit;
-  font-size: 0.92rem;
-  resize: vertical;
-}
-
-.memory-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding-block: 9px;
-  border-block-start: 1px solid var(--border);
-}
-
-.memory-row:first-child {
-  border-block-start: none;
-}
-
-.memory-copy {
-  flex: 1;
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-  font-size: 0.92rem;
-  white-space: pre-wrap;
 }
 
 .memory-group {

@@ -23,6 +23,7 @@ import { conversationTabKey, type ConversationTab } from "../../lib/conversation
 import { followupLabel, sessionStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 import { cn } from "../../lib/cn";
+import { syncElementAnimations } from "../../lib/visibleAnimation";
 import { sessionTurnOutcome, turnOutcomeLabel } from "../../lib/todoLifecycle";
 import type { Session, SessionTurnOutcome } from "../../protocol";
 import "../conversation-navigation.css";
@@ -354,7 +355,7 @@ export function ChatTabStrip({
                     }}
                   >
                     {sessionState === "running" ? (
-                      <span className="running-spinner conversation-tab-spinner" aria-hidden="true" />
+                      <span ref={syncElementAnimations} className="running-spinner conversation-tab-spinner" aria-hidden="true" />
                     ) : sessionState === "waiting_approval" || sessionState === "waiting_question" ? (
                       <span className="conversation-tab-attention-dot" aria-hidden="true" />
                     ) : sessionState === "waiting_followup" ? (

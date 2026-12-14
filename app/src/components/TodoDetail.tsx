@@ -46,7 +46,7 @@ import { copyTextWithFeedback } from "../lib/clipboard";
 import { todoHandoffMarkdown } from "../lib/todoHandoff";
 import {
   compareTodoRequests, isChiefReviewActive, isRestartAttention, isTurnOutcome, sessionTurnOutcome,
-  todoDependentIds, todoSessionFollowups, type TodoNextStep,
+  todoDependentIds, todoSessionFollowupDetails, type TodoNextStep,
 } from "../lib/todoLifecycle";
 import { reviewTeamProgress, todoStepInfo } from "../lib/todoPresentation";
 import { TodoStageIcon, TodoStepIcon, TodoTurnResult } from "./TodoList";
@@ -252,9 +252,13 @@ export function TodoDetail({
     }
     return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }, [bootstrap?.sessions, deletedSessionIds, recentSessions, todo.id]);
-  const sessionFollowups = useMemo(
-    () => todoSessionFollowups(todo, sessions, bootstrap?.routines ?? []),
+  const sessionFollowupDetails = useMemo(
+    () => todoSessionFollowupDetails(todo, sessions, bootstrap?.routines ?? []),
     [todo, sessions, bootstrap?.routines],
+  );
+  const sessionFollowups = useMemo(
+    () => new Map([...sessionFollowupDetails.entries()].map(([id, detail]) => [id, detail.nextRunAt])),
+    [sessionFollowupDetails],
   );
   const progress = todo.progressReport;
   const progressAgent = progress && bootstrap?.agents.find((agent) => agent.id === progress.agentId);
@@ -1848,6 +1852,7 @@ export function TodoDetail({
             }}
             onDraftTargetChange={updateDraftTarget}
             events={events} connected={online}
+            followup={displayedSession && sessionFollowupDetails.get(displayedSession.id)}
             followupAt={displayedSession && sessionFollowups.get(displayedSession.id)}
             submitting={detailBusy} stopping={displayedSession !== undefined && stopping === displayedSession.id}
             draftKey={composerKey}

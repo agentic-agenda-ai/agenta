@@ -58,7 +58,9 @@ type PlanEntry = TimelineSource & { kind: "plan"; steps: PlanStep[]; inactive?: 
 type FeedbackEntry = TimelineSource & {
   kind: "notice" | "error" | "status";
   text: string;
+  detail?: string;
   kickoff?: boolean;
+  scheduledFollowup?: boolean;
   turnInterrupted?: boolean;
 };
 type ModelHandoff = { from: string; to: string };
@@ -1179,6 +1181,16 @@ function parseQuestionAnswer(
         const text = event.text ?? "";
         if (data.delegationFollowup === true) {
           entries.push({ kind: "notice", text: "成员已回复，Agenta 已通知组长核对交付", ...source });
+          break;
+        }
+        if (data.scheduledFollowup === true) {
+          entries.push({
+            kind: "notice",
+            text: "定时跟进已触发",
+            ...(text.trim() ? { detail: text.trim() } : {}),
+            scheduledFollowup: true,
+            ...source,
+          });
           break;
         }
         if (data.autoResume === true) {

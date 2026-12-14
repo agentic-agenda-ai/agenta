@@ -16,8 +16,9 @@ use agenta_protocol::{
     GroupMemberDetail, LinkPullRequestParams, ListMemoriesParams, Membership, Memory, MemoryScope,
     PendingAction, PendingActionStatus, PullRequestLink, PullRequestReview, PullRequestState,
     RecallParams, RememberParams, ReportProgressParams, RequestApprovalParams, ResolveActionParams,
-    Routine, RpcError, ScheduleFollowupParams, ServerEvent, Session, SourceKind, SourceRef,
-    SteerDelegationParams, Todo, TodoContext, TodoStatus, UpdateTodoParams,
+    Routine, RpcError, ScheduleFollowupParams, SendMessageParams, ServerEvent, Session,
+    SessionStatus, SourceKind, SourceRef, SteerDelegationParams, Todo, TodoContext, TodoStatus,
+    UpdateMemoryParams, UpdateTodoParams,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
@@ -413,11 +414,121 @@ pub(crate) async fn cancel_followup(
     Ok(cancelled.len())
 }
 
+pub(crate) async fn run_followup_now(
+    state: &AppState,
+    session_id: &str,
+) -> Result<bool, RpcError> {
+    let scope = load_scope(state, session_id).await?;
+    let todo = require_todo(&scope)?;
+    if todo.status == TodoStatus::Archived {
+        return Err(conflict("Todo 已归档，无法继续定时跟进"));
+    }
+    if todo.status == TodoStatus::Blocked {
+        return Err(conflict("Todo 当前处于阻塞状态"));
+    }
+    if scope.session.status == SessionStatus::Completed
+        || scope
+            .session
+            .assignment
+            .as_ref()
+            .is_some_and(|work| work.accepted_at.is_some())
+    {
+        return Err(conflict("当前会话已完成或已采纳，无法继续定时跟进"));
+    }
+
+    let sessions = state
+        .store
+        .sessions_for_todo(&todo.id)
+        .await
+        .map_err(internal)?;
+    let is_sole_primary = scope.session.assignment.is_none()
+        && sessions
+            .iter()
+            .filter(|s| {
+                s.assignment.is_none()
+                    && !matches!(s.status, SessionStatus::Archived | SessionStatus::Completed)
+            })
+            .count()
+            == 1;
+
+    let routines_list = routines::list(&state.store).await.map_err(internal)?;
+    let matches_todo = |routine: &Routine| {
+        routine.enabled
+            && routine.next_run_at.is_some()
+            && routine.todo_id.as_deref() == Some(todo.id.as_str())
+            && (todo.status.is_open()
+                || (todo.status == TodoStatus::Done && routine.continues_completed_todo(todo)))
+    };
+    let bound = routines_list
+        .iter()
+        .find(|routine| {
+            matches_todo(routine)
+                && routine.origin_session_id.as_deref() == Some(scope.session.id.as_str())
+                && matches!(
+                    scope.session.status,
+                    SessionStatus::WaitingInput | SessionStatus::Interrupted
+                )
+        })
+        .cloned();
+    let routine = match bound {
+        Some(routine) => routine,
+        None if is_sole_primary && scope.session.status == SessionStatus::WaitingInput => {
+            routines_list
+                .into_iter()
+                .find(|routine| matches_todo(routine) && routine.origin_session_id.is_none())
+                .ok_or_else(|| conflict("当前没有待执行的定时跟进"))?
+        }
+        None => return Err(conflict("当前没有待执行的定时跟进")),
+    };
+
+    Box::pin(crate::rpc::send_session_with_metadata_locked(
+        state,
+        SendMessageParams {
+            session_id: scope.session.id.clone(),
+            text: routine.prompt.clone(),
+            attachments: None,
+        },
+        Some(json!({
+            "scheduledFollowup": true,
+            "routineId": routine.id,
+        })),
+    ))
+    .await?;
+
+    if routine.origin_session_id.is_some() {
+        let cancelled = routines::cancel_followup(&state.store, &scope.session.id, &todo.id)
+            .await
+            .map_err(internal)?;
+        for id in cancelled {
+            state.broadcast(ServerEvent::RoutineRemoved { id });
+        }
+    } else if routine.cadence == agenta_protocol::Cadence::Once {
+        routines::delete(&state.store, &routine.id)
+            .await
+            .map_err(internal)?;
+        state.broadcast(ServerEvent::RoutineRemoved {
+            id: routine.id.clone(),
+        });
+    }
+    state.broadcast(ServerEvent::BackgroundChanged {
+        todo_id: todo.id.clone(),
+    });
+    Ok(true)
+}
+
 fn resolve_scope_id(
     scope: &SessionScope,
     requested: MemoryScope,
+    inherit_global: bool,
 ) -> Result<(MemoryScope, String), RpcError> {
     match requested {
+        MemoryScope::Global => {
+            if inherit_global {
+                Ok((MemoryScope::Global, memory::GLOBAL_SCOPE_ID.to_string()))
+            } else {
+                Err(conflict("当前 Agent 已关闭继承全局公共记忆"))
+            }
+        }
         MemoryScope::Todo => Ok((
             MemoryScope::Todo,
             require_todo(scope)?.id.clone(),
@@ -443,13 +554,24 @@ pub(crate) async fn remember(
 
 pub(crate) async fn recall(state: &AppState, params: RecallParams) -> Result<Vec<Memory>, RpcError> {
     let scope = load_scope(state, &params.session_id).await?;
+    let inherit_global = state
+        .store
+        .get_agent(&scope.session.agent_id)
+        .await
+        .map_err(internal)?
+        .is_none_or(|agent| agent.inherit_global_memory);
     let mut scopes = Vec::new();
     let wanted = params.scope;
-    for candidate in [MemoryScope::Todo, MemoryScope::Group, MemoryScope::Agent] {
+    for candidate in [
+        MemoryScope::Global,
+        MemoryScope::Todo,
+        MemoryScope::Group,
+        MemoryScope::Agent,
+    ] {
         if wanted.is_some_and(|wanted| wanted != candidate) {
             continue;
         }
-        if let Ok((scope, id)) = resolve_scope_id(&scope, candidate) {
+        if let Ok((scope, id)) = resolve_scope_id(&scope, candidate, inherit_global) {
             scopes.push((scope, id));
         }
     }
@@ -461,6 +583,27 @@ pub(crate) async fn recall(state: &AppState, params: RecallParams) -> Result<Vec
     )
     .await
     .map_err(internal)
+}
+
+pub(crate) async fn update_memory(
+    state: &AppState,
+    params: UpdateMemoryParams,
+) -> Result<Memory, RpcError> {
+    let memory = memory::update(
+        &state.store,
+        &params.id,
+        &params.content,
+        params.scope,
+        params.scope_id.as_deref(),
+        Utc::now(),
+    )
+    .await
+    .map_err(invalid_params)?
+    .ok_or_else(|| not_found("记忆不存在"))?;
+    state.broadcast(ServerEvent::MemoryUpserted {
+        memory: memory.clone(),
+    });
+    Ok(memory)
 }
 
 pub(crate) async fn list_memories(

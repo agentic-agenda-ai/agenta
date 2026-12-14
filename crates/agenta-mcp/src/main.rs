@@ -854,7 +854,7 @@ fn tools() -> Value {
         },
         {
             "name": "schedule_followup",
-            "description": "为当前 Todo 安排一次自动跟进。到点后 Agenta 会唤醒这段对话。同一会话同一 Todo 只保留一个待执行跟进，再次调用会替换它。收到包含时间的成功回执后再告诉用户已安排，失败时说明原因。",
+            "description": "为当前 Todo 安排一次跨回合/跨重启的自动跟进。适合较长时间等待（如 30 分钟以上、跨天或等外部回复）；若运行时具备原生会中 schedule 工具且仅需几分钟短时等待，优先用原生 schedule 保持运行态。调用 schedule_followup 后会先结束当前回合，到点由 Agenta 唤醒这段对话。同一会话同一 Todo 只保留一个待执行跟进，再次调用会替换它。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -872,12 +872,12 @@ fn tools() -> Value {
         },
         {
             "name": "recall",
-            "description": "只读检索用户记下的记忆（本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用。",
+            "description": "只读检索用户记下的记忆（全局公共、本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "关键词；留空返回最近的记忆"},
-                    "scope": {"type": "string", "enum": ["todo", "group", "agent"]},
+                    "scope": {"type": "string", "enum": ["global", "todo", "group", "agent"]},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50}
                 }
             }

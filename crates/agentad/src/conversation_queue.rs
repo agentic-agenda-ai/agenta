@@ -5,8 +5,9 @@ use crate::{
 };
 use agenta_core::Store;
 use agenta_protocol::{
-    CodexTurnOptions, ConversationQueue, QueuedConversationMessage, RpcError, RuntimeKind,
-    SendMessageParams, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
+    CodexTurnOptions, ConversationQueue, QueuedAttachment, QueuedConversationMessage, RpcError,
+    RuntimeKind, SendMessageParams, ServerEvent, Session, SessionEvent, SessionEventKind,
+    SessionStatus, UploadAttachment,
 };
 use agenta_runtime::manager::{RuntimeAttachment, SteerError};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,17 @@ impl Queue {
                 id: entry.id.clone(),
                 text: entry.text.clone(),
                 attachment_names: entry.attachments.iter().map(|file| file.name.clone()).collect(),
+                attachments: entry.attachments.iter().enumerate().map(|(index, file)| QueuedAttachment {
+                    index,
+                    name: file.name.clone(),
+                    mime_type: file.mime_type.clone(),
+                    storage_key: file
+                        .path
+                        .parent()
+                        .and_then(|parent| parent.file_name())
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned),
+                }).collect(),
             }).collect(),
             paused: self.paused,
             sending_id: self.sending_id.clone(),
@@ -62,6 +74,8 @@ pub(crate) struct QueueItemParams {
     pub session_id: String,
     id: String,
     text: Option<String>,
+    keep_attachment_indices: Option<Vec<usize>>,
+    add_attachments: Option<Vec<UploadAttachment>>,
     // Omitted by older clients. An explicit null targets an idle Codex session.
     #[serde(default, deserialize_with = "deserialize_turn_target")]
     expected_turn_id: Option<Option<String>>,
@@ -100,6 +114,28 @@ async fn save(state: &AppState, session_id: &str, queue: &Queue) -> Result<(), R
 
 pub(crate) async fn list(state: &AppState, id: &str) -> Result<ConversationQueue, RpcError> {
     Ok(load(state, id).await?.summary())
+}
+
+pub(crate) async fn attachment(
+    state: &AppState,
+    session_id: &str,
+    id: &str,
+    index: usize,
+) -> Result<UploadAttachment, RpcError> {
+    let _session = get_session(state, session_id).await?;
+    let queue = load(state, session_id).await?;
+    let entry = queue
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| not_found("排队消息不存在"))?;
+    let file = entry
+        .attachments
+        .get(index)
+        .ok_or_else(|| not_found("附件不存在"))?;
+    attachments::read_staged_file(&state.home, session_id, file)
+        .await
+        .map_err(not_found)
 }
 
 pub(crate) async fn enqueue(state: &AppState, params: SendMessageParams) -> Result<ConversationQueue, RpcError> {
@@ -258,13 +294,56 @@ pub(crate) async fn update_item(
             attachments::remove_turn(&entry.attachments).await;
         }
         "session.queueEdit" => {
-            let entry = &mut queue.entries[index];
             let text = params.text.unwrap_or_default().trim().to_owned();
-            if text.is_empty() && entry.attachments.is_empty() {
-                return Err(invalid_params("请输入消息或添加附件"));
+            let editing_attachments = params.keep_attachment_indices.is_some()
+                || params.add_attachments.as_ref().is_some_and(|files| !files.is_empty());
+            if !editing_attachments {
+                let entry = &mut queue.entries[index];
+                if text.is_empty() && entry.attachments.is_empty() {
+                    return Err(invalid_params("请输入消息或添加附件"));
+                }
+                entry.text = text;
+                save(state, &session.id, &queue).await?;
+            } else {
+                let existing = &queue.entries[index].attachments;
+                let kept = match params.keep_attachment_indices {
+                    Some(indices) => {
+                        let mut seen = std::collections::HashSet::with_capacity(indices.len());
+                        let mut selected = Vec::with_capacity(indices.len());
+                        for idx in indices {
+                            if !seen.insert(idx) {
+                                return Err(invalid_params("保留的附件索引重复"));
+                            }
+                            let file = existing.get(idx).ok_or_else(|| invalid_params("附件索引无效"))?;
+                            selected.push(file.clone());
+                        }
+                        selected
+                    }
+                    None => existing.clone(),
+                };
+                let added = attachments::decode(params.add_attachments.unwrap_or_default())
+                    .map_err(invalid_params)?;
+                if text.is_empty() && kept.is_empty() && added.is_empty() {
+                    return Err(invalid_params("请输入消息或添加附件"));
+                }
+                let restaged = attachments::restage(&state.home, &session.id, &kept, added)
+                    .await
+                    .map_err(|error| {
+                        if error.downcast_ref::<attachments::InvalidAttachment>().is_some() {
+                            invalid_params(error)
+                        } else {
+                            internal(error)
+                        }
+                    })?;
+                let old_attachments =
+                    std::mem::replace(&mut queue.entries[index].attachments, restaged.clone());
+                queue.entries[index].text = text;
+                if let Err(error) = save(state, &session.id, &queue).await {
+                    attachments::remove_turn(&restaged).await;
+                    return Err(error);
+                }
+                attachments::remove_turn(&old_attachments).await;
             }
-            entry.text = text;
-            save(state, &session.id, &queue).await?;
         }
         _ => {
             if queue.sending_id.is_some() || session.pending_approval.is_some() {

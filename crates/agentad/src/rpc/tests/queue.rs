@@ -506,3 +506,106 @@ async fn queued_message_preserves_attachments_through_delivery() {
     drop(consumer);
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn queue_attachment_preview_and_edit_update_restage_and_clean_old_files() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = launch(
+        &state,
+        json!({
+            "agentId": group.lead_agent_id,
+            "groupId": group.id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+
+    {
+        let _update = state.session_updates.lock().await;
+        let mut running = agenta_runtime::status_event(&session.id, SessionStatus::Running);
+        running.data = Some(json!({"turnId": "busy-turn"}));
+        crate::events::record_locked(&state, &mut running, true)
+            .await
+            .unwrap();
+    }
+
+    let png_a = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfirst");
+    let png_b = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nsecond");
+    let queued = dispatch(
+        &state,
+        "session.queueAdd",
+        Some(json!({
+            "sessionId": session.id,
+            "text": "check images",
+            "attachments": [
+                { "name": "first.png", "mimeType": "image/png", "data": png_a },
+                { "name": "note.txt", "mimeType": "text/plain", "data": "bm90ZQ==" }
+            ]
+        })),
+    )
+    .await
+    .unwrap();
+    let entry_id = queued["messages"][0]["id"].as_str().unwrap().to_owned();
+    let old_key = queued["messages"][0]["attachments"][0]["storageKey"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_dir = state.home.join("attachments").join(&session.id).join(&old_key);
+    assert!(old_dir.is_dir());
+
+    let preview = dispatch(
+        &state,
+        "session.queueAttachment",
+        Some(json!({ "sessionId": session.id, "id": entry_id, "index": 0 })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["name"], "first.png");
+    assert_eq!(preview["mimeType"], "image/png");
+    assert_eq!(preview["dataBase64"], png_a);
+
+    let edited = dispatch(
+        &state,
+        "session.queueEdit",
+        Some(json!({
+            "sessionId": session.id,
+            "id": entry_id,
+            "text": "updated queue text",
+            "keepAttachmentIndices": [0],
+            "addAttachments": [
+                { "name": "second.png", "mimeType": "image/png", "data": png_b }
+            ]
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edited["messages"][0]["text"], "updated queue text");
+    assert_eq!(
+        edited["messages"][0]["attachmentNames"],
+        json!(["first.png", "second.png"])
+    );
+    let new_key = edited["messages"][0]["attachments"][0]["storageKey"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_key, old_key);
+    assert!(!old_dir.exists());
+
+    let preview_second = dispatch(
+        &state,
+        "session.queueAttachment",
+        Some(json!({ "sessionId": session.id, "id": entry_id, "index": 1 })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview_second["name"], "second.png");
+    assert_eq!(preview_second["dataBase64"], png_b);
+
+    drop(consumer);
+    cleanup(state).await;
+}

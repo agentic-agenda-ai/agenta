@@ -1,17 +1,226 @@
-import { ArrowUpIcon, ChevronRightIcon, Clock3Icon, CopyIcon, ImageIcon, PaperclipIcon, PencilIcon, PlayIcon, XIcon } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  ArrowUpIcon,
+  ChevronRightIcon,
+  Clock3Icon,
+  CopyIcon,
+  ImageIcon,
+  ImagePlusIcon,
+  PaperclipIcon,
+  PencilIcon,
+  PlayIcon,
+  XIcon,
+} from "lucide-react";
+import { type ClipboardEvent, type DragEvent, type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  formatAttachmentBytes,
+  isPreviewableImageFile,
+  mergeAttachmentFiles,
+  readUploadAttachment,
+} from "../lib/attachments";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
 import { usePreferences } from "../lib/preferences";
 import { matchesShortcut } from "../lib/shortcuts";
-import type { ConversationQueue, QueuedConversationMessage, Session } from "../protocol";
+import { attachmentPreviewType, canPreviewAttachment, decodeTranscriptAttachment } from "../lib/transcriptAttachment";
+import type { ConversationQueue, QueuedAttachment, QueuedConversationMessage, Session } from "../protocol";
 import { useApp } from "../state";
 import { ComposerBanner } from "./chat/ComposerBanner";
 import { Button } from "./t3-ui/button";
+import { ModalBackdrop } from "./ui";
 import "./ConversationFeatures.css";
 import "./ConversationQueuePanel.css";
 
 const EMPTY_QUEUE: ConversationQueue = { messages: [], paused: false, sendingId: null, error: null };
+const MAX_CACHED_UNREFERENCED = 32;
+const MAX_DECODED_PIXELS = 25_000_000;
+
+type CachedQueueAttachment = {
+  url?: string;
+  size: number;
+  notImage?: boolean;
+  refs: number;
+};
+
+type LightboxPreview = {
+  name: string;
+  size?: number;
+  src?: string;
+  file?: File;
+};
+
+type EditingQueueItem = {
+  id: string;
+  text: string;
+  originalText: string;
+  keptAttachments: QueuedAttachment[];
+  originalAttachmentCount: number;
+  addedFiles: File[];
+};
+
+const queuePreviewCache = new Map<string, CachedQueueAttachment>();
+const queueInflightLoads = new Map<string, Promise<CachedQueueAttachment>>();
+
+function retainQueuePreview(key: string): CachedQueueAttachment | undefined {
+  const entry = queuePreviewCache.get(key);
+  if (!entry) return undefined;
+  entry.refs += 1;
+  queuePreviewCache.delete(key);
+  queuePreviewCache.set(key, entry);
+  return entry;
+}
+
+function storeQueuePreview(key: string, data: Omit<CachedQueueAttachment, "refs">): CachedQueueAttachment {
+  const existing = queuePreviewCache.get(key);
+  if (existing) {
+    if (existing.url && existing.url !== data.url) URL.revokeObjectURL(existing.url);
+    existing.url = data.url;
+    existing.size = data.size;
+    existing.notImage = data.notImage;
+    existing.refs += 1;
+    queuePreviewCache.delete(key);
+    queuePreviewCache.set(key, existing);
+    return existing;
+  }
+  const created: CachedQueueAttachment = { ...data, refs: 1 };
+  queuePreviewCache.set(key, created);
+  return created;
+}
+
+function releaseQueuePreview(key: string) {
+  const entry = queuePreviewCache.get(key);
+  if (!entry) return;
+  entry.refs = Math.max(0, entry.refs - 1);
+  if (entry.refs > 0) return;
+  let unreferenced = 0;
+  for (const candidate of queuePreviewCache.values()) {
+    if (candidate.refs === 0) unreferenced += 1;
+  }
+  if (unreferenced <= MAX_CACHED_UNREFERENCED) return;
+  for (const [candidateKey, candidate] of queuePreviewCache.entries()) {
+    if (candidate.refs > 0) continue;
+    queuePreviewCache.delete(candidateKey);
+    if (candidate.url) URL.revokeObjectURL(candidate.url);
+    unreferenced -= 1;
+    if (unreferenced <= MAX_CACHED_UNREFERENCED) break;
+  }
+}
+
+async function decodeQueueImageUrl(mimeType: string, bytes: Uint8Array<ArrayBuffer>): Promise<string | undefined> {
+  const type = attachmentPreviewType(mimeType, bytes);
+  if (!type) return;
+  const url = URL.createObjectURL(new Blob([bytes], { type }));
+  const image = new Image();
+  image.src = url;
+  const decoded = await image.decode().then(() => true, () => false);
+  if (decoded && image.naturalWidth * image.naturalHeight <= MAX_DECODED_PIXELS) return url;
+  URL.revokeObjectURL(url);
+}
+
+function queueAttachmentCacheKey(sessionId: string, entryId: string, attachment: QueuedAttachment) {
+  return `${sessionId}:q:${entryId}:${attachment.storageKey ?? ""}:${attachment.index}`;
+}
+
+function normalizeEntryAttachments(entry: QueuedConversationMessage): QueuedAttachment[] {
+  if (entry.attachments?.length) return entry.attachments;
+  return entry.attachmentNames.map((name, index) => ({
+    index,
+    name,
+    mimeType: "",
+  }));
+}
+
+function isQueueEditingDirty(editing: EditingQueueItem) {
+  return (
+    editing.text !== editing.originalText ||
+    editing.addedFiles.length > 0 ||
+    editing.keptAttachments.length !== editing.originalAttachmentCount
+  );
+}
+
+function hasQueueEditingContent(editing: EditingQueueItem) {
+  return Boolean(editing.text.trim() || editing.keptAttachments.length || editing.addedFiles.length);
+}
+
+function useQueuedAttachmentPreview(
+  sessionId: string,
+  entryId: string,
+  attachment: QueuedAttachment,
+  enabled: boolean,
+) {
+  const app = useApp() as Partial<ReturnType<typeof useApp>>;
+  const rpc = app.rpc;
+  const cacheKey = queueAttachmentCacheKey(sessionId, entryId, attachment);
+  const [preview, setPreview] = useState<{ url?: string; size?: number; notImage: boolean }>(() => {
+    const cached = queuePreviewCache.get(cacheKey);
+    return cached
+      ? { url: cached.url, size: cached.size, notImage: Boolean(cached.notImage) }
+      : { notImage: false };
+  });
+  const imageCandidate = !preview.notImage && canPreviewAttachment(attachment.name, attachment.mimeType);
+
+  useEffect(() => {
+    let active = true;
+    let retained = false;
+    const cached = retainQueuePreview(cacheKey);
+    if (cached) {
+      retained = true;
+      setPreview({ url: cached.url, size: cached.size, notImage: Boolean(cached.notImage) });
+    } else {
+      setPreview({ notImage: false });
+    }
+
+    if (cached || !enabled || typeof rpc !== "function" || !canPreviewAttachment(attachment.name, attachment.mimeType)) {
+      return () => {
+        active = false;
+        if (retained) releaseQueuePreview(cacheKey);
+      };
+    }
+
+    let pending = queueInflightLoads.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        const response = await rpc(
+          "session.queueAttachment",
+          { sessionId, id: entryId, index: attachment.index },
+          { quiet: true },
+        );
+        const file = decodeTranscriptAttachment(response);
+        const url = await decodeQueueImageUrl(file.mimeType, file.bytes);
+        const stored = storeQueuePreview(cacheKey, {
+          url,
+          size: file.bytes.byteLength,
+          notImage: !url,
+        });
+        stored.refs = 0;
+        return stored;
+      })();
+      queueInflightLoads.set(cacheKey, pending);
+      void pending.finally(() => {
+        if (queueInflightLoads.get(cacheKey) === pending) queueInflightLoads.delete(cacheKey);
+      });
+    }
+
+    void pending
+      .then((entry) => {
+        if (!active) return;
+        if (!retained) {
+          retained = true;
+          retainQueuePreview(cacheKey);
+        }
+        setPreview({ url: entry.url, size: entry.size, notImage: Boolean(entry.notImage) });
+      })
+      .catch(() => {
+        // Offline or missing preview falls back to generic attachment chip cleanly.
+      });
+
+    return () => {
+      active = false;
+      if (retained) releaseQueuePreview(cacheKey);
+    };
+  }, [attachment.index, attachment.mimeType, attachment.name, cacheKey, enabled, entryId, rpc, sessionId]);
+
+  return { ...preview, imageCandidate };
+}
 
 export function useConversationQueue(sessionId: string | undefined, online: boolean) {
   const { rpc, onEvent } = useApp();
@@ -125,12 +334,16 @@ export function ConversationQueuePanel({
 }) {
   const { toast } = useApp();
   const { shortcuts: { editQueued, sendQueued } } = usePreferences();
-  const [editing, setEditing] = useState<{ id: string; text: string; original: string }>();
+  const [editing, setEditing] = useState<EditingQueueItem>();
+  const [editError, setEditError] = useState("");
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const [lightbox, setLightbox] = useState<LightboxPreview>();
   const [recovered, setRecovered] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [sendError, setSendError] = useState<string>();
   const queueRoot = useRef<HTMLDivElement>(null);
   const editInput = useRef<HTMLTextAreaElement>(null);
+  const editFileInput = useRef<HTMLInputElement>(null);
   const requestInFlight = useRef(false);
   const busy = ["starting", "running", "waiting_approval"].includes(session.status);
   const canSendNow = !stopping && !session.pendingApproval && (!busy || Boolean(steerTurnId));
@@ -143,7 +356,10 @@ export function ConversationQueuePanel({
     setSendError(undefined);
     try {
       const result = await request(method, params);
-      if (method === "session.queueEdit" && result) setEditing(undefined);
+      if (method === "session.queueEdit" && result) {
+        setEditing(undefined);
+        setEditError("");
+      }
     } catch (error) {
       if (method === "session.queueSendNow" && session.runtime === "codex" && error instanceof Error) {
         setSendError(error.message);
@@ -154,6 +370,40 @@ export function ConversationQueuePanel({
     }
   }, [online, request, session.runtime]);
 
+  const saveEdit = useCallback(async (draft: EditingQueueItem) => {
+    if (!online || requestInFlight.current || !isQueueEditingDirty(draft) || !hasQueueEditingContent(draft)) return;
+    const attachmentsChanged =
+      draft.addedFiles.length > 0 || draft.keptAttachments.length !== draft.originalAttachmentCount;
+    if (!attachmentsChanged) {
+      await apply("session.queueEdit", { id: draft.id, text: draft.text });
+      return;
+    }
+    requestInFlight.current = true;
+    setSaving(true);
+    setEditError("");
+    setSendError(undefined);
+    try {
+      const addAttachments = await Promise.all(
+        draft.addedFiles.map((file) => readUploadAttachment(file, t("无法读取附件「{0}」。", file.name))),
+      );
+      const result = await request("session.queueEdit", {
+        id: draft.id,
+        text: draft.text,
+        keepAttachmentIndices: draft.keptAttachments.map((file) => file.index),
+        addAttachments,
+      });
+      if (result) {
+        setEditing(undefined);
+        setEditError("");
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message) setEditError(error.message);
+    } finally {
+      requestInFlight.current = false;
+      setSaving(false);
+    }
+  }, [apply, online, request]);
+
   const sendNow = useCallback((entry: QueuedConversationMessage) => {
     if (!canSendNow || queue.sendingId || isOptimistic(entry)) return;
     void apply("session.queueSendNow", {
@@ -163,20 +413,56 @@ export function ConversationQueuePanel({
   }, [apply, canSendNow, queue.sendingId, session.runtime, steerTurnId]);
 
   const beginEdit = useCallback((entry: QueuedConversationMessage) => {
-    if (editing && editing.text !== editing.original) {
+    if (editing && isQueueEditingDirty(editing)) {
       editInput.current?.focus();
       toast(t("请先保存或取消当前编辑。"), "info");
       return;
     }
-    setEditing({ id: entry.id, text: entry.text, original: entry.text });
+    const attachments = normalizeEntryAttachments(entry);
+    setEditError("");
+    setDraggingFiles(false);
+    setEditing({
+      id: entry.id,
+      text: entry.text,
+      originalText: entry.text,
+      keptAttachments: attachments,
+      originalAttachmentCount: attachments.length,
+      addedFiles: [],
+    });
   }, [editing, toast]);
+
+  const addEditFiles = useCallback((files: File[]) => {
+    if (!files.length) return;
+    setEditing((current) => {
+      if (!current) return current;
+      const existingBytes = current.keptAttachments.reduce((total, attachment) => {
+        const cached = queuePreviewCache.get(queueAttachmentCacheKey(session.id, current.id, attachment));
+        return total + (cached?.size ?? 0);
+      }, 0);
+      const { files: nextFiles, error: mergeError } = mergeAttachmentFiles(
+        current.keptAttachments.length,
+        existingBytes,
+        current.addedFiles,
+        files,
+        {
+          tooMany: t("最多可添加 12 个附件。"),
+          fileTooLarge: (name) => t("附件「{0}」超过 8 MiB。", name),
+          totalTooLarge: t("附件总计不能超过 20 MiB。"),
+        },
+      );
+      setEditError(mergeError ?? "");
+      if (nextFiles.length === current.addedFiles.length) return current;
+      return { ...current, addedFiles: nextFiles };
+    });
+  }, [session.id]);
 
   // Preserve a dirty text edit if the queue advances while it is open.
   // T3 Code: packages/client-runtime/src/queuedRunEdit.ts (MIT, docs/licenses/t3code.txt).
   useEffect(() => {
     if (!editing || saving || queue.messages.some(({ id }) => id === editing.id)) return;
     setEditing(undefined);
-    if (editing.text.trim() && editing.text !== editing.original && !recoverEdit(editing.text)) {
+    setEditError("");
+    if (editing.text.trim() && isQueueEditingDirty(editing) && !recoverEdit(editing.text)) {
       setRecovered(editing.text);
     }
   }, [editing, queue.messages, recoverEdit, saving]);
@@ -267,10 +553,52 @@ export function ConversationQueuePanel({
         <ul className="mt-1.5 space-y-1 ps-7">
           {queue.messages.map((entry) => {
             const sending = entry.id === queue.sendingId || isOptimistic(entry);
+            const isEditing = editing?.id === entry.id;
+            const dirty = isEditing && isQueueEditingDirty(editing);
+            const hasContent = isEditing && hasQueueEditingContent(editing);
             return (
               <li key={entry.id}>
-                {editing?.id === entry.id ? (
-                  <div className="conversation-queue-edit space-y-2 rounded-lg border border-border bg-background/70 p-2">
+                {isEditing ? (
+                  <div
+                    className={`conversation-queue-edit space-y-2 rounded-lg border border-border bg-background/70 p-2${draggingFiles ? " is-dragging" : ""}`}
+                    data-dragging-files={draggingFiles || undefined}
+                    onDragEnter={(event: DragEvent<HTMLDivElement>) => {
+                      if (!event.dataTransfer?.types?.includes("Files")) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setDraggingFiles(true);
+                    }}
+                    onDragOver={(event: DragEvent<HTMLDivElement>) => {
+                      if (!event.dataTransfer?.types?.includes("Files")) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setDraggingFiles(true);
+                    }}
+                    onDragLeave={(event: DragEvent<HTMLDivElement>) => {
+                      if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                      setDraggingFiles(false);
+                    }}
+                    onDrop={(event: DragEvent<HTMLDivElement>) => {
+                      if (!event.dataTransfer?.files?.length) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setDraggingFiles(false);
+                      if (!saving && !sending) addEditFiles(Array.from(event.dataTransfer.files));
+                    }}
+                  >
+                    <input
+                      ref={editFileInput}
+                      type="file"
+                      multiple
+                      hidden
+                      aria-label={t("添加图片或文件")}
+                      onChange={(event) => {
+                        const files = Array.from(event.currentTarget.files ?? []);
+                        event.currentTarget.value = "";
+                        addEditFiles(files);
+                        editInput.current?.focus();
+                      }}
+                    />
                     <textarea
                       ref={editInput}
                       className="textarea w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none focus:border-ring"
@@ -280,50 +608,133 @@ export function ConversationQueuePanel({
                       value={editing.text}
                       disabled={saving || sending}
                       onChange={(event) => setEditing({ ...editing, text: event.target.value })}
+                      onPaste={(event: ClipboardEvent<HTMLTextAreaElement>) => {
+                        if (saving || sending) return;
+                        const files: File[] = [];
+                        for (const item of Array.from(event.clipboardData?.items ?? [])) {
+                          if (item.kind === "file") {
+                            const file = item.getAsFile();
+                            if (file) files.push(file);
+                          }
+                        }
+                        if (!files.length && event.clipboardData?.files?.length) {
+                          files.push(...Array.from(event.clipboardData.files));
+                        }
+                        if (files.length) {
+                          event.preventDefault();
+                          addEditFiles(files);
+                        }
+                      }}
                       onKeyDown={(event) => {
                         if (event.nativeEvent.isComposing || event.keyCode === 229 || saving) return;
                         if (event.key === "Escape") {
                           event.preventDefault();
                           event.stopPropagation();
                           setEditing(undefined);
-                        } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !sending &&
-                            editing.text !== editing.original &&
-                            (editing.text.trim() || entry.attachmentNames.length)) {
+                          setEditError("");
+                        } else if (
+                          event.key === "Enter" &&
+                          (event.metaKey || event.ctrlKey) &&
+                          !sending &&
+                          dirty &&
+                          hasContent
+                        ) {
                           event.preventDefault();
                           event.stopPropagation();
-                          void apply("session.queueEdit", { id: entry.id, text: editing.text });
+                          void saveEdit(editing);
                         }
                       }}
                     />
-                    {entry.attachmentNames.length ? (
-                      <span className="dim block text-xs text-muted-foreground">
-                        {entry.attachmentNames.join(" · ")}
-                      </span>
+                    {editing.keptAttachments.length || editing.addedFiles.length ? (
+                      <ul className="conversation-queue-edit-attachments" aria-label={t("附件")}>
+                        {editing.keptAttachments.map((attachment) => (
+                          <QueuedEditableAttachment
+                            key={`kept-${attachment.storageKey ?? ""}-${attachment.index}`}
+                            sessionId={session.id}
+                            entryId={entry.id}
+                            attachment={attachment}
+                            enabled={online && !isOptimistic(entry)}
+                            disabled={saving || sending}
+                            onPreview={(preview) => setLightbox(preview)}
+                            onRemove={() =>
+                              setEditing((current) =>
+                                current
+                                  ? {
+                                      ...current,
+                                      keptAttachments: current.keptAttachments.filter(
+                                        (item) => item.index !== attachment.index,
+                                      ),
+                                    }
+                                  : current,
+                              )
+                            }
+                          />
+                        ))}
+                        {editing.addedFiles.map((file, fileIdx) => (
+                          <AddedQueueAttachment
+                            key={`added-${fileIdx}-${file.name}-${file.size}`}
+                            file={file}
+                            disabled={saving || sending}
+                            onPreview={() => setLightbox({ name: file.name, size: file.size, file })}
+                            onRemove={() =>
+                              setEditing((current) =>
+                                current
+                                  ? {
+                                      ...current,
+                                      addedFiles: current.addedFiles.filter((_, idx) => idx !== fileIdx),
+                                    }
+                                  : current,
+                              )
+                            }
+                          />
+                        ))}
+                      </ul>
                     ) : null}
-                    <div className="conversation-feature-actions flex justify-end gap-1.5">
-                      <Button size="xs" variant="ghost" disabled={saving} onClick={() => setEditing(undefined)}>
-                        {t("取消")}
-                      </Button>
+                    {editError ? (
+                      <p className="conversation-queue-edit-error text-xs text-error-foreground" role="status">
+                        {editError}
+                      </p>
+                    ) : null}
+                    <div className="conversation-queue-edit-bar">
                       <Button
                         size="xs"
-                        className="primary-button"
-                        disabled={
-                          !online ||
-                          saving ||
-                          sending ||
-                          editing.text === editing.original ||
-                          (!editing.text.trim() && !entry.attachmentNames.length)
-                        }
-                        onClick={() =>
-                          void apply("session.queueEdit", { id: entry.id, text: editing.text })
-                        }
+                        variant="ghost"
+                        disabled={saving || sending}
+                        onClick={() => editFileInput.current?.click()}
                       >
-                        {t("保存")}
+                        <ImagePlusIcon className="size-3" />
+                        <span>{t("添加图片或文件")}</span>
                       </Button>
+                      <div className="conversation-feature-actions flex justify-end gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={saving}
+                          onClick={() => {
+                            setEditing(undefined);
+                            setEditError("");
+                          }}
+                        >
+                          {t("取消")}
+                        </Button>
+                        <Button
+                          size="xs"
+                          className="primary-button"
+                          disabled={!online || saving || sending || !dirty || !hasContent}
+                          onClick={() => void saveEdit(editing)}
+                        >
+                          {t("保存")}
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 ) : (
-                  <QueueMessageRow entry={entry}>
+                  <QueueMessageRow
+                    sessionId={session.id}
+                    entry={entry}
+                    online={online}
+                    onPreview={(preview) => setLightbox(preview)}
+                  >
                     {sending ? (
                       <small className="text-xs text-muted-foreground">{t("发送中")}</small>
                     ) : (
@@ -366,38 +777,294 @@ export function ConversationQueuePanel({
           })}
         </ul>
       </ComposerBanner.Root>
+      {lightbox ? (
+        <QueueImageLightbox preview={lightbox} onClose={() => setLightbox(undefined)} />
+      ) : null}
     </ComposerBanner.Attachment>
   );
 }
 
-function QueueMessageRow({ entry, children }: { entry: QueuedConversationMessage; children: ReactNode }) {
+function QueuedSummaryMedia({
+  sessionId,
+  entryId,
+  attachment,
+  enabled,
+  onPreview,
+}: {
+  sessionId: string;
+  entryId: string;
+  attachment: QueuedAttachment;
+  enabled: boolean;
+  onPreview: (preview: LightboxPreview) => void;
+}) {
+  const { url, size, imageCandidate } = useQueuedAttachmentPreview(sessionId, entryId, attachment, enabled);
+  if (!imageCandidate) return null;
+  if (url) {
+    return (
+      <button
+        type="button"
+        className="conversation-queue-thumb"
+        aria-label={t("查看队列图片 {0}", attachment.name)}
+        title={attachment.name}
+        onClick={(event) => {
+          event.stopPropagation();
+          onPreview({ name: attachment.name, size, src: url });
+        }}
+      >
+        <img src={url} alt={attachment.name} />
+      </button>
+    );
+  }
+  return (
+    <span className="conversation-queue-attachment" title={attachment.name}>
+      <ImageIcon className="size-3 shrink-0" aria-hidden="true" />
+      <span className="conversation-queue-attachment-name">{attachment.name}</span>
+    </span>
+  );
+}
+
+function QueuedDetailAttachment({
+  sessionId,
+  entryId,
+  attachment,
+  enabled,
+  onPreview,
+}: {
+  sessionId: string;
+  entryId: string;
+  attachment: QueuedAttachment;
+  enabled: boolean;
+  onPreview: (preview: LightboxPreview) => void;
+}) {
+  const { url, size, imageCandidate } = useQueuedAttachmentPreview(sessionId, entryId, attachment, enabled);
+  if (imageCandidate && url) {
+    return (
+      <button
+        type="button"
+        className="conversation-queue-detail-image"
+        aria-label={t("查看队列图片 {0}", attachment.name)}
+        title={attachment.name}
+        onClick={() => onPreview({ name: attachment.name, size, src: url })}
+      >
+        <img src={url} alt={attachment.name} />
+        <span className="conversation-queue-attachment-name">{attachment.name}</span>
+      </button>
+    );
+  }
+  const Icon = imageCandidate ? ImageIcon : PaperclipIcon;
+  return (
+    <span className="conversation-queue-attachment" title={attachment.name}>
+      <Icon className="size-3 shrink-0" aria-hidden="true" />
+      <span className="conversation-queue-attachment-name">{attachment.name}</span>
+    </span>
+  );
+}
+
+function QueuedEditableAttachment({
+  sessionId,
+  entryId,
+  attachment,
+  enabled,
+  disabled,
+  onPreview,
+  onRemove,
+}: {
+  sessionId: string;
+  entryId: string;
+  attachment: QueuedAttachment;
+  enabled: boolean;
+  disabled: boolean;
+  onPreview: (preview: LightboxPreview) => void;
+  onRemove: () => void;
+}) {
+  const { url, size, imageCandidate } = useQueuedAttachmentPreview(sessionId, entryId, attachment, enabled);
+  if (imageCandidate && url) {
+    return (
+      <li className="conversation-queue-edit-card is-image">
+        <button
+          type="button"
+          className="conversation-queue-edit-thumb"
+          aria-label={t("查看队列图片 {0}", attachment.name)}
+          title={attachment.name}
+          onClick={() => onPreview({ name: attachment.name, size, src: url })}
+        >
+          <img src={url} alt={attachment.name} />
+        </button>
+        <button
+          type="button"
+          className="conversation-queue-edit-remove"
+          disabled={disabled}
+          aria-label={t("移除 {0}", attachment.name)}
+          title={t("移除 {0}", attachment.name)}
+          onClick={onRemove}
+        >
+          <span aria-hidden="true">×</span>
+        </button>
+      </li>
+    );
+  }
+  const Icon = imageCandidate ? ImageIcon : PaperclipIcon;
+  return (
+    <li className="conversation-queue-edit-card">
+      <Icon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <span className="conversation-queue-attachment-name" title={attachment.name}>{attachment.name}</span>
+      <button
+        type="button"
+        className="conversation-queue-edit-file-remove"
+        disabled={disabled}
+        aria-label={t("移除 {0}", attachment.name)}
+        title={t("移除 {0}", attachment.name)}
+        onClick={onRemove}
+      >
+        <span aria-hidden="true">×</span>
+      </button>
+    </li>
+  );
+}
+
+function AddedQueueAttachment({
+  file,
+  disabled,
+  onPreview,
+  onRemove,
+}: {
+  file: File;
+  disabled: boolean;
+  onPreview: () => void;
+  onRemove: () => void;
+}) {
+  const [src, setSrc] = useState<string>();
+  const isImage = isPreviewableImageFile(file);
+  useEffect(() => {
+    if (!isImage) return;
+    const url = URL.createObjectURL(file);
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file, isImage]);
+
+  if (isImage && src) {
+    return (
+      <li className="conversation-queue-edit-card is-image">
+        <button
+          type="button"
+          className="conversation-queue-edit-thumb"
+          aria-label={t("查看队列图片 {0}", file.name)}
+          title={file.name}
+          onClick={onPreview}
+        >
+          <img src={src} alt={file.name} />
+        </button>
+        <button
+          type="button"
+          className="conversation-queue-edit-remove"
+          disabled={disabled}
+          aria-label={t("移除 {0}", file.name)}
+          title={t("移除 {0}", file.name)}
+          onClick={onRemove}
+        >
+          <span aria-hidden="true">×</span>
+        </button>
+      </li>
+    );
+  }
+
+  return (
+    <li className="conversation-queue-edit-card">
+      <PaperclipIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <span className="conversation-queue-attachment-name" title={file.name}>{file.name}</span>
+      <span className="text-[11px] text-muted-foreground">{formatAttachmentBytes(file.size)}</span>
+      <button
+        type="button"
+        className="conversation-queue-edit-file-remove"
+        disabled={disabled}
+        aria-label={t("移除 {0}", file.name)}
+        title={t("移除 {0}", file.name)}
+        onClick={onRemove}
+      >
+        <span aria-hidden="true">×</span>
+      </button>
+    </li>
+  );
+}
+
+function QueueImageLightbox({ preview, onClose }: { preview: LightboxPreview; onClose: () => void }) {
+  const [fileSrc, setFileSrc] = useState<string>();
+  useEffect(() => {
+    if (!preview.file) {
+      setFileSrc(undefined);
+      return;
+    }
+    const url = URL.createObjectURL(preview.file);
+    setFileSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [preview.file]);
+
+  const src = preview.src ?? fileSrc;
+  return (
+    <ModalBackdrop onClose={onClose} initialFocus="button">
+      <div className="t3-portal composer-image-lightbox conversation-queue-lightbox" role="dialog" aria-modal="true"
+        aria-label={preview.name} tabIndex={-1}>
+        <header>
+          <span className="composer-image-lightbox-title" title={preview.name}>
+            {preview.name}
+            {preview.size !== undefined ? <small>{formatAttachmentBytes(preview.size)}</small> : null}
+          </span>
+          <button type="button" className="ghost-button" onClick={onClose}>{t("关闭")}</button>
+        </header>
+        {src ? <img src={src} alt={preview.name} /> : null}
+      </div>
+    </ModalBackdrop>
+  );
+}
+
+function QueueMessageRow({
+  sessionId,
+  entry,
+  online,
+  onPreview,
+  children,
+}: {
+  sessionId: string;
+  entry: QueuedConversationMessage;
+  online: boolean;
+  onPreview: (preview: LightboxPreview) => void;
+  children: ReactNode;
+}) {
   const { toast } = useApp();
   const [expanded, setExpanded] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
   const detailsId = useId();
-  const { text, attachmentNames } = entry;
+  const { text } = entry;
+  const attachments = normalizeEntryAttachments(entry);
+  const attachmentNames = attachments.map((item) => item.name);
+  const imageAttachments = attachments.filter((item) => canPreviewAttachment(item.name, item.mimeType));
+  const fileAttachments = attachments.filter((item) => !canPreviewAttachment(item.name, item.mimeType));
   const copyLabel = text ? t("复制消息全文") : t("复制附件名");
-  const content = (
+  const canFetchPreview = online && !isOptimistic(entry);
+
+  const summaryContent = (
     <>
       {text ? (
         <span
           className="conversation-queue-preview min-w-0 text-xs text-foreground"
-          title={expanded ? undefined : attachmentNames.length ? `${text}\n(${attachmentNames.join(", ")})` : text}
+          title={attachmentNames.length ? `${text}\n(${attachmentNames.join(", ")})` : text}
         >
           {text}
         </span>
       ) : null}
-      {attachmentNames.length ? (
+      {fileAttachments.length ? (
         <span className="conversation-queue-attachments" aria-label={t("附件")}>
-          {attachmentNames.map((name, index) => {
-            const Icon = /\.(png|jpe?g|gif|webp)$/i.test(name) ? ImageIcon : PaperclipIcon;
-            return (
-              <span className="conversation-queue-attachment" key={`${index}-${name}`} title={expanded ? undefined : name}>
-                <Icon className="size-3 shrink-0" aria-hidden="true" />
-                <span className="conversation-queue-attachment-name">{name}</span>
-              </span>
-            );
-          })}
+          {fileAttachments.map((attachment) => (
+            <span className="conversation-queue-attachment" key={`${attachment.index}-${attachment.name}`} title={attachment.name}>
+              <PaperclipIcon className="size-3 shrink-0" aria-hidden="true" />
+              <span className="conversation-queue-attachment-name">{attachment.name}</span>
+            </span>
+          ))}
+        </span>
+      ) : null}
+      {!text && !fileAttachments.length && imageAttachments.length ? (
+        <span className="conversation-queue-preview min-w-0 text-xs text-muted-foreground">
+          {t("{0} 个附件", imageAttachments.length)}
         </span>
       ) : null}
     </>
@@ -425,7 +1092,7 @@ function QueueMessageRow({ entry, children }: { entry: QueuedConversationMessage
           onClick={() => setExpanded((value) => !value)}
         >
           <ChevronRightIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-          {expanded ? t("收起详情") : content}
+          {expanded ? t("收起详情") : summaryContent}
         </button>
         {expanded ? (
           <Button size="xs" variant="ghost" aria-label={copyLabel} data-tooltip={copyLabel}
@@ -434,9 +1101,41 @@ function QueueMessageRow({ entry, children }: { entry: QueuedConversationMessage
           </Button>
         ) : null}
       </div>
+      {!expanded && imageAttachments.length ? (
+        <div className="conversation-queue-row-media" aria-label={t("附件")}>
+          {imageAttachments.map((attachment) => (
+            <QueuedSummaryMedia
+              key={`${attachment.storageKey ?? ""}-${attachment.index}-${attachment.name}`}
+              sessionId={sessionId}
+              entryId={entry.id}
+              attachment={attachment}
+              enabled={canFetchPreview}
+              onPreview={onPreview}
+            />
+          ))}
+        </div>
+      ) : null}
       {children}
       <div className="conversation-queue-details" id={detailsId} hidden={!expanded}>
-        {expanded ? content : null}
+        {expanded ? (
+          <>
+            {text ? <span className="conversation-queue-preview min-w-0 text-xs text-foreground">{text}</span> : null}
+            {attachments.length ? (
+              <span className="conversation-queue-attachments" aria-label={t("附件")}>
+                {attachments.map((attachment) => (
+                  <QueuedDetailAttachment
+                    key={`${attachment.storageKey ?? ""}-${attachment.index}-${attachment.name}`}
+                    sessionId={sessionId}
+                    entryId={entry.id}
+                    attachment={attachment}
+                    enabled={canFetchPreview}
+                    onPreview={onPreview}
+                  />
+                ))}
+              </span>
+            ) : null}
+          </>
+        ) : null}
       </div>
     </div>
   );

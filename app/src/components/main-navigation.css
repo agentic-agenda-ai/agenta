@@ -150,10 +150,6 @@
 
 .navigation-back:hover { background: var(--row-hover); }
 
-@media (min-width: 921px) and (max-width: 1020px) {
-  .sidebar:has(.main-navigation) { width: 190px; }
-}
-
 @media (max-width: 920px) {
   .titlebar-capture.main-capture kbd { display: none; }
   .main-navigation .side-item { gap: 6px; padding-inline: 7px; }

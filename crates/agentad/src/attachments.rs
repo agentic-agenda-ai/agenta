@@ -2,9 +2,23 @@ use agenta_protocol::{SessionEvent, SessionEventKind, UploadAttachment};
 use agenta_runtime::manager::RuntimeAttachment;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 use tokio::{fs, io::{AsyncReadExt, AsyncWriteExt}};
 use uuid::Uuid;
+
+#[derive(Debug)]
+pub struct InvalidAttachment(pub String);
+
+impl fmt::Display for InvalidAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidAttachment {}
 
 const MAX_FILES: usize = 12;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -140,6 +154,75 @@ pub async fn remove_turn(staged: &[RuntimeAttachment]) {
     }
 }
 
+async fn read_validated_file_bytes(home: &Path, session_id: &str, file_path: &Path) -> Result<Vec<u8>> {
+    ensure!(Uuid::parse_str(session_id).is_ok(), "会话 ID 无效");
+    let root = home.join("attachments").join(session_id);
+    let canonical_home = fs::canonicalize(home).await?;
+    let allowed = canonical_home.join("attachments").join(session_id);
+    ensure!(fs::canonicalize(&root).await? == allowed, "附件目录不可用");
+    ensure!(fs::symlink_metadata(file_path).await?.is_file(), "附件不可用");
+    let canonical_file = fs::canonicalize(file_path).await?;
+    ensure!(canonical_file.starts_with(&allowed), "附件不可用");
+    let mut bytes = Vec::new();
+    fs::File::open(&canonical_file)
+        .await?
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(bytes.len() <= MAX_FILE_BYTES, "附件超过大小限制");
+    Ok(bytes)
+}
+
+pub async fn read_staged_file(
+    home: &Path,
+    session_id: &str,
+    file: &RuntimeAttachment,
+) -> Result<UploadAttachment> {
+    ensure!(valid_name(&file.name), "附件文件名无效");
+    let bytes = read_validated_file_bytes(home, session_id, &file.path).await?;
+    Ok(UploadAttachment {
+        name: file.name.clone(),
+        mime_type: file.mime_type.clone(),
+        data: STANDARD.encode(bytes),
+    })
+}
+
+pub async fn restage(
+    home: &Path,
+    session_id: &str,
+    kept: &[RuntimeAttachment],
+    added: Vec<DecodedAttachment>,
+) -> Result<Vec<RuntimeAttachment>> {
+    if kept.len() + added.len() > MAX_FILES {
+        return Err(InvalidAttachment("一次最多添加 12 个附件".into()).into());
+    }
+    if kept.is_empty() && added.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut total: usize = added.iter().map(|item| item.data.len()).sum();
+    if total > MAX_TOTAL_BYTES {
+        return Err(InvalidAttachment("附件总大小最大 20 MB".into()).into());
+    }
+    let mut combined = Vec::with_capacity(kept.len() + added.len());
+    for file in kept {
+        if !valid_name(&file.name) {
+            return Err(InvalidAttachment("附件文件名无效".into()).into());
+        }
+        let data = read_validated_file_bytes(home, session_id, &file.path).await?;
+        total += data.len();
+        if total > MAX_TOTAL_BYTES {
+            return Err(InvalidAttachment("附件总大小最大 20 MB".into()).into());
+        }
+        combined.push(DecodedAttachment {
+            name: file.name.clone(),
+            mime_type: file.mime_type.clone(),
+            data,
+        });
+    }
+    combined.extend(added);
+    stage(home, session_id, combined).await
+}
+
 // Only read attachments referenced by a persisted user message. Legacy records
 // didn't include the upload directory ID, so recover them only when unique.
 pub async fn read_message_file(home: &Path, event: &SessionEvent, index: usize) -> Result<UploadAttachment> {
@@ -245,5 +328,51 @@ mod tests {
         assert!(decode(vec![file("a", "text/plain", b"a"); MAX_FILES + 1]).is_err());
         let disguised = decode(vec![file("test.png", "image/png", b"plain text")]).unwrap();
         assert_eq!(disguised[0].mime_type, "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn reads_and_restages_kept_and_added_attachments_safely() {
+        let home = std::env::temp_dir().join(format!("agenta-restage-{}", Uuid::new_v4()));
+        fs::create_dir(&home).await.unwrap();
+        let session_id = Uuid::new_v4().to_string();
+        let initial = decode(vec![
+            file("a.png", "image/png", b"\x89PNG\r\n\x1a\na"),
+            file("b.txt", "text/plain", b"b"),
+        ])
+        .unwrap();
+        let staged = stage(&home, &session_id, initial).await.unwrap();
+        let loaded = read_staged_file(&home, &session_id, &staged[0]).await.unwrap();
+        assert_eq!(loaded.name, "a.png");
+        assert_eq!(loaded.mime_type, "image/png");
+
+        let added = decode(vec![file("c.txt", "text/plain", b"c")]).unwrap();
+        let restaged = restage(&home, &session_id, &[staged[0].clone()], added)
+            .await
+            .unwrap();
+        assert_eq!(restaged.len(), 2);
+        assert_ne!(restaged[0].path.parent(), staged[0].path.parent());
+        assert_eq!(restaged[0].name, "a.png");
+        assert_eq!(restaged[1].name, "c.txt");
+        assert!(restaged[0].path.file_name().unwrap().to_string_lossy().starts_with("1-"));
+        assert!(restaged[1].path.file_name().unwrap().to_string_lossy().starts_with("2-"));
+        remove_turn(&staged).await;
+        assert!(!staged[0].path.exists());
+        assert!(restaged[0].path.exists());
+
+        let too_many = decode(vec![file("x.txt", "text/plain", b"x"); MAX_FILES]).unwrap();
+        let err = restage(&home, &session_id, &[restaged[0].clone()], too_many)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<InvalidAttachment>().is_some());
+
+        let outside = RuntimeAttachment {
+            path: home.join("outside.txt"),
+            name: "outside.txt".into(),
+            mime_type: "text/plain".into(),
+        };
+        fs::write(&outside.path, b"nope").await.unwrap();
+        assert!(read_staged_file(&home, &session_id, &outside).await.is_err());
+
+        fs::remove_dir_all(home).await.unwrap();
     }
 }

@@ -101,12 +101,20 @@ export function isScheduledTodoFollowup(todo: FollowupTodo, routine: Routine): r
   return routine.enabled && Number.isFinite(Date.parse(routine.nextRunAt ?? "")) && matchesTodoFollowupTarget(todo, routine);
 }
 
-export function todoSessionFollowups(
+export interface ActiveSessionFollowup {
+  id: string;
+  nextRunAt: string;
+  prompt: string;
+  cadence: Routine["cadence"];
+  canCancel: boolean;
+}
+
+export function todoSessionFollowupDetails(
   todo: FollowupTodo,
   sessions: readonly Session[],
   routines: readonly Routine[],
-): Map<string, string> {
-  const followups = new Map<string, string>();
+): Map<string, ActiveSessionFollowup> {
+  const followups = new Map<string, ActiveSessionFollowup>();
   if (todo.status === "archived") return followups;
 
   const candidates = sessions.filter((session) =>
@@ -121,11 +129,26 @@ export function todoSessionFollowups(
     if (!target || target.pendingApproval) continue;
     if (target.status !== "waiting_input" && !(routine.originSessionId && target.status === "interrupted")) continue;
     const previous = followups.get(target.id);
-    if (!previous || Date.parse(routine.nextRunAt) < Date.parse(previous)) {
-      followups.set(target.id, routine.nextRunAt);
+    if (!previous || Date.parse(routine.nextRunAt) < Date.parse(previous.nextRunAt)) {
+      followups.set(target.id, {
+        id: routine.id,
+        nextRunAt: routine.nextRunAt,
+        prompt: routine.prompt,
+        cadence: routine.cadence,
+        canCancel: Boolean(routine.originSessionId),
+      });
     }
   }
   return followups;
+}
+
+export function todoSessionFollowups(
+  todo: FollowupTodo,
+  sessions: readonly Session[],
+  routines: readonly Routine[],
+): Map<string, string> {
+  const details = todoSessionFollowupDetails(todo, sessions, routines);
+  return new Map([...details.entries()].map(([id, detail]) => [id, detail.nextRunAt]));
 }
 
 function runningTodoStep(session: Session, label?: string): TodoNextStep {

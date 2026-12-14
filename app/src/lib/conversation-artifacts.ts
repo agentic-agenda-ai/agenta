@@ -1,6 +1,7 @@
-import { parser, RuleType, type MarkdownToJSX } from "markdown-to-jsx/react";
+import { RuleType, type MarkdownToJSX } from "markdown-to-jsx/react";
 import type { SessionEvent, WorkspaceArtifactReference } from "../protocol";
 import { conversationFileTarget } from "./conversation-links";
+import { parseConversationMarkdown } from "./conversation-markdown";
 import type { FileChange } from "./timeline";
 
 function collectFileTargets(nodes: readonly MarkdownToJSX.ASTNode[], add: (path: string) => void) {
@@ -32,7 +33,7 @@ export function workspaceArtifactReferences(events: readonly SessionEvent[]): Wo
   for (const event of events) {
     const add = (path: string) => files.set(path, { path, updatedAt: event.createdAt });
     if (event.kind === "assistant_message" && event.text) {
-      collectFileTargets(parser(event.text, {
+      collectFileTargets(parseConversationMarkdown(event.text, {
         disableParsingRawHTML: true,
         disableFrontmatter: true,
         forceBlock: true,

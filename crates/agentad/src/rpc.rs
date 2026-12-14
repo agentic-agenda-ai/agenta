@@ -82,6 +82,7 @@ async fn dispatch_inner(
         | "session.reportProgress"
         | "session.followup"
         | "session.followupCancel"
+        | "session.followupRunNow"
         | "session.getTodoContext"
         | "session.askUser"
         | "delegation.create"
@@ -90,6 +91,7 @@ async fn dispatch_inner(
         | "pullRequest.link"
         | "memory.remember"
         | "memory.add"
+        | "memory.update"
         | "memory.delete"
         | "approval.request"
         | "approval.resolve"
@@ -297,6 +299,11 @@ async fn dispatch_inner(
             let cancelled = crate::agent_tools::cancel_followup(state, params).await?;
             to_value(json!({"cancelled": cancelled}))
         }
+        "session.followupRunNow" => {
+            let params: SessionIdParams = parse(params)?;
+            let ran = Box::pin(crate::agent_tools::run_followup_now(state, &params.session_id)).await?;
+            to_value(json!({"ran": ran}))
+        }
         "delegation.create" => {
             let delegation = Box::pin(crate::agent_tools::delegate(state, parse(params)?)).await?;
             to_value(delegation)
@@ -330,10 +337,20 @@ async fn dispatch_inner(
         }
         "memory.add" => {
             let params: AddMemoryParams = parse(params)?;
+            let scope_id = match params.scope {
+                MemoryScope::Global => agenta_core::memory::GLOBAL_SCOPE_ID,
+                _ => {
+                    let trimmed = params.scope_id.trim();
+                    if trimmed.is_empty() {
+                        return Err(invalid_params("记忆作用域 ID 不能为空"));
+                    }
+                    trimmed
+                }
+            };
             let memory = agenta_core::memory::remember(
                 &state.store,
                 params.scope,
-                &params.scope_id,
+                scope_id,
                 &params.content,
                 None,
                 Utc::now(),
@@ -343,6 +360,10 @@ async fn dispatch_inner(
             state.broadcast(ServerEvent::MemoryUpserted {
                 memory: memory.clone(),
             });
+            to_value(memory)
+        }
+        "memory.update" => {
+            let memory = crate::agent_tools::update_memory(state, parse(params)?).await?;
             to_value(memory)
         }
         "delivery.enqueue" => {
@@ -838,6 +859,14 @@ async fn dispatch_inner(
                 .await.map_err(internal)?
                 .ok_or_else(|| not_found("消息不存在"))?;
             let file = attachments::read_message_file(&state.home, &event, params.index).await.map_err(not_found)?;
+            Ok(json!({ "name": file.name, "mimeType": file.mime_type, "dataBase64": file.data }))
+        }
+        "session.queueAttachment" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct QueueAttachmentParams { session_id: String, id: String, index: usize }
+            let params: QueueAttachmentParams = parse(params)?;
+            let file = conversation_queue::attachment(state, &params.session_id, &params.id, params.index).await?;
             Ok(json!({ "name": file.name, "mimeType": file.mime_type, "dataBase64": file.data }))
         }
         "session.artifacts" => {
@@ -3176,7 +3205,7 @@ async fn build_session_context_notes(
         notes.push(todo_lines.join("\n"));
     }
     if todo.is_some() && state.mcp_bin.is_some() && agent.runtime != RuntimeKind::Fake {
-        notes.push(agenta_runtime::agent_tools_hint(is_lead));
+        notes.push(agenta_runtime::agent_tools_hint(is_lead, agent.runtime));
     }
     if let Some(work) = &session.assignment {
         notes.push(format!(
@@ -3198,6 +3227,7 @@ async fn build_session_context_notes(
         todo.map(|todo| todo.id.as_str()),
         memory_group_id,
         Some(agent.id.as_str()),
+        agent.inherit_global_memory,
     )
     .await
     .map_err(internal)?
@@ -3635,6 +3665,7 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
                 .is_some_and(|skills| !skills.is_empty())
         }),
         skills: params.skills.unwrap_or_default(),
+        inherit_global_memory: params.inherit_global_memory.unwrap_or(true),
         permissions: params.permissions.unwrap_or_default(),
         bot: None,
         created_at: now,
@@ -3727,6 +3758,9 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
     }
     if let Some(isolation) = params.skill_isolation {
         agent.skill_isolation = isolation;
+    }
+    if let Some(inherit_global_memory) = params.inherit_global_memory {
+        agent.inherit_global_memory = inherit_global_memory;
     }
     if let Some(skills) = params.skills {
         agent.skills = skills;

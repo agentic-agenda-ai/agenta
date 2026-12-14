@@ -748,3 +748,103 @@ async fn parallel_restart_keeps_the_interrupted_sibling_until_both_resume() {
     }
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn scheduled_followup_tags_wakeup_event_and_run_now_dispatches_without_double_firing() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let (_todo, origin) = todo_for_acceptance(&state).await;
+    wait_for_input(&mut updates, &origin.id).await;
+
+    let scheduled = dispatch(
+        &state,
+        "session.followup",
+        Some(json!({
+            "sessionId": origin.id,
+            "delaySeconds": 120,
+            "prompt": "Check build status now",
+        })),
+    )
+    .await
+    .unwrap();
+    let routine_id = scheduled["id"].as_str().unwrap().to_owned();
+
+    let ran = dispatch(
+        &state,
+        "session.followupRunNow",
+        Some(json!({ "sessionId": origin.id })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ran["ran"], true);
+    wait_for_input(&mut updates, &origin.id).await;
+
+    assert!(agenta_core::routines::find(&state.store, &routine_id)
+        .await
+        .unwrap()
+        .is_none());
+    let history = state.store.list_events(&origin.id, None).await.unwrap();
+    let followup_event = history
+        .iter()
+        .find(|event| {
+            event.kind == SessionEventKind::UserMessage
+                && event.text.as_deref() == Some("Check build status now")
+        })
+        .expect("immediate followup user_message");
+    assert_eq!(
+        followup_event.data.as_ref().and_then(|d| d.get("scheduledFollowup")),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        followup_event.data.as_ref().and_then(|d| d.get("routineId")),
+        Some(&json!(routine_id))
+    );
+
+    let err = dispatch(
+        &state,
+        "session.followupRunNow",
+        Some(json!({ "sessionId": origin.id })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, -32009);
+
+    let later = dispatch(
+        &state,
+        "session.followup",
+        Some(json!({
+            "sessionId": origin.id,
+            "delaySeconds": 120,
+            "prompt": "Scheduled timer check",
+        })),
+    )
+    .await
+    .unwrap();
+    let later_id = later["id"].as_str().unwrap().to_owned();
+    let due = chrono::DateTime::parse_from_rfc3339(later["nextRunAt"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    agenta_core::routines::tick(&state.store, due).await.unwrap();
+    assert!(crate::scheduler::deliver_next_for_test(&state).await.unwrap());
+    wait_for_input(&mut updates, &origin.id).await;
+    let history = state.store.list_events(&origin.id, None).await.unwrap();
+    let scheduled_event = history
+        .iter()
+        .find(|event| {
+            event.kind == SessionEventKind::UserMessage
+                && event.text.as_deref() == Some("Scheduled timer check")
+        })
+        .expect("scheduled followup user_message");
+    assert_eq!(
+        scheduled_event.data.as_ref().and_then(|d| d.get("scheduledFollowup")),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        scheduled_event.data.as_ref().and_then(|d| d.get("routineId")),
+        Some(&json!(later_id))
+    );
+
+    consumer.abort();
+    cleanup(state).await;
+}

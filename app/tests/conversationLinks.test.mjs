@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   conversationFileTarget,
   externalConversationUrl,
+  inlineCodeConversationUrl,
   proseConversationFiles,
 } from "../src/lib/conversation-links.ts";
 
@@ -66,9 +67,19 @@ test("prose paths retain balanced punctuation and leave surrounding punctuation 
 
 test("only external HTTP(S) links without credentials are navigable", () => {
   assert.equal(externalConversationUrl(" https://EXAMPLE.org/ref?q=1#L2 "), "https://example.org/ref?q=1#L2");
+  assert.equal(
+    inlineCodeConversationUrl(" https://huggingface.co/audnai/penclaw-Ergo-unrestricted "),
+    "https://huggingface.co/audnai/penclaw-Ergo-unrestricted",
+  );
   for (const source of [
     "//example.org/a", "https:///example.org", "https://user:pass@example.org/",
     "https://host\\example.org", "https://host\n.example.org", "javascript:alert(1)",
     "data:text/html,test", "file:///tmp/a.md", "sandbox:/tmp/a.md",
-  ]) assert.equal(externalConversationUrl(source), undefined, source);
+  ]) {
+    assert.equal(externalConversationUrl(source), undefined, source);
+    assert.equal(inlineCodeConversationUrl(source), undefined, source);
+  }
+  for (const command of ["curl https://example.com", "https://example.com --help", "  "]) {
+    assert.equal(inlineCodeConversationUrl(command), undefined, command);
+  }
 });

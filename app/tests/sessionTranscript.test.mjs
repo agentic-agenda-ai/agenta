@@ -1177,3 +1177,21 @@ test("automatic continuation is reported after acknowledgement", () => {
   ]);
   assert.ok(!running.some(row => row.kind === "user"));
 });
+
+test("scheduledFollowup user_message events render as compact notices instead of user messages", () => {
+  const history = [
+    event(1, "user_message", { text: "Deploy the service" }),
+    event(2, "user_message", {
+      text: "Check bytebuild status and verify image digest.",
+      data: { scheduledFollowup: true, routineId: "routine-1" },
+    }),
+  ];
+  const rows = buildTimeline(history, "inline", "waiting_input");
+  const users = rows.filter((row) => row.kind === "user");
+  const notices = rows.filter((row) => row.kind === "notice");
+  assert.deepEqual(users.map((u) => u.text), ["Deploy the service"]);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].text, "定时跟进已触发");
+  assert.equal(notices[0].detail, "Check bytebuild status and verify image digest.");
+  assert.equal(notices[0].scheduledFollowup, true);
+});

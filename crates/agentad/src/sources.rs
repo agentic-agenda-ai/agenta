@@ -794,6 +794,7 @@ mod tests {
             system_prompt: String::new(),
             skills: Vec::new(),
             skill_isolation: false,
+            inherit_global_memory: true,
             permissions: AgentPermissions::default(),
             bot: Some(BotBinding {
                 lark_profile: "cli_test".to_string(),

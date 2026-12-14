@@ -167,7 +167,7 @@ function SpaceAgendaItems({ spaces, spaceListStatus, now, upcoming, onReloadSpac
                     return (
                       <button key={todo.id} type="button" className="todo-row"
                         onClick={() => onOpenTodo(space.id, project?.id ?? space.defaultProjectId, todo.id)}>
-                        <span className="todo-title">{todo.title}</span>
+                        <span className="todo-title" title={todo.title}>{todo.title}</span>
                         <span className="todo-meta">
                           {todo.status !== "done" ? <span className="chip dim">{t(stages[todo.status])}</span> : null}
                           {timestamp && at !== undefined ? (

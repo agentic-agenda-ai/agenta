@@ -258,6 +258,99 @@ async function run() {
       assert.match(await text("#first p"), /Plot/);
       assert.deepEqual(requests, []);
     });
+
+    await check("bare URLs stop before CJK punctuation and inline code across paragraphs, tables, footnotes, and streaming", async () => {
+      const exactMessage =
+        "已创建新服务与 PSM `ecom.mixinfer.qwen4_35b_a3b_sft_1214`（服务详情：https://ml.tiktok-row.net/deployment/serviceList/service/detail/ecom.mixinfer.qwen4_35b_a3b_sft_1214），`Aliyun_VA` 镜像正在构建中（`job_id=189882333`，构建日志：https://cloud-i18n.bytedance.net/bytebuild/log/36858343）。";
+      await render(exactMessage);
+      assert.deepEqual(
+        await page(() => [...document.querySelectorAll("#first a")].map((a) => [a.getAttribute("href"), a.textContent])),
+        [
+          [
+            "https://ml.tiktok-row.net/deployment/serviceList/service/detail/ecom.mixinfer.qwen4_35b_a3b_sft_1214",
+            "https://ml.tiktok-row.net/deployment/serviceList/service/detail/ecom.mixinfer.qwen4_35b_a3b_sft_1214",
+          ],
+          [
+            "https://cloud-i18n.bytedance.net/bytebuild/log/36858343",
+            "https://cloud-i18n.bytedance.net/bytebuild/log/36858343",
+          ],
+        ],
+      );
+      assert.deepEqual(
+        await page(() => [...document.querySelectorAll("#first code")].map((c) => [c.textContent, !!c.closest("a")])),
+        [
+          ["ecom.mixinfer.qwen4_35b_a3b_sft_1214", false],
+          ["Aliyun_VA", false],
+          ["job_id=189882333", false],
+        ],
+      );
+      const paragraphText = await text("#first p");
+      assert.equal(paragraphText.includes("），Aliyun_VA 镜像"), true);
+      assert.equal(paragraphText.endsWith("）。"), true);
+
+      await render("参考 https://example.com/a），`src/main.ts`");
+      assert.deepEqual(
+        await page(() => [...document.querySelectorAll("#first a")].map((a) => a.getAttribute("href"))),
+        ["https://example.com/a"],
+      );
+      await click("#first .conversation-file-link", "src/main.ts");
+      assert.equal(await page(() => window.markdownFixture.opened.at(-1)), "src/main.ts");
+
+      await render(lines(
+        "见脚注[^u]。", "",
+        "[^u]: 详情：https://example.com/note），`note_code`", "",
+        "| 链接 | 状态 |",
+        "| --- | --- |",
+        "| https://a.com/x），`foo` | ok |",
+      ));
+      assert.equal(await page(() => document.querySelector("#first .md-footnotes a")?.getAttribute("href")), "https://example.com/note");
+      assert.equal(await text("#first .md-footnotes code"), "note_code");
+      assert.equal(await page(() => document.querySelector("#first table a")?.getAttribute("href")), "https://a.com/x");
+      assert.equal(await text("#first table code"), "foo");
+      await click("button", "Copy table as Markdown");
+      await until(() => window.markdownFixture.clipboard.at(-1)?.startsWith("| 链接"));
+      assert.equal(
+        await page(() => window.markdownFixture.clipboard.at(-1)),
+        lines("| 链接 | 状态 |", "| --- | --- |", "| [https://a.com/x](https://a.com/x)），`foo` | ok |"),
+      );
+
+      await render(lines(
+        "```txt",
+        "https://example.com/fenced），`foo`",
+        "```",
+        "",
+        "    https://example.com/indented），`bar`",
+      ));
+      assert.deepEqual(
+        await page(() => [...document.querySelectorAll("#first .md-code pre code")].map((c) => c.textContent)),
+        ["https://example.com/fenced），`foo`", "https://example.com/indented），`bar`"],
+      );
+
+      await render("需要已在 `https://huggingface.co/audnai/penclaw-Ergo-unrestricted` 申请，对比 `curl https://example.com` 和 `https://user:pass@example.com`");
+      assert.deepEqual(
+        await page(() => [...document.querySelectorAll("#first a.md-inline-code-link")].map((a) => [
+          a.getAttribute("href"), a.target, a.rel, a.querySelector("code")?.textContent,
+        ])),
+        [[
+          "https://huggingface.co/audnai/penclaw-Ergo-unrestricted",
+          "_blank",
+          "noreferrer noopener",
+          "https://huggingface.co/audnai/penclaw-Ergo-unrestricted",
+        ]],
+      );
+      assert.equal(await page(() => [...document.querySelectorAll("#first code")].filter((c) => !c.closest("a")).length), 2);
+      assert.deepEqual(
+        await page(() => [...document.querySelectorAll("#first code")].filter((c) => !c.closest("a")).map((c) => c.textContent)),
+        ["curl https://example.com", "https://user:pass@example.com"],
+      );
+
+      await render("参考 https://example.com/a），`Aliyun_VA", { streaming: true });
+      assert.deepEqual(
+        await page(() => [...document.querySelectorAll("#first a")].map((a) => a.getAttribute("href"))),
+        ["https://example.com/a"],
+      );
+      assert.equal(await text("#first p"), "参考 https://example.com/a），");
+    });
     assert.deepEqual(errors, []);
   } finally {
     win.destroy();

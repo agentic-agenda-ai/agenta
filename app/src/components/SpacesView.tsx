@@ -1,4 +1,13 @@
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode, type RefObject } from "react";
+import {
+  SPACE_LIST_DEFAULT_WIDTH,
+  SPACE_LIST_MAX_WIDTH,
+  SPACE_LIST_MIN_WIDTH,
+  clampSpaceListWidth,
+  readPaneWidths,
+  writePaneWidths,
+} from "../lib/paneLayout";
+import { PaneResizer } from "./PaneResizer";
 import type { SpaceGroup } from "../protocol/SpaceGroup";
 import type { SpaceProject } from "../protocol/SpaceProject";
 import type { SpaceReviewDecision } from "../protocol/SpaceReviewDecision";
@@ -194,6 +203,13 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   const projectHeading = useRef<HTMLHeadingElement>(null);
   const focusProject = useRef(false);
   const detailPanel = useRef<HTMLElement>(null);
+  const boardRef = useRef<HTMLDivElement>(null);
+  const listPaneRef = useRef<HTMLElement>(null);
+  const [spaceListWidth, setSpaceListWidth] = useState<number | undefined>(() => readPaneWidths().spaceList);
+  function updateSpaceListWidth(next: number | undefined) {
+    setSpaceListWidth(next);
+    writePaneWidths({ ...readPaneWidths(), spaceList: next });
+  }
   const focusTodo = useRef(false);
   const focusRun = useRef<string>(undefined);
   const projectForm = useRef<HTMLFieldSetElement>(null);
@@ -571,8 +587,13 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
       ) : null}
       {projectUnavailable ? <p className="space-note" role="status">{t("此协作项目暂不可用")}</p> : null}
       {space && !projectUnavailable ? (
-        <div className="space-board" hidden={Boolean(management) || accessLost}>
-          <section className="space-list" aria-label={t("全部 Todo")}>
+        <div
+          ref={boardRef}
+          className="space-board"
+          style={spaceListWidth !== undefined ? ({ "--space-list-user-width": `${spaceListWidth}px` } as CSSProperties) : undefined}
+          hidden={Boolean(management) || accessLost}
+        >
+          <section ref={listPaneRef} className="space-list" aria-label={t("全部 Todo")}>
             <div className="space-actions space-list-top" role="group" aria-label={t("筛选 Todo")}>
               <button className="tab" aria-pressed={!stage} onClick={() => setStage("")}>{t("全部 Todo")}</button>
               <button className="tab" aria-pressed={stage === "in_review"} onClick={() => {
@@ -603,7 +624,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                   selectTodo(item.id);
                   setCreating(false);
                 }}>
-                <strong className="todo-title">{item.title}</strong>
+                <strong className="todo-title" title={item.title}>{item.title}</strong>
                 <span className="todo-meta"><span className={`chip ${item.status === "in_review" ? "orange" : "dim"}`}>{t(space.runs.some((run) =>
                   run.todoId === item.id && (!project || run.todoVersion === item.version) && run.awaitingStart && run.status === "running") ? "待接单" : stages[item.status])}</span>
                   <span>{space.members.find((member) => member.id === item.assigneeId)?.name ?? t("未指派")}</span>
@@ -611,6 +632,19 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
               </button>
             ))}
           </section>
+          <PaneResizer
+            className="pane-resizer-space-list"
+            label={t("调整列表宽度")}
+            value={spaceListWidth ?? SPACE_LIST_DEFAULT_WIDTH}
+            min={SPACE_LIST_MIN_WIDTH}
+            max={SPACE_LIST_MAX_WIDTH}
+            measure={() => listPaneRef.current?.getBoundingClientRect().width}
+            onResize={(next) => {
+              const clamped = clampSpaceListWidth(next, boardRef.current?.getBoundingClientRect().width);
+              updateSpaceListWidth(clamped);
+            }}
+            onReset={() => updateSpaceListWidth(undefined)}
+          />
           <section ref={detailPanel} className="space-detail">
             {creating ? (
               <form ref={creationForm} className="space-fields" onChange={() => markDraft(true)} onSubmit={(event) => {
