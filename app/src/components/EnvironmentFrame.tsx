@@ -97,9 +97,9 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
             <button className="ghost-button" disabled={busy} onClick={() => void bridge.retryEnvironment()}>{t("立即重试")}</button>
           )}
         </div>
-        {toolbar?.activity ? <div className="environment-activity">{toolbar.activity}</div> : null}
         {(toolbar?.activity || toolbar?.quickCapture || (canSwitch && !capture)) && (
           <div className="environment-actions">
+            {toolbar?.activity}
             {toolbar?.quickCapture}
             {canSwitch && !capture && (
               <>

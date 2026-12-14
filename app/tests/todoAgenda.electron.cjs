@@ -308,13 +308,17 @@ async function run() {
   };
   const view = (icon) => click(`.side-item:has([data-icon="${icon}"])`);
   const layout = (label) => `.todo-layout-switch button[aria-label="${label}"]`;
-  const activityButton = (kind) => `button[data-activity-kind="${kind}"]`;
+  const activityTrigger = 'button[data-activity-trigger]';
   const activityItems = (kind) => `[data-activity-panel="${kind}"] [data-activity-item]`;
-  const activityCounts = () => page(() => ({
-    results: 0, running: 0, followup: 0,
-    ...Object.fromEntries([...document.querySelectorAll("button[data-activity-kind]")]
-      .map((button) => [button.dataset.activityKind, Number(button.dataset.activityCount)])),
-  }));
+  const activityCounts = () => page(() => {
+    const button = document.querySelector("button[data-activity-trigger]");
+    if (!button) return { results: 0, running: 0, followup: 0 };
+    return {
+      results: Number(button.dataset.activityResults ?? 0),
+      running: Number(button.dataset.activityRunning ?? 0),
+      followup: Number(button.dataset.activityFollowup ?? 0),
+    };
+  });
   const sidebarSignals = (label) => page((label) => {
     const row = [...document.querySelectorAll(".side-nav .side-item")]
       .find((item) => item.getAttribute("aria-label") === label);
@@ -634,9 +638,10 @@ async function run() {
     await settled();
     assert.deepEqual(await activityCounts(), { results: 0, running: 0, followup: 1 },
       "Only the eligible enabled follow-up counts");
-    assert.deepEqual(await page(() => [...document.querySelectorAll(".environment-bar button[data-activity-kind]")].map((b) => b.dataset.activityKind)),
-      ["followup"], "Idle categories with count 0 stay hidden from the title bar");
-    assert.doesNotMatch(await textOf(activityButton("followup")), /^定时跟进/, "Follow-up trigger shows concrete ETA or clock time");
+    assert.equal(await page(() => document.querySelectorAll(".environment-bar button[data-activity-trigger]").length), 1,
+      "Title bar collapses activity into a single quiet trigger button");
+    assert.equal(await exists(".environment-activity"), false, "Center title bar stays empty");
+    assert.equal(await textOf(activityTrigger), "1", "Single icon trigger displays compact count only");
     assert.deepEqual(await sidebarSignals("全部 Todo"), [], "Scheduled work stays visible in the title bar");
     await click(row("follow"));
     await page(() => [...document.querySelectorAll(".todo-detail-nav button.tab")]
@@ -665,8 +670,8 @@ async function run() {
     assert.equal(await exists(followupLine), false, "Actual execution takes precedence in the Todo list");
     assert.deepEqual(await activityCounts(), { results: 0, running: 1, followup: 1 },
       "The same Todo counts as running and scheduled while its turn is active");
-    assert.match(await textOf(activityButton("running")), /Follow-up fixture/,
-      "Single running pill previews the active task title");
+    assert.equal(await textOf(activityTrigger), "2",
+      "Single activity icon sums active counts without overflowing the titlebar");
 
     await page(() => {
       window.agendaFixture.removeFollowup();
@@ -680,6 +685,7 @@ async function run() {
     }
     assert.deepEqual(await activityCounts(), { results: 0, running: 0, followup: 0 },
       "Activity clears when the turn ends and the follow-up is removed");
+    assert.equal(await exists(activityTrigger), false, "Title bar hides the trigger when no activity remains");
 
     await page(() => window.agendaFixture.setSessionStatus("follow-origin", "waiting_input", "completed"));
     await settled();
@@ -841,10 +847,13 @@ async function run() {
     await settled();
     assert.deepEqual(await activityCounts(), { results: 2, running: 2, followup: 1 },
       "The title bar combines Todo anchors and independent conversations");
-    const visibleKinds = await page(() => [...document.querySelectorAll(".environment-bar button[data-activity-kind]")]
-      .filter((button) => button.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
-      .map((button) => button.dataset.activityKind).sort());
-    assert.deepEqual(visibleKinds, ["followup", "results", "running"], "All three activity buttons are visible together");
+    assert.equal(await page(() => document.querySelectorAll(".environment-actions button[data-activity-trigger]").length), 1,
+      "All active categories collapse into one right-aligned icon trigger");
+    await click(activityTrigger);
+    const openSections = await page(() => [...document.querySelectorAll("[data-activity-panel][class='work-activity-section']")]
+      .map((section) => section.dataset.activityPanel).sort());
+    assert.deepEqual(openSections, ["followup", "results", "running"], "All three activity sections render inside the unified popup");
+    await click(activityTrigger);
     assert.deepEqual(await sidebarSignals("全部 Todo"), [], "全部 Todo omits duplicate sidebar markers");
     for (const label of ["个人待办", "Agenda group", "对话"]) {
       assert.deepEqual(await sidebarSignals(label), ["results", "running"], `${label} shows both independent markers`);
@@ -879,15 +888,15 @@ async function run() {
 
     const cdp = window.webContents.debugger;
     cdp.attach("1.3");
+    await click(activityTrigger);
     for (const [kind, todoTitle] of [["results", "Beta"], ["running", "Follow-up fixture"]]) {
-      await click(activityButton(kind));
       const rows = await activityRows(kind);
       assert.equal(rows.length, 2, `${kind} shows one row for each counted item`);
       assert.ok(rows.some((text) => text.includes(todoTitle)), `${kind} includes ${todoTitle}`);
       assert.ok(rows.some((text) => text.includes("Independent reply")), `${kind} includes the independent conversation`);
-      assert.ok(await exists(`${sideLink("收件箱")}[aria-current="page"]`), "Viewing the activity list keeps the current page open");
-      await click(activityButton(kind));
     }
+    assert.ok(await exists(`${sideLink("收件箱")}[aria-current="page"]`), "Viewing the activity list keeps the current page open");
+    await click(activityTrigger);
 
     const enter = async () => {
       const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
@@ -895,13 +904,13 @@ async function run() {
       await cdp.sendCommand("Input.dispatchKeyEvent", { ...key, type: "keyUp" });
       await settled();
     };
-    await focus(activityButton("followup"));
+    await focus(activityTrigger);
     await enter();
     const followupRows = await activityRows("followup");
-    assert.equal(followupRows.length, 1, "Enter opens the follow-up popup");
+    assert.equal(followupRows.length, 1, "Enter opens the unified activity popup including follow-up");
     assert.match(followupRows[0], /Follow-up fixture/);
-    await waitFor(`${activityItems("followup")}:focus`);
-    await enter();
+    await waitFor('[data-activity-panel="all"] [data-activity-item]:focus');
+    await click(activityItems("followup"));
     assert.equal(await textOf("h1.todo-heading"), "Follow-up fixture", "Activating the follow-up row opens its Todo");
     assert.equal(await exists(followupsPanel), true, "The scheduled tab opens even while another turn is running");
     await view("inbox");
@@ -961,7 +970,7 @@ async function run() {
     assert.deepEqual(await readCalls(), [], "Scope navigation does not acknowledge any result");
 
     const detailTab = ".todo-detail-nav button.tab";
-    await click(activityButton("results"));
+    await click(activityTrigger);
     await click(`${activityItems("results")}[data-activity-item="todo:beta"]`);
     assert.equal(await textOf(`${detailTab}[aria-pressed="true"]`), "概览", "A completion opens its delivery overview");
     const completionRead = { method: "todo.markCompletionRead", params: { id: "beta", completedAt } };
@@ -980,7 +989,7 @@ async function run() {
 
     await page(() => window.agendaFixture.setSessionStatus("agenda-standalone", "failed"));
     await settled();
-    await click(activityButton("results"));
+    await click(activityTrigger);
     const [standaloneResult] = await activityRows("results");
     assert.match(standaloneResult, /Independent reply/);
     assert.match(standaloneResult, /执行失败/, "New results distinguish failed turns from replies");
@@ -1008,17 +1017,18 @@ async function run() {
       window.agendaFixture.addUnreadConversations(100);
     });
     await settled();
-    const resultsButton = activityButton("results");
-    const displayedCount = await page((selector) => document.querySelector(selector).innerText.trim(), resultsButton);
-    assert.match(displayedCount, /\b99\+$/, "The title bar displays 99+ for a three-digit count");
-    assert.ok(await exists(`${resultsButton}[data-activity-count="100"]`), "The count attribute retains the exact total");
-    const clippedActivity = await page(() => [...document.querySelectorAll(".environment-bar button[data-activity-kind]")]
+    const displayedCount = await page((selector) => document.querySelector(selector).innerText.trim(), activityTrigger);
+    assert.match(displayedCount, /^99\+$/, "The title bar displays 99+ for a three-digit count");
+    assert.ok(await exists(`${activityTrigger}[data-activity-results="100"]`), "The results attribute retains the exact total");
+    assert.ok(await page((selector) => Number(document.querySelector(selector)?.dataset.activityTotal) >= 100, activityTrigger),
+      "The total attribute includes all active items");
+    const clippedActivity = await page(() => [...document.querySelectorAll(".environment-bar button[data-activity-trigger]")]
       .filter((button) => {
         const bar = button.closest(".environment-bar").getBoundingClientRect();
         const box = button.getBoundingClientRect();
         return box.width === 0 || box.height === 0 || box.left < bar.left || box.right > bar.right || box.bottom > bar.bottom;
-      }).map((button) => button.dataset.activityKind));
-    assert.deepEqual(clippedActivity, [], "The activity buttons fit in the title bar at 500px");
+      }).map((button) => button.dataset.activityTotal));
+    assert.deepEqual(clippedActivity, [], "The activity button fits in the title bar at 500px");
     assert.equal(await page(() => {
       const nav = document.querySelector(".side-nav");
       return nav.scrollWidth - nav.clientWidth;

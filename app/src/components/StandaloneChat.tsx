@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import { groupAllowsWorkspace, groupIsWorkspaceRestricted, runtimeLabel } from "../lib/format";
+import { selectSessionInjectedMemories } from "../lib/memoryContext";
 import { summarizeTodoTitle } from "../lib/todos";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import type { CreateSessionParams, RuntimeKind, Session, Todo, Workspace } from "../protocol";
@@ -9,7 +10,7 @@ import { useAutoMarkSessionRead } from "../lib/notifications";
 import { AddDirectoryIcon, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 import { ChatHeader, type ChatHeaderMenuAction } from "./chat/ChatHeader";
-import { DraftHero } from "./chat/DraftHero";
+import { DraftHero, DraftMemoryHint } from "./chat/DraftHero";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { ConversationOverview, type ConversationToolAction } from "./ConversationOverview";
@@ -100,6 +101,15 @@ export default function StandaloneChat({
     options.find((entry) => entry.id === defaultAgentId)?.id || options[0]?.id);
   const agent = agents.find((entry) => entry.id === agentId);
   const heroRuntime = draftTarget?.runtime ?? agent?.runtime;
+  const draftMemories = useMemo(
+    () => (session
+      ? undefined
+      : selectSessionInjectedMemories(bootstrap?.memories ?? [], {
+          groupId,
+          agent,
+        })),
+    [agent, bootstrap?.memories, groupId, session],
+  );
   const workspaceAllowed = !workspaceChoice || groupAllowsWorkspace(group, workspaceChoice);
   const eligibleDirectory = workspaceAllowed && (!workspaceChoice || Boolean(currentWorkspace) || !independent);
   const canBrowse = Boolean(canAddDirectory && !groupIsWorkspaceRestricted(group));
@@ -387,7 +397,9 @@ export default function StandaloneChat({
                         : `${agent.name} · ${runtimeLabel[heroRuntime]}`
                       : agent?.name
                   }
-                />
+                >
+                  <DraftMemoryHint memoryContext={draftMemories} />
+                </DraftHero>
               ) : undefined}
               pendingSendAt={pendingSendAt}
               workProgressEnabled={!stopping && tabs.active?.kind === "session"}

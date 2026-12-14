@@ -761,3 +761,79 @@ async fn todo_sessions_support_rename_archive_restore_and_delete() {
     event_task.abort();
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn session_start_persists_memory_context_notice_when_injected() {
+    let (state, events) = fixture_with_events().await;
+    let event_task = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let (_group, lead) = team(&state, "MemoryTest", Vec::new()).await;
+    let agent = state.store.get_agent(&lead.agent_id).await.unwrap().unwrap();
+
+    let global_mem: Memory = call(
+        &state,
+        "memory.add",
+        json!({"scope": "global", "scopeId": "global", "content": "## 开发机地址\n10.0.0.8"}),
+    )
+    .await;
+    let agent_mem: Memory = call(
+        &state,
+        "memory.add",
+        json!({"scope": "agent", "scopeId": agent.id, "content": "- 汇报结论优先"}),
+    )
+    .await;
+
+    let session = launch(
+        &state,
+        json!({
+            "agentId": agent.id,
+            "temporaryWorkspace": true,
+            "initialPrompt": "你好",
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+
+    let recorded = state.store.list_events(&session.id, None).await.unwrap();
+    assert!(recorded.len() >= 2);
+    assert_eq!(recorded[0].seq, 1);
+    assert_eq!(recorded[0].kind, SessionEventKind::Notice);
+    let meta = recorded[0].data.as_ref().unwrap().get("memoryContext").unwrap();
+    assert_eq!(meta["count"], 2);
+    assert_eq!(meta["scopes"]["agent"], 1);
+    assert_eq!(meta["scopes"]["global"], 1);
+    let ids: Vec<&str> = meta["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![agent_mem.id.as_str(), global_mem.id.as_str()]);
+    assert_eq!(recorded[1].seq, 2);
+    assert_eq!(recorded[1].kind, SessionEventKind::UserMessage);
+
+    let opted_out: Agent = call(
+        &state,
+        "agent.update",
+        json!({"agentId": agent.id, "inheritGlobalMemory": false}),
+    )
+    .await;
+    assert!(agenta_core::memory::delete(&state.store, &agent_mem.id).await.unwrap());
+    let plain = launch(
+        &state,
+        json!({
+            "agentId": opted_out.id,
+            "temporaryWorkspace": true,
+            "initialPrompt": "hello",
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &plain.id).await;
+    let plain_events = state.store.list_events(&plain.id, None).await.unwrap();
+    assert_eq!(plain_events[0].kind, SessionEventKind::UserMessage);
+
+    event_task.abort();
+    cleanup(state).await;
+}

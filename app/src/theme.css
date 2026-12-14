@@ -536,16 +536,25 @@
 .todo-row.selected,
 .todo-rows .todo-row.selected {
   background: var(--row-selected);
-  outline: 1px solid var(--row-selected-ring);
-  outline-offset: -1px;
+  outline: none;
 }
 
 .todo-title,
 .todo-rows .todo-title {
   color: var(--text);
-  font-size: 1.04rem;
-  font-weight: 560;
-  line-height: 1.38;
+  font-size: 0.94rem;
+  font-weight: 520;
+  line-height: 1.36;
+  letter-spacing: -0.005em;
+}
+
+.todo-rows .todo-row:is(.is-unread, .selected) .todo-title {
+  font-weight: 570;
+}
+
+.todo-rows .todo-row[data-closed] .todo-title {
+  color: var(--text-subtle);
+  font-weight: 470;
 }
 
 .todo-meta {
@@ -608,10 +617,10 @@
 .need-line {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   color: var(--text-warning);
-  font-size: 0.9rem;
-  font-weight: 560;
+  font-size: 0.8rem;
+  font-weight: 540;
 }
 
 .need-line::before {
@@ -621,12 +630,12 @@
   height: 6px;
   border-radius: 50%;
   background: var(--orange);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--orange) 22%, transparent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--orange) 22%, transparent);
 }
 
 .todo-next-line {
   color: var(--muted);
-  font-size: 0.88rem;
+  font-size: 0.8rem;
 }
 
 .progress {

@@ -60,6 +60,14 @@ test("a completed Todo shows a new conversation turn while its workflow stays cl
     assert.deepEqual(steps.get(completedTodo.id), { kind: "running", sessionId: session.id, label: "模型正在重连…" });
   }
   assert.equal(step(completedTodo, [session], new Map(), [review], [reminder]), undefined);
+  assert.equal(
+    step(completedTodo, [{ ...session, lastTurnOutcome: "completed", lastEventAt: "2026-12-05T08:00:00Z" }]),
+    undefined,
+  );
+  assert.deepEqual(
+    step(completedTodo, [{ ...session, status: "interrupted", lastTurnOutcome: "interrupted", lastEventAt: "2026-12-05T08:00:00Z" }]),
+    { kind: "interrupted", sessionId: session.id },
+  );
   assert.equal(step({ ...completedTodo, status: "archived" }, [{ ...session, status: "running" }]), undefined);
 });
 

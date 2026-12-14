@@ -1,6 +1,12 @@
-import { SparklesIcon, FolderIcon } from "lucide-react";
+import { BookOpenIcon, SparklesIcon, FolderIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "../../lib/cn";
+import { t } from "../../lib/i18n";
+import {
+  formatMemoryScopeSummary,
+  memoryScopeLabels,
+  type MemoryContextInfo,
+} from "../../lib/memoryContext";
 
 interface DraftHeroProps {
   title: string;
@@ -9,6 +15,24 @@ interface DraftHeroProps {
   compact?: boolean;
   children?: ReactNode;
   className?: string;
+}
+
+export function DraftMemoryHint({ memoryContext }: { memoryContext?: MemoryContextInfo }) {
+  if (!memoryContext || memoryContext.count <= 0) return null;
+  const scopeSummary = formatMemoryScopeSummary(memoryContext.scopes, t);
+  const title = memoryContext.items
+    .map((item) => `[${t(memoryScopeLabels[item.scope])}] ${item.headline}`)
+    .join("\n");
+  return (
+    <span className="draft-memory-hint" data-draft-memory-count={memoryContext.count} title={title}>
+      <BookOpenIcon className="size-3 shrink-0" aria-hidden="true" />
+      <span>
+        {scopeSummary
+          ? t("首轮将自动带入 {0} 条记忆（{1}）", memoryContext.count, scopeSummary)
+          : t("首轮将自动带入 {0} 条记忆", memoryContext.count)}
+      </span>
+    </span>
+  );
 }
 
 export function DraftHero({

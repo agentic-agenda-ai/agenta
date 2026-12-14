@@ -1,6 +1,7 @@
 import {
   ArrowDownIcon,
   ArrowRightLeftIcon,
+  BookOpenIcon,
   ChevronRightIcon,
   Clock3Icon,
   CopyIcon,
@@ -37,6 +38,7 @@ import {
 } from "../lib/conversation-scroll";
 import { clockTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { formatMemoryScopeSummary, memoryScopeLabels } from "../lib/memoryContext";
 import { interfaceLanguage } from "../lib/preferences";
 import { restoreUnsentDraft } from "../lib/conversation-drafts";
 import {
@@ -504,7 +506,7 @@ const ConversationLog = memo(function ConversationLog({
           // Expanding work can add several screens. Keep the summary in view
           // until the reader scrolls back to the end or collapses it.
           if (!(event.target instanceof Element)) return;
-          const details = event.target.closest("details.transcript-finished-work > summary, details.transcript-milestone > summary")?.parentElement;
+          const details = event.target.closest("details.transcript-finished-work > summary, details.transcript-milestone > summary, details.memory-context-strip > summary")?.parentElement;
           if (details instanceof HTMLDetailsElement && !details.open) followLatest.current = false;
           if (event.target.closest(".work-tool-expand, .work-tool-issues-toggle")) followLatest.current = false;
         }}
@@ -1392,6 +1394,44 @@ const TimelineRow = memo(function TimelineRow({
         {entry.request.title}
         {entry.request.detail ? <div>{entry.request.detail}</div> : null}
       </div>
+    );
+  }
+  if (entry.kind === "notice" && entry.memoryContext) {
+    const { count, scopes, items } = entry.memoryContext;
+    const scopeSummary = formatMemoryScopeSummary(scopes, t);
+    return (
+      <details className="memory-context-strip" data-memory-context="">
+        <summary>
+          <BookOpenIcon className="memory-context-icon size-3.5" aria-hidden="true" />
+          <span className="memory-context-label">
+            <span>{t("已自动带入 {0} 条记忆", count)}</span>
+            {scopeSummary ? <span className="memory-context-scopes">（{scopeSummary}）</span> : null}
+          </span>
+          <ChevronRightIcon className="memory-context-chevron size-3.5" aria-hidden="true" />
+        </summary>
+        <div className="memory-context-body">
+          {items.map((item) => {
+            const preview = item.preview.trim();
+            const showPreview = Boolean(preview && preview !== item.headline);
+            return (
+              <div key={item.id} className="memory-context-item">
+                <div className="memory-context-item-head">
+                  <span className="memory-context-scope" data-scope={item.scope}>
+                    {t(memoryScopeLabels[item.scope])}
+                  </span>
+                  <span className="memory-context-item-title">{item.headline}</span>
+                </div>
+                {showPreview ? (
+                  <div className="memory-context-item-preview">{preview}</div>
+                ) : null}
+              </div>
+            );
+          })}
+          <p className="memory-context-note">
+            {t("首轮自动带入为背景约束；对话中途新增或修改的记忆可由 Agent 调用 recall 读取。")}
+          </p>
+        </div>
+      </details>
     );
   }
   if (entry.kind === "notice" && entry.kickoff) {

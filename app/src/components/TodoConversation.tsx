@@ -36,6 +36,7 @@ import {
   useOptimisticMessages,
 } from "../lib/optimisticSend";
 import { approvalReviewerLabel, dateTime, followupLabel, runtimeLabel, sessionStatusLabel } from "../lib/format";
+import { findSessionMemoryContext, formatMemoryScopeSummary, selectSessionInjectedMemories } from "../lib/memoryContext";
 import { useApp } from "../state";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
 import { ConversationFilesDialog } from "./ConversationFiles";
@@ -1037,6 +1038,18 @@ function SessionComposer(props: ConversationComposerProps) {
   const selectedPermissionName = hasCodexNativePermissions
     ? (activePreset && orderedNativePermissions.includes(activePreset) ? t(codexPermissionLabels[activePreset]) : permissionTitle)
     : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset]) : permissionName(activePermissionMode);
+  const sessionInjectedMemories = useMemo(() => findSessionMemoryContext(events), [events]);
+  const draftInjectedMemories = useMemo(
+    () => (session
+      ? undefined
+      : selectSessionInjectedMemories(bootstrap?.memories ?? [], {
+          todoId,
+          groupId,
+          agent: effectiveAgent,
+        })),
+    [bootstrap?.memories, effectiveAgent, groupId, session, todoId],
+  );
+  const activeMemoryInfo = session ? sessionInjectedMemories : draftInjectedMemories;
   const number = new Intl.NumberFormat();
   const context = metadata.contextUsage;
   const usedTokens = typeof context?.usedTokens === "number" ? context.usedTokens : undefined;
@@ -1304,6 +1317,22 @@ function SessionComposer(props: ConversationComposerProps) {
       }] : []),
       { id: "provider", title: t("模型提供方"), detail: activeProviderLabel ?? t("提供方未报告"), disabled: true },
       { id: "state", title: t("状态"), detail: session ? t(sessionStatusLabel[session.status]) : t("新对话"), disabled: true },
+      ...(activeMemoryInfo && activeMemoryInfo.count > 0 ? [{
+        id: "memories",
+        title: t(session ? "已带入记忆" : "将自动带入记忆"),
+        detail: (() => {
+          const scopeText = formatMemoryScopeSummary(activeMemoryInfo.scopes, t);
+          return scopeText
+            ? t("{0} 条（{1}）", String(activeMemoryInfo.count), scopeText)
+            : t("{0} 条", String(activeMemoryInfo.count));
+        })(),
+        disabled: true,
+      }] : session ? [{
+        id: "memories",
+        title: t("已带入记忆"),
+        detail: t("无"),
+        disabled: true,
+      }] : []),
       ...(contextText ? [{ id: "usage", title: t("上下文用量"), detail: contextText, disabled: true }] : []),
       ...limits.map((limit, index) => ({
         id: `limit:${index}`, title: limit.name ?? t("运行时用量"),

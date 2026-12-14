@@ -15,7 +15,7 @@ import { isTurnOutcome, todoAttention, todoStepLabel, turnOutcomeLabel, type Tod
 import { echoesTodoTitle, todoRowContext } from "../lib/todoPresentation";
 import { syncElementAnimations } from "../lib/visibleAnimation";
 import type { TodayBucket, TodayEntry } from "../lib/todoAgenda";
-import { Avatar, EmptyState } from "./ui";
+import { EmptyState } from "./ui";
 import "./todo-list.css";
 
 const statusIcons: Record<TodoStatus, LucideIcon> = {
@@ -139,7 +139,7 @@ export function TodoRow({
   layout?: "list" | "board" | "quadrant";
 }) {
   const title = summarizeTodoTitle(todo.title);
-  const { info, name, color, group, requestedAt, teamProgress } = context(todo, step);
+  const { info, name, group, requestedAt, teamProgress } = context(todo, step);
   const time = entry ? new Date(entry.at).toISOString() : undefined;
   const upcomingLabel = entry?.bucket === "planned" ? "计划开始"
     : entry?.bucket === "followup" ? "下次跟进" : "截止";
@@ -168,6 +168,7 @@ export function TodoRow({
     <button
       type="button"
       data-todo-id={todo.id}
+      data-closed={closed ? "" : undefined}
       className={`todo-row todo-item${selected ? " selected" : ""}${step?.kind === "running" ? " is-running" : ""}${step?.kind === "unread" || result ? " is-unread" : ""}`}
       aria-current={selected || undefined}
       onClick={(event) => {
@@ -179,58 +180,59 @@ export function TodoRow({
         <span className="todo-title" title={title}>{title}</span>
         {priority ? (
           <span className="todo-item-priority" data-priority={todo.priority}>
-            <Flag size={12} aria-hidden="true" />{t(priorityLabel[todo.priority])}
+            <Flag size={11} aria-hidden="true" />{t(priorityLabel[todo.priority])}
           </span>
         ) : null}
       </span>
-      {isTurnOutcome(step?.kind) ? <TodoTurnResult outcome={step.kind} /> : step && info && !quietStep ? (
-        <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
-          title={[info.label, info.hint].filter(Boolean).join(" · ")}>
-          {needsMe || (!decision && step.kind !== "unread") ? <TodoStepIcon step={step} /> : null}
-          {showLabel ? <span className="todo-item-label">{info.due && !matchingFollowup ? t("已到期") + " · " : ""}{stepLabel}</span> : null}
-          {hint ? <span className="todo-item-hint">{showLabel ? "· " : ""}{hint}</span> : null}
-          {needsMe && requestedAt ? <time dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time> : null}
-        </span>
-      ) : null}
-      <span className="todo-meta">
-        {/* Self-entered Todos are the default; only external provenance earns a chip. */}
-        {todo.source && todo.source.kind !== "manual" && todo.source.kind !== "capture" ? (
-          <span className={`source-chip ${sourceClass(todo.source)}`} title={sourceLabel(todo.source)}>
-            {sourceLabel(todo.source).split(" · ")[0]}
+      <span className="todo-item-subline">
+        {isTurnOutcome(step?.kind) ? <TodoTurnResult outcome={step.kind} /> : step && info && !quietStep ? (
+          <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
+            title={[info.label, info.hint].filter(Boolean).join(" · ")}>
+            {needsMe || (!decision && step.kind !== "unread") ? <TodoStepIcon step={step} /> : null}
+            {showLabel ? <span className="todo-item-label">{info.due && !matchingFollowup ? t("已到期") + " · " : ""}{stepLabel}</span> : null}
+            {hint ? <span className="todo-item-hint">{showLabel ? "· " : ""}{hint}</span> : null}
+            {needsMe && requestedAt ? <time dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time> : null}
           </span>
         ) : null}
-        {showStage ? (
-          <span className="todo-item-stage"><TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}</span>
-        ) : null}
-        {name ? (
-          <span className="todo-item-owner" title={[group?.name, name].filter(Boolean).join(" · ")}>
-            <span aria-hidden="true"><Avatar name={name} color={color} /></span>
-            <span>{name}</span>
-          </span>
-        ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
-        {result && (result !== "reply" || step?.kind !== "unread") ? <TodoNewResult kind={result} /> : null}
-        <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
-        {quietStep && requestedAt ? (
-          <time className="todo-item-due" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
-        ) : null}
-        {upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
-          : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
-          : time && entry?.bucket !== "overdue" ? (
-            <span>{entry?.bucket === "followup" && entry.at <= Date.now() ? t("已到期") + " " : ""}{clockTime(time)}</span>
-          )
-          : todo.dueAt && due ? (
-            <time dateTime={todo.dueAt} className="todo-item-due" data-overdue={!!overdue} title={due}>
-              <Clock3 size={12} aria-hidden="true" />
-              {overdue && entry?.bucket !== "overdue" ? t("已逾期") + " " : ""}{dueLabel(todo.dueAt)}
-            </time>
+        <span className="todo-meta">
+          {/* Self-entered Todos are the default; only external provenance earns a chip. */}
+          {todo.source && todo.source.kind !== "manual" && todo.source.kind !== "capture" ? (
+            <span className={`source-chip ${sourceClass(todo.source)}`} title={sourceLabel(todo.source)}>
+              {sourceLabel(todo.source).split(" · ")[0]}
+            </span>
           ) : null}
-        {upcoming && entry && !closed && todo.dueAt && Date.parse(todo.dueAt) > entry.at
-          ? <span>{t("截止")} {due}</span> : null}
-        {!closed && todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
-          ? <time dateTime={todo.plannedStartAt} className={entry?.missedStart ? "chip orange" : undefined} title={dateTime(todo.plannedStartAt)}>
-              {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
-            </time>
-          : null}
+          {showStage ? (
+            <span className="todo-item-stage"><TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}</span>
+          ) : null}
+          {name ? (
+            <span className="todo-item-owner" title={[group?.name, name].filter(Boolean).join(" · ")}>
+              {name}
+            </span>
+          ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
+          {result && (result !== "reply" || step?.kind !== "unread") ? <TodoNewResult kind={result} /> : null}
+          <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
+          {quietStep && requestedAt ? (
+            <time className="todo-item-due" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
+          ) : null}
+          {upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
+            : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
+            : time && entry?.bucket !== "overdue" ? (
+              <span>{entry?.bucket === "followup" && entry.at <= Date.now() ? t("已到期") + " " : ""}{clockTime(time)}</span>
+            )
+            : todo.dueAt && due ? (
+              <time dateTime={todo.dueAt} className="todo-item-due" data-overdue={!!overdue} title={due}>
+                <Clock3 size={11} aria-hidden="true" />
+                {overdue && entry?.bucket !== "overdue" ? t("已逾期") + " " : ""}{dueLabel(todo.dueAt)}
+              </time>
+            ) : null}
+          {upcoming && entry && !closed && todo.dueAt && Date.parse(todo.dueAt) > entry.at
+            ? <span>{t("截止")} {due}</span> : null}
+          {!closed && todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
+            ? <time dateTime={todo.plannedStartAt} className={entry?.missedStart ? "chip orange" : undefined} title={dateTime(todo.plannedStartAt)}>
+                {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
+              </time>
+            : null}
+        </span>
       </span>
       {teamProgress ? (
         <span className="todo-next-line todo-progress-line">{teamProgress}</span>

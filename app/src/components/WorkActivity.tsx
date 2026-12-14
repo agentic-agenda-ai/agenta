@@ -61,13 +61,7 @@ function ActivityIndicator({ kind, className, sync = false }: {
       />
     );
   }
-  return <Clock3Icon className={className} size={12} strokeWidth={1.9} aria-hidden="true" />;
-}
-
-function triggerTitle(kind: WorkActivityKind, name: string, items: readonly WorkActivityItem[]): string {
-  const lead = items[0];
-  if (kind === "followup") return `${name} · ${lead.title} · ${dateTime(lead.time)}`;
-  return items.length === 1 ? `${name} · ${lead.title}` : `${name} (${items.length}) · ${lead.title}`;
+  return <Clock3Icon className={className} size={13} strokeWidth={1.9} aria-hidden="true" />;
 }
 
 export function WorkActivity({ entries, onSelect }: {
@@ -84,61 +78,71 @@ export function WorkActivity({ entries, onSelect }: {
     return () => window.clearInterval(timer);
   }, [hasFollowup]);
 
+  const runningCount = entries.running.length;
+  const resultsCount = entries.results.length;
+  const followupCount = entries.followup.length;
+  const total = runningCount + resultsCount + followupCount;
   const activeCategories = categories.filter(({ kind }) => entries[kind].length > 0);
-  if (activeCategories.length === 0) return null;
+  if (total === 0 || activeCategories.length === 0) return null;
+
+  const primaryKind: WorkActivityKind =
+    runningCount > 0 ? "running" : resultsCount > 0 ? "results" : "followup";
+  const countLabel = total > 99 ? "99+" : String(total);
+  const summaryParts = activeCategories.map(({ kind, label }) => {
+    const items = entries[kind];
+    if (kind === "followup" && items[0]) {
+      return `${t(label)} ${items.length} (${formatFollowupEta(items[0].time, nowMs)})`;
+    }
+    return `${t(label)} ${items.length}`;
+  });
+  const lead = entries[primaryKind][0];
+  const ariaLabel = `${t("工作活动")} · ${summaryParts.join(" · ")}`;
+  const tooltip = lead ? `${summaryParts.join(" · ")} — ${lead.title}` : summaryParts.join(" · ");
 
   return (
     <div className="work-activity" role="group" aria-label={t("工作活动")}>
-      {activeCategories.map(({ kind, label }) => {
-        const items = entries[kind];
-        const count = items.length;
-        const name = t(label);
-        const single = count === 1 ? "" : undefined;
-        const countLabel = count > 99 ? "99+" : String(count);
-        return (
-          <Menu key={kind} modal={false}>
-            <MenuTrigger
-              type="button"
-              className="work-activity-trigger"
-              data-activity-kind={kind}
-              data-activity-count={count}
-              aria-label={`${name} ${count}`}
-              title={triggerTitle(kind, name, items)}
-            >
-              <ActivityIndicator kind={kind} sync={kind === "running"} />
-              {kind === "running" ? (
-                <span className="work-activity-preview">{items[0].title}</span>
-              ) : kind === "results" ? (
-                <>
-                  <span className="work-activity-label">{name}</span>
-                  {count === 1 ? (
-                    <>
-                      <span className="work-activity-sep" aria-hidden="true">·</span>
-                      <span className="work-activity-preview">{items[0].title}</span>
-                    </>
-                  ) : null}
-                </>
-              ) : (
-                <span className="work-activity-eta">{formatFollowupEta(items[0].time, nowMs)}</span>
-              )}
-              <span className="work-activity-count" data-single={single}>{countLabel}</span>
-            </MenuTrigger>
-            <MenuPopup
-              className="work-activity-popup"
-              sideOffset={8}
-              aria-label={name}
-              data-activity-panel={kind}
-            >
-              <div className="work-activity-popup-head" aria-hidden="true">
-                <ActivityIndicator kind={kind} sync={kind === "running"} />
-                <span className="work-activity-popup-title">{name}</span>
-                <span className="work-activity-popup-total">{countLabel}</span>
+      <Menu modal={false}>
+        <MenuTrigger
+          type="button"
+          className="ghost-button work-activity-trigger"
+          data-activity-trigger=""
+          data-activity-primary={primaryKind}
+          data-activity-running={runningCount}
+          data-activity-results={resultsCount}
+          data-activity-followup={followupCount}
+          data-activity-total={total}
+          aria-label={ariaLabel}
+          title={tooltip}
+        >
+          <ActivityIndicator kind={primaryKind} sync={primaryKind === "running"} />
+          <span className="work-activity-count">{countLabel}</span>
+          {runningCount > 0 && resultsCount > 0 ? (
+            <span className="work-activity-badge-dot" aria-hidden="true" />
+          ) : null}
+        </MenuTrigger>
+        <MenuPopup
+          className="work-activity-popup"
+          align="end"
+          sideOffset={6}
+          aria-label={t("工作活动")}
+          data-activity-panel="all"
+        >
+          {activeCategories.map(({ kind, label }) => {
+            const items = entries[kind];
+            const sectionCountLabel = items.length > 99 ? "99+" : String(items.length);
+            return (
+              <div key={kind} className="work-activity-section" data-activity-panel={kind}>
+                <div className="work-activity-popup-head" aria-hidden="true">
+                  <ActivityIndicator kind={kind} sync={kind === "running"} />
+                  <span className="work-activity-popup-title">{t(label)}</span>
+                  <span className="work-activity-popup-total">{sectionCountLabel}</span>
+                </div>
+                <WorkActivityRows items={items} kind={kind} onSelect={onSelect} />
               </div>
-              <WorkActivityRows items={items} kind={kind} onSelect={onSelect} />
-            </MenuPopup>
-          </Menu>
-        );
-      })}
+            );
+          })}
+        </MenuPopup>
+      </Menu>
     </div>
   );
 }

@@ -27,8 +27,11 @@ const vite = await createServer({
 const [{
   buildTimeline, compactInlineActivity, findMessageAnchor, formatWorkElapsed, formatWorkSummary, groupTurnWork,
   messageTimeMarkers, sessionWorkProgress, summarizeActions, summarizeWorkEntries,
+}, {
+  findSessionMemoryContext, formatMemoryScopeSummary, selectSessionInjectedMemories,
 }, { WorkLogGroupState, WorkLogToolOutput, WorkLogToolRow }] = await Promise.all([
   vite.ssrLoadModule("/src/lib/timeline.ts"),
+  vite.ssrLoadModule("/src/lib/memoryContext.ts"),
   vite.ssrLoadModule("/src/components/chat/WorkLog.tsx"),
 ]).finally(() => vite.close());
 
@@ -933,6 +936,60 @@ test("auto-kickoff prompt notice renders visibly before folded work across inlin
   const conv = buildTimeline(saved, "conversation", "waiting_input");
   assert.equal(conv[0].kind, "notice");
   assert.equal(conv[0].kickoff, true);
+});
+
+test("memoryContext notice stays visible above chat and selectSessionInjectedMemories mirrors backend scope rules", () => {
+  const memoryNotice = event(1, "notice", {
+    title: "已自动带入记忆",
+    text: "首轮已自动带入 2 条记忆（全局公共 2）",
+    data: {
+      memoryContext: {
+        count: 2,
+        scopes: { todo: 0, group: 0, agent: 0, global: 2 },
+        items: [
+          { id: "m1", scope: "global", headline: "开发机地址", preview: "## 开发机地址\n10.0.0.8" },
+          { id: "m2", scope: "global", headline: "HDFS 根目录", preview: "hdfs://sg/shared" },
+        ],
+      },
+    },
+  });
+  const saved = [
+    memoryNotice,
+    event(2, "user_message", { text: "开始吧" }),
+    event(3, "turn_started"),
+    event(4, "tool_started", { tool: "bash", title: "ls" }),
+    event(5, "tool_completed", { tool: "bash", title: "ls", status: "completed" }),
+    event(6, "assistant_message", { text: "已读取记忆。", createdAt: "2026-12-01T08:00:05Z" }),
+    event(7, "turn_completed", { status: "completed", createdAt: "2026-12-01T08:00:05Z" }),
+  ];
+  const inline = groupTurnWork(compactInlineActivity(buildTimeline(saved, "inline", "waiting_input"), saved, "waiting_input"));
+  assert.equal(inline[0].kind, "notice");
+  assert.equal(inline[0].memoryContext.count, 2);
+  assert.equal(inline[0].memoryContext.items[0].headline, "开发机地址");
+  assert.equal(inline[1].kind, "user");
+  const conv = buildTimeline(saved, "conversation", "waiting_input");
+  assert.equal(conv[0].kind, "notice");
+  assert.equal(conv[0].memoryContext.count, 2);
+  assert.equal(findSessionMemoryContext(saved).count, 2);
+
+  const memories = [
+    { id: "g1", scope: "global", scopeId: "global", content: "# 开发机\n10.0.0.8", updatedAt: "2026-12-01T08:00:00Z" },
+    { id: "a1", scope: "agent", scopeId: "agent-1", content: "- 用中文汇报", updatedAt: "2026-12-01T09:00:00Z" },
+    { id: "t1", scope: "todo", scopeId: "todo-1", content: "先跑测试", updatedAt: "2026-12-01T10:00:00Z" },
+  ];
+  const inherited = selectSessionInjectedMemories(memories, {
+    todoId: "todo-1",
+    agent: { id: "agent-1", inheritGlobalMemory: true },
+  });
+  assert.equal(inherited.count, 3);
+  assert.deepEqual(inherited.scopes, { todo: 1, group: 0, agent: 1, global: 1 });
+  assert.equal(formatMemoryScopeSummary(inherited.scopes), "本 Todo 1 · Agent 个人 1 · 全局公共 1");
+
+  const optedOut = selectSessionInjectedMemories(memories, {
+    agent: { id: "agent-1", inheritGlobalMemory: false },
+  });
+  assert.equal(optedOut.count, 1);
+  assert.equal(optedOut.items[0].id, "a1");
 });
 
 test("questionAnswer metadata and legacy prompt wakeups extract clean Q&A pairs", () => {

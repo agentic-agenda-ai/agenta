@@ -226,10 +226,11 @@ export function todoNextSteps(
     } else if (todo.status === "archived") {
       continue;
     } else if (todo.status === "done") {
-      // Conversation activity can continue after the delivery was accepted.
+      // Conversation activity can continue after the delivery was accepted,
+      // while routine completed turns stay quiet under Done.
       if (executing) steps.set(todo.id, runningTodoStep(executing, runningLabel?.(executing)));
       else if (scheduled) steps.set(todo.id, followupTodoStep(scheduled));
-      else if (outcomeStep && mainSession?.lastEventAt &&
+      else if (outcomeStep && outcome !== "completed" && mainSession?.lastEventAt &&
         Date.parse(mainSession.lastEventAt) > Date.parse(todo.completedAt ?? todo.updatedAt)) {
         steps.set(todo.id, outcomeStep);
       }

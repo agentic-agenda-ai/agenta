@@ -63,7 +63,8 @@ import type { ConversationPromptHandle } from "./ConversationPrompt";
 import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { CheckoutModeField } from "./CheckoutModeField";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
-import { DraftHero } from "./chat/DraftHero";
+import { DraftHero, DraftMemoryHint } from "./chat/DraftHero";
+import { selectSessionInjectedMemories } from "../lib/memoryContext";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { AgentFormModal } from "./AgentsView";
 import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
@@ -430,6 +431,16 @@ export function TodoDetail({
       });
     },
     [draftTargetSlot],
+  );
+  const draftMemories = useMemo(
+    () => (archived || displayedSession
+      ? undefined
+      : selectSessionInjectedMemories(bootstrap?.memories ?? [], {
+          todoId: todo.id,
+          groupId: todo.groupId,
+          agent: draftAgent,
+        })),
+    [archived, bootstrap?.memories, displayedSession, draftAgent, todo.groupId, todo.id],
   );
   const heroRuntime = draftTargets[draftTargetSlot]?.runtime ?? draftAgent?.runtime;
   const todoProjectItem = bootstrap?.projects ? todoProject(todo, bootstrap.projects) : undefined;
@@ -1461,7 +1472,9 @@ export function TodoDetail({
                         : `${draftAgent.name} · ${runtimeLabel[heroRuntime]}`
                       : draftAgent?.name
                   }
-                />
+                >
+                  <DraftMemoryHint memoryContext={draftMemories} />
+                </DraftHero>
               ) : undefined}
               targetSeq={messageTarget?.sessionId === displayedSessionId ? messageTarget?.seq : undefined}
               targetRequest={messageTarget?.sessionId === displayedSessionId ? messageTarget?.request : undefined}

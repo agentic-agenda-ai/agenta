@@ -1,6 +1,7 @@
 import { t } from "./i18n";
 import type { ApprovalRequest, Session, SessionEvent, SessionStatus } from "../protocol";
 import { sessionStatusLabel } from "./format";
+import { parseMemoryContext, type MemoryContextInfo } from "./memoryContext";
 
 export type FileChange = {
   path: string;
@@ -60,6 +61,7 @@ type FeedbackEntry = TimelineSource & {
   text: string;
   detail?: string;
   kickoff?: boolean;
+  memoryContext?: MemoryContextInfo;
   scheduledFollowup?: boolean;
   turnInterrupted?: boolean;
 };
@@ -1443,6 +1445,11 @@ function parseQuestionAnswer(
         }
         break;
       case "notice": {
+        const memoryContext = parseMemoryContext(data.memoryContext);
+        if (memoryContext) {
+          entries.push({ kind: "notice", text: event.text ?? "", memoryContext, ...source });
+          break;
+        }
         const kickoff = data.kickoffPrompt === true ? true : undefined;
         if (view === "execution") entries.push({ kind: "notice", text: event.text ?? "", kickoff, ...source });
         else if (view === "conversation" && kickoff && event.text?.trim()) {
