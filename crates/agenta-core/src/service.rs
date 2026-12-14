@@ -975,7 +975,9 @@ pub async fn next_continuation_attempt(
         )
         SELECT (SELECT COUNT(*) FROM events WHERE kind = 'notice' AND phase = 'continuing'
                   AND seq > COALESCE((SELECT MAX(seq) FROM budget_resets), 0))
-        WHERE NOT EXISTS (SELECT 1 FROM pending_actions WHERE session_id = ?1 AND status = 'pending')
+        -- todoComplete is a non-blocking review card; keep blocking only pending questions/approvals.
+        WHERE NOT EXISTS (SELECT 1 FROM pending_actions WHERE session_id = ?1 AND status = 'pending'
+                AND COALESCE(json_extract(action, '$.kind'), '') <> 'todoComplete')
             AND NOT EXISTS (SELECT 1 FROM turn_events WHERE
                   (kind = 'turn_completed' AND (turn_id = ?3 OR turn_id IS NULL))
                   OR (kind = 'turn_started' AND turn_id <> ?3)
@@ -2319,24 +2321,42 @@ mod tests {
             ),
             ("app-ask-user", vec![], false),
             ("app-ask-user-answered", vec![], false),
+            ("app-todo-complete", vec![], true),
         ];
         for (id, events, expected) in cases {
             let mut session = save_running_codex(&store, id).await;
             for (kind, data) in events {
                 append_recovery_event(&store, id, kind, data).await;
             }
-            if id.starts_with("app-ask-user") {
-                let todo = Todo::new("Choose an option");
+            if id.starts_with("app-ask-user") || id == "app-todo-complete" {
+                let todo = Todo::new(if id == "app-todo-complete" {
+                    "Review submitted delivery"
+                } else {
+                    "Choose an option"
+                });
                 store.save_todo(&todo).await.unwrap();
                 session.todo_id = Some(todo.id.clone());
                 store.save_session(&session).await.unwrap();
+                let (title, detail, kind) = if id == "app-todo-complete" {
+                    (
+                        "Submit completion",
+                        "Model download verified",
+                        agenta_protocol::ApprovalAction::TodoComplete,
+                    )
+                } else {
+                    (
+                        "Ask user",
+                        "Which option should I use?",
+                        agenta_protocol::ApprovalAction::AskUser,
+                    )
+                };
                 let (action, _) = crate::actions::request(
                     &store,
                     id,
                     Some(&todo.id),
-                    "Ask user",
-                    "Which option should I use?",
-                    &agenta_protocol::ApprovalAction::AskUser,
+                    title,
+                    detail,
+                    &kind,
                     Utc::now(),
                 )
                 .await
