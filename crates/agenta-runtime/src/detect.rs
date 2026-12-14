@@ -294,12 +294,7 @@ async fn read_catalog(
                 continue;
             };
             if value["id"] == 0 {
-                let account = &value["result"]["account"];
-                account_label = match account["type"].as_str() {
-                    Some("apiKey") => Some("OpenAI API Key".into()),
-                    Some("chatgpt") => account["email"].as_str().map(str::to_owned),
-                    _ => None,
-                };
+                account_label = Some(codex_account_label(&value));
             }
             if value["id"].as_u64() == Some(id) && value.get("method").is_none() {
                 break value;
@@ -334,7 +329,31 @@ async fn read_catalog(
     if models.is_empty() {
         return Err(anyhow!("model/list returned no visible models"));
     }
-    Ok((models, account_label))
+    // app-server can finish model/list before account/read. Bound the wait so
+    // older servers that ignore account/read still provide a usable catalog.
+    if account_label.is_none() {
+        let late_identity = async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    if value["id"] == 0 {
+                        return codex_account_label(&value);
+                    }
+                }
+            }
+            None
+        };
+        account_label = tokio::time::timeout(Duration::from_secs(2), late_identity).await.ok();
+    }
+    Ok((models, account_label.flatten()))
+}
+
+fn codex_account_label(response: &Value) -> Option<String> {
+    let account = &response["result"]["account"];
+    match account["type"].as_str() {
+        Some("apiKey") => Some("OpenAI API Key".into()),
+        Some("chatgpt") => account["email"].as_str().map(str::to_owned),
+        _ => None,
+    }
 }
 
 fn append_models(models: &mut Vec<ModelInfo>, data: &[Value], cached: bool) {
@@ -600,6 +619,18 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_keeps_the_identity_when_models_arrive_first() {
+        let replies = [
+            json!({"id":1,"result":{}}),
+            json!({"id":2,"result":{"data":[{"model":"latest"}]}}),
+            json!({"id":0,"result":{"account":{"type":"chatgpt","email":"user@example.test"}}}),
+        ].map(|v| v.to_string()).join("\n");
+        let (models, label) = read_catalog(Vec::new(), replies.as_bytes()).await.unwrap();
+        assert_eq!(models[0].id, "latest");
+        assert_eq!(label.as_deref(), Some("user@example.test"));
+    }
 
     #[tokio::test]
     async fn catalog_initializes_paginates_and_ignores_notifications_and_duplicates() {
