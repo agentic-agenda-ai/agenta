@@ -622,11 +622,14 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         let lost_approval = session.pending_approval.take();
         let was_waiting_for_approval =
             session.status == SessionStatus::WaitingApproval || lost_approval.is_some();
-        if session.runtime == RuntimeKind::Codex
-            && session.status == SessionStatus::Starting
-            && turn_id.is_none()
-        {
-            turn_id = starting_codex_turn_on(&mut tx, &session).await?;
+        if session.status == SessionStatus::Starting && turn_id.is_none() {
+            turn_id = match session.runtime {
+                RuntimeKind::Codex => starting_codex_turn_on(&mut tx, &session).await?,
+                RuntimeKind::Antigravity | RuntimeKind::Dsh => {
+                    continuing_restart_turn_on(&mut tx, &session.id).await?
+                }
+                RuntimeKind::Fake => None,
+            };
         }
         let end = persisted_turn_end_on(&mut tx, &session.id, turn_id.as_deref()).await?;
         let (outcome, status) = match end
@@ -846,13 +849,16 @@ pub async fn allows_native_recovery(store: &Store, session: &Session) -> Result<
     Ok(true)
 }
 
-/// Check whether the validated restart candidate can start a new native Codex turn.
+/// Check whether the validated restart candidate can continue its interrupted native turn.
 pub async fn restart_can_auto_continue(
     store: &Store,
     session: &Session,
     restart_seq: i64,
 ) -> Result<bool> {
-    if session.runtime != RuntimeKind::Codex {
+    if !matches!(
+        session.runtime,
+        RuntimeKind::Codex | RuntimeKind::Antigravity | RuntimeKind::Dsh
+    ) {
         return Ok(false);
     }
     let Some(restart) = store.get_session_event(&session.id, restart_seq).await? else {
@@ -2662,6 +2668,84 @@ mod tests {
         let data = marker.data.unwrap();
         assert_eq!(data["turnId"], "old-turn");
         assert_eq!(data["previousTurnOutcome"], "unknown");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn acp_restart_continuation_respects_guards_and_starting_recovery() {
+        let dir = temp_dir("acp-restart-continue");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        for (id, runtime, stopped, with_turn) in [
+            ("ag-active", RuntimeKind::Antigravity, false, true),
+            ("dsh-active", RuntimeKind::Dsh, false, true),
+            ("ag-stopped", RuntimeKind::Antigravity, true, true),
+            ("ag-no-turn", RuntimeKind::Antigravity, false, false),
+        ] {
+            let mut session = recovery_session(id, "", SessionStatus::Running);
+            session.todo_id = None;
+            session.runtime = runtime;
+            session.turn_id = with_turn.then(|| "acp-turn-1".into());
+            store.save_session(&session).await.unwrap();
+            if with_turn {
+                append_recovery_event(
+                    &store,
+                    id,
+                    SessionEventKind::TurnStarted,
+                    json!({"turn": {"id": "acp-turn-1"}}),
+                )
+                .await;
+            }
+            if stopped {
+                append_recovery_event(
+                    &store,
+                    id,
+                    SessionEventKind::Notice,
+                    json!({"turnId": "acp-turn-1", "stopRequested": true}),
+                )
+                .await;
+            }
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let recovered = store.get_session(id).await.unwrap().unwrap();
+            let seq = restart_candidate_seq(&store, &recovered).await.unwrap().unwrap();
+            let can_continue = restart_can_auto_continue(&store, &recovered, seq)
+                .await
+                .unwrap();
+            assert_eq!(can_continue, with_turn && !stopped, "{id}");
+        }
+
+        // Crashing while `Starting` (before the new ACP turn begins) keeps the original turn ID
+        // and enforces the 3-attempt continuation limit across Antigravity/DSH restarts.
+        let id = "ag-retry-budget";
+        let mut session = recovery_session(id, "", SessionStatus::Running);
+        session.todo_id = None;
+        session.runtime = RuntimeKind::Antigravity;
+        session.turn_id = Some("acp-turn-1".into());
+        store.save_session(&session).await.unwrap();
+        append_recovery_event(
+            &store,
+            id,
+            SessionEventKind::TurnStarted,
+            json!({"turn": {"id": "acp-turn-1"}}),
+        )
+        .await;
+        for attempt in 1..=4 {
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let mut recovered = store.get_session(id).await.unwrap().unwrap();
+            let seq = restart_candidate_seq(&store, &recovered).await.unwrap().unwrap();
+            assert_eq!(
+                store.get_session_event(id, seq).await.unwrap().unwrap().data.unwrap()["turnId"],
+                "acp-turn-1",
+                "attempt {attempt}"
+            );
+            let allowed = restart_can_auto_continue(&store, &recovered, seq).await.unwrap();
+            assert_eq!(allowed, attempt <= 3, "attempt {attempt}");
+            if attempt <= 3 {
+                recovered.status = SessionStatus::Starting;
+                recovered.turn_id = None;
+                store.save_session(&recovered).await.unwrap();
+                start_test_continuation(&store, &mut recovered, seq).await;
+            }
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

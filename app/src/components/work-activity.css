@@ -1,69 +1,135 @@
 .work-activity {
   display: inline-flex;
-  gap: 2px;
+  align-items: center;
+  gap: 6px;
   width: max-content;
   min-width: 0;
   max-width: 100%;
-  height: 28px;
-  padding: 2px;
-  border: 1px solid var(--hairline);
-  border-radius: 8px;
-  background: var(--panel-2);
   -webkit-app-region: no-drag;
 }
 
 .work-activity .work-activity-trigger {
-  position: relative;
-  display: flex;
+  display: inline-flex;
   flex: 0 1 auto;
   align-items: center;
-  justify-content: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
-  padding: 0 6px;
-  border-radius: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--panel-2);
   color: var(--text-subtle);
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   line-height: 1;
   white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
-.work-activity-trigger ~ .work-activity-trigger::before {
-  position: absolute;
-  inset-block: 5px;
-  inset-inline-start: -1px;
-  width: 1px;
-  background: var(--hairline);
-  content: "";
+.work-activity .work-activity-trigger[data-activity-kind="running"] {
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--hairline));
+  color: var(--text);
+}
+
+.work-activity .work-activity-trigger[data-activity-kind="results"] {
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--accent) 22%, var(--hairline));
+  color: var(--text);
+}
+
+.work-activity .work-activity-trigger[data-activity-kind="followup"] {
+  background: var(--panel-2);
+  border-color: var(--hairline);
+  color: var(--text-subtle);
 }
 
 .work-activity-trigger:is(:hover, [data-popup-open]) {
   background: var(--panel-3);
+  border-color: var(--border-strong);
   color: var(--text);
 }
 
+.work-activity .work-activity-trigger[data-activity-kind="running"]:is(:hover, [data-popup-open]) {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--hairline));
+}
+
+.work-activity .work-activity-trigger[data-activity-kind="results"]:is(:hover, [data-popup-open]) {
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--hairline));
+}
+
 .work-activity-trigger svg,
+.work-activity-spinner,
+.work-activity-dot,
+.work-activity-sep,
 .work-activity-count {
   flex: none;
 }
 
-.work-activity-trigger svg,
-.work-activity-trigger[data-activity-count="0"] {
+.work-activity-spinner {
+  width: 10px;
+  height: 10px;
+  border-width: 1.6px;
+}
+
+.work-activity-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.work-activity-trigger[data-activity-kind="followup"] svg {
   color: var(--muted);
 }
 
-/* An idle category collapses to icon + 0 so the live ones stand out. */
-.work-activity-trigger[data-activity-count="0"] .work-activity-label {
-  display: none;
+.work-activity-sep {
+  color: var(--muted);
 }
 
-.work-activity-trigger:not([data-activity-count="0"]):is([data-activity-kind="results"], [data-activity-kind="running"]) svg {
-  color: color-mix(in srgb, var(--text-accent) 65%, var(--muted));
+.work-activity-preview {
+  min-width: 0;
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 520;
+}
+
+.work-activity-label,
+.work-activity-eta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .work-activity-count {
   font-weight: 650;
   font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.work-activity .work-activity-trigger[data-activity-kind="running"] .work-activity-count:not([data-single]),
+.work-activity .work-activity-trigger[data-activity-kind="followup"] .work-activity-count:not([data-single]) {
+  min-width: 16px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  font-size: 0.78rem;
+  line-height: 1.15;
+  text-align: center;
+}
+
+.work-activity .work-activity-trigger[data-activity-kind="running"] .work-activity-count:not([data-single]) {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text-accent);
+}
+
+/* Single items stay compact by showing the live title/ETA directly without a trailing `1`. */
+.work-activity-trigger .work-activity-count[data-single] {
+  display: none;
 }
 
 .work-activity-popup {
@@ -82,14 +148,49 @@
   scroll-padding-block: 4px;
 }
 
+.work-activity-popup-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px 6px;
+  margin-bottom: 3px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-subtle);
+}
+
+.work-activity-popup-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.work-activity-popup-total {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .work-activity-row {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
+  gap: 8px;
   padding: 6px 8px;
   border-radius: 5px;
   color: var(--text);
   line-height: 1.35;
+}
+
+.work-activity-row-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 16px;
+  flex: none;
+}
+
+.work-activity-row-indicator svg {
+  color: var(--muted);
 }
 
 .work-activity-row:is(:hover, [data-highlighted]) {
@@ -110,7 +211,7 @@
   min-width: 0;
 }
 
-:is(.work-activity-label, .work-activity-title, .work-activity-context) {
+:is(.work-activity-title, .work-activity-context) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -140,12 +241,33 @@
   color: var(--muted);
 }
 
-@media (max-width: 640px) {
-  .work-activity .work-activity-trigger {
-    padding-inline: 4px;
+@media (max-width: 780px) {
+  .work-activity-preview,
+  .work-activity-sep {
+    display: none;
   }
 
-  .work-activity-label {
+  .work-activity-trigger:is([data-activity-kind="running"], [data-activity-kind="results"]) .work-activity-count[data-single] {
+    display: inline;
+  }
+}
+
+@media (max-width: 640px) {
+  .work-activity {
+    gap: 4px;
+  }
+
+  .work-activity .work-activity-trigger {
+    padding-inline: 7px;
+    gap: 4px;
+  }
+
+  .work-activity-label,
+  .work-activity-eta {
     display: none;
+  }
+
+  .work-activity-trigger .work-activity-count[data-single] {
+    display: inline;
   }
 }

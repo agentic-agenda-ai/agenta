@@ -12,7 +12,12 @@ import "./main-navigation.css";
 
 type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "agent" | "conversation" | "schedule" | "today" | "upcoming" | "archive";
 
-export type SidebarRowActivity = { results?: boolean; running?: boolean };
+export type SidebarRowActivity = {
+  results?: boolean;
+  running?: boolean;
+  resultsCount?: number;
+  runningCount?: number;
+};
 
 type SidebarContextMenu = {
   id: string;
@@ -60,8 +65,14 @@ function SideLink({
   onClick: () => void;
 }) {
   const rail = useContext(RailMode);
-  const { results, running } = activity ?? {};
-  const detail = [pinned && t("已置顶"), results && t("有新结果"), running && t("执行中"), description]
+  const { results, running, resultsCount = 0, runningCount = 0 } = activity ?? {};
+  const resultsDetail = results
+    ? (resultsCount > 1 ? t("{0} 项有新结果", resultsCount) : t("有新结果"))
+    : undefined;
+  const runningDetail = running
+    ? (runningCount > 1 ? t("{0} 项执行中", runningCount) : t("执行中"))
+    : undefined;
+  const detail = [pinned && t("已置顶"), resultsDetail, runningDetail, description]
     .filter(Boolean).join(" · ");
   return (
     <button
@@ -97,6 +108,9 @@ function SideLink({
       {results || running ? (
         <span className="side-signals" aria-hidden="true">
           {results ? <span data-sidebar-signal="results" /> : null}
+          {!results && running && runningCount > 1 ? (
+            <span className="side-signal-count">{runningCount > 99 ? "99+" : runningCount}</span>
+          ) : null}
           {running ? <span ref={syncElementAnimations} className="running-spinner" data-sidebar-signal="running" /> : null}
         </span>
       ) : null}
@@ -345,7 +359,7 @@ export function Sidebar({
         <SideLink label={t("接下来")} icon="upcoming" active={view === "upcoming"}
           onClick={() => onView("upcoming")} />
         <SideLink label={t("全部 Todo")} icon="tasks" active={view === "all" && !scope}
-          activity={getActivity("all")} onClick={() => onView("all")} />
+          onClick={() => onView("all")} />
         <SideLink label={t("已归档 Todo")} icon="archive" active={view === "archive"}
           onClick={() => onView("archive")} />
       </div>

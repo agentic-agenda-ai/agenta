@@ -499,29 +499,45 @@ body[data-pane-resizing="col"] {
 }
 
 .side-signals {
-  display: grid;
-  grid-template-areas: "results running";
-  grid-template-columns: 6px 9px;
-  place-items: center;
-  gap: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 20px;
   flex: none;
   margin-inline-start: auto;
   pointer-events: none;
 }
 
+.side-signals:has(> :only-child) {
+  justify-content: center;
+  width: 20px;
+}
+
+.side-signals:not(:has(> :only-child)) {
+  padding-inline-end: 5px;
+}
+
 .side-signals [data-sidebar-signal="results"] {
-  grid-area: results;
-  width: 6px;
-  height: 6px;
+  width: 6.5px;
+  height: 6.5px;
   border-radius: 50%;
   background: var(--accent);
+  flex: none;
 }
 
 .side-signals [data-sidebar-signal="running"] {
-  grid-area: running;
-  width: 9px;
-  height: 9px;
+  width: 10px;
+  height: 10px;
   border-width: 1.5px;
+}
+
+.side-signal-count {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -5503,7 +5519,9 @@ label.field-label {
 
 .environment-activity {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .environment-actions {

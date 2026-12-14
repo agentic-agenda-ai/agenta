@@ -634,6 +634,9 @@ async function run() {
     await settled();
     assert.deepEqual(await activityCounts(), { results: 0, running: 0, followup: 1 },
       "Only the eligible enabled follow-up counts");
+    assert.deepEqual(await page(() => [...document.querySelectorAll(".environment-bar button[data-activity-kind]")].map((b) => b.dataset.activityKind)),
+      ["followup"], "Idle categories with count 0 stay hidden from the title bar");
+    assert.doesNotMatch(await textOf(activityButton("followup")), /^定时跟进/, "Follow-up trigger shows concrete ETA or clock time");
     assert.deepEqual(await sidebarSignals("全部 Todo"), [], "Scheduled work stays visible in the title bar");
     await click(row("follow"));
     await page(() => [...document.querySelectorAll(".todo-detail-nav button.tab")]
@@ -662,6 +665,8 @@ async function run() {
     assert.equal(await exists(followupLine), false, "Actual execution takes precedence in the Todo list");
     assert.deepEqual(await activityCounts(), { results: 0, running: 1, followup: 1 },
       "The same Todo counts as running and scheduled while its turn is active");
+    assert.match(await textOf(activityButton("running")), /Follow-up fixture/,
+      "Single running pill previews the active task title");
 
     await page(() => {
       window.agendaFixture.removeFollowup();
@@ -801,6 +806,14 @@ async function run() {
     await expectResults(1, "A new completion appears globally from an unrelated project");
     assert.deepEqual(await sidebarSignals("个人待办"), ["results"], "The result points to its project while another project is open");
     assert.deepEqual(await sidebarSignals("空项目"), [], "The unrelated project has no marker");
+    const axisDrift = await page(() => {
+      const count = document.querySelector(".side-nav .side-item .side-count");
+      const dot = document.querySelector('.side-nav .side-item[aria-label="个人待办"] [data-sidebar-signal="results"]');
+      const cr = count.getBoundingClientRect();
+      const dr = dot.getBoundingClientRect();
+      return Math.abs((cr.left + cr.width / 2) - (dr.left + dr.width / 2));
+    });
+    assert.ok(axisDrift <= 1.5, `Single sidebar dot aligns on the same right-edge axis as counts (drift=${axisDrift}px)`);
 
     await view("inbox");
     await page(() => {
@@ -832,33 +845,36 @@ async function run() {
       .filter((button) => button.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
       .map((button) => button.dataset.activityKind).sort());
     assert.deepEqual(visibleKinds, ["followup", "results", "running"], "All three activity buttons are visible together");
-    for (const label of ["全部 Todo", "个人待办", "Agenda group", "对话"]) {
+    assert.deepEqual(await sidebarSignals("全部 Todo"), [], "全部 Todo omits duplicate sidebar markers");
+    for (const label of ["个人待办", "Agenda group", "对话"]) {
       assert.deepEqual(await sidebarSignals(label), ["results", "running"], `${label} shows both independent markers`);
       assert.match(await page((selector) => document.querySelector(selector).getAttribute("aria-description"), sideLink(label)),
         /有新结果.*执行中|执行中.*有新结果/, `${label} exposes both statuses to assistive technology`);
     }
 
     const sidebarSpinnerSync = await page(() => new Promise((resolve) => requestAnimationFrame(() => {
-      const spinners = [...document.querySelectorAll(".side-nav .running-spinner")]
+      const spinners = [...document.querySelectorAll(".side-nav .running-spinner, .environment-bar .running-spinner")]
         .filter((el) => el.checkVisibility());
-      resolve(spinners.map((el) => {
-        const anim = el.getAnimations().find((entry) => entry.animationName === "agenta-spin");
-        return {
-          startTime: anim?.startTime ?? null,
-          playState: anim?.playState ?? null,
-          transform: getComputedStyle(el).transform,
-        };
-      }));
+      resolve(spinners.map((el) => ({
+        inSidebar: Boolean(el.closest(".side-nav")),
+        startTime: el.getAnimations().find((entry) => entry.animationName === "agenta-spin")?.startTime ?? null,
+        playState: el.getAnimations().find((entry) => entry.animationName === "agenta-spin")?.playState ?? null,
+        transform: getComputedStyle(el).transform,
+      })));
     })));
-    assert.ok(sidebarSpinnerSync.length >= 4, "All visible staggered sidebar spinners are present");
     assert.ok(
-      sidebarSpinnerSync.every((entry) => entry.playState === "running" && entry.startTime === 0 && entry.transform !== "none"),
-      `Every sidebar spinner locks to timeline startTime=0: ${JSON.stringify(sidebarSpinnerSync)}`,
+      sidebarSpinnerSync.filter((entry) => entry.inSidebar).length >= 3,
+      "All visible staggered sidebar spinners are present",
+    );
+    assert.ok(
+      sidebarSpinnerSync.length >= 4 &&
+        sidebarSpinnerSync.every((entry) => entry.playState === "running" && entry.startTime === 0 && entry.transform !== "none"),
+      `Every sidebar and titlebar spinner locks to timeline startTime=0: ${JSON.stringify(sidebarSpinnerSync)}`,
     );
     assert.equal(
       new Set(sidebarSpinnerSync.map((entry) => entry.transform)).size,
       1,
-      `Staggered sidebar spinners share the exact same rotation angle: ${JSON.stringify(sidebarSpinnerSync)}`,
+      `Staggered sidebar and titlebar spinners share the exact same rotation angle: ${JSON.stringify(sidebarSpinnerSync)}`,
     );
 
     const cdp = window.webContents.debugger;

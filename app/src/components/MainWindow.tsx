@@ -605,10 +605,15 @@ export function MainWindow() {
     };
     const sidebarActivity = new Map<string, SidebarRowActivity>();
     for (const kind of ["results", "running"] as const) {
+      const countKey = kind === "results" ? "resultsCount" : "runningCount";
       function mark(key: string) {
         const current = sidebarActivity.get(key);
-        if (current) current[kind] = true;
-        else sidebarActivity.set(key, { [kind]: true });
+        if (current) {
+          current[kind] = true;
+          current[countKey] = (current[countKey] ?? 0) + 1;
+        } else {
+          sidebarActivity.set(key, { [kind]: true, [countKey]: 1 });
+        }
       }
       for (const item of activity[kind]) {
         if (!item.todoId) {
@@ -1480,7 +1485,9 @@ export function MainWindow() {
           todayCount={todayBuckets.size}
           getActivity={(target) => {
             const row = sidebarActivity.get(typeof target === "string" ? target : listKey("all", target));
-            return !online && row?.running ? { results: row.results } : row;
+            return !online && row?.running
+              ? { results: row.results, resultsCount: row.resultsCount }
+              : row;
           }}
           connected={online}
           onView={browse}

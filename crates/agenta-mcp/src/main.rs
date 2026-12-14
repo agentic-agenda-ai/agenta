@@ -837,7 +837,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "get_todo_context",
-            "description": "读取当前 Todo 的最新目标、完成标准、状态和已授权执行地址。progressReport 是整体进展，assignmentProgress 仅含本会话的分工进展。组长可从 groupMemberDetails 查看成员的 agentId、姓名、职责和默认运行时、模型。成员只执行组长分配给自己的部分。",
+            "description": "读取当前 Todo 的最新目标、完成标准、状态和已授权执行地址。组长可从 groupMemberDetails 查看成员的 agentId、姓名、职责和默认运行时、模型。成员只执行组长分配给自己的部分。",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         },
         {
@@ -880,18 +880,6 @@ fn tools() -> Value {
                     "scope": {"type": "string", "enum": ["global", "todo", "group", "agent"]},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50}
                 }
-            }
-        },
-        {
-            "name": "report_progress",
-            "description": "汇报阶段进展、下一步或阻塞。成员分工会话只更新自己的进度，完成后直接回复结论和验证证据。主会话更新 Todo 的整体进度。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "percent": {"type": "integer", "minimum": 0, "maximum": 100},
-                    "summary": {"type": "string", "minLength": 1, "maxLength": 500}
-                },
-                "required": ["percent", "summary"]
             }
         },
         {
@@ -1181,10 +1169,13 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 12);
         assert!(!tools
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("remember")));
+        assert!(!tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("report_progress")));
         assert!(tools
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("recall")));

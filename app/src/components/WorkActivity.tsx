@@ -1,6 +1,8 @@
-import { CirclePlayIcon, Clock3Icon, InboxIcon } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Clock3Icon } from "lucide-react";
 import { clockTime, dateTime, dueLabel, relativeTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { syncElementAnimations } from "../lib/visibleAnimation";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "./t3-ui/menu";
 import "./work-activity.css";
 
@@ -15,24 +17,84 @@ export type WorkActivityItem = {
   sessionId?: string;
 };
 
-const categories = [
-  { kind: "results", label: "新结果", Icon: InboxIcon },
-  { kind: "running", label: "执行中", Icon: CirclePlayIcon },
-  { kind: "followup", label: "定时跟进", Icon: Clock3Icon },
-] as const;
+const categories: ReadonlyArray<{ kind: WorkActivityKind; label: string }> = [
+  { kind: "running", label: "执行中" },
+  { kind: "results", label: "新结果" },
+  { kind: "followup", label: "定时跟进" },
+];
+
+export function formatFollowupEta(iso: string, nowMs: number): string {
+  const target = Date.parse(iso);
+  if (!Number.isFinite(target)) return t("定时跟进");
+  const diff = target - nowMs;
+  if (diff <= 0) return t("即将跟进");
+  if (diff < 60_000) return t("1分钟内");
+  if (diff < 3_600_000) return t("{0}分钟后", Math.max(1, Math.round(diff / 60_000)));
+  const targetDate = new Date(target);
+  const nowDate = new Date(nowMs);
+  const sameDay =
+    targetDate.getFullYear() === nowDate.getFullYear() &&
+    targetDate.getMonth() === nowDate.getMonth() &&
+    targetDate.getDate() === nowDate.getDate();
+  return sameDay ? clockTime(iso) : dueLabel(iso);
+}
+
+function ActivityIndicator({ kind, className, sync = false }: {
+  kind: WorkActivityKind;
+  className?: string;
+  sync?: boolean;
+}) {
+  if (kind === "running") {
+    return (
+      <span
+        ref={sync ? syncElementAnimations : undefined}
+        className={className ? `running-spinner ${className}` : "running-spinner work-activity-spinner"}
+        aria-hidden="true"
+      />
+    );
+  }
+  if (kind === "results") {
+    return (
+      <span
+        className={className ? `work-activity-dot ${className}` : "work-activity-dot"}
+        aria-hidden="true"
+      />
+    );
+  }
+  return <Clock3Icon className={className} size={12} strokeWidth={1.9} aria-hidden="true" />;
+}
+
+function triggerTitle(kind: WorkActivityKind, name: string, items: readonly WorkActivityItem[]): string {
+  const lead = items[0];
+  if (kind === "followup") return `${name} · ${lead.title} · ${dateTime(lead.time)}`;
+  return items.length === 1 ? `${name} · ${lead.title}` : `${name} (${items.length}) · ${lead.title}`;
+}
 
 export function WorkActivity({ entries, onSelect }: {
   entries: Record<WorkActivityKind, WorkActivityItem[]>;
   onSelect: (item: WorkActivityItem, kind: WorkActivityKind) => void;
 }) {
-  if (categories.every(({ kind }) => entries[kind].length === 0)) return null;
+  const hasFollowup = entries.followup.length > 0;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    if (!hasFollowup) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasFollowup]);
+
+  const activeCategories = categories.filter(({ kind }) => entries[kind].length > 0);
+  if (activeCategories.length === 0) return null;
 
   return (
     <div className="work-activity" role="group" aria-label={t("工作活动")}>
-      {categories.map(({ kind, label, Icon }) => {
+      {activeCategories.map(({ kind, label }) => {
         const items = entries[kind];
         const count = items.length;
         const name = t(label);
+        const single = count === 1 ? "" : undefined;
+        const countLabel = count > 99 ? "99+" : String(count);
         return (
           <Menu key={kind} modal={false}>
             <MenuTrigger
@@ -41,11 +103,25 @@ export function WorkActivity({ entries, onSelect }: {
               data-activity-kind={kind}
               data-activity-count={count}
               aria-label={`${name} ${count}`}
-              title={name}
+              title={triggerTitle(kind, name, items)}
             >
-              <Icon size={13} strokeWidth={1.75} aria-hidden="true" />
-              <span className="work-activity-label">{name}</span>
-              <span className="work-activity-count">{count > 99 ? "99+" : count}</span>
+              <ActivityIndicator kind={kind} sync={kind === "running"} />
+              {kind === "running" ? (
+                <span className="work-activity-preview">{items[0].title}</span>
+              ) : kind === "results" ? (
+                <>
+                  <span className="work-activity-label">{name}</span>
+                  {count === 1 ? (
+                    <>
+                      <span className="work-activity-sep" aria-hidden="true">·</span>
+                      <span className="work-activity-preview">{items[0].title}</span>
+                    </>
+                  ) : null}
+                </>
+              ) : (
+                <span className="work-activity-eta">{formatFollowupEta(items[0].time, nowMs)}</span>
+              )}
+              <span className="work-activity-count" data-single={single}>{countLabel}</span>
             </MenuTrigger>
             <MenuPopup
               className="work-activity-popup"
@@ -53,6 +129,11 @@ export function WorkActivity({ entries, onSelect }: {
               aria-label={name}
               data-activity-panel={kind}
             >
+              <div className="work-activity-popup-head" aria-hidden="true">
+                <ActivityIndicator kind={kind} sync={kind === "running"} />
+                <span className="work-activity-popup-title">{name}</span>
+                <span className="work-activity-popup-total">{countLabel}</span>
+              </div>
               <WorkActivityRows items={items} kind={kind} onSelect={onSelect} />
             </MenuPopup>
           </Menu>
@@ -79,6 +160,9 @@ function WorkActivityRows({ items, kind, onSelect }: {
         label={item.title}
         onClick={() => onSelect(item, kind)}
       >
+        <span className="work-activity-row-indicator" aria-hidden="true">
+          <ActivityIndicator kind={kind} sync={kind === "running"} />
+        </span>
         <span className="work-activity-row-copy">
           <span className="work-activity-title" title={item.title}>{item.title}</span>
           {item.context && (

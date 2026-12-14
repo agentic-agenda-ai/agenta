@@ -3804,7 +3804,7 @@ pub async fn run(
                             }
                         }
                     }
-                    RuntimeCommand::Resume { native_session_id, reply, .. } => {
+                    RuntimeCommand::Resume { native_session_id, reply, restart_seq, .. } => {
                         client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
                         let result = if reply.is_closed()
                             || client.session_id.as_deref() != Some(native_session_id.as_str())
@@ -3818,7 +3818,7 @@ pub async fn run(
                             tx.begin_send();
                             // ACP session/resume only attaches the context. The legacy
                             // continuation prompt starts work on that same session.
-                            let notice = resume_notice(&session_id, "已在原 ACP 会话中请求继续运行。", None);
+                            let notice = resume_notice(&session_id, "已在原 ACP 会话中请求继续运行。", restart_seq);
                             let sent = client.prompt(CONTINUE_IN_CONTEXT_PROMPT, &[], Some(notice), &tx, &ctx).await;
                             if sent.is_err() {
                                 tx.reject_turn_start();
@@ -5460,6 +5460,75 @@ done
                 }
             }
             assert!(saw_notice);
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_restart_auto_resume_forwards_restart_seq_and_starts_in_context() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "ACP restart auto-resume fixture",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/load"'*'"sessionId":"original"'*)
+            printf '{"id":%s,"result":{}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*'"sessionId":"original"'*)
+            case "$request" in *'从断点继续'*) ;; *) exit 8 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"original","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Resumed ok"}}}}'
+            printf '{"id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 9 ;;
+    esac
+done
+"#,
+        );
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.send_initial_prompt = false;
+        ctx.resume_session_id = Some("original".into());
+        let (cmd_tx, cmd_rx) = mpsc::channel(2);
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let runtime_events = RuntimeEvents::new(event_tx, true, true);
+        let task = tokio::spawn(run(ctx, cmd_rx, runtime_events.clone(), launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            runtime_events.wait_for_resume().await?;
+            assert!(runtime_events.reserve_send());
+            let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+            cmd_tx.send(RuntimeCommand::Resume {
+                native_session_id: "original".into(),
+                codex_options: None,
+                approval_reviewer: Default::default(),
+                restart_seq: Some(42),
+                reply,
+            }).await?;
+            acknowledgement.await??;
+            let mut saw_notice = false;
+            let mut saw_answer = false;
+            while let Some(delivery) = events.recv().await {
+                let event = delivery.event;
+                assert_ne!(event.kind, SessionEventKind::UserMessage);
+                saw_notice |= event.kind == SessionEventKind::Notice
+                    && event.text.as_deref() == Some("已自动继续原会话。")
+                    && event.data == Some(json!({"autoResume": true, "reason": "daemonRestart", "restartSeq": 42}));
+                saw_answer |= event.kind == SessionEventKind::AssistantMessage
+                    && event.text.as_deref() == Some("Resumed ok");
+                if event.kind == SessionEventKind::TurnCompleted {
+                    break;
+                }
+            }
+            assert!(saw_notice);
+            assert!(saw_answer);
             cmd_tx.send(RuntimeCommand::Stop).await?;
             task.await??;
             Ok::<_, anyhow::Error>(())

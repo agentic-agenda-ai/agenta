@@ -164,11 +164,16 @@
     position: absolute;
     inset-block: 0;
     inset-inline-end: 1px;
-    grid-template-areas: "results" "running";
-    grid-template-columns: 9px;
-    grid-template-rows: 6px 9px;
-    align-content: center;
+    flex-direction: column;
+    justify-content: center;
+    width: 10px;
+    min-width: 10px;
+    padding-inline-end: 0;
     gap: 3px;
+  }
+
+  .todo-main[data-agenda-panel] .side-signal-count {
+    display: none;
   }
 }
 

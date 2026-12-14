@@ -2277,6 +2277,8 @@ async fn deliver_admitted_send_unlocked(
 
 // Leave room for RPC transport and draft recovery before the client's 60s deadline.
 const SEND_DELIVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(50);
+// Background ACP restart recovery allows a 90s session/load setup window plus prompt dispatch.
+const RESTART_ACP_DELIVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(100);
 
 fn send_deadline_error() -> RpcError {
     conflict("准备发送超时，消息尚未发送")
@@ -2492,14 +2494,22 @@ async fn restore_restarted_session(
             .await
             .map_err(internal)?
         {
-            let deadline = tokio::time::Instant::now() + SEND_DELIVERY_BUDGET;
+            let budget = if matches!(session.runtime, RuntimeKind::Antigravity | RuntimeKind::Dsh) {
+                RESTART_ACP_DELIVERY_BUDGET
+            } else {
+                SEND_DELIVERY_BUDGET
+            };
+            let deadline = tokio::time::Instant::now() + budget;
             let admitted = Box::pin(admit_resume_locked(state, session, Some(restart_seq))).await?;
             drop(update);
             return Box::pin(deliver_admitted_send_unlocked(state, admitted, deadline)).await;
         }
-        // A known Codex turn rejected by the continuation guard was stopped,
+        // A known turn rejected by the continuation guard was stopped,
         // needs input or exhausted its budget. Leave it for the user.
-        if session.runtime == RuntimeKind::Codex
+        if matches!(
+            session.runtime,
+            RuntimeKind::Codex | RuntimeKind::Antigravity | RuntimeKind::Dsh
+        )
             && state.store.get_session_event(&session.id, restart_seq).await.map_err(internal)?
                 .and_then(|event| event.data)
                 .is_some_and(|data| data["turnId"].as_str().is_some_and(|id| !id.trim().is_empty()))

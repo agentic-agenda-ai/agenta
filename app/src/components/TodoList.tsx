@@ -146,9 +146,6 @@ export function TodoRow({
   const decision = todoAttention(step);
   const closed = todo.status === "done" || todo.status === "archived";
   const grouped = needsMe && (decision === "approval" || decision === "review");
-  const progress = todo.progressReport;
-  // 100% or a decision already waiting: the bar would only restate the step line.
-  const percent = closed || grouped ? 0 : progress?.percent ?? todo.progress;
   const showStage = entry || layout === "quadrant";
   const priority = todo.priority === "high" || todo.priority === "urgent";
   const matchingFollowup = step?.kind === "followup" && entry?.bucket === "followup" && Date.parse(step.at) === entry.at;
@@ -237,12 +234,6 @@ export function TodoRow({
       </span>
       {teamProgress ? (
         <span className="todo-next-line todo-progress-line">{teamProgress}</span>
-      ) : percent > 0 && percent < 100 ? (
-        // Agent prose belongs in the detail; a list row only needs to show how far along it is.
-        <span className="progress" role="progressbar" aria-label={t("最近进展")} aria-valuenow={percent}
-          title={progress ? `${percent}% · ${progress.summary}` : `${percent}%`}>
-          <i style={{ width: `${percent}%` }} />
-        </span>
       ) : null}
     </button>
   );

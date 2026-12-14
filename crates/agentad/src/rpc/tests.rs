@@ -2734,7 +2734,7 @@ async fn failed_restart_attach_records_both_phases_without_sending_a_prompt() {
     session.runtime = RuntimeKind::Antigravity;
     session.status = SessionStatus::Running;
     session.native_session_id = Some("native-1".into());
-    session.turn_id = Some("turn-1".into());
+    session.turn_id = None;
     state.store.save_session(&session).await.unwrap();
     assert_eq!(
         service::recover_active_sessions(&state.store)
@@ -2770,6 +2770,81 @@ async fn failed_restart_attach_records_both_phases_without_sending_a_prompt() {
         error.message
     );
     assert_eq!(latest.event_count, history.len() as i64);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn failed_acp_restart_continuation_records_continuing_and_continuation_failed() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut session = launch(&state, json!({"agentId": group.lead_agent_id}))
+        .await
+        .unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    // A missing agent fails before starting the real ACP process while turn_id authorizes continuation.
+    session.agent_id = "removed-agent".into();
+    session.runtime = RuntimeKind::Antigravity;
+    session.status = SessionStatus::Running;
+    session.native_session_id = Some("native-1".into());
+    session.turn_id = Some("acp-turn-1".into());
+    state.store.save_session(&session).await.unwrap();
+    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 1);
+    let (candidate, restart_seq) = service::auto_resumable_restart_sessions(&state.store)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    let error = restore_restarted_session(&state, &candidate, restart_seq)
+        .await
+        .unwrap_err();
+    let latest = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(latest.status, SessionStatus::Interrupted);
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    assert_eq!(history.len(), 3);
+    for (event, phase) in history[1..].iter().zip(["continuing", "continuationFailed"]) {
+        let data = event.data.as_ref().unwrap();
+        assert_eq!(data["restartRecovery"]["phase"], phase);
+        assert_eq!(data["restartRecovery"]["restartSeq"], restart_seq);
+    }
+    assert_eq!(
+        history[2].data.as_ref().unwrap()["restartRecovery"]["error"],
+        error.message
+    );
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn stopped_acp_restart_turn_is_left_for_the_user() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "lead", Vec::new()).await;
+    let mut session = launch(&state, json!({"agentId": group.lead_agent_id}))
+        .await
+        .unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.agent_id = "removed-agent".into();
+    session.runtime = RuntimeKind::Antigravity;
+    session.status = SessionStatus::Running;
+    session.native_session_id = Some("native-1".into());
+    session.turn_id = Some("acp-turn-1".into());
+    state.store.save_session(&session).await.unwrap();
+    let mut stop = SessionEvent::new(&session.id, 0, SessionEventKind::Notice)
+        .data(json!({"turnId": "acp-turn-1", "stopRequested": true}));
+    state.store.append_event(&mut stop).await.unwrap();
+    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 1);
+
+    let (candidate, restart_seq) = service::auto_resumable_restart_sessions(&state.store)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(!service::restart_can_auto_continue(&state.store, &candidate, restart_seq).await.unwrap());
+    restore_restarted_session(&state, &candidate, restart_seq)
+        .await
+        .unwrap();
+    let history = state.store.list_events(&session.id, Some(restart_seq)).await.unwrap();
+    assert!(history.is_empty(), "guard-rejected ACP turn should not attach or add recovery phases");
+    assert!(!state.runtime_manager.is_running(&session.id).await);
     cleanup(state).await;
 }
 

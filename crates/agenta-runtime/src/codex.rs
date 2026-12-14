@@ -2361,7 +2361,6 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         "schedule_followup",
         "cancel_followup",
         "recall",
-        "report_progress",
         "request_approval",
         "delegate",
         "check_delegations",
@@ -2978,7 +2977,6 @@ mod composer_tests {
             })
             .collect();
         let expected = [
-            "report_progress",
             "get_todo_context",
             "ask_user",
             "schedule_followup",
