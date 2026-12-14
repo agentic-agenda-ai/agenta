@@ -9,7 +9,39 @@ use chrono::Utc;
 use tokio::sync::mpsc;
 
 const WAITING_APPROVAL_REASON: &str = "等待审批";
+const WAITING_QUESTION_REASON: &str = "等待你的回答";
+const WAITING_QUESTION_PREFIX: &str = "待回答：";
 pub(crate) const FAILED_REASON: &str = agenta_core::service::SESSION_FAILED_REASON;
+
+fn is_waiting_question_reason(reason: Option<&str>) -> bool {
+    reason.is_some_and(|value| {
+        value == WAITING_QUESTION_REASON || value.starts_with(WAITING_QUESTION_PREFIX)
+    })
+}
+
+fn prompt_question_reason(event: &SessionEvent) -> Option<String> {
+    let prompt_delivered = event.kind == SessionEventKind::QuestionRequested
+        && event
+            .data
+            .as_ref()
+            .and_then(|data| data["delivery"].as_str())
+            == Some("prompt");
+    if !prompt_delivered {
+        return None;
+    }
+    let title = event
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    Some(match title {
+        Some(title) => {
+            let truncated: String = title.chars().take(60).collect();
+            format!("{WAITING_QUESTION_PREFIX}{truncated}")
+        }
+        None => WAITING_QUESTION_REASON.to_string(),
+    })
+}
 
 pub async fn consume(
     state: AppState,
@@ -169,6 +201,12 @@ pub(crate) async fn record_locked(
                 session.last_turn_outcome = None;
             }
             SessionEventKind::TurnCompleted if current_turn => {
+                let waiting_question = event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("waitingQuestion"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
                 let superseded = event
                     .data
                     .as_ref()
@@ -178,6 +216,10 @@ pub(crate) async fn record_locked(
                 if superseded {
                     session.status = SessionStatus::Starting;
                     session.last_turn_outcome = None;
+                } else if waiting_question {
+                    session.status = SessionStatus::WaitingInput;
+                    session.last_turn_outcome = None;
+                    session.unread = true;
                 } else {
                     session.last_turn_outcome =
                         event.status.as_deref().and_then(SessionTurnOutcome::from_turn_status);
@@ -388,11 +430,22 @@ async fn sync_todo(
     let failed = status == Some(SessionStatus::Failed)
         || (event.kind == SessionEventKind::TurnCompleted
             && session.status == SessionStatus::Failed);
+    let waiting_question = todo.status == TodoStatus::NeedsMe
+        && is_waiting_question_reason(todo.needs_me_reason.as_deref());
+    let prompt_question = prompt_question_reason(event);
+    let question_released = waiting_question
+        && matches!(
+            event.kind,
+            SessionEventKind::QuestionResolved
+                | SessionEventKind::UserMessage
+                | SessionEventKind::TurnStarted
+        );
     // A provider may finish or interrupt a turn without a separate ApprovalResolved.
     let released = todo.status == TodoStatus::NeedsMe
         && ((resolving_approval
             && session.pending_approval.is_none()
             && session.status != SessionStatus::WaitingApproval)
+            || question_released
             || (stalled && clears_stalled)
             || (running
                 && matches!(
@@ -410,6 +463,8 @@ async fn sync_todo(
         )
     } else if event.kind == SessionEventKind::ApprovalRequested {
         session.pending_approval.as_ref().map(|a| a.title.clone())
+    } else if prompt_question.is_some() {
+        prompt_question
     } else if released || failed || running {
         remaining_reason(state, todo_id, session, released || failed).await?
     } else {

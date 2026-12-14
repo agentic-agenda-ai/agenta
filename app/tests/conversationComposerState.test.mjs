@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findPendingQuestion, shouldQueueFollowup, steerableTurnId } from "../src/components/conversation-composer-state.ts";
+import {
+  findPendingQuestion,
+  isPromptDeliveredQuestion,
+  isTextOnlyQuestion,
+  shouldQueueFollowup,
+  steerableTurnId,
+} from "../src/components/conversation-composer-state.ts";
 
 const emptyQueue = { messages: [], paused: false, sendingId: null, error: null };
 const queued = { ...emptyQueue, messages: [{ id: "queued", text: "Older prompt", attachmentNames: [] }] };
@@ -70,4 +76,59 @@ test("Codex steer follows the session turn and ignores completion from another t
   assert.equal(steerableTurnId(codex, [current, finished], false), undefined);
   assert.equal(steerableTurnId(codex, [current, started("next", 5)], false), undefined);
   assert.equal(steerableTurnId({ ...codex, turnId: "next", eventCount: 6 }, [finished, started("next", 5)], false), "next");
+});
+
+test("prompt-delivered ACP questions survive waitingQuestion turn_completed and clear on resolution or new turn", () => {
+  const idle = { id: session.id, turnId: null };
+  const promptQuestion = {
+    sessionId: session.id,
+    kind: "question_requested",
+    data: {
+      requestId: "call_ask",
+      turnId: "acp-1",
+      blocking: true,
+      delivery: "prompt",
+      textOnly: true,
+    },
+  };
+  const waitingDone = {
+    sessionId: session.id,
+    kind: "turn_completed",
+    status: "end_turn",
+    data: { turn: { id: "acp-1" }, waitingQuestion: true },
+  };
+  const mediaRejectedDone = {
+    sessionId: session.id,
+    kind: "turn_completed",
+    status: "end_turn",
+    data: { turn: { id: "acp-2" }, waitingQuestion: true, mediaRejected: true },
+  };
+  const baseEvents = [promptQuestion, waitingDone];
+  assert.equal(findPendingQuestion(baseEvents, idle), promptQuestion);
+  assert.equal(isPromptDeliveredQuestion(promptQuestion), true);
+  assert.equal(isTextOnlyQuestion(promptQuestion), true);
+
+  // Provider media-rejection on a second turn preserves the underlying prompt question.
+  assert.equal(
+    findPendingQuestion([
+      ...baseEvents,
+      { sessionId: session.id, kind: "turn_started", data: { turn: { id: "acp-2" } } },
+      mediaRejectedDone,
+    ], idle),
+    promptQuestion,
+  );
+
+  // Resolved or clean new turn clears it.
+  assert.equal(
+    findPendingQuestion([...baseEvents, { sessionId: session.id, kind: "question_resolved", data: { requestId: "call_ask" } }], idle),
+    undefined,
+  );
+  assert.equal(
+    findPendingQuestion([...baseEvents, { sessionId: session.id, kind: "turn_started", data: { turn: { id: "acp-3" } } }], idle),
+    undefined,
+  );
+  assert.equal(
+    findPendingQuestion([...baseEvents, completed("acp-3")], idle),
+    undefined,
+  );
 });

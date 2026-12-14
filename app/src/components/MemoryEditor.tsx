@@ -1,10 +1,11 @@
 import { ArrowUpRight } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { useState } from "react";
 import type { Agent, Memory, MemoryScope, Session } from "../protocol";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { Markdown } from "./Markdown";
+import { MemoryRichEditor } from "./MemoryRichEditor";
 import "./MemoryWorkspace.css";
 
 export const MEMORY_MAX_CHARS = 2000;
@@ -25,27 +26,19 @@ export function memoryCharLength(text: string): number {
   return Array.from(text.trim()).length;
 }
 
-function useAutoGrowTextarea(
-  ref: RefObject<HTMLTextAreaElement | null>,
-  value: string,
-  active: boolean,
-  manualHeightRef: RefObject<number>,
-) {
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el || !active) return;
-    if (!value) manualHeightRef.current = 0;
-    el.style.height = "auto";
-    const desired = Math.max(96, Math.min(340, el.scrollHeight), manualHeightRef.current);
-    el.style.height = `${desired}px`;
-  }, [active, manualHeightRef, ref, value]);
-}
-
-function submitOnModEnter(event: KeyboardEvent<HTMLTextAreaElement>, canSubmit: boolean, submit: () => void) {
-  if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
-    event.preventDefault();
-    if (canSubmit) submit();
-  }
+export function memoryHeadline(content: string): string {
+  const first = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (!first) return t("未命名记忆");
+  const stripped = first
+    .replace(/^(?:#{1,6}\s+|>[ \t]*|[-+*][ \t]+|\d+[.)][ \t]+)/, "")
+    .replace(/[`*_~]/g, "")
+    .trim();
+  const clean = stripped || first;
+  const chars = Array.from(clean);
+  return chars.length > 26 ? `${chars.slice(0, 26).join("")}…` : clean;
 }
 
 export function MemoryComposer({
@@ -56,6 +49,8 @@ export function MemoryComposer({
   onSelectScope,
   onChange,
   onSubmit,
+  onCancel,
+  autoFocus = false,
   disabled,
   offline,
   busy,
@@ -69,21 +64,18 @@ export function MemoryComposer({
   onSelectScope: (key: string) => void;
   onChange: (next: string) => void;
   onSubmit: () => void | Promise<void>;
+  onCancel?: () => void;
+  autoFocus?: boolean;
   disabled?: boolean;
   offline: boolean;
   busy: boolean;
   ready?: boolean;
   lengthErrorId?: string;
 }) {
-  const [mode, setMode] = useState<"edit" | "preview">("edit");
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const manualHeight = useRef(0);
   const trimmed = value.trim();
   const charCount = memoryCharLength(value);
   const tooLong = charCount > MEMORY_MAX_CHARS;
   const canSubmit = Boolean(!disabled && !busy && ready && !offline && trimmed && !tooLong);
-
-  useAutoGrowTextarea(textareaRef, value, mode === "edit", manualHeight);
 
   return (
     <>
@@ -109,55 +101,29 @@ export function MemoryComposer({
               </button>
             ))}
           </div>
-          <div className="memory-mode-switch" role="tablist" aria-label={t("编辑模式")}>
-            <button
-              type="button"
-              role="tab"
-              className="memory-mode-tab"
-              aria-selected={mode === "edit"}
-              onClick={() => setMode("edit")}
-            >
-              {t("撰写")}
+          {onCancel ? (
+            <button type="button" className="memory-action-button" onClick={onCancel}>
+              {t("收起")}
             </button>
-            <button
-              type="button"
-              role="tab"
-              className="memory-mode-tab"
-              aria-selected={mode === "preview"}
-              onClick={() => setMode("preview")}
-            >
-              {t("预览")}
-            </button>
-          </div>
+          ) : null}
         </div>
 
         <div className="memory-composer-body">
-          {mode === "preview" ? (
-            <div className="memory-composer-preview">
-              {trimmed ? (
-                <div className="memory-markdown">
-                  <Markdown text={value} />
-                </div>
-              ) : (
-                <span className="settings-row-meta">{t("输入内容后可在这里预览 Markdown 效果。")}</span>
-              )}
-            </div>
-          ) : (
-            <textarea
-              ref={textareaRef}
-              aria-label={t("记一条结论")}
-              value={value}
-              rows={3}
-              aria-invalid={tooLong}
-              aria-describedby={tooLong ? lengthErrorId : undefined}
-              placeholder={placeholder}
-              onPointerUp={(event) => {
-                manualHeight.current = event.currentTarget.getBoundingClientRect().height;
-              }}
-              onKeyDown={(event) => submitOnModEnter(event, canSubmit, () => void onSubmit())}
-              onChange={(event) => onChange(event.target.value)}
-            />
-          )}
+          <MemoryRichEditor
+            value={value}
+            placeholder={placeholder}
+            ariaLabel={t("记一条结论")}
+            disabled={disabled || busy}
+            invalid={tooLong}
+            describedBy={tooLong ? lengthErrorId : undefined}
+            minHeight={112}
+            autoFocus={autoFocus}
+            onChange={onChange}
+            onSave={() => {
+              if (canSubmit) void onSubmit();
+            }}
+            onEscape={onCancel}
+          />
         </div>
 
         <div className="memory-composer-footer">
@@ -165,16 +131,23 @@ export function MemoryComposer({
             <span className="memory-char-count" data-over={tooLong || undefined}>
               {charCount} / {MEMORY_MAX_CHARS}
             </span>
-            <span>{t("支持 Markdown · ⌘↵ 保存")}</span>
+            <span>{t("所见即所得 · ⌘S 保存")}</span>
           </div>
-          <button
-            type="submit"
-            className="primary-button"
-            disabled={!canSubmit}
-            title={offline ? t("连接恢复后可用") : undefined}
-          >
-            {t(busy ? "处理中…" : "记下")}
-          </button>
+          <div className="memory-edit-buttons">
+            {onCancel ? (
+              <button type="button" className="ghost-button" onClick={onCancel}>
+                {t("取消")}
+              </button>
+            ) : null}
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={!canSubmit}
+              title={offline ? t("连接恢复后可用") : undefined}
+            >
+              {t(busy ? "处理中…" : "记下")}
+            </button>
+          </div>
         </div>
       </form>
       {tooLong ? (
@@ -219,14 +192,9 @@ export function MemoryCard({
 }) {
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState(memory.content);
-  const [editMode, setEditMode] = useState<"edit" | "preview">("edit");
   const currentKey = memoryScopeKey(memory.scope, memory.scopeId);
   const [selectedScopeKey, setSelectedScopeKey] = useState(currentKey);
   const [saving, setSaving] = useState(false);
-  const editTextareaRef = useRef<HTMLTextAreaElement>(null);
-  const manualHeight = useRef(0);
-
-  useAutoGrowTextarea(editTextareaRef, editText, editing && editMode === "edit", manualHeight);
 
   const editTrimmed = editText.trim();
   const editCharCount = memoryCharLength(editText);
@@ -241,10 +209,7 @@ export function MemoryCard({
   function startEdit() {
     setEditText(memory.content);
     setSelectedScopeKey(currentKey);
-    setEditMode("edit");
-    manualHeight.current = 0;
     setEditing(true);
-    requestAnimationFrame(() => editTextareaRef.current?.focus());
   }
 
   async function saveEdit() {
@@ -266,8 +231,8 @@ export function MemoryCard({
     <div id={anchor} tabIndex={-1} className="memory-row memory-card">
       {editing ? (
         <div className="memory-edit-form">
-          <div className="memory-edit-head">
-            {scopeOptions?.length ? (
+          {scopeOptions?.length ? (
+            <div className="memory-edit-head">
               <label className="memory-edit-scope">
                 <span>{t("所属作用域")}</span>
                 <select
@@ -283,58 +248,22 @@ export function MemoryCard({
                   ))}
                 </select>
               </label>
-            ) : (
-              <span />
-            )}
-            <div className="memory-mode-switch" role="tablist" aria-label={t("编辑模式")}>
-              <button
-                type="button"
-                role="tab"
-                className="memory-mode-tab"
-                aria-selected={editMode === "edit"}
-                onClick={() => setEditMode("edit")}
-              >
-                {t("撰写")}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                className="memory-mode-tab"
-                aria-selected={editMode === "preview"}
-                onClick={() => setEditMode("preview")}
-              >
-                {t("预览")}
-              </button>
             </div>
-          </div>
+          ) : null}
 
-          {editMode === "preview" ? (
-            <div className="memory-edit-preview">
-              <div className="memory-markdown">
-                <Markdown text={editText} />
-              </div>
-            </div>
-          ) : (
-            <textarea
-              ref={editTextareaRef}
-              className="memory-edit-textarea"
-              aria-label={t("编辑记忆内容")}
-              value={editText}
-              disabled={saving || busy}
-              onPointerUp={(event) => {
-                manualHeight.current = event.currentTarget.getBoundingClientRect().height;
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  setEditing(false);
-                  return;
-                }
-                submitOnModEnter(event, canSave, () => void saveEdit());
-              }}
-              onChange={(event) => setEditText(event.target.value)}
-            />
-          )}
+          <MemoryRichEditor
+            value={editText}
+            ariaLabel={t("编辑记忆内容")}
+            disabled={saving || busy}
+            invalid={editTooLong}
+            minHeight={132}
+            autoFocus
+            onChange={setEditText}
+            onSave={() => {
+              if (canSave) void saveEdit();
+            }}
+            onEscape={() => setEditing(false)}
+          />
 
           {editTooLong ? (
             <p className="todo-inline-error" role="alert">

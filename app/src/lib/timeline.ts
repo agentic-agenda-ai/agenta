@@ -22,7 +22,7 @@ export type QuestionAnswerMeta = {
 };
 
 type TimelineSource = { seq: number; at: string };
-type AssistantMessage = TimelineSource & { kind: "assistant"; text: string; sourceSeqs: number[]; finalSeq?: number };
+type AssistantMessage = TimelineSource & { kind: "assistant"; text: string; sourceSeqs: number[]; finalSeq?: number; keepVisible?: boolean };
 export type TimelineMessage =
   | AssistantMessage
   | (TimelineSource & {
@@ -471,6 +471,7 @@ export function extractLatestWork(entries: readonly InlineEntry[]): TurnWorkLive
 }
 
 function isProcessSpanCandidate(row: CompactEntry): row is InlineEntry {
+  if (row.kind === "assistant" && row.keepVisible) return false;
   return (
     row.kind === "actions" ||
     row.kind === "reasoning" ||
@@ -480,6 +481,28 @@ function isProcessSpanCandidate(row: CompactEntry): row is InlineEntry {
     row.kind === "approvalReceipt" ||
     row.kind === "assistant"
   );
+}
+
+function isNativeAskQuestionTool(entry: Pick<ToolEntry, "name" | "title" | "input">): boolean {
+  if (entry.name === "ask_question" || entry.title === "Run ask_question") return true;
+  if (!entry.title.includes("ask_question")) return false;
+  return Array.isArray(asRecord(entry.input).questions);
+}
+
+function isQuestionTool(entry: ToolEntry): boolean {
+  return entry.name === "agenta/ask_user" || isNativeAskQuestionTool(entry);
+}
+
+function preservePrecedingAssistant(rows: CompactEntry[], fromIndex: number) {
+  for (let index = rows.length - 1; index >= fromIndex; index--) {
+    const row = rows[index];
+    if (row.kind === "reasoning") continue;
+    if (row.kind === "assistant") {
+      rows[index] = { ...row, keepVisible: true };
+      continue;
+    }
+    break;
+  }
 }
 
 export function describeTurnWork(entries: InlineEntry[], live: boolean, hasTrailingAssistant = false): TurnWork {
@@ -563,7 +586,8 @@ export function messageTimeMarkers(timeline: readonly TimelineEntry[]) {
 }
 
 function canFoldWork(row: CompactEntry): row is InlineEntry {
-  return row.kind === "assistant" || row.kind === "reasoning" || row.kind === "plan" ||
+  if (row.kind === "assistant") return !row.keepVisible;
+  return row.kind === "reasoning" || row.kind === "plan" ||
     (row.kind === "actions" && !row.entries.some((entry) => entry.kind !== "approvalReceipt" && isWorkIssue(entry)));
 }
 
@@ -628,6 +652,8 @@ export function compactInlineActivity(
       if (!canFoldWork(row)) break;
       if (row.kind !== "reasoning" || row.text.trim()) entries.push(row);
     }
+    const firstRow = rows[first];
+    if (next === first && firstRow?.kind === "assistant" && firstRow.keepVisible) return;
     rows.splice(first, next - first, {
       kind: "finishedWork",
       seq: start.event.seq,
@@ -649,6 +675,9 @@ export function compactInlineActivity(
     if (event.kind === "turn_completed" && isForAnotherTurn(event, activeTurnId)) continue;
     if (event.kind === "notice" && retriesTurn(asRecord(asRecord(event.data).networkRecovery), activeTurnId, turnEndSeq)) {
       for (const group of turnGroups) group.turnInterrupted = true;
+    }
+    if (event.kind === "question_requested") {
+      preservePrecedingAssistant(rows, turnStart?.firstRow ?? 0);
     }
     const end = closesWork(event);
     const boundary = end || event.kind === "turn_started" || event.kind === "question_requested" || event.kind === "question_resolved";
@@ -721,6 +750,9 @@ export function compactInlineActivity(
     while (timeline[rowIndex]?.seq === event.seq) {
       const row = timeline[rowIndex++];
       if (row.kind === "tool" || row.kind === "file" || row.kind === "approvalReceipt") {
+        if (row.kind === "tool" && isQuestionTool(row)) {
+          preservePrecedingAssistant(rows, turnStart?.firstRow ?? 0);
+        }
         finishThought();
         if (summary) summary.row.status = "completed";
         if (!actions) {
@@ -1014,8 +1046,11 @@ export function buildTimeline(
   let earlierAssistantText = "";
   let lastModelHandoff: ModelHandoff | undefined;
 
-  function finishUnreportedTools() {
-    for (const tool of activeTools.values()) tool.status = "interrupted";
+  function finishUnreportedTools(turnStatus?: string | null) {
+    const cleanEnd = turnStatus === "end_turn" || turnStatus === "completed";
+    for (const tool of activeTools.values()) {
+      tool.status = cleanEnd && isNativeAskQuestionTool(tool) ? "completed" : "interrupted";
+    }
     activeTools.clear();
   }
 
@@ -1120,7 +1155,7 @@ export function buildTimeline(
       finishInlinePlan();
       activePlan = undefined;
       lastDelta = undefined;
-      finishUnreportedTools();
+      finishUnreportedTools(event.kind === "turn_completed" ? event.status : undefined);
       if (!inline || event.kind === "turn_started") {
         toolsById.clear();
         pendingOutput.clear();

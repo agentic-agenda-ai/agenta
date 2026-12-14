@@ -2085,6 +2085,19 @@ async fn admit_send_locked(
     }
     conversation_queue::ensure_no_delivery(state, &session.id).await?;
     let uploads = message_uploads(&params.text, params.attachments)?;
+    if session.runtime == RuntimeKind::Antigravity
+        && !uploads.is_empty()
+        && crate::conversation_interaction::find_unresolved_prompt_question(&state.store, &session.id)
+            .await
+            .map_err(internal)?
+            .is_some()
+    {
+        return Err(RpcError {
+            code: -32009,
+            message: "当前 Agent 正在等待你回答提问，不支持附带图片或文件；请先用纯文字回复（或点击上方选项提交），再发送图片。".to_owned(),
+            data: None,
+        });
+    }
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
         .map_err(internal)?;

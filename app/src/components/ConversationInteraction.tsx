@@ -6,7 +6,7 @@ import { t } from "../lib/i18n";
 import { useConversationWorkspace } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { QuestionAnswer } from "./QuestionAnswer";
-import { isBlockingQuestion } from "./conversation-composer-state";
+import { isBlockingQuestion, isTextOnlyQuestion } from "./conversation-composer-state";
 import { ComposerBanner } from "./chat/ComposerBanner";
 import { Button } from "./t3-ui/button";
 import "./conversation-interaction.css";
@@ -39,6 +39,7 @@ function readQuestionRequest(data: unknown) {
         header: typeof question.header === "string" ? question.header : "",
         options,
         allowCustom: question.allowCustom === true,
+        multiSelect: question.multiSelect === true,
         secret: question.secret === true,
       },
     ];
@@ -48,26 +49,53 @@ function readQuestionRequest(data: unknown) {
 }
 
 type QuestionRequest = NonNullable<ReturnType<typeof readQuestionRequest>>;
-type Choice = { option: number } | { custom: string };
+type QuestionItem = QuestionRequest["questions"][number];
+type SingleChoice = { option: number } | { custom: string };
+type MultiChoice = { multi: true; options: number[]; custom?: string };
+type Choice = SingleChoice | MultiChoice;
 type QuestionAction = "answer" | "cancel";
 type Actions = {
   onAnswer: (requestId: string, answers: Record<string, string[]>) => Promise<unknown>;
   onCancel: () => Promise<unknown>;
+  canCancel?: boolean;
   disabledReason?: string;
 };
 
+function choiceAnswerValues(question: QuestionItem, choice: Choice | undefined): string[] {
+  if (!choice) return [];
+  if ("multi" in choice) {
+    const picked = choice.options
+      .map((idx) => question.options[idx]?.label?.trim())
+      .filter((label): label is string => Boolean(label));
+    if (choice.custom?.trim()) picked.push(choice.custom.trim());
+    return picked;
+  }
+  const single = "custom" in choice ? choice.custom : question.options[choice.option]?.label;
+  return single?.trim() ? [single.trim()] : [];
+}
+
 export function ConversationInteraction({ event, ...actions }: Actions & { event: SessionEvent }) {
   const request = readQuestionRequest(event.data);
-  return request ? <QuestionForm key={request.requestId} request={request} blocking={isBlockingQuestion(event)} {...actions} /> : null;
+  return request ? (
+    <QuestionForm
+      key={request.requestId}
+      request={request}
+      blocking={isBlockingQuestion(event)}
+      textOnly={isTextOnlyQuestion(event)}
+      {...actions}
+    />
+  ) : null;
 }
 
 function QuestionForm({
   request,
   blocking,
+  textOnly,
   onAnswer,
   onCancel,
+  canCancel = true,
   disabledReason,
-}: Actions & { request: QuestionRequest; blocking: boolean }) {
+}: Actions & { request: QuestionRequest; blocking: boolean; textOnly: boolean }) {
   const { openFile } = useConversationWorkspace();
   const radioId = useId();
   const lock = useRef(false);
@@ -75,19 +103,47 @@ function QuestionForm({
   const [submitting, setSubmitting] = useState<QuestionAction>();
   const [finished, setFinished] = useState<QuestionAction>();
   const [failed, setFailed] = useState<QuestionAction>();
-  const values = request.questions.map((question) => {
-    const choice = choices.get(question.id);
-    return choice && ("custom" in choice ? choice.custom : question.options[choice.option]?.label);
-  });
-  const complete = values.every((value) => value?.trim());
+  const values = request.questions.map((question) => choiceAnswerValues(question, choices.get(question.id)));
+  const complete = values.every((list) => list.length > 0);
   const locked = Boolean(disabledReason || submitting || finished);
   const status = finished === "cancel" || submitting === "cancel" ? "正在停止…"
     : finished === "answer" ? "答案已提交"
     : submitting === "answer" ? "正在提交答复…"
-    : disabledReason || (blocking ? "等待你的回答" : "你可以在回合运行时回答");
+    : disabledReason || (
+      textOnly
+        ? "等待你的回答（请用文字回复，暂不支持图片或文件）"
+        : blocking ? "等待你的回答" : "你可以在回合运行时回答"
+    );
 
   function select(questionId: string, choice: Choice) {
     setChoices((previous) => new Map(previous).set(questionId, choice));
+  }
+
+  function toggleMultiOption(questionId: string, optionIndex: number) {
+    setChoices((previous) => {
+      const next = new Map(previous);
+      const current = next.get(questionId);
+      const existing: MultiChoice = current && "multi" in current
+        ? current
+        : { multi: true, options: [] };
+      const options = existing.options.includes(optionIndex)
+        ? existing.options.filter((idx) => idx !== optionIndex)
+        : [...existing.options, optionIndex];
+      next.set(questionId, { ...existing, options });
+      return next;
+    });
+  }
+
+  function setMultiCustom(questionId: string, custom: string | undefined) {
+    setChoices((previous) => {
+      const next = new Map(previous);
+      const current = next.get(questionId);
+      const existing: MultiChoice = current && "multi" in current
+        ? current
+        : { multi: true, options: [] };
+      next.set(questionId, { ...existing, custom });
+      return next;
+    });
   }
 
   async function act(action: QuestionAction) {
@@ -98,7 +154,7 @@ function QuestionForm({
     try {
       if (action === "answer") {
         const answers = Object.fromEntries(
-          request.questions.map((question, index) => [question.id, [values[index]!]]),
+          request.questions.map((question, index) => [question.id, values[index]!]),
         );
         await onAnswer(request.requestId, answers);
       } else {
@@ -128,7 +184,11 @@ function QuestionForm({
               const header = question.header.trim();
               const showHeader = header !== "" && header !== question.prompt.trim();
               const choice = choices.get(question.id);
-              const custom = choice && "custom" in choice ? choice.custom : undefined;
+              const multi = question.multiSelect;
+              const multiChoice = multi && choice && "multi" in choice ? choice : undefined;
+              const custom = multi
+                ? multiChoice?.custom
+                : choice && "custom" in choice ? choice.custom : undefined;
               return (
                 <fieldset key={question.id} className="space-y-1.5"
                   aria-labelledby={showHeader ? undefined : promptId} aria-describedby={showHeader ? promptId : undefined}>
@@ -140,16 +200,23 @@ function QuestionForm({
                     const description = option.description.trim();
                     const descriptionId = description && description !== option.label.trim()
                       ? `${name}-${optionIndex}-description` : undefined;
+                    const checked = multi
+                      ? Boolean(multiChoice?.options.includes(optionIndex))
+                      : Boolean(choice && "option" in choice && choice.option === optionIndex);
                     return (
                       <div key={optionIndex}>
                         <label className="conversation-interaction-option flex items-start gap-2 rounded-lg px-2.5 py-1.5 hover:bg-accent">
                           <input
-                            type="radio"
-                            name={name}
+                            type={multi ? "checkbox" : "radio"}
+                            name={multi ? undefined : name}
                             aria-describedby={descriptionId}
                             disabled={locked}
-                            checked={!!choice && "option" in choice && choice.option === optionIndex}
-                            onChange={() => select(question.id, { option: optionIndex })}
+                            checked={checked}
+                            onChange={() =>
+                              multi
+                                ? toggleMultiOption(question.id, optionIndex)
+                                : select(question.id, { option: optionIndex })
+                            }
                           />
                           <span className="text-xs text-foreground">{option.label}</span>
                         </label>
@@ -164,11 +231,15 @@ function QuestionForm({
                   {question.allowCustom && question.options.length > 0 ? (
                     <label className="conversation-interaction-option flex items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-accent">
                       <input
-                        type="radio"
-                        name={name}
+                        type={multi ? "checkbox" : "radio"}
+                        name={multi ? undefined : name}
                         disabled={locked}
                         checked={custom !== undefined}
-                        onChange={() => select(question.id, { custom: "" })}
+                        onChange={() =>
+                          multi
+                            ? setMultiCustom(question.id, custom !== undefined ? undefined : "")
+                            : select(question.id, { custom: "" })
+                        }
                       />
                       <span className="text-xs text-foreground">{t("使用自定义答案")}</span>
                     </label>
@@ -183,7 +254,11 @@ function QuestionForm({
                       autoFocus={custom !== undefined}
                       readOnly={locked}
                       value={custom ?? ""}
-                      onChange={(event) => select(question.id, { custom: event.currentTarget.value })}
+                      onChange={(event) =>
+                        multi
+                          ? setMultiCustom(question.id, event.currentTarget.value)
+                          : select(question.id, { custom: event.currentTarget.value })
+                      }
                       onKeyDown={(event) => {
                         if (event.key !== "Enter") return;
                         event.preventDefault();
@@ -203,9 +278,11 @@ function QuestionForm({
           ) : null}
           <div className="conversation-interaction-actions">
             <p className="conversation-question-status" role="status">{t(status)}</p>
-            <Button size="sm" variant="outline" disabled={locked} onClick={() => void act("cancel")}>
-              {t("停止当前回合")}
-            </Button>
+            {canCancel ? (
+              <Button size="sm" variant="outline" disabled={locked} onClick={() => void act("cancel")}>
+                {t("停止当前回合")}
+              </Button>
+            ) : null}
             <Button
               size="sm"
               variant="default"

@@ -58,6 +58,7 @@ import { PendingQuestionBanner } from "./ConversationInteraction";
 import { ConversationOverview } from "./ConversationOverview";
 import { sessionTurnActive } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput } from "./TodoConversation";
+import { findPendingQuestion, isBlockingQuestion } from "./conversation-composer-state";
 import type { ConversationPromptHandle } from "./ConversationPrompt";
 import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { CheckoutModeField } from "./CheckoutModeField";
@@ -315,8 +316,13 @@ export function TodoDetail({
     for (const action of pendingRequests) {
       if (action.action.kind === "askUser" && action.sessionId) ids.add(action.sessionId);
     }
+    for (const session of currentSessions) {
+      const events = eventsBySession[session.id];
+      const question = events && findPendingQuestion(events, session);
+      if (question && isBlockingQuestion(question)) ids.add(session.id);
+    }
     return ids;
-  }, [pendingRequests]);
+  }, [currentSessions, eventsBySession, pendingRequests]);
   const questionSession = currentSessions.find((session) => attentionSessionIds.has(session.id));
   const unreadSessions = currentSessions.filter((session) => session.unread);
   const runningBlock = running ? t("当前回合结束后可用") : undefined;

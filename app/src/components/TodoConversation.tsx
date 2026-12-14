@@ -74,7 +74,14 @@ import { externalConversationUrl } from "../lib/conversation-links";
 import { openMessage } from "./ConversationSearch";
 import { ConversationQueuePanel, useConversationQueue } from "./ConversationQueuePanel";
 import { ConversationInteraction } from "./ConversationInteraction";
-import { findPendingQuestion, isBlockingQuestion, shouldQueueFollowup, steerableTurnId } from "./conversation-composer-state";
+import {
+  findPendingQuestion,
+  isBlockingQuestion,
+  isPromptDeliveredQuestion,
+  isTextOnlyQuestion,
+  shouldQueueFollowup,
+  steerableTurnId,
+} from "./conversation-composer-state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { ApprovalBanner } from "./chat/ApprovalBanner";
 import { ComposerBanner } from "./chat/ComposerBanner";
@@ -223,8 +230,11 @@ type ComposerMetadata = {
 type UsageWindow = { usedPercent?: number; resetsAt?: number; windowDurationMins?: number };
 
 function activeQuestion(events: SessionEvent[] | undefined, session: Session | undefined): SessionEvent | undefined {
-  if (!session || !canStopConversation(session) || !events) return;
-  return findPendingQuestion(events, session);
+  if (!session || !events) return;
+  const question = findPendingQuestion(events, session);
+  if (!question) return;
+  if (canStopConversation(session)) return question;
+  if (session.status === "waiting_input" && isPromptDeliveredQuestion(question)) return question;
 }
 
 type ConversationIdentityProps = {
@@ -653,6 +663,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const stopping = displayBusy && (stopRequested || recovery?.kind === "stopping");
   const { identity, metadata, modelId } = useConversationDetails({ session, draftAgent: effectiveAgent, events });
   const question = activeQuestion(events, session);
+  const textOnlyQuestion = Boolean(question && isTextOnlyQuestion(question));
   const allowedWorkspaceId = session?.workspaceId ?? reviewWorkspaceId;
   const accountId = (session ?? effectiveAgent)?.codexAccountId;
   const account = bootstrap?.codexAccounts?.find((entry) => entry.id === accountId);
@@ -1408,6 +1419,7 @@ function SessionComposer(props: ConversationComposerProps) {
     : recovery?.kind === "reconnecting" ? t("模型正在重连，发消息将排到下一轮…")
     : recovery?.kind === "retrying" ? t("模型正在重试，发消息将排到下一轮…")
     : displayBusy ? runningPlaceholder
+    : textOnlyQuestion ? t("直接输入文字回答上方提问（或点击上方选项提交）…")
     : session?.status === "interrupted" ? t("在此会话发新消息继续…")
     : queueNext ? t("消息可排到下一轮…") : t("发消息…（@ 引用文件或对话，/ 命令，$ 技能）");
   const footerWorkspace = bootstrap?.workspaces.find((entry) => entry.id === allowedWorkspaceId);
@@ -1430,6 +1442,10 @@ function SessionComposer(props: ConversationComposerProps) {
 
   function addFiles(files: File[]) {
     if (!mounted.current || !draftReady || editingLocked || files.length === 0) return false;
+    if (textOnlyQuestion) {
+      setAttachmentError(t("Agent 正在等待你文字回复提问，暂不支持附带图片或文件；请先回复文字或在上方提交选项。"));
+      return false;
+    }
     const { files: next, error } = mergeAttachmentFiles(0, 0, latestFiles.current, files, {
       tooMany: t("最多可添加 12 个附件。"),
       fileTooLarge: (name) => t("附件「{0}」超过 8 MiB。", name),
@@ -1530,6 +1546,11 @@ function SessionComposer(props: ConversationComposerProps) {
     if (startFromTodo ? !canStartTodo : direct ? runtimeBusy : !canSendEffective) return;
     if (direct && !session && (pending.files.length || draft.context.length || (typed && !commandPrefix.test(text)))) {
       setAttachmentError(t("请先发送或清空当前草稿，再运行指令。"));
+      setPanel(null);
+      return;
+    }
+    if (!direct && textOnlyQuestion && sourceDraft.files.length > 0) {
+      setAttachmentError(t("Agent 正在等待你文字回复提问，暂不支持附带图片或文件；请先回复文字或在上方提交选项。"));
       setPanel(null);
       return;
     }
@@ -2290,6 +2311,7 @@ function SessionComposer(props: ConversationComposerProps) {
           {bannerSlot}
           {session && question ? (
             <ConversationInteraction event={question}
+              canCancel={canStopConversation(session)}
               disabledReason={!connected ? "连接恢复后可用" : stopping ? "正在停止…" : undefined}
               onAnswer={(requestId, answers) => rpc("session.answerQuestion", { sessionId: session.id, requestId, answers }, { quiet: true })}
               onCancel={() => rpc("session.interrupt", { sessionId: session.id }, { quiet: true })} />

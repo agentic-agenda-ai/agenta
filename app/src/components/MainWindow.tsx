@@ -69,7 +69,7 @@ import { WorkspacesView } from "./WorkspacesView";
 import { ComposeIcon, EmptyState, ModalBackdrop, ResizableDialog, Toasts } from "./ui";
 import { ConversationSearch, parseMessageLink, type MessageTarget } from "./ConversationSearch";
 import { useConversationMessageSearch } from "./useConversationMessageSearch";
-import { findPendingQuestion, isBlockingQuestion } from "./conversation-composer-state";
+import { findPendingQuestion, isBlockingQuestion, isPromptDeliveredQuestion } from "./conversation-composer-state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { isIndependentSession, sessionTurnActive, StandaloneSessionDialog, StandaloneSessionMenu,
   type SessionActionPrompt, type SessionMenuAnchor, type SessionRowAction } from "./StandaloneSessionActions";
@@ -186,9 +186,13 @@ function conversationRowStatus(session: Session, events: SessionEvent[] | undefi
   if (status === "archived") return { label: sessionStatusLabel.archived, tone: "dim" };
   if (!isIndependentSession(session)) return { label: sessionStatusLabel[status], tone: pendingApproval ? "orange" : "dim" };
   if (pendingApproval || status === "waiting_approval") return { label: sessionStatusLabel.waiting_approval, tone: "orange" };
+  const question = events && findPendingQuestion(events, session);
+  if (question && isBlockingQuestion(question) &&
+      (status === "starting" || status === "running" ||
+        (status === "waiting_input" && isPromptDeliveredQuestion(question)))) {
+    return { label: "等待你的回答", tone: "orange" };
+  }
   if (status === "starting" || status === "running") {
-    const question = events && findPendingQuestion(events, session);
-    if (question && isBlockingQuestion(question)) return { label: "等待你的回答", tone: "orange" };
     return { label: conversationRunningLabel(session, events, connected) ?? sessionStatusLabel[status],
       tone: connected ? "blue" : "orange" };
   }

@@ -10,6 +10,7 @@ export type ComposerInlineNode =
 
 export type ComposerBlockNode =
   | { type: "paragraph"; content?: ComposerInlineNode[] }
+  | { type: "heading"; attrs: { level: 1 | 2 | 3 | 4 | 5 | 6 }; content?: ComposerInlineNode[] }
   | { type: "codeBlock"; attrs?: { language?: string; fence?: string; closingFence?: string }; content?: Array<{ type: "text"; text: string }> }
   | { type: "blockquote"; content: ComposerBlockNode[] }
   | { type: "bulletList"; attrs?: { marker: string }; content: ComposerListItemNode[] }
@@ -39,7 +40,17 @@ export interface PmLikeNode {
 
 const LIST_LINE = /^([ \t]*)([-+*]|\d{1,9}[.)])[ \t](.*)$/;
 const BLOCKQUOTE_LINE = /^>(?: ?(.*))$/;
+const HEADING_LINE = /^(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/;
 const MAX_ORDERED_MARKER = 999_999_999;
+
+function matchHeadingLine(line: string): { level: 1 | 2 | 3 | 4 | 5 | 6; rest: string } | null {
+  const match = HEADING_LINE.exec(line);
+  if (!match) return null;
+  return {
+    level: match[1].length as 1 | 2 | 3 | 4 | 5 | 6,
+    rest: (match[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "").trimEnd(),
+  };
+}
 
 function expandIndent(raw: string): number {
   let width = 0;
@@ -228,7 +239,7 @@ function stripIndent(line: string, width: number): string {
   return " ".repeat(removed - width) + line.slice(offset);
 }
 
-function parseListBlock(lines: string[], startIndex: number): {
+function parseListBlock(lines: string[], startIndex: number, headings = false): {
   node: Extract<ComposerBlockNode, { type: "orderedList" | "bulletList" }>;
   nextIndex: number;
 } {
@@ -255,7 +266,7 @@ function parseListBlock(lines: string[], startIndex: number): {
       i += 1;
     }
     if (i > continuationStart) {
-      itemContent.push(...parseBlocks(lines.slice(continuationStart, i).map((line) => stripIndent(line, continuationIndent))));
+      itemContent.push(...parseBlocks(lines.slice(continuationStart, i).map((line) => stripIndent(line, continuationIndent)), headings));
     }
 
     items.push({ type: "listItem", content: itemContent });
@@ -273,7 +284,7 @@ function parseListBlock(lines: string[], startIndex: number): {
   return { node, nextIndex: i };
 }
 
-function parseBlocks(lines: string[]): ComposerBlockNode[] {
+function parseBlocks(lines: string[], headings = false): ComposerBlockNode[] {
   const blocks: ComposerBlockNode[] = [];
   let i = 0;
 
@@ -296,6 +307,20 @@ function parseBlocks(lines: string[]): ComposerBlockNode[] {
       }
     }
 
+    if (headings) {
+      const heading = matchHeadingLine(line);
+      if (heading) {
+        const inline = parseInlineMarkdown(heading.rest);
+        blocks.push({
+          type: "heading",
+          attrs: { level: heading.level },
+          ...(inline.length ? { content: inline } : {}),
+        });
+        i += 1;
+        continue;
+      }
+    }
+
     if (BLOCKQUOTE_LINE.test(line)) {
       const quoted: string[] = [];
       while (i < lines.length) {
@@ -304,12 +329,12 @@ function parseBlocks(lines: string[]): ComposerBlockNode[] {
         quoted.push(q[1] ?? "");
         i += 1;
       }
-      blocks.push({ type: "blockquote", content: parseBlocks(quoted) });
+      blocks.push({ type: "blockquote", content: parseBlocks(quoted, headings) });
       continue;
     }
 
     if (matchListLine(line)) {
-      const list = parseListBlock(lines, i);
+      const list = parseListBlock(lines, i, headings);
       blocks.push(list.node);
       i = list.nextIndex;
       continue;
@@ -320,7 +345,13 @@ function parseBlocks(lines: string[]): ComposerBlockNode[] {
       let next = i + 1;
       while (lines[next] === "") next += 1;
       const prose = lines[next];
-      if (prose && !matchListLine(prose) && !BLOCKQUOTE_LINE.test(prose) && !parseOpeningFence(prose)) {
+      if (
+        prose &&
+        !matchListLine(prose) &&
+        !BLOCKQUOTE_LINE.test(prose) &&
+        !parseOpeningFence(prose) &&
+        !(headings && matchHeadingLine(prose))
+      ) {
         i += 1;
         continue;
       }
@@ -332,13 +363,13 @@ function parseBlocks(lines: string[]): ComposerBlockNode[] {
   return blocks.length ? blocks : [{ type: "paragraph" }];
 }
 
-export function markdownToDoc(markdown: string, blocks = true, marks = true): ComposerDoc {
+export function markdownToDoc(markdown: string, blocks = true, marks = true, headings = false): ComposerDoc {
   if (!markdown) {
     return { type: "doc", content: [{ type: "paragraph" }] };
   }
   const normalized = markdown.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
-  const content: ComposerBlockNode[] = blocks ? parseBlocks(lines) : lines.map((line) =>
+  const content: ComposerBlockNode[] = blocks ? parseBlocks(lines, headings) : lines.map((line) =>
     marks ? paragraphFromLine(line) : { type: "paragraph", ...(line ? { content: [{ type: "text", text: line }] } : {}) },
   );
   return { type: "doc", content };
@@ -467,6 +498,17 @@ export function serializeDocWithOffsets(doc: PmLikeNode): {
     const innerStart = nodePmStart + 1;
 
     if (typeName === "paragraph") {
+      anchors.push({ pm: innerStart, md: md.length });
+      md += serializeInlineWithOffsets(node, innerStart, md.length, anchors);
+      anchors.push({ pm: nodePmStart + node.nodeSize - 1, md: md.length });
+      return;
+    }
+
+    if (typeName === "heading") {
+      const rawLevel = typeof node.attrs?.level === "number" ? node.attrs.level : 1;
+      const level = Math.max(1, Math.min(6, Math.round(rawLevel)));
+      const prefix = `${"#".repeat(level)} `;
+      md += prefix;
       anchors.push({ pm: innerStart, md: md.length });
       md += serializeInlineWithOffsets(node, innerStart, md.length, anchors);
       anchors.push({ pm: nodePmStart + node.nodeSize - 1, md: md.length });

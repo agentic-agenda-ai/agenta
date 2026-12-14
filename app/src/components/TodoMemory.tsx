@@ -1,3 +1,4 @@
+import { PlusIcon } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import type { Memory, MemoryScope, Session, Todo, UpdateMemoryParams } from "../protocol";
 import { useApp } from "../state";
@@ -22,6 +23,7 @@ export function TodoMemory({ todo, onOpenSession }: {
   const changing = useRef(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
+  const [composerOpen, setComposerOpen] = useState(false);
   const [targetScopeKey, setTargetScopeKey] = useState<string>(memoryScopeKey("todo", todo.id));
 
   const allMemories = bootstrap?.memories ?? [];
@@ -87,6 +89,14 @@ export function TodoMemory({ todo, onOpenSession }: {
   const closed = todo.status === "done" || todo.status === "archived";
   const offline = connection !== "online";
   const inheritsGlobal = agent ? agent.inheritGlobalMemory !== false : true;
+  const hasDraft = Boolean(draft.text.trim());
+  const showComposer = !closed && (composerOpen || hasDraft);
+
+  const effectiveCount =
+    memories.length +
+    agentMemories.length +
+    groupMemories.length +
+    (inheritsGlobal ? globalMemories.length : 0);
 
   async function add() {
     const content = draft.text.trim();
@@ -101,6 +111,7 @@ export function TodoMemory({ todo, onOpenSession }: {
         content,
       });
       clearDraft(draft);
+      setComposerOpen(false);
       toast(t("已记下"), "success");
     } catch (error) {
       setFailure(error instanceof Error ? t(error.message) : t("保存失败"));
@@ -168,14 +179,7 @@ export function TodoMemory({ todo, onOpenSession }: {
     }
   }
 
-  function renderMemoryList(items: readonly Memory[], emptyMessage: string) {
-    if (items.length === 0) {
-      return (
-        <div className="settings-panel">
-          <p className="settings-empty">{emptyMessage}</p>
-        </div>
-      );
-    }
+  function renderMemoryList(items: readonly Memory[]) {
     return (
       <div className="memory-cards">
         {items.map((memory) => {
@@ -210,16 +214,113 @@ export function TodoMemory({ todo, onOpenSession }: {
     );
   }
 
+  function openComposerFor(key: string) {
+    setTargetScopeKey(key);
+    setComposerOpen(true);
+  }
+
+  function collapseComposer() {
+    if (hasDraft) clearDraft(draft);
+    setComposerOpen(false);
+  }
+
+  const sections = [
+    memories.length > 0 ? (
+      <div key="todo" className="memory-layer-section">
+        <div className="memory-layer-head">
+          <h3>{t("本 Todo 记忆 · {0}", String(memories.length))}</h3>
+          <span className="settings-row-meta">{t("仅对当前 Todo 生效 · Agent 只读读取")}</span>
+        </div>
+        {renderMemoryList(memories)}
+      </div>
+    ) : null,
+    agent && agentMemories.length > 0 ? (
+      <div key="agent" className="memory-layer-section">
+        <div className="memory-layer-head">
+          <h3>{t("Agent 个人记忆（{0}）· {1}", agent.name, String(agentMemories.length))}</h3>
+          <span className="settings-row-meta">{t("跨所有 Todo 自动带给该 Agent · 编辑可迁移到全局")}</span>
+        </div>
+        {renderMemoryList(agentMemories)}
+      </div>
+    ) : null,
+    group && groupMemories.length > 0 ? (
+      <div key="group" className="memory-layer-section">
+        <div className="memory-layer-head">
+          <h3>{t("小组共享记忆（{0}）· {1}", group.name, String(groupMemories.length))}</h3>
+          <span className="settings-row-meta">{t("同组所有成员可见")}</span>
+        </div>
+        {renderMemoryList(groupMemories)}
+      </div>
+    ) : null,
+    globalMemories.length > 0 ? (
+      <div key="global" className="memory-layer-section" data-inactive={!inheritsGlobal || undefined}>
+        <div className="memory-layer-head">
+          <h3>{t("全局公共记忆 · {0}", String(globalMemories.length))}</h3>
+          <span className="settings-row-meta">
+            {agent && !inheritsGlobal
+              ? t("当前 Agent（{0}）未继承此层", agent.name)
+              : t("所有已开启继承的 Agent 共享，可在「设置 → 记忆」统一管理")}
+          </span>
+        </div>
+        {renderMemoryList(globalMemories)}
+      </div>
+    ) : null,
+  ].filter(Boolean);
+
+  const emptyScopes = scopeOptions.filter((option) => {
+    if (option.scope === "todo") return memories.length === 0;
+    if (option.scope === "global") return globalMemories.length === 0;
+    if (option.scope === "agent") return agentMemories.length === 0;
+    return groupMemories.length === 0;
+  });
+
   return (
     <section aria-label={t("记忆")}>
       <div className="memory-section-header">
         <div className="memory-section-header-main">
           <h2 className="settings-section-title">{t("记忆")}</h2>
+          <span className="chip dim">{t("当前生效 {0} 条", String(effectiveCount))}</span>
         </div>
-        <span className="settings-row-meta">{t("四层作用域：本 Todo · Agent 个人 · 小组共享 · 全局公共")}</span>
+        {!closed ? (
+          showComposer ? (
+            <button
+              type="button"
+              className="ghost-button"
+              disabled={busy}
+              onClick={collapseComposer}
+            >
+              {t("收起")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ghost-button"
+              disabled={offline}
+              title={offline ? t("连接恢复后可用") : undefined}
+              onClick={() => openComposerFor(scopeOptions[0].key)}
+            >
+              <PlusIcon size={13} aria-hidden="true" />
+              <span>{t("记一条")}</span>
+            </button>
+          )
+        ) : null}
       </div>
 
-      {!closed ? (
+      {agent && !inheritsGlobal ? (
+        <div className="memory-layer-banner" role="note">
+          <span>{t("当前 Agent（{0}）已关闭继承全局公共记忆，本 Todo 会话不会自动加载或检索全局条目。", agent.name)}</span>
+          <button
+            type="button"
+            className="ghost-button"
+            disabled={busy || offline}
+            onClick={() => void enableAgentGlobalInheritance()}
+          >
+            {t("为 {0} 开启继承", agent.name)}
+          </button>
+        </div>
+      ) : null}
+
+      {showComposer ? (
         <MemoryComposer
           value={draft.text}
           scopeOptions={scopeOptions}
@@ -227,6 +328,8 @@ export function TodoMemory({ todo, onOpenSession }: {
           onSelectScope={setTargetScopeKey}
           onChange={(text) => setDraft({ text })}
           onSubmit={add}
+          onCancel={collapseComposer}
+          autoFocus={!hasDraft}
           ready={ready}
           offline={offline}
           busy={busy}
@@ -245,74 +348,32 @@ export function TodoMemory({ todo, onOpenSession }: {
 
       {failure || error ? <p className="todo-inline-error" role="alert">{failure ?? error?.message}</p> : null}
 
-      <div className="memory-layer-section">
-        <div className="memory-layer-head">
-          <h3>{t("本 Todo 记忆 · {0}", String(memories.length))}</h3>
-          <span className="settings-row-meta">{t("仅对当前 Todo 生效 · 由你手动维护，Agent 只读读取")}</span>
-        </div>
-        {renderMemoryList(
-          memories,
-          t("还没有记忆。在这里手动记下的背景与结论会自动带给后续会话。"),
-        )}
-      </div>
-
-      {agent ? (
-        <div className="memory-layer-section">
-          <div className="memory-layer-head">
-            <h3>{t("Agent 个人记忆（{0}）· {1}", agent.name, String(agentMemories.length))}</h3>
-            <span className="settings-row-meta">{t("跨所有 Todo 自动带给该 Agent · 点编辑可转为全局公共")}</span>
-          </div>
-          {renderMemoryList(
-            agentMemories,
-            t("还没有个人记忆。该 Agent 在不同 Todo 间可复用的习惯与约束会显示在这里。"),
-          )}
-        </div>
-      ) : null}
-
-      {group ? (
-        <div className="memory-layer-section">
-          <div className="memory-layer-head">
-            <h3>{t("小组共享记忆（{0}）· {1}", group.name, String(groupMemories.length))}</h3>
-            <span className="settings-row-meta">{t("同组所有成员可见")}</span>
-          </div>
-          {renderMemoryList(
-            groupMemories,
-            t("还没有小组记忆。小组成员共享的规范与结论会显示在这里。"),
-          )}
-        </div>
+      {sections.length > 0 ? (
+        sections
       ) : (
-        <p className="settings-row-meta memory-layer-note">
-          {t("当前 Todo 未分配小组（单 Agent 执行），启动会话时仅加载本 Todo 与 Agent 个人记忆（及已开启继承的全局公共记忆）。")}
-        </p>
+        <div className="settings-panel memory-empty-panel">
+          <p className="settings-empty">
+            {t("还没有记忆。在这里记下的环境路径、约束或结论会在会话启动与 recall 时自动带给 Agent。")}
+          </p>
+        </div>
       )}
 
-      <div className="memory-layer-section" data-inactive={!inheritsGlobal || undefined}>
-        <div className="memory-layer-head">
-          <h3>{t("全局公共记忆 · {0}", String(globalMemories.length))}</h3>
-          <span className="settings-row-meta">
-            {agent && !inheritsGlobal
-              ? t("当前 Agent（{0}）未继承此层", agent.name)
-              : t("所有已开启继承的 Agent 共享，可在「设置 → 记忆」统一管理")}
-          </span>
-        </div>
-        {agent && !inheritsGlobal ? (
-          <div className="memory-layer-banner" role="note">
-            <span>{t("当前 Agent（{0}）已关闭继承全局公共记忆，本 Todo 会话不会自动加载或检索以下条目。", agent.name)}</span>
+      {!closed && emptyScopes.length > 0 ? (
+        <div className="memory-empty-scopes">
+          <span className="settings-row-meta">{t("空白层级：")}</span>
+          {emptyScopes.map((option) => (
             <button
+              key={option.key}
               type="button"
-              className="ghost-button"
-              disabled={busy || offline}
-              onClick={() => void enableAgentGlobalInheritance()}
+              className="memory-empty-scope-chip"
+              disabled={offline}
+              onClick={() => openComposerFor(option.key)}
             >
-              {t("为 {0} 开启继承", agent.name)}
+              + {option.label}
             </button>
-          </div>
-        ) : null}
-        {renderMemoryList(
-          globalMemories,
-          t("还没有全局公共记忆。公共数据目录、机器约定等可保存在这里或直接从个人记忆迁移过来。"),
-        )}
-      </div>
+          ))}
+        </div>
+      ) : null}
     </section>
   );
 }

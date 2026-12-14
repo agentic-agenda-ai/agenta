@@ -1643,6 +1643,13 @@ struct PendingAcpSteer {
     queue_id: Option<String>,
 }
 
+#[derive(Clone)]
+struct PendingAcpQuestion {
+    request_id: String,
+    turn_id: Option<String>,
+    questions: Vec<(String, String)>,
+}
+
 struct ActiveAcpPrompt {
     turn_id: String,
     allow_todo_reads: bool,
@@ -1666,6 +1673,8 @@ struct AcpClient {
     pending_queued_message: Option<SessionEvent>,
     pending_queued_deadline: Option<tokio::time::Instant>,
     pending_steer: Option<PendingAcpSteer>,
+    pending_question: Option<PendingAcpQuestion>,
+    suppressed_question_tools: HashSet<String>,
     history_context: Option<String>,
     pending_permissions: HashMap<String, PendingPermission>,
     antigravity_full_access: bool,
@@ -2066,37 +2075,50 @@ impl AcpClient {
                         "cancelled"
                     } else {
                         let error = AcpRequestError::new("session/prompt", error);
-                        let (transient, connection_lost) = if error.auth_required {
-                            (false, false)
+                        if is_pending_question_media_error(&error.message) {
+                            let event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error)
+                                .text("当前 Agent 正在等待你回答提问，不支持附带图片或文件；请先用纯文字回复（或点击上方选项提交），再发送图片。")
+                                .data(json!({
+                                    "turnId": active.turn_id,
+                                    "willRetry": false,
+                                    "modelConnectionLost": false,
+                                    "pendingQuestionMediaRejected": true,
+                                }));
+                            emit(tx, event);
+                            "waiting_question_rejected"
                         } else {
-                            is_transient_prompt_error(&error.message)
-                        };
-                        let retry = transient
-                            && !active.continuation
-                            && active.retry_count < ACP_MAX_PROMPT_RETRIES;
-                        let mut data = json!({
-                            "turnId": active.turn_id,
-                            "willRetry": retry,
-                            "modelConnectionLost": connection_lost,
-                        });
-                        if error.auth_required {
-                            data["reason"] = json!(AUTHENTICATION_REQUIRED);
+                            let (transient, connection_lost) = if error.auth_required {
+                                (false, false)
+                            } else {
+                                is_transient_prompt_error(&error.message)
+                            };
+                            let retry = transient
+                                && !active.continuation
+                                && active.retry_count < ACP_MAX_PROMPT_RETRIES;
+                            let mut data = json!({
+                                "turnId": active.turn_id,
+                                "willRetry": retry,
+                                "modelConnectionLost": connection_lost,
+                            });
+                            if error.auth_required {
+                                data["reason"] = json!(AUTHENTICATION_REQUIRED);
+                            }
+                            if retry {
+                                self.pending_retry_deadline = Some(
+                                    tokio::time::Instant::now() + acp_retry_backoff(active.retry_count),
+                                );
+                                active.retry_count += 1;
+                                self.accept_queued_prompt(tx, &ctx.session_id);
+                            }
+                            let event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error)
+                                .text(error.message)
+                                .data(data);
+                            emit(tx, event);
+                            if retry {
+                                return Ok(());
+                            }
+                            "failed"
                         }
-                        if retry {
-                            self.pending_retry_deadline = Some(
-                                tokio::time::Instant::now() + acp_retry_backoff(active.retry_count),
-                            );
-                            active.retry_count += 1;
-                            self.accept_queued_prompt(tx, &ctx.session_id);
-                        }
-                        let event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error)
-                            .text(error.message)
-                            .data(data);
-                        emit(tx, event);
-                        if retry {
-                            return Ok(());
-                        }
-                        "failed"
                     }
                 } else {
                     self.accept_queued_prompt(tx, &ctx.session_id);
@@ -2242,6 +2264,83 @@ impl AcpClient {
                         event.data = Some(json!({"steps": steps}));
                         emit(tx, event);
                         return Ok(());
+                    }
+                    if matches!(kind, "tool_call" | "tool_call_update") {
+                        let id = update
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let status = update
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("in_progress");
+                        if !id.is_empty() && self.suppressed_question_tools.contains(&id) {
+                            if matches!(status, "completed" | "failed") {
+                                self.suppressed_question_tools.remove(&id);
+                                if self
+                                    .pending_question
+                                    .as_ref()
+                                    .is_some_and(|pending| pending.request_id == id)
+                                {
+                                    self.pending_question = None;
+                                    let mut resolved = SessionEvent::new(
+                                        session_id,
+                                        0,
+                                        SessionEventKind::QuestionResolved,
+                                    );
+                                    resolved.data = Some(json!({
+                                        "requestId": id,
+                                        "outcome": if status == "completed" { "answered" } else { "cancelled" },
+                                    }));
+                                    emit(tx, resolved);
+                                }
+                            }
+                            return Ok(());
+                        }
+                        if !matches!(status, "completed" | "failed") {
+                            if let Some((tool_call_id, questions, prompts)) =
+                                antigravity_ask_question(update)
+                            {
+                                self.accept_queued_prompt(tx, session_id);
+                                self.finish_thought(tx, session_id);
+                                self.flush_assistant(tx, session_id);
+                                self.suppressed_question_tools.insert(tool_call_id.clone());
+                                let title = prompts
+                                    .first()
+                                    .map(|(_, prompt)| prompt.chars().take(120).collect::<String>());
+                                let turn_id = self
+                                    .active_prompt
+                                    .as_ref()
+                                    .map(|active| active.turn_id.clone());
+                                let mut requested = SessionEvent::new(
+                                    session_id,
+                                    0,
+                                    SessionEventKind::QuestionRequested,
+                                );
+                                requested.title = title;
+                                requested.data = Some(json!({
+                                    "requestId": tool_call_id,
+                                    "turnId": turn_id,
+                                    "blocking": true,
+                                    "delivery": "prompt",
+                                    "textOnly": true,
+                                    "questions": questions,
+                                }));
+                                emit(tx, requested);
+                                self.pending_question = Some(PendingAcpQuestion {
+                                    request_id: tool_call_id,
+                                    turn_id,
+                                    questions: prompts,
+                                });
+                                return Ok(());
+                            }
+                            if update.get("title").and_then(Value::as_str)
+                                == Some("Run ask_question")
+                            {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 if matches!(
@@ -2876,17 +2975,43 @@ impl AcpClient {
                 SessionStatus::WaitingInput
             };
         }
+        let media_rejected = stop == "waiting_question_rejected";
+        let waiting_question = media_rejected
+            || (matches!(stop, "end_turn" | "completed") && self.pending_question.is_some());
         let (outcome, status) = match stop {
             "end_turn" | "completed" => (stop, SessionStatus::WaitingInput),
+            "waiting_question_rejected" => ("end_turn", SessionStatus::WaitingInput),
             "cancelled" | "interrupted" => (stop, SessionStatus::Interrupted),
             _ => ("failed", SessionStatus::Failed),
         };
         if let Some(active) = active {
+            if matches!(status, SessionStatus::Interrupted | SessionStatus::Failed)
+                && self
+                    .pending_question
+                    .as_ref()
+                    .is_some_and(|pending| pending.turn_id.as_deref() == Some(active.turn_id.as_str()))
+            {
+                if let Some(pending) = self.pending_question.take() {
+                    let mut resolved =
+                        SessionEvent::new(session_id, 0, SessionEventKind::QuestionResolved);
+                    resolved.data = Some(json!({
+                        "requestId": pending.request_id,
+                        "outcome": "cancelled",
+                    }));
+                    emit(tx, resolved);
+                }
+            }
             let mut data = json!({"turn": {"id": active.turn_id}});
             if superseded {
                 data["superseded"] = json!(true);
             }
-            if outcome != stop {
+            if waiting_question {
+                data["waitingQuestion"] = json!(true);
+            }
+            if media_rejected {
+                data["mediaRejected"] = json!(true);
+            }
+            if outcome != stop && !media_rejected {
                 data["stopReason"] = json!(stop);
             }
             let mut done = SessionEvent::new(session_id, 0, SessionEventKind::TurnCompleted);
@@ -3052,6 +3177,157 @@ fn antigravity_plan(update: &Value) -> Option<Vec<Value>> {
         let status = step["status"].as_str().unwrap_or("pending");
         Some(json!({"title": title, "status": if status == "done" { "completed" } else { status }}))
     }).collect())
+}
+
+pub fn antigravity_question_prompts(questions: &[Value]) -> Vec<(String, String)> {
+    questions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let prompt = item
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?
+                .to_owned();
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("q{}", index + 1));
+            Some((id, prompt))
+        })
+        .collect()
+}
+
+pub fn format_acp_question_answers(
+    questions: &[(String, String)],
+    answers: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut parts = Vec::new();
+    let multi = questions.len() > 1;
+    for (index, (id, prompt)) in questions.iter().enumerate() {
+        let Some(values) = answers.get(id) else {
+            continue;
+        };
+        let joined = values
+            .iter()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+            .join("、");
+        if joined.is_empty() {
+            continue;
+        }
+        if multi {
+            parts.push(format!("{}. {}\n答复：{}", index + 1, prompt, joined));
+        } else {
+            parts.push(joined);
+        }
+    }
+    if parts.is_empty() {
+        return answers
+            .values()
+            .flat_map(|values| values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()))
+            .collect::<Vec<_>>()
+            .join("、");
+    }
+    parts.join("\n\n")
+}
+
+fn is_pending_question_media_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("media attachments can't answer") && lower.contains("pending question")
+}
+
+fn antigravity_ask_question(update: &Value) -> Option<(String, Vec<Value>, Vec<(String, String)>)> {
+    let title = update.get("title").and_then(Value::as_str).unwrap_or_default();
+    if title != "Run ask_question" && !title.contains("ask_question") {
+        return None;
+    }
+    let tool_call_id = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    let raw_questions = update
+        .pointer("/rawInput/questions")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())?;
+    let mut normalized = Vec::with_capacity(raw_questions.len());
+    let mut prompts = Vec::with_capacity(raw_questions.len());
+    for (index, item) in raw_questions.iter().enumerate() {
+        let prompt = item
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
+        let header = item
+            .get("header")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("q{}", index + 1));
+        let multi_select = item
+            .get("is_multi_select")
+            .or_else(|| item.get("isMultiSelect"))
+            .or_else(|| item.get("multiSelect"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let allow_custom = item
+            .get("allow_custom")
+            .or_else(|| item.get("allowCustom"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let secret = item.get("secret").and_then(Value::as_bool).unwrap_or(false);
+        let options = item
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|opt| {
+                        if let Some(label) = opt.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(json!({ "label": label, "description": "" }))
+                        } else {
+                            let label = opt
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())?;
+                            let description = opt
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            Some(json!({ "label": label, "description": description }))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        prompts.push((id.clone(), prompt.to_owned()));
+        normalized.push(json!({
+            "id": id,
+            "header": header,
+            "question": prompt,
+            "options": options,
+            "allowCustom": allow_custom,
+            "multiSelect": multi_select,
+            "secret": secret,
+        }));
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    Some((tool_call_id, normalized, prompts))
 }
 
 fn tool_name(kind: &str, update: &Value) -> String {
@@ -3643,6 +3919,8 @@ pub async fn run(
         pending_queued_message: None,
         pending_queued_deadline: None,
         pending_steer: None,
+        pending_question: None,
+        suppressed_question_tools: HashSet::new(),
         history_context: if ctx.resume_session_id.is_none() {
             // Memory belongs to the first message of a new session; a resumed
             // provider session already has its own transcript.
@@ -3833,6 +4111,17 @@ pub async fn run(
                             simple_event(&tx, &session_id, SessionEventKind::Error, "当前 ACP 回合仍在运行或等待审批，消息尚未发送");
                             continue;
                         }
+                        if client.pending_question.is_some() && !attachments.is_empty() {
+                            tx.reject_send();
+                            simple_event(
+                                &tx,
+                                &session_id,
+                                SessionEventKind::Error,
+                                "当前 Agent 正在等待你回答提问，不支持附带图片或文件；请先用纯文字回复（或点击上方选项提交），再发送图片。",
+                            );
+                            emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
+                            continue;
+                        }
                         tx.begin_send();
                         let message = crate::manager::user_message_event_with_data(&session_id, &text, &attachments, queue_id.as_deref(), event_data.as_ref());
                         if let Err(error) = client.prompt(&text, &attachments, Some(message), &tx, &ctx).await {
@@ -3840,6 +4129,17 @@ pub async fn run(
                             if client.pending_prompt_id.is_none() {
                                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                             }
+                        } else if let Some(pending) = client.pending_question.take() {
+                            let mut resolved = SessionEvent::new(
+                                &session_id,
+                                0,
+                                SessionEventKind::QuestionResolved,
+                            );
+                            resolved.data = Some(json!({
+                                "requestId": pending.request_id,
+                                "outcome": "answered",
+                            }));
+                            emit(&tx, resolved);
                         }
                     }
                     RuntimeCommand::Resume { native_session_id, reply, restart_seq, .. } => {
@@ -3849,6 +4149,7 @@ pub async fn run(
                             || client.pending_prompt_id.is_some()
                             || client.pending_retry_deadline.is_some()
                             || !client.pending_permissions.is_empty()
+                            || client.pending_question.is_some()
                         {
                             tx.reject_send();
                             Err(anyhow!("原 ACP 会话已变更，或仍在运行或等待审批"))
@@ -3876,6 +4177,10 @@ pub async fn run(
                             continue;
                         }
                         if client.pending_prompt_id.is_none() {
+                            if client.pending_question.is_some() && !attachments.is_empty() {
+                                let _ = reply.send(Err(anyhow!("当前 Agent 正在等待你回答提问，不支持附带图片或文件；请先用纯文字回复")));
+                                continue;
+                            }
                             if client.pending_retry_deadline.take().is_some() {
                                 client.finish_thought(&tx, &session_id);
                                 client.finish_prompt(&tx, &session_id, "cancelled", true);
@@ -3897,6 +4202,18 @@ pub async fn run(
                                 }
                                 let _ = reply.send(Err(error));
                             } else {
+                                if let Some(pending) = client.pending_question.take() {
+                                    let mut resolved = SessionEvent::new(
+                                        &session_id,
+                                        0,
+                                        SessionEventKind::QuestionResolved,
+                                    );
+                                    resolved.data = Some(json!({
+                                        "requestId": pending.request_id,
+                                        "outcome": "answered",
+                                    }));
+                                    emit(&tx, resolved);
+                                }
                                 let _ = reply.send(Ok(json!({"ok": true})));
                             }
                             continue;
@@ -3935,8 +4252,73 @@ pub async fn run(
                         let result = client.configure_effort(&mut msg_rx, &effort, &tx, &ctx).await;
                         let _ = reply.send(result);
                     }
-                    RuntimeCommand::AnswerQuestion { reply, .. } => {
-                        let _ = reply.send(Err(anyhow!("此 ACP 会话没有结构化提问")));
+                    RuntimeCommand::AnswerQuestion { request_id, answers, reply } => {
+                        client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
+                        let Some(pending) = client
+                            .pending_question
+                            .as_ref()
+                            .filter(|pending| pending.request_id == request_id)
+                            .cloned()
+                        else {
+                            let _ = reply.send(Err(anyhow!("问题已被回答或已失效")));
+                            continue;
+                        };
+                        if client.pending_prompt_id.is_some()
+                            || client.pending_retry_deadline.is_some()
+                            || !client.pending_permissions.is_empty()
+                        {
+                            let _ = reply.send(Err(anyhow!("当前 ACP 回合仍在运行或等待审批")));
+                            continue;
+                        }
+                        let answer_text = format_acp_question_answers(&pending.questions, &answers);
+                        if answer_text.trim().is_empty() {
+                            let _ = reply.send(Err(anyhow!("请为每个问题提供有效答案")));
+                            continue;
+                        }
+                        let first_prompt = pending
+                            .questions
+                            .first()
+                            .map(|(_, prompt)| prompt.as_str())
+                            .unwrap_or("");
+                        let event_data = json!({
+                            "questionAnswer": {
+                                "actionId": request_id,
+                                "question": first_prompt,
+                                "answer": answer_text,
+                            }
+                        });
+                        tx.begin_send();
+                        let message = crate::manager::user_message_event_with_data(
+                            &session_id,
+                            &answer_text,
+                            &[],
+                            None,
+                            Some(&event_data),
+                        );
+                        let result = client
+                            .prompt(&answer_text, &[], Some(message), &tx, &ctx)
+                            .await;
+                        match result {
+                            Ok(()) => {
+                                client.pending_question = None;
+                                let mut resolved = SessionEvent::new(
+                                    &session_id,
+                                    0,
+                                    SessionEventKind::QuestionResolved,
+                                );
+                                resolved.data = Some(json!({
+                                    "requestId": request_id,
+                                    "outcome": "answered",
+                                    "answers": answers,
+                                }));
+                                emit(&tx, resolved);
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(error) => {
+                                tx.reject_turn_start();
+                                let _ = reply.send(Err(error));
+                            }
+                        }
                     }
                     RuntimeCommand::ConfigurePermissions { reply, .. } => {
                         let _ = reply.send(Err(anyhow!("此 ACP 会话的原生模式由 ACP 配置项管理")));
@@ -3962,7 +4344,9 @@ pub async fn run(
                         // Closing the native conversation is different from releasing its process.
                         if (client.capabilities.resume || client.capabilities.load_session)
                             && native_id.is_some() && native_id == client.session_id
-                            && client.pending_prompt_id.is_none() && client.pending_permissions.is_empty()
+                            && client.pending_prompt_id.is_none()
+                            && client.pending_permissions.is_empty()
+                            && client.pending_question.is_none()
                             && msg_rx.is_empty() && tx.hibernate(reply) {
                             let _ = child.kill().await;
                             break;
@@ -5663,6 +6047,234 @@ done
             Ok::<_, anyhow::Error>(())
         })
         .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn antigravity_native_ask_question_normalizes_blocks_attachments_and_answers_via_prompt() -> Result<()> {
+        let attachment_path = std::env::temp_dir().join(format!("agenta-acp-img-{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&attachment_path, b"png")?;
+        let launch = AcpLaunch::shell(
+            "Antigravity ask_question fixture",
+            r#"
+turn=0
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            turn=$((turn + 1))
+            if [ "$turn" -eq 1 ]; then
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Comparing options first."}}}}\n'
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"tool_call","toolCallId":"call_ask_1","title":"Run ask_question","kind":"other","status":"in_progress","rawInput":{"questions":[{"question":"Choose layout?","is_multi_select":false,"options":["Option 1","Option 2"]}]}}}}\n'
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"- [1] Option 1\n- [2] Option 2"}}}}\n'
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            else
+                case "$request" in *'Option 1'*) ;; *) exit 7 ;; esac
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_ask_1","status":"completed"}}}\n'
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Applied Option 1."}}}}\n'
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            fi
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let ctx = composer_context(std::env::temp_dir());
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            cmd_tx.send(RuntimeCommand::Send {
+                text: "Ask me".into(),
+                attachments: vec![],
+                codex_options: None,
+                queue_id: None,
+                approval_reviewer: Default::default(),
+                event_data: None,
+            }).await?;
+
+            let mut recorded = Vec::new();
+            let mut turn_completed = 0;
+            while let Some(event) = events.recv().await {
+                let done = event.kind == SessionEventKind::Status
+                    && event.status.as_deref() == Some("waiting_input")
+                    && turn_completed > 0;
+                if event.kind == SessionEventKind::TurnCompleted {
+                    turn_completed += 1;
+                }
+                recorded.push(event);
+                if done {
+                    break;
+                }
+            }
+            assert!(!recorded.iter().any(|e| e.kind == SessionEventKind::ToolStarted && e.title.as_deref() == Some("Run ask_question")));
+            let flushed_prose = recorded.iter().position(|e| e.kind == SessionEventKind::AssistantMessage && e.text.as_deref() == Some("Comparing options first."));
+            let requested_idx = recorded.iter().position(|e| e.kind == SessionEventKind::QuestionRequested);
+            assert!(flushed_prose.is_some() && requested_idx.is_some() && flushed_prose.unwrap() < requested_idx.unwrap());
+            let req = &recorded[requested_idx.unwrap()];
+            assert_eq!(req.data.as_ref().unwrap()["requestId"], json!("call_ask_1"));
+            assert_eq!(req.data.as_ref().unwrap()["delivery"], json!("prompt"));
+            assert_eq!(req.data.as_ref().unwrap()["textOnly"], json!(true));
+            let tc = recorded.iter().find(|e| e.kind == SessionEventKind::TurnCompleted).unwrap();
+            assert_eq!(tc.data.as_ref().unwrap()["waitingQuestion"], json!(true));
+
+            // Attachment send while question is pending is rejected with a localized error and preserves question state.
+            cmd_tx.send(RuntimeCommand::Send {
+                text: "See screenshot".into(),
+                attachments: vec![RuntimeAttachment {
+                    name: "shot.png".into(),
+                    mime_type: "image/png".into(),
+                    path: attachment_path.clone(),
+                }],
+                codex_options: None,
+                queue_id: None,
+                approval_reviewer: Default::default(),
+                event_data: None,
+            }).await?;
+            let mut saw_error = false;
+            while let Some(event) = events.recv().await {
+                if event.kind == SessionEventKind::Error {
+                    assert!(event.text.as_deref().unwrap_or("").contains("不支持附带图片或文件"));
+                    saw_error = true;
+                }
+                if saw_error && event.kind == SessionEventKind::Status && event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            assert!(saw_error);
+
+            // Resume must not hijack a pending question with CONTINUE_IN_CONTEXT_PROMPT.
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            cmd_tx.send(RuntimeCommand::Resume {
+                native_session_id: "native".into(),
+                codex_options: None,
+                approval_reviewer: Default::default(),
+                restart_seq: None,
+                reply: resume_tx,
+            }).await?;
+            assert!(resume_rx.await?.is_err());
+
+            // Answer via AnswerQuestion sends text-only prompt, resolves question, and suppresses late tool_call_update.
+            let mut answers = BTreeMap::new();
+            answers.insert("q1".to_string(), vec!["Option 1".to_string()]);
+            let (ans_tx, ans_rx) = tokio::sync::oneshot::channel();
+            cmd_tx.send(RuntimeCommand::AnswerQuestion {
+                request_id: "call_ask_1".into(),
+                answers,
+                reply: ans_tx,
+            }).await?;
+            ans_rx.await??;
+
+            let mut second_turn = Vec::new();
+            let mut completed_second = false;
+            while let Some(event) = events.recv().await {
+                let done = event.kind == SessionEventKind::Status
+                    && event.status.as_deref() == Some("waiting_input")
+                    && completed_second;
+                if event.kind == SessionEventKind::TurnCompleted {
+                    completed_second = true;
+                }
+                second_turn.push(event);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(
+                second_turn.iter().filter(|e| e.kind == SessionEventKind::QuestionResolved).count(),
+                1
+            );
+            assert!(!second_turn.iter().any(|e| matches!(e.kind, SessionEventKind::ToolStarted | SessionEventKind::ToolCompleted)));
+            assert!(second_turn.iter().any(|e| e.kind == SessionEventKind::AssistantMessage && e.text.as_deref() == Some("Applied Option 1.")));
+
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        let _ = std::fs::remove_file(&attachment_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn antigravity_pending_question_media_error_keeps_session_waiting_input() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "Antigravity media error fixture",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Media attachments can\x27t answer the agent\x27s pending question; reply in text"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let ctx = composer_context(std::env::temp_dir());
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            cmd_tx.send(RuntimeCommand::Send {
+                text: "reply".into(),
+                attachments: vec![],
+                codex_options: None,
+                queue_id: None,
+                approval_reviewer: Default::default(),
+                event_data: None,
+            }).await?;
+            let mut saw_localized_error = false;
+            let mut saw_waiting_tc = false;
+            while let Some(event) = events.recv().await {
+                if event.kind == SessionEventKind::Error {
+                    assert!(event.text.as_deref().unwrap_or("").contains("不支持附带图片或文件"));
+                    saw_localized_error = true;
+                }
+                if event.kind == SessionEventKind::TurnCompleted {
+                    assert_eq!(event.status.as_deref(), Some("end_turn"));
+                    assert_eq!(event.data.as_ref().unwrap()["waitingQuestion"], json!(true));
+                    assert_eq!(event.data.as_ref().unwrap()["mediaRejected"], json!(true));
+                    saw_waiting_tc = true;
+                }
+                if saw_waiting_tc && event.kind == SessionEventKind::Status && event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            assert!(saw_localized_error);
+            assert!(saw_waiting_tc);
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
         Ok(())
     }
 }

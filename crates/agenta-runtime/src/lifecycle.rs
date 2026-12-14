@@ -300,7 +300,13 @@ impl RuntimeEvents {
     /// watchdog has stopped waiting, leave the process available.
     pub(crate) fn hibernate(&self, reply: oneshot::Sender<()>) -> bool {
         let mut a = self.activity.lock().unwrap();
-        if a.retired || a.queued_send || a.approval || !a.accepts_input || a.applied != a.emitted {
+        if a.retired
+            || a.queued_send
+            || a.approval
+            || a.questions != 0
+            || !a.accepts_input
+            || a.applied != a.emitted
+        {
             return false;
         }
         if reply.send(()).is_err() {

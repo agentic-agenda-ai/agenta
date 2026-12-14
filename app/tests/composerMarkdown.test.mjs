@@ -129,3 +129,23 @@ test("serializeDocWithOffsets maps ProseMirror cursor offsets accurately across 
   assert.equal(mdToPm(5), 6);
   assert.equal(mdToPm(10), 12);
 });
+
+test("opt-in heading parsing round-trips ATX headings and inline formatting without altering prompt defaults", () => {
+  const sample = [
+    "# 共享资源",
+    "## SG 集群与 `byte_mlsys_common`",
+    "- `https://example.org/byte_ecom_ai_platform/mixinfer_models`",
+    "",
+    "### **注意**事项",
+    "> 引用说明",
+  ].join("\n");
+
+  // Default prompt mode keeps `#` lines as ordinary paragraphs.
+  const promptDoc = markdownToDoc("# 共享资源");
+  assert.equal(promptDoc.content[0].type, "paragraph");
+
+  const memoryDoc = markdownToDoc(sample, true, true, true);
+  assert.equal(memoryDoc.content[0].type, "heading");
+  assert.equal(memoryDoc.content[1].type, "heading");
+  assert.equal(docToMarkdown(memoryDoc), sample);
+});

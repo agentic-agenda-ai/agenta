@@ -942,9 +942,15 @@ async function run() {
     assert.equal(editAttempts[1].params.groupId, "ops");
     assert.equal(editAttempts[1].params.clearAssignee, true);
 
-    // TASK-014: a Unicode-scalar overflow preserves the note; exactly 2,000 is accepted whole.
+    // TASK-014: Option 1 compact Todo memory view collapses composer/empty scopes until opened,
+    // supports WYSIWYG + Markdown source modes, Unicode-scalar bounds, scope migration, and settings left-tree/right-editor.
     await tab("记忆");
-    const memory = ".memory-composer textarea";
+    assert.equal(await page(() => Boolean(document.querySelector(".memory-composer"))), false);
+    await shows(".memory-empty-panel", "还没有记忆");
+    await click(".memory-section-header button", "记一条");
+    await until(() => document.querySelector('.memory-composer .memory-mode-tab[aria-selected="true"]')?.textContent === "富文本");
+    await click(".memory-composer .memory-mode-tab", "源码");
+    const memory = ".memory-composer .memory-source-textarea";
     const maxMemory = "📌".repeat(2000);
     await setField(memory, maxMemory + "!");
     await disabled(".memory-composer button", "记下");
@@ -953,13 +959,17 @@ async function run() {
     await setField(memory, maxMemory);
     await click(".memory-composer button", "记下");
     await shows(".memory-row", maxMemory);
+    await until(() => !document.querySelector(".memory-composer"));
     assert.deepEqual(await page(() => window.todoDetailFixture.calls.filter(({ method }) =>
       method === "memory.add").map(({ params }) => params.content)), [maxMemory]);
 
-    // Global memory creation, Markdown rendering (clickable inline-code URL), editing/scope migration, and inheritance banner
-    await click(".memory-composer .memory-scope-tabs button", "全局公共");
+    // Open composer from the compact empty-scope chip pre-targeted at 全局公共, verify WYSIWYG live preview + clickable inline-code URL
+    await click(".memory-empty-scope-chip", "全局公共");
+    await click(".memory-composer .memory-mode-tab", "源码");
     const globalMarkdown = "# 共享资源\n- `https://huggingface.co/audnai/penclaw-Ergo-unrestricted`";
     await setField(memory, globalMarkdown);
+    await click(".memory-composer .memory-mode-tab", "富文本");
+    await shows(".memory-composer .ProseMirror h1", "共享资源");
     await click(".memory-composer button", "记下");
     await shows(".memory-row .memory-markdown h1", "共享资源");
     await until(() => {
@@ -969,7 +979,11 @@ async function run() {
     });
 
     await click(".memory-card:has(h1) button", "编辑");
-    await setField(".memory-edit-textarea", "## SG 集群\n- `https://example.org/sg`");
+    await shows(".memory-card .ProseMirror h1", "共享资源");
+    await click(".memory-card .memory-mode-tab", "源码");
+    await setField(".memory-card .memory-source-textarea", "## SG 集群\n- `https://example.org/sg`");
+    await click(".memory-card .memory-mode-tab", "富文本");
+    await shows(".memory-card .ProseMirror h2", "SG 集群");
     await setField(".memory-edit-scope select", "agent:executor");
     await click(".memory-edit-buttons button", "保存");
     await shows(".memory-row .memory-markdown h2", "SG 集群");
@@ -990,7 +1004,10 @@ async function run() {
     await click(".side-settings");
     await click(".settings-nav-item", "记忆");
     await shows("h1", "记忆");
+    await until(() => Boolean(document.querySelector(".memory-workspace-split .memory-tree-pane")));
     await shows(".memories-target-bar", "当前已对");
+    await click(".memory-tree-pane .memory-tree-item", "Actual executor");
+    await shows(".memory-editor-pane .ProseMirror h2", "SG 集群");
     await click(".settings-back", "返回");
 
     await click(".side-item", "已归档 Todo");

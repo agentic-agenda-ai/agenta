@@ -1195,3 +1195,58 @@ test("scheduledFollowup user_message events render as compact notices instead of
   assert.equal(notices[0].detail, "Check bytebuild status and verify image digest.");
   assert.equal(notices[0].scheduledFollowup, true);
 });
+
+test("substantive assistant explanation before ask_question or question_requested stays outside turnWork and finishedWork", () => {
+  const project = (events, status = "waiting_input") =>
+    groupTurnWork(compactInlineActivity(buildTimeline(events, "inline", status), events, status));
+
+  // 1. Historical Antigravity Run ask_question sequence (tool_started without tool_completed).
+  const historicalNative = [
+    event(1, "user_message", { text: "Give me two memory UI options", createdAt: "2026-12-14T10:00:00Z" }),
+    event(2, "turn_started", { createdAt: "2026-12-14T10:00:00Z", data: { turn: { id: "t1" } } }),
+    event(3, "tool_started", { tool: "read", title: "MemoriesView.tsx", data: { itemId: "r1" }, createdAt: "2026-12-14T10:00:01Z" }),
+    event(4, "tool_completed", { tool: "read", title: "MemoriesView.tsx", data: { itemId: "r1" }, createdAt: "2026-12-14T10:00:02Z" }),
+    event(5, "assistant_delta", { text: "方案 1 与方案 2 对比如下：", data: { messageId: null }, createdAt: "2026-12-14T10:00:03Z" }),
+    event(6, "tool_started", {
+      tool: "tool",
+      title: "Run ask_question",
+      data: { itemId: "call_1", rawInput: { questions: [{ question: "选哪个方案？", options: ["方案 1", "方案 2"] }] } },
+      createdAt: "2026-12-14T10:00:04Z",
+    }),
+    event(7, "assistant_delta", { text: "- [1] 方案 1\n- [2] 方案 2", data: { messageId: null }, createdAt: "2026-12-14T10:00:05Z" }),
+    event(8, "assistant_message", { text: "方案 1 与方案 2 对比如下：\n- [1] 方案 1\n- [2] 方案 2", createdAt: "2026-12-14T10:00:06Z" }),
+    event(9, "turn_completed", { status: "end_turn", createdAt: "2026-12-14T10:00:07Z", data: { turn: { id: "t1" } } }),
+  ];
+  const historicalRows = project(historicalNative, "waiting_input");
+  assert.deepEqual(historicalRows.map((row) => row.kind), ["user", "finishedWork", "assistant", "actions", "assistant"]);
+  assert.equal(historicalRows[2].text, "方案 1 与方案 2 对比如下：");
+  assert.equal(historicalRows[3].entries[0].status, "completed");
+
+  // 2. agenta/ask_user tool call in an active turn.
+  const mcpAsk = [
+    event(1, "user_message", { text: "Continue" }),
+    event(2, "turn_started", { data: { turn: { id: "t2" } } }),
+    event(3, "tool_completed", { tool: "read", title: "config.ts", data: { itemId: "r2" } }),
+    event(4, "assistant_delta", { text: "确认了两个配置差异，需要你拍板。", data: { messageId: "m1" } }),
+    event(5, "tool_started", { tool: "agenta/ask_user", title: "向用户提问", data: { itemId: "ask1" } }),
+    event(6, "tool_completed", { tool: "agenta/ask_user", title: "向用户提问", status: "completed", data: { itemId: "ask1" } }),
+  ];
+  const mcpRows = project(mcpAsk, "running");
+  assert.deepEqual(mcpRows.map((row) => [row.kind, row.seq]), [["user", 1], ["actions", 3], ["assistant", 4], ["actions", 5]]);
+
+  // 3. New Antigravity question_requested path (tool row suppressed).
+  const normalizedNative = [
+    event(1, "user_message", { text: "Give me options", createdAt: "2026-12-14T10:00:00Z" }),
+    event(2, "turn_started", { createdAt: "2026-12-14T10:00:00Z", data: { turn: { id: "t3" } } }),
+    event(3, "tool_started", { tool: "read", title: "MemoriesView.tsx", data: { itemId: "r3" }, createdAt: "2026-12-14T10:00:01Z" }),
+    event(4, "tool_completed", { tool: "read", title: "MemoriesView.tsx", data: { itemId: "r3" }, createdAt: "2026-12-14T10:00:02Z" }),
+    event(5, "assistant_message", { text: "这里是完整方案对比。", createdAt: "2026-12-14T10:00:03Z" }),
+    event(6, "question_requested", { data: { requestId: "q1", delivery: "prompt", blocking: true }, createdAt: "2026-12-14T10:00:04Z" }),
+    event(7, "assistant_delta", { text: "请选择方案", data: { messageId: null }, createdAt: "2026-12-14T10:00:05Z" }),
+    event(8, "assistant_message", { text: "请选择方案", createdAt: "2026-12-14T10:00:06Z" }),
+    event(9, "turn_completed", { status: "end_turn", createdAt: "2026-12-14T10:00:07Z", data: { turn: { id: "t3" }, waitingQuestion: true } }),
+  ];
+  const normalizedRows = project(normalizedNative, "waiting_input");
+  assert.deepEqual(normalizedRows.map((row) => row.kind), ["user", "finishedWork", "assistant", "assistant"]);
+  assert.equal(normalizedRows[2].text, "这里是完整方案对比。");
+});

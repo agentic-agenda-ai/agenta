@@ -695,7 +695,11 @@ pub(crate) async fn after_event(
         } else {
             pause_with_error(state, &session.id, &mut queue, error).await?;
         }
-    } else if !queue.paused && queue.sending_id.is_none() && !busy(session) {
+    } else if !queue.paused
+        && queue.sending_id.is_none()
+        && !busy(session)
+        && !state.runtime_manager.awaits_user_input(&session.id).await
+    {
         deliver(state, session, &mut queue, 0, false).await?;
     }
     Ok(())
