@@ -155,6 +155,19 @@ fn is_unrecoverable_resume_error(error: &anyhow::Error) -> bool {
     .any(|pattern| lower.contains(pattern))
 }
 
+// Antigravity can report executor startup failure as a normal, streamed end_turn.
+fn antigravity_missing_model(text: &str) -> bool {
+    let Some(warning) = text.trim().strip_prefix('⚠') else {
+        return false;
+    };
+    warning
+        .trim_start_matches('\u{fe0f}')
+        .trim_start()
+        .strip_prefix("failed to construct executor: unknown model key ")
+        .and_then(|tail| tail.strip_suffix(": model not found"))
+        .is_some_and(|key| !key.is_empty() && !key.contains(char::is_whitespace))
+}
+
 fn is_transient_prompt_error(message: &str) -> (bool, bool) {
     let lower = message.to_ascii_lowercase();
     if [
@@ -2122,11 +2135,29 @@ impl AcpClient {
                     }
                 } else {
                     self.accept_queued_prompt(tx, &ctx.session_id);
-                    self.flush_assistant(tx, &ctx.session_id);
-                    message
+                    let stop = message
                         .pointer("/result/stopReason")
                         .and_then(Value::as_str)
-                        .unwrap_or("unknown")
+                        .unwrap_or("unknown");
+                    if ctx.agent.runtime == RuntimeKind::Antigravity
+                        && matches!(stop, "end_turn" | "completed")
+                        && antigravity_missing_model(&self.assistant_text)
+                    {
+                        self.assistant_text.clear();
+                        let event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error)
+                            .text("Antigravity 无法加载当前模型。请在输入框的模型菜单中切换模型后重试。")
+                            .data(json!({
+                                "turnId": self.active_prompt.as_ref().map(|p| &p.turn_id),
+                                "reason": "model_unavailable",
+                                "willRetry": false,
+                                "modelConnectionLost": false,
+                            }));
+                        emit(tx, event);
+                        "failed"
+                    } else {
+                        self.flush_assistant(tx, &ctx.session_id);
+                        stop
+                    }
                 };
                 let status = self.finish_prompt(tx, &ctx.session_id, stop, next_steer.is_some());
                 if let Some(steer) = next_steer {
@@ -5818,6 +5849,14 @@ done
         assert_failed_resumed_prompt("Authentication required", Some(AUTHENTICATION_REQUIRED)).await
     }
 
+    #[tokio::test]
+    async fn antigravity_model_warning_overrides_successful_end_turn() -> Result<()> {
+        let warning = "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M537: model not found";
+        assert!(!antigravity_missing_model(&format!("引用：{warning}")));
+        assert!(!antigravity_missing_model(&format!("{warning}\n解释")));
+        assert_failed_resumed_prompt(warning, Some("model_unavailable")).await
+    }
+
     async fn assert_failed_resumed_prompt(message: &str, reason: Option<&str>) -> Result<()> {
         let mut launch = AcpLaunch::shell(
             "ACP resume fixture",
@@ -5835,7 +5874,22 @@ while IFS= read -r request; do
             ;;
         *'"method":"session/prompt"'*'"sessionId":"original"'*)
             case "$request" in *'从断点继续'*) ;; *) exit 8 ;; esac
-            printf '{"id":%s,"error":{"code":-32000,"message":"%s"}}\n' "$id" "$AGENTA_PROMPT_ERROR_FIXTURE"
+            case "$AGENTA_PROMPT_ERROR_FIXTURE" in
+                ⚠*)
+                    printf \
+                        '{"method":"session/update","params":{"sessionId":"original","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\\n%s\\n"}}}}\n' \
+                        "$AGENTA_PROMPT_ERROR_FIXTURE"
+                    printf \
+                        '{"id":%s,"result":{"stopReason":"end_turn"}}\n' \
+                        "$id"
+                    ;;
+                *)
+                    printf \
+                        '{"id":%s,"error":{"code":-32000,"message":"%s"}}\n' \
+                        "$id" \
+                        "$AGENTA_PROMPT_ERROR_FIXTURE"
+                    ;;
+            esac
             ;;
         *'"method":"session/close"'*) exit 0 ;;
         *) exit 9 ;;
@@ -5865,6 +5919,7 @@ done
             }).await?;
             acknowledgement.await??;
             let mut saw_notice = false;
+            let mut saw_error = false;
             while let Some(delivery) = events.recv().await {
                 let event = delivery.event;
                 assert_ne!(event.kind, SessionEventKind::UserMessage);
@@ -5872,7 +5927,12 @@ done
                 saw_notice |= event.kind == SessionEventKind::Notice
                     && event.data == Some(json!({"autoResume": true, "reason": "manualResume"}));
                 if event.kind == SessionEventKind::Error {
-                    assert_eq!(event.text.as_deref(), Some(message));
+                    saw_error = true;
+                    if reason == Some("model_unavailable") {
+                        assert!(event.text.as_deref().unwrap().contains("切换模型"));
+                    } else {
+                        assert_eq!(event.text.as_deref(), Some(message));
+                    }
                     let data = event.data.unwrap();
                     assert_eq!(data["willRetry"], false);
                     assert_eq!(data["reason"].as_str(), reason);
@@ -5881,7 +5941,7 @@ done
                     break;
                 }
             }
-            assert!(saw_notice);
+            assert!(saw_notice && saw_error);
             cmd_tx.send(RuntimeCommand::Stop).await?;
             task.await??;
             Ok::<_, anyhow::Error>(())
