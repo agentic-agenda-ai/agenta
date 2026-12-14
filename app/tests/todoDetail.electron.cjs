@@ -1240,7 +1240,7 @@ async function run() {
     await click(".side-item", "需要我");
     await shows(".list-pane [data-todo-id='question']", "Question for owner");
     await shows("[data-todo-id='question'] .need-line", "待回答");
-    await shows("[data-todo-id='question'] .need-line", "Should this be shipped?");
+    await until(() => (document.querySelector("[data-todo-id='question'] .need-line")?.getAttribute("title") ?? "").includes("Should this be shipped?"));
     await click(".todo-row", "Question for owner");
     await shows("#todo-action-waiting-question[open]", "回答并继续");
     assert.equal(await page(() => !!document.querySelector(".todo-heading-actions .primary-button")), false);
@@ -2088,7 +2088,8 @@ async function run() {
         } });
       }
     });
-    await shows('[data-todo-id="updates"] .todo-item-next', "Check larkReply");
+    await shows('[data-todo-id="updates"] .todo-item-next', "待审批");
+    await until(() => (document.querySelector('[data-todo-id="updates"] .todo-item-next')?.getAttribute("title") ?? "").includes("Check larkReply"));
     await shows(".conversation-reader-tab[data-active]", "Thread unread");
     // A live request must not take over the current tab. Selecting its row again is explicit.
     await click(".todo-row", "Check unread");

@@ -1091,23 +1091,41 @@ async function run() {
       await click(layout(label));
       const item = (id, child) => page((id, child) =>
         document.querySelector(`button[data-todo-id="${id}"] ${child}`)?.innerText, id, child);
-      assert.equal(await item("wait", ".todo-item-next"), "等待前置 Todo 完成：发布 ＳＤＫ");
-      assert.equal(await item("block", ".todo-item-next"), "Missing signing key");
-      assert.equal(await item("long", ".todo-item-next"), "等待回答");
+      const itemTitle = (id, child) => page((id, child) =>
+        document.querySelector(`button[data-todo-id="${id}"] ${child}`)?.getAttribute("title") ?? "", id, child);
+      assert.equal(await item("wait", ".todo-item-next"), "前置 Todo");
+      assert.match(await itemTitle("wait", ".todo-item-next"), /等待前置 Todo 完成：发布 ＳＤＫ/);
+      assert.equal(await item("block", ".todo-item-next"), "待处理");
+      assert.match(await itemTitle("block", ".todo-item-next"), /Missing signing key/);
+      assert.equal(await item("long", ".todo-item-next"), "待处理");
+      assert.match(await itemTitle("long", ".todo-item-next"), /等待回答/);
       assert.equal(await page(() => [...document.querySelectorAll(".todo-row.todo-item")].every((row) => {
         const title = row.querySelector(".todo-title");
         const style = getComputedStyle(title);
         const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4;
+        const subline = row.querySelector(".todo-item-subline");
+        const subStyle = subline ? getComputedStyle(subline) : null;
+        const subLineHeight = subStyle ? (parseFloat(subStyle.lineHeight) || parseFloat(subStyle.fontSize) * 1.4) : 0;
         return row.scrollWidth <= row.clientWidth + 1 &&
           style.whiteSpace === "nowrap" &&
           style.textOverflow === "ellipsis" &&
-          title.getBoundingClientRect().height <= lineHeight + 2;
+          title.getBoundingClientRect().height <= lineHeight + 2 &&
+          (!subline || !subline.checkVisibility() || subline.getBoundingClientRect().height <= subLineHeight + 6);
       })), true, label);
       if (label === "四象限") assert.equal(await item("block", ".todo-item-stage"), "阻塞");
     }
     await click('.side-item:has([data-icon="attention"])');
     assert.deepEqual(await ids(), ["long", "block", "paused"], "Needs Me includes the pending question and excludes ordinary prerequisite waits");
-    assert.match(await textOf(`${row("paused")} .need-line`), /待回答.*确认跟进范围/);
+    assert.equal(await textOf(`${row("paused")} .todo-item-heading .need-line`), "待回答");
+    assert.match(await page((selector) => document.querySelector(selector)?.getAttribute("title") ?? "", `${row("paused")} .need-line`), /确认跟进范围/);
+    assert.equal(await page(() => [...document.querySelectorAll(".list-pane .todo-row.todo-item")].every((row) => {
+      const subline = row.querySelector(".todo-item-subline");
+      const subStyle = subline ? getComputedStyle(subline) : null;
+      const subLineHeight = subStyle ? (parseFloat(subStyle.lineHeight) || parseFloat(subStyle.fontSize) * 1.4) : 0;
+      return !row.querySelector(".todo-item-subline .todo-item-next") &&
+        !row.querySelector(".todo-meta .todo-new-result") &&
+        (!subline || !subline.checkVisibility() || subline.getBoundingClientRect().height <= subLineHeight + 6);
+    })), true, "Needs Me rows stay strictly 2 lines with concise status on Line 1 right");
     assert.equal(await page(() => window.agendaFixture.calls.some((method) => /^(todo|session)\.(update|create|send)/.test(method))), false);
 
     // Wide layout: draggable vertical column splitters persist widths, support keyboard/double-click reset, and keep titles single-line

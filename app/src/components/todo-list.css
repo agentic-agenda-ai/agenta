@@ -160,7 +160,7 @@
 
 .todo-item-subline {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 2px 8px;
   width: 100%;
@@ -227,23 +227,31 @@
 .todo-item .todo-item-next[data-step="running"] { color: var(--text-accent); font-weight: 560; }
 .todo-item .todo-item-next[data-step="unread"] { color: var(--text-accent); font-weight: 560; }
 .todo-item-next[data-step="review"] { color: var(--text-accent); font-weight: 550; }
+.todo-item-next[data-step="review"]::before {
+  background: var(--accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 20%, transparent);
+}
 .todo-item-next[data-step="prerequisite"] { color: var(--text-warning); font-weight: 520; }
 .todo-item-next[data-step="followup"] { color: var(--text-accent); font-weight: 530; }
 .todo-item-next[data-due="true"] { color: var(--text-warning); font-weight: 550; }
 .todo-item .todo-meta {
   flex: 1 1 auto;
+  flex-wrap: nowrap;
+  align-items: center;
   max-width: 100%;
   min-width: 0;
-  gap: 2px 7px;
+  overflow: hidden;
+  gap: 0 7px;
   font-size: 0.78rem;
   line-height: 1.35;
   color: var(--muted);
-  overflow-wrap: anywhere;
 }
 .todo-item .todo-meta:empty { display: none; }
-.todo-item-owner, .todo-item-group { display: inline-block; max-width: 100%; color: var(--muted); }
-.todo-item .todo-meta > :is(.source-chip, .chip) { max-width: min(100%, 124px); }
-.todo-item .todo-meta > .source-chip { background: none; padding-inline: 2px 0; }
+.todo-item .todo-meta > :is(span, time) { white-space: nowrap; }
+.todo-item-owner, .todo-item-group { flex: 0 1 auto; min-width: 0; display: inline-block; max-width: 100%; color: var(--muted); }
+.todo-item-team { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.todo-item .todo-meta > :is(.source-chip, .chip) { flex: 0 1 auto; max-width: min(100%, 124px); }
+.todo-item .todo-meta > .source-chip { flex: none; background: none; padding-inline: 2px 0; }
 .todo-item .todo-meta .todo-new-result {
   min-height: 16px;
   padding: 0 5px;
@@ -252,7 +260,7 @@
   font-weight: 520;
   line-height: 16px;
 }
-.todo-item-due { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.todo-item-due { flex: none; margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .todo-item .todo-progress-line { max-width: 100%; }
 
 .agenda-stage-cards { grid-template-columns: minmax(0, 1fr); }

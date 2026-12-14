@@ -12,7 +12,7 @@ import {
 } from "../lib/format";
 import { summarizeTodoTitle, todoStages } from "../lib/todos";
 import { isTurnOutcome, todoAttention, todoStepLabel, turnOutcomeLabel, type TodoNextStep, type TodoUnreadResult } from "../lib/todoLifecycle";
-import { echoesTodoTitle, todoRowContext } from "../lib/todoPresentation";
+import { todoRowContext } from "../lib/todoPresentation";
 import { syncElementAnimations } from "../lib/visibleAnimation";
 import type { TodayBucket, TodayEntry } from "../lib/todoAgenda";
 import { EmptyState } from "./ui";
@@ -145,49 +145,38 @@ export function TodoRow({
     : entry?.bucket === "followup" ? "下次跟进" : "截止";
   const decision = todoAttention(step);
   const closed = todo.status === "done" || todo.status === "archived";
-  const grouped = needsMe && (decision === "approval" || decision === "review");
   const showStage = entry || layout === "quadrant";
   const priority = todo.priority === "high" || todo.priority === "urgent";
   const matchingFollowup = step?.kind === "followup" && entry?.bucket === "followup" && Date.parse(step.at) === entry.at;
   const stepLabel = step?.kind === "followup"
     ? matchingFollowup ? t("等待定时跟进") : followupLabel(step.at)
     : info?.label;
-  const showHint = decision || step?.kind === "prerequisite";
-  const rawHint = showHint && info?.hint?.trim();
-  const hint = rawHint && !echoesTodoTitle(rawHint, todo.title) ? rawHint : undefined;
-  // The group heading already names the step; with an echoed hint the line would say nothing new.
-  const quietStep = grouped && Boolean(rawHint) && !hint;
-  const showLabel = !hint || !(grouped || step?.kind === "prerequisite" ||
-    (step?.kind === "attention" && !step.actionId));
   const stepClass = decision ? "need-line" : step?.kind === "running" ? "todo-running-line"
     : step?.kind === "followup" ? "todo-followup-line" : step?.kind === "unread" ? "todo-unread-line" : "todo-next-line";
   const due = todo.dueAt && dateTime(todo.dueAt);
   const overdue = !closed && todo.dueAt && Date.parse(todo.dueAt) < Date.now();
 
-  const statusNode = isTurnOutcome(step?.kind) ? (
-    <TodoTurnResult outcome={step.kind} />
-  ) : step && info && !quietStep ? (
-    <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
-      title={[info.label, info.hint].filter(Boolean).join(" · ")}>
-      {needsMe || (!decision && step.kind !== "unread") ? <TodoStepIcon step={step} /> : null}
-      <span className="todo-item-status-text">
-        {showLabel ? <span className="todo-item-label">{info.due && !matchingFollowup ? t("已到期") + " · " : ""}{stepLabel}</span> : null}
-        {hint ? <span className="todo-item-hint">{showLabel ? " · " : ""}{hint}</span> : null}
-      </span>
-      {needsMe && requestedAt ? <time dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time> : null}
-    </span>
-  ) : null;
-  const statusOnHeading = Boolean(statusNode && !needsMe);
   const resultLabel = result === "completion" ? "新完成" : result === "delegation" ? "委派有新结果" : "有新结果";
-  const resultStatusNode = !needsMe && !statusNode && result ? (
+  const preferResult = Boolean(result && (!step || step.kind === "completed" || step.kind === "continue"));
+  const resultStatusNode = preferResult ? (
     <span className="todo-item-next todo-unread-line" data-step="unread">
       <span className="todo-item-status-text">
         <span className="todo-item-label">{t(resultLabel)}</span>
       </span>
     </span>
   ) : null;
-  const headingStatus = !needsMe ? (statusNode ?? resultStatusNode) : null;
-  const showMetaResult = Boolean(result && !resultStatusNode && (result !== "reply" || step?.kind !== "unread"));
+  const statusNode = isTurnOutcome(step?.kind) ? (
+    <TodoTurnResult outcome={step.kind} />
+  ) : step && info ? (
+    <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
+      title={[info.label, info.hint].filter(Boolean).join(" · ")}>
+      {!decision && step.kind !== "unread" ? <TodoStepIcon step={step} /> : null}
+      <span className="todo-item-status-text">
+        <span className="todo-item-label">{info.due && !matchingFollowup ? t("已到期") + " · " : ""}{stepLabel}</span>
+      </span>
+    </span>
+  ) : null;
+  const headingStatus = resultStatusNode ?? statusNode;
   const priorityBadge = priority ? (
     <span className="todo-item-priority" data-priority={todo.priority}>
       <Flag size={11} aria-hidden="true" />{t(priorityLabel[todo.priority])}
@@ -211,7 +200,6 @@ export function TodoRow({
         {headingStatus}
       </span>
       <span className="todo-item-subline">
-        {!statusOnHeading ? statusNode : null}
         <span className="todo-meta">
           {/* Self-entered Todos are the default; only external provenance earns a chip. */}
           {todo.source && todo.source.kind !== "manual" && todo.source.kind !== "capture" ? (
@@ -228,12 +216,11 @@ export function TodoRow({
             </span>
           ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
           {priorityBadge}
-          {showMetaResult && result ? <TodoNewResult kind={result} /> : null}
+          {teamProgress ? <span className="todo-item-team">{teamProgress}</span> : null}
           <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
-          {quietStep && requestedAt ? (
+          {needsMe && requestedAt ? (
             <time className="todo-item-due" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
-          ) : null}
-          {upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
+          ) : upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
             : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
             : time && entry?.bucket !== "overdue" ? (
               <span>{entry?.bucket === "followup" && entry.at <= Date.now() ? t("已到期") + " " : ""}{clockTime(time)}</span>
@@ -244,18 +231,15 @@ export function TodoRow({
                 {overdue && entry?.bucket !== "overdue" ? t("已逾期") + " " : ""}{dueLabel(todo.dueAt)}
               </time>
             ) : null}
-          {upcoming && entry && !closed && todo.dueAt && Date.parse(todo.dueAt) > entry.at
+          {!needsMe && upcoming && entry && !closed && todo.dueAt && Date.parse(todo.dueAt) > entry.at
             ? <span>{t("截止")} {due}</span> : null}
-          {!closed && todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
+          {!needsMe && !closed && todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
             ? <time dateTime={todo.plannedStartAt} className={entry?.missedStart ? "chip orange" : undefined} title={dateTime(todo.plannedStartAt)}>
                 {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
               </time>
             : null}
         </span>
       </span>
-      {teamProgress ? (
-        <span className="todo-next-line todo-progress-line">{teamProgress}</span>
-      ) : null}
     </button>
   );
 }
