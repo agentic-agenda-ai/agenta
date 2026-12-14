@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Clock3Icon } from "lucide-react";
+import { BellIcon, Clock3Icon } from "lucide-react";
 import { clockTime, dateTime, dueLabel, relativeTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { syncElementAnimations } from "../lib/visibleAnimation";
@@ -37,6 +37,33 @@ export function formatFollowupEta(iso: string, nowMs: number): string {
     targetDate.getMonth() === nowDate.getMonth() &&
     targetDate.getDate() === nowDate.getDate();
   return sameDay ? clockTime(iso) : dueLabel(iso);
+}
+
+function TriggerIndicator({ kind, hasResults }: {
+  kind: WorkActivityKind;
+  hasResults: boolean;
+}) {
+  if (kind === "running") {
+    return (
+      <span className="work-activity-icon-wrap" aria-hidden="true">
+        <span ref={syncElementAnimations} className="running-spinner work-activity-spinner" />
+        {hasResults ? <span className="work-activity-pip" /> : null}
+      </span>
+    );
+  }
+  if (kind === "results") {
+    return (
+      <span className="work-activity-icon-wrap" aria-hidden="true">
+        <BellIcon size={14} strokeWidth={1.85} />
+        <span className="work-activity-pip" />
+      </span>
+    );
+  }
+  return (
+    <span className="work-activity-icon-wrap" aria-hidden="true">
+      <Clock3Icon size={14} strokeWidth={1.85} />
+    </span>
+  );
 }
 
 function ActivityIndicator({ kind, className, sync = false }: {
@@ -104,7 +131,7 @@ export function WorkActivity({ entries, onSelect }: {
       <Menu modal={false}>
         <MenuTrigger
           type="button"
-          className="ghost-button work-activity-trigger"
+          className="work-activity-trigger"
           data-activity-trigger=""
           data-activity-primary={primaryKind}
           data-activity-running={runningCount}
@@ -114,11 +141,8 @@ export function WorkActivity({ entries, onSelect }: {
           aria-label={ariaLabel}
           title={tooltip}
         >
-          <ActivityIndicator kind={primaryKind} sync={primaryKind === "running"} />
+          <TriggerIndicator kind={primaryKind} hasResults={resultsCount > 0} />
           <span className="work-activity-count">{countLabel}</span>
-          {runningCount > 0 && resultsCount > 0 ? (
-            <span className="work-activity-badge-dot" aria-hidden="true" />
-          ) : null}
         </MenuTrigger>
         <MenuPopup
           className="work-activity-popup"

@@ -1,6 +1,6 @@
 import { t } from "../lib/i18n";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronLeft } from "lucide-react";
+import { ChevronLeft, Plus } from "lucide-react";
 import {
   BOARD_DETAIL_DEFAULT_WIDTH,
   BOARD_DETAIL_MAX_WIDTH,
@@ -1422,6 +1422,7 @@ export function MainWindow() {
   const quickCapture = view !== "settings" ? (
     <button className="titlebar-capture main-capture" type="button" aria-keyshortcuts={shortcutAria(captureBinding)}
       onClick={(event) => openCapture(event.currentTarget)}>
+      <Plus size={14} strokeWidth={1.85} aria-hidden="true" />
       {t(view === "spaces" ? "个人快速录入" : "快速录入")}
       {captureBinding ? <kbd aria-hidden="true">{shortcutLabel(captureBinding)}</kbd> : null}
     </button>

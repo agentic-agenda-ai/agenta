@@ -113,6 +113,11 @@ function installFixture() {
             todos.push(item);
             emit({ type: "todoUpserted", todo: item });
           };
+          window.agendaFixture.addSession = (id, todoId, title, status = "waiting_input") => {
+            const entry = { ...session(id, todoId, title, new Date().toISOString()), status };
+            sessions.push(entry);
+            emit({ type: "sessionUpserted", session: entry });
+          };
           window.agendaFixture.removeTag = () => {
             const beta = todos.find((item) => item.id === "beta");
             beta.tags = [];
@@ -969,6 +974,37 @@ async function run() {
     assert.deepEqual(await readCalls(), [completionRead], "Overview acknowledges the exact completion");
     await expectResults(2, "The Todo stays unread after viewing its completion");
 
+    assert.deepEqual(await page(() => {
+      const betaRow = document.querySelector('.list-pane button[data-todo-id="beta"]');
+      const headingUnread = betaRow?.querySelector(".todo-item-heading > .todo-unread-line");
+      const metaBlueChip = betaRow?.querySelector(".todo-meta .chip.blue");
+      const sessionsTab = [...document.querySelectorAll(".todo-detail-nav button.tab")]
+        .find((button) => button.textContent.trim() === "对话");
+      const iconRect = sessionsTab?.querySelector("svg")?.getBoundingClientRect();
+      const dotRect = sessionsTab?.querySelector(".todo-tab-unread-dot")?.getBoundingClientRect();
+      const oldDot = sessionsTab?.querySelector(".conversation-tab-unread-dot");
+      const trigger = document.querySelector("button[data-activity-trigger]");
+      return {
+        hasHeadingUnread: Boolean(headingUnread?.textContent.trim()),
+        hasMetaBlueChip: Boolean(metaBlueChip),
+        dotAfterIcon: Boolean(iconRect && dotRect && dotRect.left >= iconRect.right),
+        hasOldDot: Boolean(oldDot),
+        triggerPrimary: trigger?.dataset.activityPrimary,
+        hasTriggerSvg: Boolean(trigger?.querySelector("svg")),
+        hasTriggerPip: Boolean(trigger?.querySelector(".work-activity-pip")),
+        triggerBg: trigger ? getComputedStyle(trigger).backgroundColor : null,
+      };
+    }), {
+      hasHeadingUnread: true,
+      hasMetaBlueChip: false,
+      dotAfterIcon: true,
+      hasOldDot: false,
+      triggerPrimary: "results",
+      hasTriggerSvg: true,
+      hasTriggerPip: true,
+      triggerBg: "rgba(0, 0, 0, 0)",
+    }, "Done Todo unread result stays on right rail, sessions tab dot follows label, and results trigger is transparent with bell + pip");
+
     await clickText(detailTab, "对话");
     const linkedRead = { method: "session.markRead", params: { sessionId: "beta-unread" } };
     assert.deepEqual(await readCalls(), [completionRead, linkedRead], "The Todo conversation acknowledges its own session");
@@ -1142,6 +1178,34 @@ async function run() {
     assert.equal(Math.round(await page(() => document.querySelector(".sidebar").getBoundingClientRect().width)), Math.round(beforeSidebar));
     assert.equal(Math.round(await page(() => document.querySelector(".list-pane").getBoundingClientRect().width)), Math.round(beforeList));
     assert.equal(await page(() => localStorage.getItem("agenta.pane-widths")), null);
+
+    const priorityMetric = () => page(() => {
+      const alphaRow = document.querySelector('.list-pane button[data-todo-id="alpha"]');
+      const rowRect = alphaRow.getBoundingClientRect();
+      const priority = alphaRow.querySelector(".todo-meta .todo-item-priority");
+      const rect = priority.getBoundingClientRect();
+      return {
+        inHeading: Boolean(alphaRow.querySelector(".todo-item-heading .todo-item-priority")),
+        hasRunningOnHeading: Boolean(alphaRow.querySelector(".todo-item-heading .todo-running-line")),
+        left: Math.round((rect.left - rowRect.left) * 10) / 10,
+        top: Math.round((rect.top - rowRect.top) * 10) / 10,
+      };
+    });
+    const idlePriority = await priorityMetric();
+    assert.equal(idlePriority.inHeading, false, "Urgent priority renders inside .todo-meta when idle");
+    assert.equal(idlePriority.hasRunningOnHeading, false);
+    await page(() => {
+      window.agendaFixture.addSession("alpha-run", "alpha", "Alpha run", "running");
+    });
+    await settled();
+    const runningPriority = await priorityMetric();
+    assert.equal(runningPriority.inHeading, false);
+    assert.equal(runningPriority.hasRunningOnHeading, true, "Running indicator renders on Line 1 right");
+    assert.ok(
+      Math.abs(runningPriority.left - idlePriority.left) <= 0.5 &&
+        Math.abs(runningPriority.top - idlePriority.top) <= 0.5,
+      `Priority badge keeps identical coordinates when transitioning idle -> running (idle=${JSON.stringify(idlePriority)}, running=${JSON.stringify(runningPriority)})`,
+    );
 
     assert.deepEqual(errors, []);
     console.log("PASS: Todo agenda search, keyboard, filters, dates, archive, tags, status alignment, scheduled follow-ups, completed Todo continuations, sidebar preferences, title bar activity, context menus and subscription quota hover");

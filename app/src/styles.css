@@ -5538,20 +5538,14 @@ label.field-label {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 8px;
+  gap: 3px;
   margin-inline-start: auto;
   justify-content: flex-end;
 }
 
-.environment-connect-action svg { display: none; }
-
 @media (max-width: 1020px) {
   .environment-bar:has(.environment-status) .environment-actions :is(kbd, .environment-connect-action span) {
     display: none;
-  }
-
-  .environment-bar:has(.environment-status) .environment-actions .environment-connect-action svg {
-    display: block;
   }
 }
 

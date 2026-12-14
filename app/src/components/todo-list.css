@@ -200,8 +200,9 @@
 .todo-item-priority {
   flex: none;
   white-space: nowrap;
-  font-size: 0.76rem;
-  font-weight: 550;
+  gap: 3px;
+  font-size: 0.75rem;
+  font-weight: 540;
   color: var(--text-warning);
 }
 
@@ -243,6 +244,14 @@
 .todo-item-owner, .todo-item-group { display: inline-block; max-width: 100%; color: var(--muted); }
 .todo-item .todo-meta > :is(.source-chip, .chip) { max-width: min(100%, 124px); }
 .todo-item .todo-meta > .source-chip { background: none; padding-inline: 2px 0; }
+.todo-item .todo-meta .todo-new-result {
+  min-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 0.74rem;
+  font-weight: 520;
+  line-height: 16px;
+}
 .todo-item-due { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .todo-item .todo-progress-line { max-width: 100%; }
 

@@ -13,58 +13,86 @@
   gap: 5px;
   min-width: 0;
   height: 26px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
-  color: var(--text-accent);
-  font-size: 0.86rem;
+  min-height: 26px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-subtle);
+  font-size: 0.85rem;
   line-height: 1;
   white-space: nowrap;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .work-activity .work-activity-trigger:is(:hover, [data-popup-open]) {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  background: var(--panel-3);
+  color: var(--text);
+  --activity-pip-ring: var(--panel-3);
+}
+
+.work-activity .work-activity-trigger[data-activity-primary="running"],
+.work-activity .work-activity-trigger[data-activity-primary="running"]:is(:hover, [data-popup-open]) {
   color: var(--text-accent);
 }
 
-.work-activity .work-activity-trigger[data-activity-primary="followup"] svg {
+.work-activity .work-activity-trigger[data-activity-primary="followup"] .work-activity-icon-wrap svg {
   color: var(--text-accent);
+}
+
+.work-activity .work-activity-trigger[data-activity-primary="results"] .work-activity-icon-wrap svg {
+  color: var(--muted);
+  transition: color 120ms ease;
+}
+
+.work-activity .work-activity-trigger[data-activity-primary="results"]:is(:hover, [data-popup-open]) .work-activity-icon-wrap svg {
+  color: currentColor;
 }
 
 .work-activity-trigger svg,
 .work-activity-spinner,
 .work-activity-dot,
-.work-activity-badge-dot,
+.work-activity-icon-wrap,
 .work-activity-count {
   flex: none;
 }
 
+.work-activity-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+}
+
+.work-activity-pip {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--activity-pip-ring, var(--bg-deep));
+  pointer-events: none;
+}
+
 .work-activity-spinner {
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
   border-width: 1.6px;
 }
 
 .work-activity-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-
-.work-activity-badge-dot {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--accent);
 }
 
 .work-activity-count {
+  font-size: 0.82rem;
   font-weight: 560;
   font-variant-numeric: tabular-nums;
   color: inherit;
@@ -133,6 +161,10 @@
 
 .work-activity-row-indicator svg {
   color: var(--muted);
+}
+
+.work-activity-section[data-activity-panel="followup"] :is(.work-activity-popup-head, .work-activity-row-indicator) svg {
+  color: var(--text-accent);
 }
 
 .work-activity-row:is(:hover, [data-highlighted]) {

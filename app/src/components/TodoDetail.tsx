@@ -1299,8 +1299,8 @@ export function TodoDetail({
                 else if (evidence?.tab === key) backFromEvidence();
                 else setTab(key);
               }}>
-              {key === "sessions" && unreadSessions.length > 0 ? <span className="conversation-tab-unread-dot" aria-hidden="true" /> : null}
               <Icon size={14} aria-hidden="true" />{t(label)}
+              {key === "sessions" && unreadSessions.length > 0 ? <span className="todo-tab-unread-dot" aria-hidden="true" /> : null}
               {count ? <span className="todo-tab-count">{count}</span> : null}
             </button>
           ))}

@@ -76,7 +76,7 @@ export function TodoTurnResult({ outcome, chip = false }: { outcome: SessionTurn
 }
 
 export function TodoNewResult({ kind }: { kind: TodoUnreadResult }) {
-  return <span className="chip blue">
+  return <span className="chip blue todo-new-result">
     {t(kind === "completion" ? "新完成" : kind === "delegation" ? "委派有新结果" : "有新结果")}
   </span>;
 }
@@ -178,6 +178,16 @@ export function TodoRow({
     </span>
   ) : null;
   const statusOnHeading = Boolean(statusNode && !needsMe);
+  const resultLabel = result === "completion" ? "新完成" : result === "delegation" ? "委派有新结果" : "有新结果";
+  const resultStatusNode = !needsMe && !statusNode && result ? (
+    <span className="todo-item-next todo-unread-line" data-step="unread">
+      <span className="todo-item-status-text">
+        <span className="todo-item-label">{t(resultLabel)}</span>
+      </span>
+    </span>
+  ) : null;
+  const headingStatus = !needsMe ? (statusNode ?? resultStatusNode) : null;
+  const showMetaResult = Boolean(result && !resultStatusNode && (result !== "reply" || step?.kind !== "unread"));
   const priorityBadge = priority ? (
     <span className="todo-item-priority" data-priority={todo.priority}>
       <Flag size={11} aria-hidden="true" />{t(priorityLabel[todo.priority])}
@@ -198,7 +208,7 @@ export function TodoRow({
     >
       <span className="todo-item-heading">
         <span className="todo-title" title={title}>{title}</span>
-        {statusOnHeading ? statusNode : priorityBadge}
+        {headingStatus}
       </span>
       <span className="todo-item-subline">
         {!statusOnHeading ? statusNode : null}
@@ -217,8 +227,8 @@ export function TodoRow({
               {name}
             </span>
           ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
-          {statusOnHeading ? priorityBadge : null}
-          {result && (result !== "reply" || step?.kind !== "unread") ? <TodoNewResult kind={result} /> : null}
+          {priorityBadge}
+          {showMetaResult && result ? <TodoNewResult kind={result} /> : null}
           <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
           {quietStep && requestedAt ? (
             <time className="todo-item-due" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>

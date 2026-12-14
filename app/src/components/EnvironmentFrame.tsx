@@ -106,7 +106,7 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
                 {error && !editing && <span className="environment-error" role="alert">{t(error)}</span>}
                 {isRemote && <button className="ghost-button environment-connect-action" disabled={busy}
                   aria-label={t("返回本机")} title={t("返回本机")} onClick={() => void switchTo(null)}>
-                  <ArrowLeftIcon size={15} aria-hidden="true" /><span>{t("返回本机")}</span>
+                  <ArrowLeftIcon size={13.5} strokeWidth={1.85} aria-hidden="true" /><span>{t("返回本机")}</span>
                 </button>}
                 <button ref={settingsButton} className="ghost-button environment-connect-action" disabled={busy}
                   aria-label={t("连接设置")} title={t("连接设置")} onClick={() => {
@@ -114,7 +114,7 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
                   setPort(String(remote?.port ?? 4719));
                   setError("");
                   setEditing(true);
-                }}><PlugIcon size={15} aria-hidden="true" /><span>{t("连接设置")}</span></button>
+                }}><PlugIcon size={13.5} strokeWidth={1.85} aria-hidden="true" /><span>{t("连接设置")}</span></button>
               </>
             )}
           </div>

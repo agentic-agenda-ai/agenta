@@ -173,15 +173,53 @@
   border-bottom-color: var(--hairline);
 }
 
-.titlebar-capture {
-  border: 1px solid transparent;
-  border-radius: 7px;
-  color: var(--muted);
+.environment-actions .work-activity:not(:last-child)::after {
+  content: "";
+  width: 1px;
+  height: 13px;
+  margin-inline: 5px 3px;
+  background: var(--border);
+  flex: none;
 }
 
-.titlebar-capture:hover {
-  border-color: var(--border);
-  background: var(--panel-2);
+.environment-actions :is(.titlebar-capture, .environment-connect-action) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-subtle);
+  font-size: 0.86rem;
+  font-weight: 500;
+  line-height: 1;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.environment-actions :is(.titlebar-capture, .environment-connect-action):hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.environment-actions :is(.titlebar-capture, .environment-connect-action) > svg {
+  color: var(--muted);
+  flex: none;
+  transition: color 120ms ease;
+}
+
+.environment-actions :is(.titlebar-capture, .environment-connect-action):hover:not(:disabled) > svg {
+  color: currentColor;
+}
+
+.environment-actions :is(.work-activity-trigger, .titlebar-capture, .environment-connect-action):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  box-shadow: none;
 }
 
 /* ------------------------------------------------------------------ sidebar */

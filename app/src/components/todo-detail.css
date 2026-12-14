@@ -109,6 +109,15 @@
 }
 .todo-detail-nav .tab.active svg { color: var(--text-accent); }
 .todo-tab-count { color: var(--muted); font-size: 0.84rem; font-variant-numeric: tabular-nums; }
+.todo-tab-unread-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
 
 @container todo-heading (width < 540px) {
   .todo-detail-heading-stack .todo-detail-header { padding: 11px 13px 4px; }
