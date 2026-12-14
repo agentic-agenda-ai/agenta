@@ -15,6 +15,7 @@ mod events;
 mod feishu;
 mod pr_watch;
 mod rpc;
+mod runtime_auth;
 mod sources;
 mod spaces;
 mod todo_copies;

@@ -116,6 +116,8 @@ async fn session_uses_its_pinned_account_runtime_and_worktree_until_archived() {
         name: "Fixture".into(),
         home: home.canonicalize().unwrap().to_str().unwrap().into(),
         runtime: RuntimeInfo {
+            account_label: None,
+            checked_at: Some(chrono::Utc::now()),
             kind: RuntimeKind::Codex,
             name: "Codex".into(),
             available: true,

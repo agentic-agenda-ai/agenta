@@ -5,4 +5,4 @@ import type { RuntimeAuthStatus } from "./RuntimeAuthStatus";
 import type { RuntimeCapabilities } from "./RuntimeCapabilities";
 import type { RuntimeKind } from "./RuntimeKind";
 
-export type RuntimeInfo = { modelSource?: ModelCatalogSource | null, kind: RuntimeKind, name: string, available: boolean, loggedIn: boolean, authStatus?: RuntimeAuthStatus, adapterReady: boolean, path: string | null, version: string | null, detail: string, models: Array<ModelInfo>, capabilities: RuntimeCapabilities, };
+export type RuntimeInfo = { accountLabel?: string | null, checkedAt?: string | null, modelSource?: ModelCatalogSource | null, kind: RuntimeKind, name: string, available: boolean, loggedIn: boolean, authStatus?: RuntimeAuthStatus, adapterReady: boolean, path: string | null, version: string | null, detail: string, models: Array<ModelInfo>, capabilities: RuntimeCapabilities, };

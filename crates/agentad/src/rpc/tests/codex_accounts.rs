@@ -189,3 +189,109 @@ done
     assert!(Path::new(&spare.home).join("auth.json").is_file());
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn runtime_auth_uses_selected_binary_and_scoped_cloud_environment() {
+    let state = fixture().await;
+    let bin = state.home.join("antigravity");
+    fs::write(&bin, r#"#!/bin/sh
+case "$*" in
+  "login --status") echo 'Signed in as fixture@example.test'; exit 0 ;;
+esac
+while IFS= read -r frame; do
+    id=${frame#*'"id":'}
+    id=${id%%,*}
+    case "$frame" in
+        *'"method":"initialize"'*) result='{"authMethods":[{"id":"agent-platform"},{"id":"oauth-business"}],"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"auth":{"logout":{}}}}' ;;
+        *'"method":"authenticate"'*'"methodId":"oauth-business"'*)
+            echo 'https://accounts.google.com/o/oauth2/auth?fixture=1' >&2
+            continue ;;
+        *'"method":"authenticate"'*'"methodId":"agent-platform"'*)
+            test "$GOOGLE_CLOUD_PROJECT" = "sample-project" || exit 5
+            test "$GOOGLE_CLOUD_LOCATION" = "global" || exit 6
+            result='{}' ;;
+        *'"method":"session/new"'*) result='{"sessionId":"test"}' ;;
+        *) exit 0 ;;
+    esac
+    echo "{\"id\":$id,\"result\":$result}"
+done
+"#).await.unwrap();
+    fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let patch = |path: Value| Some(json!({"runtimeConfig":{"antigravity":{"binaryPath":path}}}));
+    assert!(
+        dispatch(&state, "settings.update", patch(json!("relative")))
+            .await
+            .is_err()
+    );
+    dispatch(&state, "settings.update", patch(json!(bin)))
+        .await
+        .unwrap();
+    let status = async |phase: RuntimeAuthPhase| {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let auth = state
+                    .runtime_auth
+                    .status(Some(RuntimeKind::Antigravity))
+                    .await;
+                if let Some(auth) = auth.first() {
+                    assert_ne!(auth.phase, RuntimeAuthPhase::Failed, "{:?}", auth.error);
+                    if auth.phase == phase {
+                        break auth.clone();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    dispatch(
+        &state,
+        "runtime.auth.login",
+        Some(json!({"runtime":"antigravity","methodId":"oauth-business"})),
+    )
+    .await
+    .unwrap();
+    let waiting = status(RuntimeAuthPhase::AwaitingBrowser).await;
+    assert_eq!(waiting.method_id.as_deref(), Some("oauth-business"));
+    dispatch(
+        &state,
+        "runtime.auth.cancel",
+        Some(json!({"runtime":"antigravity"})),
+    )
+    .await
+    .unwrap();
+    assert!(status(RuntimeAuthPhase::Cancelled).await.auth_url.is_none());
+    dispatch(
+        &state,
+        "runtime.auth.login",
+        Some(json!({"runtime":"antigravity","methodId":"agent-platform",
+        "gcpProject":"sample-project","gcpLocation":"global"})),
+    )
+    .await
+    .unwrap();
+    status(RuntimeAuthPhase::Succeeded).await;
+    let snapshot = state.bootstrap().await.unwrap();
+    let info = snapshot
+        .runtimes
+        .iter()
+        .find(|r| r.kind == RuntimeKind::Antigravity)
+        .unwrap();
+    assert_eq!(info.account_label.as_deref(), Some("fixture@example.test"));
+    assert_eq!(
+        snapshot.settings.runtime_config["antigravity"]
+            .gcp_location
+            .as_deref(),
+        Some("global")
+    );
+    dispatch(&state, "settings.update", patch(Value::Null))
+        .await
+        .unwrap();
+    assert!(
+        state.bootstrap().await.unwrap().settings.runtime_config["antigravity"]
+            .binary_path
+            .is_none()
+    );
+}

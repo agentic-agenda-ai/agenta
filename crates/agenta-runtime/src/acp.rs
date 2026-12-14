@@ -264,7 +264,7 @@ pub struct AcpLaunch {
 }
 
 impl AcpLaunch {
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);
         for (key, value) in &self.env {
@@ -404,7 +404,7 @@ pub async fn dsh_descriptor(
     agent_id: Option<&str>,
     configured_env: &BTreeMap<String, String>,
 ) -> Result<AcpLaunch> {
-    let binary = dsh_binary().ok_or_else(|| anyhow!("没有找到 dsh CLI"))?;
+    let binary = crate::runtime_env::configured_binary(configured_env).or_else(dsh_binary).ok_or_else(|| anyhow!("没有找到 dsh CLI"))?;
     let home = prepare_dsh_home(agenta_home, agent_id).await?;
     let mut launch = dsh_command(&binary, &home);
     apply_runtime_env(&mut launch, RuntimeKind::Dsh, configured_env);
@@ -456,22 +456,20 @@ fn prepare_dsh_skills(target: &Path, grants: &[String], sources: &[PathBuf]) -> 
     Ok(patch)
 }
 
-fn antigravity_entry() -> Option<(AcpLaunch, bool)> {
-    if let Ok(command) = std::env::var("AGENTA_ANTIGRAVITY_ACP_CMD") {
+fn antigravity_entry(configured: &BTreeMap<String, String>) -> Option<(AcpLaunch, bool)> {
+    let custom = crate::runtime_env::configured_binary(configured);
+    if let Some(command) = std::env::var("AGENTA_ANTIGRAVITY_ACP_CMD").ok().filter(|_| custom.is_none()) {
         if !command.trim().is_empty() {
             return Some((AcpLaunch::shell("Antigravity ACP bridge", command), false));
         }
     }
-    let binary = antigravity_binary()?;
+    let binary = custom.or_else(antigravity_binary)?;
     let name = binary.file_name()?.to_string_lossy();
-    let native = name == "antigravity"
+    let native = !name.contains("acp")
         || binary
             .canonicalize()
             .ok()
             .is_some_and(|path| path.file_name().is_some_and(|name| name == "antigravity"));
-    if !native && !name.contains("acp") {
-        return None;
-    }
 
     Some((
         AcpLaunch {
@@ -489,46 +487,18 @@ fn antigravity_entry() -> Option<(AcpLaunch, bool)> {
     ))
 }
 
-// Sign in against the user's persistent profile, never a disposable probe directory.
-pub async fn login_antigravity(configured: &BTreeMap<String, String>) -> Result<()> {
-    static LOGIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = LOGIN.try_lock().map_err(|_| anyhow!("Antigravity 登录正在进行中"))?;
-    let (mut launch, native) = antigravity_entry().context("未找到 Antigravity ACP")?;
+pub(crate) fn auth_launch(configured: &BTreeMap<String, String>) -> Result<AcpLaunch> {
+    let (mut launch, native) = antigravity_entry(configured).context("未找到 Antigravity ACP")?;
     if native {
         launch.args.push("acp".into());
     }
     apply_runtime_env(&mut launch, RuntimeKind::Antigravity, configured);
-    tokio::time::timeout(Duration::from_secs(300), authenticate_google(&launch))
-        .await
-        .context("Antigravity 登录超时，请重新登录")?
+    Ok(launch)
 }
 
-async fn authenticate_google(launch: &AcpLaunch) -> Result<()> {
-    let mut child = launch
-        .command()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("无法启动 Antigravity 登录")?;
-    let mut connection = ProbeConnection {
-        stdin: child.stdin.take().context("ACP stdin 不可用")?,
-        lines: BufReader::new(child.stdout.take().context("ACP stdout 不可用")?).lines(),
-    };
-    let (init, _) = connection.request(1, "initialize", initialize_params()).await?;
-    if !capabilities_from_init(&init).auth_methods.iter().any(|id| id == "oauth-personal") {
-        return Err(anyhow!("当前 Antigravity 不支持 Google 个人账号登录"));
-    }
-    connection
-        .request(2, "authenticate", json!({"methodId": "oauth-personal"}))
-        .await?;
-    Ok(())
-}
-
-pub(crate) async fn antigravity_signed_in(configured: &BTreeMap<String, String>) -> bool {
-    let Some((mut launch, true)) = antigravity_entry() else {
-        return false;
+pub(crate) async fn antigravity_account(configured: &BTreeMap<String, String>) -> (bool, Option<String>) {
+    let Some((mut launch, true)) = antigravity_entry(configured) else {
+        return (false, None);
     };
     apply_runtime_env(&mut launch, RuntimeKind::Antigravity, configured);
     // Older ACP servers support logout but do not implement auth/status.
@@ -536,11 +506,25 @@ pub(crate) async fn antigravity_signed_in(configured: &BTreeMap<String, String>)
     let status = command
         .args(["login", "--status"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .kill_on_drop(true)
-        .status();
-    matches!(tokio::time::timeout(Duration::from_secs(4), status).await, Ok(Ok(code)) if code.success())
+        .output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), status).await else {
+        return (false, None);
+    };
+    if !out.status.success() {
+        return (false, None);
+    }
+    // Expose only the account identity, never raw CLI output.
+    let email = [&out.stdout, &out.stderr].into_iter().find_map(|bytes| {
+        String::from_utf8_lossy(bytes).split_whitespace()
+            .map(|part| part.trim_matches(['(', ')', '<', '>', ',', '"']))
+            .find(|part| part.split_once('@').is_some_and(|(user, host)| {
+                !user.is_empty() && host.contains('.') && part.len() < 255
+                    && part.chars().all(|c| c.is_ascii_alphanumeric() || ".+_@-".contains(c))
+            }))
+            .map(str::to_owned)
+    });
+    (true, email)
 }
 
 pub(crate) async fn probe_antigravity(
@@ -548,7 +532,7 @@ pub(crate) async fn probe_antigravity(
     configured_env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Result<Option<AcpProbe>> {
-    let Some((mut launch, native)) = antigravity_entry() else {
+    let Some((mut launch, native)) = antigravity_entry(configured_env) else {
         return Ok(None);
     };
     let home = agenta_home
@@ -3505,7 +3489,7 @@ pub async fn run_antigravity(
 }
 
 async fn antigravity_launch(ctx: &RuntimeContext, target: PathBuf) -> Result<(AcpLaunch, bool)> {
-    let (mut launch, native) = antigravity_entry().ok_or_else(|| {
+    let (mut launch, native) = antigravity_entry(&ctx.runtime_env).ok_or_else(|| {
         anyhow!(
             "Antigravity 没有找到 ACP 入口。请设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge，或安装 T3 Code 的 antigravity-acp。"
         )
@@ -3541,7 +3525,7 @@ pub async fn conversation_catalog(
     let runtime = ctx.agent.runtime;
     let (launch, bridge_manages_skills) = match runtime {
         RuntimeKind::Dsh => {
-            let binary = dsh_binary().context("没有找到 dsh CLI")?;
+            let binary = crate::runtime_env::configured_binary(&ctx.runtime_env).or_else(dsh_binary).context("没有找到 dsh CLI")?;
             let (source, agent_home) = match std::env::var_os("AGENTA_DSH_HOME") {
                 Some(path) => (PathBuf::from(&path), PathBuf::from(path)),
                 None => (
@@ -4797,28 +4781,6 @@ done
         )
         .await;
         assert!(result.err().unwrap().to_string().contains("探测超时"));
-    }
-
-    #[tokio::test]
-    async fn antigravity_login_requires_advertised_oauth_and_success() {
-        let script = r#"
-read -r init
-echo '{"id":1,"result":{"authMethods":[{"id":"oauth-personal"}]}}'
-read -r request
-case "$request" in
-    *'"method":"authenticate"'*'"methodId":"oauth-personal"'*)
-        echo '{"id":2,"result":{}}' ;;
-    *) exit 1 ;;
-esac
-"#;
-        for (fixture, success) in [
-            (script.to_owned(), true),
-            (script.replacen("oauth-personal", "other", 1), false),
-            (script.replace(r#""result":{}"#, r#""error":{"code":-32000,"message":"Denied"}"#), false),
-        ] {
-            let launch = AcpLaunch::shell("Antigravity ACP", fixture);
-            assert_eq!(authenticate_google(&launch).await.is_ok(), success);
-        }
     }
 
     #[tokio::test]

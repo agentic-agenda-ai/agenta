@@ -136,6 +136,8 @@ async fn codex_worktree_before_turn(state: &AppState) -> Session {
         let mut runtimes = state.runtimes.write().await;
         runtimes.retain(|runtime| runtime.kind != RuntimeKind::Codex);
         runtimes.push(agenta_protocol::RuntimeInfo {
+            account_label: None,
+            checked_at: Some(chrono::Utc::now()),
             kind: RuntimeKind::Codex,
             name: "Test Codex".into(),
             available: true,

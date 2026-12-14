@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod auth;
 mod acp_skills;
 mod antigravity_skills;
 pub mod codex;

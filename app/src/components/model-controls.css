@@ -116,3 +116,11 @@
 .runtime-catalog .runtime-model-title { min-width: 0; }
 .runtime-catalog .runtime-model-title svg { flex: none; color: var(--text-warning); }
 .picker-catalog-note { margin: 6px 12px 0; color: var(--t3-contrast-muted-foreground); font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.runtime-access { display: grid; gap: 10px; }
+.runtime-access-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.runtime-access-row > :is(input, select) { flex: 1 1 150px; min-width: 0; }
+.runtime-access-row > button { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.runtime-access-row > .settings-row-meta { overflow-wrap: anywhere; }
+.runtime-access-row > h3 + button, .runtime-access-row > span + button { margin-inline-start: auto; }
+.runtime-access > p { margin: 0; overflow-wrap: anywhere; }

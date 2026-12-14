@@ -51,6 +51,7 @@ pub(crate) async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<
         acp_model_updates: Default::default(),
         broadcast_tx: broadcast::channel(32).0,
         sources: Default::default(),
+        runtime_auth: Default::default(),
         lark_setup: Default::default(),
         lark_bindings: Default::default(),
         source_manager: Default::default(),
@@ -122,6 +123,8 @@ async fn antigravity_auth_rejection_updates_runtime_and_keeps_retryable_session(
     session.native_session_id = Some("original".into());
     state.store.save_session(&session).await.unwrap();
     state.runtimes.write().await.push(RuntimeInfo {
+        account_label: None,
+        checked_at: Some(chrono::Utc::now()),
         kind: RuntimeKind::Antigravity,
         name: "Antigravity".into(),
         available: true,

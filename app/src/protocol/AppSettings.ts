@@ -2,6 +2,7 @@
 import type { BackgroundLimits } from "./BackgroundLimits";
 import type { InputCommand } from "./InputCommand";
 import type { QuietHours } from "./QuietHours";
+import type { RuntimeSettings } from "./RuntimeSettings";
 import type { SessionCheckoutMode } from "./SessionCheckoutMode";
 
 export type AppSettings = { onboarded: boolean, defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, defaultTodoCheckoutMode?: SessionCheckoutMode | null, inputCommands: Array<InputCommand>, quietHours: QuietHours | null, 
@@ -16,4 +17,4 @@ chiefReview: boolean,
 /**
  * Per-runtime environment overrides (e.g. `HTTPS_PROXY`, `NO_PROXY`), keyed by runtime kind (`antigravity`, `codex`, `dsh`).
  */
-runtimeEnv: { [key in string]?: { [key in string]?: string } }, backgroundLimits?: BackgroundLimits | null, theme: string, captureShortcut: string, agentaHome: string, createdAt: string, };
+runtimeConfig?: { [key in string]?: RuntimeSettings }, runtimeEnv: { [key in string]?: { [key in string]?: string } }, backgroundLimits?: BackgroundLimits | null, theme: string, captureShortcut: string, agentaHome: string, createdAt: string, };

@@ -71,6 +71,7 @@ interface AgentaBridge {
   getPathForFile?(file: File): string;
   inspectLocalPath?(target: string): Promise<{ exists: boolean; isDirectory: boolean; isFile: boolean; name: string; path: string } | null>;
   pickDirectory?(): Promise<string | null>;
+  pickFile?(): Promise<string | null>;
   onCaptureFocus(callback: () => void): () => void;
 }
 

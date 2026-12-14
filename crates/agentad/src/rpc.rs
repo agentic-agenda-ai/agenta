@@ -166,12 +166,13 @@ async fn dispatch_inner(
         "codexAccount.add" => Box::pin(codex_accounts::add(state, parse(params)?)).await,
         "codexAccount.remove" => Box::pin(codex_accounts::remove(state, parse(params)?)).await,
         "runtime.refreshCodex" => Box::pin(codex_accounts::refresh(state, parse(params)?)).await,
-        "runtime.loginAntigravity" => {
-            let env = state.runtime_env_for(RuntimeKind::Antigravity).await;
-            Box::pin(agenta_runtime::acp::login_antigravity(&env)).await.map_err(internal)?;
-            let runtimes = state.refresh_runtimes().await;
-            to_value(runtimes)
+        "runtime.auth.status" => {
+            let params: RuntimeAuthStatusParams = parse(params)?;
+            to_value(state.runtime_auth.status(params.runtime).await)
         }
+        "runtime.auth.login" => to_value(Box::pin(state.runtime_auth.start(state, parse(params)?)).await?),
+        "runtime.auth.cancel" => to_value(state.runtime_auth.cancel(parse(params)?).await?),
+        "runtime.auth.logout" => to_value(Box::pin(state.runtime_auth.logout(state, parse(params)?)).await?),
         "app.detectRuntimes" => {
             let runtimes = state.refresh_runtimes().await;
             to_value(runtimes)
@@ -1771,6 +1772,14 @@ async fn dispatch_inner(
             }
             if let Some(value) = params.chief_review {
                 settings.chief_review = value;
+            }
+            if let Some(patch) = params.runtime_config {
+                let normalized = agenta_runtime::runtime_env::normalize_runtime_config_patch(patch)
+                    .map_err(invalid_params)?;
+                for (kind, cfg) in normalized {
+                    // Changing a binary must never change credential selection.
+                    settings.runtime_config.entry(kind).or_default().binary_path = cfg.binary_path;
+                }
             }
             if let Some(patch) = params.runtime_env {
                 let normalized = agenta_runtime::runtime_env::normalize_runtime_env_patch(patch)

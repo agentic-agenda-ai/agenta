@@ -67,9 +67,9 @@ env \
 
 | 接入 | 使用条件与能力 |
 | --- | --- |
-| Codex | 安装并登录 Codex CLI。启动 Agenta 时让 `CODEX_HOME` 指向 CLI 的登录配置目录，在首次配置或「设置 → Agent 库」里选择 Codex。Agenta 通过 app-server 运行会话，支持流式输出、审批和打断。 |
+| Codex | 安装 Codex CLI 后，在「设置 → 运行时与账号」使用 ChatGPT 或 OpenAI API 密钥登录。添加账号时只填别名即可创建独立目录，也可导入已登录的 `CODEX_HOME`。在 Agent 库中为不同 Agent 指定账号。Agenta 通过 app-server 运行会话，支持流式输出、审批和打断。 |
 | DeepSeek Harness（DSH） | 安装并配置本机 DSH，通过 ACP 探测后可用。可用 `AGENTA_DSH_BIN` 指定可执行文件。 |
-| Antigravity | 需要可用的 ACP 入口。可用 `AGENTA_ANTIGRAVITY_ACP_CMD` 指定本地桥接命令，接入能力以运行时探测结果为准。 |
+| Antigravity | 需要可用的 ACP 入口。本机支持通过运行时登录 Google 个人账号、Gemini Enterprise、Gemini API 密钥或 Agent Platform，具体以安装版本为准。通过登录表单输入的 Gemini 密钥由 Agenta 保存到 macOS 钥匙串。可用 `AGENTA_ANTIGRAVITY_ACP_CMD` 指定本地桥接命令，接入能力以运行时探测结果为准。 |
 | 飞书 | 安装 `lark-cli`，在「设置 → Agent 库」为 Agent 绑定已授权的 Bot。可以接收消息并按绑定规则分拣，回复需要对应权限。 |
 | GitHub | 安装并登录 `gh`，在「设置 → 执行目录」添加带有 GitHub remote 的本地仓库。Agenta 可以轮询指派给你的 Issue、请求你审阅的 PR 和已关联 Todo 的 PR 状态。创建 PR 还需要 Git 推送权限。分支已推送时也可用比较链接手动建 PR。 |
 

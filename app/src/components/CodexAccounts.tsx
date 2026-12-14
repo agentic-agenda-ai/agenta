@@ -34,7 +34,7 @@ export function CodexAccountSelect({ value, onChange, disabled, showAdd = false 
           <PlusIcon size={14} aria-hidden="true" />{t("添加账号")}
         </button>
       ) : null}
-      {adding ? <AddCodexAccountDialog onClose={() => setAdding(false)} onAdded={(account) => {
+      {adding ? <AddCodexAccountDialog allowNew={showAdd && !window.agenta?.remoteId} onClose={() => setAdding(false)} onAdded={(account) => {
         setAdding(false);
         onChange(account.id, account);
       }} /> : null}
@@ -42,7 +42,8 @@ export function CodexAccountSelect({ value, onChange, disabled, showAdd = false 
   );
 }
 
-function AddCodexAccountDialog({ onClose, onAdded }: {
+function AddCodexAccountDialog({ onClose, onAdded, allowNew }: {
+  allowNew: boolean;
   onClose: () => void; onAdded: (account: CodexAccount) => void;
 }) {
   const { rpc, connection } = useApp();
@@ -51,7 +52,8 @@ function AddCodexAccountDialog({ onClose, onAdded }: {
   const [home, setHome] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const canAdd = !busy && connection === "online" && !!name.trim() && !!home.trim();
+  const createProfile = allowNew && !home.trim();
+  const canAdd = !busy && connection === "online" && !!name.trim() && (allowNew || !!home.trim());
 
   async function add() {
     if (!canAdd) return;
@@ -59,7 +61,7 @@ function AddCodexAccountDialog({ onClose, onAdded }: {
     setError("");
     try {
       const account = await rpc<CodexAccount>("codexAccount.add", {
-        name: name.trim(), home: home.trim(),
+        name: name.trim(), home: home.trim(), createProfile,
       } satisfies AddCodexAccountParams, { quiet: true });
       onAdded(account);
     } catch (cause) {
@@ -83,11 +85,11 @@ function AddCodexAccountDialog({ onClose, onAdded }: {
       footer={<>
         <button className="ghost-button" type="button" onClick={onClose} disabled={busy}>{t("取消")}</button>
         <button className="primary-button" type="submit" form={id} disabled={!canAdd}>
-          {t(busy ? "正在验证登录…" : "验证并添加")}
+          {t(busy ? "正在验证登录…" : createProfile ? "创建账号目录" : "验证并添加")}
         </button>
       </>}>
       <form id={id} className="codex-account-form" onSubmit={(event) => { event.preventDefault(); void add(); }}>
-        <p className="settings-row-meta">{t("选择已登录的独立 CODEX_HOME 目录。Agenta 只保存目录、别名和模型信息，登录凭据保留在原目录。")}</p>
+        <p className="settings-row-meta">{t(allowNew ? "只填别名即可创建独立目录，添加后在此页登录。也可以选择已登录的 Codex 目录。" : "选择已登录的独立 CODEX_HOME 目录。Agenta 只保存目录、别名和模型信息，登录凭据保留在原目录。")}</p>
         <div>
           <label className="field-label" htmlFor={`${id}-name`}>{t("账号别名")}</label>
           <input id={`${id}-name`} className="text-input" value={name} disabled={busy} maxLength={48}
@@ -97,23 +99,14 @@ function AddCodexAccountDialog({ onClose, onAdded }: {
           <label className="field-label" htmlFor={`${id}-home`}>{t("Codex 目录")}</label>
           <div className="catalog-choice-line">
             <input id={`${id}-home`} className="text-input" spellCheck={false} autoComplete="off" value={home}
-              placeholder="~/.codex-work" onChange={(event) => setHome(event.target.value)} disabled={busy} />
+              placeholder={allowNew ? t("留空自动创建") : "~/.codex-work"} onChange={(event) => setHome(event.target.value)} disabled={busy} />
             {window.agenta?.pickDirectory && !window.agenta.remoteId ? (
               <button type="button" className="catalog-refresh" data-tooltip={t("选择目录")} aria-label={t("选择目录")}
                 disabled={busy} onClick={() => void pick()}><FolderOpenIcon size={16} /></button>
             ) : null}
           </div>
         </div>
-        <p className="settings-row-meta">{t("还没有独立账号目录？在终端为新目录登录后再添加。")}</p>
-        <pre className="account-login-example">{[
-          'mkdir \\',
-          '  -p \\',
-          '  "$HOME/.codex-work"',
-          'CODEX_HOME="$HOME/.codex-work" \\',
-          '  codex \\',
-          '  -c \'cli_auth_credentials_store="file"\' \\',
-          '  login',
-        ].join("\n")}</pre>
+        {!allowNew && <p className="settings-row-meta">{t("新账号请先在「运行时与账号」中添加并登录。")}</p>}
         {error ? <span role="alert" className="runtime-env-error">{error}</span> : null}
       </form>
     </Modal>

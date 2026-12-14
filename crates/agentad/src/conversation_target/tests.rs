@@ -12,6 +12,8 @@ use tokio::sync::{broadcast, mpsc};
 fn runtime_catalog() -> Vec<RuntimeInfo> {
     vec![
         RuntimeInfo {
+            account_label: None,
+            checked_at: Some(chrono::Utc::now()),
             model_source: None,
             kind: RuntimeKind::Codex,
             name: "Codex".into(),
@@ -45,6 +47,8 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             capabilities: RuntimeCapabilities::default(),
         },
         RuntimeInfo {
+            account_label: None,
+            checked_at: Some(chrono::Utc::now()),
             model_source: None,
             kind: RuntimeKind::Antigravity,
             name: "Antigravity".into(),
@@ -78,6 +82,8 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             capabilities: RuntimeCapabilities::default(),
         },
         RuntimeInfo {
+            account_label: None,
+            checked_at: Some(chrono::Utc::now()),
             model_source: None,
             kind: RuntimeKind::Fake,
             name: "Fake Agent".into(),
@@ -123,6 +129,7 @@ async fn test_state() -> AppState {
         acp_model_updates: Default::default(),
         broadcast_tx: broadcast::channel(32).0,
         sources: Default::default(),
+        runtime_auth: Default::default(),
         lark_setup: Default::default(),
         lark_bindings: Default::default(),
         source_manager: Default::default(),

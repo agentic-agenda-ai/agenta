@@ -27,8 +27,14 @@ pub(crate) async fn source_home(state: &AppState, id: Option<&str>) -> Result<Pa
     let Some(id) = id else {
         return Ok(state.codex_source_home.clone());
     };
+    let home = profile_home(state, id).await?;
+    checked_home(&home)
+}
+
+// A signed-out profile still needs to be addressable for re-authentication.
+pub(crate) async fn profile_home(state: &AppState, id: &str) -> Result<PathBuf, RpcError> {
     let account = lookup(state, id).await?;
-    let home = checked_home(Path::new(&account.home))?;
+    let home = Path::new(&account.home).canonicalize().map_err(internal)?;
     if home != Path::new(&account.home) {
         return Err(conflict("Codex 账号目录已变更，请重新检查账号"));
     }
@@ -81,17 +87,44 @@ pub(super) async fn add(
     if name.is_empty() || name.chars().count() > 48 || name.contains(char::is_control) {
         return Err(invalid_params("请填写不超过 48 个字符的账号名称"));
     }
+    let id = new_id();
     let path = params.home.trim();
-    let path = match path.strip_prefix("~/") {
-        Some(rest) => dirs::home_dir()
-            .ok_or_else(|| invalid_params("无法确定用户目录"))?
-            .join(rest),
-        None => PathBuf::from(path),
+    let home = if params.create_profile {
+        if !path.is_empty() {
+            return Err(invalid_params("新建账号无需指定已有目录"));
+        }
+        if state
+            .store
+            .list_codex_accounts()
+            .await
+            .map_err(internal)?
+            .iter()
+            .any(|account| account.name.eq_ignore_ascii_case(name))
+        {
+            return Err(conflict("已添加同名账号"));
+        }
+        let dir = state.home.join("codex-accounts").join(&id);
+        let mut builder = tokio::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
+            .recursive(true)
+            .create(&dir)
+            .await
+            .map_err(internal)?;
+        dir.canonicalize().map_err(internal)?
+    } else {
+        let path = match path.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir()
+                .ok_or_else(|| invalid_params("无法确定用户目录"))?
+                .join(rest),
+            None => PathBuf::from(path),
+        };
+        if !path.is_absolute() {
+            return Err(invalid_params("请填写 Codex 账号目录的绝对路径"));
+        }
+        checked_home(&path)?
     };
-    if !path.is_absolute() {
-        return Err(invalid_params("请填写 Codex 账号目录的绝对路径"));
-    }
-    let home = checked_home(&path)?;
     let agenta_home = state.home.canonicalize().map_err(internal)?;
     if home.starts_with(agenta_home.join("runtimes"))
         || state.codex_source_home.canonicalize().ok().as_ref() == Some(&home)
@@ -113,7 +146,7 @@ pub(super) async fn add(
     check_duplicate(state.store.list_codex_accounts().await.map_err(internal)?)?;
     let env = state.runtime_env_for(RuntimeKind::Codex).await;
     let runtime = detect_codex(&env, Some(Path::new(home))).await;
-    if !runtime.logged_in {
+    if !params.create_profile && !runtime.logged_in {
         return Err(conflict(
             "未检测到有效的 Codex 登录，请确认 CLI 与账号目录后重试",
         ));
@@ -122,7 +155,7 @@ pub(super) async fn add(
     let _lock = state.session_updates.lock().await;
     check_duplicate(state.store.list_codex_accounts().await.map_err(internal)?)?;
     let account = CodexAccount {
-        id: new_id(),
+        id,
         name: name.to_owned(),
         home: home.to_owned(),
         runtime,
@@ -158,13 +191,16 @@ pub(super) async fn remove(
     Ok(json!(true))
 }
 
-pub(super) async fn refresh(
+pub(crate) async fn refresh(
     state: &AppState,
     params: CodexAccountParams,
 ) -> Result<Value, RpcError> {
     let env = state.runtime_env_for(RuntimeKind::Codex).await;
     let id = params.account_id.as_deref();
-    let home = source_home(state, id).await?;
+    let home = match id {
+        Some(id) => profile_home(state, id).await?,
+        None => state.codex_source_home.clone(),
+    };
     let runtime = detect_codex(&env, id.map(|_| home.as_path())).await;
     if let Some(id) = id {
         let _lock = state.session_updates.lock().await;

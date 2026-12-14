@@ -39,7 +39,7 @@ pub enum ApprovalReviewer {
     AutoReview,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export, rename_all = "lowercase")]
 pub enum RuntimeKind {
@@ -146,6 +146,61 @@ impl Default for RuntimeCapabilities {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub gcp_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub gcp_location: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum RuntimeAuthPhase {
+    Idle,
+    Starting,
+    AwaitingBrowser,
+    Verifying,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeAuthState {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub account_id: Option<String>,
+    pub runtime: RuntimeKind,
+    pub phase: RuntimeAuthPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub method_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename_all = "snake_case")]
@@ -159,6 +214,12 @@ pub enum RuntimeAuthStatus {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct RuntimeInfo {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub checked_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub model_source: Option<ModelCatalogSource>,
@@ -257,6 +318,9 @@ pub struct CodexAccount {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct AddCodexAccountParams {
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub create_profile: bool,
     pub name: String,
     pub home: String,
 }
@@ -2107,6 +2171,9 @@ pub struct AppSettings {
     pub chief_review: bool,
     /// Per-runtime environment overrides (e.g. `HTTPS_PROXY`, `NO_PROXY`), keyed by runtime kind (`antigravity`, `codex`, `dsh`).
     #[serde(default)]
+    #[ts(as = "Option<BTreeMap<String, RuntimeSettings>>", optional)]
+    pub runtime_config: BTreeMap<String, RuntimeSettings>,
+    #[serde(default)]
     pub runtime_env: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -2130,6 +2197,7 @@ impl Default for AppSettings {
             quiet_hours: None,
             weekly_review: false,
             chief_review: false,
+            runtime_config: BTreeMap::new(),
             runtime_env: BTreeMap::new(),
             background_limits: None,
             theme: "dark".to_string(),
@@ -2252,6 +2320,7 @@ pub enum ServerEvent {
     AgentUpserted { agent: Agent },
     GroupUpserted { group: Group },
     WorkspaceUpserted { workspace: Workspace },
+    RuntimeAuthUpdated { auth: RuntimeAuthState },
     Runtimes { runtimes: Vec<RuntimeInfo> },
     Sources { sources: Vec<SourceInfo> },
     LarkSetupChanged { id: Id },
@@ -3149,6 +3218,60 @@ pub struct PromoteSessionWorkspaceParams {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct RuntimeAuthStatusParams {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub runtime: Option<RuntimeKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeAuthLoginParams {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub account_id: Option<String>,
+    pub runtime: RuntimeKind,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub method_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub switch_account: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub gcp_project: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub gcp_location: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeAuthLogoutParams {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub account_id: Option<String>,
+    pub runtime: RuntimeKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeAuthCancelParams {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub account_id: Option<String>,
+    pub runtime: RuntimeKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct UpdateSettingsParams {
     pub default_agent_id: Option<Id>,
     pub default_group_id: Option<Id>,
@@ -3170,6 +3293,9 @@ pub struct UpdateSettingsParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub chief_review: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub runtime_config: Option<BTreeMap<String, RuntimeSettings>>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub runtime_env: Option<BTreeMap<String, BTreeMap<String, String>>>,

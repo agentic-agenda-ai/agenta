@@ -1014,6 +1014,15 @@ ipcMain.handle("agenta:pick-directory", async (event) => {
   if (result.canceled || result.filePaths.length === 0) return null;
   return result.filePaths[0];
 });
+ipcMain.handle("agenta:pick-file", async (event) => {
+  if (!fromAppWindow(event) || environment.remote) return null;
+  const result = await dialog.showOpenDialog(mainWindow || captureWindow, {
+    properties: ["openFile", "showHiddenFiles"],
+    title: text("选择可执行文件"),
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  return result.filePaths[0];
+});
 
 app.whenReady().then(async () => {
   if (!gotSingleInstanceLock) return;

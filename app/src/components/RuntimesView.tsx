@@ -1,3 +1,4 @@
+import { RuntimeAccess, useRuntimeAuth, authBusy } from "./RuntimeAccess";
 import { PlusIcon, RefreshCwIcon, SearchIcon, Trash2Icon, XIcon, ZapIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatEffortLabel, runtimeLabel, runtimeStatusLabel } from "../lib/format";
@@ -14,6 +15,7 @@ import { SettingsDisclosure, SettingsEntityPanel, SettingsPage, SettingsStatus }
 const RUNTIME_ORDER: readonly RuntimeKind[] = ["codex", "antigravity", "dsh", "fake"];
 
 const RESERVED_ENV_KEYS = new Set([
+  "AGENTA_RUNTIME_BINARY",
   "AGENTA_HOME",
   "AGENTA_SESSION_ID",
   "AGENTA_PORT",
@@ -304,26 +306,8 @@ export function RuntimesView() {
   const models = selected?.models.filter((model) => matchesModel(search, model.name, model.id, selected.name)) ?? [];
   const offline = connection !== "online";
 
-  const [signingIn, setSigningIn] = useState(false);
-
-  async function signInAntigravity() {
-    setSigningIn(true);
-    try {
-      const detected = await rpc<Bootstrap["runtimes"]>("runtime.loginAntigravity", {});
-      const verified = detected.some((entry) => entry.kind === "antigravity" && runtimeReady(entry));
-      await refresh();
-      if (verified) {
-        setSearch("");
-        toast(t("Antigravity 已登录，模型目录已刷新"), "success");
-      } else {
-        toast(t("未能确认登录状态，请重新检测运行时"), "warning");
-      }
-    } catch {
-      // RPC errors are displayed by the app.
-    } finally {
-      setSigningIn(false);
-    }
-  }
+  const auth = useRuntimeAuth();
+  const signingIn = authBusy(auth.codex) || authBusy(auth.antigravity);
 
   async function removeAccount() {
     if (!account || linked || removing || !window.confirm(t("移除「{0}」？原目录和登录状态会保留。", account.name))) return;
@@ -431,7 +415,7 @@ export function RuntimesView() {
                 <CodexAccountSelect value={account?.id ?? ""} showAdd disabled={removing}
                   onChange={(id) => { setAccountId(id); setSearch(""); }} />
                 {account ? (
-                  <button type="button" className="catalog-refresh" disabled={removing || offline || linked}
+                  <button type="button" className="catalog-refresh" disabled={removing || offline || linked || signingIn}
                     title={linked ? t("仍有关联的 Agent 或会话") : t("移除账号")}
                     aria-label={t("移除账号")} data-tooltip={t("移除账号")} onClick={() => void removeAccount()}>
                     <Trash2Icon size={14} aria-hidden="true" />
@@ -445,23 +429,9 @@ export function RuntimesView() {
               {account ? <code className="settings-row-meta">{account.home}</code> : null}
             </div>
           ) : null}
-          {selected.kind === "antigravity" && !selected.loggedIn && selected.available ? (
-            <div className="settings-entity-block">
-              <div className="account-identity">
-                <h3>{t("Google 个人账号")}</h3>
-                {!window.agenta?.remoteId ? (
-                  <button type="button" className="primary-button" disabled={offline || detecting || signingIn}
-                    onClick={() => void signInAntigravity()}>
-                    {signingIn ? t("等待浏览器授权…") : t("登录 Antigravity")}
-                  </button>
-                ) : null}
-              </div>
-              <p className="settings-row-meta" role="status">
-                {window.agenta?.remoteId ? t("请在远程主机登录 Antigravity 后重新检测。")
-                  : t("在浏览器中完成 Google 授权后，自动刷新模型目录。")}
-              </p>
-            </div>
-          ) : null}
+          <RuntimeAccess key={selected.kind + (account?.id ?? "")} runtime={selected}
+            accountId={account?.id} accountName={account?.name} config={bootstrap?.settings.runtimeConfig?.[selected.kind]}
+            auth={auth[selected.kind]} disabled={offline || detecting || removing} detect={detectRuntimes} />
           {selected.kind !== "fake" ? (
             <SettingsDisclosure label={t("环境变量与代理")}
               summary={t("已设置 {0} 项", Object.keys(bootstrap?.settings.runtimeEnv?.[selected.kind] ?? {}).length)}>
@@ -471,6 +441,7 @@ export function RuntimesView() {
           ) : null}
           <SettingsDisclosure label={t("连接诊断")} summary={selectedVersion}>
             <div className="settings-detail-text">{t(selected.detail)}</div>
+            {selected.checkedAt && <div className="settings-row-meta">{t("上次检测 {0}", new Date(selected.checkedAt).toLocaleString())}</div>}
             {selected.path ? <code className="runtime-binary-path">{selected.path}</code> : null}
           </SettingsDisclosure>
           <div className="settings-entity-block runtime-catalog">

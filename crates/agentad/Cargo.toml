@@ -37,3 +37,6 @@ url = "2"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"

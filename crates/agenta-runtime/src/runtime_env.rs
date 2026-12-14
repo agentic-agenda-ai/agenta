@@ -5,14 +5,15 @@
 //! `AGENTA_<RUNTIME>_*` process environment variables, without requiring global
 //! shell proxy exports.
 
-use agenta_protocol::RuntimeKind;
+use agenta_protocol::{RuntimeKind, RuntimeSettings};
 use std::collections::BTreeMap;
 
 const PROXY_KEYS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
 const SCOPED_PROXY_SUFFIXES: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"];
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 const ALLOWED_RUNTIMES: [&str; 3] = ["antigravity", "codex", "dsh"];
-const RESERVED_ENV_KEYS: [&str; 7] = [
+const RESERVED_ENV_KEYS: [&str; 8] = [
+    BINARY_OVERRIDE,
     "AGENTA_HOME",
     "AGENTA_SESSION_ID",
     "AGENTA_PORT",
@@ -76,6 +77,85 @@ pub fn normalize_runtime_env_patch(
         normalized.insert(runtime_key.to_string(), inner);
     }
     Ok(normalized)
+}
+
+fn clean_setting_field(name: &str, raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.contains(['\0', '\r', '\n']) {
+        return Err(format!("设置项「{name}」的值不能包含换行或空字符"));
+    }
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
+pub fn is_valid_auth_method(runtime: &str, method: &str) -> bool {
+    match runtime {
+        "antigravity" => matches!(
+            method,
+            "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform"
+        ),
+        "codex" => matches!(method, "chatgpt" | "apiKey"),
+        _ => false,
+    }
+}
+
+pub fn normalize_runtime_config_patch(
+    patch: BTreeMap<String, RuntimeSettings>,
+) -> Result<BTreeMap<String, RuntimeSettings>, String> {
+    let mut normalized = BTreeMap::new();
+    for (runtime, raw) in patch {
+        let runtime_key = runtime.trim();
+        if !ALLOWED_RUNTIMES.contains(&runtime_key) {
+            return Err(format!("不支持为运行时「{runtime}」配置运行环境"));
+        }
+        let binary_path = clean_setting_field("binaryPath", raw.binary_path)?;
+        if let Some(path) = &binary_path {
+            let path = std::path::Path::new(path);
+            if !path.is_absolute() || !path.is_file() {
+                return Err("请选择有效的可执行文件绝对路径".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if path.metadata().map_err(|e| e.to_string())?.permissions().mode() & 0o111 == 0 {
+                    return Err("所选文件没有执行权限".into());
+                }
+            }
+        }
+        let auth_method = clean_setting_field("authMethod", raw.auth_method)?;
+        if let Some(method) = auth_method.as_deref() {
+            if !is_valid_auth_method(runtime_key, method) {
+                return Err(format!(
+                    "运行时「{runtime_key}」不支持登录方式「{method}」"
+                ));
+            }
+        }
+        let gcp_project = clean_setting_field("gcpProject", raw.gcp_project)?;
+        let gcp_location = clean_setting_field("gcpLocation", raw.gcp_location)?;
+        normalized.insert(
+            runtime_key.to_string(),
+            RuntimeSettings {
+                binary_path,
+                auth_method,
+                gcp_project,
+                gcp_location,
+            },
+        );
+    }
+    Ok(normalized)
+}
+
+// Internal launch metadata never becomes a process environment variable.
+pub const BINARY_OVERRIDE: &str = "AGENTA_RUNTIME_BINARY";
+
+pub fn configured_binary(env: &BTreeMap<String, String>) -> Option<std::path::PathBuf> {
+    env.get(BINARY_OVERRIDE).map(std::path::PathBuf::from)
 }
 
 pub fn redact_proxy_url(url: &str) -> String {

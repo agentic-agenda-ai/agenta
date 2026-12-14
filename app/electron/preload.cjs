@@ -67,6 +67,7 @@ contextBridge.exposeInMainWorld("agenta", {
     getPathForFile: (file) => (typeof webUtils?.getPathForFile === "function" ? webUtils.getPathForFile(file) : ""),
     inspectLocalPath: (target) => ipcRenderer.invoke("agenta:inspect-local-path", target),
     pickDirectory: () => ipcRenderer.invoke("agenta:pick-directory"),
+    pickFile: () => ipcRenderer.invoke("agenta:pick-file"),
   }),
   onCaptureFocus: (callback) => {
     const listener = () => callback();

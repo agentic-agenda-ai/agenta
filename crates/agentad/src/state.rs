@@ -34,6 +34,7 @@ pub struct AppState {
     pub acp_model_updates: Arc<Mutex<()>>,
     pub broadcast_tx: broadcast::Sender<ServerEvent>,
     pub sources: Arc<RwLock<Vec<SourceInfo>>>,
+    pub runtime_auth: Arc<crate::runtime_auth::RuntimeAuthManager>,
     pub lark_setup: Arc<crate::feishu::SetupManager>,
     pub lark_bindings: Arc<Mutex<()>>,
     pub source_manager: Arc<Mutex<Option<SourceManager>>>,
@@ -70,7 +71,7 @@ impl AppState {
                 store.save_settings(&settings).await?;
             }
         }
-        let runtime_env = settings.runtime_env;
+        let runtime_env = crate::runtime_auth::environments(&home, &settings, None).await;
         let runtimes = detect_runtimes(&home, &runtime_env).await;
         for runtime in &runtimes {
             tracing::info!(
@@ -108,6 +109,7 @@ impl AppState {
             acp_model_updates: Default::default(),
             broadcast_tx,
             sources: Arc::new(RwLock::new(Vec::new())),
+            runtime_auth: Default::default(),
             lark_setup: Default::default(),
             lark_bindings: Default::default(),
             source_manager: Arc::new(Mutex::new(None)),
@@ -245,12 +247,10 @@ impl AppState {
     }
 
     pub async fn refresh_runtimes(&self) -> Vec<RuntimeInfo> {
-        let runtime_env = self
-            .store
-            .settings(&self.home.to_string_lossy())
-            .await
-            .map(|settings| settings.runtime_env)
-            .unwrap_or_default();
+        let runtime_env = match self.store.settings(&self.home.to_string_lossy()).await {
+            Ok(settings) => crate::runtime_auth::environments(&self.home, &settings, None).await,
+            Err(_) => BTreeMap::new(),
+        };
         let runtimes = detect_runtimes(&self.home, &runtime_env).await;
         *self.runtimes.write().await = runtimes.clone();
         let _ = self.broadcast_tx.send(ServerEvent::Runtimes {
@@ -283,8 +283,7 @@ impl AppState {
         let Ok(settings) = self.store.settings(&self.home.to_string_lossy()).await else {
             return BTreeMap::new();
         };
-        settings
-            .runtime_env
+        crate::runtime_auth::environments(&self.home, &settings, Some(runtime)).await
             .get(runtime.as_str())
             .cloned()
             .unwrap_or_default()
@@ -297,7 +296,7 @@ impl AppState {
         let settings = self.store.settings(&self.home.to_string_lossy()).await?;
         Ok(self
             .runtime_manager
-            .subscription_quotas(runtime, &self.home, &self.codex_source_home, &settings.runtime_env)
+            .subscription_quotas(runtime, &self.home, &self.codex_source_home, &crate::runtime_auth::environments(&self.home, &settings, runtime).await)
             .await)
     }
 

@@ -16,8 +16,10 @@ function codexFixture() {
   const fs = require("node:fs");
   const path = require("node:path");
   if (process.argv.includes("--version")) return console.log("codex-cli 1.0");
-  if (process.argv.includes("login")) return console.log("Logged in");
   const home = process.env.CODEX_HOME;
+  const credentials = path.join(home, "auth.json");
+  const signedIn = () => path.basename(home) === "default" || fs.existsSync(credentials);
+  if (process.argv.includes("login")) return process.exit(signedIn() ? 0 : 1);
   const work = path.basename(home) === "work";
   const newer = fs.existsSync(path.join(home, "refresh"));
   const model = (id, name) => ({
@@ -26,8 +28,16 @@ function codexFixture() {
     defaultReasoningEffort: "medium", serviceTiers: [{ id: "priority" }],
   });
   require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
-    const { method, id } = JSON.parse(line);
+    const { method, id, params } = JSON.parse(line);
+    if (method === "account/read") return console.log(JSON.stringify({ id, result: {
+      account: signedIn() ? { type: "chatgpt", email: path.basename(home) + "@example.test" } : null,
+    } }));
     if (!id) return;
+    if (method === "account/login/start" && params.type === "apiKey") {
+      if (params.apiKey !== "fixture-key") throw new Error("unexpected login");
+      fs.writeFileSync(credentials, "{}");
+    }
+    if (method === "account/logout") fs.rmSync(credentials, { force: true });
     const data = work ? [model("company/dev", "Work Model")] : [model("codex-base", "Codex Base")];
     if (newer) data.push({ ...model("gpt-6.3-astra", "GPT-6.3-Astra"), isDefault: false });
     console.log(JSON.stringify({ id, result: method === "model/list" ? { data } : {} }));
@@ -48,7 +58,7 @@ async function run() {
   mkdirSync(source);
   writeFileSync(join(work, "auth.json"), "{}");
   writeFileSync(bin, "#!/usr/bin/env node\n(" + codexFixture + ")()", { mode: 0o700 });
-  daemon = spawn(resolve(root, "../target/debug/agentad"), [], {
+  daemon = spawn(process.env.AGENTA_AGENTAD_BIN || resolve(root, "../target/debug/agentad"), [], {
     env: { ...process.env, HOME: profile, AGENTA_HOME: home, AGENTA_PORT: "0", CODEX_HOME: source,
       AGENTA_CODEX_BIN: bin, AGENTA_DSH_BIN: "/usr/bin/false", AGENTA_ANTIGRAVITY_ACP_CMD: "/usr/bin/false" },
     stdio: ["ignore", "pipe", "inherit"],
@@ -170,6 +180,28 @@ async function run() {
     await page(() => document.documentElement.dataset.colorScheme = "light");
     await click(".settings-nav-item", "运行时");
     await screenshot("light");
+    await find(".runtime-access", "default@example.test");
+    await click(".account-identity button", "添加账号");
+    await input(".codex-account-form input[id$='-name']", "新增账号");
+    await click(".modal-foot button", "创建账号目录");
+    await find(".runtime-access .primary-button", "登录");
+    await input(".runtime-access select", "apiKey");
+    await input(".runtime-access input[type=password]", "fixture-key");
+    await click(".runtime-access button", "保存并验证");
+    await find(".runtime-access button", "退出登录");
+    const afterLogin = await rpc("app.bootstrap");
+    const created = afterLogin.codexAccounts.find((entry) => entry.name === "新增账号");
+    assert.equal(created.runtime.loggedIn, true);
+    assert.ok(!JSON.stringify(afterLogin).includes("fixture-key"));
+    assert.ok(!JSON.stringify(await rpc("runtime.auth.status", {})).includes("fixture-key"));
+    await page(() => { window.confirm = () => true; });
+    await click(".runtime-access button", "退出登录");
+    await find(".runtime-access .primary-button", "保存并验证");
+    const afterLogout = await rpc("app.bootstrap");
+    assert.equal(afterLogout.codexAccounts.find((entry) => entry.id === created.id).runtime.loggedIn, false);
+    assert.equal(afterLogout.codexAccounts.find((entry) => entry.id === account.id).runtime.loggedIn, true);
+    assert.equal(afterLogout.runtimes.find((entry) => entry.kind === "codex").loggedIn, true);
+    await page(() => { delete window.confirm; });
     await click(".settings-back");
     await find(".todo-row");
     await screenshot("todos-light");
@@ -192,7 +224,7 @@ async function run() {
     await find(".picker-model-name", "GPT-6.3-Astra");
     assert.equal(await page(() => document.querySelectorAll(".picker-model-row").length), 1);
     await screenshot("chat");
-    console.log("PASS: Codex refresh, normalized search, scoped draft catalogs and effort persistence");
+    console.log("PASS: Codex profile creation, sign-in, isolated logout, refresh, search, scoped catalogs and effort persistence");
   } catch (error) {
     await screenshot("failure");
     throw error;

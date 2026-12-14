@@ -23,6 +23,8 @@ pub async fn detect_runtimes(
         detect_antigravity(home, runtime_env.get("antigravity").unwrap_or(&empty)),
     );
     let fake = RuntimeInfo {
+        account_label: None,
+        checked_at: Some(chrono::Utc::now()),
         model_source: None,
         kind: RuntimeKind::Fake,
         name: "Fake Agent".to_string(),
@@ -90,6 +92,7 @@ fn find_binary_with_path(name: &str, known: &[&str], configured: Option<&String>
 }
 
 pub(crate) fn codex_binary(configured: &BTreeMap<String, String>) -> Option<PathBuf> {
+    if let Some(bin) = crate::runtime_env::configured_binary(configured) { return Some(bin); }
     find_binary_with_path("codex", &["/opt/homebrew/bin/codex", "/usr/local/bin/codex"], configured.get("PATH"))
 }
 
@@ -145,6 +148,8 @@ pub async fn detect_codex(
 ) -> RuntimeInfo {
     let Some(path) = codex_binary(configured) else {
         return RuntimeInfo {
+            account_label: None,
+            checked_at: Some(chrono::Utc::now()),
             model_source: Some(ModelCatalogSource::Unavailable),
             kind: RuntimeKind::Codex,
             name: "Codex".to_string(),
@@ -181,8 +186,9 @@ pub async fn detect_codex(
     } else {
         "未检测到登录状态，请检查此账号的 Codex 登录。".to_string()
     };
+    let mut account_label = None;
     let (model_source, models) = match result {
-        Ok(models) => (ModelCatalogSource::Live, models),
+        Ok((models, label)) => { account_label = label; (ModelCatalogSource::Live, models) },
         Err(error) => {
             tracing::warn!(%error, "failed to query codex models");
             let home = account_home
@@ -203,6 +209,8 @@ pub async fn detect_codex(
         }
     };
     RuntimeInfo {
+        account_label,
+        checked_at: Some(chrono::Utc::now()),
         model_source: Some(model_source),
         kind: RuntimeKind::Codex,
         name: "Codex".to_string(),
@@ -238,7 +246,7 @@ async fn check_codex_login(mut command: Command) -> bool {
     matches!(output, Ok(Ok(output)) if output.status.success())
 }
 
-async fn query_codex_models(mut command: Command) -> Result<Vec<ModelInfo>> {
+async fn query_codex_models(mut command: Command) -> Result<(Vec<ModelInfo>, Option<String>)> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut child = command
             .arg("app-server")
@@ -260,10 +268,11 @@ async fn query_codex_models(mut command: Command) -> Result<Vec<ModelInfo>> {
 async fn read_catalog(
     mut input: impl tokio::io::AsyncWrite + Unpin,
     output: impl tokio::io::AsyncRead + Unpin,
-) -> Result<Vec<ModelInfo>> {
+) -> Result<(Vec<ModelInfo>, Option<String>)> {
     let mut lines = BufReader::new(output).lines();
     let mut models = Vec::new();
     let mut cursors = HashSet::new();
+    let mut account_label = None;
     let mut request = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
@@ -284,6 +293,14 @@ async fn read_catalog(
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if value["id"] == 0 {
+                let account = &value["result"]["account"];
+                account_label = match account["type"].as_str() {
+                    Some("apiKey") => Some("OpenAI API Key".into()),
+                    Some("chatgpt") => account["email"].as_str().map(str::to_owned),
+                    _ => None,
+                };
+            }
             if value["id"].as_u64() == Some(id) && value.get("method").is_none() {
                 break value;
             }
@@ -296,6 +313,7 @@ async fn read_catalog(
             input
                 .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n")
                 .await?;
+            input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n").await?;
         } else {
             let result = &response["result"];
             let data = result["data"]
@@ -316,7 +334,7 @@ async fn read_catalog(
     if models.is_empty() {
         return Err(anyhow!("model/list returned no visible models"));
     }
-    Ok(models)
+    Ok((models, account_label))
 }
 
 fn append_models(models: &mut Vec<ModelInfo>, data: &[Value], cached: bool) {
@@ -402,7 +420,7 @@ async fn cached_models(home: &Path) -> Vec<ModelInfo> {
 }
 
 async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
-    let path = acp::dsh_binary();
+    let path = crate::runtime_env::configured_binary(configured).or_else(acp::dsh_binary);
     let version = match &path {
         Some(path) => command_version(path, &["--version"]).await,
         None => None,
@@ -421,6 +439,8 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
     }];
     let Some(path) = path else {
         return RuntimeInfo {
+            account_label: None,
+            checked_at: Some(chrono::Utc::now()),
             model_source: None,
             kind: RuntimeKind::Dsh,
             name: "DeepSeek Harness".to_string(),
@@ -478,6 +498,8 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
     let detail = append_proxy_detail(detail, &resolved);
 
     RuntimeInfo {
+        account_label: None,
+        checked_at: Some(chrono::Utc::now()),
         model_source: None,
         kind: RuntimeKind::Dsh,
         name: "DeepSeek Harness".to_string(),
@@ -494,7 +516,7 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
 }
 
 async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
-    let path = acp::antigravity_binary();
+    let path = crate::runtime_env::configured_binary(configured).or_else(acp::antigravity_binary);
     let fallback = vec![ModelInfo {
         id: "gemini-pro".to_string(),
         name: "Gemini Pro".to_string(),
@@ -506,6 +528,8 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
     }];
     let resolved = resolve_runtime_env(RuntimeKind::Antigravity, configured);
     let mut info = RuntimeInfo {
+        account_label: None,
+        checked_at: Some(chrono::Utc::now()),
         model_source: None,
         kind: RuntimeKind::Antigravity,
         name: "Antigravity".into(),
@@ -525,9 +549,9 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
             info.available = true;
             info.adapter_ready = true;
             info.auth_status = probe.auth_status;
-            if info.auth_status == Some(RuntimeAuthStatus::Unverified)
-                && acp::antigravity_signed_in(configured).await
-            {
+            let (signed_in, label) = acp::antigravity_account(configured).await;
+            info.account_label = label;
+            if info.auth_status == Some(RuntimeAuthStatus::Unverified) && signed_in {
                 info.auth_status = Some(RuntimeAuthStatus::Authenticated);
             }
             info.logged_in = info.auth_status == Some(RuntimeAuthStatus::Authenticated);
@@ -586,7 +610,7 @@ mod tests {
             json!({"id":3,"result":{"data":[{"model":"first"},{"id":"latest","supportedReasoningEfforts":[{"reasoningEffort":"ultra"}],"serviceTiers":[{"id":"priority"}]}]}}),
         ].map(|v| v.to_string()).join("\n");
         let mut sent = vec![];
-        let models = read_catalog(&mut sent, replies.as_bytes()).await.unwrap();
+        let (models, _) = read_catalog(&mut sent, replies.as_bytes()).await.unwrap();
         assert_eq!(models.len(), 2);
         assert!(models[0].is_default);
         assert_eq!(models[1].id, "latest");
@@ -598,7 +622,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(requests[1]["method"], "initialized");
-        assert_eq!(requests[3]["params"]["cursor"], "more");
+        assert_eq!(requests[4]["params"]["cursor"], "more");
     }
 
     #[tokio::test]
