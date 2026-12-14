@@ -1008,3 +1008,261 @@ async fn session_resume_codex_uses_empty_input_on_the_original_thread() {
     let _ = consumer.await;
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn startup_auto_resumes_unpaused_queue_after_restart_continuation_completes() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    state
+        .store
+        .save_conversation_queue(
+            &session.id,
+            &json!({
+                "entries": [{
+                    "id": "queued-after-restart",
+                    "text": "deliver after auto resume",
+                    "attachments": [],
+                }],
+                "paused": false,
+                "sending_id": null,
+            }),
+        )
+        .await
+        .unwrap();
+    session.turn_id = Some("interrupted-turn".into());
+    session.status = SessionStatus::Running;
+    let mut started = SessionEvent::new(&session.id, 0, SessionEventKind::TurnStarted);
+    started.status = Some("inProgress".into());
+    started.data = Some(json!({
+        "threadId": session.native_session_id,
+        "turn": {"id": session.turn_id, "status": "inProgress"},
+    }));
+    state
+        .store
+        .save_session_with_event(&mut session, &mut started)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        service::recover_active_sessions(&state.store)
+            .await
+            .unwrap(),
+        1
+    );
+    conversation_queue::recover(&state).await.unwrap();
+    // Safe before continuation begins: still paused until daemonRestart confirms.
+    let recovered_queue = conversation_queue::list(&state, &session.id).await.unwrap();
+    assert!(recovered_queue.paused);
+    assert_eq!(recovered_queue.messages.len(), 1);
+
+    let mut updates = state.broadcast_tx.subscribe();
+    run_startup_recovery(&state).await;
+    let pending = wait_for_approval(&mut updates, &session.id).await;
+    let during_continuation = conversation_queue::list(&state, &session.id).await.unwrap();
+    assert!(!during_continuation.paused);
+    assert_eq!(during_continuation.messages.len(), 1);
+    assert_eq!(during_continuation.messages[0].id, "queued-after-restart");
+
+    dispatch(
+        &state,
+        "session.approve",
+        Some(json!({
+            "sessionId": session.id, "approvalId": pending.id, "decision": "accept",
+        })),
+    )
+    .await
+    .unwrap();
+    // After the continued turn ends, the queued message is automatically started.
+    let next_approval = wait_for_approval(&mut updates, &session.id).await;
+    let drained = conversation_queue::list(&state, &session.id).await.unwrap();
+    assert!(drained.messages.is_empty());
+    assert!(!drained.paused);
+
+    dispatch(
+        &state,
+        "session.approve",
+        Some(json!({
+            "sessionId": session.id, "approvalId": next_approval.id, "decision": "accept",
+        })),
+    )
+    .await
+    .unwrap();
+    let completed = wait_for_input(&mut updates, &session.id).await;
+    assert_eq!(completed.status, SessionStatus::WaitingInput);
+
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    assert!(history.iter().any(|event| {
+        event.kind == SessionEventKind::UserMessage
+            && event.text.as_deref() == Some("deliver after auto resume")
+            && event
+                .data
+                .as_ref()
+                .and_then(|data| data.get("queueId"))
+                .and_then(|value| value.as_str())
+                == Some("queued-after-restart")
+    }));
+
+    let frames = wire(&state.home.join("bin")).await;
+    let starts: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "turn/start")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["params"]["input"], json!([]));
+    assert_eq!(
+        starts[1]["params"]["input"][0]["text"],
+        "deliver after auto resume"
+    );
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn startup_keeps_queue_paused_after_restart_when_continuation_fails_or_unconfirmed_send() {
+    // Subcase A: unconfirmed sending_id before restart stays paused even after continuation succeeds.
+    {
+        let (state, events) = fixture_with_events().await;
+        let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+        let mut session = codex_worktree_before_turn(&state).await;
+        state
+            .store
+            .save_conversation_queue(
+                &session.id,
+                &json!({
+                    "entries": [{
+                        "id": "unconfirmed",
+                        "text": "unconfirmed followup",
+                        "attachments": [],
+                    }],
+                    "paused": false,
+                    "sending_id": "unconfirmed",
+                }),
+            )
+            .await
+            .unwrap();
+        session.turn_id = Some("interrupted-turn".into());
+        session.status = SessionStatus::Running;
+        let mut started = SessionEvent::new(&session.id, 0, SessionEventKind::TurnStarted);
+        started.status = Some("inProgress".into());
+        started.data = Some(json!({
+            "threadId": session.native_session_id,
+            "turn": {"id": session.turn_id, "status": "inProgress"},
+        }));
+        state
+            .store
+            .save_session_with_event(&mut session, &mut started)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            service::recover_active_sessions(&state.store)
+                .await
+                .unwrap(),
+            1
+        );
+        conversation_queue::recover(&state).await.unwrap();
+        let recovered_queue = conversation_queue::list(&state, &session.id).await.unwrap();
+        assert!(recovered_queue.paused);
+        assert!(recovered_queue
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("未收到确认")));
+
+        let mut updates = state.broadcast_tx.subscribe();
+        run_startup_recovery(&state).await;
+        let pending = wait_for_approval(&mut updates, &session.id).await;
+        dispatch(
+            &state,
+            "session.approve",
+            Some(json!({
+                "sessionId": session.id, "approvalId": pending.id, "decision": "accept",
+            })),
+        )
+        .await
+        .unwrap();
+        let completed = wait_for_input(&mut updates, &session.id).await;
+        assert_eq!(completed.status, SessionStatus::WaitingInput);
+
+        let held = conversation_queue::list(&state, &session.id).await.unwrap();
+        assert!(held.paused);
+        assert!(held.error.is_some());
+        assert_eq!(held.messages.len(), 1);
+        assert_eq!(held.messages[0].id, "unconfirmed");
+        let history = state.store.list_events(&session.id, None).await.unwrap();
+        assert!(!history.iter().any(|event| {
+            event.kind == SessionEventKind::UserMessage
+                && event.text.as_deref() == Some("unconfirmed followup")
+        }));
+
+        consumer.abort();
+        let _ = consumer.await;
+        cleanup(state).await;
+    }
+
+    // Subcase B: continuation fails -> queue stays paused and undelivered.
+    {
+        let (state, events) = fixture_with_events().await;
+        let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+        let mut session = codex_worktree_before_turn(&state).await;
+        state
+            .store
+            .save_conversation_queue(
+                &session.id,
+                &json!({
+                    "entries": [{
+                        "id": "queued-after-failure",
+                        "text": "do not send on failure",
+                        "attachments": [],
+                    }],
+                    "paused": false,
+                    "sending_id": null,
+                }),
+            )
+            .await
+            .unwrap();
+        session.turn_id = Some("interrupted-turn".into());
+        session.status = SessionStatus::Running;
+        let mut started = SessionEvent::new(&session.id, 0, SessionEventKind::TurnStarted);
+        started.status = Some("inProgress".into());
+        started.data = Some(json!({
+            "threadId": session.native_session_id,
+            "turn": {"id": session.turn_id, "status": "inProgress"},
+        }));
+        state
+            .store
+            .save_session_with_event(&mut session, &mut started)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            service::recover_active_sessions(&state.store)
+                .await
+                .unwrap(),
+            1
+        );
+        conversation_queue::recover(&state).await.unwrap();
+        let bin = state.home.join("bin");
+        fs::write(bin.join("reject-turn"), "").await.unwrap();
+
+        run_startup_recovery(&state).await;
+        let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, SessionStatus::Interrupted);
+
+        let held = conversation_queue::list(&state, &session.id).await.unwrap();
+        assert!(held.paused);
+        assert_eq!(held.messages.len(), 1);
+        assert_eq!(held.messages[0].id, "queued-after-failure");
+        let history = state.store.list_events(&session.id, None).await.unwrap();
+        assert!(!history.iter().any(|event| {
+            event.kind == SessionEventKind::UserMessage
+                && event.text.as_deref() == Some("do not send on failure")
+        }));
+
+        consumer.abort();
+        let _ = consumer.await;
+        cleanup(state).await;
+    }
+}

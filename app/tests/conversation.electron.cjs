@@ -165,6 +165,7 @@ function installFixture() {
         case "session.changeSources": return respond(sources);
         case "session.changes": return respond(params.source.kind === "uncommitted" ? { diff: "", stat: "" } : diff);
         case "session.artifacts": return respond([report]);
+        case "session.resolveFile": return respond(report);
         case "session.artifactPreview": return respond({ content: "Report contents", truncated: false });
         case "conversation.searchFiles": return respond(params.query === "draftfile"
           ? [{ name: "draftfile.md", dir: "notes", path: "notes/draftfile.md" }] : []);
@@ -1737,13 +1738,40 @@ async function run() {
         + "也可查看 [同一技能](/home/demo/.codex/skills/fixture-skill/SKILL.md)。"
         + "保留 `$fixture-skill` 和 $UNKNOWN。\n\n```sh\n$fixture-skill\n```",
     }));
-    await until(() => document.querySelectorAll(".transcript-rows .md .conversation-skill-token").length === 3);
-    await click(".transcript-rows .md .conversation-skill-token", "同一技能");
+    await until(() => document.querySelectorAll(".transcript-rows .event.assistant .md .conversation-skill-token").length === 3);
+    await shows(".user-message .md .conversation-skill-token", "$maas-mixinfer-diagnosis");
+    await click(".transcript-rows .event.assistant .md .conversation-skill-token", "同一技能");
     await shows(skillDialog + " h2", "fixture-skill");
     await dismissSkill();
-    await click(".transcript-rows .md .conversation-skill-token", "技能说明");
+    await click(".transcript-rows .event.assistant .md .conversation-skill-token", "技能说明");
     await shows(skillDialog + " h2", "fixture-skill");
     await dismissSkill();
+    const markdownUserText = "请按 **加粗** 和 `inline_code` 检查\n第二行保留换行\n\n- 列表项 `report.md`\n- 使用 $maas-mixinfer-diagnosis";
+    await page((text) => window.fixture.event("user_message", {}, { text }), markdownUserText);
+    await until(() => [...document.querySelectorAll(".user-message .md strong")].some((el) => el.textContent === "加粗"));
+    assert.deepEqual(await page(() => {
+      const bubble = [...document.querySelectorAll(".user-message")].at(-1);
+      return {
+        strong: [...bubble.querySelectorAll("strong")].map((el) => el.textContent),
+        codes: [...bubble.querySelectorAll("code")].map((el) => el.textContent),
+        listItems: bubble.querySelectorAll("ul > li").length,
+        hasSkill: Boolean(bubble.querySelector(".conversation-skill-token")),
+        rawAsterisks: bubble.textContent.includes("**加粗**"),
+        firstParagraph: bubble.querySelector("p")?.textContent ?? "",
+      };
+    }), {
+      strong: ["加粗"],
+      codes: ["inline_code", "report.md"],
+      listItems: 2,
+      hasSkill: true,
+      rawAsterisks: false,
+      firstParagraph: "请按 加粗 和 inline_code 检查\n第二行保留换行",
+    });
+    await click(".user-message .md .conversation-file-link", "report.md");
+    await shows(activeArtifact, "Report contents");
+    assert.deepEqual(await lastCall("session.resolveFile"), { sessionId: "project", path: "report.md" });
+    await click(openedTabs, "Project transcript");
+    await shows(".transcript-rows", "请按 加粗 和 inline_code 检查");
     log("CONV-SKILL-TRANSCRIPT");
     const legacyHandoff = "This session was recorded with model `gpt-before` but is resuming with `gpt-after`. "
       + "Consider switching back to `gpt-before` as it may affect Codex performance.";

@@ -144,7 +144,49 @@
   font-size: 14px;
   line-height: 1.55;
   overflow-wrap: anywhere;
+}
+
+:is(.user-message, .qa-answer-body) .md.chat-markdown {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+  max-width: 100%;
+}
+
+:is(.user-message, .qa-answer-body) .md.chat-markdown li {
   white-space: pre-wrap;
+}
+
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown :is(p, ul, ol, blockquote, .md-alert, .chat-markdown-codeblock, .md-table) {
+  margin: 6px 0;
+}
+
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin: 10px 0 4px;
+  color: inherit;
+}
+
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown h1 { font-size: 16px; }
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown h2 { font-size: 15px; }
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown h3 { font-size: 14.5px; }
+
+:is(.user-message, .qa-answer-body) .md.chat-markdown > :first-child,
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown > :first-child {
+  margin-top: 0;
+}
+
+:is(.user-message, .qa-answer-body) .md.chat-markdown > :last-child,
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+:is(.user-message, .qa-answer-body) .md :not(pre) > code {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown :not(pre) > code {
+  background: color-mix(in srgb, var(--t3-contrast-message-foreground) 11%, transparent);
+  color: inherit;
 }
 
 .t3-chat-scope .todo-session-body .event.assistant {

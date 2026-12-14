@@ -28,6 +28,8 @@ struct QueueEntry {
 struct Queue {
     entries: Vec<QueueEntry>,
     paused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paused_by_restart: bool,
     sending_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     steering: bool,
@@ -193,6 +195,7 @@ async fn append_message(
     // A queue request can reach the daemon just after the stop was recorded.
     if matches!(session.status, SessionStatus::Interrupted | SessionStatus::Failed) {
         queue.paused = true;
+        queue.paused_by_restart = false;
     }
     queue.entries.push(QueueEntry {
         id: uuid::Uuid::new_v4().to_string(),
@@ -249,6 +252,7 @@ pub(crate) async fn pause_on(
     // Keep the pause even if the queue is currently empty. A follow-up can
     // arrive before the runtime acknowledges the interrupt.
     queue.paused = true;
+    queue.paused_by_restart = false;
     Store::save_conversation_queue_on(conn, session_id, &queue).await
 }
 
@@ -373,6 +377,7 @@ pub(crate) async fn resume(state: &AppState, session_id: &str) -> Result<Convers
     if queue.paused && !queue.entries.is_empty() {
         queue.error = None;
         queue.paused = false;
+        queue.paused_by_restart = false;
         save(state, session_id, &queue).await?;
         if !busy(&session) && queue.sending_id.is_none() {
             deliver(state, &session, &mut queue, 0, false).await?;
@@ -386,10 +391,11 @@ pub(crate) async fn pause(state: &AppState, session_id: &str) -> Result<(), RpcE
     if queue.entries.is_empty() {
         // As in pause_on, a follow-up can arrive after stop but before the
         // provider reports the outcome, which can still be a normal success.
-        if !queue.paused && state.store.get_session(session_id).await.map_err(internal)?
+        if (!queue.paused || queue.paused_by_restart) && state.store.get_session(session_id).await.map_err(internal)?
             .is_some_and(|s| matches!(s.status, SessionStatus::Running | SessionStatus::WaitingApproval))
         {
             queue.paused = true;
+            queue.paused_by_restart = false;
             state.store.save_conversation_queue(session_id, &queue).await.map_err(internal)?;
             state.broadcast(ServerEvent::ConversationQueueChanged { session_id: session_id.into() });
         }
@@ -404,8 +410,9 @@ pub(crate) async fn pause(state: &AppState, session_id: &str) -> Result<(), RpcE
         state.runtime_manager.stop_for_history(session_id).await.map_err(internal)?;
         return pause_stopped(state, session_id).await.map_err(internal);
     }
-    if !queue.paused {
+    if !queue.paused || queue.paused_by_restart {
         queue.paused = true;
+        queue.paused_by_restart = false;
         save(state, session_id, &queue).await?;
     }
     Ok(())
@@ -427,6 +434,7 @@ pub(crate) async fn pause_for_handoff(state: &AppState, session: &Session) -> Re
         }
     }
     queue.paused = true;
+    queue.paused_by_restart = false;
     save(state, &session.id, &queue).await
 }
 
@@ -624,6 +632,7 @@ fn codex_prompt_options(
 
 async fn pause_with_error(state: &AppState, id: &str, queue: &mut Queue, error: String) -> Result<(), RpcError> {
     queue.paused = true;
+    queue.paused_by_restart = false;
     queue.sending_id = None;
     queue.steering = false;
     // A bare terminal status often follows the provider's detailed error.
@@ -650,6 +659,11 @@ pub(crate) async fn after_event(
     let accepted = accepted_id(event);
     let status = event.status.as_deref();
     let ready = event.kind == SessionEventKind::Status && status == Some("waiting_input");
+    let restarted_auto_resume = current_turn
+        && event.kind == SessionEventKind::Notice
+        && event.data.as_ref().is_some_and(|data| {
+            data["autoResume"] == true && data["reason"] == "daemonRestart"
+        });
     let failed = match event.kind {
         // Both Codex and ACP report transport retries as Error. A late error
         // carries a top-level turnId, unlike the nested ID on TurnCompleted.
@@ -664,12 +678,12 @@ pub(crate) async fn after_event(
         }
         _ => false,
     };
-    if accepted.is_none() && !ready && !failed {
+    if accepted.is_none() && !ready && !failed && !restarted_auto_resume {
         return Ok(());
     }
     let mut queue = load(state, &session.id).await?;
     if queue.entries.is_empty() {
-        if queue.paused && !busy(session) {
+        if (queue.paused || queue.paused_by_restart) && !busy(session) {
             // No follow-up arrived before the stop settled. Do not pause a future turn.
             save(state, &session.id, &queue).await?;
         }
@@ -683,11 +697,22 @@ pub(crate) async fn after_event(
         if accepted_steer {
             advance_after_steer(state, session, &mut queue).await?;
         }
+    } else if restarted_auto_resume {
+        if queue.paused
+            && queue.paused_by_restart
+            && queue.error.is_none()
+            && queue.sending_id.is_none()
+        {
+            queue.paused = false;
+            queue.paused_by_restart = false;
+            save(state, &session.id, &queue).await?;
+        }
     } else if failed {
         let error = event.text.clone().unwrap_or_default();
         if queue.steering {
             // A terminal event does not settle the separate turn/steer request.
             queue.paused = true;
+            queue.paused_by_restart = false;
             if !error.is_empty() {
                 queue.error = Some(error);
             }
@@ -698,6 +723,7 @@ pub(crate) async fn after_event(
     } else if !queue.paused
         && queue.sending_id.is_none()
         && !busy(session)
+        && session.status == SessionStatus::WaitingInput
         && !state.runtime_manager.awaits_user_input(&session.id).await
     {
         deliver(state, session, &mut queue, 0, false).await?;
@@ -707,9 +733,18 @@ pub(crate) async fn after_event(
 
 /// Recover delivery state after the old runtime can no longer acknowledge it.
 pub(crate) async fn pause_stopped(state: &AppState, session_id: &str) -> anyhow::Result<()> {
+    pause_stopped_inner(state, session_id, false).await
+}
+
+async fn pause_stopped_inner(
+    state: &AppState,
+    session_id: &str,
+    by_restart: bool,
+) -> anyhow::Result<()> {
     let Some(mut queue) = state.store.conversation_queue::<Queue>(session_id).await? else {
         return Ok(());
     };
+    let was_paused_manually = queue.paused && !queue.paused_by_restart;
     if let Some(id) = queue.sending_id.take() {
         queue.steering = false;
         // The receipt is normally at the tail. Avoid loading a long transcript
@@ -731,12 +766,13 @@ pub(crate) async fn pause_stopped(state: &AppState, session_id: &str) -> anyhow:
         }
     }
     queue.paused = true;
+    queue.paused_by_restart = by_restart && !was_paused_manually && queue.error.is_none();
     save(state, session_id, &queue).await.map_err(|error| anyhow::anyhow!(error.message))
 }
 
 pub(crate) async fn recover(state: &AppState) -> anyhow::Result<()> {
     for session in state.store.list_sessions().await? {
-        pause_stopped(state, &session.id).await?;
+        pause_stopped_inner(state, &session.id, true).await?;
     }
     Ok(())
 }

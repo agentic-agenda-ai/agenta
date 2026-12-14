@@ -29,9 +29,8 @@ import {
 import type { Session, SessionEvent } from "../protocol";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { conversationRecovery } from "../lib/conversationRecovery";
-import { ConversationSkillLink, type SkillLinks } from "./ConversationSkillLink";
+import type { SkillLinks } from "./ConversationSkillLink";
 import { useSkillInspector } from "./ConversationSkillDialog";
-import { skillMentionRanges } from "../lib/skillMentions";
 import { useConversationSkills } from "./useConversationSkills";
 import {
   captureConversationScroll, getConversationScrollPosition, restoreConversationScroll, saveConversationScrollPosition,
@@ -482,7 +481,14 @@ const ConversationLog = memo(function ConversationLog({
   const renderedRows = [...renderedDisplayRows];
   const hasUnmatchedOptimistic = unmatchedOptimistic.length > 0;
   for (const pendingMessage of unmatchedOptimistic) {
-    renderedRows.push(<OptimisticMessageRow key={pendingMessage.id} entry={pendingMessage} skillLinks={skillLinks} />);
+    renderedRows.push(
+      <OptimisticMessageRow
+        key={pendingMessage.id}
+        entry={pendingMessage}
+        skillLinks={skillLinks}
+        onOpenFile={openFile}
+      />,
+    );
   }
   if (work) {
     const beforeSeq = work.beforeSeq ?? Infinity;
@@ -547,19 +553,6 @@ const ConversationLog = memo(function ConversationLog({
     </div>
   );
 });
-
-function UserMessageText({ text, links }: { text: string; links: SkillLinks }) {
-  const ranges = skillMentionRanges(text, links.names);
-  if (!ranges.length) return text;
-  const parts: ReactNode[] = [];
-  let offset = 0;
-  for (const { from, to, name } of ranges) {
-    parts.push(text.slice(offset, from),
-      <ConversationSkillLink key={from} name={name} links={links} />);
-    offset = to;
-  }
-  return <>{parts}{text.slice(offset)}</>;
-}
 
 const MessageRow = memo(function MessageRow({
   entry,
@@ -636,12 +629,12 @@ const MessageRow = memo(function MessageRow({
                 </div>
               </details>
               <div className="qa-answer-body" ref={body} data-thread-find-text="true">
-                {qa.answer}
+                <Markdown skillLinks={skillLinks} text={qa.answer} onOpenFile={onOpenFile} />
               </div>
             </div>
           ) : entry.text ? (
             <div className="user-message" ref={body} data-thread-find-text="true">
-              <UserMessageText text={entry.text} links={skillLinks} />
+              <Markdown skillLinks={skillLinks} text={entry.text} onOpenFile={onOpenFile} />
             </div>
           ) : null}
           {entry.attachments.length ? (
@@ -720,8 +713,8 @@ const MessageRow = memo(function MessageRow({
 });
 
 const OptimisticMessageRow = memo(function OptimisticMessageRow({
-  entry, skillLinks,
-}: { entry: OptimisticMessage; skillLinks: SkillLinks }) {
+  entry, skillLinks, onOpenFile,
+}: { entry: OptimisticMessage; skillLinks: SkillLinks; onOpenFile?: OpenFile }) {
   const { toast } = useApp();
   const failed = entry.status === "failed";
   return (
@@ -729,7 +722,11 @@ const OptimisticMessageRow = memo(function OptimisticMessageRow({
       className={`event user transcript-message user is-optimistic${failed ? " is-failed" : ""}`}
       aria-label={t(failed ? "发送失败" : "发送中…")}
     >
-      {entry.text ? <div className="user-message"><UserMessageText text={entry.text} links={skillLinks} /></div> : null}
+      {entry.text ? (
+        <div className="user-message">
+          <Markdown skillLinks={skillLinks} text={entry.text} onOpenFile={onOpenFile} />
+        </div>
+      ) : null}
       {entry.attachments.length ? (
         <div className="transcript-attachments" role="group" aria-label={t("附件")}>
           {entry.attachments.map((attachment, index) => (

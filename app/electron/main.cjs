@@ -1040,6 +1040,12 @@ app.whenReady().then(async () => {
   app.on("activate", showMain);
 });
 
+process.on("SIGTERM", () => {
+  if (quitting) return;
+  quitting = true;
+  app.quit();
+});
+
 app.on("before-quit", (event) => {
   if (quitting || environment.remote || lastBadges.running === 0) return;
   const choice = dialog.showMessageBoxSync({
