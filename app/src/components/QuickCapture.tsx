@@ -2,9 +2,9 @@ import { SharedQuickCapture } from "./SharedQuickCapture";
 import { projectName } from "../lib/personalProjects";
 import { t } from "../lib/i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { Priority, Quadrant, SessionCheckoutMode, Todo, TriageSuggestion, Workspace } from "../protocol";
+import type { Priority, SessionCheckoutMode, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
-import { groupAllowsWorkspace, priorityLabel, quadrantLabel, runtimeLabel } from "../lib/format";
+import { groupAllowsWorkspace, priorityLabel, runtimeLabel } from "../lib/format";
 import { matchInputCommand, suggestInputCommands } from "../lib/inputCommands";
 import {
   captureDraftStore, sharedCaptureRejection, submitCapture, type CaptureSubmission, type SharedCaptureTarget,
@@ -13,7 +13,7 @@ import {
   captureCommandToken, captureDueAt, captureIsComposing, capturePlannedStartAt, completeCaptureCommand,
   captureTodoTitle, captureTodoTitleLimit, firstCaptureLine, hasCaptureContent, suggestedCaptureDate, suggestedCaptureStart,
 } from "../lib/quickCaptureInput";
-import { summarizeTodoTitle, temporaryWorkspaceId } from "../lib/todos";
+import { priorityToQuadrant, summarizeTodoTitle, temporaryWorkspaceId } from "../lib/todos";
 import { AgentFormModal } from "./AgentsView";
 import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, ChatOnlyIcon, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { CheckoutModeField } from "./CheckoutModeField";
@@ -365,6 +365,7 @@ export function QuickCapture({
     const parsedTags = Array.from(
       new Set(draft.tagsText.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean)),
     );
+    const priority = draft.priority ?? suggestion?.priority ?? "medium";
     return {
       method: "todo.create",
       start: startCommand || (start && !command),
@@ -374,8 +375,8 @@ export function QuickCapture({
         description: manualTodo ? prompt : legacyDescription,
         doneWhen: doneWhen.trim() || null,
         status: groupId || directAgentId ? "ready" : "unscheduled",
-        priority: draft.priority ?? suggestion?.priority ?? "medium",
-        quadrant: draft.quadrant ?? suggestion?.quadrant ?? "not_urgent_important",
+        priority,
+        quadrant: priorityToQuadrant(priority),
         dueAt,
         plannedStartAt,
         ...(project ? { projectId: project.id } : {}),
@@ -490,7 +491,7 @@ export function QuickCapture({
     const cleared = !manualTodo && hasCaptureContent(text) && !hasCaptureContent(value);
     store.edit(
       cleared
-        ? { text: value, doneWhen: null, dueDate: null, plannedStart: "", priority: null, quadrant: null, tagsText: "" }
+        ? { text: value, doneWhen: null, dueDate: null, plannedStart: "", priority: null, tagsText: "" }
         : { text: value },
     );
     setAskedToStart(false);
@@ -670,7 +671,6 @@ export function QuickCapture({
     plannedStartAt && `${t("计划开始")} ${draft.plannedStart.replace("T", " ")}`,
     dueAt && `${t("截止时间")} ${date}`,
     draft.priority && t(priorityLabel[draft.priority]),
-    draft.quadrant && t(quadrantLabel[draft.quadrant]),
     draft.tagsText.trim(),
   ].filter(Boolean).join(" · ") : "";
 
@@ -794,10 +794,6 @@ export function QuickCapture({
                   <div className="capture-field ai">
                     <b>{t("优先级")}</b>
                     {t(priorityLabel[suggestion?.priority ?? "medium"])}
-                  </div>
-                  <div className="capture-field ai">
-                    <b>{t("象限")}</b>
-                    {t(quadrantLabel[suggestion?.quadrant ?? "not_urgent_important"])}
                   </div>
                 </div>
               ) : null}
@@ -960,19 +956,6 @@ export function QuickCapture({
                             label: t(priorityLabel[value]),
                           }))}
                           onChange={(priority) => store.edit({ priority })}
-                        />
-                      </div>
-                      <div className="capture-due">
-                        <div className="field-label" id={`${dateId}-quadrant`}>{t("象限")}</div>
-                        <ChoiceSelect
-                          aria-labelledby={`${dateId}-quadrant`}
-                          value={draft.quadrant ?? "not_urgent_important"}
-                          disabled={locked}
-                          options={(["urgent_important", "not_urgent_important", "urgent_not_important", "not_urgent_not_important"] as Quadrant[]).map((value) => ({
-                            value,
-                            label: t(quadrantLabel[value]),
-                          }))}
-                          onChange={(quadrant) => store.edit({ quadrant })}
                         />
                       </div>
                       <div className="capture-due capture-tags">

@@ -753,13 +753,16 @@ function SessionComposer(props: ConversationComposerProps) {
   const liveAcpEffort = liveAcpModelId
     ? acpSetup.nativeOptions.find((option) => option.category === "thought_level")
     : undefined;
+  const hasLiveAcpOptions = Boolean(
+    liveAcpModelId && acpSetup.nativeOptions.some((option) => option.category === "model" || option.category === "thought_level"),
+  );
   const unifiedModels = useMemo(
-    () => resolveRuntimeModels(scopedRuntimes, effectiveRuntime, liveAcpChoices, liveAcpModelId ? {
+    () => resolveRuntimeModels(scopedRuntimes, effectiveRuntime, liveAcpChoices, hasLiveAcpOptions && liveAcpModelId ? {
       modelId: liveAcpModelId,
       efforts: liveAcpEffort?.choices.map((choice) => choice.value) ?? [],
       currentValue: liveAcpEffort?.currentValue,
     } : undefined),
-    [scopedRuntimes, effectiveRuntime, liveAcpChoices, liveAcpModelId, liveAcpEffort],
+    [scopedRuntimes, effectiveRuntime, liveAcpChoices, hasLiveAcpOptions, liveAcpModelId, liveAcpEffort],
   );
   const fallbackRuntimeModel = useMemo(
     () => unifiedModels.find((entry) => entry.runtime === effectiveRuntime && entry.isDefault)
@@ -791,7 +794,9 @@ function SessionComposer(props: ConversationComposerProps) {
   const rawPreferredEffort = session
     ? (codex
         ? normalizeEffort(settings.reasoningEffort) ?? normalizeEffort(session.reasoningEffort) ?? normalizeEffort(metadata.effort) ?? session.effort
-        : currentAcpEffort ?? normalizeEffort(session.reasoningEffort) ?? normalizeEffort(metadata.effort) ?? session.effort)
+        : hasLiveAcpOptions && liveAcpModelId === activeModelId
+          ? currentAcpEffort
+          : currentAcpEffort ?? normalizeEffort(session.reasoningEffort) ?? normalizeEffort(metadata.effort) ?? session.effort)
     : (activeDraftTarget
         ? activeDraftTarget.effort
         : (codex ? normalizeEffort(settings.reasoningEffort) : rememberedAcpEffort) ?? configuredEffort(draftAgent));

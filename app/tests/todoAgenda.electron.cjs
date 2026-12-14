@@ -553,6 +553,11 @@ async function run() {
 
     await click(layout("四象限"));
     await assertStatusAlignment(".agenda-quadrant");
+    assert.equal(await page(() => {
+      const firstQuadrant = document.querySelectorAll(".agenda-quadrant")[0];
+      const alphaCard = document.querySelector('.agenda-quadrant button[data-todo-id="alpha"]');
+      return Boolean(firstQuadrant && alphaCard && firstQuadrant.contains(alphaCard));
+    }), true, "Urgent todo renders in first quadrant (紧急重要)");
     await focus(layout("列表"));
     await press("End");
     assert.equal(await page(() => document.activeElement.getAttribute("aria-label")), "看板", "PLAN-07");
@@ -1207,11 +1212,13 @@ async function run() {
         hasRunningOnHeading: Boolean(alphaRow.querySelector(".todo-item-heading .todo-running-line")),
         left: Math.round((rect.left - rowRect.left) * 10) / 10,
         top: Math.round((rect.top - rowRect.top) * 10) / 10,
+        rightGap: Math.round((rowRect.right - rect.right) * 10) / 10,
       };
     });
     const idlePriority = await priorityMetric();
     assert.equal(idlePriority.inHeading, false, "Urgent priority renders inside .todo-meta when idle");
     assert.equal(idlePriority.hasRunningOnHeading, false);
+    assert.ok(idlePriority.rightGap <= 18, `Priority badge aligns to right edge when idle (gap=${idlePriority.rightGap})`);
     await page(() => {
       window.agendaFixture.addSession("alpha-run", "alpha", "Alpha run", "running");
     });
@@ -1219,6 +1226,7 @@ async function run() {
     const runningPriority = await priorityMetric();
     assert.equal(runningPriority.inHeading, false);
     assert.equal(runningPriority.hasRunningOnHeading, true, "Running indicator renders on Line 1 right");
+    assert.ok(runningPriority.rightGap <= 18, `Priority badge stays aligned to right edge when running (gap=${runningPriority.rightGap})`);
     assert.ok(
       Math.abs(runningPriority.left - idlePriority.left) <= 0.5 &&
         Math.abs(runningPriority.top - idlePriority.top) <= 0.5,

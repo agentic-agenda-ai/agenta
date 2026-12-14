@@ -201,7 +201,7 @@
   flex: none;
   white-space: nowrap;
   gap: 3px;
-  font-size: 0.75rem;
+  font-size: 0.74rem;
   font-weight: 540;
   color: var(--text-warning);
 }
@@ -260,7 +260,31 @@
   font-weight: 520;
   line-height: 16px;
 }
+.todo-draft-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  white-space: nowrap;
+  min-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--orange) 13%, transparent);
+  color: var(--text-warning);
+  font-size: 0.74rem;
+  font-weight: 540;
+  line-height: 16px;
+}
 .todo-item-due { flex: none; margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.todo-meta-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-inline-start: auto;
+  padding-inline-end: 2px;
+}
+.todo-meta-end > .todo-item-due { margin-inline-start: 0; }
 .todo-item .todo-progress-line { max-width: 100%; }
 
 .agenda-stage-cards { grid-template-columns: minmax(0, 1fr); }

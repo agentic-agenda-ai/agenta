@@ -126,6 +126,17 @@ test("ACP's live effort choices apply only to its reported model", () => {
   assert.deepEqual(models.find((model) => model.id === "gemini-4-neon")?.efforts, ["low", "medium", "high", "xhigh"]);
 });
 
+test("ACP's empty live effort choices clear stale catalog efforts for the active model", () => {
+  const models = resolveRuntimeModels(sampleRuntimes, "antigravity", [
+    { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+  ], {
+    modelId: "gemini-4-neon", efforts: [], currentValue: undefined,
+  });
+  const cleared = models.find((model) => model.id === "gemini-4-neon");
+  assert.deepEqual(cleared?.efforts, []);
+  assert.equal(cleared?.defaultEffort, undefined);
+});
+
 test("favorite models seed, toggle, and persist in storage", () => {
   const models = resolveRuntimeModels(sampleRuntimes);
   const store = new Map();

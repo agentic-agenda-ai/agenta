@@ -1,4 +1,4 @@
-import type { CaptureInboxParams, CreateSessionParams, CreateTodoParams, Priority, Quadrant, Session, SessionCheckoutMode, Todo } from "../protocol";
+import type { CaptureInboxParams, CreateSessionParams, CreateTodoParams, Priority, Session, SessionCheckoutMode, Todo } from "../protocol";
 
 type Keyed<T> = T & { requestId: string };
 
@@ -63,7 +63,6 @@ type CaptureDraft = {
   dueDate: string | null;
   plannedStart: string;
   priority: Priority | null;
-  quadrant: Quadrant | null;
   tagsText: string;
   workspaceChoice: string | null;
   groupChoice: string | null;
@@ -88,7 +87,7 @@ export function createCaptureDraftStore(
 ) {
   const initial: CaptureDraft = {
     text: "", initialPrompt: "", doneWhen: null, dueDate: null, plannedStart: "",
-    priority: null, quadrant: null, tagsText: "",
+    priority: null, tagsText: "",
     workspaceChoice: workspaceId || null,
     groupChoice: groupId ?? null, checkoutMode: null, baseBranch: null,
     unconfirmed: false, sharedReview: null,
@@ -109,9 +108,6 @@ export function createCaptureDraftStore(
           plannedStart: typeof saved.plannedStart === "string" ? saved.plannedStart : "",
           priority: saved.priority === "low" || saved.priority === "medium" || saved.priority === "high" || saved.priority === "urgent"
             ? saved.priority : null,
-          quadrant: saved.quadrant === "urgent_important" || saved.quadrant === "not_urgent_important" ||
-            saved.quadrant === "urgent_not_important" || saved.quadrant === "not_urgent_not_important"
-            ? saved.quadrant : null,
           tagsText: typeof saved.tagsText === "string" ? saved.tagsText : "",
           workspaceChoice: saved.workspaceChoice === null || typeof saved.workspaceChoice === "string"
             ? saved.workspaceChoice : initial.workspaceChoice,

@@ -2,7 +2,7 @@ import {
   AlarmClock, Archive, CalendarCheck, CalendarClock, CalendarDays, CalendarX2, Circle,
   CircleAlert, CircleCheck, CircleDashed, CirclePause, CirclePlay, ClipboardCheck,
   Check, Clock3, Flag, Link2, MailOpen, MessageCircleQuestion, OctagonPause,
-  ShieldCheck, type LucideIcon,
+  Pencil, ShieldCheck, type LucideIcon,
 } from "lucide-react";
 import { useMemo, type KeyboardEvent, type ReactNode } from "react";
 import { t } from "../lib/i18n";
@@ -125,12 +125,13 @@ function TodoTagChips({ tags, limit }: { tags: string[]; limit: number }) {
 }
 
 export function TodoRow({
-  todo, step, context, result, selected, onSelect, entry, upcoming, needsMe, layout = "list",
+  todo, step, context, result, hasDraft, selected, onSelect, entry, upcoming, needsMe, layout = "list",
 }: {
   todo: Todo;
   step?: TodoNextStep;
   context: ReturnType<typeof todoRowContext>;
   result?: TodoUnreadResult;
+  hasDraft?: boolean;
   selected: boolean;
   onSelect: (todo: Todo) => void;
   entry?: TodayEntry;
@@ -183,6 +184,15 @@ export function TodoRow({
     </span>
   ) : null;
 
+  const rightTimeNode = needsMe && requestedAt ? (
+    <time className="todo-item-due" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
+  ) : !upcoming && (!time || entry?.bucket === "overdue") && todo.dueAt && due ? (
+    <time dateTime={todo.dueAt} className="todo-item-due" data-overdue={!!overdue} title={due}>
+      <Clock3 size={11} aria-hidden="true" />
+      {overdue && entry?.bucket !== "overdue" ? t("已逾期") + " " : ""}{dueLabel(todo.dueAt)}
+    </time>
+  ) : null;
+
   return (
     <button
       type="button"
@@ -215,21 +225,18 @@ export function TodoRow({
               {name}
             </span>
           ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
-          {priorityBadge}
           {teamProgress ? <span className="todo-item-team">{teamProgress}</span> : null}
+          {hasDraft ? (
+            <span className="todo-draft-badge" title={t("有未发送的草稿")}>
+              <Pencil size={10.5} strokeWidth={1.9} aria-hidden="true" />
+              <span>{t("草稿")}</span>
+            </span>
+          ) : null}
           <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
-          {needsMe && requestedAt ? (
-            <time className="todo-item-due" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
-          ) : upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
-            : time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
-            : time && entry?.bucket !== "overdue" ? (
+          {!needsMe && upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
+            : !needsMe && time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
+            : !needsMe && time && entry?.bucket !== "overdue" ? (
               <span>{entry?.bucket === "followup" && entry.at <= Date.now() ? t("已到期") + " " : ""}{clockTime(time)}</span>
-            )
-            : todo.dueAt && due ? (
-              <time dateTime={todo.dueAt} className="todo-item-due" data-overdue={!!overdue} title={due}>
-                <Clock3 size={11} aria-hidden="true" />
-                {overdue && entry?.bucket !== "overdue" ? t("已逾期") + " " : ""}{dueLabel(todo.dueAt)}
-              </time>
             ) : null}
           {!needsMe && upcoming && entry && !closed && todo.dueAt && Date.parse(todo.dueAt) > entry.at
             ? <span>{t("截止")} {due}</span> : null}
@@ -238,6 +245,12 @@ export function TodoRow({
                 {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
               </time>
             : null}
+          {priorityBadge || rightTimeNode ? (
+            <span className="todo-meta-end">
+              {priorityBadge}
+              {rightTimeNode}
+            </span>
+          ) : null}
         </span>
       </span>
     </button>
@@ -249,6 +262,7 @@ export function TodoList({
   todos,
   nextSteps,
   unreadTodoResults,
+  draftTodoIds,
   needsMeView,
   archiveView,
   agendaBuckets,
@@ -261,6 +275,7 @@ export function TodoList({
   todos: Todo[];
   nextSteps: ReadonlyMap<string, TodoNextStep>;
   unreadTodoResults: ReadonlyMap<string, TodoUnreadResult>;
+  draftTodoIds?: ReadonlySet<string>;
   needsMeView: boolean;
   archiveView: boolean;
   upcomingView: boolean;
@@ -305,7 +320,8 @@ export function TodoList({
           <TodoGroupTitle id={group.id} label={group.label} count={group.items.length} />
           {group.items.map((todo) => (
             <TodoRow key={todo.id} todo={todo} step={nextSteps.get(todo.id)} context={context}
-              result={unreadTodoResults.get(todo.id)} selected={selectedTodoId === todo.id} onSelect={onSelect}
+              result={unreadTodoResults.get(todo.id)} hasDraft={draftTodoIds?.has(todo.id)}
+              selected={selectedTodoId === todo.id} onSelect={onSelect}
               entry={agendaBuckets?.get(todo.id)} upcoming={upcomingView} needsMe={needsMeView} />
           ))}
         </div>

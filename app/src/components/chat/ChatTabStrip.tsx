@@ -5,6 +5,7 @@ import {
   FileTextIcon,
   GitCompareArrowsIcon,
   MessageSquareIcon,
+  PencilIcon,
   PlusIcon,
   TriangleAlertIcon,
   XIcon,
@@ -19,6 +20,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { conversationDraftKey, useDraftKeys } from "../../lib/conversation-drafts";
 import { conversationTabKey, type ConversationTab } from "../../lib/conversation-tabs";
 import { followupLabel, sessionStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
@@ -71,6 +73,7 @@ interface ChatTabStripProps {
   tabs: readonly ConversationTab[];
   activeKey?: string;
   initialSessionId?: string;
+  todoId?: string;
   sessions: readonly Session[];
   defaultSessionTitle?: string;
   attentionSessionIds?: ReadonlySet<string>;
@@ -97,6 +100,7 @@ export function ChatTabStrip({
   tabs,
   activeKey,
   initialSessionId,
+  todoId,
   sessions,
   defaultSessionTitle,
   attentionSessionIds,
@@ -114,6 +118,7 @@ export function ChatTabStrip({
   newDraftLabel,
   rightSlot,
 }: ChatTabStripProps) {
+  const draftKeys = useDraftKeys();
   const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
   const [focusedKey, setFocusedKey] = useState<string>();
   const committedRef = useRef(false);
@@ -229,6 +234,14 @@ export function ChatTabStrip({
                 : !primary;
             const tabSession =
               tab.kind === "session" ? sessions.find((entry) => entry.id === tab.sessionId) : undefined;
+            const hasDraft = tab.kind === "session"
+              ? draftKeys.has(conversationDraftKey("session", tab.sessionId))
+              : tab.kind === "draft" && todoId
+                ? draftKeys.has(conversationDraftKey("todo", `${todoId}:${tab.draftId}`))
+                  || (tab.draftId === "draft-1"
+                    && sessions.every((entry) => entry.status === "archived")
+                    && draftKeys.has(conversationDraftKey("todo", todoId)))
+                : false;
             const indicator = tabSession
               ? sessionNavigationIndicator(
                   tabSession,
@@ -238,7 +251,8 @@ export function ChatTabStrip({
               : undefined;
             const sessionState = indicator?.state;
             const OutcomeIcon = indicator?.outcomeIcon;
-            const tabTitle = indicator ? `${label} · ${indicator.label}` : label;
+            const tabTitleBase = indicator ? `${label} · ${indicator.label}` : label;
+            const tabTitle = hasDraft ? `${tabTitleBase} · ${t("草稿")}` : tabTitleBase;
             const editable = Boolean(tabSession && canEdit(tabSession));
             const renaming = Boolean(editable && tabSession && activeRenamingId === tabSession.id);
             const hasMenu = Boolean(tabSession && onSessionContextMenu);
@@ -372,6 +386,11 @@ export function ChatTabStrip({
                       <MessageSquareIcon className="conversation-tab-icon" aria-hidden="true" />
                     )}
                     <span className="conversation-tab-label">{label}</span>
+                    {hasDraft ? (
+                      <span className="conversation-tab-draft-badge" title={t("有未发送的草稿")} aria-label={t("草稿")}>
+                        <PencilIcon className="size-2.5" aria-hidden="true" />
+                      </span>
+                    ) : null}
                   </button>
                 )}
                 {closable && !renaming ? (

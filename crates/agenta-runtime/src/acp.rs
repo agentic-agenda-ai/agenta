@@ -1981,6 +1981,9 @@ impl AcpClient {
             .model()
             .filter(|option| has_config_choice(option, model_id))
             .ok_or_else(|| anyhow!("ACP 会话没有提供所选模型"))?;
+        if option["currentValue"].as_str() == Some(model_id) {
+            return Ok(());
+        }
         let config_id = option["id"].as_str().unwrap_or_default().to_owned();
         self.set_option(msg_rx, &config_id, model_id, tx, ctx)
             .await?;

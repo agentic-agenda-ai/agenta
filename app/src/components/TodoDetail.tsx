@@ -12,7 +12,6 @@ import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo
 import type {
   Priority,
   PendingAction,
-  Quadrant,
   RenameSessionParams,
   ResolveActionParams,
   RuntimeKind,
@@ -41,7 +40,7 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { localDateTimeInput } from "../lib/schedule";
-import { summarizeTodoTitle } from "../lib/todos";
+import { priorityToQuadrant, summarizeTodoTitle } from "../lib/todos";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { todoHandoffMarkdown } from "../lib/todoHandoff";
 import {
@@ -100,12 +99,6 @@ const statusOptions: TodoStatus[] = [
 ];
 
 const priorityOptions: Priority[] = ["low", "medium", "high", "urgent"];
-const quadrantOptions: Quadrant[] = [
-  "urgent_important",
-  "not_urgent_important",
-  "urgent_not_important",
-  "not_urgent_not_important",
-];
 
 function openingTab(
   todo: Todo,
@@ -1160,6 +1153,7 @@ export function TodoDetail({
       navigation={
         showTabbedSessions
           ? {
+              todoId: todo.id,
               showOverviewInHeading: false,
               sessions: archived ? sortedAllSessions : sortedActiveSessions,
               sessionFollowups,
@@ -1603,9 +1597,7 @@ export function TodoDetail({
                 {closed && todo.plannedStartAt ? <><span className="k">{t("计划开始")}</span><span>{dateTime(todo.plannedStartAt)}</span></> : null}
                 {closed && todo.dueAt ? <><span className="k">{t("截止")}</span><span>{dateTime(todo.dueAt)}</span></> : null}
                 <span className="k">{t("优先级")}</span>
-                <span>{t(priorityLabel[todo.priority])}</span>
-                <span className="k">{t("象限")}</span>
-                <span>{t(quadrantLabel[todo.quadrant])}</span>
+                <span>{t(priorityLabel[todo.priority])} · {t(quadrantLabel[priorityToQuadrant(todo.priority)])}</span>
                 <span className="k">{t("小组")}</span>
                 <span>{group ? `${group.emoji} ${group.name}` : t("未分配")}</span>
                 <span className="k">{t("Todo 默认 Agent")}</span>
@@ -2061,7 +2053,6 @@ function EditTodoModal({
   const [criteriaBase, setCriteriaBase] = useState(original);
   const [status, setStatus] = useState<TodoStatus>(original.status);
   const [priority, setPriority] = useState<Priority>(original.priority);
-  const [quadrant, setQuadrant] = useState<Quadrant>(original.quadrant);
   const [tagsText, setTagsText] = useState((original.tags ?? []).join(", "));
   const originalDueAt = original.dueAt ? localDateTimeInput(new Date(original.dueAt)) : "";
   const originalPlannedStart = original.plannedStartAt ? localDateTimeInput(new Date(original.plannedStartAt)) : "";
@@ -2154,7 +2145,7 @@ function EditTodoModal({
   const baseBranchChanged =
     isGitWorkspace && effectiveBaseBranch !== normalizedOriginalBase;
   const dirty = title !== original.title || description !== original.description || criteriaChanged ||
-    status !== original.status || priority !== original.priority || quadrant !== original.quadrant ||
+    status !== original.status || priority !== original.priority ||
     tagsChanged || projectId !== originalProjectId ||
     plannedStart !== originalPlannedStart || dueAt !== originalDueAt || prerequisitesChanged ||
     groupChanged || assigneeChanged || workspaceIdsChanged || checkoutModeChanged || baseBranchChanged;
@@ -2207,7 +2198,7 @@ function EditTodoModal({
         doneWhen: criteriaChanged ? doneWhen : null,
         status: status !== original.status ? status : null,
         priority: priority !== original.priority ? priority : null,
-        quadrant: quadrant !== original.quadrant ? quadrant : null,
+        quadrant: priority !== original.priority ? priorityToQuadrant(priority) : null,
         dueAt: dueAt && dueAt !== originalDueAt ? new Date(dueAt).toISOString() : null,
         clearDueAt: !dueAt && dueAt !== originalDueAt,
         plannedStartAt: plannedStart && plannedStart !== originalPlannedStart ? new Date(plannedStart).toISOString() : null,
@@ -2333,26 +2324,15 @@ function EditTodoModal({
             />
           </div>
         </div>
-        <div className="form-row-2">
-          <div>
-            <label className="field-label" htmlFor="edit-todo-quadrant">{t("象限")}</label>
-            <ChoiceSelect
-              id="edit-todo-quadrant"
-              value={quadrant}
-              options={quadrantOptions.map((value) => ({ value, label: t(quadrantLabel[value]) }))}
-              onChange={setQuadrant}
-            />
-          </div>
-          <div>
-            <label className="field-label" htmlFor="edit-todo-tags">{t("标签（逗号分隔）")}</label>
-            <input
-              id="edit-todo-tags"
-              className="text-input"
-              value={tagsText}
-              onChange={(event) => setTagsText(event.target.value)}
-              placeholder={t("例如：前端, 紧急修复")}
-            />
-          </div>
+        <div>
+          <label className="field-label" htmlFor="edit-todo-tags">{t("标签（逗号分隔）")}</label>
+          <input
+            id="edit-todo-tags"
+            className="text-input"
+            value={tagsText}
+            onChange={(event) => setTagsText(event.target.value)}
+            placeholder={t("例如：前端, 紧急修复")}
+          />
         </div>
         <div className="form-row-2">
           <div>

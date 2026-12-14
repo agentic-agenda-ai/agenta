@@ -47,7 +47,7 @@ function installFixture() {
       if (method === "router.suggest") {
         fixture.lookups.push({ ...params, finish(groupId) {
           if (groupId === "error") return emit({ jsonrpc: "2.0", id, error: { code: -32000, message: "offline" } });
-          reply({ groupId, priority: "high", quadrant: "urgent_important",
+          reply({ groupId, priority: "high", quadrant: "not_urgent_important",
             reason: groupId ? "命中路由规则「测试」" : "没有可用的小组" });
         } });
         return;
@@ -121,7 +121,7 @@ async function run() {
     const first = await records();
     assert.equal(first.todos[0].groupId, "match");
     assert.equal(first.todos[0].priority, "high");
-    assert.equal(first.todos[0].quadrant, "urgent_important");
+    assert.equal(first.todos[0].quadrant, "not_urgent_important");
     assert.equal(first.sessions[0].requestId, first.todos[0].requestId);
 
     await input("正常默认路径");

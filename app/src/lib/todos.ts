@@ -1,7 +1,33 @@
-import type { Session, Todo, TodoStatus } from "../protocol";
+import type { Priority, Quadrant, Session, Todo, TodoStatus } from "../protocol";
 import type { TodoFilters } from "../types";
 import { todoDueByEndOfDay } from "./todoLifecycle";
 import { matchesTodoSearch, todoSearchTerms } from "./todoAgenda";
+
+export function priorityToQuadrant(priority: Priority): Quadrant {
+  switch (priority) {
+    case "urgent":
+      return "urgent_important";
+    case "high":
+      return "not_urgent_important";
+    case "medium":
+      return "urgent_not_important";
+    case "low":
+      return "not_urgent_not_important";
+  }
+}
+
+export function quadrantToPriority(quadrant: Quadrant): Priority {
+  switch (quadrant) {
+    case "urgent_important":
+      return "urgent";
+    case "not_urgent_important":
+      return "high";
+    case "urgent_not_important":
+      return "medium";
+    case "not_urgent_not_important":
+      return "low";
+  }
+}
 
 export const temporaryWorkspaceId = "__temporary_workspace__";
 

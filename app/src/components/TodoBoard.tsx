@@ -1,10 +1,10 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { t } from "../lib/i18n";
-import type { Quadrant, Todo, TodoStatus } from "../protocol";
+import type { Priority, Quadrant, Todo, TodoStatus } from "../protocol";
 import { quadrantLabel, todoStatusLabel } from "../lib/format";
 import type { TodoNextStep, TodoUnreadResult } from "../lib/todoLifecycle";
 import { todoRowContext } from "../lib/todoPresentation";
-import { summarizeTodoTitle, todoStages } from "../lib/todos";
+import { priorityToQuadrant, quadrantToPriority, summarizeTodoTitle, todoStages } from "../lib/todos";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { navigateRows, TodoGroupTitle, TodoRow, TodoStageIcon } from "./TodoList";
@@ -19,13 +19,14 @@ const quadrantOrder: Quadrant[] = [
 
 const boardStatuses: TodoStatus[] = [...todoStages, "archived"];
 
-type BoardPatch = { status?: TodoStatus; quadrant?: Quadrant };
+type BoardPatch = { status?: TodoStatus; priority?: Priority; quadrant?: Quadrant };
 
 function Card({
   todo,
   layout,
   nextStep,
   result,
+  hasDraft,
   context,
   closureBlock,
   selected,
@@ -36,6 +37,7 @@ function Card({
   layout: "quadrant" | "board";
   nextStep?: TodoNextStep;
   result?: TodoUnreadResult;
+  hasDraft?: boolean;
   context: ReturnType<typeof todoRowContext>;
   closureBlock?: string;
   selected: boolean;
@@ -58,7 +60,7 @@ function Card({
 
   return (
     <div className="board-card">
-      <TodoRow todo={todo} step={nextStep} context={context} result={result} layout={layout} selected={selected} onSelect={onSelect} />
+      <TodoRow todo={todo} step={nextStep} context={context} result={result} hasDraft={hasDraft} layout={layout} selected={selected} onSelect={onSelect} />
       <div className="board-edit" title={closeHint}>
         {layout === "board" ? (
           <ChoiceSelect
@@ -74,10 +76,10 @@ function Card({
         ) : (
           <ChoiceSelect
             aria-label={t("{0}的象限", title)}
-            value={todo.quadrant}
+            value={priorityToQuadrant(todo.priority)}
             options={quadrantOrder.map((value) => ({ value, label: t(quadrantLabel[value]) }))}
             disabled={saving}
-            onChange={(quadrant) => void update({ quadrant })}
+            onChange={(quadrant) => void update({ priority: quadrantToPriority(quadrant), quadrant })}
           />
         )}
       </div>
@@ -90,6 +92,7 @@ export function TodoBoard({
   layout,
   nextSteps,
   unreadTodoResults,
+  draftTodoIds,
   closureBlocks,
   selectedTodoId,
   empty,
@@ -99,6 +102,7 @@ export function TodoBoard({
   layout: "quadrant" | "board";
   nextSteps: ReadonlyMap<string, TodoNextStep>;
   unreadTodoResults: ReadonlyMap<string, TodoUnreadResult>;
+  draftTodoIds?: ReadonlySet<string>;
   closureBlocks: ReadonlyMap<string, string>;
   selectedTodoId: string | null;
   empty?: ReactNode;
@@ -118,6 +122,7 @@ export function TodoBoard({
   function card(todo: Todo) {
     return context && <Card key={todo.id} todo={todo} layout={layout} context={context} nextStep={nextSteps.get(todo.id)}
       closureBlock={closureBlocks.get(todo.id)} result={unreadTodoResults.get(todo.id)}
+      hasDraft={draftTodoIds?.has(todo.id)}
       selected={selectedTodoId === todo.id} onSelect={onSelect} onUpdate={update} />;
   }
 
@@ -129,7 +134,7 @@ export function TodoBoard({
     return (
       <div className="list-scroll" onKeyDown={navigateRows}>
         {quadrantOrder.map((quadrant) => {
-          const items = todos.filter((todo) => todo.quadrant === quadrant);
+          const items = todos.filter((todo) => priorityToQuadrant(todo.priority) === quadrant);
           return (
             <div key={quadrant} className="agenda-quadrant">
               <TodoGroupTitle id={quadrant} label={t(quadrantLabel[quadrant])} count={items.length} />

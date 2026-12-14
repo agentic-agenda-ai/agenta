@@ -412,24 +412,38 @@ pub(crate) async fn configure_target(
                 return Err(conflict("请先结束当前回合并处理待审批请求"));
             }
             conversation_queue::ensure_no_delivery(&state, &previous.id).await?;
-            if target_model != previous.model {
+            let model_changed = target_model != previous.model;
+            let explicit_model_given = requested_model.is_some();
+            let mut effective_reasoning_effort = target_reasoning_effort;
+            let mut clear_saved_effort = explicit_effort_given || clear_effort;
+            if model_changed || explicit_model_given {
                 state
                     .runtime_manager
                     .configure_acp_model(&previous.id, target_model.clone())
                     .await
                     .map_err(conflict)?;
             }
-            if explicit_effort_given || target_reasoning_effort != previous.reasoning_effort {
-                if let Some(eff) = target_reasoning_effort.as_deref() {
+            if explicit_effort_given || effective_reasoning_effort != previous.reasoning_effort {
+                if let Some(eff) = effective_reasoning_effort.as_deref() {
                     let result = state
                         .runtime_manager
                         .configure_acp_effort(&previous.id, eff.to_owned())
                         .await;
                     if let Err(error) = result {
-                        if explicit_effort_given {
+                        // A target model change may drop thought_level entirely (or self-heal a drifted session);
+                        // never leave SQLite pointing at the old model after configure_acp_model succeeded.
+                        if model_changed || !explicit_effort_given {
+                            tracing::warn!(
+                                %error,
+                                session_id = %previous.id,
+                                model = %target_model,
+                                "ACP session does not support requested effort; clearing reasoning effort"
+                            );
+                            effective_reasoning_effort = None;
+                            clear_saved_effort = true;
+                        } else {
                             return Err(conflict(error));
                         }
-                        tracing::warn!(%error, session_id = %previous.id, "ACP session did not accept auto-adjusted effort");
                     }
                 }
             }
@@ -449,11 +463,11 @@ pub(crate) async fn configure_target(
                 return Err(conflict("ACP 会话已变更"));
             }
             let previous_model = std::mem::replace(&mut session.model, target_model);
-            session.reasoning_effort = target_reasoning_effort;
+            session.reasoning_effort = effective_reasoning_effort;
             if let Some(eff) = session.reasoning_effort.as_deref() {
                 session.effort = effort_bucket(eff, session.effort);
             }
-            if explicit_effort_given || clear_effort {
+            if clear_saved_effort {
                 session.acp_options = strip_effort_acp_options(session.acp_options);
             }
             save_model_selection(&state, &mut session, &previous_model, None).await?;

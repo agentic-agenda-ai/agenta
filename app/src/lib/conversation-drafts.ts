@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { Session } from "../protocol";
 import type { ConversationContextRef } from "./conversation-context";
 
 export type ConversationDraft = {
@@ -17,6 +18,22 @@ const emptyDraft: ConversationDraft = { text: "", context: [], files: [] };
 const initialSnapshot: DraftSnapshot = { draft: emptyDraft, ready: false, error: null };
 const storeName = "drafts";
 let databasePromise: Promise<IDBDatabase> | undefined;
+let activeDraftKeys: ReadonlySet<string> = new Set();
+const draftKeyListeners = new Set<() => void>();
+let draftIndexHydrationStarted = false;
+
+function isTrackableDraftKey(key: string): boolean {
+  return !key.endsWith(":stash");
+}
+
+function setDraftKeyActive(key: string, active: boolean) {
+  if (!isTrackableDraftKey(key) || activeDraftKeys.has(key) === active) return;
+  const next = new Set(activeDraftKeys);
+  if (active) next.add(key);
+  else next.delete(key);
+  activeDraftKeys = next;
+  draftKeyListeners.forEach((listener) => listener());
+}
 
 export function conversationDraftKey(scope: "session" | "todo" | "standalone", id?: string): string {
   return JSON.stringify([scope, id]);
@@ -127,8 +144,11 @@ class DraftEntry {
   private loading?: Promise<void>;
   private hydrated = false;
   private writes: Promise<unknown> = Promise.resolve();
+  private readonly key: string;
 
-  constructor(private readonly key: string) {}
+  constructor(key: string) {
+    this.key = key;
+  }
 
   getSnapshot = () => this.snapshot;
 
@@ -164,8 +184,20 @@ class DraftEntry {
   };
 
   private publish(snapshot: DraftSnapshot) {
+    const previous = this.snapshot;
     this.snapshot = snapshot;
+    if (
+      snapshot.ready
+      || hasConversationDraft(snapshot.draft)
+      || (hasConversationDraft(previous.draft) && !hasConversationDraft(snapshot.draft))
+    ) {
+      setDraftKeyActive(this.key, hasConversationDraft(snapshot.draft));
+    }
     this.listeners.forEach((listener) => listener());
+  }
+
+  hasAuthoritativeState() {
+    return this.hydrated || this.updates.length > 0;
   }
 
   async flush() {
@@ -263,4 +295,114 @@ export function useConversationDraft(key: string) {
 
 export async function flushConversationDrafts() {
   await Promise.all(Array.from(entries.values(), (entry) => entry.flush()));
+}
+
+function hydrateDraftIndex() {
+  if (draftIndexHydrationStarted || typeof indexedDB === "undefined") return;
+  draftIndexHydrationStarted = true;
+  void database().then((db) => new Promise<Set<string>>((resolve, reject) => {
+    const found = new Set<string>();
+    const transaction = db.transaction(storeName);
+    const request = transaction.objectStore(storeName).openCursor();
+    transaction.onabort = () => reject(transaction.error);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) {
+        resolve(found);
+        return;
+      }
+      if (Array.isArray(cursor.key) && cursor.key.length === 2) {
+        const [rawKey, section] = cursor.key;
+        if (typeof rawKey === "string" && isTrackableDraftKey(rawKey)) {
+          if (section === "content") {
+            const value = cursor.value as Partial<DraftContent> | undefined;
+            if (value?.text?.trim() || value?.context?.length) found.add(rawKey);
+          } else if (section === "files" && Array.isArray(cursor.value) && cursor.value.length > 0) {
+            found.add(rawKey);
+          }
+        }
+      }
+      cursor.continue();
+    };
+  })).then((idbKeys) => {
+    const next = new Set(activeDraftKeys);
+    for (const key of idbKeys) {
+      if (!entries.get(key)?.hasAuthoritativeState()) next.add(key);
+    }
+    for (const [key, entry] of entries) {
+      if (!isTrackableDraftKey(key) || !entry.hasAuthoritativeState()) continue;
+      if (hasConversationDraft(entry.getSnapshot().draft)) next.add(key);
+      else next.delete(key);
+    }
+    if (next.size === activeDraftKeys.size && Array.from(next).every((key) => activeDraftKeys.has(key))) return;
+    activeDraftKeys = next;
+    draftKeyListeners.forEach((listener) => listener());
+  }).catch(() => {
+    draftIndexHydrationStarted = false;
+  });
+}
+
+function subscribeDraftKeys(listener: () => void) {
+  draftKeyListeners.add(listener);
+  hydrateDraftIndex();
+  return () => { draftKeyListeners.delete(listener); };
+}
+
+export function useDraftKeys(): ReadonlySet<string> {
+  return useSyncExternalStore(subscribeDraftKeys, () => activeDraftKeys, () => activeDraftKeys);
+}
+
+export type ParsedConversationDraftKey =
+  | { scope: "session"; id: string }
+  | { scope: "todo"; todoId: string; draftId?: string }
+  | { scope: "standalone"; id?: string };
+
+export function parseConversationDraftKey(key: string): ParsedConversationDraftKey | null {
+  try {
+    const parsed = JSON.parse(key);
+    if (!Array.isArray(parsed) || typeof parsed[0] !== "string") return null;
+    const [scope, rawId] = parsed;
+    if (scope === "session") {
+      return typeof rawId === "string" && rawId ? { scope: "session", id: rawId } : null;
+    }
+    if (scope === "todo") {
+      if (typeof rawId !== "string" || !rawId) return null;
+      const colon = rawId.indexOf(":");
+      if (colon > 0 && colon < rawId.length - 1) {
+        return { scope: "todo", todoId: rawId.slice(0, colon), draftId: rawId.slice(colon + 1) };
+      }
+      return { scope: "todo", todoId: rawId };
+    }
+    if (scope === "standalone") {
+      return { scope: "standalone", id: typeof rawId === "string" && rawId ? rawId : undefined };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function collectDraftTargets(
+  keys: Iterable<string>,
+  sessions: readonly Pick<Session, "id" | "todoId">[] = [],
+): { todoIds: Set<string>; sessionIds: Set<string> } {
+  const todoIds = new Set<string>();
+  const sessionIds = new Set<string>();
+  const sessionTodoMap = new Map<string, string>();
+  for (const session of sessions) {
+    if (session.todoId) sessionTodoMap.set(session.id, session.todoId);
+  }
+  for (const key of keys) {
+    const parsed = parseConversationDraftKey(key);
+    if (!parsed) continue;
+    if (parsed.scope === "session") {
+      sessionIds.add(parsed.id);
+      const todoId = sessionTodoMap.get(parsed.id);
+      if (todoId) todoIds.add(todoId);
+    } else if (parsed.scope === "todo") {
+      todoIds.add(parsed.todoId);
+    }
+  }
+  return { todoIds, sessionIds };
 }

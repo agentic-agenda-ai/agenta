@@ -351,6 +351,15 @@
   background: var(--accent);
 }
 
+.conversation-tab-draft-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-inline-start: 4px;
+  color: var(--t3-warning);
+}
+
 .conversation-reader-tab[data-session-state="running"] {
   background: color-mix(in srgb, var(--accent) 10%, var(--t3-secondary));
   border-color: color-mix(in srgb, var(--accent) 36%, transparent);

@@ -205,11 +205,13 @@ export function resolveRuntimeModels(
     }
   }
 
-  if (liveEffort && liveEffort.efforts.length > 0) {
+  if (liveEffort) {
     const current = out.find((model) => model.runtime === activeRuntime && model.id === liveEffort.modelId);
     if (current) {
       current.efforts = liveEffort.efforts;
-      current.defaultEffort = normalizeEffort(liveEffort.currentValue);
+      current.defaultEffort = liveEffort.efforts.length > 0
+        ? normalizeEffort(liveEffort.currentValue)
+        : undefined;
     }
   }
   return out;

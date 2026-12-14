@@ -405,3 +405,197 @@ async fn switched_stopped_antigravity_session_accepts_modes_before_first_turn() 
     assert!(rejected.message.contains("不支持"));
     cleanup(state).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_configure_target_clears_effort_when_switching_to_model_without_thought_level() {
+    use agenta_protocol::{ModelInfo, RuntimeCapabilities, RuntimeInfo};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let bin = state.home.join("antigravity-acp");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+model = "gemini-4-neon"
+effort = "xhigh"
+mode = "default"
+
+def selector(config_id, category, current, choices):
+    return {"id": config_id, "category": category, "type": "select", "currentValue": current,
+            "options": [{"value": v, "name": v} for v in choices]}
+
+def options():
+    out = [
+        selector("model", "model", model, ["gemini-4-neon", "gemini-pro-orchestrator-neon"]),
+        selector("mode", "mode", mode, ["default", "accept-edits", "auto"]),
+    ]
+    if model == "gemini-4-neon":
+        out.insert(1, selector("thought_level", "thought_level", effort, ["low", "medium", "high", "xhigh"]))
+    return out
+
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}}}
+    elif method in ("session/new", "session/resume"):
+        result = {"sessionId": "ag-native-1", "configOptions": options()}
+    elif method == "session/set_config_option":
+        cid, val = req["params"]["configId"], req["params"]["value"]
+        if cid == "model" and val in ("gemini-4-neon", "gemini-pro-orchestrator-neon"):
+            model = val
+        elif cid == "thought_level" and model == "gemini-4-neon" and val in ("low", "medium", "high", "xhigh"):
+            effort = val
+        elif cid == "mode" and val in ("default", "accept-edits", "auto"):
+            mode = val
+        else:
+            print(json.dumps({"id": rid, "error": {"code": -32602, "message": "unsupported option"}}), flush=True)
+            continue
+        result = {"configOptions": options()}
+    elif method == "session/prompt":
+        print(json.dumps({"id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+        continue
+    elif method == "session/close":
+        break
+    else:
+        print(json.dumps({"id": rid, "error": {"code": -32601, "message": "method not found"}}), flush=True)
+        continue
+    print(json.dumps({"id": rid, "result": result}), flush=True)
+"#;
+    tokio::fs::write(&bin, script).await.unwrap();
+    tokio::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    dispatch(
+        &state,
+        "settings.update",
+        Some(json!({"runtimeConfig": {"antigravity": {"binaryPath": bin}}})),
+    )
+    .await
+    .unwrap();
+    *state.runtimes.write().await = vec![RuntimeInfo {
+        account_label: None,
+        checked_at: Some(chrono::Utc::now()),
+        model_source: None,
+        kind: RuntimeKind::Antigravity,
+        name: "Antigravity".into(),
+        available: true,
+        logged_in: true,
+        auth_status: Some(agenta_protocol::RuntimeAuthStatus::Authenticated),
+        adapter_ready: true,
+        path: Some(bin.to_string_lossy().into_owned()),
+        version: None,
+        detail: String::new(),
+        models: vec![
+            ModelInfo {
+                id: "gemini-4-neon".into(),
+                name: "Gemini 4 Neon".into(),
+                description: String::new(),
+                is_default: true,
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("high".into()),
+                codex_fast: false,
+            },
+            ModelInfo {
+                id: "gemini-pro-orchestrator-neon".into(),
+                name: "Orchestrator (Neon)".into(),
+                description: String::new(),
+                is_default: false,
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("high".into()),
+                codex_fast: false,
+            },
+        ],
+        capabilities: RuntimeCapabilities::default(),
+    }];
+
+    let agent: Agent = serde_json::from_value(
+        dispatch(
+            &state,
+            "agent.create",
+            Some(json!({
+                "name": "AG Bot", "runtime": "antigravity",
+                "model": "gemini-4-neon", "effort": "high",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = launch(
+        &state,
+        json!({
+            "agentId": agent.id, "temporaryWorkspace": true,
+            "initialPrompt": "hello",
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = wait_for_input(&mut updates, &session.id).await;
+
+    // Switching to Orchestrator while the UI sends stale reasoningEffort must succeed
+    // and clear reasoningEffort instead of leaving SQLite on the previous model.
+    let switched: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.configureTarget",
+            Some(json!({
+                "sessionId": session.id,
+                "runtime": "antigravity",
+                "model": "gemini-pro-orchestrator-neon",
+                "reasoningEffort": "xhigh",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(switched.model, "gemini-pro-orchestrator-neon");
+    assert_eq!(switched.reasoning_effort, None);
+
+    // Simulate an earlier split-brain session where DB stayed on gemini-4-neon while
+    // ACP already moved to orchestrator: selecting gemini-4-neon must heal both.
+    let mut split = state.store.get_session(&session.id).await.unwrap().unwrap();
+    split.model = "gemini-4-neon".into();
+    split.reasoning_effort = Some("xhigh".into());
+    state.store.save_session(&split).await.unwrap();
+    let healed: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.configureTarget",
+            Some(json!({
+                "sessionId": session.id,
+                "runtime": "antigravity",
+                "model": "gemini-4-neon",
+                "reasoningEffort": "medium",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(healed.model, "gemini-4-neon");
+    assert_eq!(healed.reasoning_effort.as_deref(), Some("medium"));
+
+    // Rejecting an explicit unsupported effort on the same model still surfaces an error.
+    let bad = dispatch(
+        &state,
+        "session.configureTarget",
+        Some(json!({
+            "sessionId": session.id,
+            "runtime": "antigravity",
+            "model": "gemini-4-neon",
+            "reasoningEffort": "unsupported",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad.code, -32009);
+
+    consumer.abort();
+    cleanup(state).await;
+}

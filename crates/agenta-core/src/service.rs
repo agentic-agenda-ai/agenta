@@ -383,6 +383,24 @@ pub async fn create_todo_once(
     Ok(Some(todo))
 }
 
+pub fn priority_to_quadrant(priority: Priority) -> Quadrant {
+    match priority {
+        Priority::Urgent => Quadrant::UrgentImportant,
+        Priority::High => Quadrant::NotUrgentImportant,
+        Priority::Medium => Quadrant::UrgentNotImportant,
+        Priority::Low => Quadrant::NotUrgentNotImportant,
+    }
+}
+
+pub fn quadrant_to_priority(quadrant: Quadrant) -> Priority {
+    match quadrant {
+        Quadrant::UrgentImportant => Priority::Urgent,
+        Quadrant::NotUrgentImportant => Priority::High,
+        Quadrant::UrgentNotImportant => Priority::Medium,
+        Quadrant::NotUrgentNotImportant => Priority::Low,
+    }
+}
+
 pub fn build_todo(
     params: CreateTodoParams,
     default_group_id: Option<&str>,
@@ -397,8 +415,11 @@ pub fn build_todo(
     todo.description = params.description.unwrap_or_default();
     todo.done_when = params.done_when.unwrap_or_default();
     todo.status = params.status.unwrap_or(TodoStatus::Ready);
-    todo.priority = params.priority.unwrap_or_default();
-    todo.quadrant = params.quadrant.unwrap_or_default();
+    let priority = params
+        .priority
+        .unwrap_or_else(|| params.quadrant.map(quadrant_to_priority).unwrap_or_default());
+    todo.priority = priority;
+    todo.quadrant = priority_to_quadrant(priority);
     todo.due_at = params.due_at;
     todo.planned_start_at = params.planned_start_at;
     todo.prerequisite_ids = params.prerequisite_ids.unwrap_or_default();
@@ -1089,7 +1110,7 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
             done_when: None,
             status: Some(TodoStatus::Ready),
             priority: Some(Priority::Medium),
-            quadrant: Some(Quadrant::NotUrgentImportant),
+            quadrant: Some(priority_to_quadrant(Priority::Medium)),
             due_at: None,
             group_id: session.group_id.clone(),
             assignee_agent_id: Some(session.agent_id.clone()),
@@ -1278,11 +1299,16 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
         }
         todo.status = status;
     }
-    if let Some(priority) = params.priority {
-        todo.priority = priority;
-    }
-    if let Some(quadrant) = params.quadrant {
-        todo.quadrant = quadrant;
+    match (params.priority, params.quadrant) {
+        (Some(priority), _) => {
+            todo.priority = priority;
+            todo.quadrant = priority_to_quadrant(priority);
+        }
+        (None, Some(quadrant)) => {
+            todo.quadrant = quadrant;
+            todo.priority = quadrant_to_priority(quadrant);
+        }
+        (None, None) => {}
     }
     if params.clear_due_at.unwrap_or(false) {
         todo.due_at = None;
@@ -1415,14 +1441,15 @@ pub fn triage(
         Some(group) => format!("命中「{}」的关键词{}", group.name, workspace_hint),
         None => "没有命中规则，先交给默认组".to_string(),
     };
+    let priority = if lower.contains("紧急") || lower.contains("今天") {
+        Priority::High
+    } else {
+        Priority::Medium
+    };
     TriageSuggestion {
         action: TriageAction::Todo,
-        priority: if lower.contains("紧急") || lower.contains("今天") {
-            Priority::High
-        } else {
-            Priority::Medium
-        },
-        quadrant: Quadrant::NotUrgentImportant,
+        priority,
+        quadrant: priority_to_quadrant(priority),
         group_id,
         agent_id: None,
         reply_draft: None,
@@ -1489,8 +1516,11 @@ pub async fn apply_inbox_action(store: &Store, params: InboxActionParams) -> Res
             let mut todo = Todo::new(item.title.clone());
             todo.description = item.body.clone();
             todo.source = Some(item.source.clone());
-            todo.priority = params.priority.unwrap_or(Priority::Medium);
-            todo.quadrant = params.quadrant.unwrap_or(Quadrant::NotUrgentImportant);
+            let priority = params
+                .priority
+                .unwrap_or_else(|| params.quadrant.map(quadrant_to_priority).unwrap_or(Priority::Medium));
+            todo.priority = priority;
+            todo.quadrant = priority_to_quadrant(priority);
             todo.group_id = params.group_id.or_else(|| {
                 item.suggestion
                     .as_ref()
@@ -1650,7 +1680,7 @@ pub async fn seed_demo(store: &Store) -> Result<()> {
         suggestion: Some(TriageSuggestion {
             action: TriageAction::Reply,
             priority: Priority::Medium,
-            quadrant: Quadrant::NotUrgentImportant,
+            quadrant: Quadrant::UrgentNotImportant,
             group_id: default_group.clone(),
             agent_id: default_agent.clone(),
             reply_draft: Some("可以，我整理一下 timeout / retry 的推荐配置发你。".to_string()),
@@ -1680,7 +1710,7 @@ pub async fn seed_demo(store: &Store) -> Result<()> {
         suggestion: Some(TriageSuggestion {
             action: TriageAction::Todo,
             priority: Priority::High,
-            quadrant: Quadrant::UrgentImportant,
+            quadrant: Quadrant::NotUrgentImportant,
             group_id: default_group.clone(),
             agent_id: default_agent.clone(),
             reply_draft: None,
@@ -2827,6 +2857,56 @@ mod tests {
         );
         assert_eq!(suggestion.group_id.as_deref(), Some("g-inference"));
         assert_eq!(suggestion.priority, Priority::High);
+        assert_eq!(suggestion.quadrant, Quadrant::NotUrgentImportant);
         assert!(suggestion.reason.contains("推理优化"));
+    }
+
+    #[tokio::test]
+    async fn priority_and_quadrant_stay_one_to_one() {
+        let dir = temp_dir("priority-quadrant");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+
+        let created = build_todo(
+            CreateTodoParams {
+                title: "Sync priority and quadrant".to_string(),
+                priority: Some(Priority::Urgent),
+                quadrant: Some(Quadrant::NotUrgentNotImportant),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(created.priority, Priority::Urgent);
+        assert_eq!(created.quadrant, Quadrant::UrgentImportant);
+        store.save_todo(&created).await.unwrap();
+
+        let from_quadrant = update_todo(
+            &store,
+            UpdateTodoParams {
+                id: created.id.clone(),
+                quadrant: Some(Quadrant::NotUrgentNotImportant),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_quadrant.priority, Priority::Low);
+        assert_eq!(from_quadrant.quadrant, Quadrant::NotUrgentNotImportant);
+
+        let from_priority = update_todo(
+            &store,
+            UpdateTodoParams {
+                id: created.id,
+                priority: Some(Priority::Medium),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_priority.priority, Priority::Medium);
+        assert_eq!(from_priority.quadrant, Quadrant::UrgentNotImportant);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

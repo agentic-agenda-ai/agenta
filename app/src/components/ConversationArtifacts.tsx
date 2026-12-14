@@ -326,6 +326,7 @@ export interface ConversationSessionManagement {
 }
 
 export type WorkspaceNavigation = {
+  todoId?: string;
   sessions: readonly Session[];
   sessionFollowups?: ReadonlyMap<string, string>;
   tabs: ReturnType<typeof useConversationTabs>;
@@ -1104,6 +1105,7 @@ function TabbedConversationWorkspace({
           tabs={tabs.tabs}
           activeKey={tabs.activeKey}
           initialSessionId={tabs.initialSessionId}
+          todoId={navigation.todoId ?? session?.todoId ?? undefined}
           sessions={sessions}
           sessionFollowups={sessionFollowups}
           defaultSessionTitle={sessionManagement?.defaultTitle}

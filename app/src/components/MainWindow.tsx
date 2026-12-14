@@ -1,6 +1,6 @@
 import { t } from "../lib/i18n";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronLeft, Plus } from "lucide-react";
+import { ChevronLeft, Pencil, Plus } from "lucide-react";
 import {
   BOARD_DETAIL_DEFAULT_WIDTH,
   BOARD_DETAIL_MAX_WIDTH,
@@ -30,6 +30,7 @@ import { useDesktopNotifications } from "../lib/notifications";
 import { usePreferences } from "../lib/preferences";
 import { matchesShortcut, shortcutAria, shortcutLabel, type CaptureShortcutState } from "../lib/shortcuts";
 import { emptyTodoFilters, filterTodos, matchesAssignee, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
+import { collectDraftTargets, useDraftKeys } from "../lib/conversation-drafts";
 import { isChiefReviewActive, isScheduledTodoFollowup, sessionTurnOutcome, todoAttention, todoNextSteps,
   turnOutcomeLabel, type TodoUnreadResult } from "../lib/todoLifecycle";
 import { conversationRunningLabel } from "../lib/conversationRecovery";
@@ -209,7 +210,7 @@ const conversationSections = {
 type ConversationBucket = keyof typeof conversationSections;
 
 function ConversationList({
-  sessions, messages = [], selectedSessionId, selectedMessage, linkSeq, workspaces, onSelect, onSessionMenu,
+  sessions, messages = [], selectedSessionId, selectedMessage, linkSeq, workspaces, draftSessionIds, onSelect, onSessionMenu,
   heading, emptyTitle, groupPinned = false,
 }: {
   sessions: Session[];
@@ -218,6 +219,7 @@ function ConversationList({
   selectedMessage?: MessageTarget;
   linkSeq?: number;
   workspaces?: Workspace[];
+  draftSessionIds?: ReadonlySet<string>;
   onSelect: (session: Session, seq?: number) => void;
   onSessionMenu?: (anchor: SessionMenuAnchor) => void;
   heading?: string;
@@ -295,6 +297,12 @@ function ConversationList({
               ) : null}
               {session.todoId ? <span className="chip dim">Todo</span> : null}
               {workspace ? <span>{workspace}</span> : null}
+              {draftSessionIds?.has(session.id) ? (
+                <span className="todo-draft-badge" title={t("有未发送的草稿")}>
+                  <Pencil size={10.5} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{t("草稿")}</span>
+                </span>
+              ) : null}
               <span>{relativeTime(session.updatedAt)}</span>
             </span>
             {session.pendingApproval && session.status !== "archived" ? (
@@ -334,6 +342,11 @@ function ConversationList({
 export function MainWindow() {
   const { bootstrap, connection, eventsBySession, rpc, onEvent, refresh, toast } = useApp();
   const { showSidebarGroups, showSidebarAgents, shortcuts, captureShortcut, language } = usePreferences();
+  const draftKeys = useDraftKeys();
+  const draftTargets = useMemo(
+    () => collectDraftTargets(draftKeys, bootstrap?.sessions ?? []),
+    [bootstrap?.sessions, draftKeys],
+  );
   const [nativeCapture, setNativeCapture] = useState<CaptureShortcutState | null>(null);
   const captureBinding = nativeCapture?.shortcut ?? captureShortcut;
   useEffect(() => {
@@ -1405,7 +1418,8 @@ export function MainWindow() {
     ) : undefined} />;
 
   const todoListProps = {
-    bootstrap, nextSteps, unreadTodoResults, needsMeView: view === "needs_me", archiveView,
+    bootstrap, nextSteps, unreadTodoResults, draftTodoIds: draftTargets.todoIds,
+    needsMeView: view === "needs_me", archiveView,
     agendaBuckets: agendaView ? agendaBuckets : undefined, upcomingView, empty,
     selectedTodoId: selectedRowId, onSelect: selectTodo,
   };
@@ -1413,7 +1427,7 @@ export function MainWindow() {
     <TodoList {...todoListProps} todos={todos} />
   ) : (
     <TodoBoard todos={todos} layout={layout} nextSteps={nextSteps} unreadTodoResults={unreadTodoResults}
-      closureBlocks={closureBlocks} selectedTodoId={selectedRowId}
+      draftTodoIds={draftTargets.todoIds} closureBlocks={closureBlocks} selectedTodoId={selectedRowId}
       empty={empty} onSelect={selectTodo} />
   );
   const listTitle = conversationView ? conversationTitle : todoTitle;
@@ -1739,6 +1753,7 @@ export function MainWindow() {
                     selectedMessage={messageTarget}
                     linkSeq={conversationLink?.seq}
                     workspaces={workspaceView ? undefined : bootstrap.workspaces}
+                    draftSessionIds={draftTargets.sessionIds}
                     onSelect={selectConversation}
                     onSessionMenu={setSessionMenu}
                     groupPinned={organizeConversations && !conversationQueryText}
@@ -1753,6 +1768,7 @@ export function MainWindow() {
                     sessions={pendingStandalone}
                     selectedSessionId={selectedApproval?.id}
                     workspaces={bootstrap.workspaces}
+                    draftSessionIds={draftTargets.sessionIds}
                     onSelect={(session) => {
                       setSelectedApprovalId(session.id);
                       setShowNarrowDetail(true);

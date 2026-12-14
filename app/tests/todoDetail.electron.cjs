@@ -1409,8 +1409,25 @@ async function run() {
     await shows(".conversation-reader-tab[data-active]", "核对回归测试结果");
     await click(".team-back");
 
-    // Multi-session side-by-side tabs + new draft tab + in-place promotion
+    // Multi-session side-by-side tabs + new draft tab + in-place promotion + reactive draft badges
     await click(".side-item", "全部 Todo");
+    const rowHasDraft = (title, expected) => until((title, expected) => {
+      const row = [...document.querySelectorAll(".list-pane .todo-row")].find((el) => el.textContent.includes(title));
+      return Boolean(row) && Boolean(row.querySelector(".todo-meta .todo-draft-badge")) === expected;
+    }, title, expected);
+    await rowHasDraft("Direct agent fixture", false);
+    await click(".todo-row", "Direct agent fixture");
+    await tab("对话");
+    await until(() => Boolean(document.querySelector('.todo-session-body [data-composer-input="true"]')));
+    await setField('.todo-session-body [data-composer-input="true"]', "Unsent todo draft");
+    await rowHasDraft("Direct agent fixture", true);
+    await click(".todo-row", "Editable fixture");
+    await rowHasDraft("Direct agent fixture", true);
+    await click(".todo-row", "Direct agent fixture");
+    await tab("对话");
+    await fieldHas('.todo-session-body [data-composer-input="true"]', "Unsent todo draft");
+    await setField('.todo-session-body [data-composer-input="true"]', "");
+    await rowHasDraft("Direct agent fixture", false);
     await click(".todo-row", "Delegation fixture");
     await tab("协作关系");
     await click(delegateEdge);
@@ -1424,16 +1441,23 @@ async function run() {
     await click(".todo-new-session", "新会话");
     await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-tab-kind="draft"][data-active]')));
     await setField('.todo-session-body [data-composer-input="true"]', "Parallel draft note");
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-tab-kind="draft"] .conversation-tab-draft-badge')));
+    await rowHasDraft("Delegation fixture", true);
     await click(`${sessionTabsSelector} button`, "Older session");
     await shows(".transcript-rows", "Older session");
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-tab-kind="draft"] .conversation-tab-draft-badge')));
+    await rowHasDraft("Delegation fixture", true);
     await click('.conversation-reader-tab[data-tab-kind="draft"] button', "新会话");
     await fieldHas('.todo-session-body [data-composer-input="true"]', "Parallel draft note");
     await click(".todo-composer .send-button", "");
     await until(() => window.todoDetailFixture.calls.some((c) => c.method === "session.create"));
-    await until(() =>
-      !document.querySelector('.conversation-reader-tab[data-tab-kind="draft"]') &&
-      [...document.querySelectorAll('.conversation-reader-tab')].some((el) => el.textContent.includes("Parallel draft note")),
-    );
+    await until(() => {
+      const tabs = [...document.querySelectorAll(".conversation-reader-tab")];
+      const promoted = tabs.find((el) => el.textContent.includes("Parallel draft note"));
+      return !document.querySelector('.conversation-reader-tab[data-tab-kind="draft"]') &&
+        Boolean(promoted) &&
+        !promoted.querySelector(".conversation-tab-draft-badge");
+    });
 
     // Unified Todo multi-session UX: live running spinner on active/inactive tabs,
     // no top-right "..." button, double-click inline rename, tab right-click menu,
