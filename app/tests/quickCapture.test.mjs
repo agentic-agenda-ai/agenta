@@ -145,6 +145,23 @@ test("CAP restoring defaults persists even when the entry has a scoped directory
   assert.equal(reloaded.getSnapshot().draft.workspaceChoice, null);
 });
 
+test("CAP checkout mode and base branch persist across reopening and ignore invalid values", () => {
+  const storage = memoryStorage();
+  const store = createCaptureDraftStore("todo", "repo", undefined, storage);
+  store.edit({ text: "Local task", checkoutMode: "local", baseBranch: "  feature/release  " });
+  const reopened = createCaptureDraftStore("todo", "repo", undefined, storage);
+  assert.equal(reopened.getSnapshot().draft.checkoutMode, "local");
+  assert.equal(reopened.getSnapshot().draft.baseBranch, "feature/release");
+
+  storage.setItem(
+    "capture-invalid",
+    JSON.stringify({ text: "Saved", checkoutMode: "invalid-mode", baseBranch: "   " }),
+  );
+  const sanitized = createCaptureDraftStore("capture-invalid", "repo", undefined, storage);
+  assert.equal(sanitized.getSnapshot().draft.checkoutMode, null);
+  assert.equal(sanitized.getSnapshot().draft.baseBranch, null);
+});
+
 test("CAP an in-flight shared create persists its review destination before the first reply", () => {
   const storage = memoryStorage();
   const store = createCaptureDraftStore("capture", "", undefined, storage);

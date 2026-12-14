@@ -573,6 +573,8 @@ pub(crate) async fn create_todo(
             group_id: parent.group_id.clone(),
             workspace_ids: Some(parent.workspace_ids.clone()),
             temporary_workspace: Some(parent.temporary_workspace),
+            checkout_mode: parent.checkout_mode,
+            base_branch: parent.base_branch.clone(),
             source: Some(SourceRef {
                 kind: SourceKind::Agent,
                 label: "Agent 创建".into(),

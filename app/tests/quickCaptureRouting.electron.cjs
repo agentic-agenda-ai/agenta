@@ -52,6 +52,13 @@ function installFixture() {
         } });
         return;
       }
+      if (method === "workspace.branches") {
+        return reply({
+          current: "main",
+          defaultBranch: "main",
+          branches: ["main", "feature/release"],
+        });
+      }
       if (method === "todo.create") {
         fixture.todos.push(params);
         return reply({ id: "todo-" + fixture.todos.length, ...params });
@@ -196,6 +203,32 @@ async function run() {
     await finish("检查发布", "match");
     await submitted(7);
     assert.equal((await records()).todos[7].groupId, "match", "a routing rule can be the only available target");
+
+    // Verify checkout mode & base branch selection in QuickCapture for a Git repo workspace.
+    await input("repo", "#capture-workspace");
+    await wait(() => Boolean(document.querySelector('[data-todo-checkout-mode="worktree"]')));
+    await page(() => { document.querySelector('[data-checkout-option="local"]').click(); });
+    await wait(() => Boolean(document.querySelector('[data-todo-checkout-mode="local"]')));
+    await input("/todo 直接本地目录执行");
+    await enter();
+    await wait(() => window.fixture.todos.length === 9);
+    assert.equal((await records()).todos[8].checkoutMode, "local");
+    assert.equal((await records()).todos[8].baseBranch, undefined);
+
+    await input("repo", "#capture-workspace");
+    await wait(() => Boolean(document.querySelector('[data-checkout-option="worktree"]')));
+    await page(() => {
+      document.querySelector('[data-checkout-option="worktree"]').click();
+    });
+    await wait(() => Boolean(document.querySelector('[data-todo-checkout-mode="worktree"]')));
+    await wait(() => Boolean(document.querySelector("#capture-base-branch option[value='feature/release']")));
+    await input("feature/release", "#capture-base-branch");
+    await input("/todo 指定发布基线分支");
+    await enter();
+    await wait(() => window.fixture.todos.length === 10);
+    assert.equal((await records()).todos[9].checkoutMode, "worktree");
+    assert.equal((await records()).todos[9].baseBranch, "feature/release");
+
     console.log("Quick capture routing passed");
   } finally {
     win.destroy();

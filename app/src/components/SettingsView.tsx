@@ -4,6 +4,7 @@ import type {
   Bootstrap,
   RouterRole,
   RouterRule,
+  SessionCheckoutMode,
   UpdateSettingsParams,
 } from "../protocol";
 import { useApp } from "../state";
@@ -237,11 +238,15 @@ export function SettingsView({ section }: { section: SettingsSection }) {
     defaultGroupId: savedDefaultGroupId,
     routerAgentId: savedRouterAgentId,
     defaultWorkspaceId: savedDefaultWorkspaceId,
+    defaultTodoCheckoutMode: savedDefaultTodoCheckoutMode,
   } = settings ?? {};
   const [defaultAgentId, setDefaultAgentId] = useState(savedDefaultAgentId ?? "");
   const [defaultGroupId, setDefaultGroupId] = useState(savedDefaultGroupId ?? "");
   const [routerAgentId, setRouterAgentId] = useState(savedRouterAgentId ?? "");
   const [defaultWorkspaceId, setDefaultWorkspaceId] = useState(savedDefaultWorkspaceId ?? "");
+  const [defaultTodoCheckoutMode, setDefaultTodoCheckoutMode] = useState<SessionCheckoutMode>(
+    savedDefaultTodoCheckoutMode ?? "worktree",
+  );
   const [saving, setSaving] = useState(false);
   const [savingRule, setSavingRule] = useState(false);
   const [editingRuleId, setEditingRuleId] = useState<string | null>();
@@ -256,7 +261,8 @@ export function SettingsView({ section }: { section: SettingsSection }) {
     setDefaultGroupId(savedDefaultGroupId ?? "");
     setRouterAgentId(savedRouterAgentId ?? "");
     setDefaultWorkspaceId(savedDefaultWorkspaceId ?? "");
-  }, [savedDefaultAgentId, savedDefaultGroupId, savedRouterAgentId, savedDefaultWorkspaceId]);
+    setDefaultTodoCheckoutMode(savedDefaultTodoCheckoutMode ?? "worktree");
+  }, [savedDefaultAgentId, savedDefaultGroupId, savedRouterAgentId, savedDefaultWorkspaceId, savedDefaultTodoCheckoutMode]);
 
   async function saveSettings() {
     setSaving(true);
@@ -267,6 +273,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
         routerAgentId: section === "routing" ? routerAgentId || null : null,
         defaultWorkspaceId: section === "general" ? defaultWorkspaceId || null : null,
         clearDefaultWorkspace: section === "general" && defaultWorkspaceId === "",
+        defaultTodoCheckoutMode: section === "general" ? defaultTodoCheckoutMode : null,
         theme: null,
         captureShortcut: null,
         weeklyReview: null,
@@ -394,6 +401,30 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                       })),
                     ]}
                     onChange={setDefaultWorkspaceId}
+                  />
+                </div>
+                <div className="setting-choice-row">
+                  <div className="setting-copy">
+                    <div className="field-label" id="settings-default-checkout-label">{t("新建 Todo 默认工作目录模式")}</div>
+                    <p id="settings-default-checkout-help">{t("在 Git 仓库中新建 Todo 时默认使用。单条 Todo、项目设置和启动前仍可单独修改。")}</p>
+                  </div>
+                  <ChoiceSelect
+                    aria-labelledby="settings-default-checkout-label"
+                    aria-describedby="settings-default-checkout-help"
+                    value={defaultTodoCheckoutMode}
+                    options={[
+                      {
+                        value: "worktree",
+                        label: t("独立分支"),
+                        detail: t("从选定基线切出独立 worktree 与 agenta/* 分支"),
+                      },
+                      {
+                        value: "local",
+                        label: t("本地目录"),
+                        detail: t("直接在主仓库当前目录修改，不新建 worktree 或分支"),
+                      },
+                    ]}
+                    onChange={(next) => setDefaultTodoCheckoutMode(next as SessionCheckoutMode)}
                   />
                 </div>
                 <div className="settings-actions settings-form-actions">

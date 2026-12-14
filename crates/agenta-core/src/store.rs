@@ -945,6 +945,7 @@ impl Store {
                     workspace_id: Some(workspace_id),
                     default_group_id: None,
                     default_agent_id: None,
+                    default_checkout_mode: None,
                 },
             )
             .await?

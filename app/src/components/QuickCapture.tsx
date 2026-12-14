@@ -2,7 +2,7 @@ import { SharedQuickCapture } from "./SharedQuickCapture";
 import { projectName } from "../lib/personalProjects";
 import { t } from "../lib/i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { Priority, Quadrant, Todo, TriageSuggestion, Workspace } from "../protocol";
+import type { Priority, Quadrant, SessionCheckoutMode, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { groupAllowsWorkspace, priorityLabel, quadrantLabel, runtimeLabel } from "../lib/format";
 import { matchInputCommand, suggestInputCommands } from "../lib/inputCommands";
@@ -16,6 +16,7 @@ import {
 import { summarizeTodoTitle, temporaryWorkspaceId } from "../lib/todos";
 import { AgentFormModal } from "./AgentsView";
 import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, ChatOnlyIcon, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
+import { CheckoutModeField } from "./CheckoutModeField";
 import { ChoiceSelect } from "./ChoiceControls";
 import { GroupFormModal } from "./GroupsView";
 import "./QuickCapture.css";
@@ -216,6 +217,17 @@ export function QuickCapture({
   const canSubmit = !!title && !manualTitle?.needsShortening && !invalidProject && !invalidWorkspace && !invalidGroup && !invalidAgent && !invalidDates &&
     !choosingCommand && (!startCommand || canRequestStart)
     && !locked && online;
+  const isGitWorkspace = !sendToInbox && !temporaryWorkspace && workspace?.kind === "repo";
+  const inheritedCheckoutMode: SessionCheckoutMode = chat
+    ? "local"
+    : (projectTodo ? project.defaultCheckoutMode : undefined)
+      ?? bootstrap?.settings.defaultTodoCheckoutMode
+      ?? "worktree";
+  const effectiveCheckoutMode: SessionCheckoutMode = draft.checkoutMode ?? inheritedCheckoutMode;
+  const effectiveBaseBranch =
+    isGitWorkspace && effectiveCheckoutMode === "worktree"
+      ? (draft.baseBranch?.trim() || null)
+      : null;
   const primaryLabel = command ? commandLabels[command.action]
     : manualTodo ? t("创建 Todo") : chat ? t("开始对话") : t("只创建");
 
@@ -344,6 +356,8 @@ export function QuickCapture({
         method: "session.create",
         params: {
           requestId, title, workspaceId, temporaryWorkspace, initialPrompt: content,
+          ...(isGitWorkspace && effectiveCheckoutMode !== "local" ? { checkoutMode: effectiveCheckoutMode } : {}),
+          ...(effectiveBaseBranch ? { baseBranch: effectiveBaseBranch } : {}),
           todoId: null, agentId: null, groupId: null, cwd: null,
         },
       };
@@ -369,6 +383,8 @@ export function QuickCapture({
         assigneeAgentId: directAgentId ?? null,
         workspaceIds: workspaceId ? [workspaceId] : [],
         temporaryWorkspace,
+        ...(isGitWorkspace ? { checkoutMode: effectiveCheckoutMode } : {}),
+        ...(effectiveBaseBranch ? { baseBranch: effectiveBaseBranch } : {}),
         source: {
           kind,
           label: manualTodo ? "手动" : "快速录入",
@@ -490,7 +506,7 @@ export function QuickCapture({
   }
 
   function changeWorkspace(workspaceChoice: string | null) {
-    store.edit({ workspaceChoice });
+    store.edit({ workspaceChoice, baseBranch: null });
   }
 
   function switchCapture(shared: boolean) {
@@ -897,6 +913,19 @@ export function QuickCapture({
               <p className="capture-error" role="status">{t("项目默认目录已不可用，当前使用临时工作区。")}</p>
             ) : null}
           </div>
+          {isGitWorkspace && workspace ? (
+            <CheckoutModeField
+              workspace={workspace}
+              mode={effectiveCheckoutMode}
+              baseBranch={effectiveBaseBranch}
+              disabled={locked}
+              online={online}
+              idPrefix={manualTodo ? "todo-create" : "capture"}
+              onChange={({ mode: nextMode, baseBranch: nextBase }) =>
+                store.edit({ checkoutMode: nextMode, baseBranch: nextBase })
+              }
+            />
+          ) : null}
           {todoFields ? (
             <>
               {manualTodo ? (

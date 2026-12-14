@@ -2,7 +2,7 @@ import { useRef, useState, type RefObject } from "react";
 import { groupAllowsWorkspace, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
-import type { CreateProjectParams, Project, UpdateProjectParams } from "../protocol";
+import type { CreateProjectParams, Project, SessionCheckoutMode, UpdateProjectParams } from "../protocol";
 import { useApp } from "../state";
 import { AgentFormModal } from "./AgentsView";
 import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
@@ -20,6 +20,9 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
   const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
   const [name, setName] = useState(project?.name ?? "");
   const [workspaceId, setWorkspaceId] = useState(project?.workspaceId ?? "");
+  const [defaultCheckoutMode, setDefaultCheckoutMode] = useState<SessionCheckoutMode | "">(
+    project?.defaultCheckoutMode ?? "",
+  );
   const [target, setTarget] = useState(
     project?.defaultGroupId
       ? project.defaultGroupId
@@ -47,6 +50,12 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
   const agentChanged = agentId !== (original?.defaultAgentId ?? "");
   const bindingsChanged = workspaceChanged || groupChanged || agentChanged;
   const directory = workspaces.find((entry) => entry.id === workspaceId);
+  const globalDefaultCheckoutMode: SessionCheckoutMode =
+    bootstrap?.settings.defaultTodoCheckoutMode ?? "worktree";
+  const resolvedCheckoutMode: SessionCheckoutMode | null =
+    directory?.kind === "repo" && defaultCheckoutMode ? defaultCheckoutMode : null;
+  const checkoutModeChanged =
+    resolvedCheckoutMode !== (original?.defaultCheckoutMode ?? null);
   const group = groups.find((entry) => entry.id === groupId);
   const agent = agents.find((entry) => entry.id === agentId);
   const bindingError = workspaceId && !directory ? "当前工作区不可用"
@@ -58,6 +67,9 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
 
   function selectWorkspace(id: string) {
     setWorkspaceId(id);
+    if (workspaces.find((entry) => entry.id === id)?.kind !== "repo") {
+      setDefaultCheckoutMode("");
+    }
     if (group && !allowed(group, id)) setTarget("");
   }
 
@@ -71,6 +83,7 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
         ...(workspaceId ? { workspaceId } : {}),
         ...(groupId ? { defaultGroupId: groupId } : {}),
         ...(agentId ? { defaultAgentId: agentId } : {}),
+        ...(resolvedCheckoutMode ? { defaultCheckoutMode: resolvedCheckoutMode } : {}),
       };
       const updateParams: UpdateProjectParams | undefined = project && (archived === undefined
         ? {
@@ -79,6 +92,7 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
           ...(workspaceChanged ? { workspaceId: workspaceId || null } : {}),
           ...(groupChanged ? { defaultGroupId: groupId || null } : {}),
           ...(agentChanged ? { defaultAgentId: agentId || null } : {}),
+          ...(checkoutModeChanged ? { defaultCheckoutMode: resolvedCheckoutMode } : {}),
         }
         : { id: project.id, archived });
       const saved = updateParams
@@ -145,6 +159,37 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
               {directory?.path ?? (!workspaceId ? t("未关联目录，开工时使用临时目录。") : t("当前工作区不可用"))}
             </p>
           </div>
+          {directory?.kind === "repo" ? (
+            <div>
+              <label htmlFor="personal-project-checkout" className="field-label">{t("默认工作目录模式")}</label>
+              <ChoiceSelect
+                id="personal-project-checkout"
+                value={defaultCheckoutMode}
+                disabled={busy || addingDirectory}
+                aria-describedby="personal-project-checkout-hint"
+                options={[
+                  {
+                    value: "",
+                    label: t("跟随全局默认（{0}）", globalDefaultCheckoutMode === "local" ? t("本地目录") : t("独立分支")),
+                  },
+                  {
+                    value: "worktree",
+                    label: t("独立分支"),
+                    detail: t("从选定基线切出独立 worktree 与 agenta/* 分支"),
+                  },
+                  {
+                    value: "local",
+                    label: t("本地目录"),
+                    detail: t("直接在主仓库当前目录修改，不新建 worktree 或分支"),
+                  },
+                ]}
+                onChange={(next) => setDefaultCheckoutMode(next as SessionCheckoutMode | "")}
+              />
+              <p className="settings-row-meta" id="personal-project-checkout-hint">
+                {t("该项目下新建 Todo 时会自动带入，仍可按单条 Todo 随时修改。")}
+              </p>
+            </div>
+          ) : null}
           <div>
             <label htmlFor="personal-project-group" className="field-label">{t("默认交给谁")}</label>
             <ChoiceSelect id="personal-project-group" value={target} disabled={busy || addingDirectory}

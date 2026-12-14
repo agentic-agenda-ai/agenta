@@ -1712,6 +1712,9 @@ async fn dispatch_inner(
             } else if let Some(value) = params.default_workspace_id {
                 settings.default_workspace_id = Some(value);
             }
+            if let Some(value) = params.default_todo_checkout_mode {
+                settings.default_todo_checkout_mode = Some(value);
+            }
             if let Some(value) = params.theme {
                 settings.theme = value;
             }
@@ -2689,6 +2692,7 @@ pub(crate) async fn create_scoped_session_locked(
         membership_id,
         workspace,
         cwd_override,
+        default_checkout_mode,
     } = crate::conversation_provider::resolve_session_scope_with_default_group(
         state, (&params).into(), !shared,
     ).await?;
@@ -2814,17 +2818,34 @@ pub(crate) async fn create_scoped_session_locked(
             }
         }
     }
+    let effective_checkout_mode = params.checkout_mode.unwrap_or(default_checkout_mode);
     let use_worktree = if cwd_override.is_some() {
         false
     } else if shared {
         true
     } else {
-        match params.checkout_mode {
-            Some(agenta_protocol::SessionCheckoutMode::Worktree) => true,
-            Some(agenta_protocol::SessionCheckoutMode::Local) => false,
-            None => todo.is_some(),
-        }
+        effective_checkout_mode == agenta_protocol::SessionCheckoutMode::Worktree
     };
+    let todo_primary_workspace_matches = params.workspace_id.is_none()
+        || params.workspace_id.as_deref()
+            == todo
+                .as_ref()
+                .and_then(|todo| todo.workspace_ids.first().map(String::as_str));
+    let requested_base_branch = params
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .or_else(|| {
+            todo_primary_workspace_matches
+                .then(|| {
+                    todo.as_ref()
+                        .and_then(|todo| todo.base_branch.as_deref())
+                        .map(str::trim)
+                        .filter(|branch| !branch.is_empty())
+                })
+                .flatten()
+        });
     let worktree = if use_worktree {
         state
             .worktrees
@@ -2832,7 +2853,7 @@ pub(crate) async fn create_scoped_session_locked(
                 workspace.as_ref(),
                 todo.as_ref(),
                 &session_id,
-                params.base_branch.as_deref(),
+                requested_base_branch,
             )
             .await
             .map_err(internal)?

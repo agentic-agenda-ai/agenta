@@ -870,6 +870,12 @@ pub struct Todo {
     // An explicit choice to launch in scratch even when a default project exists.
     #[serde(default)]
     pub temporary_workspace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub checkout_mode: Option<SessionCheckoutMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub base_branch: Option<String>,
     pub source: Option<SourceRef>,
     pub tags: Vec<String>,
     pub parent_id: Option<Id>,
@@ -913,6 +919,8 @@ impl Todo {
             assignee_is_explicit: false,
             workspace_ids: Vec::new(),
             temporary_workspace: false,
+            checkout_mode: None,
+            base_branch: None,
             source: None,
             tags: Vec::new(),
             parent_id: None,
@@ -2061,6 +2069,9 @@ pub struct AppSettings {
     pub default_group_id: Option<Id>,
     pub router_agent_id: Option<Id>,
     pub default_workspace_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub default_todo_checkout_mode: Option<SessionCheckoutMode>,
     #[serde(default = "default_input_commands")]
     pub input_commands: Vec<InputCommand>,
     #[serde(default)]
@@ -2091,6 +2102,7 @@ impl Default for AppSettings {
             default_group_id: None,
             router_agent_id: None,
             default_workspace_id: None,
+            default_todo_checkout_mode: None,
             input_commands: default_input_commands(),
             quiet_hours: None,
             weekly_review: false,
@@ -2369,6 +2381,12 @@ pub struct CreateTodoParams {
     pub workspace_ids: Option<Vec<Id>>,
     #[ts(optional = nullable)]
     pub temporary_workspace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub checkout_mode: Option<SessionCheckoutMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub base_branch: Option<String>,
     pub source: Option<SourceRef>,
     pub tags: Option<Vec<String>>,
     pub parent_id: Option<Id>,
@@ -2416,6 +2434,15 @@ pub struct UpdateTodoParams {
     pub workspace_ids: Option<Vec<Id>>,
     #[ts(optional = nullable)]
     pub temporary_workspace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub checkout_mode: Option<SessionCheckoutMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub base_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub clear_base_branch: Option<bool>,
     pub needs_me_reason: Option<String>,
     pub clear_needs_me: Option<bool>,
     pub progress: Option<i32>,
@@ -3087,6 +3114,9 @@ pub struct UpdateSettingsParams {
     // When true, clear the default workspace even if an ID is supplied.
     #[ts(optional = nullable)]
     pub clear_default_workspace: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub default_todo_checkout_mode: Option<SessionCheckoutMode>,
     #[ts(optional = nullable)]
     pub input_commands: Option<Vec<InputCommand>>,
     #[ts(optional = nullable)]

@@ -2,5 +2,6 @@
 import type { BackgroundLimits } from "./BackgroundLimits";
 import type { InputCommand } from "./InputCommand";
 import type { QuietHours } from "./QuietHours";
+import type { SessionCheckoutMode } from "./SessionCheckoutMode";
 
-export type UpdateSettingsParams = { defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, clearDefaultWorkspace?: boolean | null, inputCommands?: Array<InputCommand> | null, quietHours?: QuietHours | null, clearQuietHours?: boolean | null, weeklyReview: boolean | null, chiefReview?: boolean | null, runtimeEnv?: { [key in string]?: { [key in string]?: string } } | null, backgroundLimits?: BackgroundLimits | null, theme: string | null, captureShortcut: string | null, };
+export type UpdateSettingsParams = { defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, clearDefaultWorkspace?: boolean | null, defaultTodoCheckoutMode?: SessionCheckoutMode | null, inputCommands?: Array<InputCommand> | null, quietHours?: QuietHours | null, clearQuietHours?: boolean | null, weeklyReview: boolean | null, chiefReview?: boolean | null, runtimeEnv?: { [key in string]?: { [key in string]?: string } } | null, backgroundLimits?: BackgroundLimits | null, theme: string | null, captureShortcut: string | null, };

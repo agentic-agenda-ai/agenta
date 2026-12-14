@@ -1,4 +1,4 @@
-import type { CaptureInboxParams, CreateSessionParams, CreateTodoParams, Priority, Quadrant, Session, Todo } from "../protocol";
+import type { CaptureInboxParams, CreateSessionParams, CreateTodoParams, Priority, Quadrant, Session, SessionCheckoutMode, Todo } from "../protocol";
 
 type Keyed<T> = T & { requestId: string };
 
@@ -67,6 +67,8 @@ type CaptureDraft = {
   tagsText: string;
   workspaceChoice: string | null;
   groupChoice: string | null;
+  checkoutMode: SessionCheckoutMode | null;
+  baseBranch: string | null;
   unconfirmed: boolean;
   sharedReview: SharedCaptureTarget | null;
   pending: CaptureSubmission | null;
@@ -88,7 +90,8 @@ export function createCaptureDraftStore(
     text: "", initialPrompt: "", doneWhen: null, dueDate: null, plannedStart: "",
     priority: null, quadrant: null, tagsText: "",
     workspaceChoice: workspaceId || null,
-    groupChoice: groupId ?? null, unconfirmed: false, sharedReview: null,
+    groupChoice: groupId ?? null, checkoutMode: null, baseBranch: null,
+    unconfirmed: false, sharedReview: null,
     pending: null, editingPending: false, todoSaved: false,
   };
   let snapshot: Snapshot = { draft: initial, operation: null };
@@ -114,6 +117,10 @@ export function createCaptureDraftStore(
             ? saved.workspaceChoice : initial.workspaceChoice,
           groupChoice: saved.groupChoice === null || typeof saved.groupChoice === "string"
             ? saved.groupChoice : initial.groupChoice,
+          checkoutMode: saved.checkoutMode === "worktree" || saved.checkoutMode === "local"
+            ? saved.checkoutMode : null,
+          baseBranch: typeof saved.baseBranch === "string" && saved.baseBranch.trim()
+            ? saved.baseBranch.trim() : null,
           unconfirmed: saved.unconfirmed === true,
           sharedReview: savedSharedTarget(saved.sharedReview),
           pending: typeof saved.pending?.params?.requestId === "string" && (

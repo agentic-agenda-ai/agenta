@@ -14,6 +14,7 @@ export type DraftCheckoutChoice = {
 export function ComposerCheckoutMenu({
   workspaceId,
   defaultBranch,
+  inheritBaseBranch,
   value,
   disabled,
   loadBranches,
@@ -21,6 +22,7 @@ export function ComposerCheckoutMenu({
 }: {
   workspaceId: string;
   defaultBranch?: string | null;
+  inheritBaseBranch?: string | null;
   value: DraftCheckoutChoice;
   disabled?: boolean;
   loadBranches: () => Promise<WorkspaceBranchesResult>;
@@ -216,7 +218,7 @@ export function ComposerCheckoutMenu({
                         onClick={() => {
                           onChange({
                             mode: "worktree",
-                            baseBranch: branch === effectiveDefault ? undefined : branch,
+                            baseBranch: branch === effectiveDefault && !inheritBaseBranch ? undefined : branch,
                           });
                           setOpen(false);
                         }}

@@ -1,4 +1,4 @@
-use crate::Id;
+use crate::{Id, SessionCheckoutMode};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -15,6 +15,9 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub default_agent_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub default_checkout_mode: Option<SessionCheckoutMode>,
     pub archived: bool,
     pub is_default: bool,
 }
@@ -31,6 +34,9 @@ pub struct CreateProjectParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub default_agent_id: Option<Id>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub default_checkout_mode: Option<SessionCheckoutMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -61,12 +67,19 @@ pub struct UpdateProjectParams {
     )]
     #[ts(as = "Option<Id>", optional = nullable)]
     pub default_agent_id: Option<Option<Id>>,
+    #[serde(
+        default,
+        deserialize_with = "nullable_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(as = "Option<SessionCheckoutMode>", optional = nullable)]
+    pub default_checkout_mode: Option<Option<SessionCheckoutMode>>,
     #[ts(optional = nullable)]
     pub archived: Option<bool>,
 }
 
-fn nullable_patch<'de, D: serde::Deserializer<'de>>(
+fn nullable_patch<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Option<Id>>, D::Error> {
+) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(deserializer).map(Some)
 }

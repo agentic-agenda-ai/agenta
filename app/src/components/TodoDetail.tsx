@@ -17,6 +17,7 @@ import type {
   ResolveActionParams,
   RuntimeKind,
   Session,
+  SessionCheckoutMode,
   SessionDiff,
   SessionFinishParams,
   SessionFinishResult,
@@ -59,6 +60,7 @@ import { sessionTurnActive } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput } from "./TodoConversation";
 import type { ConversationPromptHandle } from "./ConversationPrompt";
 import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
+import { CheckoutModeField } from "./CheckoutModeField";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { DraftHero } from "./chat/DraftHero";
 import { Avatar, EmptyState, Modal } from "./ui";
@@ -420,12 +422,30 @@ export function TodoDetail({
     [draftTargetSlot],
   );
   const heroRuntime = draftTargets[draftTargetSlot]?.runtime ?? draftAgent?.runtime;
-  const activeDraftCheckout = draftCheckouts[draftTargetSlot] ?? { mode: "worktree" as const };
+  const todoProjectItem = bootstrap?.projects ? todoProject(todo, bootstrap.projects) : undefined;
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
-  const activeWorkspaceId = displayedSession ? displayedSession.workspaceId ?? undefined : workspaces[0]?.id;
+  const activeWorkspaceId = displayedSession
+    ? displayedSession.workspaceId ?? undefined
+    : workspaces[0]?.id ?? (!todo.temporaryWorkspace ? todoProjectItem?.workspaceId ?? undefined : undefined);
   const activeWorkspace = bootstrap?.workspaces.find((workspace) => workspace.id === activeWorkspaceId);
   const temporaryWorkspace = todo.temporaryWorkspace;
+  const primaryTodoWorkspace = workspaces[0]
+    ?? (!temporaryWorkspace && todoProjectItem?.workspaceId
+      ? bootstrap?.workspaces.find((entry) => entry.id === todoProjectItem.workspaceId)
+      : undefined);
+  const resolvedDefaultCheckoutMode: SessionCheckoutMode =
+    todo.checkoutMode
+    ?? todoProjectItem?.defaultCheckoutMode
+    ?? bootstrap?.settings.defaultTodoCheckoutMode
+    ?? "worktree";
+  const defaultDraftCheckout: DraftCheckoutChoice = {
+    mode: resolvedDefaultCheckoutMode,
+    ...(resolvedDefaultCheckoutMode === "worktree" && todo.baseBranch?.trim()
+      ? { baseBranch: todo.baseBranch.trim() }
+      : {}),
+  };
+  const activeDraftCheckout = draftCheckouts[draftTargetSlot] ?? defaultDraftCheckout;
   const memoryCount = (bootstrap?.memories ?? []).filter(
     (memory) => memory.scope === "todo" && memory.scopeId === todo.id,
   ).length;
@@ -627,16 +647,20 @@ export function TodoDetail({
     if (!canStart || startBlock || !draftAgent || creating || sending || actionInFlight || updatingTodo.current || !online) return;
     const submittingDraftId = activeDraftId;
     const repoCheckout = activeWorkspace?.kind === "repo" && !temporaryWorkspace ? activeDraftCheckout : undefined;
+    const resolvedBaseBranch = repoCheckout && repoCheckout.mode === "worktree"
+      ? (repoCheckout.baseBranch
+        ?? (todo.baseBranch?.trim() ? (activeWorkspace?.defaultBranch?.trim() || undefined) : undefined))
+      : undefined;
     setCreating(true);
     try {
       const session = await rpc<Session>("session.create", {
         todoId: todo.id,
         agentId: draftAgentChoice || todo.assigneeAgentId || undefined,
         temporaryWorkspace,
-        ...(repoCheckout && repoCheckout.mode !== "worktree" ? { checkoutMode: repoCheckout.mode } : {}),
-        ...(repoCheckout && repoCheckout.mode === "worktree" && repoCheckout.baseBranch
-          ? { baseBranch: repoCheckout.baseBranch }
+        ...(repoCheckout && repoCheckout.mode !== resolvedDefaultCheckoutMode
+          ? { checkoutMode: repoCheckout.mode }
           : {}),
+        ...(resolvedBaseBranch ? { baseBranch: resolvedBaseBranch } : {}),
       });
       if (mounted.current) {
         setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== session.id), session]);
@@ -1527,7 +1551,19 @@ export function TodoDetail({
             <details className="todo-properties">
               <summary>
                 <Layers size={14} aria-hidden="true" />{t("属性")}
-                <span>{workspaces.length ? workspaces.map((workspace) => workspace.name).join("、") : t("临时工作区")}</span>
+                <span>
+                  {workspaces.length
+                    ? `${workspaces.map((workspace) => workspace.name).join("、")}${
+                        primaryTodoWorkspace?.kind === "repo" && !temporaryWorkspace
+                          ? resolvedDefaultCheckoutMode === "local"
+                            ? ` · ${t("本地目录")}`
+                            : todo.baseBranch
+                              ? ` · ${todo.baseBranch}`
+                              : ""
+                          : ""
+                      }`
+                    : t("临时工作区")}
+                </span>
                 <ChevronDown size={14} aria-hidden="true" />
               </summary>
               <div className="kv">
@@ -1553,6 +1589,18 @@ export function TodoDetail({
                 <span>{assignee?.name ?? lead?.name ?? t("启动时使用默认 Agent")}</span>
                 <span className="k">{t("工作区")}</span>
                 <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("临时工作区")}</span>
+                {primaryTodoWorkspace?.kind === "repo" && !temporaryWorkspace ? (
+                  <>
+                    <span className="k">{t("工作目录模式")}</span>
+                    <span>
+                      {resolvedDefaultCheckoutMode === "local"
+                        ? t("本地目录")
+                        : todo.baseBranch
+                          ? t("独立分支 · {0}", todo.baseBranch)
+                          : t("独立分支")}
+                    </span>
+                  </>
+                ) : null}
                 <span className="k">{t("来源")}</span>
                 <span>{sourceLabel(todo.source)}</span>
                 {todo.tags.length > 0 ? (
@@ -1811,7 +1859,8 @@ export function TodoDetail({
             workspaceIsGit={activeWorkspace?.kind === "repo" && (Boolean(displayedSession) || !temporaryWorkspace)}
             workspaceName={activeWorkspace?.name}
             workspaceDefaultBranch={activeWorkspace?.defaultBranch}
-            defaultCheckoutMode="worktree"
+            defaultCheckoutMode={resolvedDefaultCheckoutMode}
+            defaultBaseBranch={todo.baseBranch}
             checkoutChoice={activeDraftCheckout}
             onCheckoutChoiceChange={(next) =>
               setDraftCheckouts((prev) => ({ ...prev, [draftTargetSlot]: next }))
@@ -1943,6 +1992,7 @@ export function TodoDetail({
         <EditTodoModal
           key={todo.id}
           todo={todo}
+          hasSessions={sessions.length > 0}
           closureBlock={closureBlock}
           returnFocus={editButton}
           busy={detailBusy}
@@ -1959,6 +2009,7 @@ export function TodoDetail({
 
 function EditTodoModal({
   todo,
+  hasSessions,
   closureBlock,
   returnFocus,
   busy,
@@ -1966,6 +2017,7 @@ function EditTodoModal({
   onSaved,
 }: {
   todo: Todo;
+  hasSessions: boolean;
   closureBlock?: string;
   returnFocus: React.RefObject<HTMLButtonElement | null>;
   busy: boolean;
@@ -1996,6 +2048,10 @@ function EditTodoModal({
   const [groupId, setGroupId] = useState(original.groupId ?? "");
   const [assigneeId, setAssigneeId] = useState(original.assigneeAgentId ?? "");
   const [workspaceIds, setWorkspaceIds] = useState(original.workspaceIds);
+  const [checkoutModeChoice, setCheckoutModeChoice] = useState<SessionCheckoutMode | null>(
+    original.checkoutMode ?? null,
+  );
+  const [baseBranch, setBaseBranch] = useState<string | null>(original.baseBranch ?? null);
   const [saving, setSaving] = useState(false);
   const savingRequest = useRef(false);
   const [saveError, setSaveError] = useState<string>();
@@ -2025,6 +2081,26 @@ function EditTodoModal({
     (a, b) => Number(groupMemberIds.has(b.id)) - Number(groupMemberIds.has(a.id)),
   );
   const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
+  const selectedProject = projects?.find((entry) => entry.id === projectId);
+  const workspaceIdsChanged =
+    workspaceIds.length !== original.workspaceIds.length ||
+    workspaceIds.some((id) => !original.workspaceIds.includes(id));
+  const isTemporary = workspaceIdsChanged ? workspaceIds.length === 0 : original.temporaryWorkspace;
+  const primaryWorkspaceId =
+    workspaceIds[0] ?? (!isTemporary ? selectedProject?.workspaceId ?? undefined : undefined);
+  const primaryWorkspace = primaryWorkspaceId
+    ? workspaces.find((entry) => entry.id === primaryWorkspaceId)
+    : undefined;
+  const isGitWorkspace = !isTemporary && primaryWorkspace?.kind === "repo";
+  const inheritedCheckoutMode: SessionCheckoutMode =
+    selectedProject?.defaultCheckoutMode
+    ?? bootstrap?.settings.defaultTodoCheckoutMode
+    ?? "worktree";
+  const effectiveCheckoutMode: SessionCheckoutMode = checkoutModeChoice ?? inheritedCheckoutMode;
+  const effectiveBaseBranch =
+    isGitWorkspace && effectiveCheckoutMode === "worktree"
+      ? (baseBranch?.trim() || null)
+      : null;
   const workspaceOptions = workspaces.map((workspace) => ({
     value: workspace.id,
     label: workspace.name,
@@ -2042,26 +2118,35 @@ function EditTodoModal({
   );
   const groupChanged = groupId !== (original.groupId ?? "");
   const assigneeChanged = assigneeId !== (original.assigneeAgentId ?? "");
-  const workspaceIdsChanged =
-    workspaceIds.length !== original.workspaceIds.length ||
-    workspaceIds.some((id) => !original.workspaceIds.includes(id));
   const workspaceConflict = group && !compatibleGroupIds.has(group.id);
   const invalidAssignment = workspaceConflict && (groupChanged || workspaceIdsChanged);
   const invalidStatus = Boolean(closureBlock && status !== original.status && (status === "done" || status === "archived"));
   const criteriaChanged = doneWhen !== criteriaBase.doneWhen;
   const criteriaConflict = criteriaChanged && (todo.doneWhen !== criteriaBase.doneWhen ||
     (todo.doneWhenRevision ?? null) !== (criteriaBase.doneWhenRevision ?? null));
+  const normalizedOriginalBase = original.baseBranch?.trim() || null;
+  const checkoutModeChanged =
+    isGitWorkspace && checkoutModeChoice !== (original.checkoutMode ?? null);
+  const baseBranchChanged =
+    isGitWorkspace && effectiveBaseBranch !== normalizedOriginalBase;
   const dirty = title !== original.title || description !== original.description || criteriaChanged ||
     status !== original.status || priority !== original.priority || quadrant !== original.quadrant ||
     tagsChanged || projectId !== originalProjectId ||
     plannedStart !== originalPlannedStart || dueAt !== originalDueAt || prerequisitesChanged ||
-    groupChanged || assigneeChanged || workspaceIdsChanged;
+    groupChanged || assigneeChanged || workspaceIdsChanged || checkoutModeChanged || baseBranchChanged;
   const saveDisabled = saving || busy || connection !== "online" || invalidStatus || invalidAssignment ||
     invalidDates || criteriaConflict || !title.trim();
 
   function close() {
     if (savingRequest.current || (dirty && !window.confirm(t("放弃当前 Todo 草稿？")))) return;
     onClose();
+  }
+
+  function updateWorkspaceIds(next: string[]) {
+    if ((next[0] ?? "") !== (workspaceIds[0] ?? "")) {
+      setBaseBranch(null);
+    }
+    setWorkspaceIds(next);
   }
 
   function changeGroup(nextGroupId: string) {
@@ -2085,6 +2170,11 @@ function EditTodoModal({
     setSaving(true);
     setSaveError(undefined);
     try {
+      const nextCheckoutMode = isGitWorkspace && checkoutModeChanged ? checkoutModeChoice : null;
+      const clearBaseBranch = isGitWorkspace && baseBranchChanged && effectiveBaseBranch === null;
+      const nextBaseBranch = isGitWorkspace && baseBranchChanged && effectiveBaseBranch !== null
+        ? effectiveBaseBranch
+        : null;
       const params: UpdateTodoParams = {
         id: original.id,
         ...(projectId && projectId !== originalProjectId ? { projectId } : {}),
@@ -2110,6 +2200,9 @@ function EditTodoModal({
             ]
           : null,
         temporaryWorkspace: workspaceIdsChanged ? workspaceIds.length === 0 : null,
+        ...(nextCheckoutMode ? { checkoutMode: nextCheckoutMode } : {}),
+        ...(nextBaseBranch ? { baseBranch: nextBaseBranch } : {}),
+        ...(clearBaseBranch ? { clearBaseBranch: true } : {}),
         needsMeReason: null,
         clearNeedsMe: null,
         progress: null,
@@ -2357,15 +2450,30 @@ function EditTodoModal({
               icon: <AddDirectoryIcon />,
               disabled: saving || connection !== "online" || addingDirectory,
               onSelect: () => void addWorkspace((workspace) =>
-                setWorkspaceIds((prev) => (prev.includes(workspace.id) ? prev : [...prev, workspace.id]))),
+                updateWorkspaceIds(workspaceIds.includes(workspace.id) ? workspaceIds : [...workspaceIds, workspace.id])),
             }] : undefined}
-            onChange={setWorkspaceIds}
+            onChange={updateWorkspaceIds}
             disabled={saving}
           />
           {workspaceConflict ? (
             <div className="step-sub">{t("当前小组的权限未覆盖全部已选工作区。")}</div>
           ) : null}
         </div>
+        {isGitWorkspace && primaryWorkspace ? (
+          <CheckoutModeField
+            workspace={primaryWorkspace}
+            mode={effectiveCheckoutMode}
+            baseBranch={effectiveBaseBranch}
+            disabled={saving}
+            online={connection === "online"}
+            idPrefix="edit-todo"
+            hint={hasSessions ? t("修改仅影响之后新建的会话，不改变已有会话的工作目录。") : undefined}
+            onChange={({ mode: nextMode, baseBranch: nextBase }) => {
+              setCheckoutModeChoice(nextMode);
+              setBaseBranch(nextBase);
+            }}
+          />
+        ) : null}
         <div>
           <div className="field-label" id="edit-todo-prerequisites">{t("前置 Todo")}</div>
           <MultiChoicePicker

@@ -314,6 +314,30 @@ function installFixture() {
             emit({ type: "todoUpserted", todo: { ...stalled } });
             return reply({ ...stalled });
           }
+          const targetTodo = snapshot.todos.find((entry) => entry.id === params.id);
+          if (targetTodo && params.id.startsWith("checkout-")) {
+            for (const key of [
+              "title",
+              "description",
+              "doneWhen",
+              "status",
+              "groupId",
+              "prerequisiteIds",
+              "workspaceIds",
+              "temporaryWorkspace",
+              "checkoutMode",
+              "baseBranch",
+            ]) {
+              if (params[key] != null) targetTodo[key] = params[key];
+            }
+            if (params.clearBaseBranch) targetTodo.baseBranch = null;
+            if (targetTodo.temporaryWorkspace || targetTodo.checkoutMode === "local") {
+              targetTodo.baseBranch = null;
+            }
+            targetTodo.updatedAt = new Date().toISOString();
+            emit({ type: "todoUpserted", todo: { ...targetTodo } });
+            return reply({ ...targetTodo });
+          }
           if (params.id !== editable.id) return fail("Unexpected Todo update");
           for (const key of ["title", "description", "doneWhen", "status", "groupId", "prerequisiteIds"]) {
             if (params[key] != null) editable[key] = params[key];
@@ -499,8 +523,12 @@ function installFixture() {
           return reply(routine);
         case "session.create": {
           const seqId = `created-todo-session-${snapshot.sessions.length + 1}`;
-          const useLocal = params.checkoutMode === "local";
-          const isCheckoutE2e = params.todoId === "checkout-todo-e2e";
+          const todoEntry = snapshot.todos.find((entry) => entry.id === params.todoId);
+          const effectiveMode = params.checkoutMode ?? todoEntry?.checkoutMode ?? "worktree";
+          const useLocal = effectiveMode === "local";
+          const isCheckoutE2e =
+            params.todoId === "checkout-todo-e2e" || params.todoId === "checkout-local-todo-e2e";
+          const effectiveBase = params.baseBranch ?? todoEntry?.baseBranch ?? "main";
           const created = {
             id: isCheckoutE2e ? seqId : "created-todo-session",
             todoId: params.todoId,
@@ -509,7 +537,7 @@ function installFixture() {
                   workspaceId: "git-repo",
                   worktreePath: useLocal ? "/fixture/git-repo" : `/fixture/worktree/${seqId}`,
                   branch: useLocal ? null : `agenta/${seqId}`,
-                  baseBranch: useLocal ? null : (params.baseBranch || "main"),
+                  baseBranch: useLocal ? null : effectiveBase,
                 }
               : {}),
             title: params.initialPrompt || "新会话",
@@ -1696,6 +1724,76 @@ async function run() {
     assert.equal(
       await page(() => [...document.querySelectorAll(".todo-workflow-actions button")].map((b) => b.textContent.trim()).join("|")),
       "刷新",
+    );
+
+    // Todo-level local checkout mode preselects local in composer/overview, can be edited to worktree+custom base,
+    // and composer can still override back to repo default branch (`main`).
+    await page(() => {
+      const now = new Date().toISOString();
+      window.todoDetailFixture.pushEvent({
+        type: "todoUpserted",
+        todo: {
+          id: "checkout-local-todo-e2e",
+          title: "Todo checkout edit E2E",
+          status: "ready",
+          description: "Start in local mode and edit to custom base",
+          doneWhen: "Checks pass",
+          priority: "medium",
+          quadrant: "not_urgent_important",
+          progress: 0,
+          temporaryWorkspace: false,
+          checkoutMode: "local",
+          baseBranch: null,
+          tags: [],
+          workspaceIds: ["git-repo"],
+          plan: [],
+          pullRequests: [],
+          prerequisiteIds: [],
+          projectId: "personal",
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+    });
+    await click(".todo-row", "Todo checkout edit E2E");
+    await shows(".todo-properties summary", "Repo fixture · 本地目录");
+    await tab("对话");
+    await shows('[data-composer-checkout-trigger][data-checkout-mode="local"]', "本地目录");
+
+    await click(".todo-detail-edit", "编辑");
+    await until(() => Boolean(document.querySelector('[data-todo-checkout-mode="local"]')));
+    await page(() => { document.querySelector('[data-checkout-option="worktree"]').click(); });
+    await until(() => Boolean(document.querySelector('[data-todo-checkout-mode="worktree"]')));
+    await until(() => Boolean(document.querySelector("#edit-todo-base-branch option[value='feature/release']")));
+    await setField("#edit-todo-base-branch", "feature/release");
+    await click(".modal-foot button", "保存");
+    await until(() =>
+      window.todoDetailFixture.calls.some(
+        (c) =>
+          c.method === "todo.update" &&
+          c.params?.id === "checkout-local-todo-e2e" &&
+          c.params?.checkoutMode === "worktree" &&
+          c.params?.baseBranch === "feature/release",
+      ),
+    );
+    await shows('[data-composer-checkout-trigger][data-checkout-mode="worktree"]', "独立分支 · feature/release");
+    await tab("概览");
+    await shows(".todo-properties summary", "Repo fixture · feature/release");
+    await tab("对话");
+    await click('[data-composer-checkout-trigger]', "");
+    await shows('[data-composer-checkout-menu] [data-checkout-branch="main"]', "main");
+    await click('[data-composer-checkout-menu] [data-checkout-branch="main"]', "main");
+    await until(() => !document.querySelector("[data-composer-checkout-menu]"));
+    await shows('[data-composer-checkout-trigger][data-checkout-mode="worktree"]', "独立分支 · main");
+    await setField('.todo-session-body [data-composer-input="true"]', "Override back to main");
+    await click(".todo-composer .send-button", "");
+    await until(() =>
+      window.todoDetailFixture.calls.some(
+        (c) =>
+          c.method === "session.create" &&
+          c.params?.todoId === "checkout-local-todo-e2e" &&
+          c.params?.baseBranch === "main",
+      ),
     );
 
     // TASK-STALLED-ATTENTION: Stalled NeedsMe todo opens Dialog tab directly with actionable banner

@@ -2191,6 +2191,387 @@ async fn standalone_session_can_opt_into_worktree_checkout() {
 }
 
 #[tokio::test]
+async fn todo_checkout_mode_local_and_custom_base_apply_on_session_launch_and_allow_overrides() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let (workspace, repo) = init_test_git_workspace(&state, "repo-todo-checkout").await;
+
+    let local_todo: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.create",
+            Some(json!({
+                "title": "Direct local Todo",
+                "groupId": group.id,
+                "assigneeAgentId": group.lead_agent_id,
+                "workspaceIds": [workspace.id],
+                "checkoutMode": "local",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(local_todo.checkout_mode, Some(SessionCheckoutMode::Local));
+    assert!(local_todo.base_branch.is_none());
+
+    let local_session = launch(&state, json!({ "todoId": local_todo.id }))
+        .await
+        .unwrap();
+    assert_eq!(
+        local_session.worktree_path.as_deref(),
+        Some(workspace.path.as_str())
+    );
+    assert!(local_session.branch.is_none());
+    assert!(local_session.base_branch.is_none());
+    assert!(!cleanup_session_worktree(&state, &local_session).await.unwrap());
+    assert!(repo.exists());
+
+    // A per-session override can still launch an isolated worktree on a local Todo.
+    let override_session = launch(
+        &state,
+        json!({
+            "todoId": local_todo.id,
+            "checkoutMode": "worktree",
+            "baseBranch": "feature/release",
+        }),
+    )
+    .await
+    .unwrap();
+    let override_wt = PathBuf::from(override_session.worktree_path.as_deref().unwrap());
+    assert_ne!(override_wt, repo);
+    assert!(override_wt.join("release.txt").exists());
+    assert!(override_session
+        .branch
+        .as_deref()
+        .unwrap()
+        .starts_with("agenta/"));
+    assert_eq!(
+        override_session.base_branch.as_deref(),
+        Some("feature/release")
+    );
+
+    let custom_base_todo: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.create",
+            Some(json!({
+                "title": "Release base Todo",
+                "groupId": group.id,
+                "assigneeAgentId": group.lead_agent_id,
+                "workspaceIds": [workspace.id],
+                "checkoutMode": "worktree",
+                "baseBranch": "feature/release",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        custom_base_todo.checkout_mode,
+        Some(SessionCheckoutMode::Worktree)
+    );
+    assert_eq!(
+        custom_base_todo.base_branch.as_deref(),
+        Some("feature/release")
+    );
+
+    let inherited_session = launch(&state, json!({ "todoId": custom_base_todo.id }))
+        .await
+        .unwrap();
+    let inherited_wt = PathBuf::from(inherited_session.worktree_path.as_deref().unwrap());
+    assert!(inherited_wt.join("release.txt").exists());
+    assert_eq!(
+        inherited_session.base_branch.as_deref(),
+        Some("feature/release")
+    );
+
+    let main_override_session = launch(
+        &state,
+        json!({
+            "todoId": custom_base_todo.id,
+            "baseBranch": "main",
+        }),
+    )
+    .await
+    .unwrap();
+    let main_wt = PathBuf::from(main_override_session.worktree_path.as_deref().unwrap());
+    assert!(!main_wt.join("release.txt").exists());
+    assert_eq!(main_override_session.base_branch.as_deref(), Some("main"));
+
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn todo_checkout_mode_precedence_project_and_global_settings_and_updates() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "personal", Vec::new()).await;
+    let (workspace, _repo) = init_test_git_workspace(&state, "repo-precedence").await;
+    let (other_workspace, _other_repo) = init_test_git_workspace(&state, "repo-other").await;
+
+    let updated_settings: AppSettings = serde_json::from_value(
+        dispatch(
+            &state,
+            "settings.update",
+            Some(json!({ "defaultTodoCheckoutMode": "local" })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        updated_settings.default_todo_checkout_mode,
+        Some(SessionCheckoutMode::Local)
+    );
+
+    let global_inherited_todo: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.create",
+            Some(json!({
+                "title": "Global default local Todo",
+                "groupId": group.id,
+                "assigneeAgentId": group.lead_agent_id,
+                "workspaceIds": [workspace.id],
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let global_session = launch(&state, json!({ "todoId": global_inherited_todo.id }))
+        .await
+        .unwrap();
+    assert_eq!(
+        global_session.worktree_path.as_deref(),
+        Some(workspace.path.as_str())
+    );
+    assert!(global_session.branch.is_none());
+
+    let project: Project = serde_json::from_value(
+        dispatch(
+            &state,
+            "project.create",
+            Some(json!({
+                "name": "Isolated Repo Project",
+                "workspaceId": workspace.id,
+                "defaultGroupId": group.id,
+                "defaultCheckoutMode": "worktree",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        project.default_checkout_mode,
+        Some(SessionCheckoutMode::Worktree)
+    );
+
+    let project_todo: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.create",
+            Some(json!({
+                "title": "Project override Todo",
+                "projectId": project.id,
+                "workspaceIds": [workspace.id],
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let project_wt_session = launch(&state, json!({ "todoId": project_todo.id }))
+        .await
+        .unwrap();
+    assert!(project_wt_session
+        .branch
+        .as_deref()
+        .unwrap()
+        .starts_with("agenta/"));
+
+    let updated_project: Project = serde_json::from_value(
+        dispatch(
+            &state,
+            "project.update",
+            Some(json!({ "id": project.id, "defaultCheckoutMode": "local" })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        updated_project.default_checkout_mode,
+        Some(SessionCheckoutMode::Local)
+    );
+    let project_local_session = launch(&state, json!({ "todoId": project_todo.id }))
+        .await
+        .unwrap();
+    assert_eq!(
+        project_local_session.worktree_path.as_deref(),
+        Some(workspace.path.as_str())
+    );
+    assert!(project_local_session.branch.is_none());
+
+    // Verify todo.update transitions, baseBranch cleanup, and flag-like branch rejection.
+    let edited_wt: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.update",
+            Some(json!({
+                "id": project_todo.id,
+                "checkoutMode": "worktree",
+                "baseBranch": "feature/release",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(edited_wt.checkout_mode, Some(SessionCheckoutMode::Worktree));
+    assert_eq!(edited_wt.base_branch.as_deref(), Some("feature/release"));
+
+    let cleared_base: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.update",
+            Some(json!({
+                "id": project_todo.id,
+                "clearBaseBranch": true,
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(cleared_base.base_branch.is_none());
+
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({
+            "id": project_todo.id,
+            "baseBranch": "feature/release",
+        })),
+    )
+    .await
+    .unwrap();
+    let switched_ws: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.update",
+            Some(json!({
+                "id": project_todo.id,
+                "workspaceIds": [other_workspace.id],
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(switched_ws.base_branch.is_none());
+
+    let switched_local: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.update",
+            Some(json!({
+                "id": project_todo.id,
+                "checkoutMode": "worktree",
+                "baseBranch": "feature/release",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(switched_local.base_branch.as_deref(), Some("feature/release"));
+
+    let switched_temp: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "todo.update",
+            Some(json!({
+                "id": project_todo.id,
+                "workspaceIds": [],
+                "temporaryWorkspace": true,
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(switched_temp.temporary_workspace);
+    assert!(switched_temp.checkout_mode.is_none());
+    assert!(switched_temp.base_branch.is_none());
+
+    let create_bad_branch = dispatch(
+        &state,
+        "todo.create",
+        Some(json!({
+            "title": "Bad base branch",
+            "workspaceIds": [workspace.id],
+            "checkoutMode": "worktree",
+            "baseBranch": "--orphan",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        create_bad_branch.message.contains("无效的基线分支"),
+        "{}",
+        create_bad_branch.message
+    );
+
+    let update_bad_branch = dispatch(
+        &state,
+        "todo.update",
+        Some(json!({
+            "id": global_inherited_todo.id,
+            "checkoutMode": "worktree",
+            "baseBranch": "--orphan",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        update_bad_branch.message.contains("无效的基线分支"),
+        "{}",
+        update_bad_branch.message
+    );
+
+    // Promoting a local standalone repo session carries forward Local checkout mode.
+    let standalone_local = launch(
+        &state,
+        json!({
+            "agentId": group.lead_agent_id,
+            "groupId": group.id,
+            "workspaceId": workspace.id,
+            "checkoutMode": "local",
+            "initialPrompt": "standalone local chat",
+        }),
+    )
+    .await
+    .unwrap();
+    let promoted: Todo = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.promote",
+            Some(json!({ "sessionId": standalone_local.id })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(promoted.checkout_mode, Some(SessionCheckoutMode::Local));
+    assert!(promoted.base_branch.is_none());
+
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn session_send_broadcasts_starting_immediately_and_rolls_back_on_error() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));

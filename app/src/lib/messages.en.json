@@ -2347,5 +2347,12 @@
   "成员进展": "Member progress",
   "采纳说明": "Acceptance note",
   "执行 Agent 提交": "Agent submission",
-  "来自本 Todo 的会话": "From this Todo's conversation"
+  "来自本 Todo 的会话": "From this Todo's conversation",
+  "默认基线": "Default base branch",
+  "直接使用主仓库当前分支（{0}），不新建 worktree": "Edit directly on main repo branch ({0}) without creating a worktree",
+  "修改仅影响之后新建的会话，不改变已有会话的工作目录。": "Changes apply only to new sessions; existing session directories stay as they are.",
+  "默认工作目录模式": "Default checkout mode",
+  "跟随全局默认（{0}）": "Follow global default ({0})",
+  "新建 Todo 默认工作目录模式": "Default Todo checkout mode",
+  "在 Git 仓库中新建 Todo 时默认使用。单条 Todo、项目设置和启动前仍可单独修改。": "Used by default for new Todos in Git repositories. You can still override it per Todo, project, or session."
 }

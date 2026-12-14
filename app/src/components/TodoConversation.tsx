@@ -510,6 +510,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
   workspaceName?: string;
   workspaceDefaultBranch?: string | null;
   defaultCheckoutMode?: SessionCheckoutMode;
+  defaultBaseBranch?: string | null;
   checkoutChoice?: DraftCheckoutChoice;
   onCheckoutChoiceChange?: (choice: DraftCheckoutChoice) => void;
   reviewWorkspaceId?: string;
@@ -528,13 +529,24 @@ export function ConversationComposer(props: ConversationComposerProps) {
 
 function SessionComposer(props: ConversationComposerProps) {
   const { session: rawSession, draftAgent, onSelectDraftAgent, onDraftTargetChange, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
-    onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, workspaceDefaultBranch, defaultCheckoutMode, checkoutChoice, onCheckoutChoiceChange, reviewWorkspaceId, onUseTemporary, onOpenChanges, bannerSlot,
+    onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, workspaceDefaultBranch, defaultCheckoutMode, defaultBaseBranch, checkoutChoice, onCheckoutChoiceChange, reviewWorkspaceId, onUseTemporary, onOpenChanges, bannerSlot,
     focusOnMount = true, preferAgentPreset = false, standalone = false, contextControl } = props;
   const resolvedDefaultCheckoutMode: SessionCheckoutMode = defaultCheckoutMode ?? (standalone ? "local" : "worktree");
-  const [internalCheckout, setInternalCheckout] = useState<DraftCheckoutChoice>(() => ({ mode: resolvedDefaultCheckoutMode }));
+  const normalizedDefaultBaseBranch = defaultBaseBranch?.trim() || undefined;
+  const [internalCheckout, setInternalCheckout] = useState<DraftCheckoutChoice>(() => ({
+    mode: resolvedDefaultCheckoutMode,
+    ...(resolvedDefaultCheckoutMode === "worktree" && normalizedDefaultBaseBranch
+      ? { baseBranch: normalizedDefaultBaseBranch }
+      : {}),
+  }));
   useEffect(() => {
-    setInternalCheckout({ mode: resolvedDefaultCheckoutMode });
-  }, [resolvedDefaultCheckoutMode, reviewWorkspaceId]);
+    setInternalCheckout({
+      mode: resolvedDefaultCheckoutMode,
+      ...(resolvedDefaultCheckoutMode === "worktree" && normalizedDefaultBaseBranch
+        ? { baseBranch: normalizedDefaultBaseBranch }
+        : {}),
+    });
+  }, [resolvedDefaultCheckoutMode, normalizedDefaultBaseBranch, reviewWorkspaceId]);
   const effectiveCheckout = checkoutChoice ?? internalCheckout;
   const updateCheckout = (next: DraftCheckoutChoice) => {
     if (onCheckoutChoiceChange) onCheckoutChoiceChange(next);
@@ -1633,7 +1645,8 @@ function SessionComposer(props: ConversationComposerProps) {
           ? effectiveCheckout.mode
           : undefined,
         baseBranch: !session && workspaceIsGit && reviewWorkspaceId && effectiveCheckout.mode === "worktree"
-          ? effectiveCheckout.baseBranch
+          ? (effectiveCheckout.baseBranch
+            ?? (normalizedDefaultBaseBranch ? (workspaceDefaultBranch?.trim() || undefined) : undefined))
           : undefined,
       });
       const sentOk = typeof result === "boolean" ? result : Boolean(result?.ok);
@@ -2652,6 +2665,7 @@ function SessionComposer(props: ConversationComposerProps) {
               <ComposerCheckoutMenu
                 workspaceId={reviewWorkspaceId}
                 defaultBranch={workspaceDefaultBranch}
+                inheritBaseBranch={normalizedDefaultBaseBranch}
                 value={effectiveCheckout}
                 disabled={editingLocked || !connected}
                 loadBranches={() => rpc<WorkspaceBranchesResult>("workspace.branches", { workspaceId: reviewWorkspaceId }, { quiet: true })}

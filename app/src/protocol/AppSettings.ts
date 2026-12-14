@@ -2,8 +2,9 @@
 import type { BackgroundLimits } from "./BackgroundLimits";
 import type { InputCommand } from "./InputCommand";
 import type { QuietHours } from "./QuietHours";
+import type { SessionCheckoutMode } from "./SessionCheckoutMode";
 
-export type AppSettings = { onboarded: boolean, defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, inputCommands: Array<InputCommand>, quietHours: QuietHours | null, 
+export type AppSettings = { onboarded: boolean, defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, defaultTodoCheckoutMode?: SessionCheckoutMode | null, inputCommands: Array<InputCommand>, quietHours: QuietHours | null, 
 /**
  * New profiles opt in. Older saved settings without this field retain the previous default.
  */

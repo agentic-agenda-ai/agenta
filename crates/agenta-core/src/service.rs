@@ -2,9 +2,9 @@ use agenta_protocol::{
     Agent, AgentPermissions, Bootstrap, CompleteOnboardingParams, CreateTodoParams, Effort, Group,
     InboxActionParams, InboxItem, InboxStatus, Machine, MatchKind, Membership, MembershipRole,
     PlanStep, Priority, Quadrant, ReportProgressParams, RouterRole, RouterRule, RuntimeInfo,
-    RuntimeKind, Session, SessionEvent, SessionEventKind, SessionStatus, SessionTurnOutcome, SourceKind, SourceRef,
-    StepStatus, Todo, TodoProgressReport, TodoStatus, TriageAction, TriageSuggestion,
-    UpdateTodoParams, Workspace, WorkspaceKind,
+    RuntimeKind, Session, SessionCheckoutMode, SessionEvent, SessionEventKind, SessionStatus,
+    SessionTurnOutcome, SourceKind, SourceRef, StepStatus, Todo, TodoProgressReport, TodoStatus,
+    TriageAction, TriageSuggestion, UpdateTodoParams, Workspace, WorkspaceKind,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -280,6 +280,20 @@ async fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
     }
 }
 
+fn normalize_base_branch(branch: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = branch else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') {
+        return Err(anyhow!("无效的基线分支：{trimmed}"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 fn set_todo_workspace(
     todo: &mut Todo,
     workspace_ids: Option<Vec<String>>,
@@ -403,6 +417,18 @@ pub fn build_todo(
         }
     });
     set_todo_workspace(&mut todo, params.workspace_ids, params.temporary_workspace)?;
+    todo.checkout_mode = if todo.temporary_workspace {
+        None
+    } else {
+        params.checkout_mode
+    };
+    todo.base_branch = if todo.temporary_workspace
+        || todo.checkout_mode == Some(SessionCheckoutMode::Local)
+    {
+        None
+    } else {
+        normalize_base_branch(params.base_branch)?
+    };
     todo.source = params.source;
     todo.tags = params.tags.unwrap_or_default();
     todo.parent_id = params.parent_id;
@@ -1029,6 +1055,22 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
         None => "由未归档会话升级。".to_string(),
     };
 
+    let (checkout_mode, base_branch) = if session.branch.is_some() {
+        (Some(SessionCheckoutMode::Worktree), session.base_branch.clone())
+    } else if let Some(workspace_id) = session.workspace_id.as_deref() {
+        if store
+            .get_workspace(workspace_id)
+            .await?
+            .is_some_and(|workspace| workspace.kind == WorkspaceKind::Repo)
+        {
+            (Some(SessionCheckoutMode::Local), None)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
     let todo = create_todo(
         store,
         CreateTodoParams {
@@ -1044,6 +1086,8 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
             assignee_agent_id: Some(session.agent_id.clone()),
             workspace_ids: session.workspace_id.clone().map(|id| vec![id]),
             temporary_workspace: Some(session.workspace_id.is_none()),
+            checkout_mode,
+            base_branch,
             source: None,
             tags: Some(vec!["会话升级".to_string()]),
             parent_id: None,
@@ -1259,7 +1303,25 @@ pub(crate) fn apply_todo_update(todo: &mut Todo, params: UpdateTodoParams) -> Re
         }
         todo.assignee_agent_id = Some(agent_id);
     }
+    let prev_primary_workspace = todo.workspace_ids.first().cloned();
     set_todo_workspace(todo, params.workspace_ids, params.temporary_workspace)?;
+    let primary_workspace_changed = prev_primary_workspace != todo.workspace_ids.first().cloned();
+    if let Some(mode) = params.checkout_mode {
+        todo.checkout_mode = Some(mode);
+    }
+    if params.clear_base_branch.unwrap_or(false) {
+        todo.base_branch = None;
+    } else if let Some(branch) = params.base_branch {
+        todo.base_branch = normalize_base_branch(Some(branch))?;
+    } else if primary_workspace_changed {
+        todo.base_branch = None;
+    }
+    if todo.temporary_workspace {
+        todo.checkout_mode = None;
+        todo.base_branch = None;
+    } else if todo.checkout_mode == Some(SessionCheckoutMode::Local) {
+        todo.base_branch = None;
+    }
     if params.clear_needs_me.unwrap_or(false) {
         todo.needs_me_reason = None;
         if todo.status == TodoStatus::NeedsMe {

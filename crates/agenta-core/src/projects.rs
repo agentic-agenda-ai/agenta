@@ -13,6 +13,7 @@ pub(crate) async fn ensure_default_on(conn: &mut SqliteConnection) -> Result<()>
         workspace_id: None,
         default_group_id: None,
         default_agent_id: None,
+        default_checkout_mode: None,
         archived: false,
         is_default: true,
     };
@@ -114,9 +115,10 @@ pub(crate) async fn create_on(
     let project = Project {
         id,
         name: params.name.trim().into(),
-        workspace_id: params.workspace_id,
+        workspace_id: params.workspace_id.clone(),
         default_group_id: params.default_group_id,
         default_agent_id: params.default_agent_id,
+        default_checkout_mode: params.workspace_id.as_ref().and(params.default_checkout_mode),
         archived: false,
         is_default: false,
     };
@@ -139,6 +141,12 @@ pub async fn update(store: &Store, params: UpdateProjectParams) -> Result<Projec
         || params.default_agent_id.is_some();
     if let Some(workspace_id) = params.workspace_id {
         project.workspace_id = workspace_id;
+    }
+    if let Some(mode) = params.default_checkout_mode {
+        project.default_checkout_mode = mode;
+    }
+    if project.workspace_id.is_none() {
+        project.default_checkout_mode = None;
     }
     let setting_group = params.default_group_id.as_ref().is_some_and(Option::is_some);
     let setting_agent = params.default_agent_id.as_ref().is_some_and(Option::is_some);

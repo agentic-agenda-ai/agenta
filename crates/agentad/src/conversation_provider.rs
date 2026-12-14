@@ -3,8 +3,9 @@ use crate::{
     state::AppState,
 };
 use agenta_protocol::{
-    Agent, CodexPermissionPreset, ConfigureAcpOptionParams, ConversationCatalogParams, CreateSessionParams, Group,
-    Membership, RpcError, RuntimeKind, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
+    Agent, CodexPermissionPreset, ConfigureAcpOptionParams, ConversationCatalogParams,
+    CreateSessionParams, Group, Membership, RpcError, RuntimeKind, ServerEvent, Session,
+    SessionCheckoutMode, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
     WorkspaceKind,
 };
 use agenta_runtime::{acp, RuntimeContext};
@@ -54,6 +55,7 @@ pub(crate) struct SessionScope {
     pub(crate) membership_id: Option<String>,
     pub(crate) workspace: Option<Workspace>,
     pub(crate) cwd_override: Option<String>,
+    pub(crate) default_checkout_mode: SessionCheckoutMode,
 }
 
 /// Both draft discovery and session creation must resolve the same grants and workspace.
@@ -208,6 +210,15 @@ pub(crate) async fn resolve_session_scope_with_default_group(
         )
         .await?
     };
+    let default_checkout_mode = if todo.is_some() {
+        todo.as_ref()
+            .and_then(|todo| todo.checkout_mode)
+            .or_else(|| project.as_ref().and_then(|project| project.default_checkout_mode))
+            .or(settings.default_todo_checkout_mode)
+            .unwrap_or(SessionCheckoutMode::Worktree)
+    } else {
+        SessionCheckoutMode::Local
+    };
     Ok(SessionScope {
         agent,
         todo,
@@ -216,6 +227,7 @@ pub(crate) async fn resolve_session_scope_with_default_group(
         membership_id,
         workspace,
         cwd_override,
+        default_checkout_mode,
     })
 }
 
@@ -768,6 +780,7 @@ mod tests {
                     created_at: Utc::now(),
                 }),
                 cwd_override: None,
+                default_checkout_mode: SessionCheckoutMode::Worktree,
             };
             let cwd = probe_cwd(&scope, &probe).await?;
             assert!(cwd.starts_with(&probe));
