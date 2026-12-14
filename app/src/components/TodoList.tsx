@@ -70,7 +70,7 @@ export function TodoTurnResult({ outcome, chip = false }: { outcome: SessionTurn
   return (
     <span className={chip ? "chip todo-turn-result" : "todo-turn-result"} data-outcome={outcome}>
       <Icon aria-hidden="true" />
-      {t(turnOutcomeLabel[outcome])}
+      <span>{t(turnOutcomeLabel[outcome])}</span>
     </span>
   );
 }
@@ -164,6 +164,26 @@ export function TodoRow({
   const due = todo.dueAt && dateTime(todo.dueAt);
   const overdue = !closed && todo.dueAt && Date.parse(todo.dueAt) < Date.now();
 
+  const statusNode = isTurnOutcome(step?.kind) ? (
+    <TodoTurnResult outcome={step.kind} />
+  ) : step && info && !quietStep ? (
+    <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
+      title={[info.label, info.hint].filter(Boolean).join(" · ")}>
+      {needsMe || (!decision && step.kind !== "unread") ? <TodoStepIcon step={step} /> : null}
+      <span className="todo-item-status-text">
+        {showLabel ? <span className="todo-item-label">{info.due && !matchingFollowup ? t("已到期") + " · " : ""}{stepLabel}</span> : null}
+        {hint ? <span className="todo-item-hint">{showLabel ? " · " : ""}{hint}</span> : null}
+      </span>
+      {needsMe && requestedAt ? <time dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time> : null}
+    </span>
+  ) : null;
+  const statusOnHeading = Boolean(statusNode && !needsMe);
+  const priorityBadge = priority ? (
+    <span className="todo-item-priority" data-priority={todo.priority}>
+      <Flag size={11} aria-hidden="true" />{t(priorityLabel[todo.priority])}
+    </span>
+  ) : null;
+
   return (
     <button
       type="button"
@@ -178,22 +198,10 @@ export function TodoRow({
     >
       <span className="todo-item-heading">
         <span className="todo-title" title={title}>{title}</span>
-        {priority ? (
-          <span className="todo-item-priority" data-priority={todo.priority}>
-            <Flag size={11} aria-hidden="true" />{t(priorityLabel[todo.priority])}
-          </span>
-        ) : null}
+        {statusOnHeading ? statusNode : priorityBadge}
       </span>
       <span className="todo-item-subline">
-        {isTurnOutcome(step?.kind) ? <TodoTurnResult outcome={step.kind} /> : step && info && !quietStep ? (
-          <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
-            title={[info.label, info.hint].filter(Boolean).join(" · ")}>
-            {needsMe || (!decision && step.kind !== "unread") ? <TodoStepIcon step={step} /> : null}
-            {showLabel ? <span className="todo-item-label">{info.due && !matchingFollowup ? t("已到期") + " · " : ""}{stepLabel}</span> : null}
-            {hint ? <span className="todo-item-hint">{showLabel ? "· " : ""}{hint}</span> : null}
-            {needsMe && requestedAt ? <time dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time> : null}
-          </span>
-        ) : null}
+        {!statusOnHeading ? statusNode : null}
         <span className="todo-meta">
           {/* Self-entered Todos are the default; only external provenance earns a chip. */}
           {todo.source && todo.source.kind !== "manual" && todo.source.kind !== "capture" ? (
@@ -209,6 +217,7 @@ export function TodoRow({
               {name}
             </span>
           ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
+          {statusOnHeading ? priorityBadge : null}
           {result && (result !== "reply" || step?.kind !== "unread") ? <TodoNewResult kind={result} /> : null}
           <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
           {quietStep && requestedAt ? (

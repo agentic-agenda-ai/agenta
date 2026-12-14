@@ -13,11 +13,11 @@
   gap: 5px;
   min-width: 0;
   height: 26px;
-  padding: 0 7px;
+  padding: 0 8px;
   border: 0;
   border-radius: 7px;
-  background: transparent;
-  color: var(--text-subtle);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  color: var(--text-accent);
   font-size: 0.86rem;
   line-height: 1;
   white-space: nowrap;
@@ -25,12 +25,12 @@
 }
 
 .work-activity .work-activity-trigger:is(:hover, [data-popup-open]) {
-  background: var(--panel-3);
-  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text-accent);
 }
 
 .work-activity .work-activity-trigger[data-activity-primary="followup"] svg {
-  color: var(--muted);
+  color: var(--text-accent);
 }
 
 .work-activity-trigger svg,

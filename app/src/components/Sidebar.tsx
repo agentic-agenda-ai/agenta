@@ -1,7 +1,7 @@
 import { t } from "../lib/i18n";
 import { syncElementAnimations } from "../lib/visibleAnimation";
 import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
-import { Ellipsis, FolderOpen, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, UserPlus, WifiOff } from "lucide-react";
+import { Clock3, Ellipsis, FolderOpen, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, UserPlus, WifiOff } from "lucide-react";
 import { temporaryWorkspaceId } from "../lib/todos";
 import type { Bootstrap, Project } from "../protocol";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
@@ -15,8 +15,10 @@ type NavIcon = "inbox" | "attention" | "tasks" | "folder" | "team" | "agent" | "
 export type SidebarRowActivity = {
   results?: boolean;
   running?: boolean;
+  followup?: boolean;
   resultsCount?: number;
   runningCount?: number;
+  followupCount?: number;
 };
 
 type SidebarContextMenu = {
@@ -65,14 +67,17 @@ function SideLink({
   onClick: () => void;
 }) {
   const rail = useContext(RailMode);
-  const { results, running, resultsCount = 0, runningCount = 0 } = activity ?? {};
+  const { results, running, followup, resultsCount = 0, runningCount = 0, followupCount = 0 } = activity ?? {};
   const resultsDetail = results
     ? (resultsCount > 1 ? t("{0} 项有新结果", resultsCount) : t("有新结果"))
     : undefined;
   const runningDetail = running
     ? (runningCount > 1 ? t("{0} 项执行中", runningCount) : t("执行中"))
     : undefined;
-  const detail = [pinned && t("已置顶"), resultsDetail, runningDetail, description]
+  const followupDetail = followup
+    ? (followupCount > 1 ? t("{0} 项定时跟进", followupCount) : t("等待定时跟进"))
+    : undefined;
+  const detail = [pinned && t("已置顶"), resultsDetail, runningDetail, followupDetail, description]
     .filter(Boolean).join(" · ");
   return (
     <button
@@ -105,13 +110,17 @@ function SideLink({
       <span className="side-label">{label}</span>
       {pinned ? <Pin className="side-pin" size={11} aria-hidden="true" /> : null}
       {count > 0 ? <span className="side-count" aria-hidden="true">{count}</span> : null}
-      {results || running ? (
+      {results || running || followup ? (
         <span className="side-signals" aria-hidden="true">
           {results ? <span data-sidebar-signal="results" /> : null}
           {!results && running && runningCount > 1 ? (
             <span className="side-signal-count">{runningCount > 99 ? "99+" : runningCount}</span>
           ) : null}
-          {running ? <span ref={syncElementAnimations} className="running-spinner" data-sidebar-signal="running" /> : null}
+          {running ? (
+            <span ref={syncElementAnimations} className="running-spinner" data-sidebar-signal="running" />
+          ) : followup ? (
+            <Clock3 className="side-signal-followup" size={12} strokeWidth={2} data-sidebar-signal="followup" />
+          ) : null}
         </span>
       ) : null}
     </button>

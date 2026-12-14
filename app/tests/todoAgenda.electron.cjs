@@ -327,8 +327,8 @@ async function run() {
       .map((signal) => signal.dataset.sidebarSignal).sort();
   }, label);
   const expectResults = async (count, message) => assert.equal((await activityCounts()).results, count, message);
-  // Manual Todos no longer carry a source chip, so the two status kinds are
-  // compared with each other: unread and needs-me dots share one gutter.
+  // Status indicators live on the right-edge rail (mirroring the sidebar),
+  // so unread and needs-me dots align flush on the exact same right axis.
   const assertStatusAlignment = async (container) => {
     const measured = [];
     for (const [id, indicator] of [["beta", ".todo-unread-line"], ["paused", ".need-line"]]) {
@@ -340,18 +340,18 @@ async function run() {
         const dot = getComputedStyle(status, "::before");
         const dotWidth = parseFloat(dot.width);
         if (dot.content === "none" || !(dotWidth > 0)) throw new Error(`Missing ${indicator} dot in ${selector}`);
-        const label = document.createRange();
-        label.selectNodeContents(status);
-        const contentLeft = status.getBoundingClientRect().left + status.clientLeft + parseFloat(getComputedStyle(status).paddingLeft);
-        const rowLeft = todoRow.getBoundingClientRect().left;
+        const textBox = (status.querySelector(".todo-item-status-text") ?? status).getBoundingClientRect();
+        const box = status.getBoundingClientRect();
+        const rowRight = todoRow.getBoundingClientRect().right;
+        const paddingRight = parseFloat(getComputedStyle(status).paddingRight);
         return {
-          dotCenter: contentLeft + dotWidth / 2 - rowLeft,
-          labelLeft: label.getBoundingClientRect().left - rowLeft,
+          dotFromRight: Math.round((rowRight - (box.right - paddingRight - dotWidth / 2)) * 10) / 10,
+          labelToDot: Math.round((box.right - paddingRight - dotWidth - textBox.right) * 10) / 10,
         };
       }, `${container} button.todo-row[data-todo-id="${id}"]`, indicator);
       measured.push(status);
     }
-    assert.deepEqual(measured[1], measured[0], `Unread and needs-me dots align in ${container}`);
+    assert.deepEqual(measured[1], measured[0], `Unread and needs-me dots align on the right rail in ${container}`);
   };
 
   const loadAgenda = async () => {
@@ -810,16 +810,8 @@ async function run() {
     const completedAt = await page(() => window.agendaFixture.completeBeta());
     await settled();
     await expectResults(1, "A new completion appears globally from an unrelated project");
-    assert.deepEqual(await sidebarSignals("个人待办"), ["results"], "The result points to its project while another project is open");
+    assert.deepEqual(await sidebarSignals("个人待办"), ["followup", "results"], "The project shows both unread result and scheduled follow-up markers");
     assert.deepEqual(await sidebarSignals("空项目"), [], "The unrelated project has no marker");
-    const axisDrift = await page(() => {
-      const count = document.querySelector(".side-nav .side-item .side-count");
-      const dot = document.querySelector('.side-nav .side-item[aria-label="个人待办"] [data-sidebar-signal="results"]');
-      const cr = count.getBoundingClientRect();
-      const dr = dot.getBoundingClientRect();
-      return Math.abs((cr.left + cr.width / 2) - (dr.left + dr.width / 2));
-    });
-    assert.ok(axisDrift <= 1.5, `Single sidebar dot aligns on the same right-edge axis as counts (drift=${axisDrift}px)`);
 
     await view("inbox");
     await page(() => {
@@ -962,7 +954,7 @@ async function run() {
       window.agendaFixture.setSessionStatus("agenda-standalone", "waiting_input");
     });
     await settled();
-    assert.deepEqual(await sidebarSignals("个人待办"), ["results"], "Completing a turn removes the running ring and preserves unread results");
+    assert.deepEqual(await sidebarSignals("个人待办"), ["followup", "results"], "Completing a turn restores the scheduled follow-up marker alongside unread results");
     for (const label of ["个人待办", "Agenda group", "全部 Todo", "对话"]) {
       await clickText(sidebarLabel, label);
       await expectResults(2, `Browsing ${label} preserves the global unread count`);
@@ -984,8 +976,22 @@ async function run() {
     await page(() => window.agendaFixture.setSessionUnread("beta-delegation-reply", false));
     await settled();
     await expectResults(1, "Clearing the last unread reply leaves the independent result");
-    assert.deepEqual(await sidebarSignals("个人待办"), [], "The project clears its result marker once all its results are read");
+    assert.deepEqual(await sidebarSignals("个人待办"), ["followup"], "Clearing results leaves the active scheduled follow-up marker on the project");
     assert.deepEqual(await sidebarSignals("对话"), ["results"], "The independent result remains visible in the sidebar");
+    const axisDrift = await page(() => {
+      const count = document.querySelector(".side-nav .side-item .side-count");
+      const dot = document.querySelector('.side-nav .side-item[aria-label="对话"] [data-sidebar-signal="results"]');
+      const clock = document.querySelector('.side-nav .side-item[aria-label="个人待办"] [data-sidebar-signal="followup"]');
+      const cr = count.getBoundingClientRect();
+      const dr = dot.getBoundingClientRect();
+      const fr = clock.getBoundingClientRect();
+      return {
+        dot: Math.abs((cr.left + cr.width / 2) - (dr.left + dr.width / 2)),
+        clock: Math.abs((cr.left + cr.width / 2) - (fr.left + fr.width / 2)),
+      };
+    });
+    assert.ok(axisDrift.dot <= 1.5 && axisDrift.clock <= 1.5,
+      `Single sidebar signals align on the same right-edge axis as counts (${JSON.stringify(axisDrift)})`);
 
     await page(() => window.agendaFixture.setSessionStatus("agenda-standalone", "failed"));
     await settled();
