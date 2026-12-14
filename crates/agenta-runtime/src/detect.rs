@@ -525,7 +525,12 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
             info.available = true;
             info.adapter_ready = true;
             info.auth_status = probe.auth_status;
-            info.logged_in = probe.auth_status == Some(RuntimeAuthStatus::Authenticated);
+            if info.auth_status == Some(RuntimeAuthStatus::Unverified)
+                && acp::antigravity_signed_in(configured).await
+            {
+                info.auth_status = Some(RuntimeAuthStatus::Authenticated);
+            }
+            info.logged_in = info.auth_status == Some(RuntimeAuthStatus::Authenticated);
             info.version = Some(probe.agent_version).filter(|version| !version.is_empty());
             if !probe.models.is_empty() {
                 info.models = probe.models;

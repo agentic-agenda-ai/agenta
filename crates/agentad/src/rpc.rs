@@ -166,6 +166,12 @@ async fn dispatch_inner(
         "codexAccount.add" => Box::pin(codex_accounts::add(state, parse(params)?)).await,
         "codexAccount.remove" => Box::pin(codex_accounts::remove(state, parse(params)?)).await,
         "runtime.refreshCodex" => Box::pin(codex_accounts::refresh(state, parse(params)?)).await,
+        "runtime.loginAntigravity" => {
+            let env = state.runtime_env_for(RuntimeKind::Antigravity).await;
+            Box::pin(agenta_runtime::acp::login_antigravity(&env)).await.map_err(internal)?;
+            let runtimes = state.refresh_runtimes().await;
+            to_value(runtimes)
+        }
         "app.detectRuntimes" => {
             let runtimes = state.refresh_runtimes().await;
             to_value(runtimes)

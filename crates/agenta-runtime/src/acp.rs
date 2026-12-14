@@ -489,6 +489,60 @@ fn antigravity_entry() -> Option<(AcpLaunch, bool)> {
     ))
 }
 
+// Sign in against the user's persistent profile, never a disposable probe directory.
+pub async fn login_antigravity(configured: &BTreeMap<String, String>) -> Result<()> {
+    static LOGIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOGIN.try_lock().map_err(|_| anyhow!("Antigravity 登录正在进行中"))?;
+    let (mut launch, native) = antigravity_entry().context("未找到 Antigravity ACP")?;
+    if native {
+        launch.args.push("acp".into());
+    }
+    apply_runtime_env(&mut launch, RuntimeKind::Antigravity, configured);
+    tokio::time::timeout(Duration::from_secs(300), authenticate_google(&launch))
+        .await
+        .context("Antigravity 登录超时，请重新登录")?
+}
+
+async fn authenticate_google(launch: &AcpLaunch) -> Result<()> {
+    let mut child = launch
+        .command()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("无法启动 Antigravity 登录")?;
+    let mut connection = ProbeConnection {
+        stdin: child.stdin.take().context("ACP stdin 不可用")?,
+        lines: BufReader::new(child.stdout.take().context("ACP stdout 不可用")?).lines(),
+    };
+    let (init, _) = connection.request(1, "initialize", initialize_params()).await?;
+    if !capabilities_from_init(&init).auth_methods.iter().any(|id| id == "oauth-personal") {
+        return Err(anyhow!("当前 Antigravity 不支持 Google 个人账号登录"));
+    }
+    connection
+        .request(2, "authenticate", json!({"methodId": "oauth-personal"}))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn antigravity_signed_in(configured: &BTreeMap<String, String>) -> bool {
+    let Some((mut launch, true)) = antigravity_entry() else {
+        return false;
+    };
+    apply_runtime_env(&mut launch, RuntimeKind::Antigravity, configured);
+    // Older ACP servers support logout but do not implement auth/status.
+    let mut command = launch.command();
+    let status = command
+        .args(["login", "--status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    matches!(tokio::time::timeout(Duration::from_secs(4), status).await, Ok(Ok(code)) if code.success())
+}
+
 pub(crate) async fn probe_antigravity(
     agenta_home: &Path,
     configured_env: &BTreeMap<String, String>,
@@ -4743,6 +4797,28 @@ done
         )
         .await;
         assert!(result.err().unwrap().to_string().contains("探测超时"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_login_requires_advertised_oauth_and_success() {
+        let script = r#"
+read -r init
+echo '{"id":1,"result":{"authMethods":[{"id":"oauth-personal"}]}}'
+read -r request
+case "$request" in
+    *'"method":"authenticate"'*'"methodId":"oauth-personal"'*)
+        echo '{"id":2,"result":{}}' ;;
+    *) exit 1 ;;
+esac
+"#;
+        for (fixture, success) in [
+            (script.to_owned(), true),
+            (script.replacen("oauth-personal", "other", 1), false),
+            (script.replace(r#""result":{}"#, r#""error":{"code":-32000,"message":"Denied"}"#), false),
+        ] {
+            let launch = AcpLaunch::shell("Antigravity ACP", fixture);
+            assert_eq!(authenticate_google(&launch).await.is_ok(), success);
+        }
     }
 
     #[tokio::test]

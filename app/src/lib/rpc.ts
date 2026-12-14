@@ -246,7 +246,7 @@ export class RpcClient {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(t("请求超时：{0}", method)));
-      }, 60000);
+      }, method === "runtime.loginAntigravity" ? 360000 : 60000);
       this.pending.set(id, {
         resolve: (value) => resolve(value as T),
         reject,

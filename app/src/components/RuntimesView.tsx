@@ -304,6 +304,27 @@ export function RuntimesView() {
   const models = selected?.models.filter((model) => matchesModel(search, model.name, model.id, selected.name)) ?? [];
   const offline = connection !== "online";
 
+  const [signingIn, setSigningIn] = useState(false);
+
+  async function signInAntigravity() {
+    setSigningIn(true);
+    try {
+      const detected = await rpc<Bootstrap["runtimes"]>("runtime.loginAntigravity", {});
+      const verified = detected.some((entry) => entry.kind === "antigravity" && runtimeReady(entry));
+      await refresh();
+      if (verified) {
+        setSearch("");
+        toast(t("Antigravity 已登录，模型目录已刷新"), "success");
+      } else {
+        toast(t("未能确认登录状态，请重新检测运行时"), "warning");
+      }
+    } catch {
+      // RPC errors are displayed by the app.
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
   async function removeAccount() {
     if (!account || linked || removing || !window.confirm(t("移除「{0}」？原目录和登录状态会保留。", account.name))) return;
     setRemoving(true);
@@ -369,7 +390,7 @@ export function RuntimesView() {
       title={t("运行时与账号")}
       subtitle={t("检查模型和登录状态。在 Agent 库为不同 Agent 指定账号。")}
       action={
-        <button className="ghost-button" type="button" disabled={detecting || offline} onClick={() => void detectRuntimes()}>
+        <button className="ghost-button" type="button" disabled={detecting || signingIn || offline} onClick={() => void detectRuntimes()}>
           <RefreshCwIcon size={14} aria-hidden="true" />
           {detecting ? t("检测中…") : t("重新检测运行时")}
         </button>
@@ -424,11 +445,28 @@ export function RuntimesView() {
               {account ? <code className="settings-row-meta">{account.home}</code> : null}
             </div>
           ) : null}
+          {selected.kind === "antigravity" && !selected.loggedIn && selected.available ? (
+            <div className="settings-entity-block">
+              <div className="account-identity">
+                <h3>{t("Google 个人账号")}</h3>
+                {!window.agenta?.remoteId ? (
+                  <button type="button" className="primary-button" disabled={offline || detecting || signingIn}
+                    onClick={() => void signInAntigravity()}>
+                    {signingIn ? t("等待浏览器授权…") : t("登录 Antigravity")}
+                  </button>
+                ) : null}
+              </div>
+              <p className="settings-row-meta" role="status">
+                {window.agenta?.remoteId ? t("请在远程主机登录 Antigravity 后重新检测。")
+                  : t("在浏览器中完成 Google 授权后，自动刷新模型目录。")}
+              </p>
+            </div>
+          ) : null}
           {selected.kind !== "fake" ? (
             <SettingsDisclosure label={t("环境变量与代理")}
               summary={t("已设置 {0} 项", Object.keys(bootstrap?.settings.runtimeEnv?.[selected.kind] ?? {}).length)}>
               <RuntimeEnvEditor runtime={selected.kind} savedEnv={bootstrap?.settings.runtimeEnv?.[selected.kind]}
-                detecting={detecting || offline} onSave={saveRuntimeEnv} />
+                detecting={detecting || signingIn || offline} onSave={saveRuntimeEnv} />
             </SettingsDisclosure>
           ) : null}
           <SettingsDisclosure label={t("连接诊断")} summary={selectedVersion}>
@@ -438,7 +476,7 @@ export function RuntimesView() {
           <div className="settings-entity-block runtime-catalog">
             <div className="runtime-catalog-heading">
               <h3>{t("模型目录")}</h3>
-              <span className="settings-row-meta" aria-live="polite">{search ? `${models.length} / ${selected.models.length}` : selected.models.length}</span>
+              <span className="settings-row-meta" aria-live="polite">{selected.authStatus === "authentication_required" ? null : search ? `${models.length} / ${selected.models.length}` : selected.models.length}</span>
               {selected.kind === "codex" ? <>
                 {selected.modelSource === "live" ? <span className="runtime-source">{t("实时查询")}</span> : null}
                 {selected.modelSource === "cache" ? <span className="catalog-warning">{t("本地缓存")}</span> : null}
