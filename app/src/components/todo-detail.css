@@ -635,3 +635,33 @@
 .todo-prerequisites button { max-width: 100%; text-align: start; overflow-wrap: anywhere; }
 .todo-prerequisites .primary-button svg { color: inherit; }
 .todo-prerequisites .todo-action-hint { margin: 4px 0; color: var(--text-warning); }
+
+.todo-edit-criteria-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.todo-edit-criteria-header .field-label {
+  margin-bottom: 4px;
+}
+
+.todo-edit-criteria-hint {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.todo-edit-criteria-action {
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--text-accent);
+  font-size: 0.8rem;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.todo-edit-criteria-action:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

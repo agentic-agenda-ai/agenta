@@ -1,10 +1,12 @@
-import { PlusIcon } from "lucide-react";
+import { PlusIcon, SlidersHorizontal } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import type { Memory, MemoryScope, Session, Todo, UpdateMemoryParams } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { t } from "../lib/i18n";
 import { MemoryCard, MemoryComposer, memoryScopeKey, type MemoryScopeOption } from "./MemoryEditor";
+
+type InheritedFilter = "all" | "agent" | "group" | "global";
 
 function sortLatest(list: readonly Memory[]): Memory[] {
   return [...list].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
@@ -14,9 +16,10 @@ function sortLatest(list: readonly Memory[]): Memory[] {
  * Durable conclusions across Todo, Agent, Group, and Global scopes.
  * Maintained by the user here; Agents read them in initial session context and via `recall`.
  */
-export function TodoMemory({ todo, onOpenSession }: {
+export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
   todo: Todo;
   onOpenSession: (session: Session, focusId: string) => void;
+  onManageMemories?: () => void;
 }) {
   const { bootstrap, connection, rpc, refresh, toast } = useApp();
   const { draft, setDraft, clearDraft, ready, error } = useConversationDraft(`todo-memory:${todo.id}`);
@@ -25,6 +28,8 @@ export function TodoMemory({ todo, onOpenSession }: {
   const [failure, setFailure] = useState<string>();
   const [composerOpen, setComposerOpen] = useState(false);
   const [targetScopeKey, setTargetScopeKey] = useState<string>(memoryScopeKey("todo", todo.id));
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [inheritedFilter, setInheritedFilter] = useState<InheritedFilter>("all");
 
   const allMemories = bootstrap?.memories ?? [];
   const memories = useMemo(
@@ -98,6 +103,71 @@ export function TodoMemory({ todo, onOpenSession }: {
     groupMemories.length +
     (inheritsGlobal ? globalMemories.length : 0);
 
+  const inheritedEntries = useMemo(() => {
+    const list: { memory: Memory; scopeBadge: string; inactiveBadge?: string }[] = [];
+    if (agent) {
+      for (const memory of agentMemories) {
+        list.push({ memory, scopeBadge: t("Agent · {0}", agent.name) });
+      }
+    }
+    if (group) {
+      for (const memory of groupMemories) {
+        list.push({ memory, scopeBadge: t("小组 · {0}", group.name) });
+      }
+    }
+    for (const memory of globalMemories) {
+      list.push({
+        memory,
+        scopeBadge: t("全局公共"),
+        inactiveBadge: agent && !inheritsGlobal ? t("未继承") : undefined,
+      });
+    }
+    return list;
+  }, [agent, agentMemories, globalMemories, group, groupMemories, inheritsGlobal]);
+
+  const inheritedLayerTabs = useMemo(() => {
+    const layers: { id: Exclude<InheritedFilter, "all">; label: string; count: number }[] = [];
+    if (agentMemories.length > 0) layers.push({ id: "agent", label: t("Agent 个人"), count: agentMemories.length });
+    if (groupMemories.length > 0) layers.push({ id: "group", label: t("小组共享"), count: groupMemories.length });
+    if (globalMemories.length > 0) layers.push({ id: "global", label: t("全局公共"), count: globalMemories.length });
+    return layers;
+  }, [agentMemories.length, globalMemories.length, groupMemories.length]);
+
+  const activeInheritedFilter: InheritedFilter =
+    inheritedFilter === "all" || inheritedLayerTabs.some((layer) => layer.id === inheritedFilter)
+      ? inheritedFilter
+      : "all";
+
+  const visibleInheritedEntries = useMemo(() => {
+    if (activeInheritedFilter === "all") return inheritedEntries;
+    return inheritedEntries.filter((entry) => entry.memory.scope === activeInheritedFilter);
+  }, [activeInheritedFilter, inheritedEntries]);
+
+  const allInheritedExpanded =
+    visibleInheritedEntries.length > 0 &&
+    visibleInheritedEntries.every((entry) => expandedIds.has(entry.memory.id));
+
+  function toggleExpand(id: string) {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAllInherited() {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (allInheritedExpanded) {
+        for (const entry of visibleInheritedEntries) next.delete(entry.memory.id);
+      } else {
+        for (const entry of visibleInheritedEntries) next.add(entry.memory.id);
+      }
+      return next;
+    });
+  }
+
   async function add() {
     const content = draft.text.trim();
     if (!content || !ready || changing.current || closed || offline) return;
@@ -105,11 +175,12 @@ export function TodoMemory({ todo, onOpenSession }: {
     setBusy(true);
     setFailure(undefined);
     try {
-      await rpc("memory.add", {
+      const created = await rpc<Memory>("memory.add", {
         scope: activeTarget.scope,
         scopeId: activeTarget.scopeId,
         content,
       });
+      setExpandedIds((prev) => new Set(prev).add(created.id));
       clearDraft(draft);
       setComposerOpen(false);
       toast(t("已记下"), "success");
@@ -137,6 +208,7 @@ export function TodoMemory({ todo, onOpenSession }: {
         ...(nextTarget ? { scope: nextTarget.scope, scopeId: nextTarget.scopeId } : {}),
       };
       await rpc("memory.update", params);
+      setExpandedIds((prev) => new Set(prev).add(memory.id));
       toast(t("已更新记忆"), "success");
     } catch (error) {
       setFailure(error instanceof Error ? t(error.message) : t("保存失败"));
@@ -179,38 +251,41 @@ export function TodoMemory({ todo, onOpenSession }: {
     }
   }
 
-  function renderMemoryList(items: readonly Memory[]) {
+  function renderMemoryCard(
+    memory: Memory,
+    options?: { collapsible?: boolean; scopeBadge?: string; inactiveBadge?: string },
+  ) {
+    const anchor = `todo-memory-${memory.id}`;
+    const session = memory.sourceSessionId
+      ? bootstrap?.sessions.find((entry) => entry.id === memory.sourceSessionId)
+      : undefined;
+    const sourceAgent = session
+      ? bootstrap?.agents.find((entry) => entry.id === session.agentId)
+      : undefined;
+    const mutable = todo.status !== "archived";
+    const collapsible = Boolean(options?.collapsible);
     return (
-      <div className="memory-cards">
-        {items.map((memory) => {
-          const anchor = `todo-memory-${memory.id}`;
-          const session = memory.sourceSessionId
-            ? bootstrap?.sessions.find((entry) => entry.id === memory.sourceSessionId)
-            : undefined;
-          const sourceAgent = session
-            ? bootstrap?.agents.find((entry) => entry.id === session.agentId)
-            : undefined;
-          const mutable = todo.status !== "archived";
-          return (
-            <MemoryCard
-              key={memory.id}
-              memory={memory}
-              anchor={anchor}
-              sourceSession={session}
-              sourceAgent={sourceAgent}
-              scopeOptions={scopeOptions}
-              canEdit={mutable}
-              canDelete={mutable}
-              busy={busy}
-              offline={offline}
-              toast={toast}
-              onOpenSession={onOpenSession}
-              onUpdate={update}
-              onDelete={remove}
-            />
-          );
-        })}
-      </div>
+      <MemoryCard
+        key={memory.id}
+        memory={memory}
+        anchor={anchor}
+        sourceSession={session}
+        sourceAgent={sourceAgent}
+        scopeBadge={options?.scopeBadge}
+        inactiveBadge={options?.inactiveBadge}
+        scopeOptions={scopeOptions}
+        collapsible={collapsible}
+        expanded={!collapsible || expandedIds.has(memory.id)}
+        onToggleExpand={collapsible ? () => toggleExpand(memory.id) : undefined}
+        canEdit={mutable}
+        canDelete={mutable}
+        busy={busy}
+        offline={offline}
+        toast={toast}
+        onOpenSession={onOpenSession}
+        onUpdate={update}
+        onDelete={remove}
+      />
     );
   }
 
@@ -224,49 +299,6 @@ export function TodoMemory({ todo, onOpenSession }: {
     setComposerOpen(false);
   }
 
-  const sections = [
-    memories.length > 0 ? (
-      <div key="todo" className="memory-layer-section">
-        <div className="memory-layer-head">
-          <h3>{t("本 Todo 记忆 · {0}", String(memories.length))}</h3>
-          <span className="settings-row-meta">{t("仅对当前 Todo 生效 · Agent 只读读取")}</span>
-        </div>
-        {renderMemoryList(memories)}
-      </div>
-    ) : null,
-    agent && agentMemories.length > 0 ? (
-      <div key="agent" className="memory-layer-section">
-        <div className="memory-layer-head">
-          <h3>{t("Agent 个人记忆（{0}）· {1}", agent.name, String(agentMemories.length))}</h3>
-          <span className="settings-row-meta">{t("跨所有 Todo 自动带给该 Agent · 编辑可迁移到全局")}</span>
-        </div>
-        {renderMemoryList(agentMemories)}
-      </div>
-    ) : null,
-    group && groupMemories.length > 0 ? (
-      <div key="group" className="memory-layer-section">
-        <div className="memory-layer-head">
-          <h3>{t("小组共享记忆（{0}）· {1}", group.name, String(groupMemories.length))}</h3>
-          <span className="settings-row-meta">{t("同组所有成员可见")}</span>
-        </div>
-        {renderMemoryList(groupMemories)}
-      </div>
-    ) : null,
-    globalMemories.length > 0 ? (
-      <div key="global" className="memory-layer-section" data-inactive={!inheritsGlobal || undefined}>
-        <div className="memory-layer-head">
-          <h3>{t("全局公共记忆 · {0}", String(globalMemories.length))}</h3>
-          <span className="settings-row-meta">
-            {agent && !inheritsGlobal
-              ? t("当前 Agent（{0}）未继承此层", agent.name)
-              : t("所有已开启继承的 Agent 共享，可在「设置 → 记忆」统一管理")}
-          </span>
-        </div>
-        {renderMemoryList(globalMemories)}
-      </div>
-    ) : null,
-  ].filter(Boolean);
-
   const emptyScopes = scopeOptions.filter((option) => {
     if (option.scope === "todo") return memories.length === 0;
     if (option.scope === "global") return globalMemories.length === 0;
@@ -274,36 +306,60 @@ export function TodoMemory({ todo, onOpenSession }: {
     return groupMemories.length === 0;
   });
 
+  const breakdownParts = [
+    memories.length > 0 ? t("本 Todo {0}", String(memories.length)) : "",
+    agentMemories.length > 0 ? t("Agent {0}", String(agentMemories.length)) : "",
+    groupMemories.length > 0 ? t("小组 {0}", String(groupMemories.length)) : "",
+    inheritsGlobal && globalMemories.length > 0 ? t("全局 {0}", String(globalMemories.length)) : "",
+  ].filter(Boolean);
+
+  const hasAnyMemory = memories.length > 0 || inheritedEntries.length > 0;
+
   return (
     <section aria-label={t("记忆")}>
       <div className="memory-section-header">
         <div className="memory-section-header-main">
           <h2 className="settings-section-title">{t("记忆")}</h2>
           <span className="chip dim">{t("当前生效 {0} 条", String(effectiveCount))}</span>
+          {breakdownParts.length > 1 ? (
+            <span className="memory-injection-summary">{breakdownParts.join(" · ")}</span>
+          ) : null}
         </div>
-        {!closed ? (
-          showComposer ? (
+        <div className="memory-edit-buttons">
+          {onManageMemories ? (
             <button
               type="button"
               className="ghost-button"
-              disabled={busy}
-              onClick={collapseComposer}
+              onClick={onManageMemories}
             >
-              {t("收起")}
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              <span>{t("去设置整理")}</span>
             </button>
-          ) : (
-            <button
-              type="button"
-              className="ghost-button"
-              disabled={offline}
-              title={offline ? t("连接恢复后可用") : undefined}
-              onClick={() => openComposerFor(scopeOptions[0].key)}
-            >
-              <PlusIcon size={13} aria-hidden="true" />
-              <span>{t("记一条")}</span>
-            </button>
-          )
-        ) : null}
+          ) : null}
+          {!closed ? (
+            showComposer ? (
+              <button
+                type="button"
+                className="ghost-button"
+                disabled={busy}
+                onClick={collapseComposer}
+              >
+                {t("收起")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ghost-button"
+                disabled={offline}
+                title={offline ? t("连接恢复后可用") : undefined}
+                onClick={() => openComposerFor(scopeOptions[0].key)}
+              >
+                <PlusIcon size={13} aria-hidden="true" />
+                <span>{t("记一条")}</span>
+              </button>
+            )
+          ) : null}
+        </div>
       </div>
 
       {agent && !inheritsGlobal ? (
@@ -348,8 +404,86 @@ export function TodoMemory({ todo, onOpenSession }: {
 
       {failure || error ? <p className="todo-inline-error" role="alert">{failure ?? error?.message}</p> : null}
 
-      {sections.length > 0 ? (
-        sections
+      {hasAnyMemory ? (
+        <>
+          {memories.length > 0 ? (
+            <div className="memory-layer-section">
+              <div className="memory-layer-head">
+                <h3>{t("本 Todo 记忆 · {0}", String(memories.length))}</h3>
+                <span className="settings-row-meta">{t("仅对当前 Todo 生效 · Agent 只读读取")}</span>
+              </div>
+              <div className="memory-cards">
+                {memories.map((memory) => renderMemoryCard(memory))}
+              </div>
+            </div>
+          ) : !closed ? (
+            <div className="memory-todo-empty-hint">
+              <span>{t("本 Todo 暂无专属记忆，可随时记下仅用于当前任务的约束或结论。")}</span>
+              <button
+                type="button"
+                className="memory-action-button"
+                disabled={offline}
+                onClick={() => openComposerFor(scopeOptions[0].key)}
+              >
+                {t("+ 记在本 Todo")}
+              </button>
+            </div>
+          ) : null}
+
+          {inheritedEntries.length > 0 ? (
+            <div className="memory-layer-section memory-inherited-section">
+              <div className="memory-inherited-head">
+                <div className="memory-layer-head">
+                  <h3>{t("自动继承的记忆 · {0}", String(inheritedEntries.length))}</h3>
+                  <span className="settings-row-meta">{t("默认折叠摘要，点击展开查看与编辑")}</span>
+                </div>
+                <div className="memory-inherited-controls">
+                  {inheritedLayerTabs.length >= 2 ? (
+                    <div className="memory-scope-tabs" role="tablist" aria-label={t("筛选继承层级")}>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeInheritedFilter === "all"}
+                        className={`choice-pill${activeInheritedFilter === "all" ? " active" : ""}`}
+                        onClick={() => setInheritedFilter("all")}
+                      >
+                        {t("全部 {0}", String(inheritedEntries.length))}
+                      </button>
+                      {inheritedLayerTabs.map((layer) => (
+                        <button
+                          key={layer.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={activeInheritedFilter === layer.id}
+                          className={`choice-pill${activeInheritedFilter === layer.id ? " active" : ""}`}
+                          onClick={() => setInheritedFilter(layer.id)}
+                        >
+                          {layer.label} {layer.count}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="memory-action-button"
+                    onClick={toggleAllInherited}
+                  >
+                    {allInheritedExpanded ? t("全部收起") : t("展开全部")}
+                  </button>
+                </div>
+              </div>
+              <div className="memory-cards">
+                {visibleInheritedEntries.map((entry) =>
+                  renderMemoryCard(entry.memory, {
+                    collapsible: true,
+                    scopeBadge: entry.scopeBadge,
+                    inactiveBadge: entry.inactiveBadge,
+                  }),
+                )}
+              </div>
+            </div>
+          ) : null}
+        </>
       ) : (
         <div className="settings-panel memory-empty-panel">
           <p className="settings-empty">

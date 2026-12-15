@@ -1006,9 +1006,28 @@ async function run() {
     await shows("h1", "记忆");
     await until(() => Boolean(document.querySelector(".memory-workspace-split .memory-tree-pane")));
     await shows(".memories-target-bar", "当前已对");
+    await shows(".memory-list-pane", "SG 集群");
+    await click(".memory-tree-pane .memory-tree-item", "Todo 记忆");
+    await shows(".memories-target-bar button", "打开 Todo");
     await click(".memory-tree-pane .memory-tree-item", "Actual executor");
+    await shows(".memory-agent-inherit-bar", "继承全局公共记忆");
     await shows(".memory-editor-pane .ProseMirror h2", "SG 集群");
+    await click(".memory-list-pane button", "新建");
+    await setField('.memory-edit-scope select[aria-label="保存到"]', "global:global");
+    await click(".memory-editor-pane .memory-mode-tab", "源码");
+    await setField(".memory-editor-pane .memory-source-textarea", "## 公共规范\n- 默认走新链路");
+    await click(".memory-pane-footer button", "记下");
+    await shows(".memory-list-pane", "公共规范");
     await click(".settings-back", "返回");
+    await tab("记忆");
+    await shows(".memory-inherited-section .memory-compact-row", "SG 集群");
+    await until(() => [...document.querySelectorAll(".memory-inherited-section .memory-compact-row")]
+      .some((el) => el.textContent.includes("公共规范")));
+    await click(".memory-inherited-section .memory-compact-row", "SG 集群");
+    await shows(".memory-inherited-section .memory-markdown h2", "SG 集群");
+    await click(".memory-inherited-section .memory-card button", "收起");
+    await until(() => ![...document.querySelectorAll(".memory-inherited-section .memory-markdown h2")]
+      .some((el) => el.textContent.includes("SG 集群")));
 
     await click(".side-item", "已归档 Todo");
     await click(".todo-row", "Archived fixture");
@@ -1025,6 +1044,18 @@ async function run() {
     assert.equal(await page(() => Boolean(document.querySelector('.todo-detail-edit, .todo-new-session, .todo-session-body [data-composer-input="true"]'))), false);
     await click(".todo-heading-actions button", "恢复 Todo");
     await shows(".todo-detail-meta", "待开始");
+    // Auto-synced doneWhen follows title edits when empty/auto-generated, and freezes once edited manually.
+    await click(".todo-detail-edit", "编辑");
+    await setField("#edit-todo-title", "b40 sma 排查");
+    await fieldHas("#edit-todo-criteria", "完成「b40 sma 排查」，并给出可验证的结果。");
+    await shows(".todo-edit-criteria-hint", "自动跟随标题");
+    await setField("#edit-todo-criteria", "人工确认结果");
+    await shows(".todo-edit-criteria-action", "按标题同步");
+    await setField("#edit-todo-title", "再改一次标题");
+    await fieldHas("#edit-todo-criteria", "人工确认结果");
+    await page(() => { window.todoDetailFixture.confirm = true; });
+    await click(".modal-foot button", "取消");
+    await until(() => !document.querySelector(".modal"));
     await tab("变更");
     await shows(".conversation-changes", "Accepted receipt");
     await until(() => document.querySelector("[data-change-source-trigger]")?.dataset.sourceKey === "base:main");
@@ -1413,7 +1444,7 @@ async function run() {
     await click(".side-item", "全部 Todo");
     const rowHasDraft = (title, expected) => until((title, expected) => {
       const row = [...document.querySelectorAll(".list-pane .todo-row")].find((el) => el.textContent.includes(title));
-      return Boolean(row) && Boolean(row.querySelector(".todo-meta .todo-draft-badge")) === expected;
+      return Boolean(row) && Boolean(row.querySelector(".todo-meta .todo-meta-end .todo-draft-badge")) === expected;
     }, title, expected);
     await rowHasDraft("Direct agent fixture", false);
     await click(".todo-row", "Direct agent fixture");

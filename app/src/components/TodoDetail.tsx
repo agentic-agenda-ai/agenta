@@ -40,7 +40,7 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { localDateTimeInput } from "../lib/schedule";
-import { priorityToQuadrant, summarizeTodoTitle } from "../lib/todos";
+import { draftDoneWhen, isAutoDoneWhen, priorityToQuadrant, summarizeTodoTitle } from "../lib/todos";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { todoHandoffMarkdown } from "../lib/todoHandoff";
 import {
@@ -168,6 +168,7 @@ export function TodoDetail({
   onForkedConversation,
   onOpenTodo,
   onOpenSharedCopy,
+  onManageMemories,
 }: {
   todo: Todo;
   requestedTab?: "overview" | "followups";
@@ -183,6 +184,7 @@ export function TodoDetail({
   onForkedConversation?: (session: Session) => void;
   onOpenTodo?: (todo: Todo, sessionId?: string) => void;
   onOpenSharedCopy?: (spaceId: string, projectId: string, todoId: string) => void;
+  onManageMemories?: () => void;
 }) {
   const { bootstrap, connection, rpc, refresh, loadEvents, eventsBySession, toast } = useApp();
   const [tab, setTab] = useState<Tab>(() =>
@@ -1494,7 +1496,11 @@ export function TodoDetail({
           </div>
         ) : null}
         {tab === "memory" ? (
-          <TodoMemory todo={todo} onOpenSession={(session, focusId) => openEvidence(session, "memory", focusId)} />
+          <TodoMemory
+            todo={todo}
+            onOpenSession={(session, focusId) => openEvidence(session, "memory", focusId)}
+            onManageMemories={onManageMemories}
+          />
         ) : null}
 
         {tab === "relationships" ? (
@@ -2050,6 +2056,9 @@ function EditTodoModal({
   const [title, setTitle] = useState(original.title);
   const [description, setDescription] = useState(original.description);
   const [doneWhen, setDoneWhen] = useState(original.doneWhen);
+  const [autoDoneWhen, setAutoDoneWhen] = useState(() =>
+    isAutoDoneWhen(original.doneWhen, original.title, original.description),
+  );
   const [criteriaBase, setCriteriaBase] = useState(original);
   const [status, setStatus] = useState<TodoStatus>(original.status);
   const [priority, setPriority] = useState<Priority>(original.priority);
@@ -2136,6 +2145,9 @@ function EditTodoModal({
   const workspaceConflict = group && !compatibleGroupIds.has(group.id);
   const invalidAssignment = workspaceConflict && (groupChanged || workspaceIdsChanged);
   const invalidStatus = Boolean(closureBlock && status !== original.status && (status === "done" || status === "archived"));
+  const suggestedDoneWhen = title.trim()
+    ? draftDoneWhen([title.trim(), description.trim()].filter(Boolean).join("\n\n"), title.trim())
+    : "";
   const criteriaChanged = doneWhen !== criteriaBase.doneWhen;
   const criteriaConflict = criteriaChanged && (todo.doneWhen !== criteriaBase.doneWhen ||
     (todo.doneWhenRevision ?? null) !== (criteriaBase.doneWhenRevision ?? null));
@@ -2276,16 +2288,61 @@ function EditTodoModal({
           <label className="field-label" htmlFor="edit-todo-title">{t("标题")}</label>
           <input id="edit-todo-title" className="text-input" required value={title}
             aria-invalid={!title.trim()} aria-describedby={!title.trim() ? "edit-todo-title-error" : undefined}
-            onChange={(event) => setTitle(event.target.value)} />
+            onChange={(event) => {
+              const nextTitle = event.target.value;
+              setTitle(nextTitle);
+              if (autoDoneWhen && nextTitle.trim()) {
+                const content = [nextTitle.trim(), description.trim()].filter(Boolean).join("\n\n");
+                setDoneWhen(draftDoneWhen(content, nextTitle.trim()));
+              }
+            }} />
           {!title.trim() ? <p id="edit-todo-title-error" className="todo-inline-error">{t("Todo 标题不能为空")}</p> : null}
         </div>
         <div>
           <label className="field-label" htmlFor="edit-todo-description">{t("描述")}</label>
-          <textarea id="edit-todo-description" className="textarea" value={description} onChange={(event) => setDescription(event.target.value)} />
+          <textarea
+            id="edit-todo-description"
+            className="textarea"
+            value={description}
+            onChange={(event) => {
+              const nextDescription = event.target.value;
+              setDescription(nextDescription);
+              if (autoDoneWhen && title.trim()) {
+                const content = [title.trim(), nextDescription.trim()].filter(Boolean).join("\n\n");
+                setDoneWhen(draftDoneWhen(content, title.trim()));
+              }
+            }}
+          />
         </div>
         <div>
-          <label className="field-label" htmlFor="edit-todo-criteria">{t("完成标准")}</label>
-          <textarea id="edit-todo-criteria" className="textarea" value={doneWhen} onChange={(event) => setDoneWhen(event.target.value)} />
+          <div className="todo-edit-criteria-header">
+            <label className="field-label" htmlFor="edit-todo-criteria">{t("完成标准")}</label>
+            {suggestedDoneWhen ? (
+              autoDoneWhen && doneWhen.trim() === suggestedDoneWhen ? (
+                <span className="todo-edit-criteria-hint">{t("自动跟随标题")}</span>
+              ) : doneWhen.trim() !== suggestedDoneWhen ? (
+                <button
+                  type="button"
+                  className="todo-edit-criteria-action"
+                  onClick={() => {
+                    setDoneWhen(suggestedDoneWhen);
+                    setAutoDoneWhen(true);
+                  }}
+                >
+                  {t("按标题同步")}
+                </button>
+              ) : null
+            ) : null}
+          </div>
+          <textarea
+            id="edit-todo-criteria"
+            className="textarea"
+            value={doneWhen}
+            onChange={(event) => {
+              setDoneWhen(event.target.value);
+              setAutoDoneWhen(false);
+            }}
+          />
           {criteriaConflict ? (
             <>
               <p className="todo-inline-error" role="alert">{t("完成标准已更新。请核对当前版本后再保存。")}</p>
@@ -2296,6 +2353,7 @@ function EditTodoModal({
               <button type="button" className="ghost-button" onClick={() => {
                 setCriteriaBase(todo);
                 setDoneWhen(todo.doneWhen);
+                setAutoDoneWhen(isAutoDoneWhen(todo.doneWhen, title, description));
               }}>{t("使用当前完成标准")}</button>
             </>
           ) : null}

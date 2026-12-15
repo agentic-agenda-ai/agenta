@@ -178,6 +178,12 @@ export function TodoRow({
     </span>
   ) : null;
   const headingStatus = resultStatusNode ?? statusNode;
+  const draftBadge = hasDraft ? (
+    <span className="todo-draft-badge" title={t("有未发送的草稿")}>
+      <Pencil size={10.5} strokeWidth={1.9} aria-hidden="true" />
+      <span>{t("草稿")}</span>
+    </span>
+  ) : null;
   const priorityBadge = priority ? (
     <span className="todo-item-priority" data-priority={todo.priority}>
       <Flag size={11} aria-hidden="true" />{t(priorityLabel[todo.priority])}
@@ -226,12 +232,6 @@ export function TodoRow({
             </span>
           ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
           {teamProgress ? <span className="todo-item-team">{teamProgress}</span> : null}
-          {hasDraft ? (
-            <span className="todo-draft-badge" title={t("有未发送的草稿")}>
-              <Pencil size={10.5} strokeWidth={1.9} aria-hidden="true" />
-              <span>{t("草稿")}</span>
-            </span>
-          ) : null}
           <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
           {!needsMe && upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
             : !needsMe && time && entry?.bucket === "missed_start" ? <span>{dateTime(time)}</span>
@@ -245,8 +245,9 @@ export function TodoRow({
                 {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
               </time>
             : null}
-          {priorityBadge || rightTimeNode ? (
+          {draftBadge || priorityBadge || rightTimeNode ? (
             <span className="todo-meta-end">
+              {draftBadge}
               {priorityBadge}
               {rightTimeNode}
             </span>

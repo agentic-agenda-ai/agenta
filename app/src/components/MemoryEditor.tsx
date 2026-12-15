@@ -1,4 +1,4 @@
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, ChevronRight } from "lucide-react";
 import { useState } from "react";
 import type { Agent, Memory, MemoryScope, Session } from "../protocol";
 import { copyTextWithFeedback } from "../lib/clipboard";
@@ -39,6 +39,29 @@ export function memoryHeadline(content: string): string {
   const clean = stripped || first;
   const chars = Array.from(clean);
   return chars.length > 26 ? `${chars.slice(0, 26).join("")}…` : clean;
+}
+
+export function memoryPreview(content: string, maxChars = 76): string {
+  const lines = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length <= 1) return "";
+  const rest = lines
+    .slice(1)
+    .map((line) =>
+      line
+        .replace(/^(?:#{1,6}\s+|>[ \t]*|[-+*][ \t]+|\d+[.)][ \t]+)/, "")
+        .replace(/[`*_~]/g, "")
+        .trim(),
+    )
+    .filter(Boolean)
+    .join(" · ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!rest) return "";
+  const chars = Array.from(rest);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : rest;
 }
 
 export function MemoryComposer({
@@ -165,7 +188,11 @@ export function MemoryCard({
   sourceSession,
   sourceAgent,
   scopeBadge,
+  inactiveBadge,
   scopeOptions,
+  collapsible = false,
+  expanded = true,
+  onToggleExpand,
   canEdit,
   canDelete,
   busy,
@@ -180,7 +207,11 @@ export function MemoryCard({
   sourceSession?: Session;
   sourceAgent?: Agent;
   scopeBadge?: string;
+  inactiveBadge?: string;
   scopeOptions?: MemoryScopeOption[];
+  collapsible?: boolean;
+  expanded?: boolean;
+  onToggleExpand?: () => void;
   canEdit: boolean;
   canDelete: boolean;
   busy: boolean;
@@ -225,6 +256,32 @@ export function MemoryCard({
     } finally {
       setSaving(false);
     }
+  }
+
+  if (collapsible && !expanded && !editing) {
+    const headline = memoryHeadline(memory.content);
+    const preview = memoryPreview(memory.content, 68);
+    return (
+      <div id={anchor} tabIndex={-1} className="memory-row memory-card is-compact">
+        <button
+          type="button"
+          className="memory-compact-row"
+          aria-expanded={false}
+          onClick={onToggleExpand}
+        >
+          <ChevronRight size={14} className="memory-compact-chevron" aria-hidden="true" />
+          <span className="memory-compact-main">
+            <span className="memory-compact-headline-row">
+              <strong className="memory-compact-headline">{headline}</strong>
+              {scopeBadge ? <span className="chip dim memory-compact-chip">{scopeBadge}</span> : null}
+              {inactiveBadge ? <span className="memory-compact-inactive">{inactiveBadge}</span> : null}
+            </span>
+            {preview ? <span className="memory-compact-preview">{preview}</span> : null}
+          </span>
+          <span className="memory-compact-time">{dateTime(memory.updatedAt)}</span>
+        </button>
+      </div>
+    );
   }
 
   return (
@@ -305,6 +362,7 @@ export function MemoryCard({
           <div className="memory-card-footer">
             <div className="todo-memory-source">
               {scopeBadge ? <span className="chip dim">{scopeBadge}</span> : null}
+              {inactiveBadge ? <span className="memory-compact-inactive">{inactiveBadge}</span> : null}
               {memory.sourceSessionId ? (
                 <span className="memory-origin-badge agent">
                   {sourceAgent ? t("Agent 记录 · {0}", sourceAgent.name) : t("Agent 记录")}
@@ -328,6 +386,15 @@ export function MemoryCard({
             </div>
 
             <div className="memory-card-actions">
+              {collapsible && onToggleExpand ? (
+                <button
+                  type="button"
+                  className="memory-action-button"
+                  onClick={onToggleExpand}
+                >
+                  {t("收起")}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="memory-action-button"

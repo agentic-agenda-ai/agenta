@@ -297,13 +297,15 @@ function ConversationList({
               ) : null}
               {session.todoId ? <span className="chip dim">Todo</span> : null}
               {workspace ? <span>{workspace}</span> : null}
-              {draftSessionIds?.has(session.id) ? (
-                <span className="todo-draft-badge" title={t("有未发送的草稿")}>
-                  <Pencil size={10.5} strokeWidth={1.9} aria-hidden="true" />
-                  <span>{t("草稿")}</span>
-                </span>
-              ) : null}
-              <span>{relativeTime(session.updatedAt)}</span>
+              <span className="todo-meta-end">
+                {draftSessionIds?.has(session.id) ? (
+                  <span className="todo-draft-badge" title={t("有未发送的草稿")}>
+                    <Pencil size={10.5} strokeWidth={1.9} aria-hidden="true" />
+                    <span>{t("草稿")}</span>
+                  </span>
+                ) : null}
+                <span>{relativeTime(session.updatedAt)}</span>
+              </span>
             </span>
             {session.pendingApproval && session.status !== "archived" ? (
               <span className="need-line">{t("● 待批准：")}{session.pendingApproval.title}</span>
@@ -1575,7 +1577,7 @@ export function MainWindow() {
           settingsTab === "runtimes" ? <RuntimesView />
             : settingsTab === "agents" ? <AgentsView initialWorkerAgentId={workerAgentId} onOpenSession={openStandaloneSessions} />
             : settingsTab === "groups" ? <GroupsView />
-            : settingsTab === "memories" ? <MemoriesView />
+            : settingsTab === "memories" ? <MemoriesView onOpenTodo={openCreatedTodo} />
             : settingsTab === "workspaces" ? <WorkspacesView initialWorkspaceId={settingsWorkspaceId} />
             : settingsTab === "routines" ? <RoutinesView onOpenTodo={openCreatedTodo} />
             : settingsTab === "backgroundLimits" ? <BackgroundLimitsSettings />
@@ -1848,6 +1850,7 @@ export function MainWindow() {
                 onForkedConversation={openForkedConversation}
                 onOpenTodo={openLinkedTodo}
                 onOpenSharedCopy={openSpace}
+                onManageMemories={() => openSettings("memories")}
               />
             ) : detailKey ? (
               <StandaloneChat
