@@ -1478,15 +1478,21 @@ async function run() {
         el.textContent.includes("Direct agent fixture"),
       );
       const badge = row?.querySelector(".todo-meta .todo-meta-end .todo-draft-badge");
+      const time = row?.querySelector(".todo-meta .todo-meta-end .todo-item-time");
       const workspaceRow = [...document.querySelectorAll(".side-nav .side-item")]
         .find((el) => el.getAttribute("aria-label")?.startsWith("临时工作区"));
       const listRect = listPane?.getBoundingClientRect();
       const rowRect = row?.getBoundingClientRect();
+      const badgeRect = badge?.getBoundingClientRect();
+      const timeRect = time?.getBoundingClientRect();
       return {
         listWidth: listRect?.width ?? 0,
         rowWidth: rowRect?.width ?? 0,
         rowHeight: rowRect?.height ?? 0,
         badgeBg: badge ? getComputedStyle(badge).backgroundColor : null,
+        badgeIconOnly: badge?.textContent.trim() === "",
+        badgeTitle: badge?.getAttribute("title") ?? null,
+        badgeBeforeTime: Boolean(badgeRect && timeRect) && badgeRect.right <= timeRect.left,
         hasWorkspaceRow: Boolean(workspaceRow),
         workspaceDescription: workspaceRow?.getAttribute("aria-description") ?? "",
         hasWorkspaceDraftOrPrioritySignal: Boolean(
@@ -1496,6 +1502,9 @@ async function run() {
     });
     const draftLayoutBefore = await measureDraftLayout();
     assert.equal(draftLayoutBefore.badgeBg, "rgba(0, 0, 0, 0)", "Draft badge uses transparent flat style matching priority");
+    assert.equal(draftLayoutBefore.badgeIconOnly, true, "Draft badge renders as a pure icon");
+    assert.equal(draftLayoutBefore.badgeTitle, "有未发送的草稿", "Draft badge keeps its accessible title");
+    assert.equal(draftLayoutBefore.badgeBeforeTime, true, "Draft badge sits left of the relative time in .todo-meta-end");
     if (draftLayoutBefore.hasWorkspaceRow) {
       assert.equal(draftLayoutBefore.hasWorkspaceDraftOrPrioritySignal, true);
       assert.match(draftLayoutBefore.workspaceDescription, /2 项有草稿/, "Sidebar workspace row tracks the added draft");

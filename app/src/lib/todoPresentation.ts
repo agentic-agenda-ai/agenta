@@ -69,6 +69,15 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
   const groupById = new Map(groups.map((group) => [group.id, group]));
   const sessionById = new Map(sessions.map((session) => [session.id, session]));
   const requestById = new Map(pendingActions.map((action) => [action.id, action]));
+  // A row's recency should include work done in any live session, not only
+  // the Todo record update.
+  const latestSessionActivityByTodo = new Map<string, string>();
+  for (const session of sessions) {
+    if (!session.todoId || session.status === "archived") continue;
+    const at = session.lastTurnAt ?? session.updatedAt;
+    const previous = latestSessionActivityByTodo.get(session.todoId);
+    if (!previous || Date.parse(at) > Date.parse(previous)) latestSessionActivityByTodo.set(session.todoId, at);
+  }
   return (todo: Todo, step?: TodoNextStep) => {
     const group = todo.groupId ? groupById.get(todo.groupId) : undefined;
     const request = step && "actionId" in step && step.actionId ? requestById.get(step.actionId) : undefined;
@@ -79,11 +88,15 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
     const team = step?.kind === "review" ? reviewTeamCounts(todo, sessions) : undefined;
     const agent = agentById.get(reviewer?.agentId ?? session?.agentId ?? "")
       ?? agentById.get(todo.assigneeAgentId ?? "") ?? agentById.get(group?.leadAgentId ?? "");
+    const latestSessionActivityAt = latestSessionActivityByTodo.get(todo.id);
+    const activityAt = latestSessionActivityAt && Date.parse(latestSessionActivityAt) > Date.parse(todo.updatedAt)
+      ? latestSessionActivityAt : todo.updatedAt;
     return {
       group,
       name: reviewer?.agentName || agent?.name,
       color: agent?.color,
       requestedAt: request?.createdAt ?? session?.pendingApproval?.createdAt,
+      activityAt,
       teamProgress: team && team.accepted < team.total
         ? t("{0}/{1} 项分工已采纳", String(team.accepted), String(team.total)) : undefined,
       info: step ? todoStepInfo(step, todo.id, pendingActions) : undefined,

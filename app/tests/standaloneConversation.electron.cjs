@@ -127,6 +127,10 @@ function installFixture() {
           search.pending.push({ query: params.query, reply });
           return;
         case "session.artifacts": return reply([artifact]);
+        case "session.artifactLocation":
+          return reply(params.source === "antigravity"
+            ? "/fixture/antigravity/" + params.path
+            : "/fixture/worktree/" + params.path);
         case "session.resolveFile":
           if (params.path === "/tmp/fixture-report.md" || params.path === "missing.md") {
             fixture.fileReplies.push((message) => message
@@ -391,11 +395,14 @@ async function run() {
     await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
     await absent(`${pane} .conversation-overview-trigger`);
     await absent(`${pane} .conversation-navigator-tabs`);
+    await click(`${pane} button[aria-label="会话操作菜单"]`);
+    await click('[role="menuitem"]', "置顶");
+    await shows(`${pane} .standalone-pinned-icon`, "");
     const singleHeader = await page((pane) => {
       const heading = document.querySelector(`${pane} .conversation-workspace-heading`);
       const headerEl = heading.querySelector("header.standalone-session-heading");
       const title = heading.querySelector("h1").getBoundingClientRect();
-      const chip = heading.querySelector(".standalone-workspace-chip").getBoundingClientRect();
+      const pin = heading.querySelector(".standalone-pinned-icon")?.getBoundingClientRect();
       const findBtn = heading.querySelector('button[aria-label="在会话中查找"]').getBoundingClientRect();
       const triggerEl = heading.querySelector(".conversation-navigator-trigger");
       const trigger = triggerEl.getBoundingClientRect();
@@ -403,8 +410,9 @@ async function run() {
       const titleMid = (title.top + title.bottom) / 2;
       const centers = [findBtn, trigger, menuBtn].map((rect) => Math.abs((rect.top + rect.bottom) / 2 - titleMid));
       return {
-        workspaceText: heading.querySelector(".standalone-workspace-chip")?.textContent.trim(),
-        workspaceGap: chip.left - title.right,
+        hasWorkspaceChip: Boolean(heading.querySelector(".standalone-workspace-chip")),
+        pinGap: pin ? pin.left - title.right : null,
+        pinCenterDelta: pin ? Math.abs((pin.top + pin.bottom) / 2 - titleMid) : null,
         triggerText: triggerEl.textContent.trim(),
         triggerBorder: getComputedStyle(triggerEl).borderTopWidth,
         heights: [findBtn.height, trigger.height, menuBtn.height],
@@ -413,15 +421,20 @@ async function run() {
         titleBackground: getComputedStyle(headerEl).backgroundColor,
       };
     }, pane);
-    assert.equal(singleHeader.workspaceText, "Fixture repository");
-    assert.ok(singleHeader.workspaceGap >= 4 && singleHeader.workspaceGap <= 24,
-      `Workspace pill should sit beside title, got gap ${singleHeader.workspaceGap}`);
+    assert.equal(singleHeader.hasWorkspaceChip, false, "Single conversation header should not repeat the workspace label");
+    assert.ok(singleHeader.pinGap !== null && singleHeader.pinGap >= 0 && singleHeader.pinGap <= 12,
+      `Pinned icon should sit beside title, got gap ${singleHeader.pinGap}`);
+    assert.ok(singleHeader.pinCenterDelta !== null && singleHeader.pinCenterDelta <= 1,
+      `Expected pinned icon centered with title, got ${singleHeader.pinCenterDelta}`);
     assert.equal(singleHeader.triggerText, "产物");
     assert.equal(singleHeader.triggerBorder, "0px");
     assert.deepEqual(singleHeader.heights, [28, 28, 28]);
     assert.ok(singleHeader.maxCenterDelta <= 1, `Expected toolbar centered with title, got ${singleHeader.maxCenterDelta}`);
     assert.equal(singleHeader.ordered, true);
     assert.equal(singleHeader.titleBackground, "rgba(0, 0, 0, 0)");
+    await click(`${pane} button[aria-label="会话操作菜单"]`);
+    await click('[role="menuitem"]', "取消置顶");
+    await absent(`${pane} .standalone-pinned-icon`);
     await click(`${pane} button[aria-label="会话操作菜单"]`);
     await shows('[role="menuitem"]', "重命名");
     await shows('[role="menuitem"]', "置顶");
@@ -552,9 +565,24 @@ async function run() {
     const draft = "Keep the independent draft through both views";
     await fill(field, draft);
     await page((pane) => { window.fixture.pane = document.querySelector(pane); }, pane);
+    const pathCopyCount = () => page(() => window.fixture.clipboardWrites
+      .filter((value) => value === "/fixture/worktree/report.md").length);
+    const copyArtifactPath = async (selector, label) => {
+      const before = await pathCopyCount();
+      await click(selector, label);
+      await until((before) => window.fixture.clipboardWrites
+        .filter((value) => value === "/fixture/worktree/report.md").length > before, before);
+      assert.deepEqual((await calls("session.artifactLocation")).at(-1), {
+        sessionId: "standalone", source: "workspace", path: "report.md",
+      });
+    };
     await click(`${pane} .transcript-message .conversation-file-link`, "Generated report");
     await shows(`${pane} .conversation-artifact-content`, "Fixture report preview");
     assert.deepEqual(await calls("openSessionArtifact"), []);
+    await copyArtifactPath(`${pane} button[aria-label="复制路径"]`);
+    await click(`${pane} .conversation-artifact-open`, "打开方式");
+    await copyArtifactPath(".conversation-artifact-open-options:popover-open button", "复制文件路径");
+    assert.equal(await page(() => Boolean(document.querySelector(".conversation-artifact-open-options:popover-open"))), false);
     await click(`${pane} .conversation-artifact-open`, "打开方式");
     await click(".conversation-artifact-open-options:popover-open button", "选择其他应用…");
     assert.deepEqual(await calls("openSessionArtifact"), [{ sessionId: "standalone", source: "workspace", path: "report.md", action: "choose" }]);
@@ -569,6 +597,9 @@ async function run() {
     await click(`${overview} button`, "Fixture report");
     await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
     await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
+    await click(`${pane} .conversation-navigator-trigger`);
+    await copyArtifactPath(`${overview} .conversation-nav-artifact-row button[data-action="copy-path"][aria-label="复制路径"]`);
+    await click(`${pane} .conversation-navigator-trigger`);
     const tabbedHeader = await page((pane) => {
       const heading = document.querySelector(`${pane} .conversation-workspace-heading`);
       const strip = document.querySelector(`${pane} .conversation-navigator-tabs`);
@@ -584,6 +615,8 @@ async function run() {
     await click(`${pane} .conversation-navigator-trigger`);
     await click(`${overview} button`, "查看全部产物");
     await shows(`${pane} .conversation-artifact-index`, "Fixture report");
+    await copyArtifactPath(`${pane} .conversation-artifact-index button[aria-label="复制路径"]`);
+    assert.equal((await calls("session.artifactLocation")).length, 4);
     await click(`${pane} .conversation-artifact-index li button`, "Fixture report");
     await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
     await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");

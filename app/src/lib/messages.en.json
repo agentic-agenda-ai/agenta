@@ -257,6 +257,8 @@
   "打开原文件": "Open file",
   "选择打开文件的应用": "Choose an application to open the file",
   "打开方式": "Open with",
+  "复制文件路径": "Copy file path",
+  "已复制路径": "Path copied",
   "使用默认应用打开": "Open in default app",
   "选择其他应用…": "Choose another app…",
   "在 Finder 中显示": "Show in Finder",

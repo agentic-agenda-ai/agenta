@@ -369,9 +369,8 @@ function ConversationList({
             {session.todoId ? <span className="todo-item-team">{workspace ? "· Todo" : "Todo"}</span> : null}
             <span className="todo-meta-end">
               {draftSessionIds?.has(session.id) ? (
-                <span className="todo-draft-badge" title={t("有未发送的草稿")}>
-                  <Pencil size={11} strokeWidth={1.9} aria-hidden="true" />
-                  <span>{t("草稿")}</span>
+                <span className="todo-draft-badge" title={t("有未发送的草稿")} aria-label={t("有未发送的草稿")}>
+                  <Pencil size={12} strokeWidth={1.9} aria-hidden="true" />
                 </span>
               ) : null}
               <time className="todo-item-due" dateTime={displayTime} title={dateTime(displayTime)}>

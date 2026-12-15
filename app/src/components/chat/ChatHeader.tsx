@@ -1,4 +1,4 @@
-import { FolderIcon, MoreHorizontalIcon, PinIcon, SearchIcon } from "lucide-react";
+import { MoreHorizontalIcon, PinIcon, SearchIcon } from "lucide-react";
 import {
   useEffect,
   useRef,
@@ -112,7 +112,6 @@ export function ChatHeaderMenu({
 
 interface ChatHeaderProps {
   title: string;
-  workspaceLabel?: string;
   pinned?: boolean;
   renameRequest?: number;
   canRename?: boolean;
@@ -128,7 +127,6 @@ interface ChatHeaderProps {
 
 export function ChatHeader({
   title,
-  workspaceLabel,
   pinned = false,
   renameRequest = 0,
   canRename = false,
@@ -233,15 +231,6 @@ export function ChatHeader({
             </h1>
             {pinned ? (
               <PinIcon className="standalone-pinned-icon size-3 shrink-0" aria-label={t("已置顶")} />
-            ) : null}
-            {workspaceLabel ? (
-              <span
-                className="standalone-workspace-chip hidden sm:inline-flex shrink-0 items-center gap-1"
-                title={workspaceLabel}
-              >
-                <FolderIcon className="size-3 shrink-0" aria-hidden="true" />
-                <span className="truncate">{workspaceLabel}</span>
-              </span>
             ) : null}
           </>
         )}

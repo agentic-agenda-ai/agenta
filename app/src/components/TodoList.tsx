@@ -140,7 +140,7 @@ export function TodoRow({
   layout?: "list" | "board" | "quadrant";
 }) {
   const title = summarizeTodoTitle(todo.title);
-  const { info, name, group, requestedAt, teamProgress } = context(todo, step);
+  const { info, name, group, requestedAt, activityAt, teamProgress } = context(todo, step);
   const time = entry ? new Date(entry.at).toISOString() : undefined;
   const upcomingLabel = entry?.bucket === "planned" ? "计划开始"
     : entry?.bucket === "followup" ? "下次跟进" : "截止";
@@ -189,23 +189,27 @@ export function TodoRow({
   ) : null;
   const headingStatus = resultStatusNode ?? statusNode;
   const draftBadge = hasDraft ? (
-    <span className="todo-draft-badge" title={t("有未发送的草稿")}>
-      <Pencil size={11} strokeWidth={1.9} aria-hidden="true" />
-      <span>{t("草稿")}</span>
+    <span className="todo-draft-badge" title={t("有未发送的草稿")} aria-label={t("有未发送的草稿")}>
+      <Pencil size={12} strokeWidth={1.9} aria-hidden="true" />
     </span>
   ) : null;
   const priorityBadge = priority ? (
-    <span className="todo-item-priority" data-priority={todo.priority}>
-      <Flag size={11} aria-hidden="true" />{t(priorityLabel[todo.priority])}
+    <span className="todo-item-priority" data-priority={todo.priority}
+      title={`${t("优先级")}：${t(priorityLabel[todo.priority])}`}
+      aria-label={`${t("优先级")}：${t(priorityLabel[todo.priority])}`}>
+      <Flag size={12} strokeWidth={2} aria-hidden="true" />
     </span>
   ) : null;
 
   const rightTimeNode = needsMe && requestedAt ? (
-    <time className="todo-item-due" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
-  ) : !upcoming && (!time || entry?.bucket === "overdue") && todo.dueAt && due ? (
+    <time className="todo-item-time" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
+  ) : activityAt ? (
+    <time className="todo-item-time" dateTime={activityAt} title={dateTime(activityAt)}>{relativeTime(activityAt)}</time>
+  ) : null;
+  const dueNode = !needsMe && !upcoming && (!time || entry?.bucket === "overdue") && todo.dueAt && due ? (
     <time dateTime={todo.dueAt} className="todo-item-due" data-overdue={!!overdue} title={due}>
       <Clock3 size={11} aria-hidden="true" />
-      {overdue && entry?.bucket !== "overdue" ? t("已逾期") + " " : ""}{dueLabel(todo.dueAt)}
+      {overdue && entry?.bucket !== "overdue" ? t("已逾期") + " " : `${t("截止")} `}{dueLabel(todo.dueAt)}
     </time>
   ) : null;
 
@@ -255,6 +259,7 @@ export function TodoRow({
                 {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
               </time>
             : null}
+          {dueNode}
           {draftBadge || priorityBadge || rightTimeNode ? (
             <span className="todo-meta-end">
               {draftBadge}

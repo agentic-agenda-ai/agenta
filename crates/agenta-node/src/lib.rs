@@ -516,6 +516,12 @@ pub async fn prepare_codex_home(
         }
     }
 
+    // Codex 0.177 only loads its reserved bundled marketplace when the source
+    // lives inside CODEX_HOME. Mirror the plugin cache and bundled marketplace
+    // trees so built-in plugins (browser, chrome, cua_repl, ...) stay
+    // discoverable, while SQLite caches and account state stay session-local.
+    link_codex_plugin_caches(source_home, target_home).await?;
+
     if !target_home.join("config.toml").exists() {
         tokio::fs::write(
             target_home.join("config.toml"),
@@ -528,6 +534,88 @@ pub async fn prepare_codex_home(
 
 fn valid_skill_directory(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\'])
+}
+
+async fn link_codex_plugin_caches(source_home: &Path, target_home: &Path) -> Result<()> {
+    let source_cache = source_home.join("plugins").join("cache");
+    if source_cache.is_dir() {
+        let target_cache = target_home.join("plugins").join("cache");
+        ensure_real_directory(&target_cache).await?;
+        for marketplace in visible_directories(&source_cache).await? {
+            let Some(name) = marketplace.file_name() else {
+                continue;
+            };
+            let target_marketplace = target_cache.join(name);
+            // A restored session may already hold plugins that Codex synced
+            // into a real directory; keep those instead of replacing them.
+            ensure_real_directory(&target_marketplace).await?;
+            for plugin in visible_directories(&marketplace).await? {
+                let Some(plugin_name) = plugin.file_name() else {
+                    continue;
+                };
+                link_missing_directory(&plugin, &target_marketplace.join(plugin_name)).await?;
+            }
+        }
+    }
+
+    let source_marketplaces = source_home.join(".tmp").join("bundled-marketplaces");
+    if source_marketplaces.is_dir() {
+        let target_marketplaces = target_home.join(".tmp").join("bundled-marketplaces");
+        ensure_real_directory(&target_marketplaces).await?;
+        for marketplace in visible_directories(&source_marketplaces).await? {
+            let Some(name) = marketplace.file_name() else {
+                continue;
+            };
+            link_missing_directory(&marketplace, &target_marketplaces.join(name)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Replace stale links or files with a real directory. Existing real
+/// directories are left untouched so restored sessions keep their contents.
+async fn ensure_real_directory(path: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => {
+            remove_path(path).await?;
+            tokio::fs::create_dir_all(path).await?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tokio::fs::create_dir_all(path).await?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn visible_directories(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut directories = Vec::new();
+    let mut entries = tokio::fs::read_dir(path).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            directories.push(path);
+        }
+    }
+    directories.sort();
+    Ok(directories)
+}
+
+async fn link_missing_directory(source: &Path, target: &Path) -> Result<()> {
+    if tokio::fs::symlink_metadata(target).await.is_ok() {
+        if target.exists() {
+            return Ok(());
+        }
+        // A dangling link from an earlier session home makes symlink creation
+        // fail with EEXIST; drop it before relinking.
+        remove_path(target).await?;
+    }
+    link_or_copy_dir(&source.canonicalize()?, target).await
 }
 
 async fn remove_path(path: &Path) -> Result<()> {
@@ -1008,6 +1096,197 @@ mod tests {
             "qwen3-235b-h20-tpot-15"
         );
         assert_eq!(slugify("中文标题"), "todo");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_home_links_plugin_caches_and_bundled_marketplaces() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("agenta-codex-plugins-{}", uuid::Uuid::new_v4()));
+        let native = root.join("codex");
+        let target = root.join("session");
+        let rollouts = root.join("rollouts");
+
+        for dir in [
+            native.join("plugins/cache/openai-bundled/browser"),
+            native.join("plugins/cache/openai-primary-runtime/pdf"),
+            native.join(".tmp/bundled-marketplaces/openai-bundled/plugins/browser"),
+        ] {
+            tokio::fs::create_dir_all(&dir).await?;
+        }
+        tokio::fs::create_dir_all(rollouts.join("sessions")).await?;
+        tokio::fs::write(
+            native.join("plugins/cache/openai-bundled/browser/plugin.json"),
+            "{}",
+        )
+        .await?;
+        tokio::fs::write(
+            native.join("plugins/cache/openai-primary-runtime/pdf/plugin.json"),
+            "{}",
+        )
+        .await?;
+        tokio::fs::write(
+            native.join(".tmp/bundled-marketplaces/openai-bundled/.materialization-key"),
+            "{}",
+        )
+        .await?;
+        tokio::fs::write(native.join("auth.json"), "fixture").await?;
+        tokio::fs::write(
+            native.join("config.toml"),
+            "[marketplaces.openai-bundled]\n",
+        )
+        .await?;
+        tokio::fs::write(native.join("opencodex-catalog.json"), "{}").await?;
+        tokio::fs::write(native.join(".codex-global-state.sqlite"), "private").await?;
+        tokio::fs::write(native.join("auth.json.lock"), "").await?;
+
+        prepare_codex_home(&native, &target, &rollouts, &[], Some(&[])).await?;
+
+        assert!(target.join("auth.json").is_symlink());
+        assert!(target.join("config.toml").is_symlink());
+        assert_eq!(
+            target.join("config.toml").canonicalize()?,
+            native.join("config.toml").canonicalize()?
+        );
+        assert!(target.join("plugins/cache").is_dir());
+        assert!(!target.join("plugins/cache").is_symlink());
+        assert!(target.join("plugins/cache/openai-bundled").is_dir());
+        assert!(!target.join("plugins/cache/openai-bundled").is_symlink());
+        assert!(target
+            .join("plugins/cache/openai-bundled/browser")
+            .is_symlink());
+        assert_eq!(
+            target
+                .join("plugins/cache/openai-bundled/browser")
+                .canonicalize()?,
+            native
+                .join("plugins/cache/openai-bundled/browser")
+                .canonicalize()?
+        );
+        assert!(target
+            .join("plugins/cache/openai-primary-runtime/pdf/plugin.json")
+            .is_file());
+        assert!(target
+            .join(".tmp/bundled-marketplaces/openai-bundled")
+            .is_symlink());
+        assert!(target
+            .join(".tmp/bundled-marketplaces/openai-bundled/.materialization-key")
+            .is_file());
+        assert!(!target.join(".codex-global-state.sqlite").exists());
+        assert!(!target.join("auth.json.lock").exists());
+        assert!(target.join("sessions").is_dir());
+
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_home_restore_preserves_real_cache_dirs_and_repairs_links() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("agenta-codex-restore-{}", uuid::Uuid::new_v4()));
+        let native = root.join("codex");
+        let target = root.join("session");
+        let rollouts = root.join("rollouts");
+
+        for dir in [
+            native.join("plugins/cache/openai-curated-remote/gmail"),
+            native.join("plugins/cache/openai-bundled/browser"),
+            native.join("plugins/cache/openai-bundled/chrome"),
+            native.join(".tmp/bundled-marketplaces/openai-bundled"),
+        ] {
+            tokio::fs::create_dir_all(&dir).await?;
+        }
+        tokio::fs::write(
+            native.join("plugins/cache/openai-curated-remote/gmail/plugin.json"),
+            "{}",
+        )
+        .await?;
+        tokio::fs::write(
+            native.join("plugins/cache/openai-bundled/browser/plugin.json"),
+            "{}",
+        )
+        .await?;
+        tokio::fs::write(
+            native.join("plugins/cache/openai-bundled/chrome/plugin.json"),
+            "{}",
+        )
+        .await?;
+        tokio::fs::create_dir_all(rollouts.join("sessions")).await?;
+
+        // Codex already synced Gmail into this session home; keep it intact.
+        let restored_gmail = target.join("plugins/cache/openai-curated-remote/gmail");
+        tokio::fs::create_dir_all(&restored_gmail).await?;
+        tokio::fs::write(restored_gmail.join("local-note.txt"), "kept").await?;
+        // A previous run left dangling links behind; they must be repaired.
+        tokio::fs::create_dir_all(target.join("plugins/cache/openai-bundled")).await?;
+        std::os::unix::fs::symlink(
+            root.join("missing-chrome"),
+            target.join("plugins/cache/openai-bundled/chrome"),
+        )?;
+        tokio::fs::create_dir_all(target.join(".tmp/bundled-marketplaces")).await?;
+        std::os::unix::fs::symlink(
+            root.join("missing-marketplace"),
+            target.join(".tmp/bundled-marketplaces/openai-bundled"),
+        )?;
+
+        prepare_codex_home(&native, &target, &rollouts, &[], Some(&[])).await?;
+
+        assert!(!restored_gmail.is_symlink());
+        assert_eq!(
+            tokio::fs::read_to_string(restored_gmail.join("local-note.txt")).await?,
+            "kept"
+        );
+        assert!(target
+            .join("plugins/cache/openai-bundled/browser")
+            .is_symlink());
+        assert!(target
+            .join("plugins/cache/openai-bundled/chrome")
+            .is_symlink());
+        assert_eq!(
+            target
+                .join("plugins/cache/openai-bundled/chrome")
+                .canonicalize()?,
+            native
+                .join("plugins/cache/openai-bundled/chrome")
+                .canonicalize()?
+        );
+        assert!(target
+            .join(".tmp/bundled-marketplaces/openai-bundled")
+            .is_symlink());
+        assert_eq!(
+            target
+                .join(".tmp/bundled-marketplaces/openai-bundled")
+                .canonicalize()?,
+            native
+                .join(".tmp/bundled-marketplaces/openai-bundled")
+                .canonicalize()?
+        );
+
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_home_without_plugin_sources_still_prepares() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("agenta-codex-noplugins-{}", uuid::Uuid::new_v4()));
+        let native = root.join("codex");
+        let target = root.join("session");
+        let rollouts = root.join("rollouts");
+
+        tokio::fs::create_dir_all(&native).await?;
+        tokio::fs::create_dir_all(rollouts.join("sessions")).await?;
+        tokio::fs::write(native.join("auth.json"), "fixture").await?;
+
+        prepare_codex_home(&native, &target, &rollouts, &[], Some(&[])).await?;
+
+        assert!(!target.join("plugins").exists());
+        assert!(!target.join(".tmp").exists());
+        assert!(target.join("sessions").is_dir());
+
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[test]

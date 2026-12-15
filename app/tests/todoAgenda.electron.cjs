@@ -1225,26 +1225,42 @@ async function run() {
     const priorityMetric = () => page(() => {
       const alphaRow = document.querySelector('.list-pane button[data-todo-id="alpha"]');
       const rowRect = alphaRow.getBoundingClientRect();
-      const priority = alphaRow.querySelector(".todo-meta .todo-item-priority");
-      const rect = priority.getBoundingClientRect();
+      const metaEnd = alphaRow.querySelector(".todo-meta .todo-meta-end");
+      const priority = metaEnd?.querySelector(".todo-item-priority");
+      const time = metaEnd?.querySelector(".todo-item-time");
+      const rect = priority?.getBoundingClientRect();
+      const timeRect = time?.getBoundingClientRect();
       return {
         inHeading: Boolean(alphaRow.querySelector(".todo-item-heading .todo-item-priority")),
+        inMetaEnd: Boolean(priority),
         hasRunningOnHeading: Boolean(alphaRow.querySelector(".todo-item-heading .todo-running-line")),
-        left: Math.round((rect.left - rowRect.left) * 10) / 10,
-        top: Math.round((rect.top - rowRect.top) * 10) / 10,
-        rightGap: Math.round((rowRect.right - rect.right) * 10) / 10,
+        iconOnly: priority?.textContent.trim() === "",
+        title: priority?.getAttribute("title") ?? null,
+        beforeTime: Boolean(rect && timeRect) && rect.right <= timeRect.left,
+        left: rect ? Math.round((rect.left - rowRect.left) * 10) / 10 : null,
+        top: rect ? Math.round((rect.top - rowRect.top) * 10) / 10 : null,
+        timeRightGap: timeRect ? Math.round((rowRect.right - timeRect.right) * 10) / 10 : null,
       };
     });
     const idlePriority = await priorityMetric();
     assert.equal(idlePriority.inHeading, false, "Urgent priority renders inside .todo-meta when idle");
+    assert.equal(idlePriority.inMetaEnd, true, "Urgent priority renders inside .todo-meta-end");
+    assert.equal(idlePriority.iconOnly, true, "Urgent priority renders as a pure icon");
+    assert.match(idlePriority.title ?? "", /紧急/, "Urgent priority exposes its label through the title");
+    assert.equal(idlePriority.beforeTime, true, "Urgent priority sits left of the relative time");
     assert.equal(idlePriority.hasRunningOnHeading, false);
-    assert.ok(idlePriority.rightGap <= 18, `Priority badge aligns to right edge when idle (gap=${idlePriority.rightGap})`);
+    assert.ok(Number.isFinite(idlePriority.timeRightGap) && idlePriority.timeRightGap <= 18,
+      `Relative time aligns to the right edge when idle (gap=${idlePriority.timeRightGap})`);
     await page(() => {
       window.agendaFixture.addSession("alpha-run", "alpha", "Alpha run", "running");
     });
     await settled();
     const runningPriority = await priorityMetric();
     assert.equal(runningPriority.inHeading, false);
+    assert.equal(runningPriority.inMetaEnd, true);
+    assert.equal(runningPriority.iconOnly, true);
+    assert.match(runningPriority.title ?? "", /紧急/);
+    assert.equal(runningPriority.beforeTime, true, "Urgent priority still sits left of the relative time while running");
     assert.equal(runningPriority.hasRunningOnHeading, true, "Running indicator renders on Line 1 right");
     assert.deepEqual(await page(() => {
       const indicator = document.querySelector('.list-pane button[data-todo-id="alpha"] .todo-item-heading .todo-running-line');
@@ -1254,11 +1270,12 @@ async function run() {
         title: indicator?.getAttribute("title") ?? null,
       };
     }), { hasSpinner: true, text: "Agent 执行中", title: "Agent 执行中" });
-    assert.ok(runningPriority.rightGap <= 18, `Priority badge stays aligned to right edge when running (gap=${runningPriority.rightGap})`);
+    assert.ok(Number.isFinite(runningPriority.timeRightGap) && runningPriority.timeRightGap <= 18,
+      `Relative time stays aligned to the right edge when running (gap=${runningPriority.timeRightGap})`);
     assert.ok(
-      Math.abs(runningPriority.left - idlePriority.left) <= 0.5 &&
+      Number.isFinite(runningPriority.top) && Number.isFinite(idlePriority.top) &&
         Math.abs(runningPriority.top - idlePriority.top) <= 0.5,
-      `Priority badge keeps identical coordinates when transitioning idle -> running (idle=${JSON.stringify(idlePriority)}, running=${JSON.stringify(runningPriority)})`,
+      `Priority icon keeps its vertical position when transitioning idle -> running (idle=${JSON.stringify(idlePriority)}, running=${JSON.stringify(runningPriority)})`,
     );
 
     await page(() => {

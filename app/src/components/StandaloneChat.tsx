@@ -343,7 +343,6 @@ export default function StandaloneChat({
     <ChatHeader
       standaloneHeading
       title={title}
-      workspaceLabel={currentWorkspace?.name ?? t("临时工作区")}
       pinned={Boolean(session.sidebar?.pinned)}
       renameRequest={renameRequest}
       canRename={Boolean(!archived && onRenameSession)}

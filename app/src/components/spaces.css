@@ -69,6 +69,26 @@
 .spaces-view .space-list .todo-row {
   width: calc(100% - 16px);
 }
+.spaces-view .space-list .todo-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.spaces-view .space-list .todo-meta > span:not(.chip) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.spaces-view .space-list .space-todo-time {
+  margin-inline-start: auto;
+  flex: none;
+  font-size: 0.76rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .space-detail, .space-management { flex: 1; min-width: 0; overflow: auto; padding: 0 22px 18px; }
 .space-detail > form, .space-detail > p { padding-top: 15px; }
 .space-detail {

@@ -34,6 +34,7 @@ import {
   Trash2Icon,
 } from "lucide-react";
 import { detectCodeLanguage } from "../lib/codeLanguage";
+import { copyTextWithFeedback } from "../lib/clipboard";
 import { interfaceLanguage, usePreferences } from "../lib/preferences";
 import { matchesShortcut, shortcutAria, shortcutLabel } from "../lib/shortcuts";
 import { workspaceArtifactReferences } from "../lib/conversation-artifacts";
@@ -146,6 +147,33 @@ function useConversationArtifacts(session: Session | undefined, open: boolean) {
     status: t(status),
     retry: current?.failed && connection === "online" ? () => setRetry((value) => value + 1) : undefined,
   };
+}
+
+function useCopyArtifactPath() {
+  const { connection, rpc, toast } = useApp();
+  return useCallback(
+    async (artifact: ConversationArtifact, sessionId: string) => {
+      if (connection === "online") {
+        try {
+          const resolved = await rpc<string>(
+            "session.artifactLocation",
+            { sessionId, source: artifact.source, path: artifact.path },
+            { quiet: true },
+          );
+          if (resolved) {
+            await copyTextWithFeedback(resolved, toast, "已复制路径");
+            return true;
+          }
+        } catch {
+          toast(t("文件不可用"), "error");
+          return false;
+        }
+      }
+      await copyTextWithFeedback(artifact.path, toast, "已复制路径");
+      return true;
+    },
+    [connection, rpc, toast],
+  );
 }
 
 type ConversationWorkspace = {
@@ -587,6 +615,7 @@ function TabbedConversationWorkspace({
   const singleSessionMode = !sessionManagement && sessions.length <= 1 && !onNewDraft;
   const showTabStrip = !singleSessionMode || Boolean(tabStripRight) || tabs.tabs.length > 1;
   const { shortcuts } = usePreferences();
+  const copyArtifactPath = useCopyArtifactPath();
   const rootRef = useRef<HTMLDivElement>(null);
   const overview = useRef<HTMLDivElement>(null);
   const strip = useRef<HTMLDivElement>(null);
@@ -1060,17 +1089,29 @@ function TabbedConversationWorkspace({
               {artifacts.length ? <span>{artifacts.length}</span> : null}
             </h3>
             {artifacts.slice(0, 4).map((artifact) => (
-              <button
-                type="button"
-                key={artifactKey(artifact)}
-                title={artifact.path}
-                onClick={() =>
-                  selectFromOverview({ kind: "artifact", sessionId: owner.id, artifact })
-                }
-              >
-                <span className="side-icon" data-icon="tasks" aria-hidden="true" />
-                <span>{artifact.title}</span>
-              </button>
+              <div key={artifactKey(artifact)} className="conversation-nav-artifact-row">
+                <button
+                  type="button"
+                  className="conversation-nav-artifact-main"
+                  title={artifact.path}
+                  onClick={() =>
+                    selectFromOverview({ kind: "artifact", sessionId: owner.id, artifact })
+                  }
+                >
+                  <span className="side-icon" data-icon="tasks" aria-hidden="true" />
+                  <span>{artifact.title}</span>
+                </button>
+                <button
+                  type="button"
+                  className="conversation-nav-action-btn"
+                  data-action="copy-path"
+                  aria-label={t("复制路径")}
+                  title={t("复制路径")}
+                  onClick={() => void copyArtifactPath(artifact, owner.id)}
+                >
+                  <CopyIcon className="size-3.5" aria-hidden="true" />
+                </button>
+              </div>
             ))}
             <button
               type="button"
@@ -1452,6 +1493,7 @@ function ConversationArtifactIndex({
   onOpenFile?: (path: string) => void;
 }) {
   const [filesOpen, setFilesOpen] = useState(false);
+  const copyArtifactPath = useCopyArtifactPath();
   const canBrowse = session.worktreePath && !window.agenta?.remoteId && window.agenta?.listSessionFiles;
   return (
     <section
@@ -1473,6 +1515,15 @@ function ConversationArtifactIndex({
                   <strong>{artifact.title}</strong>
                   <small>{artifact.path}</small>
                 </span>
+              </button>
+              <button
+                type="button"
+                className="conversation-artifact-index-copy"
+                aria-label={t("复制路径")}
+                title={t("复制路径")}
+                onClick={() => void copyArtifactPath(artifact, session.id)}
+              >
+                <CopyIcon className="size-3.5" aria-hidden="true" />
               </button>
             </li>
           ))}
@@ -1509,18 +1560,24 @@ export function ArtifactPreview({
   active: boolean;
 }) {
   const { rpc, connection } = useApp();
+  const copyArtifactPath = useCopyArtifactPath();
   const [preview, setPreview] = useState<ConversationArtifactPreview>();
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [pathCopied, setPathCopied] = useState(false);
   const copyTimer = useRef<number | undefined>(undefined);
+  const pathCopyTimer = useRef<number | undefined>(undefined);
   const { format, path, source, line, column } = artifact;
   const location = line ? [path, line, column].filter((part) => part != null).join(":") : path;
   const codeLanguage = format === "image" ? undefined : detectCodeLanguage(path);
   const lineCount =
     format !== "image" && preview?.content ? preview.content.split("\n").length : undefined;
 
-  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+  useEffect(() => () => {
+    window.clearTimeout(copyTimer.current);
+    window.clearTimeout(pathCopyTimer.current);
+  }, []);
 
   useEffect(() => {
     if (format === "file" || connection !== "online" || preview) return;
@@ -1551,6 +1608,13 @@ export function ArtifactPreview({
     }
   }
 
+  async function copyPath() {
+    if (!(await copyArtifactPath(artifact, sessionId))) return;
+    window.clearTimeout(pathCopyTimer.current);
+    setPathCopied(true);
+    pathCopyTimer.current = window.setTimeout(() => setPathCopied(false), 1200);
+  }
+
   return (
     <article className="conversation-artifact-preview" aria-label={artifact.title}>
       <header>
@@ -1564,6 +1628,20 @@ export function ArtifactPreview({
           ) : null}
         </div>
         <div className="conversation-artifact-actions">
+          <button
+            type="button"
+            className="ghost-button conversation-artifact-copy-path"
+            aria-label={t("复制路径")}
+            data-tooltip={t("复制路径")}
+            onClick={() => void copyPath()}
+          >
+            {pathCopied ? (
+              <CheckIcon className="size-3.5" aria-hidden="true" />
+            ) : (
+              <CopyIcon className="size-3.5" aria-hidden="true" />
+            )}
+            <span>{pathCopied ? t("已复制") : t("复制路径")}</span>
+          </button>
           {format !== "image" && preview?.content ? (
             <button
               type="button"
@@ -1714,6 +1792,7 @@ type OpenAppEntry = { id: string; name: string; path: string };
 
 const openArtifactOptions = [
   { action: "default", label: "使用默认应用打开" },
+  { action: "copy-path", label: "复制文件路径" },
   { action: "reveal", label: "在 Finder 中显示" },
   { action: "choose", label: "选择其他应用…" },
 ] as const;
@@ -1742,6 +1821,7 @@ function ArtifactOpenOptions({
   sessionId: string;
 }) {
   const { toast } = useApp();
+  const copyArtifactPath = useCopyArtifactPath();
   const id = useId();
   const popover = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -1857,6 +1937,21 @@ function ArtifactOpenOptions({
           </>
         ) : null}
         {openArtifactOptions.map(({ action, label }) => {
+          if (action === "copy-path") {
+            return (
+              <button
+                type="button"
+                key={action}
+                onClick={() => {
+                  popover.current?.hidePopover();
+                  void copyArtifactPath(artifact, sessionId);
+                }}
+              >
+                <CopyIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>{t(label)}</span>
+              </button>
+            );
+          }
           const Icon =
             action === "reveal"
               ? FolderOpenIcon

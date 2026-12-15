@@ -15,7 +15,7 @@ import type { SpaceSnapshot } from "../protocol/SpaceSnapshot";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import type { SpaceTodo } from "../protocol/SpaceTodo";
 import { copyTextWithFeedback } from "../lib/clipboard";
-import { dateTime, runtimeLabel } from "../lib/format";
+import { dateTime, relativeTime, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { useApp } from "../state";
 import { ComposeIcon, EmptyState, Modal } from "./ui";
@@ -255,6 +255,11 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
       space?.members.find((member) => member.id === item.assigneeId)?.name]
     .some((value) => value?.toLocaleLowerCase().includes(query)));
   const visibleTodos = matchingTodos.filter((item) => !stage || item.status === stage);
+  const latestRunAtByTodo = new Map<string, string>();
+  for (const run of space?.runs ?? []) {
+    const previous = latestRunAtByTodo.get(run.todoId);
+    if (!previous || Date.parse(run.updatedAt) > Date.parse(previous)) latestRunAtByTodo.set(run.todoId, run.updatedAt);
+  }
   const locked = busy || !online;
 
   function markDraft(value: boolean) {
@@ -614,23 +619,29 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
               </div>
             </div>
             {!visibleTodos.length ? <p className="space-note">{t(query || stage ? "没有符合筛选条件的 Todo" : "还没有 Todo")}</p> : null}
-            {visibleTodos.map((item) => (
-              <button type="button" key={item.id} disabled={busy} aria-current={!creating && selectedTodoId === item.id || undefined}
-                className={`todo-row${!creating && selectedTodoId === item.id ? " selected" : ""}`}
-                onClick={() => {
-                  if (item.id === selectedTodoId && !creating) return;
-                  if (!discardCurrentDraft()) return;
-                  if (staleDraft) void run(() => read(true));
-                  selectTodo(item.id);
-                  setCreating(false);
-                }}>
-                <strong className="todo-title" title={item.title}>{item.title}</strong>
-                <span className="todo-meta"><span className={`chip ${item.status === "in_review" ? "orange" : "dim"}`}>{t(space.runs.some((run) =>
-                  run.todoId === item.id && (!project || run.todoVersion === item.version) && run.awaitingStart && run.status === "running") ? "待接单" : stages[item.status])}</span>
-                  <span>{space.members.find((member) => member.id === item.assigneeId)?.name ?? t("未指派")}</span>
-                </span>
-              </button>
-            ))}
+            {visibleTodos.map((item) => {
+              const latestRunAt = latestRunAtByTodo.get(item.id);
+              const activityAt = latestRunAt && Date.parse(latestRunAt) > Date.parse(item.updatedAt)
+                ? latestRunAt : item.updatedAt;
+              return (
+                <button type="button" key={item.id} disabled={busy} aria-current={!creating && selectedTodoId === item.id || undefined}
+                  className={`todo-row${!creating && selectedTodoId === item.id ? " selected" : ""}`}
+                  onClick={() => {
+                    if (item.id === selectedTodoId && !creating) return;
+                    if (!discardCurrentDraft()) return;
+                    if (staleDraft) void run(() => read(true));
+                    selectTodo(item.id);
+                    setCreating(false);
+                  }}>
+                  <strong className="todo-title" title={item.title}>{item.title}</strong>
+                  <span className="todo-meta"><span className={`chip ${item.status === "in_review" ? "orange" : "dim"}`}>{t(space.runs.some((run) =>
+                    run.todoId === item.id && (!project || run.todoVersion === item.version) && run.awaitingStart && run.status === "running") ? "待接单" : stages[item.status])}</span>
+                    <span>{space.members.find((member) => member.id === item.assigneeId)?.name ?? t("未指派")}</span>
+                    <time className="space-todo-time" dateTime={activityAt} title={dateTime(activityAt)}>{relativeTime(activityAt)}</time>
+                  </span>
+                </button>
+              );
+            })}
           </section>
           <PaneResizer
             className="pane-resizer-space-list"

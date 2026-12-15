@@ -12,9 +12,10 @@ use anyhow::{anyhow, ensure, Context, Result};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -2378,6 +2379,332 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
     )
 }
 
+/// Codex only accepts its reserved bundled marketplace when its source
+/// resolves inside CODEX_HOME. Rewrite those local sources to the session
+/// home and leave every other marketplace untouched.
+fn bundled_marketplace_overrides(source_home: &Path, codex_home: &Path) -> Result<Vec<String>> {
+    let canonical_source =
+        fs::canonicalize(source_home).unwrap_or_else(|_| source_home.to_path_buf());
+    let canonical_codex_home =
+        fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_path_buf());
+    if canonical_source == canonical_codex_home {
+        return Ok(Vec::new());
+    }
+    let config = match fs::read_to_string(source_home.join("config.toml")) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("读取 Codex config.toml 失败"),
+    };
+
+    let mut overrides = Vec::new();
+    for table in marketplace_tables(&config) {
+        if !matches!(table.source_type.as_deref(), None | Some("local")) {
+            continue;
+        }
+        let Some(source) = table.source.as_deref() else {
+            continue;
+        };
+        let Some(relative) = bundled_marketplace_relative(source, source_home, &canonical_source)
+        else {
+            continue;
+        };
+        let target = canonical_codex_home
+            .join(".tmp")
+            .join("bundled-marketplaces")
+            .join(relative);
+        let key = marketplace_override_key(&table.name);
+        let value = serde_json::to_string(&target.to_string_lossy())?;
+        overrides.push(format!("marketplaces.{key}.source={value}"));
+    }
+    overrides.sort();
+    Ok(overrides)
+}
+
+fn bundled_marketplace_relative(
+    source: &str,
+    source_home: &Path,
+    canonical_source: &Path,
+) -> Option<PathBuf> {
+    let source = Path::new(source);
+    for home in [source_home, canonical_source] {
+        let Ok(relative) = source.strip_prefix(home.join(".tmp").join("bundled-marketplaces"))
+        else {
+            continue;
+        };
+        if !relative.as_os_str().is_empty() {
+            return Some(relative.to_path_buf());
+        }
+    }
+    None
+}
+
+fn marketplace_override_key(name: &str) -> String {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        name.to_string()
+    } else {
+        serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""))
+    }
+}
+
+struct MarketplaceTable {
+    name: String,
+    source_type: Option<String>,
+    source: Option<String>,
+}
+
+fn marketplace_tables(config: &str) -> Vec<MarketplaceTable> {
+    let mut tables = Vec::new();
+    let mut current: Option<MarketplaceTable> = None;
+    for line in config.lines() {
+        let line = strip_toml_comment(line);
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if let Some(table) = current.take() {
+                tables.push(table);
+            }
+            if let Some(name) = marketplace_table_name(line) {
+                current = Some(MarketplaceTable {
+                    name,
+                    source_type: None,
+                    source: None,
+                });
+            }
+            continue;
+        }
+        let Some(table) = current.as_mut() else {
+            continue;
+        };
+        let Some((key, value)) = toml_string_assignment(line) else {
+            continue;
+        };
+        match key.as_str() {
+            "source_type" => table.source_type = Some(value),
+            "source" => table.source = Some(value),
+            _ => {}
+        }
+    }
+    if let Some(table) = current {
+        tables.push(table);
+    }
+    tables
+}
+
+fn marketplace_table_name(header: &str) -> Option<String> {
+    let inner = header.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.starts_with('[') {
+        return None;
+    }
+    let segments = split_toml_dotted(inner);
+    if segments.len() != 2 || parse_toml_key(segments[0])? != "marketplaces" {
+        return None;
+    }
+    parse_toml_key(segments[1])
+}
+
+fn toml_string_assignment(line: &str) -> Option<(String, String)> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut separator = None;
+    for (index, ch) in line.char_indices() {
+        match quote {
+            Some('"') => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            _ => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == '=' {
+                    separator = Some(index);
+                    break;
+                }
+            }
+        }
+    }
+    let separator = separator?;
+    let key = parse_toml_key(line[..separator].trim())?;
+    let value = parse_toml_string(line[separator + 1..].trim())?;
+    Some((key, value))
+}
+
+fn split_toml_dotted(input: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in input.char_indices() {
+        match quote {
+            Some('"') => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            _ => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == '.' {
+                    segments.push(input[start..index].trim());
+                    start = index + 1;
+                }
+            }
+        }
+    }
+    segments.push(input[start..].trim());
+    segments
+}
+
+fn parse_toml_key(segment: &str) -> Option<String> {
+    let segment = segment.trim();
+    if let Some(inner) = segment.strip_prefix('"') {
+        return unescape_toml_basic(inner.strip_suffix('"')?);
+    }
+    if let Some(inner) = segment.strip_prefix('\'') {
+        let inner = inner.strip_suffix('\'')?;
+        if inner.contains('\'') {
+            return None;
+        }
+        return Some(inner.to_string());
+    }
+    if segment.is_empty()
+        || !segment
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return None;
+    }
+    Some(segment.to_string())
+}
+
+fn parse_toml_string(value: &str) -> Option<String> {
+    let mut chars = value.char_indices();
+    let (_, quote) = chars.next()?;
+    match quote {
+        '"' => {
+            let mut escaped = false;
+            for (index, ch) in chars {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    if !value[index + 1..].trim().is_empty() {
+                        return None;
+                    }
+                    return unescape_toml_basic(&value[1..index]);
+                }
+            }
+            None
+        }
+        '\'' => {
+            let rest = &value[1..];
+            let end = rest.find('\'')?;
+            if !rest[end + 1..].trim().is_empty() {
+                return None;
+            }
+            Some(rest[..end].to_string())
+        }
+        _ => None,
+    }
+}
+
+fn unescape_toml_basic(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            'b' => out.push('\u{8}'),
+            't' => out.push('\t'),
+            'n' => out.push('\n'),
+            'f' => out.push('\u{c}'),
+            'r' => out.push('\r'),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'u' => {
+                let mut code = 0u32;
+                for _ in 0..4 {
+                    code = code * 16 + chars.next()?.to_digit(16)?;
+                }
+                out.push(char::from_u32(code)?);
+            }
+            'U' => {
+                let mut code = 0u32;
+                for _ in 0..8 {
+                    code = code * 16 + chars.next()?.to_digit(16)?;
+                }
+                out.push(char::from_u32(code)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn strip_toml_comment(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in line.chars() {
+        match quote {
+            Some('"') => {
+                out.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                out.push(ch);
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            _ => {
+                if ch == '#' {
+                    break;
+                }
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                }
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
 async fn launch_client(
     ctx: &RuntimeContext,
     codex_home: &Path,
@@ -2396,6 +2723,10 @@ async fn launch_client(
         crate::detect::isolate_codex_account(&mut command);
     }
     command.arg("app-server");
+    let overrides = bundled_marketplace_overrides(&ctx.codex_source_home, codex_home)?;
+    for arg in &overrides {
+        command.args(["-c", arg]);
+    }
     if let Some(mcp) = &ctx.mcp {
         command.args(["-c", &mcp_config(mcp, ctx)]);
     }
@@ -2408,6 +2739,14 @@ async fn launch_client(
             }
         }
     }
+    tracing::info!(
+        codex_bin = %codex_bin.display(),
+        codex_home = %codex_home.display(),
+        marketplace_overrides = overrides.len(),
+        bundled_plugins_linked = codex_home.join("plugins/cache").is_dir(),
+        has_browser_access_host = std::env::var_os("BROWSER_USE_ACCESS_PIPE_PATH").is_some(),
+        "launching codex app-server"
+    );
     let mut child = command
         .env("CODEX_HOME", codex_home)
         .current_dir(&ctx.cwd)
@@ -4915,5 +5254,222 @@ mod skill_tests {
             child.kill().await.unwrap();
         }
         fs::remove_dir_all(temp).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bundled_marketplace_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("agenta-marketplace-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(root.join("source")).unwrap();
+            fs::create_dir_all(root.join("session")).unwrap();
+            Self { root }
+        }
+
+        fn source(&self) -> PathBuf {
+            self.root.join("source")
+        }
+
+        fn session(&self) -> PathBuf {
+            self.root.join("session")
+        }
+
+        fn bundled(&self, name: &str) -> PathBuf {
+            let path = self.source().join(".tmp/bundled-marketplaces").join(name);
+            fs::create_dir_all(&path).unwrap();
+            path
+        }
+
+        fn write_config(&self, config: &str) {
+            fs::write(self.source().join("config.toml"), config).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn override_for(key: &str, target: &Path) -> String {
+        let value = serde_json::to_string(&target.to_string_lossy()).unwrap();
+        format!("marketplaces.{key}.source={value}")
+    }
+
+    fn bundled_target(fixture: &Fixture, name: &str) -> PathBuf {
+        fixture
+            .session()
+            .canonicalize()
+            .unwrap()
+            .join(".tmp/bundled-marketplaces")
+            .join(name)
+    }
+
+    #[test]
+    fn rewrites_standard_bundled_marketplace() {
+        let fixture = Fixture::new();
+        let bundled = fixture.bundled("openai-bundled");
+        fixture.write_config(&format!(
+            "[marketplaces.openai-bundled]\nsource_type = \"local\"\nsource = \"{}\"\n",
+            bundled.display()
+        ));
+        let overrides =
+            bundled_marketplace_overrides(&fixture.source(), &fixture.session()).unwrap();
+        assert_eq!(
+            overrides,
+            vec![override_for(
+                "openai-bundled",
+                &bundled_target(&fixture, "openai-bundled")
+            )]
+        );
+    }
+
+    #[test]
+    fn keeps_non_bundled_marketplace() {
+        let fixture = Fixture::new();
+        fixture.write_config(
+            "[marketplaces.openai-primary-runtime]\nsource_type = \"local\"\nsource = \"/Users/example/.cache/codex-runtimes/codex-primary-runtime/plugins/openai-primary-runtime\"\n",
+        );
+        assert!(
+            bundled_marketplace_overrides(&fixture.source(), &fixture.session())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rewrites_quoted_marketplace_with_comments() {
+        let fixture = Fixture::new();
+        let bundled = fixture.bundled("openai-bundled-alpha");
+        fixture.write_config(&format!(
+            "# bundled marketplace\n[marketplaces.\"openai-bundled-alpha\"] # reserved\nsource_type = 'local' # inline\nsource = '{}' # inline\n",
+            bundled.display()
+        ));
+        let overrides =
+            bundled_marketplace_overrides(&fixture.source(), &fixture.session()).unwrap();
+        assert_eq!(
+            overrides,
+            vec![override_for(
+                "openai-bundled-alpha",
+                &bundled_target(&fixture, "openai-bundled-alpha")
+            )]
+        );
+    }
+
+    #[test]
+    fn quotes_marketplace_keys_with_special_characters() {
+        let fixture = Fixture::new();
+        let bundled = fixture.bundled("openai bundled");
+        fixture.write_config(&format!(
+            "[marketplaces.\"openai bundled\"]\nsource_type = \"local\"\nsource = \"{}\"\n",
+            bundled.display()
+        ));
+        let overrides =
+            bundled_marketplace_overrides(&fixture.source(), &fixture.session()).unwrap();
+        assert_eq!(
+            overrides,
+            vec![override_for(
+                "\"openai bundled\"",
+                &bundled_target(&fixture, "openai bundled")
+            )]
+        );
+    }
+
+    #[test]
+    fn rewrites_bundled_marketplace_without_source_type() {
+        let fixture = Fixture::new();
+        let bundled = fixture.bundled("openai-bundled");
+        fixture.write_config(&format!(
+            "[marketplaces.openai-bundled]\nsource = \"{}\"\n",
+            bundled.display()
+        ));
+        let overrides =
+            bundled_marketplace_overrides(&fixture.source(), &fixture.session()).unwrap();
+        assert_eq!(
+            overrides,
+            vec![override_for(
+                "openai-bundled",
+                &bundled_target(&fixture, "openai-bundled")
+            )]
+        );
+    }
+
+    #[test]
+    fn leaves_git_marketplace_untouched() {
+        let fixture = Fixture::new();
+        let bundled = fixture.bundled("openai-bundled");
+        fixture.write_config(&format!(
+            "[marketplaces.openai-bundled]\nsource_type = \"git\"\nsource = \"{}\"\n",
+            bundled.display()
+        ));
+        assert!(
+            bundled_marketplace_overrides(&fixture.source(), &fixture.session())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn skips_when_source_home_is_codex_home() {
+        let fixture = Fixture::new();
+        let bundled = fixture.bundled("openai-bundled");
+        fixture.write_config(&format!(
+            "[marketplaces.openai-bundled]\nsource_type = \"local\"\nsource = \"{}\"\n",
+            bundled.display()
+        ));
+        let source = fixture.source();
+        assert!(bundled_marketplace_overrides(&source, &source)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalizes_codex_home_before_building_target() {
+        let fixture = Fixture::new();
+        let bundled = fixture.bundled("openai-bundled");
+        fixture.write_config(&format!(
+            "[marketplaces.openai-bundled]\nsource_type = \"local\"\nsource = \"{}\"\n",
+            bundled.display()
+        ));
+        let link = fixture.root.join("session-link");
+        std::os::unix::fs::symlink(fixture.session(), &link).unwrap();
+        let overrides = bundled_marketplace_overrides(&fixture.source(), &link).unwrap();
+        assert_eq!(
+            overrides,
+            vec![override_for(
+                "openai-bundled",
+                &bundled_target(&fixture, "openai-bundled")
+            )]
+        );
+    }
+
+    #[test]
+    fn missing_config_yields_no_overrides() {
+        let fixture = Fixture::new();
+        assert!(
+            bundled_marketplace_overrides(&fixture.source(), &fixture.session())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn parses_quoted_strings_and_comments() {
+        assert_eq!(parse_toml_string(r#""a\"b""#), Some("a\"b".to_string()));
+        assert_eq!(parse_toml_string("'a#b'"), Some("a#b".to_string()));
+        assert_eq!(
+            strip_toml_comment("source = \"a#b\" # note").trim(),
+            "source = \"a#b\""
+        );
     }
 }
