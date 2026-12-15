@@ -2751,7 +2751,7 @@ body[data-pane-resizing="col"] {
 }
 
 .onboarding-sheet {
-  width: min(100%, 500px);
+  width: min(100%, 560px);
   max-height: calc(100dvh - 48px);
   display: flex;
   flex-direction: column;
@@ -2810,6 +2810,95 @@ body[data-pane-resizing="col"] {
 }
 
 .onboarding-directory button {
+  flex: none;
+}
+
+.onboarding-runtime-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.onboarding-runtime-header .field-label {
+  margin-bottom: 0;
+}
+
+.onboarding-runtime-header .ghost-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.onboarding-runtime-empty {
+  margin: 8px 0 0;
+  color: var(--text-warning);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.onboarding-setup-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+
+.onboarding-setup-card > .settings-row-meta {
+  margin: 0;
+}
+
+.onboarding-setup-card .settings-entity-block {
+  padding-block: 8px;
+}
+
+.onboarding-setup-card .settings-disclosure summary {
+  min-height: 36px;
+}
+
+.onboarding-setup-card .settings-disclosure-body {
+  padding-block: 8px 4px;
+}
+
+.onboarding-install-tip {
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-radius: 8px;
+  background: var(--panel-3);
+  color: var(--text-soft);
+  font-size: 0.9rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.onboarding-install-command {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.onboarding-install-command code {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--panel-4);
+  font-size: 0.88rem;
+}
+
+.onboarding-install-command .ghost-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex: none;
 }
 
@@ -3223,6 +3312,19 @@ label.field-label {
 
 .onboarding-foot .primary-button {
   margin-inline-start: auto;
+}
+
+.onboarding-foot-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
+.onboarding-foot-actions .primary-button {
+  margin-inline-start: 0;
 }
 
 .capture-root {

@@ -22,7 +22,35 @@ pub async fn detect_runtimes(
         detect_dsh(home, runtime_env.get("dsh").unwrap_or(&empty)),
         detect_antigravity(home, runtime_env.get("antigravity").unwrap_or(&empty)),
     );
-    let fake = RuntimeInfo {
+    build_detected_runtimes(codex, dsh, antigravity, fake_runtime_enabled())
+}
+
+pub fn fake_runtime_enabled() -> bool {
+    fake_runtime_enabled_value(std::env::var("AGENTA_ENABLE_FAKE_RUNTIME").ok().as_deref())
+}
+
+fn fake_runtime_enabled_value(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn build_detected_runtimes(
+    codex: RuntimeInfo,
+    dsh: RuntimeInfo,
+    antigravity: RuntimeInfo,
+    include_fake: bool,
+) -> Vec<RuntimeInfo> {
+    let mut runtimes = vec![codex, dsh, antigravity];
+    if include_fake {
+        runtimes.push(fake_runtime_info());
+    }
+    runtimes
+}
+
+fn fake_runtime_info() -> RuntimeInfo {
+    RuntimeInfo {
         account_label: None,
         checked_at: Some(chrono::Utc::now()),
         model_source: None,
@@ -59,15 +87,18 @@ pub async fn detect_runtimes(
             mcp: false,
             ..RuntimeCapabilities::default()
         },
-    };
-    vec![codex, dsh, antigravity, fake]
+    }
 }
 
 pub(crate) fn find_binary(name: &str, known: &[&str]) -> Option<PathBuf> {
     find_binary_with_path(name, known, None)
 }
 
-fn find_binary_with_path(name: &str, known: &[&str], configured: Option<&String>) -> Option<PathBuf> {
+fn find_binary_with_path(
+    name: &str,
+    known: &[&str],
+    configured: Option<&String>,
+) -> Option<PathBuf> {
     if let Ok(path) = std::env::var(format!("AGENTA_{}_BIN", name.to_uppercase())) {
         let path = PathBuf::from(path);
         if path.exists() {
@@ -92,8 +123,14 @@ fn find_binary_with_path(name: &str, known: &[&str], configured: Option<&String>
 }
 
 pub(crate) fn codex_binary(configured: &BTreeMap<String, String>) -> Option<PathBuf> {
-    if let Some(bin) = crate::runtime_env::configured_binary(configured) { return Some(bin); }
-    find_binary_with_path("codex", &["/opt/homebrew/bin/codex", "/usr/local/bin/codex"], configured.get("PATH"))
+    if let Some(bin) = crate::runtime_env::configured_binary(configured) {
+        return Some(bin);
+    }
+    find_binary_with_path(
+        "codex",
+        &["/opt/homebrew/bin/codex", "/usr/local/bin/codex"],
+        configured.get("PATH"),
+    )
 }
 
 fn append_proxy_detail(detail: String, resolved: &ResolvedRuntimeEnv) -> String {
@@ -188,7 +225,10 @@ pub async fn detect_codex(
     };
     let mut account_label = None;
     let (model_source, models) = match result {
-        Ok((models, label)) => { account_label = label; (ModelCatalogSource::Live, models) },
+        Ok((models, label)) => {
+            account_label = label;
+            (ModelCatalogSource::Live, models)
+        }
         Err(error) => {
             tracing::warn!(%error, "failed to query codex models");
             let home = account_home
@@ -342,7 +382,9 @@ async fn read_catalog(
             }
             None
         };
-        account_label = tokio::time::timeout(Duration::from_secs(2), late_identity).await.ok();
+        account_label = tokio::time::timeout(Duration::from_secs(2), late_identity)
+            .await
+            .ok();
     }
     Ok((models, account_label.flatten()))
 }
@@ -556,7 +598,9 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
         logged_in: false,
         auth_status: Some(RuntimeAuthStatus::Unverified),
         adapter_ready: false,
-        path: path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+        path: path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
         version: None,
         detail: String::new(),
         models: fallback,
@@ -626,7 +670,9 @@ mod tests {
             json!({"id":1,"result":{}}),
             json!({"id":2,"result":{"data":[{"model":"latest"}]}}),
             json!({"id":0,"result":{"account":{"type":"chatgpt","email":"user@example.test"}}}),
-        ].map(|v| v.to_string()).join("\n");
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
         let (models, label) = read_catalog(Vec::new(), replies.as_bytes()).await.unwrap();
         assert_eq!(models[0].id, "latest");
         assert_eq!(label.as_deref(), Some("user@example.test"));
@@ -694,5 +740,64 @@ mod tests {
         assert_eq!(models[0].efforts, ["max"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("max"));
         assert!(models[0].codex_fast);
+    }
+
+    #[test]
+    fn fake_runtime_flag_requires_an_explicit_enable_value() {
+        for value in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+        ] {
+            assert!(!fake_runtime_enabled_value(value), "{value:?}");
+        }
+        for value in [
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some("yes"),
+            Some("YES"),
+            Some(" yes "),
+        ] {
+            assert!(fake_runtime_enabled_value(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn detected_runtimes_only_include_fake_when_requested() {
+        let runtime = |kind| RuntimeInfo {
+            kind,
+            ..fake_runtime_info()
+        };
+        let real = build_detected_runtimes(
+            runtime(RuntimeKind::Codex),
+            runtime(RuntimeKind::Dsh),
+            runtime(RuntimeKind::Antigravity),
+            false,
+        );
+        assert_eq!(
+            real.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
+            [
+                RuntimeKind::Codex,
+                RuntimeKind::Dsh,
+                RuntimeKind::Antigravity
+            ]
+        );
+        assert!(!real.iter().any(|entry| entry.kind == RuntimeKind::Fake));
+
+        let with_fake = build_detected_runtimes(
+            runtime(RuntimeKind::Codex),
+            runtime(RuntimeKind::Dsh),
+            runtime(RuntimeKind::Antigravity),
+            true,
+        );
+        assert_eq!(with_fake.len(), 4);
+        assert_eq!(
+            with_fake.last().map(|entry| entry.kind),
+            Some(RuntimeKind::Fake)
+        );
     }
 }

@@ -531,7 +531,7 @@ export function AgentFormModal({
   const [description, setDescription] = useState(agent?.description ?? "");
   const [color, setColor] = useState(agent?.color ?? AGENT_COLORS[0]);
   const [runtime, setRuntime] = useState<RuntimeKind>(
-    agent?.runtime ?? runtimes[0]?.kind ?? "fake",
+    agent?.runtime ?? runtimes[0]?.kind ?? bootstrap?.runtimes[0]?.kind ?? "codex",
   );
   const [accountId, setAccountId] = useState(agent?.codexAccountId ?? "");
   const [model, setModel] = useState(
@@ -564,9 +564,13 @@ export function AgentFormModal({
   const selectedRuntime = runtime === "codex" && accountId
     ? bootstrap?.codexAccounts?.find((account) => account.id === accountId)?.runtime
     : runtimes.find((entry) => entry.kind === runtime);
-  const runtimeOptions = runtimes.map((entry) => ({ value: entry.kind, label: runtimeLabel[entry.kind] }));
+  const runtimeOptions: { value: RuntimeKind; label: string; disabled?: boolean }[] =
+    runtimes.map((entry) => ({ value: entry.kind, label: runtimeLabel[entry.kind] }));
   if (agent && runtime === agent.runtime && !selectedRuntime) {
     runtimeOptions.unshift({ value: runtime, label: t("{0}（当前不可用）", runtimeLabel[runtime]) });
+  }
+  if (!agent && runtimeOptions.length === 0) {
+    runtimeOptions.push({ value: runtime, label: t("未检测到可用运行时"), disabled: true });
   }
   const selectedModelInfo = selectedRuntime?.models.find((entry) => entry.id === model);
   const effortChoices = selectedModelInfo?.efforts.length
