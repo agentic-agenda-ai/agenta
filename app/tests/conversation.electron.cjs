@@ -223,6 +223,15 @@ function installFixture() {
           fixture.update({ codexOptions: { ...project.codexOptions, permissionMode: policy, permissionPreset: params.mode } });
           return respond({ ok: true, session: project });
         }
+        case "session.configureAcpOption": {
+          const rest = (project.acpOptions || []).filter((entry) => entry.configId !== params.configId);
+          const next = [...rest, { configId: params.configId, value: params.value }];
+          fixture.update({ acpOptions: next });
+          if (params.configId === "mode") {
+            fixture.event("status", { composer: { permissionMode: params.value, permissionModeConfigId: "mode" } });
+          }
+          return respond(project);
+        }
         case "session.configureTarget": {
           fixture.event("status", { composer: {
             permissionMode: "on-request", permissionModes: ["on-request", "never"], permissionPresets: null,
@@ -638,13 +647,41 @@ async function run() {
     assert.equal(await count("session.interrupt"), 1);
     log("CONV-15");
 
-    await page(() => {
+    const longCommand = Array.from({ length: 40 }, (_, i) => `echo line-${i + 1}-padding-command-text`).join("\n");
+    await page((command) => {
       window.fixture.update({ status: "waiting_approval", turnId: "approval-turn", pendingApproval: {
-        id: "approval", title: "Confirm fixture command", detail: "Fixture permission",
-        options: [{ id: "approve", label: "Approve fixture", tone: "primary" }],
+        id: "approval", title: "Confirm fixture command", detail: "Fixture permission", command,
+        options: [
+          { id: "approve", label: "Approve fixture", tone: "primary" },
+          { id: "reject", label: "Reject fixture", tone: "danger" },
+        ],
       } });
       window.fixture.fail["session.approve"] = 1;
+    }, longCommand);
+    await until(() => {
+      const detail = document.querySelector(".approval-card .todo-approval-detail");
+      return Boolean(detail && detail.scrollHeight > detail.clientHeight);
     });
+    const approvalGeometry = await page(() => {
+      const box = (el) => {
+        const r = el?.getBoundingClientRect();
+        return r ? { top: r.top, bottom: r.bottom, height: r.height } : null;
+      };
+      return {
+        card: box(document.querySelector(".approval-card")),
+        composer: box(document.querySelector(".composer-shell")),
+        buttons: [...document.querySelectorAll(".approval-actions button")].map((button) => ({
+          label: button.textContent?.trim(),
+          rect: box(button),
+        })),
+      };
+    });
+    assert.ok(approvalGeometry.buttons.length >= 2);
+    for (const button of approvalGeometry.buttons) {
+      assert.ok(button.rect.height > 0, `expected visible approval button ${button.label}`);
+      assert.ok(button.rect.bottom <= approvalGeometry.card.bottom + 1, `expected ${button.label} inside approval card`);
+      assert.ok(button.rect.bottom <= approvalGeometry.composer.top + 1, `expected ${button.label} above composer`);
+    }
     await click(".approval-actions button", "Approve fixture");
     await shows(".approval-actions [role=alert]", "无法提交审批决定");
     await click(".approval-actions button", "Approve fixture");
@@ -1917,6 +1954,47 @@ async function run() {
     await exists(history + '[open] .work-tool:has([title="verify validate"])');
     assert.equal(await page((history) => document.querySelector(history).querySelectorAll(".work-tool").length, history), 3);
     log("CONV-TOOL-LIVE-FAILURE-COPY");
+
+    // CONV-DSH-PERMISSIONS: DSH shows interactive permission selector even without native mode options
+    await click("nav button", "project");
+    await page(() => {
+      window.fixture.event("status", {
+        composer: {
+          options: [
+            {
+              id: "model", category: "model", name: "Model", currentValue: "dsh-fast",
+              choices: [{ value: "dsh-fast", name: "DeepSeek-V4.1-Flash" }],
+            },
+            {
+              id: "reasoning_effort", category: "thought_level", name: "Reasoning effort", currentValue: "max",
+              choices: [{ value: "max", name: "Max" }],
+            },
+          ],
+        },
+      });
+      window.fixture.update({ runtime: "dsh", status: "running", turnId: "dsh-turn", pendingApproval: null });
+    });
+    const dshPerm = ".composer-footer-permission";
+    await until((selector) => {
+      const btn = document.querySelector(selector);
+      return Boolean(btn && !btn.disabled && btn.textContent?.includes("需审批"));
+    }, dshPerm);
+    await click(dshPerm);
+    await until(() => {
+      const items = [...document.querySelectorAll('[data-composer-permissions] [role="menuitemradio"]')];
+      const labels = items.map((el) => el.getAttribute("aria-label"));
+      return labels.includes("需审批") && labels.includes("自动接受编辑") && labels.includes("完全访问");
+    });
+    const acpOptBefore = await count("session.configureAcpOption");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.configureAcpOption").length > n, acpOptBefore);
+    assert.deepEqual(await lastCall("session.configureAcpOption"), {
+      sessionId: "project",
+      configId: "mode",
+      value: "full-access",
+    });
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+    log("CONV-DSH-PERMISSIONS");
   } finally {
     win.destroy();
   }

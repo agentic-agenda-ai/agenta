@@ -567,6 +567,9 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub antigravity_permission_mode: Option<AntigravityPermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub dsh_permission_mode: Option<DshPermissionMode>,
     pub system_prompt: String,
     pub skills: Vec<String>,
     // Older agents already had an enforced allowlist, including empty lists.
@@ -2692,6 +2695,25 @@ impl AntigravityPermissionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
 #[ts(export)]
+pub enum DshPermissionMode {
+    Default,
+    AcceptEdits,
+    FullAccess,
+}
+
+impl DshPermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "accept-edits",
+            Self::FullAccess => "full-access",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
 pub enum CodexPermissionPreset {
     AskForApproval,
     AutoAcceptEdits,
@@ -2881,6 +2903,9 @@ pub struct CreateAgentParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub antigravity_permission_mode: Option<AntigravityPermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub dsh_permission_mode: Option<DshPermissionMode>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
     pub skill_isolation: Option<bool>,
@@ -2916,6 +2941,9 @@ pub struct UpdateAgentParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub antigravity_permission_mode: Option<AntigravityPermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub dsh_permission_mode: Option<DshPermissionMode>,
     pub system_prompt: Option<String>,
     pub skills: Option<Vec<String>>,
     pub skill_isolation: Option<bool>,

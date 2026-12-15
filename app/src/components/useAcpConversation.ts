@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { AcpOptionSelection, Agent, ConversationCatalogParams, RuntimeKind, Session, SessionEvent } from "../protocol";
-import { antigravityPermissionModes } from "../lib/antigravityPermissions";
+import { antigravityPermissionModes, dshPermissionModes } from "../lib/antigravityPermissions";
 import { useApp } from "../state";
 
 export type NativeCommand = { name: string; description: string; inputHint?: string };
@@ -45,7 +45,13 @@ export function useAcpConversation(
   const agentId = session?.agentId ?? agent?.id;
   const runtime = session?.runtime ?? runtimeOverride ?? agent?.runtime;
   const supported = runtime === "dsh" || runtime === "antigravity";
-  const draftPermissionMode = !session && agent?.runtime === "antigravity" ? agent.antigravityPermissionMode : undefined;
+  const draftPermissionMode = !session
+    ? agent?.runtime === "antigravity"
+      ? agent.antigravityPermissionMode
+      : agent?.runtime === "dsh"
+        ? agent.dshPermissionMode
+        : undefined
+    : undefined;
   const key = [runtime, agentId, workspaceId, todoId, groupId].map((part) => part ?? "").join(":");
   const projectKey = `agenta.acp.default:${runtime}:${agentId}:${workspaceId}`;
   const [response, setResponse] = useState<{ key: string; catalog: NativeCatalog }>();
@@ -64,7 +70,20 @@ export function useAcpConversation(
   }, [events, session?.id]);
   const nativeOptions = useMemo(() => {
     const rawOptions = (reportedOptions?.length ? reportedOptions : undefined) ?? catalog?.options ?? [];
-    if (runtime !== "antigravity") return rawOptions;
+    if (runtime !== "antigravity" && runtime !== "dsh") return rawOptions;
+    if (runtime === "dsh") {
+      if (rawOptions.some((option) => option.category === "mode")) return rawOptions;
+      return [
+        ...rawOptions,
+        {
+          id: "mode",
+          category: "mode",
+          name: "权限",
+          currentValue: draftPermissionMode ?? "default",
+          choices: [...dshPermissionModes],
+        },
+      ];
+    }
     let hasModeOption = false;
     const mapped = rawOptions.map((option) => {
       if (option.category !== "mode") return option;
@@ -105,7 +124,7 @@ export function useAcpConversation(
     ? explicit.model : catalog?.configuredModelChoiceId || catalog?.modelChoiceId : undefined;
   const selected = session?.acpOptions ?? explicit.options ?? [];
   const reportedPermissionMode = useMemo(() => {
-    if (!session || runtime !== "antigravity" || !events?.length) return undefined;
+    if (!session || !supported || !events?.length) return undefined;
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const event = events[index];
       if (event.sessionId !== session.id) continue;

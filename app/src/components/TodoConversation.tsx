@@ -1132,7 +1132,7 @@ function SessionComposer(props: ConversationComposerProps) {
   );
   const chosenOption = nativeOptions.find((option) => option.id === activeNativeOption);
   const acpMode = nativeOptions.find((option) => option.category === "mode");
-  const acpModeDisabled = effectiveRuntime === "antigravity" ? offline : modelDisabled;
+  const acpModeDisabled = effectiveRuntime === "antigravity" || effectiveRuntime === "dsh" ? offline : modelDisabled;
   const selectOptionValue = (configId: string, currentValue: string | undefined) =>
     acpSetup.choices.find((choice) => choice.configId === configId)?.value ?? currentValue;
   const acpPermissionMode = !codex && acpMode && acpMode.choices.length > 1 ? acpMode : undefined;

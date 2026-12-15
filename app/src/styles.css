@@ -2053,12 +2053,34 @@ body[data-pane-resizing="col"] {
   flex: none;
   display: flex;
   flex-direction: column;
-  max-height: 38%;
+  max-height: min(44%, 340px);
+  overflow: hidden;
+}
+
+.todo-session-body > .approval-card > [data-composer-banner-row="true"] {
+  flex: 0 1 auto;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.todo-session-body > .approval-card [data-slot="composer-banner-content"] {
+  align-self: stretch;
+  min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
+}
+
+.todo-session-body > .approval-card h3 {
+  flex: none;
 }
 
 .todo-session-body .todo-approval-detail {
+  flex: 0 1 auto;
   min-height: 0;
+  max-height: min(26vh, 200px);
   overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .todo-session-body .approval-target {

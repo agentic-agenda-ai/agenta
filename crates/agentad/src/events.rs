@@ -136,7 +136,10 @@ pub(crate) async fn record_locked(
                     session.native_session_id = Some(native_id.to_string());
                 }
                 if current {
-                    if session.runtime == agenta_protocol::RuntimeKind::Antigravity {
+                    if matches!(
+                        session.runtime,
+                        agenta_protocol::RuntimeKind::Antigravity | agenta_protocol::RuntimeKind::Dsh
+                    ) {
                         let composer = event.data.as_ref().and_then(|data| data.get("composer"));
                         if let Some(mode) = composer.and_then(|data| data["permissionMode"].as_str()) {
                             let config_id = composer

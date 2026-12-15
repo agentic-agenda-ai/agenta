@@ -599,3 +599,102 @@ async fn full_access_keeps_user_input_interactive() -> Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn dsh_mode_switches_live_and_auto_approves_pending_command() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.agent.runtime = RuntimeKind::Dsh;
+        ctx.initial_prompt = Some("Run the command".into());
+        let (commands, receiver) = mpsc::channel(8);
+        let (events, mut received) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(
+            ctx,
+            receiver,
+            events,
+            startup_provider(json!({"modes": []})),
+        ));
+        while let Some(event) = received.recv().await {
+            if event.kind == SessionEventKind::ApprovalRequested {
+                break;
+            }
+        }
+        let (bad_reply, bad_ack) = tokio::sync::oneshot::channel();
+        commands
+            .send(RuntimeCommand::ConfigureAcpOption {
+                config_id: "mode".into(),
+                value: "auto".into(),
+                reply: bad_reply,
+            })
+            .await?;
+        assert!(bad_ack.await?.is_err());
+
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        commands
+            .send(RuntimeCommand::ConfigureAcpOption {
+                config_id: "mode".into(),
+                value: "full-access".into(),
+                reply,
+            })
+            .await?;
+        let confirmed = acknowledgement.await??;
+        assert!(confirmed
+            .selections
+            .iter()
+            .any(|selection| selection.config_id == "mode" && selection.value == "full-access"));
+
+        let mut approved = false;
+        while let Some(event) = received.recv().await {
+            if event.kind == SessionEventKind::ApprovalResolved {
+                approved = event.data.as_ref().is_some_and(|d| d["decision"] == "accept");
+            }
+            if event.kind == SessionEventKind::TurnCompleted {
+                break;
+            }
+        }
+        assert!(approved);
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn dsh_initial_permission_mode_applies_and_respects_restrictions() -> Result<()> {
+    let mut allowed_ctx = composer_context(std::env::temp_dir());
+    allowed_ctx.agent.runtime = RuntimeKind::Dsh;
+    allowed_ctx.agent.permissions.can_network = true;
+    allowed_ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    allowed_ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    allowed_ctx.initial_prompt = Some("Run the command".into());
+    let allowed_events = first_prompt_events(allowed_ctx, json!({"modes": []})).await?;
+    assert_eq!(confirmed_mode(&allowed_events), Some(("mode", "full-access")));
+    assert!(allowed_events
+        .iter()
+        .all(|event| event.kind != SessionEventKind::ApprovalRequested));
+    assert!(allowed_events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ApprovalResolved
+            && event.data.as_ref().is_some_and(|d| d["automatic"] == true)));
+
+    let mut restricted_ctx = composer_context(std::env::temp_dir());
+    restricted_ctx.agent.runtime = RuntimeKind::Dsh;
+    restricted_ctx.agent.permissions.can_network = false;
+    restricted_ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    restricted_ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    restricted_ctx.initial_prompt = Some("Run the command".into());
+    let restricted_events = first_prompt_events(restricted_ctx, json!({"modes": []})).await?;
+    assert_eq!(confirmed_mode(&restricted_events), Some(("mode", "default")));
+    assert!(restricted_events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+    assert!(restricted_events.iter().any(|event| {
+        event.kind == SessionEventKind::Notice
+            && event
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("受 Agent 或小组权限限制"))
+    }));
+    Ok(())
+}

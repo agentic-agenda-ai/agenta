@@ -34,21 +34,21 @@ export function ApprovalBanner({
       role="region"
       aria-label={title}
     >
-      <ComposerBanner.Row layout="approval">
+      <ComposerBanner.Row layout="approval" className="flex-[0_1_auto] min-h-0 overflow-hidden">
         <ComposerBanner.Icon>
           <AlertTriangleIcon className="size-4 text-warning" aria-hidden="true" />
         </ComposerBanner.Icon>
-        <ComposerBanner.Content className="flex-col items-start gap-1">
-          <h3 className="m-0 text-sm font-medium text-foreground">{title}</h3>
-          <div className="todo-approval-detail w-full text-xs text-muted-foreground space-y-1.5">
+        <ComposerBanner.Content className="flex-col items-start gap-1 self-stretch min-h-0 max-h-full overflow-hidden">
+          <h3 className="m-0 shrink-0 text-sm font-medium text-foreground">{title}</h3>
+          <div className="todo-approval-detail w-full min-h-0 flex-[0_1_auto] overflow-y-auto overscroll-contain text-xs text-muted-foreground space-y-1.5">
             {pending.detail ? <p className="m-0 leading-relaxed">{pending.detail}</p> : null}
             {pending.command ? (
-              <code className="block max-w-full overflow-x-auto rounded-md border border-border bg-code px-2.5 py-1.5 font-mono text-xs text-foreground">
+              <code className="block max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-md border border-border bg-code px-2.5 py-1.5 font-mono text-xs text-foreground">
                 {pending.command}
               </code>
             ) : null}
           </div>
-          <div className="approval-actions mt-1 flex flex-wrap items-center gap-2">
+          <div className="approval-actions mt-1 flex shrink-0 flex-wrap items-center gap-2">
             {pending.options.map((option) => (
               <Button
                 key={option.id}

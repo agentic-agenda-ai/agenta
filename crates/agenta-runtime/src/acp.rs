@@ -16,7 +16,8 @@ use crate::RuntimeEvents;
 use crate::{acp_skills, skill_catalog};
 use agenta_protocol::{
     AcpOptionSelection, AntigravityPermissionMode, ApprovalKind, ApprovalOption, ApprovalRequest,
-    ModelInfo, RuntimeAuthStatus, RuntimeKind, SessionEvent, SessionEventKind, SessionStatus,
+    DshPermissionMode, ModelInfo, RuntimeAuthStatus, RuntimeKind, SessionEvent, SessionEventKind,
+    SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -774,6 +775,36 @@ fn antigravity_auto_allow(
         ApprovalKind::Command => permissions.can_run_commands,
         ApprovalKind::UserInput => false,
         ApprovalKind::Other => permissions.can_write && permissions.can_run_commands,
+    }
+}
+
+fn parse_dsh_permission_mode(value: &str) -> Option<DshPermissionMode> {
+    match value {
+        "default" => Some(DshPermissionMode::Default),
+        "accept-edits" => Some(DshPermissionMode::AcceptEdits),
+        "full-access" => Some(DshPermissionMode::FullAccess),
+        _ => None,
+    }
+}
+
+fn dsh_auto_allow(
+    kind: ApprovalKind,
+    mode: DshPermissionMode,
+    is_user_input: bool,
+    permissions: &agenta_protocol::AgentPermissions,
+) -> bool {
+    if is_user_input {
+        return false;
+    }
+    match mode {
+        DshPermissionMode::Default => false,
+        DshPermissionMode::AcceptEdits => kind == ApprovalKind::FileChange && permissions.can_write,
+        DshPermissionMode::FullAccess => match kind {
+            ApprovalKind::FileChange => permissions.can_write,
+            ApprovalKind::Command => permissions.can_run_commands,
+            ApprovalKind::UserInput => false,
+            ApprovalKind::Other => permissions.can_write && permissions.can_run_commands,
+        },
     }
 }
 
@@ -1691,6 +1722,7 @@ struct AcpClient {
     history_context: Option<String>,
     pending_permissions: HashMap<String, PendingPermission>,
     antigravity_full_access: bool,
+    dsh_permission_mode: Option<DshPermissionMode>,
     started_tools: HashSet<String>,
     tool_meta: HashMap<String, Value>,
     assistant_text: String,
@@ -1728,6 +1760,22 @@ impl AcpClient {
                     native_mode
                 });
                 let config_id = json!(config_id);
+                if self.composer.data.get("permissionMode") != Some(&mode)
+                    || self.composer.data.get("permissionModeConfigId") != Some(&config_id)
+                {
+                    data.insert("permissionMode".into(), mode.clone());
+                    data.insert("permissionModeConfigId".into(), config_id.clone());
+                    self.composer.data.insert("permissionMode".into(), mode);
+                    self.composer
+                        .data
+                        .insert("permissionModeConfigId".into(), config_id);
+                }
+            }
+        }
+        if runtime == RuntimeKind::Dsh && self.composer.mode().is_none() {
+            if let Some(dsh_mode) = self.dsh_permission_mode {
+                let mode = json!(dsh_mode.as_str());
+                let config_id = json!("mode");
                 if self.composer.data.get("permissionMode") != Some(&mode)
                     || self.composer.data.get("permissionModeConfigId") != Some(&config_id)
                 {
@@ -1887,6 +1935,11 @@ impl AcpClient {
     }
 
     fn option_selected(&self, config_id: &str, value: &str) -> bool {
+        if config_id == "mode" && self.composer.selector(config_id).is_none() {
+            return self
+                .dsh_permission_mode
+                .is_some_and(|mode| mode.as_str() == value);
+        }
         self.composer
             .selector(config_id)
             .is_some_and(|(option, _)| {
@@ -1899,27 +1952,36 @@ impl AcpClient {
     }
 
     fn confirmation(&self) -> AcpOptionConfirmation {
+        let mut selections: Vec<AcpOptionSelection> = self
+            .composer
+            .selectors()
+            .filter(|(option, _)| !is_model_option(option))
+            .filter_map(|(option, _)| {
+                Some(AcpOptionSelection {
+                    config_id: option["id"].as_str()?.to_owned(),
+                    value: if self.antigravity_full_access && option_category(option) == "mode" {
+                        "full-access".to_owned()
+                    } else {
+                        option["currentValue"].as_str()?.to_owned()
+                    },
+                })
+            })
+            .collect();
+        if self.composer.mode().is_none() {
+            if let Some(dsh_mode) = self.dsh_permission_mode {
+                selections.push(AcpOptionSelection {
+                    config_id: "mode".into(),
+                    value: dsh_mode.as_str().into(),
+                });
+            }
+        }
         AcpOptionConfirmation {
             model_id: self
                 .composer
                 .model()
                 .and_then(|option| option["currentValue"].as_str())
                 .map(str::to_owned),
-            selections: self
-                .composer
-                .selectors()
-                .filter(|(option, _)| !is_model_option(option))
-                .filter_map(|(option, _)| {
-                    Some(AcpOptionSelection {
-                        config_id: option["id"].as_str()?.to_owned(),
-                        value: if self.antigravity_full_access && option_category(option) == "mode" {
-                            "full-access".to_owned()
-                        } else {
-                            option["currentValue"].as_str()?.to_owned()
-                        },
-                    })
-                })
-                .collect(),
+            selections,
         }
     }
 
@@ -1999,6 +2061,34 @@ impl AcpClient {
         ctx: &RuntimeContext,
     ) -> Result<AcpOptionConfirmation> {
         self.drain_updates(msg_rx, tx, ctx).await?;
+        let synthetic_dsh_mode = ctx.agent.runtime == RuntimeKind::Dsh
+            && config_id == "mode"
+            && self.composer.selector(config_id).is_none();
+        if synthetic_dsh_mode {
+            let parsed = parse_dsh_permission_mode(value)
+                .ok_or_else(|| anyhow!("此会话不支持所选权限模式"))?;
+            self.dsh_permission_mode = Some(parsed);
+            self.publish_composer(
+                tx, &ctx.session_id, AcpComposerUpdate::default(), ctx.agent.runtime,
+            );
+            if parsed != DshPermissionMode::Default {
+                let approvals = self.pending_permissions.iter()
+                    .filter(|(_, pending)| {
+                        dsh_auto_allow(
+                            pending.kind,
+                            parsed,
+                            pending.kind == ApprovalKind::UserInput,
+                            &ctx.agent.permissions,
+                        ) && permission_allow_option(&pending.options).is_some()
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                for approval_id in approvals {
+                    self.approve(&approval_id, "accept", tx, ctx).await?;
+                }
+            }
+            return Ok(self.confirmation());
+        }
         let antigravity_mode = ctx.agent.runtime == RuntimeKind::Antigravity
             && self.composer.selector(config_id).is_some_and(|(option, _)| {
                 option_category(option) == "mode"
@@ -2659,8 +2749,13 @@ impl AcpClient {
                         && agenta_tools::scoped_read(&tool, &options)
                 });
                 let allowed_read = read_turn.is_some_and(|turn| turn.allow_todo_reads);
-                if allowed_read || (ctx.agent.runtime == RuntimeKind::Antigravity
-                    && antigravity_auto_allow(kind, self.antigravity_full_access, is_user_input, &ctx.agent.permissions))
+                if allowed_read
+                    || (ctx.agent.runtime == RuntimeKind::Antigravity
+                        && antigravity_auto_allow(kind, self.antigravity_full_access, is_user_input, &ctx.agent.permissions))
+                    || (ctx.agent.runtime == RuntimeKind::Dsh
+                        && self.dsh_permission_mode.is_some_and(|mode| {
+                            dsh_auto_allow(kind, mode, is_user_input, &ctx.agent.permissions)
+                        }))
                 {
                     if let Some(option_id) = permission_allow_option(&options)
                     {
@@ -3520,7 +3615,10 @@ async fn configure_session(
                 || ctx
                     .acp_options
                     .iter()
-                    .any(|selection| composer.selector(&selection.config_id).is_none())
+                    .any(|selection| {
+                        !(ctx.agent.runtime == RuntimeKind::Dsh && selection.config_id == "mode")
+                            && composer.selector(&selection.config_id).is_none()
+                    })
         })
         .await?;
 
@@ -3590,6 +3688,7 @@ async fn configure_session(
         client.drain_updates(msg_rx, tx, ctx).await?;
     }
     configure_initial_antigravity_mode(client, msg_rx, tx, ctx).await?;
+    configure_initial_dsh_mode(client, msg_rx, tx, ctx).await?;
     if ctx.require_acp_model {
         anyhow::ensure!(
             client
@@ -3712,6 +3811,53 @@ async fn configure_initial_antigravity_mode(
         "reason": reason,
     }}));
     emit(tx, event);
+    Ok(())
+}
+
+async fn configure_initial_dsh_mode(
+    client: &mut AcpClient,
+    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+    tx: &RuntimeEvents,
+    ctx: &RuntimeContext,
+) -> Result<()> {
+    if ctx.agent.runtime != RuntimeKind::Dsh || client.composer.mode().is_some() {
+        return Ok(());
+    }
+    if ctx.resume_session_id.is_none()
+        && !ctx.acp_options.iter().any(|selection| selection.config_id == "mode")
+    {
+        if let Some(wanted) = ctx.initial_dsh_permission_mode {
+            let permissions = &ctx.agent.permissions;
+            let allowed = match wanted {
+                DshPermissionMode::Default => true,
+                DshPermissionMode::AcceptEdits => permissions.can_write,
+                DshPermissionMode::FullAccess => {
+                    permissions.can_write && permissions.can_run_commands && permissions.can_network
+                }
+            };
+            if allowed {
+                client.configure_option(msg_rx, "mode", wanted.as_str(), tx, ctx).await?;
+                return Ok(());
+            }
+            client.dsh_permission_mode = Some(DshPermissionMode::Default);
+            client.publish_composer(
+                tx, &ctx.session_id, AcpComposerUpdate::default(), ctx.agent.runtime,
+            );
+            let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
+            event.text = Some(format!(
+                "DeepSeek Harness 无法应用 Agent 默认权限模式 {}（受 Agent 或小组权限限制），已使用需审批模式（default）。",
+                wanted.as_str()
+            ));
+            emit(tx, event);
+            return Ok(());
+        }
+    }
+    if client.dsh_permission_mode.is_none() {
+        client.dsh_permission_mode = Some(DshPermissionMode::Default);
+        client.publish_composer(
+            tx, &ctx.session_id, AcpComposerUpdate::default(), ctx.agent.runtime,
+        );
+    }
     Ok(())
 }
 
@@ -3968,6 +4114,7 @@ pub async fn run(
         },
         pending_permissions: HashMap::new(),
         antigravity_full_access: false,
+        dsh_permission_mode: None,
         started_tools: HashSet::new(),
         tool_meta: HashMap::new(),
         assistant_text: String::new(),
@@ -4480,6 +4627,7 @@ mod tests {
                 reasoning_effort: None,
                 codex_account_id: None,
                 antigravity_permission_mode: None,
+                dsh_permission_mode: None,
                 approval_reviewer: Default::default(),
                 system_prompt: "Agent persona".into(),
                 skills: Vec::new(),
@@ -4503,6 +4651,7 @@ mod tests {
             require_acp_model: false,
             acp_options: Vec::new(),
             initial_antigravity_permission_mode: None,
+            initial_dsh_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: None,
@@ -5576,6 +5725,41 @@ done
         assert!(antigravity_auto_allow(ApprovalKind::FileChange, true, false, &perms));
         assert!(!antigravity_auto_allow(ApprovalKind::Command, true, false, &perms));
         assert!(!antigravity_auto_allow(ApprovalKind::Other, true, false, &perms));
+    }
+
+    #[test]
+    fn dsh_auto_allow_respects_mode_and_agent_permissions() {
+        let mut perms = agenta_protocol::AgentPermissions {
+            can_write: true,
+            can_network: true,
+            can_run_commands: true,
+            allowed_machines: vec!["local".into()],
+        };
+        assert!(!dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::Default, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::Default, false, &perms));
+
+        assert!(dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::AcceptEdits, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::AcceptEdits, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::Other, DshPermissionMode::AcceptEdits, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::AcceptEdits, true, &perms));
+
+        assert!(dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::FullAccess, false, &perms));
+        assert!(dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, false, &perms));
+        assert!(dsh_auto_allow(ApprovalKind::Other, DshPermissionMode::FullAccess, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::UserInput, DshPermissionMode::FullAccess, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, true, &perms));
+
+        perms.can_write = false;
+        assert!(!dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::AcceptEdits, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::FullAccess, false, &perms));
+        assert!(dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::Other, DshPermissionMode::FullAccess, false, &perms));
+
+        perms.can_write = true;
+        perms.can_run_commands = false;
+        assert!(dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::FullAccess, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::Other, DshPermissionMode::FullAccess, false, &perms));
     }
 
     #[tokio::test]

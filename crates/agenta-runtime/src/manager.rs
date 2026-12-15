@@ -1,7 +1,7 @@
 use agenta_protocol::{
     AcpOptionSelection, Agent, AntigravityPermissionMode, ApprovalReviewer, CodexTurnOptions,
-    RuntimeKind, RuntimeSubscriptionQuota, SessionEvent, SessionEventKind, SessionStatus, Todo,
-    Workspace,
+    DshPermissionMode, RuntimeKind, RuntimeSubscriptionQuota, SessionEvent, SessionEventKind,
+    SessionStatus, Todo, Workspace,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,8 @@ pub struct RuntimeContext {
     pub acp_options: Vec<AcpOptionSelection>,
     /// Agent preset for a new Antigravity session, superseded by a session mode.
     pub initial_antigravity_permission_mode: Option<AntigravityPermissionMode>,
+    /// Agent preset for a new DSH session, superseded by a session mode.
+    pub initial_dsh_permission_mode: Option<DshPermissionMode>,
     pub effort_override: Option<String>,
     pub history_context: Option<String>,
     /// Background prepended to the first user message: durable memory plus a
@@ -1414,6 +1416,7 @@ mod tests {
                 reasoning_effort: None,
                 codex_account_id: None,
                 antigravity_permission_mode: None,
+                dsh_permission_mode: None,
                 approval_reviewer: Default::default(),
                 system_prompt: String::new(),
                 skills: Vec::new(),
@@ -1438,6 +1441,7 @@ mod tests {
             require_acp_model: false,
             acp_options: Vec::new(),
             initial_antigravity_permission_mode: None,
+            initial_dsh_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: None,
@@ -1550,6 +1554,7 @@ done
                 reasoning_effort: None,
                 codex_account_id: None,
                 antigravity_permission_mode: None,
+                dsh_permission_mode: None,
                 approval_reviewer: ApprovalReviewer::User,
                 system_prompt: String::new(),
                 skills: Vec::new(),
@@ -1574,6 +1579,7 @@ done
             require_acp_model: false,
             acp_options: Vec::new(),
             initial_antigravity_permission_mode: None,
+            initial_dsh_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: Some("Agenta 记忆：\n- 历史结论".into()),

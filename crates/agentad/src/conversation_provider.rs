@@ -505,6 +505,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             require_acp_model: false,
             acp_options: Vec::new(),
             initial_antigravity_permission_mode: None,
+            initial_dsh_permission_mode: None,
             codex_options: None,
             effort_override: None,
             permission_mode: None,
@@ -620,14 +621,16 @@ pub(crate) async fn configure_acp_option(
             return Err(conflict("会话已归档"));
         }
         let antigravity_mode = previous.runtime == RuntimeKind::Antigravity && params.config_id == "mode";
+        let dsh_mode = previous.runtime == RuntimeKind::Dsh && params.config_id == "mode";
+        let live_mode = antigravity_mode || dsh_mode;
         let active = previous.native_session_id.is_some() && state.runtime_manager.is_running(&previous.id).await;
-        if !active && !antigravity_mode {
+        if !active && !live_mode {
             return Err(conflict("ACP 会话当前未运行"));
         }
         if !matches!(
             previous.status,
             SessionStatus::WaitingInput | SessionStatus::Interrupted
-        ) && !antigravity_mode {
+        ) && !live_mode {
             return Err(conflict("ACP 会话正忙，无法修改配置"));
         }
         let confirmed = if active {
@@ -651,6 +654,13 @@ pub(crate) async fn configure_acp_option(
                     .as_array()
                     .is_some_and(|choices| choices.iter().any(|choice| choice["value"] == native_value))
                 {
+                    return Err(conflict("此会话不支持所选权限模式"));
+                }
+            } else if dsh_mode {
+                if !matches!(
+                    params.value.as_str(),
+                    "default" | "accept-edits" | "full-access"
+                ) {
                     return Err(conflict("此会话不支持所选权限模式"));
                 }
             } else if !matches!(

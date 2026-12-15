@@ -2,7 +2,8 @@
 import type { AgentPermissions } from "./AgentPermissions";
 import type { AntigravityPermissionMode } from "./AntigravityPermissionMode";
 import type { ApprovalReviewer } from "./ApprovalReviewer";
+import type { DshPermissionMode } from "./DshPermissionMode";
 import type { Effort } from "./Effort";
 import type { RuntimeKind } from "./RuntimeKind";
 
-export type CreateAgentParams = { name: string, title: string | null, description: string | null, codexAccountId?: string | null, runtime: RuntimeKind, model: string, effort: Effort | null, reasoningEffort?: string | null, approvalReviewer: ApprovalReviewer | null, antigravityPermissionMode?: AntigravityPermissionMode | null, systemPrompt: string | null, skills: Array<string> | null, skillIsolation: boolean | null, inheritGlobalMemory?: boolean | null, permissions?: AgentPermissions | null, color?: string | null, };
+export type CreateAgentParams = { name: string, title: string | null, description: string | null, codexAccountId?: string | null, runtime: RuntimeKind, model: string, effort: Effort | null, reasoningEffort?: string | null, approvalReviewer: ApprovalReviewer | null, antigravityPermissionMode?: AntigravityPermissionMode | null, dshPermissionMode?: DshPermissionMode | null, systemPrompt: string | null, skills: Array<string> | null, skillIsolation: boolean | null, inheritGlobalMemory?: boolean | null, permissions?: AgentPermissions | null, color?: string | null, };

@@ -3,9 +3,9 @@ import { ModelSelect } from "./ModelControls";
 import { CodexAccountSelect } from "./CodexAccounts";
 import { t } from "../lib/i18n";
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import type { CodexAccount, AddGroupMemberParams, Agent, AgentPermissions, AntigravityPermissionMode, ApprovalReviewer, CreateAgentParams, Group, RuntimeKind } from "../protocol";
+import type { CodexAccount, AddGroupMemberParams, Agent, AgentPermissions, AntigravityPermissionMode, ApprovalReviewer, CreateAgentParams, DshPermissionMode, Group, RuntimeKind } from "../protocol";
 import { useApp } from "../state";
-import { antigravityPermissionModes } from "../lib/antigravityPermissions";
+import { antigravityPermissionModes, dshPermissionModes } from "../lib/antigravityPermissions";
 import { approvalReviewerLabel, effortBucket, formatEffortLabel, runtimeLabel } from "../lib/format";
 import { AddGroupIcon, GroupBadge, UnsetIcon } from "./choiceIcons";
 import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
@@ -228,6 +228,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
   const [savingPerm, setSavingPerm] = useState(false);
   const { bot, permissions, skillIsolation } = agent;
   const antigravityMode = antigravityPermissionModes.find((mode) => mode.value === agent.antigravityPermissionMode);
+  const dshMode = dshPermissionModes.find((mode) => mode.value === agent.dshPermissionMode);
   const memberships = (bootstrap?.memberships ?? []).filter((entry) => entry.agentId === agent.id);
   const canJoinGroup = bootstrap?.groups.some((group) => !memberships.some((entry) => entry.groupId === group.id));
   const botGroupName = bot?.groupId
@@ -304,6 +305,12 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
             <>
               <dt>{t("默认审批模式")}</dt>
               <dd>{t(antigravityMode?.name ?? "需审批")}</dd>
+            </>
+          ) : null}
+          {agent.runtime === "dsh" ? (
+            <>
+              <dt>{t("默认审批模式")}</dt>
+              <dd>{t(dshMode?.name ?? "需审批")}</dd>
             </>
           ) : null}
         </dl>
@@ -542,6 +549,9 @@ export function AgentFormModal({
   const [antigravityPermissionMode, setAntigravityPermissionMode] = useState<AntigravityPermissionMode | undefined>(
     agent?.antigravityPermissionMode ?? undefined,
   );
+  const [dshPermissionMode, setDshPermissionMode] = useState<DshPermissionMode | undefined>(
+    agent?.dshPermissionMode ?? undefined,
+  );
   const [systemPrompt, setSystemPrompt] = useState(agent?.systemPrompt ?? "");
   const [permissions, setPermissions] = useState<AgentPermissions>(
     agent?.permissions ?? { canWrite: true, canNetwork: true, canRunCommands: true, allowedMachines: ["local"] },
@@ -630,6 +640,7 @@ export function AgentFormModal({
         reasoningEffort: activeEffort,
         approvalReviewer: runtime === "codex" ? approvalReviewer : ("user" as const),
         antigravityPermissionMode: runtime === "antigravity" ? antigravityPermissionMode : undefined,
+        dshPermissionMode: runtime === "dsh" ? dshPermissionMode : undefined,
         systemPrompt: systemPrompt.trim(),
         permissions,
         inheritGlobalMemory,
@@ -784,6 +795,25 @@ export function AgentFormModal({
             </div>
             <p id={`${fieldId}-antigravity-permission-help`} className="agent-form-help">
               {t("用于此 Agent 的新会话和 Todo 自动开工。所选模式不可用时优先使用「需审批」。")}
+            </p>
+          </>
+        ) : null}
+        {runtime === "dsh" ? (
+          <>
+            <div>
+              <div className="field-label" id="dsh-permission-label">{t("默认审批模式")}</div>
+              <ChoiceSelect
+                aria-labelledby="dsh-permission-label"
+                aria-describedby={`${fieldId}-dsh-permission-help`}
+                value={dshPermissionMode ?? "default"}
+                options={dshPermissionModes.map(({ value, name, description }) => ({
+                  value, label: t(name), detail: t(description),
+                }))}
+                onChange={setDshPermissionMode}
+              />
+            </div>
+            <p id={`${fieldId}-dsh-permission-help`} className="agent-form-help">
+              {t("用于此 Agent 的新会话和 Todo 自动开工，也可在单个会话底栏随时切换。")}
             </p>
           </>
         ) : null}

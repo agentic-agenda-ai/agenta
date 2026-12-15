@@ -599,3 +599,104 @@ for line in sys.stdin:
     consumer.abort();
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_it() {
+    use agenta_protocol::DshPermissionMode;
+
+    let state = fixture().await;
+    let agent: Agent = serde_json::from_value(
+        dispatch(
+            &state,
+            "agent.create",
+            Some(json!({
+                "name": "DSH developer", "runtime": "dsh", "model": "deepseek-v4",
+                "dshPermissionMode": "accept-edits",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        agent.dsh_permission_mode,
+        Some(DshPermissionMode::AcceptEdits)
+    );
+    for (mode, expected) in [
+        ("full-access", DshPermissionMode::FullAccess),
+        ("default", DshPermissionMode::Default),
+    ] {
+        dispatch(
+            &state,
+            "agent.update",
+            Some(json!({ "agentId": agent.id, "dshPermissionMode": mode })),
+        )
+        .await
+        .unwrap();
+        let saved = state.store.get_agent(&agent.id).await.unwrap().unwrap();
+        assert_eq!(saved.dsh_permission_mode, Some(expected));
+    }
+
+    let mut session = launch(
+        &state,
+        json!({ "agentId": agent.id, "temporaryWorkspace": true }),
+    )
+    .await
+    .unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.runtime = RuntimeKind::Dsh;
+    session.status = SessionStatus::Running;
+    session.acp_options = None;
+    state.store.save_session(&session).await.unwrap();
+
+    for value in ["full-access", "accept-edits", "default"] {
+        let updated: Session = serde_json::from_value(
+            dispatch(
+                &state,
+                "session.configureAcpOption",
+                Some(json!({
+                    "sessionId": session.id,
+                    "configId": "mode",
+                    "value": value,
+                })),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let selections = updated.acp_options.unwrap();
+        assert!(selections
+            .iter()
+            .any(|selection| selection.config_id == "mode" && selection.value == value));
+    }
+    let rejected_auto = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id,
+            "configId": "mode",
+            "value": "auto",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected_auto.message.contains("不支持"));
+
+    let switched = dispatch(
+        &state,
+        "agent.update",
+        Some(json!({ "agentId": agent.id, "runtime": "codex", "model": "gpt-5" })),
+    )
+    .await
+    .unwrap();
+    assert!(switched.get("dshPermissionMode").is_none());
+    let rejected_codex = dispatch(
+        &state,
+        "agent.update",
+        Some(json!({ "agentId": agent.id, "dshPermissionMode": "full-access" })),
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected_codex.message.contains("仅适用于 DeepSeek Harness"));
+    cleanup(state).await;
+}

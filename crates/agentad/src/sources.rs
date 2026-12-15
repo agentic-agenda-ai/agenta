@@ -791,6 +791,7 @@ mod tests {
             approval_reviewer: Default::default(),
             codex_account_id: None,
             antigravity_permission_mode: None,
+            dsh_permission_mode: None,
             system_prompt: String::new(),
             skills: Vec::new(),
             skill_isolation: false,

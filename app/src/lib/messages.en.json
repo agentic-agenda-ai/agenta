@@ -2479,5 +2479,6 @@
   "切换账号": "Switch account",
   "自定义": "Custom",
   "正在退出登录…": "Signing out…",
-  "密钥验证失败，请检查密钥及代理设置": "Could not verify the API key. Check the key and proxy settings."
+  "密钥验证失败，请检查密钥及代理设置": "Could not verify the API key. Check the key and proxy settings.",
+  "用于此 Agent 的新会话和 Todo 自动开工，也可在单个会话底栏随时切换。": "Used for new sessions and Todo auto-starts with this agent; you can also switch anytime in the conversation footer."
 }

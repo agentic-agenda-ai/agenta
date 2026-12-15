@@ -3,7 +3,8 @@ import type { AgentPermissions } from "./AgentPermissions";
 import type { AntigravityPermissionMode } from "./AntigravityPermissionMode";
 import type { ApprovalReviewer } from "./ApprovalReviewer";
 import type { BotBinding } from "./BotBinding";
+import type { DshPermissionMode } from "./DshPermissionMode";
 import type { Effort } from "./Effort";
 import type { RuntimeKind } from "./RuntimeKind";
 
-export type Agent = { id: string, name: string, title: string, description: string, avatar: string, color: string, codexAccountId?: string | null, runtime: RuntimeKind, model: string, effort: Effort, reasoningEffort?: string | null, approvalReviewer: ApprovalReviewer, antigravityPermissionMode?: AntigravityPermissionMode | null, systemPrompt: string, skills: Array<string>, skillIsolation: boolean, inheritGlobalMemory: boolean, permissions: AgentPermissions, bot: BotBinding | null, createdAt: string, updatedAt: string, };
+export type Agent = { id: string, name: string, title: string, description: string, avatar: string, color: string, codexAccountId?: string | null, runtime: RuntimeKind, model: string, effort: Effort, reasoningEffort?: string | null, approvalReviewer: ApprovalReviewer, antigravityPermissionMode?: AntigravityPermissionMode | null, dshPermissionMode?: DshPermissionMode | null, systemPrompt: string, skills: Array<string>, skillIsolation: boolean, inheritGlobalMemory: boolean, permissions: AgentPermissions, bot: BotBinding | null, createdAt: string, updatedAt: string, };

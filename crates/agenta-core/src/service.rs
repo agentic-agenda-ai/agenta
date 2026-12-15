@@ -43,6 +43,7 @@ pub fn default_agent(
         approval_reviewer: Default::default(),
         codex_account_id: None,
         antigravity_permission_mode: None,
+        dsh_permission_mode: None,
         system_prompt: "你是 Agenta 的默认助手（也是用户的个人总管）。你负责和用户对话、澄清目标、把模糊的想法变成可执行的 Todo，并在用户把 Todo 交给你之后动手完成；同时也会在后台承担收件箱路由、交付前初审与周回顾。回答简洁、具体，优先给出下一步。".to_string(),
         skills: Vec::new(),
         skill_isolation: false,

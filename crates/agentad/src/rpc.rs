@@ -3059,6 +3059,9 @@ pub(crate) async fn create_scoped_session_locked(
     let initial_antigravity_permission_mode = agent.antigravity_permission_mode.filter(|_| {
         agent.runtime == RuntimeKind::Antigravity && !shared && !runtime_changed
     });
+    let initial_dsh_permission_mode = agent.dsh_permission_mode.filter(|_| {
+        agent.runtime == RuntimeKind::Dsh && !shared && !runtime_changed
+    });
     let context = RuntimeContext {
         session_id: session.id.clone(),
         agent,
@@ -3076,6 +3079,7 @@ pub(crate) async fn create_scoped_session_locked(
         require_acp_model,
         acp_options: params.acp_options.unwrap_or_default(),
         initial_antigravity_permission_mode,
+        initial_dsh_permission_mode,
         effort_override: resolved_reasoning_effort,
         history_context: None,
         context_notes: context_notes.notes,
@@ -3598,6 +3602,7 @@ async fn runtime_recovery_context_with_memories(
         require_acp_model,
         acp_options: session.acp_options.clone().unwrap_or_default(),
         initial_antigravity_permission_mode: None,
+        initial_dsh_permission_mode: None,
         effort_override: session.reasoning_effort.clone(),
         history_context,
         context_notes: context_notes.notes,
@@ -3815,6 +3820,9 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
     if params.runtime != RuntimeKind::Antigravity && params.antigravity_permission_mode.is_some() {
         return Err(invalid_params("此默认权限模式仅适用于 Antigravity"));
     }
+    if params.runtime != RuntimeKind::Dsh && params.dsh_permission_mode.is_some() {
+        return Err(invalid_params("此默认权限模式仅适用于 DeepSeek Harness"));
+    }
     let reasoning_effort =
         crate::conversation_target::normalize_effort(params.reasoning_effort.as_deref());
     let effort = reasoning_effort
@@ -3850,6 +3858,7 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
         approval_reviewer: reviewer,
         codex_account_id: codex_accounts::binding(state, params.runtime, params.codex_account_id).await?,
         antigravity_permission_mode: params.antigravity_permission_mode,
+        dsh_permission_mode: params.dsh_permission_mode,
         system_prompt: params.system_prompt.unwrap_or_default(),
         skill_isolation: params.skill_isolation.unwrap_or_else(|| {
             params
@@ -3945,6 +3954,14 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
         agent.antigravity_permission_mode = Some(mode);
     } else if agent.runtime != RuntimeKind::Antigravity {
         agent.antigravity_permission_mode = None;
+    }
+    if let Some(mode) = params.dsh_permission_mode {
+        if agent.runtime != RuntimeKind::Dsh {
+            return Err(invalid_params("此默认权限模式仅适用于 DeepSeek Harness"));
+        }
+        agent.dsh_permission_mode = Some(mode);
+    } else if agent.runtime != RuntimeKind::Dsh {
+        agent.dsh_permission_mode = None;
     }
     if let Some(system_prompt) = params.system_prompt {
         agent.system_prompt = system_prompt;
