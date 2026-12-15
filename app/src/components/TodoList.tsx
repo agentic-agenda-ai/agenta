@@ -190,7 +190,7 @@ export function TodoRow({
   const headingStatus = resultStatusNode ?? statusNode;
   const draftBadge = hasDraft ? (
     <span className="todo-draft-badge" title={t("有未发送的草稿")}>
-      <Pencil size={10.5} strokeWidth={1.9} aria-hidden="true" />
+      <Pencil size={10} strokeWidth={1.9} aria-hidden="true" />
       <span>{t("草稿")}</span>
     </span>
   ) : null;

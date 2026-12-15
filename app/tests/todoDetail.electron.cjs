@@ -1457,8 +1457,35 @@ async function run() {
     await click(".todo-row", "Direct agent fixture");
     await tab("对话");
     await fieldHas('.todo-session-body [data-composer-input="true"]', "Unsent todo draft");
+    const measureDraftLayout = () => page(() => {
+      const listPane = document.querySelector(".list-pane");
+      const row = [...document.querySelectorAll(".list-pane .todo-row")].find((el) =>
+        el.textContent.includes("Direct agent fixture"),
+      );
+      const listRect = listPane?.getBoundingClientRect();
+      const rowRect = row?.getBoundingClientRect();
+      return {
+        listWidth: listRect?.width ?? 0,
+        rowWidth: rowRect?.width ?? 0,
+        rowHeight: rowRect?.height ?? 0,
+      };
+    });
+    const draftLayoutBefore = await measureDraftLayout();
     await setField('.todo-session-body [data-composer-input="true"]', "");
     await rowHasDraft("Direct agent fixture", false);
+    const draftLayoutAfter = await measureDraftLayout();
+    assert.ok(
+      Math.abs(draftLayoutBefore.rowHeight - draftLayoutAfter.rowHeight) <= 0.1,
+      `Todo row height should not jump when .todo-draft-badge toggles (before=${draftLayoutBefore.rowHeight}, after=${draftLayoutAfter.rowHeight})`,
+    );
+    assert.ok(
+      Math.abs(draftLayoutBefore.rowWidth - draftLayoutAfter.rowWidth) <= 0.1,
+      `Todo row width should not change when .todo-draft-badge toggles (before=${draftLayoutBefore.rowWidth}, after=${draftLayoutAfter.rowWidth})`,
+    );
+    assert.ok(
+      Math.abs(draftLayoutBefore.listWidth - draftLayoutAfter.listWidth) <= 0.1,
+      `List pane width should not change when .todo-draft-badge toggles (before=${draftLayoutBefore.listWidth}, after=${draftLayoutAfter.listWidth})`,
+    );
     await click(".todo-row", "Delegation fixture");
     await tab("协作关系");
     await click(delegateEdge);
