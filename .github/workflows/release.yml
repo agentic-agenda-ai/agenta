@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (for example v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  macos-release:
+    name: Build macOS arm64 release
+    runs-on: macos-14
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out requested tag when it exists
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG//[[:space:]]/}"
+          if [[ -z "$TAG" ]]; then
+            echo "::error::Release tag is empty."
+            exit 1
+          fi
+          git fetch --tags --force
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git checkout --detach "$TAG"
+          else
+            echo "Tag $TAG does not exist yet; it will be created from $GITHUB_SHA."
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Verify tag matches app version
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG//[[:space:]]/}"
+          if [[ -z "$TAG" ]]; then
+            echo "::error::Release tag is empty."
+            exit 1
+          fi
+          VERSION="$(node -p "require('./app/package.json').version")"
+          EXPECTED="v${VERSION}"
+          if [[ "$TAG" != "$EXPECTED" ]]; then
+            echo "::error::Release tag '$TAG' does not match app/package.json version '$VERSION' (expected '$EXPECTED')."
+            exit 1
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Verify Apple Silicon runner
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          if [[ "$ARCH" != "arm64" ]]; then
+            echo "::error::This release workflow must run on Apple Silicon (arm64); got '$ARCH'."
+            exit 1
+          fi
+
+      - name: Install app dependencies
+        run: npm --prefix app ci
+
+      - name: Package macOS app
+        run: AGENTA_CODESIGN_IDENTITY="-" env -u ELECTRON_RUN_AS_NODE ./scripts/package-mac.sh
+
+      - name: Verify DMG and write checksum
+        run: |
+          set -euo pipefail
+          DMG="dist-mac/Agenta-${VERSION}-arm64.dmg"
+          if [[ ! -f "$DMG" ]]; then
+            echo "::error::Expected DMG was not produced: $DMG"
+            exit 1
+          fi
+          hdiutil verify "$DMG"
+          (
+            cd dist-mac
+            shasum -a 256 "Agenta-${VERSION}-arm64.dmg" > "Agenta-${VERSION}-arm64.dmg.sha256"
+          )
+          cat "dist-mac/Agenta-${VERSION}-arm64.dmg.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DMG="dist-mac/Agenta-${VERSION}-arm64.dmg"
+          SHA="dist-mac/Agenta-${VERSION}-arm64.dmg.sha256"
+          NOTES="$(mktemp "${TMPDIR:-/tmp}/agenta-release-notes.XXXXXX")"
+          cat > "$NOTES" <<EOF
+          Agenta ${VERSION} for macOS.
+
+          ## 安装
+          - 系统要求：macOS 13 或更新版本，Apple Silicon（arm64）。
+          - 下载 \`Agenta-${VERSION}-arm64.dmg\`，打开后把 Agenta 拖入 Applications（应用程序）。
+          - 首次打开前，在终端执行：
+
+            \`\`\`bash
+            xattr -cr /Applications/Agenta.app
+            \`\`\`
+
+          - 启动 Agenta，在引导页或「设置 → 运行时与账号」配置本机已安装并登录的 Codex、Antigravity 或 DSH 运行时。
+
+          ## 校验下载
+          在包含安装包和校验文件的目录执行：
+
+          \`\`\`bash
+          shasum -a 256 -c Agenta-${VERSION}-arm64.dmg.sha256
+          \`\`\`
+          EOF
+          TARGET="$(git rev-parse HEAD)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Agenta ${VERSION}" --notes-file "$NOTES"
+            gh release upload "$TAG" "$DMG" "$SHA" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$SHA" \
+              --title "Agenta ${VERSION}" \
+              --notes-file "$NOTES" \
+              --target "$TARGET"
+          fi
