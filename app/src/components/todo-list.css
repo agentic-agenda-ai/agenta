@@ -50,6 +50,10 @@
   border-top: 0;
 }
 
+.todo-rows + .todo-rows > div:first-child > .todo-group-title.list-group-title {
+  border-top: 1px solid var(--border);
+}
+
 .todo-rows .todo-group-title[data-stage="in_progress"] {
   color: var(--text);
 }
@@ -73,7 +77,7 @@
 }
 
 :is(.todo-group-title, .todo-stage-icon)[data-stage] { --stage-color: var(--muted); }
-:is(.todo-group-title, .todo-stage-icon):is([data-stage="in_progress"], [data-stage="followup"], [data-stage="review"]) {
+:is(.todo-group-title, .todo-stage-icon):is([data-stage="in_progress"], [data-stage="followup"], [data-stage="review"], [data-stage="pinned"]) {
   --stage-color: var(--text-accent);
 }
 :is(.todo-group-title, .todo-stage-icon):is([data-stage="needs_me"], [data-stage="approval"], [data-stage="attention"], [data-stage="missed_start"]) {
@@ -233,6 +237,7 @@
 .todo-item .todo-item-next:has(> :is(svg, .running-spinner))::before { content: none; }
 .todo-item-next[data-step="prerequisite"] { color: var(--text-warning); font-weight: 520; }
 .todo-item-next[data-step="followup"] { color: var(--text-accent); font-weight: 530; }
+.todo-item .todo-item-next[data-due="true"],
 .todo-item-next[data-due="true"] { color: var(--text-warning); font-weight: 550; }
 .todo-item .todo-meta {
   flex: 1 1 auto;

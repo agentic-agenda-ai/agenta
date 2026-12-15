@@ -142,6 +142,17 @@ export function todoSessionFollowupDetails(
   return followups;
 }
 
+function keepEarliestSessionFollowup(
+  followups: Map<string, ActiveSessionFollowup>,
+  sessionId: string,
+  candidate: ActiveSessionFollowup,
+) {
+  const previous = followups.get(sessionId);
+  if (!previous || Date.parse(candidate.nextRunAt) < Date.parse(previous.nextRunAt)) {
+    followups.set(sessionId, candidate);
+  }
+}
+
 export function todoSessionFollowups(
   todo: FollowupTodo,
   sessions: readonly Session[],
@@ -149,6 +160,37 @@ export function todoSessionFollowups(
 ): Map<string, string> {
   const details = todoSessionFollowupDetails(todo, sessions, routines);
   return new Map([...details.entries()].map(([id, detail]) => [id, detail.nextRunAt]));
+}
+
+export function conversationSessionFollowups(
+  todos: readonly FollowupTodo[],
+  sessions: readonly Session[],
+  routines: readonly Routine[],
+): Map<string, ActiveSessionFollowup> {
+  const followups = new Map<string, ActiveSessionFollowup>();
+  if (!routines.length) return followups;
+  for (const todo of todos) {
+    if (todo.status === "archived") continue;
+    for (const [sessionId, detail] of todoSessionFollowupDetails(todo, sessions, routines)) {
+      keepEarliestSessionFollowup(followups, sessionId, detail);
+    }
+  }
+  const sessionsById = new Map(sessions.map((session) => [session.id, session]));
+  for (const routine of routines) {
+    if (!routine.enabled || !routine.originSessionId || routine.todoId) continue;
+    if (!routine.nextRunAt || !Number.isFinite(Date.parse(routine.nextRunAt))) continue;
+    const target = sessionsById.get(routine.originSessionId);
+    if (!target || target.pendingApproval || target.status === "archived" || target.status === "completed") continue;
+    if (target.status !== "waiting_input" && target.status !== "interrupted") continue;
+    keepEarliestSessionFollowup(followups, target.id, {
+      id: routine.id,
+      nextRunAt: routine.nextRunAt,
+      prompt: routine.prompt,
+      cadence: routine.cadence,
+      canCancel: true,
+    });
+  }
+  return followups;
 }
 
 function runningTodoStep(session: Session, label?: string): TodoNextStep {

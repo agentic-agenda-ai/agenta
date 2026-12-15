@@ -1306,12 +1306,12 @@ body[data-pane-resizing="col"] {
 }
 
 .todo-meta > .source-chip,
-.todo-row[data-todo-id] .todo-item-subline > :is(.todo-unread-line, .need-line) {
+.todo-row.todo-item .todo-item-subline > :is(.todo-unread-line, .need-line) {
   gap: 5px;
   padding-inline-start: 2px;
 }
 
-.todo-row[data-todo-id] .todo-item-heading > :is(.todo-unread-line, .need-line) {
+.todo-row.todo-item .todo-item-heading > :is(.todo-unread-line, .need-line) {
   gap: 6px;
   padding-inline: 0 2px;
 }

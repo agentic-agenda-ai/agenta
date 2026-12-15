@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { conversationRecovery, conversationRunningLabel, latestRestartRecoveryPhase } from "../src/lib/conversationRecovery.ts";
+import {
+  conversationRecovery, conversationRowStatus, conversationRunningLabel, latestRestartRecoveryPhase,
+} from "../src/lib/conversationRecovery.ts";
 import { todoNextSteps } from "../src/lib/todoLifecycle.ts";
 
 const session = { id: "session", todoId: "todo", status: "running", turnId: "active" };
@@ -80,4 +82,57 @@ test("only the current session's pending network continuation can be cancelled",
   assert.equal(conversationRecovery(failed, [...history, event("notice", {
     networkRecovery: { phase: "cancelled" },
   })]).kind, "cancelled");
+});
+
+test("conversationRowStatus prioritizes attention, running, followups, failures, and unread state uniformly", () => {
+  const base = { id: "s1", status: "waiting_input", turnId: null, pendingApproval: null, unread: false, lastTurnOutcome: null };
+  assert.equal(conversationRowStatus({ ...base, status: "archived", unread: true, pendingApproval: { title: "Allow" } },
+    { connected: true, hasPendingQuestion: true }), undefined);
+  assert.deepEqual(conversationRowStatus({
+    ...base,
+    status: "running",
+    unread: true,
+    pendingApproval: { title: "Confirm deploy" },
+  }, {
+    connected: true,
+    hasPendingQuestion: true,
+    followup: { nextRunAt: "2026-12-04T09:00:00Z", prompt: "Recheck" },
+  }), { kind: "approval", label: "待审批", hint: "Confirm deploy" });
+  assert.deepEqual(conversationRowStatus({ ...base, status: "running", unread: true }, {
+    connected: true,
+    hasPendingQuestion: true,
+    pendingQuestionHint: "Ship release?",
+    followup: { nextRunAt: "2026-12-04T09:00:00Z", prompt: "Recheck" },
+  }), { kind: "attention", label: "待回答", hint: "Ship release?" });
+  assert.deepEqual(conversationRowStatus({ ...base, status: "starting" }, { connected: true }), {
+    kind: "running", label: "启动中",
+  });
+  assert.deepEqual(conversationRowStatus({ ...session, unread: true }, {
+    events,
+    connected: true,
+    followup: { nextRunAt: "2026-12-04T09:00:00Z" },
+  }), { kind: "running", label: "模型正在重连…" });
+  assert.deepEqual(conversationRowStatus({ ...session }, { connected: false }), {
+    kind: "running", label: "与 Agenta 后台服务断开", disconnected: true,
+  });
+  assert.deepEqual(conversationRowStatus({ ...base, status: "interrupted", unread: true }, {
+    connected: true,
+    followup: { nextRunAt: "2026-12-04T09:00:00Z", prompt: "Poll job" },
+    now: Date.parse("2026-12-04T08:00:00Z"),
+  }), { kind: "followup", at: "2026-12-04T09:00:00Z", prompt: "Poll job", due: false });
+  assert.deepEqual(conversationRowStatus(base, {
+    connected: true,
+    followup: { nextRunAt: "2026-12-04T09:00:00Z" },
+    now: Date.parse("2026-12-04T09:00:00Z"),
+  }), { kind: "followup", at: "2026-12-04T09:00:00Z", due: true });
+  assert.deepEqual(conversationRowStatus({ ...base, status: "failed", unread: true }, { connected: true }), {
+    kind: "failed",
+  });
+  assert.deepEqual(conversationRowStatus({ ...base, status: "waiting_input", lastTurnOutcome: "interrupted", unread: true }, {
+    connected: true,
+  }), { kind: "interrupted" });
+  assert.deepEqual(conversationRowStatus({ ...base, status: "waiting_input", lastTurnOutcome: "completed", unread: true }, {
+    connected: true,
+  }), { kind: "unread", label: "有新回复" });
+  assert.equal(conversationRowStatus({ ...base, lastTurnOutcome: "completed" }, { connected: true }), undefined);
 });

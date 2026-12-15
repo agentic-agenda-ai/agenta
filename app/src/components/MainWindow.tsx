@@ -1,6 +1,6 @@
 import { t } from "../lib/i18n";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronLeft, Pencil, Plus } from "lucide-react";
+import { ChevronLeft, CircleAlert, Clock3, MessageSquare, Pencil, Pin, Plus, Search, ShieldCheck } from "lucide-react";
 import {
   BOARD_DETAIL_DEFAULT_WIDTH,
   BOARD_DETAIL_MAX_WIDTH,
@@ -23,7 +23,7 @@ import type { ArchiveSessionParams, PendingAction, Project, ResolveActionParams,
   Todo, UpdateSessionSidebarParams, Workspace } from "../protocol";
 import { useApp } from "../state";
 import type { Layout, TodoFilters as TodoFilterValues, TodoShortcut, View } from "../types";
-import { relativeTime, sessionStatusLabel } from "../lib/format";
+import { dateTime, followupLabel, relativeTime } from "../lib/format";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { inboxSection } from "../lib/inbox";
 import { useDesktopNotifications } from "../lib/notifications";
@@ -31,9 +31,10 @@ import { usePreferences } from "../lib/preferences";
 import { matchesShortcut, shortcutAria, shortcutLabel, type CaptureShortcutState } from "../lib/shortcuts";
 import { emptyTodoFilters, filterTodos, matchesAssignee, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
 import { collectDraftTargets, useDraftKeys } from "../lib/conversation-drafts";
-import { isChiefReviewActive, isScheduledTodoFollowup, sessionTurnOutcome, todoAttention, todoNextSteps,
-  turnOutcomeLabel, type TodoUnreadResult } from "../lib/todoLifecycle";
-import { conversationRunningLabel } from "../lib/conversationRecovery";
+import { conversationSessionFollowups, isChiefReviewActive, isScheduledTodoFollowup, sessionTurnOutcome,
+  todoAttention, todoNextSteps, turnOutcomeLabel, type ActiveSessionFollowup, type TodoUnreadResult } from "../lib/todoLifecycle";
+import { conversationRowStatus, conversationRunningLabel, type ConversationRowStatus } from "../lib/conversationRecovery";
+import { syncElementAnimations } from "../lib/visibleAnimation";
 import { sortTodos, todayTodos, upcomingTodos, todoSearchTerms, type TodoSort } from "../lib/todoAgenda";
 import { Sidebar, type SidebarRowActivity } from "./Sidebar";
 import { EnvironmentFrame } from "./EnvironmentFrame";
@@ -41,7 +42,7 @@ import { WorkActivity, type WorkActivityItem, type WorkActivityKind } from "./Wo
 import { SpaceAttention } from "./SpaceAttention";
 import { SpaceAgenda } from "./SpaceAgenda";
 import { TodoFilters } from "./TodoFilters";
-import { TodoList } from "./TodoList";
+import { TodoList, TodoTurnResult } from "./TodoList";
 import { TodoBoard } from "./TodoBoard";
 import { TodoDetail } from "./TodoDetail";
 import { InboxView } from "./InboxView";
@@ -182,23 +183,81 @@ function unreadReplyLabel(session?: Session) {
   return t(outcome === "failed" || outcome === "interrupted" ? turnOutcomeLabel[outcome] : "有新回复");
 }
 
-function conversationRowStatus(session: Session, events: SessionEvent[] | undefined, connected: boolean) {
-  const { status, pendingApproval } = session;
-  if (status === "archived") return { label: sessionStatusLabel.archived, tone: "dim" };
-  if (!isIndependentSession(session)) return { label: sessionStatusLabel[status], tone: pendingApproval ? "orange" : "dim" };
-  if (pendingApproval || status === "waiting_approval") return { label: sessionStatusLabel.waiting_approval, tone: "orange" };
+function extractPendingQuestion(session: Session, events: SessionEvent[] | undefined): { active: boolean; hint?: string } {
   const question = events && findPendingQuestion(events, session);
-  if (question && isBlockingQuestion(question) &&
-      (status === "starting" || status === "running" ||
-        (status === "waiting_input" && isPromptDeliveredQuestion(question)))) {
-    return { label: "等待你的回答", tone: "orange" };
-  }
-  if (status === "starting" || status === "running") {
-    return { label: conversationRunningLabel(session, events, connected) ?? sessionStatusLabel[status],
-      tone: connected ? "blue" : "orange" };
-  }
-  if (status === "failed" || status === "interrupted") {
-    return { label: sessionStatusLabel[status], tone: "dim", failed: status === "failed" };
+  const active = Boolean(
+    question && isBlockingQuestion(question) &&
+      (session.status === "starting" || session.status === "running" ||
+        (session.status === "waiting_input" && isPromptDeliveredQuestion(question))),
+  );
+  if (!active || !question) return { active: false };
+  const data = question.data as { questions?: Array<{ question?: unknown }>; prompt?: unknown } | null;
+  const raw = (typeof data?.questions?.[0]?.question === "string" && data.questions[0].question)
+    || (typeof data?.prompt === "string" && data.prompt)
+    || question.text
+    || undefined;
+  return { active: true, hint: raw?.trim() || undefined };
+}
+
+function renderConversationStatus(status: ConversationRowStatus | undefined) {
+  if (!status) return null;
+  switch (status.kind) {
+    case "approval":
+    case "attention":
+      return (
+        <span
+          className="todo-item-next need-line"
+          data-step={status.kind}
+          title={[t(status.label), status.hint].filter(Boolean).join(" · ")}
+        >
+          <span className="todo-item-status-text">
+            <span className="todo-item-label">{t(status.label)}</span>
+          </span>
+        </span>
+      );
+    case "running":
+      return (
+        <span
+          className="todo-item-next todo-running-line"
+          data-step="running"
+          data-due={status.disconnected ? "true" : undefined}
+          title={t(status.label)}
+        >
+          {status.disconnected
+            ? <CircleAlert size={13} aria-hidden="true" />
+            : <span ref={syncElementAnimations} className="running-spinner" aria-hidden="true" />}
+          <span className="todo-item-status-text">
+            <span className="todo-item-label">{t(status.label)}</span>
+          </span>
+        </span>
+      );
+    case "followup": {
+      const text = followupLabel(status.at);
+      return (
+        <span
+          className="todo-item-next todo-followup-line"
+          data-step="followup"
+          data-due={status.due ? "true" : undefined}
+          title={[text, status.prompt].filter(Boolean).join(" · ")}
+        >
+          <Clock3 className="followup-clock" size={14} aria-hidden="true" />
+          <span className="todo-item-status-text">
+            <span className="todo-item-label">{status.due ? `${t("已到期")} · ${text}` : text}</span>
+          </span>
+        </span>
+      );
+    }
+    case "failed":
+    case "interrupted":
+      return <TodoTurnResult outcome={status.kind} />;
+    case "unread":
+      return (
+        <span className="todo-item-next todo-unread-line" data-step="unread" title={t(status.label)}>
+          <span className="todo-item-status-text">
+            <span className="todo-item-label">{t(status.label)}</span>
+          </span>
+        </span>
+      );
   }
 }
 
@@ -210,8 +269,8 @@ const conversationSections = {
 type ConversationBucket = keyof typeof conversationSections;
 
 function ConversationList({
-  sessions, messages = [], selectedSessionId, selectedMessage, linkSeq, workspaces, draftSessionIds, onSelect, onSessionMenu,
-  heading, emptyTitle, groupPinned = false,
+  sessions, messages = [], selectedSessionId, selectedMessage, linkSeq, workspaces, draftSessionIds,
+  sessionFollowups, onSelect, onSessionMenu, heading, emptyTitle, groupPinned = false,
 }: {
   sessions: Session[];
   messages?: ConversationMessageMatch[];
@@ -220,6 +279,7 @@ function ConversationList({
   linkSeq?: number;
   workspaces?: Workspace[];
   draftSessionIds?: ReadonlySet<string>;
+  sessionFollowups?: ReadonlyMap<string, ActiveSessionFollowup>;
   onSelect: (session: Session, seq?: number) => void;
   onSessionMenu?: (anchor: SessionMenuAnchor) => void;
   heading?: string;
@@ -247,96 +307,143 @@ function ConversationList({
     sections[pinned ? "pinned" : "active"].push(session);
   }
 
-  function renderRows(bucket: ConversationBucket) {
-    const rows = sections[bucket];
-    if (!rows.length) return [];
-    return [
-      sections.pinned.length > 0
-        ? <div key={bucket} className="list-group-title" data-conversation-section={bucket}>{t(conversationSections[bucket])}</div>
-        : null,
-      ...rows.map((session) => {
-        const title = sessionTitle(session);
-        const selected = !currentMessage && session.id === selectedSessionId;
-        const hasMenu = Boolean(onSessionMenu && isIndependentSession(session));
-        const status = conversationRowStatus(session, eventsBySession[session.id], connection === "online");
-        const workspace = workspaces && (session.workspaceId
-          ? workspaces.find((entry) => entry.id === session.workspaceId)?.name
-          : t("临时工作区"));
-        return (
-          <button
-            type="button"
-            className={`todo-row${selected ? " selected" : ""}${session.unread && !session.pendingApproval && !["starting", "running"].includes(session.status) ? " is-unread" : ""}`}
-            key={session.id}
-            data-conversation-nav
-            data-conversation-bucket={bucket}
-            data-conversation-session={session.id}
-            aria-current={selected || undefined}
-            aria-haspopup={hasMenu ? "menu" : undefined}
-            aria-keyshortcuts={hasMenu ? "Shift+F10 ContextMenu" : undefined}
-            onContextMenu={hasMenu ? (event) => {
-              event.preventDefault();
-              focusedRow.current = event.currentTarget;
-              onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left: event.clientX, top: event.clientY });
-            } : undefined}
-            onKeyDown={hasMenu ? (event) => {
-              if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
-              event.preventDefault();
-              focusedRow.current = event.currentTarget;
-              const { left, bottom } = event.currentTarget.getBoundingClientRect();
-              onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left, top: bottom });
-            } : undefined}
-            onFocus={(event) => { focusedRow.current = event.currentTarget; }}
-            onClick={() => onSelect(session, linkSeq)}
-          >
-            <span className="todo-title" title={title}>{title}</span>
-            <span className="todo-meta">
-              {status ? (
-                <span className={`chip ${status.tone}`} style={status.failed ? { color: "var(--text-danger)" } : undefined}>
-                  {t(status.label)}
+  function renderSessionRow(session: Session, bucket: ConversationBucket) {
+    const title = sessionTitle(session);
+    const selected = !currentMessage && session.id === selectedSessionId;
+    const hasMenu = Boolean(onSessionMenu && isIndependentSession(session));
+    const events = eventsBySession[session.id];
+    const question = extractPendingQuestion(session, events);
+    const status = conversationRowStatus(session, {
+      events,
+      connected: connection === "online",
+      hasPendingQuestion: question.active,
+      pendingQuestionHint: question.hint,
+      followup: sessionFollowups?.get(session.id),
+    });
+    const isRowRunning = status?.kind === "running";
+    const isRowUnread = Boolean(
+      session.unread && session.status !== "archived" &&
+        status?.kind !== "approval" && status?.kind !== "attention" && status?.kind !== "running",
+    );
+    const closed = session.status === "archived";
+    const workspace = workspaces && (session.workspaceId
+      ? workspaces.find((entry) => entry.id === session.workspaceId)?.name
+      : t("临时工作区"));
+    return (
+      <button
+        type="button"
+        className={`todo-row todo-item conversation-item${selected ? " selected" : ""}${isRowRunning ? " is-running" : ""}${isRowUnread ? " is-unread" : ""}`}
+        key={session.id}
+        data-closed={closed ? "" : undefined}
+        data-conversation-nav
+        data-conversation-bucket={bucket}
+        data-conversation-session={session.id}
+        aria-current={selected || undefined}
+        aria-haspopup={hasMenu ? "menu" : undefined}
+        aria-keyshortcuts={hasMenu ? "Shift+F10 ContextMenu" : undefined}
+        onContextMenu={hasMenu ? (event) => {
+          event.preventDefault();
+          focusedRow.current = event.currentTarget;
+          onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left: event.clientX, top: event.clientY });
+        } : undefined}
+        onKeyDown={hasMenu ? (event) => {
+          if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+          event.preventDefault();
+          focusedRow.current = event.currentTarget;
+          const { left, bottom } = event.currentTarget.getBoundingClientRect();
+          onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left, top: bottom });
+        } : undefined}
+        onFocus={(event) => { focusedRow.current = event.currentTarget; }}
+        onClick={() => onSelect(session, linkSeq)}
+      >
+        <span className="todo-item-heading">
+          <span className="todo-title" title={title}>{title}</span>
+          {renderConversationStatus(status)}
+        </span>
+        <span className="todo-item-subline">
+          <span className="todo-meta">
+            {workspace ? <span className="todo-item-owner" title={workspace}>{workspace}</span> : null}
+            {session.todoId ? <span className="todo-item-team">{workspace ? "· Todo" : "Todo"}</span> : null}
+            <span className="todo-meta-end">
+              {draftSessionIds?.has(session.id) ? (
+                <span className="todo-draft-badge" title={t("有未发送的草稿")}>
+                  <Pencil size={11} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{t("草稿")}</span>
                 </span>
               ) : null}
-              {session.todoId ? <span className="chip dim">Todo</span> : null}
-              {workspace ? <span>{workspace}</span> : null}
-              <span className="todo-meta-end">
-                {draftSessionIds?.has(session.id) ? (
-                  <span className="todo-draft-badge" title={t("有未发送的草稿")}>
-                    <Pencil size={11} strokeWidth={1.9} aria-hidden="true" />
-                    <span>{t("草稿")}</span>
-                  </span>
-                ) : null}
-                <span>{relativeTime(session.updatedAt)}</span>
-              </span>
+              <time className="todo-item-due" dateTime={session.updatedAt} title={dateTime(session.updatedAt)}>
+                {relativeTime(session.updatedAt)}
+              </time>
             </span>
-            {session.pendingApproval && session.status !== "archived" ? (
-              <span className="need-line">{t("● 待批准：")}{session.pendingApproval.title}</span>
-            ) : session.unread && !["starting", "running"].includes(session.status) ? (
-              <span className="todo-unread-line">
-                {t(session.status === "failed" || session.status === "interrupted" ? "有新结果" : "有新回复")}
-              </span>
-            ) : null}
-          </button>
-        );
-      }),
-    ];
+          </span>
+        </span>
+      </button>
+    );
+  }
+
+  function renderBucket(bucket: ConversationBucket) {
+    const rows = sections[bucket];
+    if (!rows.length) return null;
+    return (
+      <div key={bucket}>
+        {sections.pinned.length > 0 ? (
+          <div className="list-group-title todo-group-title" data-stage={bucket}
+            data-conversation-section={bucket} role="heading" aria-level={2}>
+            {bucket === "pinned"
+              ? <Pin size={14} aria-hidden="true" />
+              : <MessageSquare size={14} aria-hidden="true" />}
+            {t(conversationSections[bucket])}
+            <span className="todo-group-count"> · {rows.length}</span>
+          </div>
+        ) : null}
+        {rows.map((session) => renderSessionRow(session, bucket))}
+      </div>
+    );
   }
 
   return (
     <div className="todo-rows" ref={list}>
-      {heading ? <div className="list-group-title">{heading}</div> : null}
-      {[...renderRows("pinned"), ...renderRows("active")]}
-      {messages.length ? <div className="list-group-title">{t("消息")}</div> : null}
-      {messages.map((match) => {
-        const { session, seq, excerpt } = match;
-        const title = sessionTitle(session);
-        const selected = match === currentMessage;
-        return (
-          <button type="button" className={`todo-row${selected ? " selected" : ""}`}
-            key={`${session.id}:${seq}`} data-conversation-nav aria-current={selected || undefined} onClick={() => onSelect(session, seq)}>
-            <span className="todo-title" title={title}>{title}</span>
-            <span className="conversation-search-excerpt">{excerpt}</span>
-          </button>
-        );
-      })}
+      {heading && sessions.length > 0 ? (
+        <div key="headed">
+          <div className="list-group-title todo-group-title" data-stage="approval" role="heading" aria-level={2}>
+            <ShieldCheck size={14} aria-hidden="true" />
+            {heading}
+            <span className="todo-group-count"> · {sessions.length}</span>
+          </div>
+          {[
+            ...sections.pinned.map((session) => renderSessionRow(session, "pinned")),
+            ...sections.active.map((session) => renderSessionRow(session, "active")),
+          ]}
+        </div>
+      ) : (
+        <>
+          {renderBucket("pinned")}
+          {renderBucket("active")}
+        </>
+      )}
+      {messages.length ? (
+        <div key="messages">
+          <div className="list-group-title todo-group-title" data-stage="messages" role="heading" aria-level={2}>
+            <Search size={14} aria-hidden="true" />
+            {t("消息")}
+            <span className="todo-group-count"> · {messages.length}</span>
+          </div>
+          {messages.map((match) => {
+            const { session, seq, excerpt } = match;
+            const title = sessionTitle(session);
+            const selected = match === currentMessage;
+            return (
+              <button type="button" className={`todo-row todo-item${selected ? " selected" : ""}`}
+                key={`${session.id}:${seq}`} data-conversation-nav aria-current={selected || undefined} onClick={() => onSelect(session, seq)}>
+                <span className="todo-item-heading">
+                  <span className="todo-title" title={title}>{title}</span>
+                </span>
+                <span className="conversation-search-excerpt">{excerpt}</span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -530,6 +637,11 @@ export function MainWindow() {
     const inboxCount = (bootstrap?.inbox ?? []).filter((item) => inboxSection(item) === "pending").length;
     return { needsMeTodos, nextSteps, closureBlocks, standaloneApprovals, inboxCount };
   }, [activeSessions, allTodos, bootstrap?.pendingActions, bootstrap?.routines, bootstrap?.inbox, eventsBySession, connection]);
+
+  const conversationFollowups = useMemo(
+    () => conversationSessionFollowups(bootstrap?.todos ?? [], bootstrap?.sessions ?? [], bootstrap?.routines ?? []),
+    [bootstrap?.todos, bootstrap?.sessions, bootstrap?.routines],
+  );
 
   const { activity, baseSidebarActivity, unreadTodoResults } = useMemo(() => {
     const results: WorkActivityItem[] = [];
@@ -1811,6 +1923,7 @@ export function MainWindow() {
                     linkSeq={conversationLink?.seq}
                     workspaces={workspaceView ? undefined : bootstrap.workspaces}
                     draftSessionIds={draftTargets.sessionIds}
+                    sessionFollowups={conversationFollowups}
                     onSelect={selectConversation}
                     onSessionMenu={setSessionMenu}
                     groupPinned={organizeConversations && !conversationQueryText}
@@ -1826,6 +1939,7 @@ export function MainWindow() {
                     selectedSessionId={selectedApproval?.id}
                     workspaces={bootstrap.workspaces}
                     draftSessionIds={draftTargets.sessionIds}
+                    sessionFollowups={conversationFollowups}
                     onSelect={(session) => {
                       setSelectedApprovalId(session.id);
                       setShowNarrowDetail(true);

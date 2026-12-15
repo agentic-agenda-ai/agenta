@@ -766,12 +766,26 @@ async function run() {
     });
     const archivedId = await page(() => window.fixture.search.archivedId);
     const hit = (sessionId, excerpt, seq = 1) => ({ sessionId, seq, title: "Stored hit title", excerpt });
+    const runningRow = row("Running fixture chat");
+    const failedRow = row("Failed fixture chat");
+    const approvalRow = row("Approval fixture chat");
     await shows(`${searchable}[data-conversation-bucket="active"]`, "Searchable fixture chat");
     await absent(`${searchable} .chip`);
-    await shows(`${row("Running fixture chat")} .chip`, "运行中");
-    await shows(`${row("Failed fixture chat")} .chip`, "失败");
-    await shows(`${row("Approval fixture chat")} .chip`, "等你批准");
-    await shows(`${question} .chip`, "等待你的回答");
+    await absent(`${searchable} .todo-item-heading > :is(.todo-item-next, .todo-turn-result)`);
+    await shows(`${runningRow} .todo-item-heading .todo-running-line[data-step="running"]`, "运行中");
+    await until((selector) => Boolean(document.querySelector(selector)), `${runningRow} .todo-item-heading .todo-running-line .running-spinner`);
+    await shows(`${failedRow} .todo-item-heading .todo-turn-result[data-outcome="failed"]`, "执行失败");
+    await shows(`${approvalRow} .todo-item-heading .need-line[data-step="approval"]`, "待审批");
+    assert.match(await page((selector) => document.querySelector(selector)?.getAttribute("title") ?? "",
+      `${approvalRow} .todo-item-heading .need-line[data-step="approval"]`), /Confirm fixture approval/);
+    assert.deepEqual(await page((selector) => {
+      const btn = document.querySelector(selector);
+      return btn ? {
+        children: btn.children.length,
+        hasSublineNeed: Boolean(btn.querySelector(".todo-item-subline .need-line")),
+      } : null;
+    }, approvalRow), { children: 2, hasSublineNeed: false }, "Approval conversation row keeps strict 2-line structure");
+    await shows(`${question} .todo-item-heading .need-line[data-step="attention"]`, "待回答");
     await openMenu(question, true);
     assert.equal(await page((item) => document.querySelector(item).disabled, menuItem("delete")), true);
     await click(menuItem("archive"));
@@ -780,7 +794,20 @@ async function run() {
     await click(`${dialog} button[data-cancel]`);
     await absent(dialog);
     await page(() => window.fixture.search.question("question_resolved", 3));
-    await shows(`${question} .chip`, "运行中");
+    await shows(`${question} .todo-item-heading .todo-running-line[data-step="running"]`, "运行中");
+    const alignment = await page((titles) => {
+      const findRow = (title) => document.querySelector(`.list-pane .todo-row:has(.todo-title[title="${title}"])`);
+      const owners = titles.slice(0, 4).map((t) => findRow(t)?.querySelector(".todo-item-owner")?.getBoundingClientRect().left ?? null);
+      const statusRights = titles.slice(1).map((t) =>
+        findRow(t)?.querySelector(".todo-item-heading > :is(.todo-item-next, .todo-turn-result)")?.getBoundingClientRect().right ?? null);
+      return { owners, statusRights };
+    }, ["Searchable fixture chat", "Running fixture chat", "Failed fixture chat", "Approval fixture chat", "Question fixture chat"]);
+    assert.ok(alignment.owners.every((x) => typeof x === "number"), `Missing owner rects: ${JSON.stringify(alignment)}`);
+    assert.ok(Math.max(...alignment.owners) - Math.min(...alignment.owners) <= 1,
+      `Expected aligned workspace owners across status variants, got ${JSON.stringify(alignment.owners)}`);
+    assert.ok(alignment.statusRights.every((x) => typeof x === "number"), `Missing status rects: ${JSON.stringify(alignment)}`);
+    assert.ok(Math.max(...alignment.statusRights) - Math.min(...alignment.statusRights) <= 2,
+      `Expected right-rail status alignment, got ${JSON.stringify(alignment.statusRights)}`);
     await openMenu(searchable, true);
     await click(menuItem("copy-reference"));
     await click(menuItem("copy-link"));

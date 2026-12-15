@@ -115,3 +115,56 @@ export function conversationRunningLabel(session: Session, events: readonly Sess
     case "retrying": return "模型请求正在重试…";
   }
 }
+
+export type ConversationRowStatus =
+  | { kind: "approval"; label: "待审批"; hint?: string }
+  | { kind: "attention"; label: "待回答"; hint?: string }
+  | { kind: "running"; label: string; disconnected?: boolean }
+  | { kind: "followup"; at: string; prompt?: string; due: boolean }
+  | { kind: "failed" | "interrupted" }
+  | { kind: "unread"; label: "有新回复" };
+
+export function conversationRowStatus(
+  session: Pick<Session, "id" | "status" | "turnId" | "pendingApproval" | "unread" | "lastTurnOutcome">,
+  options: {
+    events?: readonly SessionEvent[];
+    connected: boolean;
+    hasPendingQuestion?: boolean;
+    pendingQuestionHint?: string;
+    followup?: { nextRunAt: string; prompt?: string } | null;
+    now?: number;
+  },
+): ConversationRowStatus | undefined {
+  const { status, pendingApproval } = session;
+  if (status === "archived") return undefined;
+  if (pendingApproval || status === "waiting_approval") {
+    return { kind: "approval", label: "待审批", ...(pendingApproval?.title ? { hint: pendingApproval.title } : {}) };
+  }
+  if (options.hasPendingQuestion) {
+    return { kind: "attention", label: "待回答", ...(options.pendingQuestionHint ? { hint: options.pendingQuestionHint } : {}) };
+  }
+  if (status === "starting" || status === "running") {
+    const label = conversationRunningLabel(session as Session, options.events, options.connected)
+      ?? (status === "starting" ? "启动中" : "运行中");
+    return { kind: "running", label, ...(!options.connected ? { disconnected: true } : {}) };
+  }
+  if (options.followup) {
+    const due = Date.parse(options.followup.nextRunAt) <= (options.now ?? Date.now());
+    return {
+      kind: "followup",
+      at: options.followup.nextRunAt,
+      ...(options.followup.prompt ? { prompt: options.followup.prompt } : {}),
+      due,
+    };
+  }
+  const outcome = status === "failed" || status === "interrupted"
+    ? status
+    : status === "waiting_input" ? session.lastTurnOutcome ?? undefined : undefined;
+  if (outcome === "failed" || outcome === "interrupted") {
+    return { kind: outcome };
+  }
+  if (session.unread) {
+    return { kind: "unread", label: "有新回复" };
+  }
+  return undefined;
+}

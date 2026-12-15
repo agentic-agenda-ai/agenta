@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { todayTodos, upcomingTodos } from "../src/lib/todoAgenda.ts";
 import {
-  todoAttention, todoDueByEndOfDay, todoNextSteps, todoSessionFollowupDetails, todoSessionFollowups, todoStepLabel,
+  conversationSessionFollowups, todoAttention, todoDueByEndOfDay, todoNextSteps, todoSessionFollowupDetails,
+  todoSessionFollowups, todoStepLabel,
 } from "../src/lib/todoLifecycle.ts";
 
 const date = "2026-12-04T08:00:00Z";
@@ -351,4 +352,44 @@ test("todoNextSteps preserves concurrent runningSessionId on approval, review, a
     sessionId: running.id,
     runningSessionId: running.id,
   });
+});
+
+test("conversationSessionFollowups aggregates Todo-linked and standalone origin followups", () => {
+  const soloSession = { id: "solo", todoId: null, status: "waiting_input", updatedAt: date };
+  const interruptedSolo = { id: "solo-int", todoId: null, status: "interrupted", updatedAt: date };
+  const completedSolo = { id: "solo-done", todoId: null, status: "completed", updatedAt: date };
+  const runningSolo = { id: "solo-run", todoId: null, status: "running", updatedAt: date };
+  const archivedTodo = { id: "archived-todo", status: "archived", needsMeReason: null };
+  const archivedSession = { id: "archived-session", todoId: archivedTodo.id, status: "waiting_input", updatedAt: date };
+  const memberSession = {
+    id: "member", todoId: todo.id, status: "waiting_input", updatedAt: date,
+    assignment: { acceptedAt: date },
+  };
+  const laterSolo = {
+    id: "f-later", originSessionId: soloSession.id, enabled: true, cadence: "once",
+    nextRunAt: "2026-12-04T12:00:00Z", prompt: "Later check",
+  };
+  const earlierSolo = {
+    id: "f-earlier", originSessionId: soloSession.id, enabled: true, cadence: "once",
+    nextRunAt: "2026-12-04T10:00:00Z", prompt: "Earlier check",
+  };
+  const map = conversationSessionFollowups(
+    [todo, archivedTodo],
+    [session, memberSession, archivedSession, soloSession, interruptedSolo, completedSolo, runningSolo],
+    [
+      { ...reminder, id: "f-todo" },
+      { ...reminder, id: "f-arch", todoId: archivedTodo.id, originSessionId: archivedSession.id },
+      laterSolo,
+      earlierSolo,
+      { ...earlierSolo, id: "f-int", originSessionId: interruptedSolo.id, nextRunAt: "2026-12-04T11:00:00Z" },
+      { ...earlierSolo, id: "f-done", originSessionId: completedSolo.id },
+      { ...earlierSolo, id: "f-run", originSessionId: runningSolo.id },
+      { ...earlierSolo, id: "f-off", enabled: false, originSessionId: soloSession.id, nextRunAt: "2026-12-04T09:00:00Z" },
+    ],
+  );
+  assert.deepEqual([...map.keys()].sort(), ["s1", "solo", "solo-int"]);
+  assert.equal(map.get("s1")?.id, "f-todo");
+  assert.equal(map.get("solo")?.id, "f-earlier");
+  assert.equal(map.get("solo")?.canCancel, true);
+  assert.equal(map.get("solo-int")?.id, "f-int");
 });
