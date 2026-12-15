@@ -1055,7 +1055,7 @@ async function run() {
     await click(".todo-heading-actions button", "恢复 Todo");
     await shows(".todo-detail-meta", "待开始");
     // Auto-synced doneWhen follows title edits when empty/auto-generated, and freezes once edited manually.
-    await click(".todo-detail-edit", "编辑");
+    await click('.todo-detail-edit[aria-label="编辑"]', "");
     await setField("#edit-todo-title", "b40 sma 排查");
     await fieldHas("#edit-todo-criteria", "完成「b40 sma 排查」，并给出可验证的结果。");
     await shows(".todo-edit-criteria-hint", "自动跟随标题");
@@ -1578,6 +1578,41 @@ async function run() {
     await tab("对话");
     await until(() => !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]'));
 
+    // T3-style heading toolbar: pure icons, no duplicated trigger in the tab strip.
+    const headingToolbar = await page(() => {
+      const row = document.querySelector(".todo-detail-heading-stack .todo-heading-row");
+      const title = row.querySelector("h1.todo-heading").getBoundingClientRect();
+      const buttons = [...row.querySelectorAll(".todo-heading-icon-tools .header-icon-tool")];
+      const rects = buttons.map((entry) => entry.getBoundingClientRect());
+      const titleMid = (title.top + title.bottom) / 2;
+      return {
+        tabStripTrigger: Boolean(document.querySelector(".conversation-navigator-tabs .conversation-navigator-trigger")),
+        count: buttons.length,
+        labels: buttons.map((entry) => entry.getAttribute("aria-label")),
+        widths: rects.map((rect) => rect.width),
+        heights: rects.map((rect) => rect.height),
+        borders: buttons.map((entry) => getComputedStyle(entry).borderTopWidth),
+        maxCenterDelta: Math.max(...rects.map((rect) => Math.abs((rect.top + rect.bottom) / 2 - titleMid))),
+        ordered: rects.every((rect, index) => index === 0 || rects[index - 1].right <= rect.left),
+      };
+    });
+    assert.equal(headingToolbar.tabStripTrigger, false, "Multi-session tab strip should not duplicate the overview trigger");
+    assert.equal(headingToolbar.count, 3, "Heading should expose find, overview, and edit icons");
+    assert.deepEqual(headingToolbar.labels, ["在会话中查找", "会话概览", "编辑"]);
+    assert.deepEqual(headingToolbar.widths, [28, 28, 28]);
+    assert.deepEqual(headingToolbar.heights, [28, 28, 28]);
+    assert.deepEqual(headingToolbar.borders, ["0px", "0px", "0px"]);
+    assert.ok(headingToolbar.maxCenterDelta <= 1,
+      `Expected heading icons centered with the title, got ${headingToolbar.maxCenterDelta}`);
+    assert.equal(headingToolbar.ordered, true, "Heading icons should read find, overview, edit from left to right");
+    await click('.todo-heading-icon-tools .header-icon-tool[aria-label="在会话中查找"]');
+    await until(() => Boolean(document.querySelector('[data-thread-find-bar] input[aria-label="在会话中查找"]')));
+    await page(() => {
+      document.querySelector('[data-thread-find-bar] input[aria-label="在会话中查找"]').dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    await until(() => !document.querySelector("[data-thread-find-bar]"));
+
     await page((selector) => {
       const btn = [...document.querySelectorAll(`${selector} button`)].find((el) =>
         el.textContent.includes("Older session"),
@@ -1615,7 +1650,7 @@ async function run() {
       sessionTabsSelector,
     );
 
-    await click(".conversation-navigator-trigger", "会话与产物");
+    await click('.todo-heading-actions .conversation-navigator-trigger[aria-label="会话概览"]');
     await until(() => Boolean(document.querySelector(".conversation-navigator:popover-open")));
     await until(() =>
       Boolean(document.querySelector('.conversation-navigator:popover-open [data-session-id="session-running"][data-session-state="running"] .running-spinner')),
@@ -1628,7 +1663,7 @@ async function run() {
     );
 
     await page(() => { window.todoDetailFixture.confirm = true; });
-    await click(".conversation-navigator-trigger", "会话与产物");
+    await click('.todo-heading-actions .conversation-navigator-trigger[aria-label="会话概览"]');
     await until(() => Boolean(document.querySelector('.conversation-navigator:popover-open [data-session-id="older-running"]')));
     await click('.conversation-navigator:popover-open [data-session-id="older-running"] button[aria-label="删除会话"]', "");
     await until((selector) =>
@@ -2042,7 +2077,7 @@ async function run() {
     await tab("对话");
     await shows('[data-composer-checkout-trigger][data-checkout-mode="local"]', "本地目录");
 
-    await click(".todo-detail-edit", "编辑");
+    await click('.todo-detail-edit[aria-label="编辑"]', "");
     await until(() => Boolean(document.querySelector('[data-todo-checkout-mode="local"]')));
     await page(() => { document.querySelector('[data-checkout-option="worktree"]').click(); });
     await until(() => Boolean(document.querySelector('[data-todo-checkout-mode="worktree"]')));

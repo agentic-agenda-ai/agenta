@@ -2037,7 +2037,6 @@ export function MainWindow() {
                 messageTarget={messageTarget}
                 onForkedConversation={openForkedConversation}
                 onRenameSession={(target, nextTitle) => runSessionAction(target, "rename", nextTitle)}
-                onSessionAction={(target, action) => { void runSessionAction(target, action); }}
               />
             ) : (
               <div className="detail-pane">

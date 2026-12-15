@@ -1506,14 +1506,6 @@ body[data-pane-resizing="col"] {
 .todo-detail-header .todo-heading-row { align-items: center; margin-block-end: 5px; }
 .todo-detail-header .todo-heading { min-width: 0; overflow-wrap: anywhere; }
 
-.todo-detail-edit.ghost-button {
-  border-color: transparent;
-  background: transparent;
-  color: var(--muted);
-}
-
-.todo-detail-edit.ghost-button:hover { background: var(--panel-3); color: var(--text); }
-
 .todo-detail-meta {
   gap: 4px 9px;
   font-size: 0.86rem;

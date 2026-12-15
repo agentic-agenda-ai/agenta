@@ -15,8 +15,14 @@
 .todo-detail-heading-stack .todo-detail-header { padding-block: 14px 4px; }
 .todo-detail-header .todo-heading-row { flex-wrap: wrap; gap: 6px 12px; }
 .todo-detail-header .todo-heading { flex-basis: min(150px, 100%); font-size: 1.38rem; }
-.todo-heading-actions { margin-inline-start: auto; gap: 5px; }
+.todo-heading-actions { margin-inline-start: auto; gap: 6px; }
 .todo-heading-actions > button { flex: none; }
+.todo-heading-icon-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
 
 .todo-detail-header .todo-detail-meta { gap: 4px 10px; }
 .todo-detail-stage, .todo-detail-step {
@@ -99,7 +105,6 @@
 }
 .todo-detail-header .todo-reported-progress { margin-top: 4px; }
 
-.todo-detail-heading-stack .todo-detail-edit.ghost-button,
 .todo-detail-heading-stack .todo-stage-link,
 .ghost-button.todo-quiet, .todo-overview-tools .todo-copy-actions > .ghost-button {
   border-color: transparent;
@@ -137,9 +142,9 @@
   .todo-detail-heading-stack .todo-detail-nav { padding-inline: 13px; }
   .todo-detail-heading-stack .todo-detail-nav > .tabs { gap: 12px; padding-inline: 0; }
   .todo-detail-nav > .tabs svg, .todo-reported-progress > .settings-row-meta,
-  .todo-reported-progress button > span, .todo-heading-actions .todo-detail-edit.ghost-button > span { display: none; }
+  .todo-reported-progress button > span { display: none; }
   .todo-detail-header .todo-heading { font-size: 1.22rem; flex-basis: 114px; }
-  .todo-heading-actions > button { padding-inline: 8px; }
+  .todo-heading-actions > button:not(.header-icon-tool) { padding-inline: 8px; }
   .todo-detail-header .todo-detail-meta { gap: 3px 7px; }
 }
 

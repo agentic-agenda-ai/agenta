@@ -2,7 +2,7 @@ import {
   Archive, ArchiveRestore, ArrowLeft, CalendarClock, CalendarDays, Check, ChevronDown, CircleAlert,
   CircleCheck, CircleDashed, CirclePlay, ClipboardCheck, ClipboardList, Clock3, Copy, Ellipsis,
   FileText, Flag, GitCompare, History, Layers, Link2, ListChecks, MessageCircle, MessageCircleQuestion, Network,
-  NotebookText, Pencil, Play, RotateCcw, ShieldCheck, Square, Trash2, X,
+  NotebookText, Play, RotateCcw, ShieldCheck, Square, SquarePen, Trash2, X,
 } from "lucide-react";
 import { projectName, todoProject } from "../lib/personalProjects";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
@@ -1172,7 +1172,6 @@ export function TodoDetail({
         showTabbedSessions
           ? {
               todoId: todo.id,
-              showOverviewInHeading: false,
               sessions: archived ? sortedAllSessions : sortedActiveSessions,
               sessionFollowups,
               tabs: sessionTabs,
@@ -1187,23 +1186,28 @@ export function TodoDetail({
             }
           : undefined
       }
-      heading={
+      heading={(workspaceControls) => (
         <div className="todo-detail-heading-stack">
           <div className="detail-header todo-detail-header">
         <div className="todo-heading-row">
           <h1 className="todo-heading" title={title}>{title}</h1>
           <div className="todo-heading-actions">
             {archived ? (
-              <button type="button" className="primary-button" disabled={!online || detailBusy}
-                aria-describedby="todo-restore-hint" onClick={() => void updateStatus("ready")}>
-                <ArchiveRestore size={15} aria-hidden="true" />{t(updating ? "处理中…" : "恢复 Todo")}
-              </button>
+              <>
+                <button type="button" className="primary-button" disabled={!online || detailBusy}
+                  aria-describedby="todo-restore-hint" onClick={() => void updateStatus("ready")}>
+                  <ArchiveRestore size={15} aria-hidden="true" />{t(updating ? "处理中…" : "恢复 Todo")}
+                </button>
+                {workspaceControls}
+              </>
             ) : (
               <>
-                <button type="button" className={`todo-detail-edit ${editPrimary ? "primary-button" : "ghost-button"}`}
-                  ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
-                  <Pencil size={14} aria-hidden="true" /><span>{t("编辑")}</span>
-                </button>
+                {editPrimary ? (
+                  <button type="button" className="todo-detail-edit primary-button"
+                    ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
+                    <SquarePen size={15} strokeWidth={1.7} aria-hidden="true" /><span>{t("编辑")}</span>
+                  </button>
+                ) : null}
                 {startFromOverview ? (
                   <button type="button" className="primary-button" disabled={detailBusy || !!startHint}
                     aria-describedby={startHint ? "todo-start-hint" : undefined}
@@ -1218,6 +1222,17 @@ export function TodoDetail({
                     <StageLinkIcon size={15} aria-hidden="true" />{t(stageLinkLabel)}
                     {targetRequester ? <span className="max-w-[min(14rem,40cqi)] truncate">· {targetRequester}</span> : null}
                   </button>
+                ) : null}
+                {workspaceControls || !editPrimary ? (
+                  <div className="todo-heading-icon-tools">
+                    {workspaceControls}
+                    {!editPrimary ? (
+                      <button type="button" className="todo-detail-edit header-icon-tool"
+                        ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
+                        <SquarePen size={16} strokeWidth={1.7} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </div>
                 ) : null}
               </>
             )}
@@ -1346,7 +1361,8 @@ export function TodoDetail({
           </div>
         ) : null}
       </div>
-    </div>}>
+    </div>
+      )}>
       <div ref={detailBody} className={tab === "sessions" ? "detail-body todo-session-body todo-workflow-body" : "detail-body todo-workflow-body"}>
         <TodoApprovals
           todo={todo}

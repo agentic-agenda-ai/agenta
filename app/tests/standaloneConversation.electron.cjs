@@ -405,29 +405,38 @@ async function run() {
     await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
     await absent(`${pane} .conversation-overview-trigger`);
     await absent(`${pane} .conversation-navigator-tabs`);
-    await click(`${pane} button[aria-label="会话操作菜单"]`);
-    await click('[role="menuitem"]', "置顶");
+    assert.equal(await page((pane) => Boolean(document.querySelector(`${pane} button[aria-label="会话操作菜单"]`)), pane), false,
+      "Standalone header should not duplicate the session action menu");
+
+    await openMenu(chatRow);
+    await click(menuItem("pin"));
+    await shows(`${chatRow}[data-conversation-bucket="pinned"]`, chatTitle);
     await shows(`${pane} .standalone-pinned-icon`, "");
     const singleHeader = await page((pane) => {
       const heading = document.querySelector(`${pane} .conversation-workspace-heading`);
       const headerEl = heading.querySelector("header.standalone-session-heading");
       const title = heading.querySelector("h1").getBoundingClientRect();
       const pin = heading.querySelector(".standalone-pinned-icon")?.getBoundingClientRect();
-      const findBtn = heading.querySelector('button[aria-label="在会话中查找"]').getBoundingClientRect();
+      const tools = [...heading.querySelectorAll(".conversation-heading-actions .header-icon-tool")];
+      const findEl = heading.querySelector('button[aria-label="在会话中查找"]');
       const triggerEl = heading.querySelector(".conversation-navigator-trigger");
+      const findBtn = findEl.getBoundingClientRect();
       const trigger = triggerEl.getBoundingClientRect();
-      const menuBtn = heading.querySelector('button[aria-label="会话操作菜单"]').getBoundingClientRect();
       const titleMid = (title.top + title.bottom) / 2;
-      const centers = [findBtn, trigger, menuBtn].map((rect) => Math.abs((rect.top + rect.bottom) / 2 - titleMid));
+      const centers = [findBtn, trigger].map((rect) => Math.abs((rect.top + rect.bottom) / 2 - titleMid));
       return {
         hasWorkspaceChip: Boolean(heading.querySelector(".standalone-workspace-chip")),
         pinGap: pin ? pin.left - title.right : null,
         pinCenterDelta: pin ? Math.abs((pin.top + pin.bottom) / 2 - titleMid) : null,
+        toolCount: tools.length,
+        toolLabels: tools.map((entry) => entry.getAttribute("aria-label")),
         triggerText: triggerEl.textContent.trim(),
+        triggerTooltip: triggerEl.dataset.tooltip,
         triggerBorder: getComputedStyle(triggerEl).borderTopWidth,
-        heights: [findBtn.height, trigger.height, menuBtn.height],
+        widths: [findBtn.width, trigger.width],
+        heights: [findBtn.height, trigger.height],
         maxCenterDelta: Math.max(...centers),
-        ordered: findBtn.right <= trigger.left && trigger.right <= menuBtn.left,
+        ordered: findBtn.right <= trigger.left,
         titleBackground: getComputedStyle(headerEl).backgroundColor,
       };
     }, pane);
@@ -436,31 +445,46 @@ async function run() {
       `Pinned icon should sit beside title, got gap ${singleHeader.pinGap}`);
     assert.ok(singleHeader.pinCenterDelta !== null && singleHeader.pinCenterDelta <= 1,
       `Expected pinned icon centered with title, got ${singleHeader.pinCenterDelta}`);
-    assert.equal(singleHeader.triggerText, "产物");
+    assert.equal(singleHeader.toolCount, 2, "Standalone header should expose only find and overview");
+    assert.deepEqual(singleHeader.toolLabels, ["在会话中查找", "会话概览"]);
+    assert.equal(singleHeader.triggerText, "");
+    assert.equal(singleHeader.triggerTooltip, "产物");
     assert.equal(singleHeader.triggerBorder, "0px");
-    assert.deepEqual(singleHeader.heights, [28, 28, 28]);
+    assert.deepEqual(singleHeader.widths, [28, 28]);
+    assert.deepEqual(singleHeader.heights, [28, 28]);
     assert.ok(singleHeader.maxCenterDelta <= 1, `Expected toolbar centered with title, got ${singleHeader.maxCenterDelta}`);
     assert.equal(singleHeader.ordered, true);
     assert.equal(singleHeader.titleBackground, "rgba(0, 0, 0, 0)");
-    await click(`${pane} button[aria-label="会话操作菜单"]`);
-    await click('[role="menuitem"]', "取消置顶");
+    await openMenu(chatRow);
+    await click(menuItem("unpin"));
+    await shows(`${chatRow}[data-conversation-bucket="active"]`, chatTitle);
     await absent(`${pane} .standalone-pinned-icon`);
-    await click(`${pane} button[aria-label="会话操作菜单"]`);
-    await shows('[role="menuitem"]', "重命名");
-    await shows('[role="menuitem"]', "置顶");
-    await shows('[role="menuitem"]', "复制会话");
-    await click('[role="menuitem"]', "重命名");
-    await until((pane) =>
-      document.querySelector(`${pane} button[aria-label="会话操作菜单"]`)?.getAttribute("aria-expanded") === "false"
-      && ![...document.querySelectorAll('[data-slot="menu-popup"] [role="menuitem"]')].some((el) =>
-        el.checkVisibility({ visibilityProperty: true })), pane);
+
+    const inlineRenamedTitle = "Inline renamed independent chat";
+    const startInlineRename = () => page((pane) => {
+      document.querySelector(`${pane} .conversation-workspace-heading h1`).dispatchEvent(
+        new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    }, pane);
+    const commitInlineRename = () => page((pane) => {
+      document.querySelector(`${pane} input[aria-label="会话标题"]`).dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    }, pane);
+    await startInlineRename();
     await until((pane) => Boolean(document.querySelector(`${pane} input[aria-label="会话标题"]`)), pane);
-    await page((selector) => {
-      const input = document.querySelector(selector);
-      input.focus();
-      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-    }, `${pane} input[aria-label="会话标题"]`);
-    await absent(`${pane} input[aria-label="会话标题"]`);
+    await fill(`${pane} input[aria-label="会话标题"]`, `  ${inlineRenamedTitle}  `);
+    await commitInlineRename();
+    await shows(`${pane} .conversation-workspace-heading h1`, inlineRenamedTitle);
+    await shows(row(inlineRenamedTitle), inlineRenamedTitle);
+    assert.deepEqual((await calls("session.updateSidebar")).at(-1), {
+      sessionId: "standalone", action: { type: "rename", title: inlineRenamedTitle },
+    });
+    await startInlineRename();
+    await until((pane) => Boolean(document.querySelector(`${pane} input[aria-label="会话标题"]`)), pane);
+    await fill(`${pane} input[aria-label="会话标题"]`, chatTitle);
+    await commitInlineRename();
+    await shows(`${pane} .conversation-workspace-heading h1`, chatTitle);
+    await shows(chatRow, chatTitle);
+    console.log("Standalone header toolbar, list pin/unpin, and inline rename passed");
 
     await page(() => {
       const minute = Math.floor(Date.now() / 60_000) * 60_000;

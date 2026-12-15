@@ -60,7 +60,6 @@ import type {
   Session,
 } from "../protocol";
 import { useApp } from "../state";
-import { Button } from "./t3-ui/button";
 import { ChatTabStrip, sessionNavigationIndicator } from "./chat/ChatTabStrip";
 import { ThreadFindBar } from "./chat/ThreadFindBar";
 import { Markdown } from "./Markdown";
@@ -266,7 +265,7 @@ type ArtifactReaderState = {
 
 type WorkspaceProps = {
   session?: Session;
-  heading: ReactNode;
+  heading: ReactNode | ((controls: ReactNode) => ReactNode);
   children: ReactNode;
 };
 
@@ -757,55 +756,31 @@ function TabbedConversationWorkspace({
   };
 
   const controls = hasNavigator ? (
-    <div className={singleSessionMode ? "flex shrink-0 items-center gap-0.5" : "flex shrink-0 items-center gap-1"}>
-      {owner && !session?.todoId ? (
-        singleSessionMode ? (
-          <button
-            type="button"
-            className="standalone-header-tool hidden sm:inline-flex"
-            aria-label={t("在会话中查找")}
-            aria-keyshortcuts={shortcutAria(shortcuts.find)}
-            title={shortcuts.find ? t("在会话中查找 ({0})", shortcutLabel(shortcuts.find)) : t("在会话中查找")}
-            onClick={openFind}
-          >
-            <SearchIcon size={14} strokeWidth={1.75} aria-hidden="true" />
-          </button>
-        ) : (
-          <Button
-            size="icon-xs"
-            variant="ghost-muted"
-            className="hidden sm:inline-flex"
-            aria-label={t("在会话中查找")}
-            aria-keyshortcuts={shortcutAria(shortcuts.find)}
-            title={shortcuts.find ? t("在会话中查找 ({0})", shortcutLabel(shortcuts.find)) : t("在会话中查找")}
-            onClick={openFind}
-          >
-            <SearchIcon />
-          </Button>
-        )
+    <div className="conversation-header-tools">
+      {owner ? (
+        <button
+          type="button"
+          className="header-icon-tool"
+          aria-label={t("在会话中查找")}
+          aria-keyshortcuts={shortcutAria(shortcuts.find)}
+          data-tooltip={t("在会话中查找")}
+          data-tooltip-detail={shortcuts.find ? shortcutLabel(shortcuts.find) : undefined}
+          onClick={openFind}
+        >
+          <SearchIcon size={16} strokeWidth={1.7} aria-hidden="true" />
+        </button>
       ) : null}
       <button
         type="button"
-        className="ghost-button conversation-navigator-trigger"
+        className="conversation-navigator-trigger header-icon-tool"
         popoverTarget={overviewId}
         aria-haspopup="dialog"
         aria-expanded={overviewOpen}
         aria-label={t("会话概览")}
+        data-tooltip={singleSessionMode ? t("产物") : t("会话与产物")}
+        data-tooltip-detail={artifacts.length > 0 ? t("{0} 个产物", artifacts.length) : undefined}
       >
-        {singleSessionMode ? (
-          <>
-            <FilesIcon size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>{t("产物")}</span>
-            {artifacts.length > 0 ? (
-              <span className="conversation-navigator-count">{artifacts.length}</span>
-            ) : null}
-          </>
-        ) : (
-          <>
-            <span className="side-icon" data-icon="tasks" aria-hidden="true" />
-            {t("会话与产物")}
-          </>
-        )}
+        <FilesIcon size={16} strokeWidth={1.7} aria-hidden="true" />
       </button>
       <div
         ref={overview}
@@ -1139,6 +1114,10 @@ function TabbedConversationWorkspace({
     </div>
   ) : null;
 
+  const inlineHeadingControls = typeof heading === "function";
+  const renderedHeading = inlineHeadingControls ? heading(controls) : heading;
+  const renderControlsInHeadingColumn = !inlineHeadingControls && showOverviewInHeading;
+
   return (
     <div
       ref={rootRef}
@@ -1166,13 +1145,13 @@ function TabbedConversationWorkspace({
           },
         }}
       >
-        {heading || (showOverviewInHeading && (controls || headingTrailing)) ? (
+        {renderedHeading || (renderControlsInHeadingColumn && (controls || headingTrailing)) ? (
           <div
             className="conversation-workspace-heading conversation-workspace-heading--tabbed"
-            data-heading-full={showOverviewInHeading ? undefined : ""}
+            data-heading-full={inlineHeadingControls || !showOverviewInHeading ? "" : undefined}
           >
-            {heading}
-            {showOverviewInHeading && (controls || headingTrailing) ? (
+            {renderedHeading}
+            {renderControlsInHeadingColumn && (controls || headingTrailing) ? (
               <div className="conversation-heading-actions">
                 {controls}
                 {headingTrailing}
@@ -1203,7 +1182,7 @@ function TabbedConversationWorkspace({
             onNewDraft={onNewDraft}
             newDraftLabel={newDraftLabel}
             rightSlot={
-              showOverviewInHeading
+              inlineHeadingControls || showOverviewInHeading
                 ? tabStripRight
                 : controls || tabStripRight
                   ? (
@@ -1302,6 +1281,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
   const current = reader?.sessionId === sessionId ? reader : undefined;
   const activeArtifact = current?.active;
   const reading = Boolean(activeArtifact);
+  const renderedHeading = typeof heading === "function" ? heading(null) : heading;
   const { artifacts, status, retry } = useConversationArtifacts(
     session,
     Boolean(activeArtifact || (sessionId && overviewSession === sessionId)),
@@ -1399,7 +1379,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
           },
         }}
       >
-        <div className="conversation-workspace-heading">{heading}</div>
+        <div className="conversation-workspace-heading">{renderedHeading}</div>
         {current ? (
           <div className="conversation-workspace-tabs" role="group" aria-label={t("会话视图")}>
             <button

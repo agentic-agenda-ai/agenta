@@ -898,17 +898,6 @@
   gap: 2px;
 }
 
-.todo-detail-edit.ghost-button {
-  border: 1px solid var(--border-strong);
-  background: var(--panel-2);
-  color: var(--text-soft);
-}
-
-.todo-detail-edit.ghost-button:hover {
-  background: var(--panel-3);
-  color: var(--text);
-}
-
 /* ------------------------------------------------------------------ inbox */
 .inbox-filters {
   column-gap: clamp(10px, 2vw, 20px);

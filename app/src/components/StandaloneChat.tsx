@@ -9,12 +9,11 @@ import { useApp } from "../state";
 import { useAutoMarkSessionRead } from "../lib/notifications";
 import { AddDirectoryIcon, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
-import { ChatHeader, ChatHeaderMenu, type ChatHeaderMenuAction } from "./chat/ChatHeader";
+import { ChatHeader } from "./chat/ChatHeader";
 import { DraftHero, DraftMemoryHint } from "./chat/DraftHero";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { ConversationOverview, type ConversationToolAction } from "./ConversationOverview";
-import type { SessionRowAction } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, TodoConversation, type ComposerSendInput } from "./TodoConversation";
 import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { conversationDraftKey } from "../lib/conversation-drafts";
@@ -36,7 +35,6 @@ export default function StandaloneChat({
   messageTarget,
   onForkedConversation,
   onRenameSession,
-  onSessionAction,
 }: {
   session?: Session;
   independent: boolean;
@@ -49,7 +47,6 @@ export default function StandaloneChat({
   messageTarget?: MessageTarget & { request: number };
   onForkedConversation?: (session: Session) => void;
   onRenameSession?: (session: Session, title: string) => Promise<boolean>;
-  onSessionAction?: (session: Session, action: Extract<SessionRowAction, "pin" | "unpin" | "copy" | "restore">) => void;
 }) {
   const { bootstrap, connection, eventsBySession, loadEvents, rpc, refresh, toast } = useApp();
   const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
@@ -58,7 +55,6 @@ export default function StandaloneChat({
   const targetSeq = messageTarget?.sessionId === currentId ? messageTarget?.seq : undefined;
   const [workspaceChoice, setWorkspaceChoice] = useState(workspaceId ?? "");
   const [agentChoice, setAgentChoice] = useState("");
-  const [renameRequest, setRenameRequest] = useState(0);
   const [draftCheckout, setDraftCheckout] = useState<DraftCheckoutChoice>({ mode: "local" });
   useEffect(() => {
     setDraftCheckout({ mode: "local" });
@@ -287,64 +283,11 @@ export default function StandaloneChat({
     </div>
   ) : session && !events && !online ? <p role="status">{t("连接恢复后可用")}</p> : null;
   const title = session?.title.trim() || t("未命名会话");
-  const headerActions: ChatHeaderMenuAction[] = [];
-  if (session && independent && !archived) {
-    if (onSessionAction) {
-      headerActions.push({
-        id: session.sidebar?.pinned ? "unpin" : "pin",
-        label: t(session.sidebar?.pinned ? "取消置顶" : "置顶"),
-        disabled: !online,
-        onSelect: () => onSessionAction(session, session.sidebar?.pinned ? "unpin" : "pin"),
-      });
-      headerActions.push({
-        id: "copy",
-        label: t("复制会话"),
-        disabled: !online,
-        onSelect: () => onSessionAction(session, "copy"),
-      });
-    }
-    if (!session.todoId) {
-      headerActions.push({
-        id: "todo",
-        label: t("从对话创建 Todo"),
-        disabled: !online || savingTodo || sending,
-        onSelect: () => void createTodo(session),
-      });
-    }
-    if (canPromoteDirectory(session, bootstrap?.home)) {
-      headerActions.push({
-        id: "project",
-        label: t("转为项目…"),
-        disabled: !online || savingTodo || sending || canStopConversation(session) || Boolean(session.pendingApproval),
-        onSelect: () => setProjectDialog(true),
-      });
-    }
-  } else if (session && independent && archived && onSessionAction) {
-    headerActions.push({
-      id: "restore",
-      label: t("恢复会话"),
-      disabled: !online,
-      onSelect: () => onSessionAction(session, "restore"),
-    });
-  }
-  if (session && independent) {
-    headerActions.push({
-      id: "copy-id",
-      label: t("复制会话 ID"),
-      onSelect: () => {
-        void navigator.clipboard.writeText(session.id).then(
-          () => toast(t("已复制"), "success"),
-          () => toast(t("复制失败"), "error"),
-        );
-      },
-    });
-  }
   const heading = !session ? null : independent ? (
     <ChatHeader
       standaloneHeading
       title={title}
       pinned={Boolean(session.sidebar?.pinned)}
-      renameRequest={renameRequest}
       canRename={Boolean(!archived && onRenameSession)}
       onRename={
         onRenameSession
@@ -355,7 +298,6 @@ export default function StandaloneChat({
       }
       showFindButton={false}
       showInlineMenu={false}
-      menuActions={headerActions}
     />
   ) : (
     <header className="detail-header">
@@ -386,13 +328,6 @@ export default function StandaloneChat({
         sessions: session ? [session] : [],
         tabs,
         changes,
-        headingTrailing: session ? (
-          <ChatHeaderMenu
-            canRename={Boolean(!archived && onRenameSession)}
-            onStartRename={() => setRenameRequest((count) => count + 1)}
-            menuActions={headerActions}
-          />
-        ) : undefined,
       } : undefined}>
       <div ref={detailBody} className="detail-body todo-session-body" data-standalone-draft={independent && !session ? "" : undefined}>
         {historyFeedback && !events ? <div className="todo-empty-conversation">{historyFeedback}</div> : (

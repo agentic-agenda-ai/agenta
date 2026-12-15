@@ -34,18 +34,20 @@ export function ChatHeaderMenu({
   canRename = false,
   onStartRename,
   onFindInThread,
+  showFindItem = true,
   menuActions = [],
 }: {
   canRename?: boolean;
   onStartRename?: () => void;
   onFindInThread?: () => void;
+  showFindItem?: boolean;
   menuActions?: ChatHeaderMenuAction[];
 }) {
   const workspace = useConversationWorkspace();
   const { shortcuts: { find } } = usePreferences();
   const handleFindInThread = onFindInThread ?? workspace?.openFind;
   const suppressFinalFocusRef = useRef(false);
-  const hasMenu = canRename || Boolean(handleFindInThread) || menuActions.length > 0;
+  const hasMenu = canRename || (showFindItem && Boolean(handleFindInThread)) || menuActions.length > 0;
   if (!hasMenu) return null;
 
   return (
@@ -56,7 +58,7 @@ export function ChatHeaderMenu({
             type="button"
             aria-label={t("会话操作菜单")}
             title={t("更多操作")}
-            className="standalone-header-tool"
+            className="header-icon-tool"
           />
         }
       >
@@ -83,7 +85,7 @@ export function ChatHeaderMenu({
             {t("重命名")}
           </MenuItem>
         ) : null}
-        {handleFindInThread ? (
+        {showFindItem && handleFindInThread ? (
           <MenuItem
             onClick={() => {
               suppressFinalFocusRef.current = true;
@@ -94,7 +96,7 @@ export function ChatHeaderMenu({
             {find ? <span className="ms-auto ps-4 text-xs text-muted-foreground">{shortcutLabel(find)}</span> : null}
           </MenuItem>
         ) : null}
-        {(canRename || handleFindInThread) && menuActions.length > 0 ? <MenuSeparator /> : null}
+        {(canRename || (showFindItem && handleFindInThread)) && menuActions.length > 0 ? <MenuSeparator /> : null}
         {menuActions.map((item) => (
           <MenuItem
             key={item.id}
@@ -194,7 +196,7 @@ export function ChatHeader({
     startRename();
   };
 
-  const hasMenu = canRename || Boolean(handleFindInThread) || menuActions.length > 0;
+  const hasMenu = canRename || (!showFindButton && Boolean(handleFindInThread)) || menuActions.length > 0;
   const hasInlineRight = (showFindButton && Boolean(handleFindInThread)) || (showInlineMenu && hasMenu) || Boolean(rightSlot);
 
   return (
@@ -263,6 +265,7 @@ export function ChatHeader({
               canRename={canRename}
               onStartRename={startRename}
               onFindInThread={handleFindInThread}
+              showFindItem={!showFindButton}
               menuActions={menuActions}
             />
           ) : null}
