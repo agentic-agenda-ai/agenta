@@ -478,6 +478,15 @@ export function TodoDetail({
   const stepInfo = nextStep && todoStepInfo(nextStep, todo.id, bootstrap?.pendingActions);
   const stepChipShown = !headerOutcome && !archived && Boolean(nextStep && stepInfo) &&
     nextStep?.kind !== "prerequisite" && !(nextStep?.kind === "attention" && !nextStep.actionId);
+  const suppressConversationHeaderStatus = tab === "sessions" && !readOnly;
+  const hideHeaderStep = suppressConversationHeaderStatus
+    && nextStep?.kind === "running" && !nextStep.label;
+  const hideHeaderOutcome = suppressConversationHeaderStatus && headerOutcome === "completed";
+  const visibleHeaderOutcome = hideHeaderOutcome ? undefined : headerOutcome;
+  const visibleHeaderStepChip = stepChipShown && !hideHeaderStep;
+  const hideDetailStage =
+    (visibleHeaderStepChip && (todo.status === "needs_me" || todo.status === "in_progress"))
+    || (suppressConversationHeaderStatus && todo.status === "in_progress" && (hideHeaderStep || hideHeaderOutcome));
   const reviewer = nextStep?.kind === "running" ? stageAction?.chiefReview : undefined;
   const executorId = reviewer?.agentId ?? visibleApproval?.agentId ?? stageSession?.agentId;
   const executor = bootstrap?.agents.find((agent) => agent.id === executorId);
@@ -1209,12 +1218,12 @@ export function TodoDetail({
         </div>
         <div className="detail-meta todo-detail-meta">
           {/* "需要我 + 待验收" or "进行中 + 执行中" say the same thing twice; the step chip is the more specific one. */}
-          {stepChipShown && (todo.status === "needs_me" || todo.status === "in_progress") ? null : (
+          {hideDetailStage ? null : (
             <span className={todo.status === "done" ? "todo-detail-stage chip green" : "todo-detail-stage"} data-stage={todo.status}>
               <TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}
             </span>
           )}
-          {headerOutcome ? <TodoTurnResult outcome={headerOutcome} chip /> : stepChipShown && nextStep && stepInfo ? (
+          {visibleHeaderOutcome ? <TodoTurnResult outcome={visibleHeaderOutcome} chip /> : visibleHeaderStepChip && nextStep && stepInfo ? (
             <span className={`todo-detail-step${nextStep.kind === "running" ? " chip-running" : nextStep.kind === "followup" ? " chip-followup" : ""}`}
               data-step={nextStep.kind} data-due={stepInfo.due} title={nextStep.kind === "followup"
                 ? [stepInfo.label, stepInfo.hint].filter(Boolean).join(" · ") : visibleApproval?.pendingApproval?.title ?? stepInfo.hint}>

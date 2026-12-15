@@ -1112,11 +1112,11 @@ pub fn agent_tools_hint(is_lead: bool, runtime: RuntimeKind) -> String {
     };
     let mut hint = format!(
         "Agenta 工具（MCP，服务名 agenta）：\n\
-         - get_todo_context：每次接手或续跑时，读取当前 Todo 的最新目标、完成标准和状态，用户编辑后以工具返回的新值为准。\n\
+         - get_todo_context：当前 Todo 的目标与完成标准已在首轮提供，无需起手或短时续跑时重复调用；仅当用户提示已修改 Todo、长时间/定时跟进唤醒需核对最新要求，或组长派工前需查看成员信息时调用。\n\
          - ask_user：把问题持久保存到「需要我」。后台或还有独立工作可做时用 mode=continue（默认），继续做不依赖答复的工作。前台在线且支持原生提问（如 Codex 的 request_user_input）时，用原生工具在当前回合等回答。没有原生工具且下一步依赖答复时，用 mode=await；收到答复后直接继续，若收到保存回执，Agenta 会将后续答复送回原会话。等待时把依赖用户决定的部分留待答复后执行。\n\
          {followup_rule}\n\
          - cancel_followup：不再需要跟进时取消。\n\
-         - recall：只读检索用户记下的记忆（全局公共、本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用；记忆由用户手动维护。\n\
+         - recall：只读检索用户记下的记忆（全局公共、本 Todo、小组、个人）。相关记忆已在首轮自动注入，无需起手重查；仅当用户新增或修改了记忆、需要按关键词检索更多历史条目，或上下文丢失背景时再调用；记忆由用户手动维护。\n\
          - 通过 request_approval 提交 GitHub PR 评论。主会话还可提交 Todo 验收（todoComplete）或飞书最终结果（larkReply）。符合群触发策略的飞书结果可自动投递，其余动作需要用户批准。\n\
          - link_pull_request：用 gh 建好 PR 后，把 PR 记在当前 Todo 上；CI 失败、review 要求修改或合并时会回到这段对话。\n\
          - create_todo：发现不属于当前 Todo 的事，记成一个新 Todo 并归到同一个组；它不会自动开始，由用户安排。",
@@ -1297,12 +1297,20 @@ mod tests {
         assert!(lead.contains("todo_id") && lead.contains("采纳不会完成主 Todo"));
         assert!(lead.contains("队列暂停") && lead.contains("提交主 Todo 验收"));
         assert!(lead.contains("不要用 sleep 或轮询等待；用 schedule_followup。"));
+        assert!(lead.contains("无需起手或短时续跑时重复调用"));
+        assert!(lead.contains("无需起手重查"));
+        assert!(!lead.contains("每次接手或续跑时"));
+        assert!(!lead.contains("接手 Todo 或需要了解背景约束时先调用"));
         assert!(!lead.contains("report_progress"));
         let member = agent_tools_hint(false, RuntimeKind::Codex);
         assert!(!member.contains("report_progress"));
         assert!(member.contains("遇到阻塞直接在回复中说明原因"));
         assert!(member.contains("直接回复结论"));
         assert!(member.contains("禁止调用 request_approval(todoComplete)"));
+        assert!(member.contains("无需起手或短时续跑时重复调用"));
+        assert!(member.contains("无需起手重查"));
+        assert!(!member.contains("每次接手或续跑时"));
+        assert!(!member.contains("接手 Todo 或需要了解背景约束时先调用"));
         assert!(!member.contains("accept_delegation"));
 
         let ag = agent_tools_hint(true, RuntimeKind::Antigravity);

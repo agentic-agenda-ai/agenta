@@ -166,15 +166,19 @@ export function TodoRow({
       </span>
     </span>
   ) : null;
+  const compactRunning = step?.kind === "running" && !step.label;
   const statusNode = isTurnOutcome(step?.kind) ? (
     <TodoTurnResult outcome={step.kind} />
   ) : step && info ? (
-    <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
-      title={[info.label, info.hint].filter(Boolean).join(" · ")}>
+    <span className={`todo-item-next ${stepClass}${compactRunning ? " is-icon-only" : ""}`} data-step={step.kind} data-due={info.due}
+      title={[info.label, info.hint].filter(Boolean).join(" · ")}
+      aria-label={compactRunning ? info.label : undefined}>
       {!decision && step.kind !== "unread" ? <TodoStepIcon step={step} /> : null}
-      <span className="todo-item-status-text">
-        <span className="todo-item-label">{info.due && !matchingFollowup ? t("已到期") + " · " : ""}{stepLabel}</span>
-      </span>
+      {compactRunning ? null : (
+        <span className="todo-item-status-text">
+          <span className="todo-item-label">{info.due && !matchingFollowup ? t("已到期") + " · " : ""}{stepLabel}</span>
+        </span>
+      )}
     </span>
   ) : null;
   const headingStatus = resultStatusNode ?? statusNode;

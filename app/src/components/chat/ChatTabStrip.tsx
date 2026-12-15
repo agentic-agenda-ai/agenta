@@ -251,6 +251,9 @@ export function ChatTabStrip({
               : undefined;
             const sessionState = indicator?.state;
             const OutcomeIcon = indicator?.outcomeIcon;
+            const suppressActiveStateIcon = selected && (sessionState === "running" || sessionState === "completed");
+            const visibleTabState = suppressActiveStateIcon ? undefined : sessionState;
+            const VisibleOutcomeIcon = suppressActiveStateIcon ? undefined : OutcomeIcon;
             const tabTitleBase = indicator ? `${label} · ${indicator.label}` : label;
             const tabTitle = hasDraft ? `${tabTitleBase} · ${t("草稿")}` : tabTitleBase;
             const editable = Boolean(tabSession && canEdit(tabSession));
@@ -368,16 +371,16 @@ export function ChatTabStrip({
                       }
                     }}
                   >
-                    {sessionState === "running" ? (
+                    {visibleTabState === "running" ? (
                       <span ref={syncElementAnimations} className="running-spinner conversation-tab-spinner" aria-hidden="true" />
-                    ) : sessionState === "waiting_approval" || sessionState === "waiting_question" ? (
+                    ) : visibleTabState === "waiting_approval" || visibleTabState === "waiting_question" ? (
                       <span className="conversation-tab-attention-dot" aria-hidden="true" />
-                    ) : sessionState === "waiting_followup" ? (
+                    ) : visibleTabState === "waiting_followup" ? (
                       <ClockIcon className="conversation-tab-icon followup-clock" aria-hidden="true" />
-                    ) : sessionState === "unread" ? (
+                    ) : visibleTabState === "unread" ? (
                       <span className="conversation-tab-unread-dot" aria-hidden="true" />
-                    ) : OutcomeIcon ? (
-                      <OutcomeIcon className="conversation-tab-icon conversation-turn-outcome-icon" aria-hidden="true" />
+                    ) : VisibleOutcomeIcon ? (
+                      <VisibleOutcomeIcon className="conversation-tab-icon conversation-turn-outcome-icon" aria-hidden="true" />
                     ) : tab.kind === "artifact" || tab.kind === "artifacts" ? (
                       <FileTextIcon className="conversation-tab-icon" aria-hidden="true" />
                     ) : tab.kind === "changes" ? (

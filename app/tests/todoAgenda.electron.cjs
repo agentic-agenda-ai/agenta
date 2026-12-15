@@ -700,7 +700,7 @@ async function run() {
     await page(() => window.agendaFixture.setSessionStatus("follow-origin", "waiting_input", "completed"));
     await settled();
     assert.equal(await textOf(`${row("follow")} .todo-turn-result[data-outcome="completed"]`), "本轮已完成");
-    assert.equal(await textOf(".todo-detail-meta .todo-turn-result"), "本轮已完成");
+    assert.equal(await exists(".todo-detail-meta .todo-turn-result"), false);
     await page(() => window.agendaFixture.setSessionStatus("follow-origin", "interrupted"));
     await settled();
     assert.equal(await textOf(`${row("follow")} .todo-turn-result[data-outcome="interrupted"]`), "已打断");
@@ -746,7 +746,7 @@ async function run() {
     assert.deepEqual(await completedTodoActivity(), idle, "The completed Todo starts with an idle conversation");
 
     const active = {
-      ...idle, sessionState: "running", rowRunning: true, detailRunning: true,
+      ...idle, sessionState: "running", rowRunning: true, detailRunning: false,
       counts: { results: 0, running: 1, followup: 1 },
     };
     const scheduled = {
@@ -763,7 +763,7 @@ async function run() {
       activity[status] = await completedTodoActivity();
     }
     assert.deepEqual(activity, {
-      starting: active,
+      starting: { ...active, detailRunning: true },
       running: { ...active, counts: { ...active.counts, followup: 2 } },
       waiting_input: scheduled,
     },
@@ -1226,6 +1226,14 @@ async function run() {
     const runningPriority = await priorityMetric();
     assert.equal(runningPriority.inHeading, false);
     assert.equal(runningPriority.hasRunningOnHeading, true, "Running indicator renders on Line 1 right");
+    assert.deepEqual(await page(() => {
+      const indicator = document.querySelector('.list-pane button[data-todo-id="alpha"] .todo-item-heading .todo-running-line');
+      return {
+        hasSpinner: Boolean(indicator?.querySelector(".running-spinner")),
+        text: indicator?.textContent?.trim() ?? null,
+        title: indicator?.getAttribute("title") ?? null,
+      };
+    }), { hasSpinner: true, text: "", title: "Agent 执行中" });
     assert.ok(runningPriority.rightGap <= 18, `Priority badge stays aligned to right edge when running (gap=${runningPriority.rightGap})`);
     assert.ok(
       Math.abs(runningPriority.left - idlePriority.left) <= 0.5 &&

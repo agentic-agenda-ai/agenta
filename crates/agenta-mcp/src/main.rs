@@ -837,7 +837,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "get_todo_context",
-            "description": "读取当前 Todo 的最新目标、完成标准、状态和已授权执行地址。组长可从 groupMemberDetails 查看成员的 agentId、姓名、职责和默认运行时、模型。成员只执行组长分配给自己的部分。",
+            "description": "读取当前 Todo 的最新目标、完成标准、状态和已授权执行地址。首轮已附带 Todo 背景，无需起手或短时续跑重复调用；仅在用户编辑了 Todo、长时间恢复需核对最新要求，或组长需从 groupMemberDetails 查看成员 agentId、职责和默认模型时调用。成员只执行组长分配给自己的部分。",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         },
         {
@@ -872,7 +872,7 @@ fn tools() -> Value {
         },
         {
             "name": "recall",
-            "description": "只读检索用户记下的记忆（全局公共、本 Todo、小组、个人）。接手 Todo 或需要了解背景约束时先调用。",
+            "description": "只读检索用户记下的记忆（全局公共、本 Todo、小组、个人）。相关记忆已在首轮自动注入，无需起手重查；仅在用户新增或修改了记忆、需要按关键词检索更多条目或上下文缺失背景时调用。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

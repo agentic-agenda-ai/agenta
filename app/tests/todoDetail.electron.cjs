@@ -1490,7 +1490,8 @@ async function run() {
         !promoted.querySelector(".conversation-tab-draft-badge");
     });
 
-    // Unified Todo multi-session UX: live running spinner on active/inactive tabs,
+    // Unified Todo multi-session UX: live running spinner on inactive background tabs only,
+    // deduplicated header step while viewing the conversation,
     // no top-right "..." button, double-click inline rename, tab right-click menu,
     // and unified "会话与产物" active/archived actions.
     assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="会话更多操作"]'))), false);
@@ -1500,8 +1501,15 @@ async function run() {
     );
     await click(`${sessionTabsSelector} button`, "DSH review transcript");
     await until(() =>
-      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active][data-session-state="running"] .running-spinner')),
+      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active][data-session-state="running"]')) &&
+      !document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active] .running-spinner') &&
+      !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]') &&
+      !document.querySelector('.todo-detail-header .todo-detail-stage'),
     );
+    await tab("概览");
+    await shows(".todo-detail-header .todo-detail-step[data-step=\"running\"]", "Agent 执行中");
+    await tab("对话");
+    await until(() => !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]'));
 
     await page((selector) => {
       const btn = [...document.querySelectorAll(`${selector} button`)].find((el) =>
