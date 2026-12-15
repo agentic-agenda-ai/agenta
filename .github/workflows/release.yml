@@ -21,7 +21,7 @@ concurrency:
 jobs:
   macos-release:
     name: Build macOS arm64 release
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:

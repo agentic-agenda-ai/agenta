@@ -343,10 +343,9 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
 
     worker = Bridge(daemon, assignment_id)
     try:
-        worker.tool("report_progress", percent=75, summary="已对比只读指标")
         checked = bridge.tool("check_delegations", assignment_id=assignment_id)
         assert f"assignment_id={assignment_id}" in checked and title in checked, checked
-        assert "75%" in checked and "已对比只读指标" in checked and instruction in checked, checked
+        assert instruction in checked, checked
         refused = worker.refused("delegate", agent="Tools", title="再往下派", prompt="不允许递归分工")
         assert "委派授权" in refused or "只有组长" in refused, refused
         worker.refused("accept_delegation", assignment_id=assignment_id)
@@ -395,7 +394,6 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
     assert "已采纳" in accepted and title in accepted, accepted
     saved = daemon.transcript(assignment_id)["session"]["assignment"]
     assert saved["acceptedAt"] and saved["note"] == note, saved
-    assert saved["progress"]["sessionId"] == assignment_id and saved["progress"]["percent"] == 75, saved
     snapshot = rpc("app.bootstrap")
     current = next(t for t in snapshot["todos"] if t["id"] == todo_id)
     assert current["status"] == "in_progress" and not current["completedAt"], current
@@ -419,7 +417,7 @@ def agent_tools_scenario(daemon):
                                           "clientInfo": {"name": "smoke", "version": "0"}})
         assert init["serverInfo"]["name"] == "agenta"
         names = {tool["name"] for tool in bridge.call("tools/list")["tools"]}
-        assert names == {"get_todo_context", "ask_user", "report_progress",
+        assert names == {"get_todo_context", "ask_user",
                          "schedule_followup", "cancel_followup", "recall",
                          "request_approval", "delegate", "check_delegations",
                          "steer_delegation", "accept_delegation",
