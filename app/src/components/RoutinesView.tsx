@@ -1,25 +1,44 @@
 import { useEffect, useState } from "react";
-import type { Group, Routine, Todo, Workspace } from "../protocol";
+import type { Agent, AppSettings, Group, Project, Routine, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { dateTime, formatNeedsMeReason, todoStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
-import { cadenceLabel, routinePhase, routineScopeError } from "../lib/schedule";
+import { projectName } from "../lib/personalProjects";
+import { cadenceLabel, routinePhase, routineScopeError, weeklyReviewRoutineTemplate, type RoutinePreset } from "../lib/schedule";
 import { matchesTodoFollowupTarget } from "../lib/todoLifecycle";
 import { RoutineEditor } from "./RoutineEditor";
 import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage";
 import { routineErrorText } from "./routineText";
 import "./RoutinesView.css";
 
-function describeRoutine(routine: Routine, todos: Todo[], groups: Group[], workspaces: Workspace[], now: number) {
+function describeRoutine(
+  routine: Routine,
+  todos: Todo[],
+  groups: Group[],
+  workspaces: Workspace[],
+  agents: Agent[],
+  projects: Project[],
+  settings: AppSettings | undefined,
+  now: number,
+) {
   const linkedTodo = todos.find((todo) => todo.id === (routine.todoId ?? routine.lastTodoId));
   const group = groups.find((entry) => entry.id === routine.groupId);
+  const agent = agents.find((entry) => entry.id === routine.agentId);
+  const project = projects.find((entry) => entry.id === routine.projectId);
   const workspace = workspaces.find((entry) => entry.id === routine.workspaceId);
+  const projectWorkspace = workspaces.find((entry) => entry.id === project?.workspaceId);
+  const effectiveWorkspace = workspace ?? projectWorkspace;
   const phase = routinePhase(routine, now);
   const targetError = routine.todoId
     ? !linkedTodo ? "目标 Todo 已删除"
       : !matchesTodoFollowupTarget(linkedTodo, routine) ? "目标 Todo 已完成或归档" : null
-    : routineScopeError(routine.groupId, routine.workspaceId, group, workspace);
+    : routineScopeError(routine.groupId, routine.workspaceId, group, workspace, {
+      agentId: routine.agentId,
+      agent,
+      projectId: routine.projectId,
+      project,
+    });
   const waitingTodo = routine.todoId && phase !== "missed" && phase !== "paused" &&
     (linkedTodo?.status === "blocked" || linkedTodo?.status === "needs_me") ? linkedTodo : null;
   const lastError = routine.lastError ? routineErrorText(routine.lastError) : null;
@@ -31,7 +50,33 @@ function describeRoutine(routine: Routine, todos: Todo[], groups: Group[], works
   const priority = attention ? 0 : active ? 1 : phase === "paused" ? 2 : 3;
   const orderTime = active && routine.nextRunAt ? Date.parse(routine.nextRunAt)
     : -Date.parse((phase !== "missed" && routine.lastRunAt) || routine.firstRunAt);
-  return { routine, linkedTodo, group, workspace, phase, targetError, waitingTodo, lastError, warning, attention, priority, orderTime };
+  const projectLabel = routine.projectId
+    ? project ? projectName(project, t("个人待办")) : t("当前不可用")
+    : t("默认（个人待办）");
+  const projectAgent = agents.find((entry) => entry.id === project?.defaultAgentId);
+  const projectGroup = groups.find((entry) => entry.id === project?.defaultGroupId);
+  const workspaceGroup = groups.find((entry) => entry.id === effectiveWorkspace?.defaultGroupId);
+  const globalGroup = groups.find((entry) => entry.id === settings?.defaultGroupId);
+  const globalAgent = agents.find((entry) => entry.id === settings?.defaultAgentId);
+  const executorLabel = routine.agentId && !agent ? t("当前 Agent 不可用")
+    : routine.groupId && !group ? t("当前小组不可用")
+      : agent ? t("单个 Agent · {0}", agent.name)
+        : group ? t("小组 · {0}", group.name)
+          : projectAgent ? t("跟随项目默认（{0}）", projectAgent.name)
+            : projectGroup ? t("跟随项目默认（{0}）", projectGroup.name)
+              : workspaceGroup ? t("跟随执行目录默认（{0}）", workspaceGroup.name)
+                : globalGroup ? t("跟随全局默认（{0}）", globalGroup.name)
+                  : globalAgent ? t("跟随全局默认（{0}）", globalAgent.name)
+                    : t("未指定");
+  const directoryLabel = routine.workspaceId && !workspace ? t("当前不可用")
+    : workspace ? workspace.name
+      : project?.workspaceId ? t("跟随项目目录（{0}）", projectWorkspace?.name ?? t("当前不可用"))
+        : t("临时目录");
+  return {
+    routine, linkedTodo, group, agent, project, workspace, effectiveWorkspace, phase, targetError,
+    waitingTodo, lastError, warning, attention, priority, orderTime,
+    assignment: { projectLabel, executorLabel, directoryLabel },
+  };
 }
 
 function scheduleDate(value: string, timezone: string) {
@@ -53,7 +98,7 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
   const { bootstrap, rpc, toast } = useApp();
   const [busy, setBusy] = useState<RowAction | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const { routine, linkedTodo, group, workspace, phase, targetError, waitingTodo, lastError, warning, attention } = row;
+  const { routine, linkedTodo, phase, targetError, waitingTodo, lastError, warning, attention, assignment } = row;
   const needsNewTime = phase === "missed" || phase === "triggered";
   const canEdit = !routine.todoId || (!targetError && linkedTodo?.status !== "done");
   const targetNote = targetError === "目标 Todo 已完成或归档" ? t("重新打开这条 Todo 后即可添加跟进。")
@@ -105,6 +150,7 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
         <span className="settings-row-meta">
           {routine.originSessionId ? `${t("Agent 安排")} · ` : ""}
           {t(cadenceLabel[routine.cadence])} · {timeLabel}
+          {!routine.todoId ? ` · ${t("所属项目")} ${assignment.projectLabel} · ${t("执行者")} ${assignment.executorLabel} · ${t("执行目录")} ${assignment.directoryLabel}` : ""}
         </span>
         {warning ? <span className="routine-row-warning">{warning}</span> : null}
       </span>}
@@ -122,8 +168,9 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
         {routine.todoId ? <>
           <dt>{t("关联 Todo")}</dt><dd>{linkedTodo?.title ?? t("当前不可用")}</dd>
         </> : <>
-          <dt>{t("小组")}</dt><dd>{group?.name ?? t(routine.groupId ? "当前不可用" : "未指定")}</dd>
-          <dt>{t("工作区")}</dt><dd>{workspace?.name ?? t(routine.workspaceId ? "当前不可用" : "未指定")}</dd>
+          <dt>{t("所属项目")}</dt><dd>{assignment.projectLabel}</dd>
+          <dt>{t("执行者")}</dt><dd>{assignment.executorLabel}</dd>
+          <dt>{t("执行目录")}</dt><dd>{assignment.directoryLabel}</dd>
         </>}
         {routine.originSessionId ? <>
           <dt>{t("安排方式")}</dt>
@@ -169,7 +216,7 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
 
 export function RoutinesView({ todo, onOpenTodo }: { todo?: Todo; onOpenTodo?: (todo: Todo) => void }) {
   const { bootstrap } = useApp();
-  const [editing, setEditing] = useState<{ routine?: Routine; reschedule?: boolean } | null>(null);
+  const [editing, setEditing] = useState<{ routine?: Routine; reschedule?: boolean; preset?: RoutinePreset } | null>(null);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 15_000);
@@ -177,12 +224,25 @@ export function RoutinesView({ todo, onOpenTodo }: { todo?: Todo; onOpenTodo?: (
   }, []);
   const routines = bootstrap?.routines ?? [];
   const rows = (todo ? routines.filter((routine) => routine.todoId === todo.id) : routines)
-    .map((routine) => describeRoutine(routine, bootstrap?.todos ?? [], bootstrap?.groups ?? [], bootstrap?.workspaces ?? [], now))
+    .map((routine) => describeRoutine(
+      routine,
+      bootstrap?.todos ?? [],
+      bootstrap?.groups ?? [],
+      bootstrap?.workspaces ?? [],
+      bootstrap?.agents ?? [],
+      bootstrap?.projects ?? [],
+      bootstrap?.settings,
+      now,
+    ))
     .sort((a, b) => a.priority - b.priority || a.orderTime - b.orderTime || a.routine.id.localeCompare(b.routine.id));
   const followUps = rows.filter(({ routine }) => routine.todoId !== null);
   const closedTodo = todo?.status === "done" || todo?.status === "archived";
   const create = <button type="button" className="primary-button" disabled={closedTodo} onClick={() => setEditing({})}>
     {t(todo ? "添加定时跟进" : "新建例行任务")}
+  </button>;
+  const weeklyTemplate = <button type="button" className="ghost-button"
+    onClick={() => setEditing({ preset: weeklyReviewRoutineTemplate() })}>
+    {t("周回顾模板")}
   </button>;
 
   function list(items: typeof rows, empty: string) {
@@ -207,7 +267,7 @@ export function RoutinesView({ todo, onOpenTodo }: { todo?: Todo; onOpenTodo?: (
           {list(followUps, "这条 Todo 还没有定时跟进。")}
         </section>
       ) : (
-        <SettingsPage title={t("定时任务")} action={create}
+        <SettingsPage title={t("定时任务")} action={<div className="routine-heading-actions">{weeklyTemplate}{create}</div>}
           subtitle={t("例行任务每次创建一条新 Todo。要复查已有 Todo，可在其详情中添加单次跟进。")}>
           <section>
             <h2 className="settings-section-title">{t("例行任务")}</h2>
@@ -220,7 +280,8 @@ export function RoutinesView({ todo, onOpenTodo }: { todo?: Todo; onOpenTodo?: (
         </SettingsPage>
       )}
       {editing ? (
-        <RoutineEditor key={editing.routine?.id ?? "new"} routine={editing.routine} todo={todo}
+        <RoutineEditor key={editing.routine?.id ?? (editing.preset ? "weekly-template" : "new")}
+          routine={editing.routine} todo={todo} preset={editing.preset}
           reschedule={editing.reschedule} onClose={() => setEditing(null)} />
       ) : null}
     </>

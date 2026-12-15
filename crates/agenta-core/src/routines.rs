@@ -1,8 +1,8 @@
 use crate::{automation, new_id, Store};
 use agenta_protocol::{
-    AppSettings, Cadence, CreateTodoParams, Group, InboxItem, InboxStatus, Routine,
-    SaveRoutineParams, Session, SessionEvent, SessionStatus, SourceKind, SourceRef, Todo,
-    TodoStatus, Workspace,
+    Agent, AppSettings, Cadence, CreateTodoParams, Group, InboxItem, InboxStatus, Project,
+    Routine, SaveRoutineParams, Session, SessionEvent, SessionStatus, SourceKind, SourceRef,
+    Todo, TodoStatus, Workspace,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Days, TimeZone, Utc};
@@ -89,6 +89,8 @@ async fn validate_target(conn: &mut SqliteConnection, routine: &Routine) -> Resu
         ensure!(
             routine.cadence == Cadence::Once
                 && routine.group_id.is_none()
+                && routine.agent_id.is_none()
+                && routine.project_id.is_none()
                 && routine.workspace_id.is_none(),
             "已有 Todo 的定时跟进只支持一次，执行时继承 Todo 的分配"
         );
@@ -99,7 +101,28 @@ async fn validate_target(conn: &mut SqliteConnection, routine: &Routine) -> Resu
             todo.status.is_open() || routine.continues_completed_todo(&todo),
             "目标 Todo 已完成或归档"
         );
+        return Ok(());
     }
+    ensure!(
+        !(routine.group_id.is_some() && routine.agent_id.is_some()),
+        "例行任务执行者只能选择小组或单个 Agent"
+    );
+    let project = match &routine.project_id {
+        Some(id) => {
+            let project: Project = Store::get_on(&mut *conn, "project", id)
+                .await?
+                .context("定时任务的所属项目已移除")?;
+            ensure!(!project.archived, "定时任务的所属项目已归档");
+            Some(project)
+        }
+        None => None,
+    };
+    let effective_workspace_id = routine
+        .workspace_id
+        .as_deref()
+        .or(project
+            .as_ref()
+            .and_then(|project| project.workspace_id.as_deref()));
     if let Some(id) = &routine.workspace_id {
         Store::get_on::<Workspace>(&mut *conn, "workspace", id)
             .await?
@@ -110,12 +133,14 @@ async fn validate_target(conn: &mut SqliteConnection, routine: &Routine) -> Resu
             .await?
             .context("定时任务的小组已移除")?;
         ensure!(
-            routine
-                .workspace_id
-                .as_deref()
-                .is_none_or(|id| group.allows_workspace(id)),
+            effective_workspace_id.is_none_or(|id| group.allows_workspace(id)),
             "小组没有此工作区的执行权限"
         );
+    }
+    if let Some(id) = &routine.agent_id {
+        Store::get_on::<Agent>(&mut *conn, "agent", id)
+            .await?
+            .context("定时任务的 Agent 已移除")?;
     }
     Ok(())
 }
@@ -148,6 +173,8 @@ pub async fn save(store: &Store, params: SaveRoutineParams, now: DateTime<Utc>) 
         cadence: params.cadence,
         todo_id: params.todo_id,
         group_id: params.group_id,
+        agent_id: params.agent_id,
+        project_id: params.project_id,
         workspace_id: params.workspace_id,
         enabled: true,
         next_run_at: Some(params.first_run_at),
@@ -230,6 +257,22 @@ pub async fn clear_group(store: &Store, group_id: &str) -> Result<()> {
         let mut routine: Routine = serde_json::from_str(&row)?;
         if routine.group_id.as_deref() == Some(group_id) {
             routine.group_id = None;
+            put(&mut tx, &routine).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn clear_agent(store: &Store, agent_id: &str) -> Result<()> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM routines")
+        .fetch_all(&mut *tx)
+        .await?;
+    for row in rows {
+        let mut routine: Routine = serde_json::from_str(&row)?;
+        if routine.agent_id.as_deref() == Some(agent_id) {
+            routine.agent_id = None;
             put(&mut tx, &routine).await?;
         }
     }
@@ -330,6 +373,8 @@ pub async fn save_followup(
         cadence: Cadence::Once,
         todo_id: Some(todo_id.to_string()),
         group_id: None,
+        agent_id: None,
+        project_id: None,
         workspace_id: None,
         enabled: true,
         next_run_at: Some(first_run_at),
@@ -514,18 +559,49 @@ async fn enqueue_occurrence(
     let (todo_id, created) = match &routine.todo_id {
         Some(id) => (id.clone(), None),
         None => {
-            let workspace_group = match &routine.workspace_id {
+            let project = match &routine.project_id {
+                Some(id) => Some(crate::projects::require_active_on(&mut *conn, id).await?),
+                None => None,
+            };
+            let effective_workspace_id = routine.workspace_id.clone().or_else(|| {
+                project
+                    .as_ref()
+                    .and_then(|project| project.workspace_id.clone())
+            });
+            let workspace_group = match &effective_workspace_id {
                 Some(id) => Store::get_on::<Workspace>(&mut *conn, "workspace", id)
                     .await?
                     .and_then(|workspace| workspace.default_group_id),
                 None => None,
             };
+            let (default_group_id, default_agent_id) = if project
+                .as_ref()
+                .is_some_and(|project| project.default_agent_id.is_some())
+            {
+                (
+                    None,
+                    project
+                        .as_ref()
+                        .and_then(|project| project.default_agent_id.as_deref()),
+                )
+            } else {
+                (
+                    project
+                        .as_ref()
+                        .and_then(|project| project.default_group_id.as_deref())
+                        .or(workspace_group.as_deref())
+                        .or(settings.default_group_id.as_deref()),
+                    settings.default_agent_id.as_deref(),
+                )
+            };
             let mut todo = crate::service::build_todo(
                 CreateTodoParams {
+                    project_id: routine.project_id.clone(),
                     title: routine.title.clone(),
                     description: Some(routine.prompt.clone()),
                     group_id: routine.group_id.clone(),
-                    workspace_ids: Some(routine.workspace_id.clone().into_iter().collect()),
+                    assignee_agent_id: routine.agent_id.clone(),
+                    workspace_ids: Some(effective_workspace_id.into_iter().collect()),
                     source: Some(SourceRef {
                         kind: SourceKind::Schedule,
                         label: routine.title.clone(),
@@ -535,10 +611,8 @@ async fn enqueue_occurrence(
                     }),
                     ..Default::default()
                 },
-                workspace_group
-                    .as_deref()
-                    .or(settings.default_group_id.as_deref()),
-                settings.default_agent_id.as_deref(),
+                default_group_id,
+                default_agent_id,
             )?;
             crate::projects::assign_legacy_on(conn, &mut todo).await?;
             Store::save_todo_on(conn, &todo).await?;
@@ -728,8 +802,339 @@ mod tests {
             cadence,
             todo_id: None,
             group_id: None,
+            agent_id: None,
+            project_id: None,
             workspace_id: None,
         }
+    }
+
+    #[test]
+    fn legacy_routines_and_params_load_without_the_new_optional_fields() {
+        let routine: Routine = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "title": "周报",
+            "prompt": "总结本周进展",
+            "firstRunAt": "2025-03-08T17:00:00Z",
+            "timezone": "UTC",
+            "cadence": "weekly",
+            "todoId": null,
+            "groupId": null,
+            "workspaceId": null,
+            "enabled": true,
+            "nextRunAt": null,
+            "lastRunAt": null,
+            "lastTodoId": null,
+            "lastError": null
+        }))
+        .unwrap();
+        assert!(routine.agent_id.is_none());
+        assert!(routine.project_id.is_none());
+        let serialized = serde_json::to_value(&routine).unwrap();
+        assert!(serialized.get("agentId").is_none());
+        assert!(serialized.get("projectId").is_none());
+
+        let params: SaveRoutineParams = serde_json::from_value(serde_json::json!({
+            "title": "周报",
+            "prompt": "总结本周进展",
+            "firstRunAt": "2025-03-08T17:00:00Z",
+            "timezone": "UTC",
+            "cadence": "weekly",
+            "todoId": null,
+            "groupId": null,
+            "workspaceId": null
+        }))
+        .unwrap();
+        assert!(params.agent_id.is_none());
+        assert!(params.project_id.is_none());
+    }
+
+    fn agent(name: &str) -> Agent {
+        crate::service::default_agent(
+            agenta_protocol::RuntimeKind::Fake,
+            "fake-smart",
+            agenta_protocol::Effort::Medium,
+            name,
+        )
+    }
+
+    fn group(lead: &str, allowed: Vec<String>) -> Group {
+        let mut group = crate::service::default_group(lead);
+        group.allowed_workspace_ids = allowed;
+        group
+    }
+
+    fn workspace(id: &str, default_group: Option<&str>) -> Workspace {
+        Workspace {
+            id: id.into(),
+            name: format!("dir-{id}"),
+            path: format!("/tmp/agenta-routine-{id}"),
+            kind: agenta_protocol::WorkspaceKind::Directory,
+            git_remote: None,
+            default_branch: None,
+            default_group_id: default_group.map(str::to_owned),
+            created_at: Utc::now(),
+        }
+    }
+
+    fn project(
+        id: &str,
+        workspace_id: Option<&str>,
+        default_group: Option<&str>,
+        default_agent: Option<&str>,
+        archived: bool,
+    ) -> Project {
+        Project {
+            id: id.into(),
+            name: format!("project-{id}"),
+            workspace_id: workspace_id.map(str::to_owned),
+            default_group_id: default_group.map(str::to_owned),
+            default_agent_id: default_agent.map(str::to_owned),
+            default_checkout_mode: None,
+            archived,
+            is_default: false,
+        }
+    }
+
+    async fn put_project(store: &Store, project: Project) {
+        let mut conn = store.pool().acquire().await.unwrap();
+        Store::put_on(&mut *conn, "project", &project.id, &project)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn independent_routines_validate_project_workspace_group_and_agent() {
+        let root = std::env::temp_dir().join(new_id());
+        let store = Store::open(&root.join("agenta.db")).await.unwrap();
+        let now = at("2025-03-08T09:00:00Z");
+        let lead = agent("Lead");
+        let member = agent("Member");
+        store.save_agent(&lead).await.unwrap();
+        store.save_agent(&member).await.unwrap();
+        let allowed = group(&lead.id, Vec::new());
+        let denied = group(&lead.id, vec!["other".into()]);
+        store.save_group(&allowed).await.unwrap();
+        store.save_group(&denied).await.unwrap();
+        let directory = workspace("dir", None);
+        store.save_workspace(&directory).await.unwrap();
+        put_project(&store, project("bound", Some(&directory.id), None, None, false)).await;
+        put_project(&store, project("gone", None, None, None, true)).await;
+
+        let mut params = schedule("2025-03-08T17:00:00Z", Cadence::Once);
+        params.group_id = Some(allowed.id.clone());
+        params.agent_id = Some(member.id.clone());
+        let error = save(&store, params, now).await.unwrap_err().to_string();
+        assert_eq!(error, "例行任务执行者只能选择小组或单个 Agent");
+
+        params = schedule("2025-03-08T17:00:00Z", Cadence::Once);
+        params.project_id = Some("missing".into());
+        let error = save(&store, params, now).await.unwrap_err().to_string();
+        assert_eq!(error, "定时任务的所属项目已移除");
+
+        params = schedule("2025-03-08T17:00:00Z", Cadence::Once);
+        params.project_id = Some("gone".into());
+        let error = save(&store, params, now).await.unwrap_err().to_string();
+        assert_eq!(error, "定时任务的所属项目已归档");
+
+        params = schedule("2025-03-08T17:00:00Z", Cadence::Once);
+        params.workspace_id = Some("missing".into());
+        let error = save(&store, params, now).await.unwrap_err().to_string();
+        assert_eq!(error, "定时任务的工作区已移除");
+
+        params = schedule("2025-03-08T17:00:00Z", Cadence::Once);
+        params.group_id = Some("missing".into());
+        let error = save(&store, params, now).await.unwrap_err().to_string();
+        assert_eq!(error, "定时任务的小组已移除");
+
+        params = schedule("2025-03-08T17:00:00Z", Cadence::Once);
+        params.group_id = Some(denied.id.clone());
+        params.project_id = Some("bound".into());
+        let error = save(&store, params, now).await.unwrap_err().to_string();
+        assert_eq!(error, "小组没有此工作区的执行权限");
+
+        params = schedule("2025-03-08T17:00:00Z", Cadence::Once);
+        params.agent_id = Some("missing".into());
+        let error = save(&store, params, now).await.unwrap_err().to_string();
+        assert_eq!(error, "定时任务的 Agent 已移除");
+
+        // A follow-up on an existing Todo inherits its execution scope.
+        let todo = Todo::new("等待 CI");
+        store.save_todo(&todo).await.unwrap();
+        let mutations: Vec<Box<dyn Fn(&mut SaveRoutineParams)>> = vec![
+            Box::new(|params| params.agent_id = Some(member.id.clone())),
+            Box::new(|params| params.project_id = Some("bound".into())),
+            Box::new(|params| params.group_id = Some(allowed.id.clone())),
+            Box::new(|params| params.workspace_id = Some(directory.id.clone())),
+        ];
+        for change in mutations {
+            let mut params = schedule("2025-03-08T17:00:00Z", Cadence::Once);
+            params.todo_id = Some(todo.id.clone());
+            change(&mut params);
+            let error = save(&store, params, now).await.unwrap_err().to_string();
+            assert_eq!(
+                error,
+                "已有 Todo 的定时跟进只支持一次，执行时继承 Todo 的分配"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_routines_keep_agent_and_project_and_followups_clear_them() {
+        let root = std::env::temp_dir().join(new_id());
+        let store = Store::open(&root.join("agenta.db")).await.unwrap();
+        let now = at("2025-03-08T09:00:00Z");
+        let worker = agent("Worker");
+        store.save_agent(&worker).await.unwrap();
+        put_project(&store, project("p", None, None, None, false)).await;
+        let mut params = schedule("2025-03-08T17:00:00Z", Cadence::Daily);
+        params.agent_id = Some(worker.id.clone());
+        params.project_id = Some("p".into());
+        let saved = save(&store, params, now).await.unwrap();
+        assert_eq!(saved.agent_id.as_deref(), Some(worker.id.as_str()));
+        assert_eq!(saved.project_id.as_deref(), Some("p"));
+        let reloaded = find(&store, &saved.id).await.unwrap().unwrap();
+        assert_eq!(reloaded.agent_id, saved.agent_id);
+        assert_eq!(reloaded.project_id, saved.project_id);
+
+        let todo = Todo::new("等待 CI");
+        store.save_todo(&todo).await.unwrap();
+        let followup = save_followup(
+            &store,
+            "session",
+            &todo.id,
+            now + Duration::minutes(30),
+            "查看结果",
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(followup.agent_id.is_none());
+        assert!(followup.project_id.is_none());
+
+        clear_agent(&store, &worker.id).await.unwrap();
+        let cleared = find(&store, &saved.id).await.unwrap().unwrap();
+        assert!(cleared.agent_id.is_none());
+        assert_eq!(cleared.project_id.as_deref(), Some("p"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn occurrences_inherit_project_workspace_and_defaults() {
+        let root = std::env::temp_dir().join(new_id());
+        let store = Store::open(&root.join("agenta.db")).await.unwrap();
+        let now = at("2025-03-08T09:00:00Z");
+        let first = at("2025-03-08T17:00:00Z");
+        let lead = agent("Lead");
+        let fallback = agent("Fallback");
+        let explicit = agent("Explicit");
+        for entry in [&lead, &fallback, &explicit] {
+            store.save_agent(entry).await.unwrap();
+        }
+        let project_group = group(&lead.id, Vec::new());
+        let workspace_group = group(&lead.id, Vec::new());
+        let settings_group = group(&lead.id, Vec::new());
+        for entry in [&project_group, &workspace_group, &settings_group] {
+            store.save_group(entry).await.unwrap();
+        }
+        let directory = workspace("dir", Some(&workspace_group.id));
+        store.save_workspace(&directory).await.unwrap();
+        put_project(
+            &store,
+            project("agent-default", Some(&directory.id), None, Some(&fallback.id), false),
+        )
+        .await;
+        put_project(
+            &store,
+            project(
+                "group-default",
+                Some(&directory.id),
+                Some(&project_group.id),
+                None,
+                false,
+            ),
+        )
+        .await;
+        let mut settings = AppSettings::default();
+        settings.default_group_id = Some(settings_group.id.clone());
+        settings.default_agent_id = Some(lead.id.clone());
+        store.save_settings(&settings).await.unwrap();
+
+        let mut cases = Vec::new();
+        let mut add = |title: &str,
+                       project_id: Option<&str>,
+                       group_id: Option<&str>,
+                       agent_id: Option<&str>,
+                       workspace_id: Option<&str>| {
+            let mut params = schedule("2025-03-08T17:00:00Z", Cadence::Once);
+            params.title = title.into();
+            params.project_id = project_id.map(str::to_owned);
+            params.group_id = group_id.map(str::to_owned);
+            params.agent_id = agent_id.map(str::to_owned);
+            params.workspace_id = workspace_id.map(str::to_owned);
+            cases.push(params);
+        };
+        add("project-agent", Some("agent-default"), None, None, None);
+        add("project-group", Some("group-default"), None, None, None);
+        add("workspace-group", None, None, None, Some(&directory.id));
+        add("settings-group", None, None, None, None);
+        add(
+            "explicit-agent",
+            Some("agent-default"),
+            None,
+            Some(&explicit.id),
+            None,
+        );
+        add(
+            "explicit-group",
+            Some("agent-default"),
+            Some(&project_group.id),
+            None,
+            None,
+        );
+        for params in cases {
+            save(&store, params, now).await.unwrap();
+        }
+        let changes = tick(&store, first).await.unwrap();
+        assert_eq!(changes.todos.len(), 6);
+        let by_title = |title: &str| {
+            changes
+                .todos
+                .iter()
+                .find(|todo| todo.title == title)
+                .unwrap()
+        };
+        let created = by_title("project-agent");
+        assert_eq!(created.project_id.as_deref(), Some("agent-default"));
+        assert!(created.group_id.is_none());
+        assert_eq!(created.assignee_agent_id.as_deref(), Some(fallback.id.as_str()));
+        assert_eq!(created.workspace_ids, vec![directory.id.clone()]);
+
+        let created = by_title("project-group");
+        assert_eq!(created.project_id.as_deref(), Some("group-default"));
+        assert_eq!(created.group_id.as_deref(), Some(project_group.id.as_str()));
+        assert!(created.assignee_agent_id.is_none());
+        assert_eq!(created.workspace_ids, vec![directory.id.clone()]);
+
+        let created = by_title("workspace-group");
+        assert_eq!(created.project_id.as_deref(), Some("personal-todos"));
+        assert_eq!(created.group_id.as_deref(), Some(workspace_group.id.as_str()));
+        assert_eq!(created.workspace_ids, vec![directory.id.clone()]);
+
+        let created = by_title("settings-group");
+        assert_eq!(created.project_id.as_deref(), Some("personal-todos"));
+        assert_eq!(created.group_id.as_deref(), Some(settings_group.id.as_str()));
+        assert!(created.workspace_ids.is_empty());
+
+        let created = by_title("explicit-agent");
+        assert!(created.group_id.is_none());
+        assert_eq!(created.assignee_agent_id.as_deref(), Some(explicit.id.as_str()));
+        assert_eq!(created.project_id.as_deref(), Some("agent-default"));
+
+        let created = by_title("explicit-group");
+        assert_eq!(created.group_id.as_deref(), Some(project_group.id.as_str()));
+        assert!(created.assignee_agent_id.is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

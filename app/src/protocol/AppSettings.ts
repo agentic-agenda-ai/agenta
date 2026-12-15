@@ -7,7 +7,8 @@ import type { SessionCheckoutMode } from "./SessionCheckoutMode";
 
 export type AppSettings = { onboarded: boolean, defaultAgentId: string | null, defaultGroupId: string | null, routerAgentId: string | null, defaultWorkspaceId: string | null, defaultTodoCheckoutMode?: SessionCheckoutMode | null, inputCommands: Array<InputCommand>, quietHours: QuietHours | null, 
 /**
- * New profiles opt in. Older saved settings without this field retain the previous default.
+ * Kept so older settings JSON still loads. The independent weekly review
+ * no longer runs automatically; use a routine and the weekly template.
  */
 weeklyReview: boolean, 
 /**

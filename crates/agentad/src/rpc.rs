@@ -4264,6 +4264,9 @@ async fn handle_agent_delete(state: &AppState, params: Option<Value>) -> Result<
             state.store.save_todo(&todo).await.map_err(internal)?;
         }
     }
+    agenta_core::routines::clear_agent(&state.store, &agent.id)
+        .await
+        .map_err(internal)?;
     let mut settings = state
         .store
         .settings(&state.home.to_string_lossy())

@@ -225,6 +225,8 @@ async fn personal_projects_migrate_existing_entities_once_and_cover_legacy_write
             cadence: Cadence::Once,
             todo_id: None,
             group_id: Some(group.id.clone()),
+            agent_id: None,
+            project_id: None,
             workspace_id: Some(primary.id.clone()),
         },
         now,

@@ -1,3 +1,9 @@
+.routine-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .routine-row-warning {
   display: -webkit-box;
   -webkit-line-clamp: 2;

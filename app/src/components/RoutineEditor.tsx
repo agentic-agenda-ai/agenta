@@ -1,12 +1,13 @@
 import { useId, useState } from "react";
 import type { Routine, SaveRoutineParams, Todo } from "../protocol";
 import { useApp } from "../state";
-import { dateTime, groupAllowsWorkspace, groupIsWorkspaceRestricted } from "../lib/format";
+import { dateTime, groupAllowsWorkspace, groupIsWorkspaceRestricted, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
-import { cadenceLabel, deviceTimeZone, inOneHour, localDateTimeInput, routineScopeError, routineTiming, type ScheduleTimeError } from "../lib/schedule";
+import { projectName } from "../lib/personalProjects";
+import { cadenceLabel, deviceTimeZone, inOneHour, localDateTimeInput, routineScopeError, routineTiming, type RoutinePreset, type ScheduleTimeError } from "../lib/schedule";
 import { summarizeTodoTitle } from "../lib/todos";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
-import { AddDirectoryIcon, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
+import { AddDirectoryIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
 import { ScheduleTimeField } from "./ScheduleTimeField";
 import { routineErrorText } from "./routineText";
@@ -14,7 +15,7 @@ import { Modal } from "./ui";
 import "./RoutineEditor.css";
 
 const suggestedZones = Intl.supportedValuesOf("timeZone");
-const editableFields = ["title", "prompt", "firstRunAt", "timezone", "cadence", "todoId", "groupId", "workspaceId"] as const;
+const editableFields = ["title", "prompt", "firstRunAt", "timezone", "cadence", "todoId", "groupId", "agentId", "projectId", "workspaceId"] as const;
 
 function timeErrorText(error: ScheduleTimeError): string {
   switch (error) {
@@ -25,9 +26,10 @@ function timeErrorText(error: ScheduleTimeError): string {
   }
 }
 
-export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
+export function RoutineEditor({ routine, todo, preset, reschedule = false, onClose }: {
   routine?: Routine;
   todo?: Todo;
+  preset?: RoutinePreset;
   reschedule?: boolean;
   onClose: () => void;
 }) {
@@ -36,16 +38,20 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
   const formId = useId();
   const todoId = routine?.todoId ?? todo?.id ?? null;
   const target = todo ?? bootstrap?.todos.find((entry) => entry.id === todoId);
-  const [title, setTitle] = useState(routine?.title ?? (todo ? summarizeTodoTitle(todo.title) : ""));
-  const [prompt, setPrompt] = useState(routine?.prompt ?? "");
+  const initial = routine || todoId ? undefined : preset;
+  const [title, setTitle] = useState(routine?.title ?? (initial ? t(initial.title) : todo ? summarizeTodoTitle(todo.title) : ""));
+  const [prompt, setPrompt] = useState(routine?.prompt ?? (initial ? t(initial.prompt) : ""));
   const [localZone] = useState(deviceTimeZone);
   const [first, setFirst] = useState(() => {
     if (reschedule) return "";
-    return routine ? localDateTimeInput(new Date(routine.firstRunAt), routine.timezone) : inOneHour(localZone);
+    if (routine) return localDateTimeInput(new Date(routine.firstRunAt), routine.timezone);
+    return initial ? localDateTimeInput(new Date(initial.firstRunAt), initial.timezone) : inOneHour(localZone);
   });
-  const [timezone, setTimezone] = useState(routine?.timezone ?? localZone);
-  const [cadence, setCadence] = useState<Routine["cadence"]>(todoId ? "once" : routine?.cadence ?? "once");
+  const [timezone, setTimezone] = useState(routine?.timezone ?? initial?.timezone ?? localZone);
+  const [cadence, setCadence] = useState<Routine["cadence"]>(todoId ? "once" : routine?.cadence ?? initial?.cadence ?? "once");
   const [groupId, setGroupId] = useState(routine?.groupId ?? "");
+  const [agentId, setAgentId] = useState(routine?.agentId ?? "");
+  const [projectId, setProjectId] = useState(routine?.projectId ?? "");
   const [workspaceId, setWorkspaceId] = useState(routine?.workspaceId ?? "");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -57,10 +63,51 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
     : devicePreview ? `${t("设备时间")} · ${devicePreview}`
       : t("按所选时区计算。");
   const groups = bootstrap?.groups ?? [];
+  const agents = bootstrap?.agents ?? [];
+  const projects = bootstrap?.projects ?? [];
   const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
   const group = groups.find((entry) => entry.id === groupId);
+  const agent = agents.find((entry) => entry.id === agentId);
+  const project = projects.find((entry) => entry.id === projectId);
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
-  const scopeError = !todoId && routineScopeError(groupId || null, workspaceId || null, group, workspace);
+  const projectWorkspace = workspaces.find((entry) => entry.id === project?.workspaceId);
+  const effectiveWorkspaceId = workspaceId || project?.workspaceId || "";
+  const effectiveWorkspace = workspaceId ? workspace : projectWorkspace;
+  const scopeError = !todoId && routineScopeError(groupId || null, workspaceId || null, group, workspace, {
+    agentId: agentId || null,
+    agent,
+    projectId: projectId || null,
+    project,
+  });
+  const projectAgent = agents.find((entry) => entry.id === project?.defaultAgentId);
+  const projectGroup = groups.find((entry) => entry.id === project?.defaultGroupId);
+  const emptyExecutorLabel = projectAgent || projectGroup
+    ? t("跟随项目默认（{0}）", projectAgent?.name ?? projectGroup?.name)
+    : t("未指定");
+  const emptyDirectoryLabel = project?.workspaceId
+    ? t("跟随项目目录（{0}）", projectWorkspace?.name ?? t("当前不可用"))
+    : t("未指定");
+  const executorValue = agentId ? `agent:${agentId}` : groupId ? `group:${groupId}` : "";
+  const settings = bootstrap?.settings;
+  const workspaceDefaultGroup = groups.find((entry) => entry.id === effectiveWorkspace?.defaultGroupId);
+  const globalDefaultGroup = groups.find((entry) => entry.id === settings?.defaultGroupId);
+  const inheritedAgent = agents.find((entry) => entry.id === (
+    project?.defaultAgentId ?? (workspaceDefaultGroup || globalDefaultGroup ? null : settings?.defaultAgentId)
+  ));
+  const executorDisplay = agentId && !agent ? t("当前 Agent 不可用")
+    : groupId && !group ? t("当前小组不可用")
+      : agent ? t("单个 Agent · {0}", agent.name)
+        : group ? t("小组 · {0}", group.name)
+          : projectAgent ? t("跟随项目默认（{0}）", projectAgent.name)
+            : projectGroup ? t("跟随项目默认（{0}）", projectGroup.name)
+              : workspaceDefaultGroup ? t("跟随执行目录默认（{0}）", workspaceDefaultGroup.name)
+                : globalDefaultGroup ? t("跟随全局默认（{0}）", globalDefaultGroup.name)
+                  : inheritedAgent ? t("跟随全局默认（{0}）", inheritedAgent.name)
+                    : t("未指定");
+  const directoryDisplay = workspaceId && !workspace ? t("当前不可用")
+    : workspace ? workspace.name
+      : project?.workspaceId ? t("跟随项目目录（{0}）", projectWorkspace?.name ?? t("当前不可用"))
+        : t("临时目录");
   const current = routine && bootstrap?.routines.find((entry) => entry.id === routine.id);
   const closedTodo = target?.status === "done" || target?.status === "archived";
   const editError = routine && !current ? t("定时任务不存在")
@@ -71,6 +118,19 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
   const dialogTitle = reschedule ? t("重新安排") : todoId
     ? (routine ? t("编辑定时跟进") : t("添加定时跟进"))
     : (routine ? t("编辑例行任务") : t("新建例行任务"));
+
+  function selectExecutor(value: string) {
+    if (value.startsWith("agent:")) {
+      setAgentId(value.slice(6));
+      setGroupId("");
+    } else if (value.startsWith("group:")) {
+      setGroupId(value.slice(6));
+      setAgentId("");
+    } else {
+      setAgentId("");
+      setGroupId("");
+    }
+  }
 
   async function save() {
     if (saving || !title.trim() || !prompt.trim() || scopeError || editError) return;
@@ -85,7 +145,12 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
       const saved = await rpc<Routine>("routine.save", {
         id: routine?.id ?? null, title: title.trim(), prompt: prompt.trim(), cadence, todoId,
         firstRunAt: schedule.firstRunAt, timezone: schedule.timezone,
-        ...(todoId ? {} : { groupId: groupId || null, workspaceId: workspaceId || null }),
+        ...(todoId ? {} : {
+          groupId: groupId || null,
+          agentId: agentId || null,
+          projectId: projectId || null,
+          workspaceId: workspaceId || null,
+        }),
       } satisfies SaveRoutineParams);
       toast(reschedule && !saved.enabled
         ? t("新时间已保存。选择「启用任务」恢复日程。")
@@ -99,7 +164,7 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
   }
 
   return (
-    <Modal title={dialogTitle} width={520} onClose={() => { if (!saving) onClose(); }}
+    <Modal title={dialogTitle} width={560} onClose={() => { if (!saving) onClose(); }}
       footer={<>
         <button type="button" className="ghost-button" disabled={saving} onClick={onClose}>{t("取消")}</button>
         <button type="submit" form={formId} className="primary-button"
@@ -119,7 +184,7 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
         </div>
         <div>
           <label className="field-label" htmlFor={`${formId}-prompt`}>{t(todoId ? "复查要求" : "执行内容")}</label>
-          <textarea id={`${formId}-prompt`} className="textarea" rows={3} required value={prompt} disabled={saving}
+          <textarea id={`${formId}-prompt`} className="textarea" rows={4} required value={prompt} disabled={saving}
             placeholder={t(todoId ? "到时要复查什么？" : "每次需要 Agent 做什么？")}
             onChange={(event) => setPrompt(event.currentTarget.value)} />
         </div>
@@ -146,51 +211,91 @@ export function RoutineEditor({ routine, todo, reschedule = false, onClose }: {
           : t("保存新时间后，选择「启用任务」恢复日程。")}
         </p> : null}
         {!todoId ? (
-          <div className="routine-form-fields routine-assignment-fields">
-            <div>
-              <label className="field-label" htmlFor={`${formId}-cadence`}>{t("重复")}</label>
-              <ChoiceSelect id={`${formId}-cadence`} value={cadence} disabled={saving}
-                options={(["once", "daily", "weekly"] as const).map((value) => ({ value, label: t(cadenceLabel[value]) }))}
-                onChange={setCadence} />
+          <>
+            <div className="routine-form-fields routine-assignment-fields">
+              <div>
+                <label className="field-label" htmlFor={`${formId}-cadence`}>{t("重复")}</label>
+                <ChoiceSelect id={`${formId}-cadence`} value={cadence} disabled={saving}
+                  options={(["once", "daily", "weekly"] as const).map((value) => ({ value, label: t(cadenceLabel[value]) }))}
+                  onChange={setCadence} />
+              </div>
+              <div>
+                <label className="field-label" htmlFor={`${formId}-project`}>{t("所属项目（可选）")}</label>
+                <ChoiceSelect id={`${formId}-project`} value={projectId} onChange={setProjectId} disabled={saving}
+                  options={[
+                    { value: "", label: t("默认（个人待办）"), icon: <UnsetIcon /> },
+                    ...(projectId && !project ? [{ value: projectId, label: t("当前项目不可用"), disabled: true }] : []),
+                    ...(project?.archived ? [{
+                      value: project.id,
+                      label: projectName(project, t("个人待办")),
+                      icon: project.workspaceId
+                        ? <WorkspaceBadge name={projectName(project, t("个人待办"))} />
+                        : <UnsetIcon />,
+                      disabled: true,
+                    }] : []),
+                    ...projects.filter((entry) => !entry.archived).map((entry) => {
+                      const title = projectName(entry, t("个人待办"));
+                      return {
+                        value: entry.id,
+                        label: title,
+                        detail: workspaces.find((workspace) => workspace.id === entry.workspaceId)?.path,
+                        icon: entry.workspaceId ? <WorkspaceBadge name={title} /> : <UnsetIcon />,
+                        disabled: Boolean(!workspaceId && group && entry.workspaceId && !groupAllowsWorkspace(group, entry.workspaceId)),
+                      };
+                    }),
+                  ]} />
+              </div>
+              <div>
+                <label className="field-label" htmlFor={`${formId}-executor`}>{t("执行者（可选）")}</label>
+                <ChoiceSelect id={`${formId}-executor`} value={executorValue} onChange={selectExecutor} disabled={saving}
+                  options={[
+                    { value: "", label: emptyExecutorLabel, icon: <UnsetIcon /> },
+                    ...(groupId && !group ? [{ value: `group:${groupId}`, label: t("当前小组不可用"), disabled: true }] : []),
+                    ...(agentId && !agent ? [{ value: `agent:${agentId}`, label: t("当前 Agent 不可用"), disabled: true }] : []),
+                    ...groups.map((entry) => ({
+                      value: `group:${entry.id}`,
+                      label: entry.name,
+                      icon: <GroupBadge emoji={entry.emoji} />,
+                      section: t("小组"),
+                      disabled: Boolean(effectiveWorkspaceId && !groupAllowsWorkspace(entry, effectiveWorkspaceId)),
+                    })),
+                    ...agents.map((entry) => ({
+                      value: `agent:${entry.id}`,
+                      label: entry.name,
+                      detail: entry.title || runtimeLabel[entry.runtime],
+                      icon: <AgentBadge name={entry.name} color={entry.color} />,
+                      section: t("单个 Agent"),
+                    })),
+                  ]} />
+              </div>
+              <div>
+                <label className="field-label" htmlFor={`${formId}-workspace`}>{t("执行目录（可选）")}</label>
+                <ChoiceSelect id={`${formId}-workspace`} value={workspaceId} onChange={setWorkspaceId}
+                  disabled={saving || addingDirectory}
+                  actions={canAddDirectory && !groupIsWorkspaceRestricted(group) ? [{
+                    id: "add-directory",
+                    label: t("添加执行目录…"),
+                    icon: <AddDirectoryIcon />,
+                    disabled: saving || addingDirectory,
+                    onSelect: () => void addWorkspace((added) => setWorkspaceId(added.id)),
+                  }] : undefined}
+                  options={[
+                    { value: "", label: emptyDirectoryLabel, icon: <UnsetIcon /> },
+                    ...(workspaceId && !workspace ? [{ value: workspaceId, label: t("当前不可用"), disabled: true }] : []),
+                    ...workspaces.map((entry) => ({
+                      value: entry.id,
+                      label: entry.name,
+                      detail: entry.path,
+                      icon: <WorkspaceBadge name={entry.name} />,
+                      disabled: Boolean(group && !groupAllowsWorkspace(group, entry.id)),
+                    })),
+                  ]} />
+              </div>
             </div>
-            <div>
-              <label className="field-label" htmlFor={`${formId}-group`}>{t("小组（可选）")}</label>
-              <ChoiceSelect id={`${formId}-group`} value={groupId} onChange={setGroupId} disabled={saving}
-                options={[
-                  { value: "", label: t("未指定"), icon: <UnsetIcon /> },
-                  ...(groupId && !group ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
-                  ...groups.map((entry) => ({
-                    value: entry.id,
-                    label: entry.name,
-                    icon: <GroupBadge emoji={entry.emoji} />,
-                    disabled: Boolean(workspaceId && !groupAllowsWorkspace(entry, workspaceId)),
-                  })),
-                ]} />
-            </div>
-            <div>
-              <label className="field-label" htmlFor={`${formId}-workspace`}>{t("工作区（可选）")}</label>
-              <ChoiceSelect id={`${formId}-workspace`} value={workspaceId} onChange={setWorkspaceId}
-                disabled={saving || addingDirectory}
-                actions={canAddDirectory && !groupIsWorkspaceRestricted(group) ? [{
-                  id: "add-directory",
-                  label: t("添加执行目录…"),
-                  icon: <AddDirectoryIcon />,
-                  disabled: saving || addingDirectory,
-                  onSelect: () => void addWorkspace((added) => setWorkspaceId(added.id)),
-                }] : undefined}
-                options={[
-                  { value: "", label: t("未指定"), icon: <UnsetIcon /> },
-                  ...(workspaceId && !workspace ? [{ value: workspaceId, label: t("当前不可用"), disabled: true }] : []),
-                  ...workspaces.map((entry) => ({
-                    value: entry.id,
-                    label: entry.name,
-                    detail: entry.path,
-                    icon: <WorkspaceBadge name={entry.name} />,
-                    disabled: Boolean(group && !groupAllowsWorkspace(group, entry.id)),
-                  })),
-                ]} />
-            </div>
-          </div>
+            <p className="settings-row-meta">
+              {t("当前执行方式：{0} · {1}", executorDisplay, directoryDisplay)}
+            </p>
+          </>
         ) : null}
         {scopeError ? <div className="step-sub routine-error" role="alert">{t(scopeError)}</div> : null}
         {editError && !saving ? <p className="routine-error" role="alert">{editError}</p> : null}

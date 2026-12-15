@@ -80,59 +80,6 @@ function ChiefReviewSetting() {
   );
 }
 
-function WeeklyReviewSetting() {
-  const { bootstrap, rpc, refresh, toast } = useApp();
-  const enabled = bootstrap?.settings.weeklyReview ?? false;
-  const [saving, setSaving] = useState(false);
-
-  async function save(next: boolean) {
-    setSaving(true);
-    try {
-      const params: UpdateSettingsParams = {
-        defaultAgentId: null,
-        defaultGroupId: null,
-        routerAgentId: null,
-        defaultWorkspaceId: null,
-        clearDefaultWorkspace: null,
-        theme: null,
-        captureShortcut: null,
-        weeklyReview: next,
-        chiefReview: null,
-      };
-      await rpc("settings.update", params);
-      await refresh();
-      toast(t("设置已保存"), "success");
-    } catch {
-      // handled by rpc
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <section aria-labelledby="general-weekly-title">
-      <h2 className="settings-section-title" id="general-weekly-title">{t("每周回顾")}</h2>
-      <div className="settings-panel">
-        <div className="setting-choice-row">
-          <div className="setting-copy">
-            <div className="field-label">{t("周一早上自动回顾")}</div>
-            <p>{t("每周一 9 点，Agenta 会把上一周完成、阻塞、合并的 PR 和外发情况整理成一个 Todo，自己开一段对话写下结论。")}</p>
-          </div>
-          <label className="settings-toggle">
-            <input
-              type="checkbox"
-              checked={enabled}
-              disabled={saving}
-              onChange={(event) => void save(event.target.checked)}
-            />
-            <span>{enabled ? t("已开启") : t("已关闭")}</span>
-          </label>
-        </div>
-      </div>
-    </section>
-  );
-}
-
 function QuietHoursSetting() {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const saved = bootstrap?.settings.quietHours ?? null;
@@ -343,7 +290,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                 <div className="setting-choice-row">
                   <div className="setting-copy">
                     <div className="field-label" id="settings-default-agent-label">{t("我的总管（默认助手）")}</div>
-                    <p id="settings-default-agent-help">{t("负责对话与默认兜底、收件箱路由、交付前初审和周回顾。")}</p>
+                    <p id="settings-default-agent-help">{t("负责对话与默认兜底、收件箱路由、交付前初审。")}</p>
                   </div>
                   <ChoiceSelect
                     aria-labelledby="settings-default-agent-label"
@@ -436,7 +383,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
             </section>
 
             <ChiefReviewSetting />
-            <WeeklyReviewSetting />
             <QuietHoursSetting />
             <div className="settings-panel">
               <SettingsDisclosure label={<strong>{t(window.agenta?.remoteId ? "远端数据" : "本地数据")}</strong>} summary={bootstrap?.appVersion}>

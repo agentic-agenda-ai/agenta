@@ -1333,6 +1333,12 @@ pub struct Routine {
     pub cadence: Cadence,
     pub todo_id: Option<Id>,
     pub group_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub agent_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project_id: Option<Id>,
     pub workspace_id: Option<Id>,
     pub enabled: bool,
     pub next_run_at: Option<DateTime<Utc>>,
@@ -1377,6 +1383,12 @@ pub struct SaveRoutineParams {
     pub todo_id: Option<Id>,
     #[ts(optional = nullable)]
     pub group_id: Option<Id>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub agent_id: Option<Id>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<Id>,
     #[ts(optional = nullable)]
     pub workspace_id: Option<Id>,
 }
@@ -2166,8 +2178,9 @@ pub struct AppSettings {
     pub input_commands: Vec<InputCommand>,
     #[serde(default)]
     pub quiet_hours: Option<QuietHours>,
-    /// New profiles opt in. Older saved settings without this field retain the previous default.
-    #[serde(default = "default_true")]
+    /// Kept so older settings JSON still loads. The independent weekly review
+    /// no longer runs automatically; use a routine and the weekly template.
+    #[serde(default)]
     pub weekly_review: bool,
     /// Pre-review top-level Todo completion requests with the personal Chief of Staff (`default_agent_id`).
     #[serde(default = "default_true")]

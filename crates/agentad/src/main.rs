@@ -24,7 +24,6 @@ mod space_worker;
 mod standalone_session;
 mod state;
 mod watchdog;
-mod weekly;
 mod ws;
 
 use anyhow::{Context, Result};
