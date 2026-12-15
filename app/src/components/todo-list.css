@@ -134,8 +134,9 @@
   min-width: 0;
 }
 
-.todo-item-heading .todo-title { flex: 1 1 auto; min-width: 0; }
+.todo-item-heading .todo-title { flex: 1 1 0; min-width: 0; }
 
+.todo-item .todo-item-heading > :is(.todo-item-next, .todo-turn-result),
 .todo-item-heading > :is(.todo-item-next, .todo-turn-result) {
   display: inline-flex;
   flex-direction: row-reverse;
@@ -150,6 +151,7 @@
   line-height: 1.35;
 }
 
+.todo-item .todo-item-heading > .todo-turn-result,
 .todo-item-heading > .todo-turn-result {
   flex: none;
   white-space: nowrap;

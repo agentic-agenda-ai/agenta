@@ -823,8 +823,9 @@ async function run() {
         worktreePath: "/fixture/worktree", branch: "agenta/standalone", eventCount: 2, unread: false,
         createdAt: tOld, updatedAt: tOld, lastTurnAt: tOld,
       };
+      const longRunningTitle = "https://ml.tiktok-row.net/deployment/serviceList/service-long-title-regression-check";
       const newerRunning = {
-        ...running, id: "search-running-newer", title: "Newer running fixture chat",
+        ...running, id: "search-running-newer", title: longRunningTitle,
         createdAt: tNew, updatedAt: tNew, lastTurnAt: tNew,
       };
       window.fixture.search.publish({ type: "sessionUpserted", session: running });
@@ -849,7 +850,8 @@ async function run() {
         createdAt: ts.tOld, updatedAt: ts.tOldStream1, lastTurnAt: ts.tOld,
       };
       const newerStream = {
-        ...olderStream, id: "search-running-newer", title: "Newer running fixture chat", eventCount: 3,
+        ...olderStream, id: "search-running-newer",
+        title: "https://ml.tiktok-row.net/deployment/serviceList/service-long-title-regression-check", eventCount: 3,
         createdAt: ts.tNew, updatedAt: ts.tNewStream, lastTurnAt: ts.tNew,
       };
       window.fixture.search.publish({ type: "sessionUpserted", session: olderStream });
@@ -864,6 +866,25 @@ async function run() {
       await page(() => document.querySelector('[data-conversation-session="search-running"] time.todo-item-due')?.getAttribute("datetime")),
       turnTimestamps.tOld,
     );
+    const longTitleMetrics = await page(() => {
+      const rowEl = document.querySelector('[data-conversation-session="search-running-newer"]');
+      const titleEl = rowEl?.querySelector(".todo-item-heading .todo-title");
+      const statusTextEl = rowEl?.querySelector(".todo-item-heading .todo-running-line .todo-item-status-text");
+      if (!titleEl || !statusTextEl) return null;
+      return {
+        titleScroll: titleEl.scrollWidth,
+        titleClient: titleEl.clientWidth,
+        statusScroll: statusTextEl.scrollWidth,
+        statusClient: statusTextEl.clientWidth,
+        statusText: statusTextEl.textContent,
+      };
+    });
+    assert.ok(longTitleMetrics, "Expected metrics for long-title running session");
+    assert.equal(longTitleMetrics.statusText, "运行中");
+    assert.ok(longTitleMetrics.titleScroll > longTitleMetrics.titleClient,
+      `Expected long URL title to truncate, got ${JSON.stringify(longTitleMetrics)}`);
+    assert.ok(longTitleMetrics.statusScroll <= longTitleMetrics.statusClient + 1,
+      `Expected status label not to truncate beside long title, got ${JSON.stringify(longTitleMetrics)}`);
     await openMenu(searchable, true);
     await click(menuItem("copy-reference"));
     await click(menuItem("copy-link"));
