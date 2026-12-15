@@ -37,6 +37,7 @@ export function delegationOrigin(child: Todo, parent: Todo, sessions: readonly S
 
 export function canDelegate(todo: Todo, group?: Group, session?: Session): session is Session {
   return Boolean(group && session && !session.assignment && !todo.parentId && todo.groupId === group.id &&
+    (!todo.assigneeAgentId || todo.assigneeAgentId === group.leadAgentId) &&
     session.groupId === group.id && session.agentId === group.leadAgentId && session.todoId === todo.id &&
     session.status !== "archived" && session.status !== "completed" && todo.status !== "done" && todo.status !== "archived");
 }

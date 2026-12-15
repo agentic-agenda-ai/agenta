@@ -2764,6 +2764,7 @@ pub async fn run(
                         queue_id,
                         approval_reviewer,
                         event_data,
+                        context_notes,
                     } => {
                         if !client.idle() {
                             tx.reject_send();
@@ -2771,8 +2772,21 @@ pub async fn run(
                             continue;
                         }
                         tx.begin_send();
+                        let is_slash = SlashCommand::parse(&text, &attachments)
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        let prompt_text = if is_slash {
+                            None
+                        } else {
+                            context_notes
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|notes| !notes.is_empty())
+                                .map(|notes| format!("{notes}\n\n{text}"))
+                        };
                         match client
-                            .send_prompt(&mut msg_rx, &tx, &text, &attachments, codex_options.as_ref(), approval_reviewer, &ctx)
+                            .send_prompt(&mut msg_rx, &tx, prompt_text.as_deref().unwrap_or(&text), &attachments, codex_options.as_ref(), approval_reviewer, &ctx)
                             .await
                         {
                             Ok(request) => {

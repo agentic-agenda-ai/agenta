@@ -1635,7 +1635,15 @@ export function TodoDetail({
                 <span className="k">{t("小组")}</span>
                 <span>{group ? `${group.emoji} ${group.name}` : t("未分配")}</span>
                 <span className="k">{t("Todo 默认 Agent")}</span>
-                <span>{assignee?.name ?? lead?.name ?? t("启动时使用默认 Agent")}</span>
+                <span>
+                  {assignee
+                    ? group && assignee.id !== group.leadAgentId
+                      ? t("{0}（指定成员，未启用组长派工）", assignee.name)
+                      : assignee.name
+                    : lead
+                      ? t("{0}（组长）", lead.name)
+                      : t("启动时使用默认 Agent")}
+                </span>
                 <span className="k">{t("工作区")}</span>
                 <span>{workspaces.length > 0 ? workspaces.map((workspace) => workspace.name).join("、") : t("临时工作区")}</span>
                 {primaryTodoWorkspace?.kind === "repo" && !temporaryWorkspace ? (
@@ -2129,9 +2137,14 @@ function EditTodoModal({
         ]
       : [],
   );
-  const agents = [...(bootstrap?.agents ?? [])].sort(
-    (a, b) => Number(groupMemberIds.has(b.id)) - Number(groupMemberIds.has(a.id)),
-  );
+  const agents = [...(bootstrap?.agents ?? [])].sort((a, b) => {
+    if (!group) return 0;
+    const rank = (id: string) => (id === group.leadAgentId ? 2 : groupMemberIds.has(id) ? 1 : 0);
+    return rank(b.id) - rank(a.id);
+  });
+  const editGroupLead = group ? agents.find((entry) => entry.id === group.leadAgentId) : undefined;
+  const selectedAssignee = assigneeId ? agents.find((entry) => entry.id === assigneeId) : undefined;
+  const nonLeadAssignee = Boolean(group && assigneeId && assigneeId !== group.leadAgentId);
   const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
   const selectedProject = projects?.find((entry) => entry.id === projectId);
   const workspaceIdsChanged =
@@ -2503,27 +2516,56 @@ function EditTodoModal({
                 onSelect: () => setCreatingEntity("agent"),
               }]}
               options={[
-                { value: "", label: group ? t("由组长决定") : t("未指定"), icon: <UnsetIcon /> },
+                {
+                  value: "",
+                  label: group
+                    ? editGroupLead
+                      ? t("由组长决定（{0}）", editGroupLead.name)
+                      : t("由组长决定")
+                    : t("未指定"),
+                  icon: <UnsetIcon />,
+                },
                 ...(assigneeId && !agents.some((agent) => agent.id === assigneeId)
                   ? [{ value: assigneeId, label: t("当前 Agent 不可用"), disabled: true }]
                   : []),
-                ...agents.map((agent) => ({
-                  value: agent.id,
-                  label: `${agent.name} · ${agent.title}`,
-                  icon: <AgentBadge name={agent.name} color={agent.color} />,
-                })),
+                ...agents.map((agent) => {
+                  const roleLabel = group
+                    ? agent.id === group.leadAgentId
+                      ? t("组长")
+                      : groupMemberIds.has(agent.id)
+                        ? t("成员")
+                        : t("非组内成员")
+                    : undefined;
+                  return {
+                    value: agent.id,
+                    label: group ? agent.name : ([agent.name, agent.title].filter(Boolean).join(" · ") || agent.name),
+                    ...(group ? { detail: [roleLabel, agent.title].filter(Boolean).join(" · ") } : {}),
+                    icon: <AgentBadge name={agent.name} color={agent.color} />,
+                  };
+                }),
               ]}
               onChange={setAssigneeId}
             />
           </div>
         </div>
-        <p className="settings-row-meta">
-          {group
-            ? t("已指定小组「{0}」：开工默认由组长接手，也可在右侧指定由组内哪个 Agent 执行，并遵循小组规则与权限。", group.name)
-            : assigneeId
-              ? t("将直接由该单个 Agent 独立执行，不受小组规则或工作区限制。")
-              : t("当前未分配具体小组或 Agent，创建/开工时将按所属项目默认配置处理。")}
-        </p>
+        {nonLeadAssignee ? (
+          <div className="todo-edit-team-warning" role="status">
+            <span>
+              {t("已指定非组长 Agent「{0}」：仅允许该 Agent 直接执行，组长会话无法委派成员分工，且已有组长主会话将受限。", selectedAssignee?.name ?? assigneeId)}
+            </span>
+            <button type="button" className="ghost-button" onClick={() => setAssigneeId("")}>
+              {t("改由组长接手")}
+            </button>
+          </div>
+        ) : (
+          <p className="settings-row-meta">
+            {group
+              ? t("已指定小组「{0}」：开工默认由组长接手，也可在右侧指定由组内哪个 Agent 执行，并遵循小组规则与权限。", group.name)
+              : assigneeId
+                ? t("将直接由该单个 Agent 独立执行，不受小组规则或工作区限制。")
+                : t("当前未分配具体小组或 Agent，创建/开工时将按所属项目默认配置处理。")}
+          </p>
+        )}
         <div>
           <div className="field-label" id="edit-todo-workspaces">{t(projects ? "执行目录（可多选）" : "工作区（可多选）")}</div>
           <MultiChoicePicker

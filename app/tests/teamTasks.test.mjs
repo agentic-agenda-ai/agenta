@@ -63,6 +63,8 @@ test("one member can own parallel assignments and only its addressed thread need
   assert.equal(assignmentOrigin(member, [primary]), primary);
   assert.equal(assignmentOrigin(member, [{ ...primary, todoId: "other" }]), undefined);
   assert.equal(canDelegate(todo, group, primary), true);
+  assert.equal(canDelegate({ ...todo, assigneeAgentId: group.leadAgentId }, group, primary), true);
+  assert.equal(canDelegate({ ...todo, assigneeAgentId: "tester" }, group, primary), false);
   assert.equal(canDelegate(todo, group, member), false);
   assert.equal(canDelegate(todo, { ...group, leadAgentId: member.agentId }, member), false);
 });

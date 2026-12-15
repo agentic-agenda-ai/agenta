@@ -4282,7 +4282,7 @@ pub async fn run(
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    RuntimeCommand::Send { text, attachments, queue_id, event_data, .. } => {
+                    RuntimeCommand::Send { text, attachments, queue_id, event_data, context_notes, .. } => {
                         client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
                         if client.pending_prompt_id.is_some()
                             || client.pending_retry_deadline.is_some()
@@ -4305,7 +4305,12 @@ pub async fn run(
                         }
                         tx.begin_send();
                         let message = crate::manager::user_message_event_with_data(&session_id, &text, &attachments, queue_id.as_deref(), event_data.as_ref());
-                        if let Err(error) = client.prompt(&text, &attachments, Some(message), &tx, &ctx).await {
+                        let prompt_text = context_notes
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|notes| !notes.is_empty() && !native_slash_prompt(&text))
+                            .map(|notes| format!("{notes}\n\n{text}"));
+                        if let Err(error) = client.prompt(prompt_text.as_deref().unwrap_or(&text), &attachments, Some(message), &tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
                             if client.pending_prompt_id.is_none() {
                                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
@@ -4757,6 +4762,7 @@ done
                             queue_id: Some("queue-id".into()),
                             approval_reviewer: Default::default(),
                             event_data: None,
+                            context_notes: None,
                         })
                         .await?;
                     sent = true;
@@ -5049,7 +5055,7 @@ done
                     {"name": "compact", "description": "Compact context"}
             ]}));
             cmd_tx.send(RuntimeCommand::Send {
-                text: "/review HEAD".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(), event_data: None,
+                text: "/review HEAD".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(), event_data: None, context_notes: None,
             }).await?;
             let mut cleared = false;
             let mut config_updated = false;
@@ -5191,7 +5197,7 @@ done
             assert_eq!(selected["composer"]["modelChoiceId"], model_id);
             assert!(selected["composer"]["options"].as_array().unwrap().iter().all(|entry| entry["category"] != "mode"));
             cmd_tx.send(RuntimeCommand::Send {
-                text: "Prompt".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(), event_data: None,
+                text: "Prompt".into(), attachments: Vec::new(), codex_options: None, queue_id: None, approval_reviewer: Default::default(), event_data: None, context_notes: None,
             }).await?;
             while let Some(event) = events.recv().await {
                 if let Some(composer) = event.data.as_ref().and_then(|data| data.get("composer")) {
@@ -5252,7 +5258,7 @@ done
             if !initial {
                 cmd_tx.try_send(RuntimeCommand::Send {
                     text: prompt.into(), attachments: Vec::new(), codex_options: None,
-                    queue_id: None, approval_reviewer: Default::default(), event_data: None,
+                    queue_id: None, approval_reviewer: Default::default(), event_data: None, context_notes: None,
                 })?;
             }
             let (event_tx, mut events) = crate::lifecycle::test_channel();
@@ -5516,6 +5522,7 @@ done
                     queue_id: None,
                     approval_reviewer: Default::default(),
                     event_data: None,
+                    context_notes: None,
                 })
                 .await?;
             let mut usage = None;
@@ -5558,6 +5565,7 @@ done
                         queue_id: Some(queue_id.into()),
                         approval_reviewer: Default::default(),
                         event_data: None,
+                        context_notes: None,
                     })
                     .await?;
                 let mut accepted = false;
@@ -5849,6 +5857,7 @@ done
                     queue_id: Some("slow-q".into()),
                     approval_reviewer: Default::default(),
                     event_data: None,
+                    context_notes: None,
                 })
                 .await?;
             let accepted = tokio::time::timeout(Duration::from_millis(750), async {
@@ -5927,6 +5936,7 @@ done
                     queue_id: None,
                     approval_reviewer: Default::default(),
                     event_data: None,
+                    context_notes: None,
                 })
                 .await?;
             while let Some(event) = events.recv().await {
@@ -6255,6 +6265,7 @@ done
                     queue_id: None,
                     approval_reviewer: Default::default(),
                     event_data: None,
+                    context_notes: None,
                 })
                 .await?;
 
@@ -6353,6 +6364,7 @@ done
                 queue_id: None,
                 approval_reviewer: Default::default(),
                 event_data: None,
+                context_notes: None,
             }).await?;
 
             let mut recorded = Vec::new();
@@ -6392,6 +6404,7 @@ done
                 queue_id: None,
                 approval_reviewer: Default::default(),
                 event_data: None,
+                context_notes: None,
             }).await?;
             let mut saw_error = false;
             while let Some(event) = events.recv().await {
@@ -6498,6 +6511,7 @@ done
                 queue_id: None,
                 approval_reviewer: Default::default(),
                 event_data: None,
+                context_notes: None,
             }).await?;
             let mut saw_localized_error = false;
             let mut saw_waiting_tc = false;

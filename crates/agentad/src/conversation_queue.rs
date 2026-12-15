@@ -566,6 +566,9 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
         }
     };
 
+    let context_notes = crate::rpc::pending_group_context_notes(state, session)
+        .await
+        .unwrap_or(None);
     // The caller holds session_updates. Native resume can take tens of seconds,
     // so wait outside that lock with a reservation bound to this exact process.
     let state = state.clone();
@@ -584,7 +587,7 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
     tokio::spawn(async move {
         if let Err(error) = state.runtime_manager.send_reserved_with_metadata(
             &session_id, &reservation, entry.text, entry.attachments, options,
-            Some(entry.id.clone()), reviewer, None,
+            Some(entry.id.clone()), reviewer, None, context_notes,
         ).await {
             let _update = state.session_updates.lock().await;
             if !reservation.was_cancelled() {

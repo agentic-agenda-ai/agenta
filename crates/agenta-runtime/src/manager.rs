@@ -94,6 +94,7 @@ pub enum RuntimeCommand {
         queue_id: Option<String>,
         approval_reviewer: ApprovalReviewer,
         event_data: Option<serde_json::Value>,
+        context_notes: Option<String>,
     },
     Resume {
         native_session_id: String,
@@ -474,6 +475,7 @@ impl RuntimeManager {
             queue_id,
             approval_reviewer,
             None,
+            None,
         )
         .await
     }
@@ -487,6 +489,7 @@ impl RuntimeManager {
         queue_id: Option<String>,
         approval_reviewer: ApprovalReviewer,
         event_data: Option<serde_json::Value>,
+        context_notes: Option<String>,
     ) -> Result<()> {
         self.command(
             session_id,
@@ -497,6 +500,7 @@ impl RuntimeManager {
                 queue_id,
                 approval_reviewer,
                 event_data,
+                context_notes,
             },
         )
         .await
@@ -512,6 +516,7 @@ impl RuntimeManager {
         queue_id: Option<String>,
         approval_reviewer: ApprovalReviewer,
         event_data: Option<serde_json::Value>,
+        context_notes: Option<String>,
     ) -> Result<()> {
         self.command_inner(
             session_id,
@@ -522,6 +527,7 @@ impl RuntimeManager {
                 queue_id,
                 approval_reviewer,
                 event_data,
+                context_notes,
             },
             Some(reservation),
         )
@@ -1751,6 +1757,7 @@ done
                 None,
                 None,
                 Default::default(),
+                None,
                 None,
             )
             .await

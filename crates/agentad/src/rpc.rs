@@ -574,7 +574,7 @@ async fn dispatch_inner(
             to_value(session)
         }
         "session.configureTarget" => {
-            to_value(crate::conversation_target::configure_target(state, parse(params)?).await?)
+            to_value(Box::pin(crate::conversation_target::configure_target(state, parse(params)?)).await?)
         }
         "runtime.conversationCatalog" => {
             crate::conversation_provider::conversation_catalog(state, parse(params)?).await
@@ -1992,6 +1992,7 @@ struct AdmittedSend {
 enum TurnInput {
     Message {
         text: String,
+        context_notes: Option<String>,
         event_data: Option<Value>,
     },
     Resume {
@@ -2101,11 +2102,19 @@ async fn admit_send_locked(
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
         .map_err(internal)?;
+    let context_notes = match Box::pin(pending_group_context_notes(state, &session)).await {
+        Ok(notes) => notes,
+        Err(error) => {
+            attachments::remove_turn(&staged).await;
+            return Err(error);
+        }
+    };
     Box::pin(admit_turn_locked(
         state,
         session,
         TurnInput::Message {
             text: params.text,
+            context_notes,
             event_data,
         },
         staged,
@@ -2202,7 +2211,11 @@ async fn send_admitted_turn(
     reviewer: ApprovalReviewer,
 ) -> Result<(), RpcError> {
     match input {
-        TurnInput::Message { text, event_data } => {
+        TurnInput::Message {
+            text,
+            context_notes,
+            event_data,
+        } => {
             state.runtime_manager.send_reserved_with_metadata(
                 &session.id,
                 reservation,
@@ -2212,6 +2225,7 @@ async fn send_admitted_turn(
                 None,
                 reviewer,
                 event_data,
+                context_notes,
             ).await
         }
         TurnInput::Resume { native_session_id, restart_seq } => {
@@ -3270,6 +3284,122 @@ async fn build_session_context_notes(
     )
 }
 
+async fn build_group_context_section(
+    state: &AppState,
+    group: &Group,
+    agent_id: &str,
+    is_lead: bool,
+    memberships: &[Membership],
+) -> Result<String, RpcError> {
+    let my_membership = memberships
+        .iter()
+        .find(|m| m.group_id == group.id && m.agent_id == agent_id);
+    let role_label = if is_lead { "组长" } else { "成员" };
+    let mut group_lines = vec![format!("所在小组：{}（身份：{}）", group.name, role_label)];
+    if let Some(duty) = my_membership.map(|m| m.duty.trim()).filter(|d| !d.is_empty()) {
+        group_lines.push(format!("你的职责：{duty}"));
+    }
+    let clean_rules: Vec<&str> = group
+        .rules
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|rule| !rule.is_empty())
+        .collect();
+    if !clean_rules.is_empty() {
+        group_lines.push("小组规则：".to_string());
+        for rule in clean_rules {
+            group_lines.push(format!("- {rule}"));
+        }
+    }
+    if is_lead {
+        let members =
+            crate::agent_tools::list_group_member_details(state, group, memberships).await?;
+        if !members.is_empty() {
+            group_lines.push(
+                "可委派的小组成员及默认配置。调用 delegate 时优先将 agentId 填入 agent，同名时必须用 ID。".into(),
+            );
+            for member in members {
+                group_lines.push(format!(
+                    "- {} · agentId={} · runtime={} · model={}",
+                    crate::agent_tools::group_member_label(&member),
+                    member.agent_id,
+                    member.runtime.as_str(),
+                    member.model
+                ));
+            }
+        }
+    }
+    Ok(group_lines.join("\n"))
+}
+
+pub(crate) async fn pending_group_context_notes(
+    state: &AppState,
+    session: &Session,
+) -> Result<Option<String>, RpcError> {
+    if session.assignment.is_some()
+        || session
+            .native_session_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    let Some(group_id) = session.group_id.as_deref() else {
+        return Ok(None);
+    };
+    let sync_seq: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(seq) FROM session_events
+         WHERE session_id = ?1
+           AND json_extract(data, '$.kind') = 'notice'
+           AND json_extract(data, '$.data.groupContextSync.groupId') = ?2",
+    )
+    .bind(&session.id)
+    .bind(group_id)
+    .fetch_one(state.store.pool())
+    .await
+    .map_err(internal)?;
+    let Some(sync_seq) = sync_seq else {
+        return Ok(None);
+    };
+    let user_seq: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(seq) FROM session_events
+         WHERE session_id = ?1
+           AND json_extract(data, '$.kind') = 'user_message'",
+    )
+    .bind(&session.id)
+    .fetch_one(state.store.pool())
+    .await
+    .map_err(internal)?;
+    if user_seq.is_some_and(|user| user >= sync_seq) {
+        return Ok(None);
+    }
+    let Some(group) = state.store.get_group(group_id).await.map_err(internal)? else {
+        return Ok(None);
+    };
+    let memberships = state.store.list_memberships().await.map_err(internal)?;
+    let is_lead = group.lead_agent_id == session.agent_id;
+    let group_section =
+        build_group_context_section(state, &group, &session.agent_id, is_lead, &memberships)
+            .await?;
+    let mut sections = vec![
+        "--- Agenta 小组上下文更新（当前会话已关联小组） ---".to_string(),
+        group_section,
+    ];
+    if is_lead && session.todo_id.is_some() && state.mcp_bin.is_some() {
+        sections.push(
+            "- 你是组长。用 delegate 在同一个 Todo 下为成员开独立会话，明确分工范围和验证要求。并行修改时划分文件边界。保留返回的 assignment_id（成员会话 ID），用它调用 check_delegations、steer_delegation 或 accept_delegation。\n\
+             - 用 check_delegations 查看进度和结论，也可省略 ID 查看全部分工。需修改时用 steer_delegation 补充说明。\n\
+             - 核实成员结果后用 accept_delegation 采纳分工。汇总并验证整体结果后，单独用 request_approval(todoComplete) 提交主 Todo 验收。"
+                .to_string(),
+        );
+    }
+    sections.push(
+        "可随时调用 get_todo_context 查看最新 Todo 与小组成员信息，或调用 recall(scope=\"group\") 读取小组共享记忆。".to_string(),
+    );
+    Ok(Some(sections.join("\n\n")))
+}
+
 async fn build_session_context_notes_with_memories(
     state: &AppState,
     session: &Session,
@@ -3296,46 +3426,9 @@ async fn build_session_context_notes_with_memories(
     }
     if let Some(group) = group.as_ref() {
         let memberships = state.store.list_memberships().await.map_err(internal)?;
-        let my_membership = memberships
-            .iter()
-            .find(|m| m.group_id == group.id && m.agent_id == agent.id);
-        let role_label = if is_lead { "组长" } else { "成员" };
-        let mut group_lines = vec![format!("所在小组：{}（身份：{}）", group.name, role_label)];
-        if let Some(duty) = my_membership.map(|m| m.duty.trim()).filter(|d| !d.is_empty()) {
-            group_lines.push(format!("你的职责：{duty}"));
-        }
-        let clean_rules: Vec<&str> = group
-            .rules
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|rule| !rule.is_empty())
-            .collect();
-        if !clean_rules.is_empty() {
-            group_lines.push("小组规则：".to_string());
-            for rule in clean_rules {
-                group_lines.push(format!("- {rule}"));
-            }
-        }
-        if is_lead {
-            let members =
-                crate::agent_tools::list_group_member_details(state, group, &memberships).await?;
-            if !members.is_empty() {
-                group_lines.push(
-                    "可委派的小组成员及默认配置。调用 delegate 时优先将 agentId 填入 agent，同名时必须用 ID。".into(),
-                );
-                for member in members {
-                    group_lines.push(format!(
-                        "- {} · agentId={} · runtime={} · model={}",
-                        crate::agent_tools::group_member_label(&member),
-                        member.agent_id,
-                        member.runtime.as_str(),
-                        member.model
-                    ));
-                }
-            }
-        }
-        notes.push(group_lines.join("\n"));
+        notes.push(
+            build_group_context_section(state, group, &agent.id, is_lead, &memberships).await?,
+        );
     }
     let mut restrictions = Vec::new();
     if !agent.permissions.can_write {
@@ -3706,7 +3799,131 @@ async fn handle_todo_update(state: &AppState, params: Option<Value>) -> Result<V
         }
     }
     state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+    if todo.status.is_open() && todo.group_id.is_some() {
+        Box::pin(sync_ungrouped_sessions_for_todo_locked(state, &todo.id)).await?;
+    }
     to_value(todo)
+}
+
+pub(crate) async fn sync_ungrouped_sessions_for_todo(
+    state: &AppState,
+    todo_id: &str,
+) -> Result<usize, RpcError> {
+    let _update = state.session_updates.lock().await;
+    Box::pin(sync_ungrouped_sessions_for_todo_locked(state, todo_id)).await
+}
+
+async fn sync_ungrouped_sessions_for_todo_locked(
+    state: &AppState,
+    todo_id: &str,
+) -> Result<usize, RpcError> {
+    let Some(todo) = state.store.get_todo(todo_id).await.map_err(internal)? else {
+        return Ok(0);
+    };
+    if !todo.status.is_open() {
+        return Ok(0);
+    }
+    let Some(group_id) = todo.group_id.as_deref() else {
+        return Ok(0);
+    };
+    let Some(group) = state.store.get_group(group_id).await.map_err(internal)? else {
+        return Ok(0);
+    };
+    let memberships = state.store.list_memberships().await.map_err(internal)?;
+    let sessions = state
+        .store
+        .sessions_for_todo(&todo.id)
+        .await
+        .map_err(internal)?;
+    let mut synced = 0usize;
+    for mut session in sessions {
+        if session.assignment.is_some()
+            || session.group_id.is_some()
+            || matches!(
+                session.status,
+                SessionStatus::Archived | SessionStatus::Completed
+            )
+            || session
+                .workspace_id
+                .as_ref()
+                .is_some_and(|ws_id| !group.allows_workspace(ws_id))
+        {
+            continue;
+        }
+        let membership = memberships
+            .iter()
+            .find(|m| m.group_id == group.id && m.agent_id == session.agent_id);
+        let is_lead = group.lead_agent_id == session.agent_id;
+        if !is_lead && membership.is_none() {
+            continue;
+        }
+        let Some(agent) = state
+            .store
+            .get_agent(&session.agent_id)
+            .await
+            .map_err(internal)?
+        else {
+            continue;
+        };
+        let tightens = (!group.permissions.can_write && agent.permissions.can_write)
+            || (!group.permissions.can_run_commands && agent.permissions.can_run_commands)
+            || (!group.permissions.can_network && agent.permissions.can_network);
+        let busy = session.pending_approval.is_some()
+            || session.turn_id.is_some()
+            || matches!(
+                session.status,
+                SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
+            );
+        if tightens && state.runtime_manager.is_running(&session.id).await {
+            if busy {
+                continue;
+            }
+            state
+                .runtime_manager
+                .stop_for_history(&session.id)
+                .await
+                .map_err(internal)?;
+        }
+        session.group_id = Some(group.id.clone());
+        session.membership_id = membership.map(|m| m.id.clone());
+        session.updated_at = Utc::now();
+        let mut notice = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+        notice.text = Some(format!(
+            "已关联小组「{}」（{}）",
+            group.name,
+            if is_lead { "组长" } else { "成员" }
+        ));
+        notice.data = Some(json!({
+            "groupContextSync": {
+                "groupId": group.id,
+                "groupName": group.name,
+                "isLead": is_lead,
+            }
+        }));
+        state
+            .store
+            .save_session_with_event(&mut session, &mut notice)
+            .await
+            .map_err(internal)?;
+        state.broadcast(ServerEvent::SessionEvent { event: notice });
+        state.broadcast(ServerEvent::SessionUpserted { session });
+        synced += 1;
+    }
+    Ok(synced)
+}
+
+pub(crate) async fn reconcile_ungrouped_todo_sessions(state: &AppState) -> Result<usize, RpcError> {
+    let todos = state.store.list_todos().await.map_err(internal)?;
+    let mut synced = 0usize;
+    for todo in todos {
+        if todo.status.is_open() && todo.group_id.is_some() {
+            synced += sync_ungrouped_sessions_for_todo(state, &todo.id).await?;
+        }
+    }
+    if synced > 0 {
+        tracing::info!(synced, "reconciled ungrouped sessions for grouped todos");
+    }
+    Ok(synced)
 }
 
 async fn handle_todo_complete(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {

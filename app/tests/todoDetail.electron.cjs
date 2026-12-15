@@ -385,6 +385,12 @@ function installFixture() {
             emit({ type: "todoUpserted", todo: { ...targetTodo } });
             return reply({ ...targetTodo });
           }
+          if (params.id === lead.id && params.clearAssignee) {
+            lead.assigneeAgentId = null;
+            lead.updatedAt = new Date().toISOString();
+            emit({ type: "todoUpserted", todo: { ...lead } });
+            return reply({ ...lead });
+          }
           if (params.id !== editable.id) return fail("Unexpected Todo update");
           for (const key of ["title", "description", "doneWhen", "status", "groupId", "prerequisiteIds"]) {
             if (params[key] != null) editable[key] = params[key];
@@ -917,6 +923,10 @@ async function run() {
     await page(() => { window.todoDetailFixture.confirm = true; });
     await setField(groupSelect, "ops");
     await fieldHas(assigneeSelect, "");
+    await setField(assigneeSelect, "member-agent");
+    await shows(".modal .todo-edit-team-warning", "Review member");
+    await click(".modal .todo-edit-team-warning button", "改由组长接手");
+    await fieldHas(assigneeSelect, "");
 
     // TASK-003: an update error remains in the editor, where a retry saves the same draft.
     await page(() => { window.todoDetailFixture.editError = "Update temporarily unavailable"; });
@@ -1297,6 +1307,11 @@ async function run() {
     await click(".side-item", "全部 Todo");
     await click(".todo-row", "Delegation fixture");
     await tab("对话");
+    await shows(".todo-team .team-pinned-notice", "Actual executor");
+    assert.equal(await page(() => Boolean(document.querySelector(".team-trigger"))), false);
+    await click(".todo-team .team-handover-lead", "改由组长接手");
+    await until(() => window.todoDetailFixture.calls.some(({ method, params }) =>
+      method === "todo.update" && params.id === "lead" && params.clearAssignee === true));
     await click(".team-trigger", "分派给成员");
     await shows(".team-form", "Review member");
     await setField(".team-form input", "核对回归测试结果");

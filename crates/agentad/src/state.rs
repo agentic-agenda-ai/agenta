@@ -117,6 +117,9 @@ impl AppState {
             source_status_tx,
             started_at: Instant::now(),
         };
+        crate::rpc::reconcile_ungrouped_todo_sessions(&state)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message))?;
         state.recover_sessions().await?;
         crate::conversation_queue::recover(&state).await?;
         tokio::spawn(crate::events::consume(state.clone(), event_rx));

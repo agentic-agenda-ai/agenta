@@ -41,6 +41,17 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
     [todo, sessions, actions, followups, assignmentEvents]);
   const isLead = canDelegate(todo, group, current);
   const canAssign = isLead && members.length > 0 && todo.status !== "blocked";
+  const pinnedNonLead = Boolean(
+    group &&
+      !current.assignment &&
+      !todo.parentId &&
+      members.length > 0 &&
+      todo.status !== "done" &&
+      todo.status !== "archived" &&
+      todo.status !== "blocked" &&
+      todo.assigneeAgentId &&
+      todo.assigneeAgentId !== group.leadAgentId,
+  );
   const [panel, setPanel] = useState<"list" | "new">();
   const [selection, setSelection] = useState<string>();
   const [member, setMember] = useState("");
@@ -81,7 +92,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
     return () => { disposed = true; };
   }, [loadEvents, previewId, online, attempt]);
 
-  if (!tasks.length && !canAssign) return null;
+  if (!tasks.length && !canAssign && !pinnedNonLead) return null;
   const questions = tasks.filter((task) => task.state === "question").length;
   const permissions = tasks.filter((task) => task.state === "approval").length;
   const blocked = tasks.filter((task) => task.state === "failed" || task.state === "interrupted").length;
@@ -159,11 +170,31 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
       setBusy(false);
     }
   }
+  async function handoverToLead() {
+    if (busy || !online || !pinnedNonLead) return;
+    setBusy(true);
+    setError("");
+    try {
+      await rpc("todo.update", { id: todo.id, clearAssignee: true }, { quiet: true });
+      await refresh().catch(() => {});
+      toast(t("已切换为由组长接手"), "success");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+  const name = (a?: Agent) => a?.name ?? t("已移除的成员");
+  const pinnedAgent = pinnedNonLead && todo.assigneeAgentId ? agent(todo.assigneeAgentId) : undefined;
+  const pinnedNoticeText = pinnedNonLead
+    ? current.agentId === group?.leadAgentId
+      ? t("Todo 默认由「{0}」执行，当前组长会话暂不可委派", name(pinnedAgent))
+      : t("Todo 指定由「{0}」直接执行，未启用组长派工", name(pinnedAgent))
+    : "";
   const leader = origin ?? (isLead ? current : sessions.find((s) => !s.assignment && s.agentId === group?.leadAgentId &&
     s.todoId === todo.id && s.groupId === todo.groupId && s.status !== "archived"));
   const taskIds = tasks.map(({ session }) => session.id);
   const runtime = (entry: Agent | Session) => executionLabel(entry, bootstrap?.runtimes);
-  const name = (a?: Agent) => a?.name ?? t("已移除的成员");
   const contributor = active && agent(active.session.agentId);
   const decision = active?.state === "approval" || active?.state === "question";
   const ready = active?.state === "replied" && active.session.lastTurnOutcome === "completed" && !active.followupAt;
@@ -172,15 +203,33 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
       {current.assignment && leader ? <button className="team-back" type="button" onClick={() => onOpen(leader.id)}>
         <ArrowLeft size={14} />{t("回到组长会话")}
       </button> : null}
-      <button type="button" ref={trigger} className="team-trigger" aria-haspopup="dialog"
-        onClick={() => open(tasks.length ? "list" : "new")}>
-        {tasks.length ? <>
-          <UsersRound size={15} />
-          <strong>{t("{0} 份分工", tasks.length)}</strong>
-          <span className="team-counts" data-alert={questions + permissions + blocked > 0} title={summary}>{summary}</span>
-          <ChevronRight size={13} />
-        </> : <><UserRoundPlus size={15} />{t("分派给成员")}</>}
-      </button>
+      {tasks.length || canAssign ? (
+        <button type="button" ref={trigger} className="team-trigger" aria-haspopup="dialog"
+          onClick={() => open(tasks.length ? "list" : "new")}>
+          {tasks.length ? <>
+            <UsersRound size={15} />
+            <strong>{t("{0} 份分工", tasks.length)}</strong>
+            <span className="team-counts" data-alert={questions + permissions + blocked > 0} title={summary}>{summary}</span>
+            <ChevronRight size={13} />
+          </> : <><UserRoundPlus size={15} />{t("分派给成员")}</>}
+        </button>
+      ) : null}
+      {pinnedNonLead && !canAssign ? (
+        <>
+          <span className="team-pinned-notice" title={pinnedNoticeText}>
+            <UsersRound size={14} aria-hidden="true" />
+            <span>{pinnedNoticeText}</span>
+          </span>
+          <button
+            type="button"
+            className="team-handover-lead"
+            disabled={!online || busy}
+            onClick={() => void handoverToLead()}
+          >
+            {t("改由组长接手")}
+          </button>
+        </>
+      ) : null}
       {tasks.length && canAssign ? <button type="button" className="team-add" onClick={() => open("new")}>
         <Plus size={14} />{t("分派")}
       </button> : null}

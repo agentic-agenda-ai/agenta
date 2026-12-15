@@ -31,6 +31,30 @@
 .todo-team .team-trigger strong { font-weight: 550; }
 .todo-team .team-add { margin-left: auto; }
 .todo-team .team-back { color: var(--accent); }
+.todo-team .team-pinned-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-warning);
+  padding: 5px 6px;
+}
+.todo-team .team-pinned-notice > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.todo-team .team-handover-lead {
+  margin-left: auto;
+  color: var(--accent);
+  font-weight: 520;
+  cursor: pointer;
+}
+.todo-team .team-handover-lead:disabled {
+  opacity: .45;
+  cursor: default;
+}
 .todo-team .team-counts[data-alert="true"] { color: var(--orange); }
 .todo-team button:hover, .team-dialog :is(.team-create, .team-entry):hover { background: var(--panel-2); }
 .todo-team svg, .team-dialog svg { flex: none; }

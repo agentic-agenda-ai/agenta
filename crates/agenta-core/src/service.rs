@@ -754,7 +754,14 @@ pub async fn restart_candidate_seq(store: &Store, session: &Session) -> Result<O
     }
     let seq = sqlx::query_scalar(
         "SELECT seq FROM session_events AS restart WHERE session_id = ?
-           AND seq = (SELECT MAX(seq) FROM session_events WHERE session_id = restart.session_id)
+           AND seq = (
+               SELECT MAX(seq) FROM session_events
+               WHERE session_id = restart.session_id
+                 AND NOT (
+                     json_extract(data, '$.kind') = 'notice'
+                     AND json_extract(data, '$.data.groupContextSync') IS NOT NULL
+                 )
+           )
            AND json_extract(data, '$.kind') = 'notice'
            AND json_extract(data, '$.data.interruption') = 'daemonRestart'
            AND COALESCE(json_extract(data, '$.data.wasWaitingApproval'), 0) = 0

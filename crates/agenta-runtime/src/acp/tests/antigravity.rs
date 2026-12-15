@@ -463,6 +463,7 @@ async fn only_approved_todo_reads_are_automatic_and_only_during_one_turn() -> Re
                             queue_id: None,
                             approval_reviewer: Default::default(),
                             event_data: None,
+                            context_notes: None,
                         })
                         .await?;
                 }

@@ -678,3 +678,29 @@
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+.todo-edit-team-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--orange) 28%, var(--border));
+  background: color-mix(in srgb, var(--orange) 9%, var(--panel));
+  color: var(--text-warning);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.todo-edit-team-warning span {
+  min-width: 0;
+  flex: 1;
+}
+
+.todo-edit-team-warning button {
+  flex: none;
+  color: var(--text-accent);
+  font-size: 0.8rem;
+  padding: 3px 9px;
+}

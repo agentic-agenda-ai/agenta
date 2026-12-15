@@ -131,6 +131,7 @@ async fn failed_cold_load_never_creates_a_replacement_or_sends_the_prompt() {
                 queue_id: None,
                 approval_reviewer: Default::default(),
                 event_data: None,
+                context_notes: None,
             })
             .await
             .unwrap();

@@ -228,6 +228,7 @@ pub(crate) async fn configure_target(
     } else {
         None
     };
+    let mut attached_group_id = None;
     if let Some(group_id) = initial.group_id.as_deref() {
         let group = state
             .store
@@ -246,6 +247,31 @@ pub(crate) async fn configure_target(
                 .into_iter()
                 .find(|member| member.group_id == group_id && member.agent_id == target_agent.id)
                 .map(|member| member.id);
+        }
+    } else if initial.assignment.is_none() {
+        if let Some(todo_id) = initial.todo_id.as_deref() {
+            if let Some(todo) = state.store.get_todo(todo_id).await.map_err(internal)? {
+                if todo.status.is_open() {
+                    if let Some(group_id) = todo.group_id.as_deref() {
+                        if let Some(group) = state.store.get_group(group_id).await.map_err(internal)? {
+                            let ws_ok = initial
+                                .workspace_id
+                                .as_deref()
+                                .is_none_or(|ws_id| group.allows_workspace(ws_id));
+                            if ws_ok {
+                                let memberships = state.store.list_memberships().await.map_err(internal)?;
+                                let membership = memberships
+                                    .into_iter()
+                                    .find(|member| member.group_id == group.id && member.agent_id == target_agent.id);
+                                if group.lead_agent_id == target_agent.id || membership.is_some() {
+                                    attached_group_id = Some(group.id);
+                                    target_membership_id = membership.map(|member| member.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -493,6 +519,7 @@ pub(crate) async fn configure_target(
         }
         if session.agent_id != initial.agent_id || session.runtime != initial.runtime
             || session.codex_account_id != initial.codex_account_id
+            || session.group_id != initial.group_id
         {
             return Err(conflict("会话执行者已变更，请刷新后再试"));
         }
@@ -515,6 +542,9 @@ pub(crate) async fn configure_target(
         let previous_runtime = session.runtime;
         let previous_model = std::mem::replace(&mut session.model, target_model.clone());
         session.agent_id = target_agent.id.clone();
+        if session.group_id.is_none() {
+            session.group_id = attached_group_id;
+        }
         if agent_changed {
             session.default_approval_reviewer = ApprovalReviewer::User;
         }

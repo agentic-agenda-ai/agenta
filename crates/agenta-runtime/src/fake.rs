@@ -147,6 +147,7 @@ pub async fn run(
         queue_id: None,
         approval_reviewer: ctx.approval_reviewer,
         event_data: None,
+        context_notes: None,
     });
 
     if let Some(todo) = ctx

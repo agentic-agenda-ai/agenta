@@ -1647,3 +1647,416 @@ async fn recovery_rechecks_member_grants_and_current_todo_owner() {
         .unwrap());
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn attaching_group_to_todo_syncs_open_lead_session_and_enables_delegation() {
+    let (mut state, events) = fixture_with_events().await;
+    state.mcp_bin = Some(PathBuf::from("/bin/echo"));
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    agenta_core::memory::remember(
+        &state.store,
+        MemoryScope::Group,
+        &group.id,
+        "小组共享约束：先跑单测",
+        None,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let todo = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "先独立讨论后入组".into(),
+            assignee_agent_id: Some(lead.agent_id.clone()),
+            temporary_workspace: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut leader = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": lead.agent_id,
+            "temporaryWorkspace": true,
+            "initialPrompt": "Plan",
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &leader.id).await;
+    assert!(leader.group_id.is_none());
+    leader = state.store.get_session(&leader.id).await.unwrap().unwrap();
+    leader.native_session_id = Some("native-lead".into());
+    state.store.save_session(&leader).await.unwrap();
+
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": todo.id, "groupId": group.id})),
+    )
+    .await
+    .unwrap();
+
+    let updated = state.store.get_session(&leader.id).await.unwrap().unwrap();
+    assert_eq!(updated.group_id.as_ref(), Some(&group.id));
+    assert_eq!(updated.membership_id.as_ref(), Some(&lead.id));
+
+    let events = state.store.list_events(&leader.id, None).await.unwrap();
+    let sync_event = events
+        .iter()
+        .find(|event| {
+            event.kind == SessionEventKind::Notice
+                && event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("groupContextSync"))
+                    .is_some()
+        })
+        .expect("groupContextSync notice persisted");
+    assert_eq!(sync_event.data.as_ref().unwrap()["groupContextSync"]["groupId"], group.id);
+    assert_eq!(sync_event.data.as_ref().unwrap()["groupContextSync"]["isLead"], true);
+
+    let pending_notes = crate::rpc::pending_group_context_notes(&state, &updated)
+        .await
+        .unwrap()
+        .expect("pending group context notes before next turn");
+    assert!(pending_notes.contains(&group.name));
+    assert!(pending_notes.contains("组长"));
+    assert!(pending_notes.contains(&worker.id));
+    assert!(pending_notes.contains("delegate"));
+    assert!(pending_notes.contains("recall(scope=\"group\")"));
+
+    let current = context(&state, &leader.id).await;
+    assert_eq!(current["groupId"], group.id);
+    assert_eq!(current["groupMemberDetails"][0]["agentId"], worker.id);
+
+    let recalled = dispatch(
+        &state,
+        "memory.recall",
+        Some(json!({"sessionId": leader.id, "scope": "group"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recalled.as_array().unwrap().len(), 1);
+    assert!(recalled[0]["content"].as_str().unwrap().contains("先跑单测"));
+
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": leader.id, "text": "Dispatch worker"})),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &leader.id).await;
+    assert!(crate::rpc::pending_group_context_notes(&state, &updated)
+        .await
+        .unwrap()
+        .is_none());
+
+    let assigned = assign(&state, &updated, &worker.id, "Check details").await;
+    assert_eq!(assigned["todo"]["id"], todo.id);
+    assert_eq!(assigned["agentName"], "Worker");
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn startup_reconciliation_heals_historical_ungrouped_lead_session_without_overwriting_other_group() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let (other, _) = team(&state, "Other", vec![]).await;
+    let outsider = member(&state, &other, "Outsider").await;
+    let mut todo = Todo::new("Historical grouped todo");
+    todo.group_id = Some(group.id.clone());
+    todo.temporary_workspace = true;
+    state.store.save_todo(&todo).await.unwrap();
+
+    let now = Utc::now();
+    let make_session = |agent_id: String, group_id: Option<String>, status: SessionStatus| Session {
+        id: new_id(),
+        todo_id: Some(todo.id.clone()),
+        agent_id,
+        group_id,
+        membership_id: None,
+        workspace_id: None,
+        worktree_path: Some(state.home.to_string_lossy().into_owned()),
+        branch: None,
+        base_branch: None,
+        runtime: RuntimeKind::Antigravity,
+        model: "gemini-pro".into(),
+        effort: Effort::High,
+        reasoning_effort: None,
+        codex_options: None,
+        acp_options: None,
+        status,
+        title: "Historical session".into(),
+        sidebar: None,
+        native_session_id: Some(format!("native-{}", new_id())),
+        turn_id: None,
+        pending_approval: None,
+        unread: false,
+        event_count: 0,
+        created_at: now,
+        updated_at: now,
+        last_event_at: None,
+        default_approval_reviewer: ApprovalReviewer::User,
+        last_turn_outcome: None,
+        codex_account_id: None,
+        assignment: None,
+    };
+
+    let mut lead_hist = make_session(lead.agent_id.clone(), None, SessionStatus::Interrupted);
+    let mut restart_notice = SessionEvent::new(&lead_hist.id, 0, SessionEventKind::Notice);
+    restart_notice.text = Some("agentad 重启，会话已中断".into());
+    restart_notice.data = Some(json!({
+        "interruption": "daemonRestart",
+        "turnId": "acp-turn-1",
+        "wasWaitingApproval": false,
+    }));
+    state
+        .store
+        .save_session_with_event(&mut lead_hist, &mut restart_notice)
+        .await
+        .unwrap();
+
+    let other_hist = make_session(lead.agent_id.clone(), Some(other.id.clone()), SessionStatus::WaitingInput);
+    state.store.save_session(&other_hist).await.unwrap();
+    let outsider_hist = make_session(outsider.id.clone(), None, SessionStatus::WaitingInput);
+    state.store.save_session(&outsider_hist).await.unwrap();
+    let completed_hist = make_session(lead.agent_id.clone(), None, SessionStatus::Completed);
+    state.store.save_session(&completed_hist).await.unwrap();
+
+    let synced = crate::rpc::reconcile_ungrouped_todo_sessions(&state)
+        .await
+        .unwrap();
+    assert_eq!(synced, 1);
+
+    let healed = state.store.get_session(&lead_hist.id).await.unwrap().unwrap();
+    assert_eq!(healed.group_id.as_ref(), Some(&group.id));
+    assert_eq!(healed.membership_id.as_ref(), Some(&lead.id));
+    // Even though groupContextSync Notice was appended after daemonRestart,
+    // restart_candidate_seq must still locate the daemonRestart marker.
+    assert_eq!(
+        service::restart_candidate_seq(&state.store, &healed)
+            .await
+            .unwrap(),
+        Some(restart_notice.seq)
+    );
+    assert_eq!(
+        state
+            .store
+            .get_session(&other_hist.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .group_id
+            .as_ref(),
+        Some(&other.id)
+    );
+    assert!(state
+        .store
+        .get_session(&outsider_hist.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .group_id
+        .is_none());
+    assert!(state
+        .store
+        .get_session(&completed_hist.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .group_id
+        .is_none());
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn attaching_tighter_group_stops_idle_runtime_and_skips_busy_session() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let (mut tight_group, lead) = team(&state, "Tight", vec![]).await;
+    tight_group.permissions.can_write = false;
+    state.store.save_group(&tight_group).await.unwrap();
+
+    let idle_todo = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "Idle tighten".into(),
+            assignee_agent_id: Some(lead.agent_id.clone()),
+            temporary_workspace: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let idle_session = launch(
+        &state,
+        json!({
+            "todoId": idle_todo.id,
+            "agentId": lead.agent_id,
+            "temporaryWorkspace": true,
+            "initialPrompt": "Idle first",
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &idle_session.id).await;
+    assert!(state.runtime_manager.is_running(&idle_session.id).await);
+
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": idle_todo.id, "groupId": tight_group.id})),
+    )
+    .await
+    .unwrap();
+    assert!(!state.runtime_manager.is_running(&idle_session.id).await);
+    assert_eq!(
+        state
+            .store
+            .get_session(&idle_session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .group_id
+            .as_ref(),
+        Some(&tight_group.id)
+    );
+
+    let busy_todo = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "Busy tighten".into(),
+            assignee_agent_id: Some(lead.agent_id.clone()),
+            temporary_workspace: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let busy_session = launch(
+        &state,
+        json!({
+            "todoId": busy_todo.id,
+            "agentId": lead.agent_id,
+            "temporaryWorkspace": true,
+            "initialPrompt": "Busy first",
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &busy_session.id).await;
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": busy_session.id, "text": "Work ".repeat(400)})),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let ServerEvent::SessionUpserted { session } = updates.recv().await.unwrap() {
+                if session.id == busy_session.id && session.status == SessionStatus::Running {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": busy_todo.id, "groupId": tight_group.id})),
+    )
+    .await
+    .unwrap();
+    assert!(state.runtime_manager.is_running(&busy_session.id).await);
+    assert!(state
+        .store
+        .get_session(&busy_session.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .group_id
+        .is_none());
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn handoff_to_group_lead_attaches_ungrouped_session_to_todo_group() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let outsider = service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Outsider");
+    state.store.save_agent(&outsider).await.unwrap();
+    let todo = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "Outsider then handover".into(),
+            temporary_workspace: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let session = launch(
+        &state,
+        json!({
+            "todoId": todo.id,
+            "agentId": outsider.id,
+            "temporaryWorkspace": true,
+            "initialPrompt": "Start",
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_input(&mut updates, &session.id).await;
+
+    dispatch(
+        &state,
+        "todo.update",
+        Some(json!({"id": todo.id, "groupId": group.id})),
+    )
+    .await
+    .unwrap();
+    assert!(state
+        .store
+        .get_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .group_id
+        .is_none());
+
+    let configured = dispatch(
+        &state,
+        "session.configureTarget",
+        Some(json!({"sessionId": session.id, "agentId": lead.agent_id})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(configured["groupId"], group.id);
+    assert_eq!(configured["membershipId"], lead.id);
+
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    let assigned = assign(&state, &saved, &worker.id, "Delegated after handoff").await;
+    assert_eq!(assigned["todo"]["id"], todo.id);
+
+    consumer.abort();
+    cleanup(state).await;
+}

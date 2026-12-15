@@ -106,6 +106,7 @@ async fn exercise(mut ctx: RuntimeContext, prompts: &[&str]) -> Result<Vec<Vec<S
                     queue_id: None,
                     approval_reviewer: Default::default(),
                     event_data: None,
+                    context_notes: None,
                 })
                 .await?;
             let mut turn = Vec::new();
@@ -258,5 +259,93 @@ async fn provider_eof_completes_the_active_initial_turn_once() -> Result<()> {
         }
     }
     assert_eq!(finished, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_command_context_notes_prefixes_acp_prompt_without_polluting_user_event() -> Result<()> {
+    let prompt_log = std::env::temp_dir().join(format!("agenta-acp-send-notes-{}.jsonl", uuid::Uuid::new_v4()));
+    let mut launch = AcpLaunch::shell(
+        "ACP send context_notes fixture",
+        r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '%s\n' "$request" >> "$AGENTA_PROMPT_LOG"
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Got group update"}}}}\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+    );
+    launch.env.push((
+        "AGENTA_PROMPT_LOG".into(),
+        prompt_log.to_string_lossy().into_owned(),
+    ));
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.send_initial_prompt = false;
+    let (cmd_tx, cmd_rx) = mpsc::channel(4);
+    let (sink, mut events) = crate::lifecycle::test_channel();
+    let task = tokio::spawn(run(ctx, cmd_rx, sink.clone(), launch));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.recv().await.unwrap().status.as_deref() != Some("waiting_input") {}
+        assert!(sink.reserve_send());
+        cmd_tx
+            .send(RuntimeCommand::Send {
+                text: "Please delegate to Worker".into(),
+                attachments: vec![],
+                codex_options: None,
+                queue_id: None,
+                approval_reviewer: Default::default(),
+                event_data: None,
+                context_notes: Some("  --- 小组更新 ---\n所在小组：agenta开发  ".into()),
+            })
+            .await?;
+        let mut user_event = None;
+        let mut assistant_seen = false;
+        while let Some(event) = events.recv().await {
+            if event.kind == SessionEventKind::UserMessage {
+                user_event = Some(event.clone());
+            }
+            if event.kind == SessionEventKind::AssistantMessage
+                && event.text.as_deref() == Some("Got group update")
+            {
+                assistant_seen = true;
+            }
+            if assistant_seen && event.status.as_deref() == Some("waiting_input") {
+                break;
+            }
+        }
+        assert!(assistant_seen);
+        assert_eq!(
+            user_event.unwrap().text.as_deref(),
+            Some("Please delegate to Worker")
+        );
+        cmd_tx.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    let logged = tokio::fs::read_to_string(&prompt_log).await?;
+    let _ = std::fs::remove_file(&prompt_log);
+    let parsed: Value = serde_json::from_str(logged.lines().next().unwrap())?;
+    let sent_text = parsed["params"]["prompt"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        sent_text,
+        "--- 小组更新 ---\n所在小组：agenta开发\n\nPlease delegate to Worker"
+    );
     Ok(())
 }
