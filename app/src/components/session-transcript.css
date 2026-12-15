@@ -234,9 +234,15 @@
 
 @media (hover: hover) and (pointer: fine) {
   .session-conversation[data-inline] .transcript-message:not(:hover, :focus-within) .transcript-message-footer,
-  .session-conversation:not([data-inline]) .transcript-message:not(:hover, :focus-within) .transcript-actions {
+  .session-conversation:not([data-inline]) .transcript-message:not(:hover, :focus-within) .transcript-actions,
+  .session-conversation[data-inline] .transcript-message[data-interrupted]:not(:hover, :focus-within) .transcript-actions {
     opacity: 0;
     pointer-events: none;
+  }
+
+  .session-conversation[data-inline] .transcript-message[data-interrupted] .transcript-message-footer {
+    opacity: 1;
+    pointer-events: auto;
   }
 }
 
@@ -538,6 +544,26 @@
 }
 
 .transcript-milestone[data-tone="notice"] .transcript-milestone-label {
+  color: var(--t3-warning-foreground);
+}
+
+.transcript-milestone[data-tone="notice"][data-notice-tone="success"] .transcript-milestone-label,
+.transcript-milestone[data-tone="notice"][data-notice-tone="info"] .transcript-milestone-label {
+  color: var(--t3-contrast-secondary-label);
+}
+
+.t3-chat-scope .todo-session-body .event.assistant[data-interrupted] {
+  border-inline-start: 2px solid color-mix(in srgb, var(--t3-warning-foreground) 42%, transparent);
+  padding-inline-start: 10px;
+}
+
+.t3-chat-scope .todo-session-body .event.assistant[data-interrupted] .transcript-message-body {
+  opacity: 0.78;
+}
+
+.transcript-interrupted-badge {
+  font-size: 11px;
+  font-weight: 500;
   color: var(--t3-warning-foreground);
 }
 

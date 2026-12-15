@@ -1443,7 +1443,7 @@ export function MainWindow() {
       {captureBinding ? <kbd aria-hidden="true">{shortcutLabel(captureBinding)}</kbd> : null}
     </button>
   ) : null;
-  const workActivity = Object.values(activity).some((items) => items.length) ? (
+  const workActivity = activity.results.length > 0 || activity.followup.length > 0 ? (
     <WorkActivity entries={activity} onSelect={openWorkActivity} />
   ) : null;
 

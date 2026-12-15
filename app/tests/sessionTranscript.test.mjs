@@ -1307,3 +1307,94 @@ test("substantive assistant explanation before ask_question or question_requeste
   assert.deepEqual(normalizedRows.map((row) => row.kind), ["user", "finishedWork", "assistant", "assistant"]);
   assert.equal(normalizedRows[2].text, "这里是完整方案对比。");
 });
+
+test("inline notice entries distinguish warning, success, and info noticeTone", () => {
+  const events = [
+    event(1, "user_message", { text: "Check restart" }),
+    event(2, "notice", {
+      text: "Restarted before end",
+      data: { interruption: "daemonRestart", previousTurnOutcome: "unknown" },
+    }),
+    event(3, "notice", {
+      text: "Completed before restart",
+      data: { interruption: "daemonRestart", previousTurnOutcome: "completed" },
+    }),
+    event(4, "notice", {
+      text: "已自动继续原会话。",
+      data: { autoResume: true, reason: "daemonRestart", restartSeq: 2 },
+    }),
+    event(5, "user_message", {
+      text: "Continue in ACP",
+      data: { autoResume: true, reason: "daemonRestart" },
+    }),
+    event(6, "notice", { text: "已在原 ACP 会话中请求继续运行。" }),
+    event(7, "approval_resolved", {
+      status: "cancel",
+      data: { approvalId: "ap-1", decision: "cancel" },
+    }),
+    event(8, "notice", {
+      text: "已取消自动续跑。",
+      data: { networkRecovery: { phase: "cancelled" } },
+    }),
+  ];
+
+  const notices = buildTimeline(events, "inline", "waiting_input").filter((row) => row.kind === "notice");
+  assert.deepEqual(
+    notices.map((row) => [row.text, row.noticeTone]),
+    [
+      ["Agenta 后台服务已重启，上轮执行没有结束记录。", "warning"],
+      ["Agenta 后台服务已重启，上轮执行已完成。", "info"],
+      ["已自动继续原会话。", "success"],
+      ["后台服务重启后已自动恢复原会话继续执行", "success"],
+      ["已在原 ACP 会话中请求继续运行。", "success"],
+      ["已取消审批", "warning"],
+    ],
+  );
+  const offlineNotices = buildTimeline(events, "inline", "waiting_input", false).filter((row) => row.kind === "notice");
+  assert.deepEqual(offlineNotices.at(-1)?.text, "已取消自动续跑。");
+  assert.deepEqual(offlineNotices.at(-1)?.noticeTone, "warning");
+});
+
+test("unclosed assistant_delta truncated by daemonRestart or turn interruption is marked interrupted and isolated", () => {
+  const restartEvents = [
+    event(1, "user_message", { text: "Upgrade now" }),
+    event(2, "turn_started", { data: { turn: { id: "t1" } } }),
+    event(3, "assistant_delta", { text: "改动说明：在 `agent_tools_hint" }),
+    event(4, "notice", {
+      text: "Restarted mid-stream",
+      data: { interruption: "daemonRestart", previousTurnOutcome: "unknown", turnId: "t1" },
+    }),
+    event(5, "turn_started", { data: { turn: { id: "t2" } } }),
+    event(6, "assistant_delta", { text: "重启后已确认完成。" }),
+    event(7, "assistant_message", { text: "重启后已确认完成。" }),
+    event(8, "turn_completed", { status: "completed", data: { turn: { id: "t2" } } }),
+  ];
+
+  const timeline = buildTimeline(restartEvents, "inline", "waiting_input");
+  const assistants = timeline.filter((row) => row.kind === "assistant");
+  assert.equal(assistants.length, 2);
+  assert.equal(assistants[0].text, "改动说明：在 `agent_tools_hint");
+  assert.equal(assistants[0].interrupted, true);
+  assert.equal(assistants[1].text, "重启后已确认完成。");
+  assert.equal(assistants[1].interrupted, undefined);
+
+  const stoppedTimeline = buildTimeline([
+    event(1, "user_message", { text: "Stop mid-stream" }),
+    event(2, "turn_started", { data: { turn: { id: "t3" } } }),
+    event(3, "assistant_delta", { text: "Partial reply before stop" }),
+    event(4, "turn_completed", { status: "interrupted", data: { turn: { id: "t3" } } }),
+  ], "inline", "interrupted");
+  const stoppedAssistant = stoppedTimeline.find((row) => row.kind === "assistant");
+  assert.equal(stoppedAssistant?.interrupted, true);
+
+  const completedBeforeRestart = buildTimeline([
+    event(1, "user_message", { text: "Done before restart" }),
+    event(2, "turn_started", { data: { turn: { id: "t4" } } }),
+    event(3, "assistant_delta", { text: "All done." }),
+    event(4, "notice", {
+      text: "Completed before restart",
+      data: { interruption: "daemonRestart", previousTurnOutcome: "completed", turnId: "t4" },
+    }),
+  ], "inline", "waiting_input");
+  assert.equal(completedBeforeRestart.find((row) => row.kind === "assistant")?.interrupted, undefined);
+});

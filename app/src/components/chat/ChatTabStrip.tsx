@@ -251,7 +251,7 @@ export function ChatTabStrip({
               : undefined;
             const sessionState = indicator?.state;
             const OutcomeIcon = indicator?.outcomeIcon;
-            const suppressActiveStateIcon = selected && (sessionState === "running" || sessionState === "completed");
+            const suppressActiveStateIcon = selected && sessionState === "completed";
             const visibleTabState = suppressActiveStateIcon ? undefined : sessionState;
             const VisibleOutcomeIcon = suppressActiveStateIcon ? undefined : OutcomeIcon;
             const tabTitleBase = indicator ? `${label} · ${indicator.label}` : label;

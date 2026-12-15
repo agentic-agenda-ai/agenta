@@ -1490,7 +1490,7 @@ async function run() {
         !promoted.querySelector(".conversation-tab-draft-badge");
     });
 
-    // Unified Todo multi-session UX: live running spinner on inactive background tabs only,
+    // Unified Todo multi-session UX: live running spinner on both active and inactive running tabs,
     // deduplicated header step while viewing the conversation,
     // no top-right "..." button, double-click inline rename, tab right-click menu,
     // and unified "会话与产物" active/archived actions.
@@ -1501,8 +1501,7 @@ async function run() {
     );
     await click(`${sessionTabsSelector} button`, "DSH review transcript");
     await until(() =>
-      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active][data-session-state="running"]')) &&
-      !document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active] .running-spinner') &&
+      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active][data-session-state="running"] .running-spinner')) &&
       !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]') &&
       !document.querySelector('.todo-detail-header .todo-detail-stage'),
     );
@@ -1581,6 +1580,32 @@ async function run() {
         { method: "session.delete", sessionId: "older-running" },
       ],
     );
+
+    // Dual-state (pending review + concurrent running session): overview header shows clickable Agent 执行中 link.
+    const dualReview = {
+      id: "running-dual-review",
+      todoId: "running",
+      sessionId: "newer-idle",
+      title: "Dual-state review",
+      detail: "Dual-state delivery details",
+      action: { kind: "todoComplete" },
+      status: "pending",
+      autoAuthorized: false,
+      createdAt: "2026-12-04T09:10:00Z",
+    };
+    await page((action) => window.todoDetailFixture.pushEvent({ type: "pendingActionUpserted", action }), dualReview);
+    await tab("概览");
+    await shows('.todo-detail-header .todo-detail-step[data-step="review"]', "待验收");
+    await shows('.todo-detail-header .todo-detail-running-link[data-step="running"]', "Agent 执行中");
+    await until(() => Boolean(document.querySelector('.todo-detail-header .todo-detail-running-link .running-spinner')));
+    await click('.todo-detail-header .todo-detail-running-link');
+    await until(() =>
+      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active][data-session-state="running"] .running-spinner')),
+    );
+    await page((action) => window.todoDetailFixture.pushEvent({
+      type: "pendingActionUpserted",
+      action: { ...action, status: "rejected" },
+    }), dualReview);
 
     // Chief pre-review and the executing Agent's long delivery have separate sources.
     const chiefReviewAt = "2026-12-04T10:30:00Z";

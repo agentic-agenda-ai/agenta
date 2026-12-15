@@ -305,3 +305,50 @@ test("todoSessionFollowupDetails exposes id, prompt, nextRunAt, cadence, and can
     canCancel: false,
   });
 });
+
+test("todoNextSteps preserves concurrent runningSessionId on approval, review, and attention steps without counting approval-blocked runs", () => {
+  const running = { ...session, id: "s-running", status: "running", updatedAt: "2026-12-04T09:00:00Z" };
+  assert.deepEqual(step(todo, [session, running], new Map(), [review]), {
+    kind: "review",
+    title: "Delivery",
+    actionId: review.id,
+    runningSessionId: running.id,
+  });
+
+  const ask = { ...review, id: "q1", title: "Confirm", detail: "Ship it?", action: { kind: "askUser" } };
+  assert.deepEqual(step(todo, [session, running], new Map(), [ask]), {
+    kind: "attention",
+    reason: "Ship it?",
+    actionId: ask.id,
+    runningSessionId: running.id,
+  });
+
+  const approve = { ...review, id: "a1", title: "Send reply", action: { kind: "larkReply" } };
+  assert.deepEqual(step(todo, [session, running], new Map(), [approve]), {
+    kind: "approval",
+    title: "Send reply",
+    actionId: approve.id,
+    runningSessionId: running.id,
+  });
+
+  const runtimeBlocked = { ...session, id: "s-blocked", status: "running", pendingApproval: { title: "Allow cmd" } };
+  assert.deepEqual(step(todo, [runtimeBlocked], new Map([[todo.id, runtimeBlocked]])), {
+    kind: "approval",
+    title: "Allow cmd",
+    sessionId: runtimeBlocked.id,
+  });
+  assert.deepEqual(step(todo, [runtimeBlocked, running], new Map([[todo.id, runtimeBlocked]])), {
+    kind: "approval",
+    title: "Allow cmd",
+    sessionId: runtimeBlocked.id,
+    runningSessionId: running.id,
+  });
+
+  const needsMe = { ...todo, status: "needs_me", needsMeReason: "Review needed" };
+  assert.deepEqual(step(needsMe, [session, running]), {
+    kind: "attention",
+    reason: "Review needed",
+    sessionId: running.id,
+    runningSessionId: running.id,
+  });
+});

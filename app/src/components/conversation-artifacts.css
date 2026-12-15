@@ -360,10 +360,15 @@
   color: var(--t3-warning);
 }
 
-.conversation-reader-tab[data-session-state="running"]:not([data-active]) {
+.conversation-reader-tab[data-session-state="running"] {
   background: color-mix(in srgb, var(--accent) 10%, var(--t3-secondary));
   border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   color: var(--t3-contrast-foreground);
+}
+
+.conversation-reader-tab[data-session-state="running"][data-active] {
+  background: color-mix(in srgb, var(--accent) 14%, var(--t3-surface-raised));
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
 .conversation-reader-tab[data-session-state="waiting_followup"] {

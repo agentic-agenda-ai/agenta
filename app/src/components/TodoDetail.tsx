@@ -64,6 +64,7 @@ import { CheckoutModeField } from "./CheckoutModeField";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
 import { DraftHero, DraftMemoryHint } from "./chat/DraftHero";
 import { selectSessionInjectedMemories } from "../lib/memoryContext";
+import { syncElementAnimations } from "../lib/visibleAnimation";
 import { Avatar, EmptyState, Modal } from "./ui";
 import { AgentFormModal } from "./AgentsView";
 import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
@@ -484,6 +485,12 @@ export function TodoDetail({
   const hideHeaderOutcome = suppressConversationHeaderStatus && headerOutcome === "completed";
   const visibleHeaderOutcome = hideHeaderOutcome ? undefined : headerOutcome;
   const visibleHeaderStepChip = stepChipShown && !hideHeaderStep;
+  const runningSessionId = nextStep && "runningSessionId" in nextStep ? nextStep.runningSessionId : undefined;
+  const runningConversation = (runningSessionId
+    ? sortedActiveSessions.find((session) => session.id === runningSessionId)
+    : undefined) ?? sortedActiveSessions.find(
+    (session) => !session.pendingApproval && (session.status === "starting" || session.status === "running"),
+  );
   const hideDetailStage =
     (visibleHeaderStepChip && (todo.status === "needs_me" || todo.status === "in_progress"))
     || (suppressConversationHeaderStatus && todo.status === "in_progress" && (hideHeaderStep || hideHeaderOutcome));
@@ -1235,6 +1242,18 @@ export function TodoDetail({
                     t("{0} 项待审批", runtimeApprovals.length - inputCount)].filter(Boolean).join(" · ")
                 : approvalTarget ? t("{0} 项待审批", runtimeApprovals.length) : stepInfo.label}
             </span>
+          ) : null}
+          {!archived && !suppressConversationHeaderStatus && nextStep?.kind !== "running" && !visibleHeaderOutcome && runningConversation ? (
+            <button
+              type="button"
+              className="todo-detail-step chip-running todo-detail-running-link"
+              data-step="running"
+              title={t("打开正在运行的会话")}
+              onClick={() => showCurrentConversation(runningConversation.id)}
+            >
+              <span ref={syncElementAnimations} className="running-spinner" aria-hidden="true" />
+              {t("Agent 执行中")}
+            </button>
           ) : null}
           {ownerName ? (
             <span className="todo-detail-fact todo-detail-owner"

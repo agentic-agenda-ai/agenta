@@ -18,9 +18,9 @@ export type WorkActivityItem = {
 };
 
 const categories: ReadonlyArray<{ kind: WorkActivityKind; label: string }> = [
-  { kind: "running", label: "执行中" },
   { kind: "results", label: "新结果" },
   { kind: "followup", label: "定时跟进" },
+  { kind: "running", label: "执行中" },
 ];
 
 export function formatFollowupEta(iso: string, nowMs: number): string {
@@ -39,18 +39,9 @@ export function formatFollowupEta(iso: string, nowMs: number): string {
   return sameDay ? clockTime(iso) : dueLabel(iso);
 }
 
-function TriggerIndicator({ kind, hasResults }: {
-  kind: WorkActivityKind;
-  hasResults: boolean;
+function TriggerIndicator({ kind }: {
+  kind: Exclude<WorkActivityKind, "running">;
 }) {
-  if (kind === "running") {
-    return (
-      <span className="work-activity-icon-wrap" aria-hidden="true">
-        <span ref={syncElementAnimations} className="running-spinner work-activity-spinner" />
-        {hasResults ? <span className="work-activity-pip" /> : null}
-      </span>
-    );
-  }
   if (kind === "results") {
     return (
       <span className="work-activity-icon-wrap" aria-hidden="true">
@@ -108,13 +99,13 @@ export function WorkActivity({ entries, onSelect }: {
   const runningCount = entries.running.length;
   const resultsCount = entries.results.length;
   const followupCount = entries.followup.length;
-  const total = runningCount + resultsCount + followupCount;
+  const alertTotal = resultsCount + followupCount;
   const activeCategories = categories.filter(({ kind }) => entries[kind].length > 0);
-  if (total === 0 || activeCategories.length === 0) return null;
+  if (alertTotal === 0 || activeCategories.length === 0) return null;
 
-  const primaryKind: WorkActivityKind =
-    runningCount > 0 ? "running" : resultsCount > 0 ? "results" : "followup";
-  const countLabel = total > 99 ? "99+" : String(total);
+  const primaryKind: Exclude<WorkActivityKind, "running"> =
+    resultsCount > 0 ? "results" : "followup";
+  const countLabel = alertTotal > 99 ? "99+" : String(alertTotal);
   const summaryParts = activeCategories.map(({ kind, label }) => {
     const items = entries[kind];
     if (kind === "followup" && items[0]) {
@@ -137,11 +128,11 @@ export function WorkActivity({ entries, onSelect }: {
           data-activity-running={runningCount}
           data-activity-results={resultsCount}
           data-activity-followup={followupCount}
-          data-activity-total={total}
+          data-activity-total={alertTotal}
           aria-label={ariaLabel}
           title={tooltip}
         >
-          <TriggerIndicator kind={primaryKind} hasResults={resultsCount > 0} />
+          <TriggerIndicator kind={primaryKind} />
           <span className="work-activity-count">{countLabel}</span>
         </MenuTrigger>
         <MenuPopup

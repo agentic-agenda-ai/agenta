@@ -4,9 +4,9 @@ type ScheduledRoutine = Routine & { nextRunAt: string };
 type FollowupTodo = Pick<Todo, "id" | "status" | "completedAt">;
 
 export type TodoNextStep =
-  | { kind: "approval"; title: string; sessionId?: string; actionId?: string }
-  | { kind: "review"; title: string; actionId: string }
-  | { kind: "attention"; reason: string | null; actionId?: string; sessionId?: string }
+  | { kind: "approval"; title: string; sessionId?: string; actionId?: string; runningSessionId?: string }
+  | { kind: "review"; title: string; actionId: string; runningSessionId?: string }
+  | { kind: "attention"; reason: string | null; actionId?: string; sessionId?: string; runningSessionId?: string }
   | { kind: "running"; sessionId: string; label?: string; actionId?: string }
   | { kind: "prerequisite"; id: string; title?: string }
   | { kind: "followup"; at: string; timezone: string; prompt: string }
@@ -203,7 +203,7 @@ export function todoNextSteps(
     if (todo?.status === "needs_me" && matchesRecoverySession(todo.needsMeReason, session)) {
       keepLatest(recovery, todo.id, session);
     }
-    if (session.status === "starting" || session.status === "running") {
+    if (!session.pendingApproval && (session.status === "starting" || session.status === "running")) {
       keepLatest(running, session.todoId, session);
     } else if (session.unread && (session.status === "waiting_input" || session.status === "completed")) {
       keepLatest(unread, session.todoId, session);
@@ -222,7 +222,12 @@ export function todoNextSteps(
     const outcome = mainSession && sessionTurnOutcome(mainSession);
     const outcomeStep = mainSession && outcome ? { kind: outcome, sessionId: mainSession.id } : undefined;
     if (runtime?.pendingApproval) {
-      steps.set(todo.id, { kind: "approval", title: runtime.pendingApproval.title, sessionId: runtime.id });
+      steps.set(todo.id, {
+        kind: "approval",
+        title: runtime.pendingApproval.title,
+        sessionId: runtime.id,
+        ...(executing ? { runningSessionId: executing.id } : {}),
+      });
     } else if (todo.status === "archived") {
       continue;
     } else if (todo.status === "done") {
@@ -236,14 +241,29 @@ export function todoNextSteps(
       }
     } else if (request && !isChiefReviewActive(request)) {
       if (request.action.kind === "askUser") {
-        steps.set(todo.id, { kind: "attention", reason: request.detail?.trim() || request.title, actionId: request.id });
+        steps.set(todo.id, {
+          kind: "attention",
+          reason: request.detail?.trim() || request.title,
+          actionId: request.id,
+          ...(executing ? { runningSessionId: executing.id } : {}),
+        });
       } else {
         const kind = request.action.kind === "todoComplete" ? "review" : "approval";
-        steps.set(todo.id, { kind, title: request.title, actionId: request.id });
+        steps.set(todo.id, {
+          kind,
+          title: request.title,
+          actionId: request.id,
+          ...(executing ? { runningSessionId: executing.id } : {}),
+        });
       }
     } else if (todo.status === "needs_me" || todo.status === "blocked") {
       const target = recovery.get(todo.id) ?? executing;
-      steps.set(todo.id, { kind: "attention", reason: todo.needsMeReason, ...(target ? { sessionId: target.id } : {}) });
+      steps.set(todo.id, {
+        kind: "attention",
+        reason: todo.needsMeReason,
+        ...(target ? { sessionId: target.id } : {}),
+        ...(executing ? { runningSessionId: executing.id } : {}),
+      });
     } else if (request) {
       steps.set(todo.id, {
         kind: "running",

@@ -23,7 +23,7 @@ export type QuestionAnswerMeta = {
 };
 
 type TimelineSource = { seq: number; at: string };
-type AssistantMessage = TimelineSource & { kind: "assistant"; text: string; sourceSeqs: number[]; finalSeq?: number; keepVisible?: boolean };
+type AssistantMessage = TimelineSource & { kind: "assistant"; text: string; sourceSeqs: number[]; finalSeq?: number; keepVisible?: boolean; interrupted?: boolean };
 export type TimelineMessage =
   | AssistantMessage
   | (TimelineSource & {
@@ -64,6 +64,7 @@ type FeedbackEntry = TimelineSource & {
   memoryContext?: MemoryContextInfo;
   scheduledFollowup?: boolean;
   turnInterrupted?: boolean;
+  noticeTone?: "warning" | "success" | "info";
 };
 type ModelHandoff = { from: string; to: string };
 type ApprovalReceipt = TimelineSource & { kind: "approvalReceipt"; text: string; title?: string };
@@ -1080,7 +1081,7 @@ export function buildTimeline(
 
   function showInterruption(source: TimelineSource) {
     if (interruption) return;
-    interruption = { kind: "notice", text: t(stopRequested ? "已停止" : "已打断"), turnInterrupted: true, ...source };
+    interruption = { kind: "notice", text: t(stopRequested ? "已停止" : "已打断"), turnInterrupted: true, noticeTone: "warning", ...source };
     entries.push(interruption);
   }
 
@@ -1152,6 +1153,11 @@ export function buildTimeline(
       }
     }
     if (event.kind === "turn_started" || event.kind === "turn_completed") {
+      if (event.kind === "turn_completed" && (isInterrupted(event.status) || event.status === "failed")) {
+        for (const item of assistantItems.values()) {
+          if (!item.complete && item.entry.text.trim()) item.entry.interrupted = true;
+        }
+      }
       assistantItems.clear();
       earlierAssistantText = "";
       finishInlinePlan();
@@ -1217,7 +1223,7 @@ function parseQuestionAnswer(
       case "user_message": {
         const text = event.text ?? "";
         if (data.delegationFollowup === true) {
-          entries.push({ kind: "notice", text: "成员已回复，Agenta 已通知组长核对交付", ...source });
+          entries.push({ kind: "notice", text: "成员已回复，Agenta 已通知组长核对交付", noticeTone: "success", ...source });
           break;
         }
         if (data.scheduledFollowup === true) {
@@ -1236,6 +1242,7 @@ function parseQuestionAnswer(
             text: data.reason === "manualResume"
               ? "已从中断处继续原会话"
               : "后台服务重启后已自动恢复原会话继续执行",
+            noticeTone: "success",
             ...source,
           });
           break;
@@ -1401,7 +1408,7 @@ function parseQuestionAnswer(
         if (inline && (acceptedApprovalDecisions.has(decision) || option?.tone === "primary")) {
           entries.push({ kind: "approvalReceipt", text, title: request?.title, ...source });
         } else {
-          entries.push({ kind: "notice", text, ...source });
+          entries.push({ kind: "notice", text, noticeTone: "warning", ...source });
         }
         break;
       }
@@ -1455,8 +1462,18 @@ function parseQuestionAnswer(
         else if (view === "conversation" && kickoff && event.text?.trim()) {
           entries.push({ kind: "notice", text: event.text, kickoff: true, ...source });
         }
+        const restarted = data.interruption === "daemonRestart";
+        if (restarted) {
+          if (data.previousTurnOutcome !== "completed") {
+            for (const item of assistantItems.values()) {
+              if (!item.complete && item.entry.text.trim()) item.entry.interrupted = true;
+            }
+          }
+          assistantItems.clear();
+          earlierAssistantText = "";
+          lastDelta = undefined;
+        }
         if (inline) {
-          const restarted = data.interruption === "daemonRestart";
           if (restarted) {
             finishUnreportedTools();
             finishInlinePlan();
@@ -1475,12 +1492,12 @@ function parseQuestionAnswer(
           }
           if (network.phase === "scheduled" || network.phase === "continuing" || network.phase === "dispatching") break;
           if (network.phase === "cancelled") {
-            cancelledRetry = { kind: "notice", text: t("已取消自动续跑。"), ...source };
+            cancelledRetry = { kind: "notice", text: t("已取消自动续跑。"), noticeTone: "warning", ...source };
             entries.push(cancelledRetry);
             break;
           }
           if (network.phase === "resumed") {
-            entries.push({ kind: "notice", text: t("已自动继续原会话。"), ...source });
+            entries.push({ kind: "notice", text: t("已自动继续原会话。"), noticeTone: "success", ...source });
             break;
           }
           const recovery = network.phase === "continuationFailed" ? network : asRecord(data.restartRecovery);
@@ -1516,7 +1533,16 @@ function parseQuestionAnswer(
               : legacyDaemonRestartNotices.has(rawText) || rawText === daemonRestartNotice
                 ? t(daemonRestartNotice)
                 : event.text!;
-            entries.push({ kind: "notice", text, kickoff, ...source });
+            const isWarningRestart =
+              (restarted && data.previousTurnOutcome !== "completed") ||
+              legacyDaemonRestartNotices.has(rawText) ||
+              rawText === daemonRestartNotice;
+            const noticeTone: FeedbackEntry["noticeTone"] = isWarningRestart
+              ? "warning"
+              : !restarted && (data.autoResume === true || data.reason === "daemonRestart" || recovery.phase === "restored" || /^已(?:自动|在原|恢复)/.test(text))
+                ? "success"
+                : "info";
+            entries.push({ kind: "notice", text, kickoff, noticeTone, ...source });
           }
         }
         break;

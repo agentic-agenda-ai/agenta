@@ -2,11 +2,13 @@ import {
   ArrowDownIcon,
   ArrowRightLeftIcon,
   BookOpenIcon,
+  CheckIcon,
   ChevronRightIcon,
   Clock3Icon,
   CopyIcon,
   GitForkIcon,
   HelpCircleIcon,
+  InfoIcon,
   LinkIcon,
   PencilIcon,
   QuoteIcon,
@@ -612,6 +614,7 @@ const MessageRow = memo(function MessageRow({
       data-message-seq={entry.seq}
       data-timeline-row-id={`msg-${entry.seq}`}
       data-target={isTarget ? "" : undefined}
+      data-interrupted={entry.kind === "assistant" && entry.interrupted ? "" : undefined}
       tabIndex={-1}
     >
       {entry.kind === "user" ? (
@@ -660,6 +663,11 @@ const MessageRow = memo(function MessageRow({
         </div>
       )}
       <footer className="transcript-message-footer" data-thread-find-ignore="true">
+        {entry.kind === "assistant" && entry.interrupted ? (
+          <span className="transcript-interrupted-badge" title={t("上轮输出在后台重启或中断时被截断")}>
+            {t("输出已中断")}
+          </span>
+        ) : null}
         {showTime ? (
           <time className="event-time" dateTime={entry.at}>
             {clockTime(entry.at)}
@@ -1020,6 +1028,7 @@ function Milestone({
   subject,
   state,
   tone,
+  noticeTone,
   view,
   live = false,
   renderBody,
@@ -1032,6 +1041,7 @@ function Milestone({
   subject?: string;
   state?: ReactNode;
   tone?: "error" | "notice";
+  noticeTone?: "warning" | "success" | "info";
   view: TimelineView;
   live?: boolean;
   renderBody?: () => ReactNode;
@@ -1061,7 +1071,12 @@ function Milestone({
   );
   if (inline && !renderBody && !children) {
     return (
-      <div className="transcript-milestone transcript-milestone-static" data-inline="" data-tone={tone}>
+      <div
+        className="transcript-milestone transcript-milestone-static"
+        data-inline=""
+        data-tone={tone}
+        data-notice-tone={noticeTone}
+      >
         {icon ? <span className="transcript-milestone-icon">{icon}</span> : null}
         <span className="transcript-milestone-label" title={label}
           style={tone === "error" ? { whiteSpace: "normal", overflowWrap: "anywhere" } : undefined}>
@@ -1082,6 +1097,7 @@ function Milestone({
       className={className ? `transcript-milestone ${className}` : "transcript-milestone"}
       data-inline={inline ? "" : undefined}
       data-tone={tone}
+      data-notice-tone={noticeTone}
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary>{heading}</summary>
@@ -1461,14 +1477,22 @@ const TimelineRow = memo(function TimelineRow({
     const text = entry.text.trim();
     const label = text.split("\n", 1)[0];
     const hasBody = text !== label || label.length > 90;
-    const icon = entry.turnInterrupted ? (
-      <TriangleAlertIcon className="size-3.5 text-warning-foreground" aria-hidden="true" />
-    ) : workToolIcon("approval", undefined, entry.kind);
+    const noticeTone = entry.kind === "notice"
+      ? (entry.turnInterrupted ? "warning" : (entry.noticeTone ?? "info"))
+      : undefined;
+    const icon = entry.kind === "error"
+      ? workToolIcon("approval", undefined, "error")
+      : noticeTone === "warning"
+        ? <TriangleAlertIcon className="size-3.5 text-warning-foreground" aria-hidden="true" />
+        : noticeTone === "success"
+          ? <CheckIcon className="size-3.5 text-success-foreground" aria-hidden="true" />
+          : <InfoIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />;
     return (
       <Milestone
         icon={icon}
         label={label}
         tone={entry.kind}
+        noticeTone={noticeTone}
         view={view}
         renderBody={hasBody ? () => <ActivityOutput text={text} label={label} /> : undefined}
       />

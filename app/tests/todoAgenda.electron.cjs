@@ -118,6 +118,10 @@ function installFixture() {
             sessions.push(entry);
             emit({ type: "sessionUpserted", session: entry });
           };
+          window.agendaFixture.addPendingAction = (action) => {
+            pendingActions.push(action);
+            emit({ type: "pendingActionUpserted", action });
+          };
           window.agendaFixture.removeTag = () => {
             const beta = todos.find((item) => item.id === "beta");
             beta.tags = [];
@@ -680,11 +684,24 @@ async function run() {
     assert.equal(await exists(followupLine), false, "Actual execution takes precedence in the Todo list");
     assert.deepEqual(await activityCounts(), { results: 0, running: 1, followup: 1 },
       "The same Todo counts as running and scheduled while its turn is active");
-    assert.equal(await textOf(activityTrigger), "2",
-      "Single activity icon sums active counts without overflowing the titlebar");
+    assert.equal(await textOf(activityTrigger), "1",
+      "Top-right trigger counts asynchronous alerts (results + followup) only and excludes running turns");
+    assert.deepEqual(await page(() => {
+      const trigger = document.querySelector("button[data-activity-trigger]");
+      return {
+        primary: trigger?.dataset.activityPrimary ?? null,
+        hasTitlebarSpinner: Boolean(document.querySelector(".environment-bar .running-spinner")),
+      };
+    }), { primary: "followup", hasTitlebarSpinner: false });
 
     await page(() => {
       window.agendaFixture.removeFollowup();
+    });
+    await settled();
+    assert.equal(await exists(activityTrigger), false,
+      "Title bar hides the trigger when only running work remains and no results or follow-ups are pending");
+
+    await page(() => {
       window.agendaFixture.setSessionStatus("follow-origin", "waiting_input");
     });
     await settled();
@@ -864,28 +881,31 @@ async function run() {
     }
 
     const sidebarSpinnerSync = await page(() => new Promise((resolve) => requestAnimationFrame(() => {
-      const spinners = [...document.querySelectorAll(".side-nav .running-spinner, .environment-bar .running-spinner")]
+      const spinners = [...document.querySelectorAll(".side-nav .running-spinner")]
         .filter((el) => el.checkVisibility());
-      resolve(spinners.map((el) => ({
-        inSidebar: Boolean(el.closest(".side-nav")),
-        startTime: el.getAnimations().find((entry) => entry.animationName === "agenta-spin")?.startTime ?? null,
-        playState: el.getAnimations().find((entry) => entry.animationName === "agenta-spin")?.playState ?? null,
-        transform: getComputedStyle(el).transform,
-      })));
+      resolve({
+        titlebarSpinners: document.querySelectorAll(".environment-bar .running-spinner").length,
+        spinners: spinners.map((el) => ({
+          inSidebar: Boolean(el.closest(".side-nav")),
+          startTime: el.getAnimations().find((entry) => entry.animationName === "agenta-spin")?.startTime ?? null,
+          playState: el.getAnimations().find((entry) => entry.animationName === "agenta-spin")?.playState ?? null,
+          transform: getComputedStyle(el).transform,
+        })),
+      });
     })));
+    assert.equal(sidebarSpinnerSync.titlebarSpinners, 0, "Titlebar shows no duplicate running spinner");
     assert.ok(
-      sidebarSpinnerSync.filter((entry) => entry.inSidebar).length >= 3,
+      sidebarSpinnerSync.spinners.filter((entry) => entry.inSidebar).length >= 3,
       "All visible staggered sidebar spinners are present",
     );
     assert.ok(
-      sidebarSpinnerSync.length >= 4 &&
-        sidebarSpinnerSync.every((entry) => entry.playState === "running" && entry.startTime === 0 && entry.transform !== "none"),
-      `Every sidebar and titlebar spinner locks to timeline startTime=0: ${JSON.stringify(sidebarSpinnerSync)}`,
+      sidebarSpinnerSync.spinners.every((entry) => entry.playState === "running" && entry.startTime === 0 && entry.transform !== "none"),
+      `Every sidebar spinner locks to timeline startTime=0: ${JSON.stringify(sidebarSpinnerSync)}`,
     );
     assert.equal(
-      new Set(sidebarSpinnerSync.map((entry) => entry.transform)).size,
+      new Set(sidebarSpinnerSync.spinners.map((entry) => entry.transform)).size,
       1,
-      `Staggered sidebar and titlebar spinners share the exact same rotation angle: ${JSON.stringify(sidebarSpinnerSync)}`,
+      `Staggered sidebar spinners share the exact same rotation angle: ${JSON.stringify(sidebarSpinnerSync)}`,
     );
 
     const cdp = window.webContents.debugger;
@@ -1233,13 +1253,36 @@ async function run() {
         text: indicator?.textContent?.trim() ?? null,
         title: indicator?.getAttribute("title") ?? null,
       };
-    }), { hasSpinner: true, text: "", title: "Agent 执行中" });
+    }), { hasSpinner: true, text: "Agent 执行中", title: "Agent 执行中" });
     assert.ok(runningPriority.rightGap <= 18, `Priority badge stays aligned to right edge when running (gap=${runningPriority.rightGap})`);
     assert.ok(
       Math.abs(runningPriority.left - idlePriority.left) <= 0.5 &&
         Math.abs(runningPriority.top - idlePriority.top) <= 0.5,
       `Priority badge keeps identical coordinates when transitioning idle -> running (idle=${JSON.stringify(idlePriority)}, running=${JSON.stringify(runningPriority)})`,
     );
+
+    await page(() => {
+      window.agendaFixture.addPendingAction({
+        id: "alpha-review",
+        todoId: "alpha",
+        sessionId: "alpha-session",
+        title: "Accept Alpha",
+        action: { kind: "todoComplete" },
+        status: "pending",
+        createdAt: new Date().toISOString(),
+      });
+    });
+    await settled();
+    assert.deepEqual(await page(() => {
+      const indicator = document.querySelector('.list-pane button[data-todo-id="alpha"] .todo-item-heading .need-line[data-step="review"][data-concurrent-running]');
+      const before = indicator ? getComputedStyle(indicator, "::before") : null;
+      return {
+        text: indicator?.textContent?.trim() ?? null,
+        hasSpinner: Boolean(indicator?.querySelector(".running-spinner")),
+        beforeContent: before?.content ?? null,
+      };
+    }), { text: "待验收 · 执行中", hasSpinner: true, beforeContent: "none" },
+    "Dual-state review + concurrent running Todo displays 待验收 · 执行中 with right-aligned spinner and suppresses the static dot");
 
     assert.deepEqual(errors, []);
     console.log("PASS: Todo agenda search, keyboard, filters, dates, archive, tags, status alignment, scheduled follow-ups, completed Todo continuations, sidebar preferences, title bar activity, context menus and subscription quota hover");
